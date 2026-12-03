@@ -187,6 +187,7 @@ mod tests {
     fn ctx(dir: &std::path::Path) -> ToolContext {
         ToolContext {
             session_id: "s1".into(),
+            turn_id: "t1".into(),
             work_dir: Some(dir.to_string_lossy().into_owned()),
             cancel: CancellationToken::new(),
         }

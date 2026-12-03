@@ -763,6 +763,7 @@ impl TurnCtx {
                         }
                         let tctx = ToolContext {
                             session_id: self.state.id.clone(),
+                            turn_id: self.emitter.turn_id.clone().unwrap_or_default(),
                             work_dir: self.state.meta.lock().unwrap().project_folder.clone(),
                             cancel: self.cancel.clone(),
                         };
