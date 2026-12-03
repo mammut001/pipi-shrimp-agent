@@ -32,6 +32,29 @@ pub fn parse_models(body: &serde_json::Value) -> Vec<String> {
     items.into_iter().map(|(i, _)| i).collect()
 }
 
+/// OpenAI-style `/models` lists everything the account can touch (embeddings, speech, image
+/// models...). Drop ids that are clearly not chat models; if that would leave nothing (an
+/// unusual compatible provider), keep the original list.
+pub fn chat_models_only(ids: Vec<String>) -> Vec<String> {
+    const SKIP: &[&str] = &[
+        "embedding", "whisper", "tts", "dall-e", "moderation", "audio", "realtime", "image",
+        "transcribe", "babbage", "davinci", "rerank", "search",
+    ];
+    let kept: Vec<String> = ids
+        .iter()
+        .filter(|id| {
+            let l = id.to_lowercase();
+            !SKIP.iter().any(|s| l.contains(s))
+        })
+        .cloned()
+        .collect();
+    if kept.is_empty() {
+        ids
+    } else {
+        kept
+    }
+}
+
 /// Err(message) never contains the key.
 pub async fn fetch_models(style: Style, base_url: &str, api_key: &str) -> Result<Vec<String>, String> {
     let url = format!("{}/models?limit=200", base_url.trim_end_matches('/'));
@@ -52,7 +75,10 @@ pub async fn fetch_models(style: Style, base_url: &str, api_key: &str) -> Result
     }
     let v: serde_json::Value =
         r.json().await.map_err(|e| format!("bad response: {}", e.without_url()))?;
-    let ids = parse_models(&v);
+    let mut ids = parse_models(&v);
+    if matches!(style, Style::OpenAi) {
+        ids = chat_models_only(ids);
+    }
     if ids.is_empty() {
         Err("endpoint returned no models".into())
     } else {
@@ -65,6 +91,14 @@ mod tests {
     use super::*;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn non_chat_models_are_dropped_but_never_everything() {
+        let ids = vec!["gpt-5".to_string(), "text-embedding-3-small".into(), "whisper-1".into(), "o3".into()];
+        assert_eq!(chat_models_only(ids), ["gpt-5", "o3"]);
+        let only_odd = vec!["my-embedding-model".to_string()];
+        assert_eq!(chat_models_only(only_odd.clone()), only_odd, "keeps the list if filtering empties it");
+    }
 
     #[test]
     fn parses_sorted_unique() {
