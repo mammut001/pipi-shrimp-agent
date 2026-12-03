@@ -1,5 +1,5 @@
 //! Tool-provider plugins: consent text, install checks (including `{platform}` commands),
-//! registry exposure, tamper handling, and that registries cannot carry them yet.
+//! registry exposure and tamper handling.
 
 #![cfg(unix)]
 
@@ -229,10 +229,11 @@ fn platform_placeholder_installs_only_where_a_build_exists() {
 }
 
 #[test]
-fn a_provider_cannot_be_installed_from_a_registry_yet() {
+fn describe_manifest_of_the_fixture_matches_its_own_manifest_for_a_registry() {
     use pipishrimp_plugins::index::{check_manifest_matches, IndexVersion};
     let m = Manifest::load(&fixture()).unwrap();
     let (compat, provides, perms) = IndexVersion::describe_manifest(&m);
+    assert_eq!(provides.tool_providers, ["main"]);
     // built through serde so index fields added later do not break this test
     let v: IndexVersion = serde_json::from_value(serde_json::json!({
         "version": "1.0.0",
@@ -244,8 +245,5 @@ fn a_provider_cannot_be_installed_from_a_registry_yet() {
         "permissions": perms,
     }))
     .unwrap();
-    let e = check_manifest_matches("echo-provider", &v, &m)
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("not supported from a registry yet"), "{e}");
+    check_manifest_matches("echo-provider", &v, &m).unwrap();
 }

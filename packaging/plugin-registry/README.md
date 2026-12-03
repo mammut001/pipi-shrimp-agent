@@ -86,3 +86,14 @@ a checkout, from `raw.githubusercontent.com` and from a static server. Absolute 
   downloaded bytes before anything is unpacked).
 * clients only fetch when the user asks (`plugin search|install|update|refresh`, or accepting an
   install offer), cache the index for 24 hours, and require https for remote registries.
+
+## Provider plugins (documentation only)
+
+A package with `[[tool_providers]]` is published like any other: `plugin pack` writes `provides.tool_providers` and
+`provides.provider_rights` into its entry. The starter registry does not ship one (nothing here is published); to
+try the flow, pack the test fixture into a scratch registry:
+
+```sh
+pipishrimp plugin pack src-tauri/crates/pipishrimp-plugins/tests/fixtures/echo-provider --out /tmp/reg --index /tmp/reg/index.json
+PIPISHRIMP_PLUGIN_INDEX=/tmp/reg/index.json pipishrimp plugin install echo-provider
+```

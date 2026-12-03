@@ -337,6 +337,21 @@ pub async fn info_registry_cmd(
             for c in &v.provides.commands {
                 let _ = writeln!(out, "    command: /{c}");
             }
+            for m in &v.provides.mcp_servers {
+                let _ = writeln!(out, "    mcp server: {m} (starts a background process)");
+            }
+            for n in &v.provides.tool_providers {
+                let rights = v
+                    .provides
+                    .provider_rights
+                    .get(n)
+                    .map(|r| r.describe())
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "    tool provider: {n} (starts a background process; {rights})"
+                );
+            }
             let _ = writeln!(
                 out,
                 "  declared permissions (not enforced in this version):"

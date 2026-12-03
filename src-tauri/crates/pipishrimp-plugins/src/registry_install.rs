@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::client::{LoadedIndex, ResolvedEntry};
 use crate::extract::extract_tar_gz;
 use crate::fetch::{download_verified, fetch_signature, FetchConfig};
-use crate::index::{check_manifest_matches, permissions_equal};
+use crate::index::{check_manifest_matches, permissions_equal, provider_diff, provider_rights_of};
 use crate::install::{
     consent_text, install, remove_version_dir, Consent, ConsentView, InstallExtra, InstallOptions,
     InstallReport,
@@ -59,6 +59,32 @@ pub fn entry_signature_hint(entry: &ResolvedEntry, cfg: &SignatureConfig) -> Str
     }
 }
 
+/// Provider lines of the pre-download consent: only the names and the advertised rights are
+/// known, so say that, and say what provider plugins may do. The package is refused after the
+/// download when its manifest says something else (`check_manifest_matches`).
+fn entry_provider_lines(v: &crate::index::IndexVersion) -> Vec<String> {
+    if v.provides.tool_providers.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for n in &v.provides.tool_providers {
+        out.push(format!(
+            "{n} (command and arguments are shown once the package is downloaded)"
+        ));
+        if let Some(r) = v.provides.provider_rights.get(n) {
+            out.push(format!(
+                "  {} (as advertised by the registry)",
+                r.describe()
+            ));
+        }
+    }
+    out.push(
+        "tool providers may start model sessions on your behalf; the exact limits are shown after download (`pipishrimp plugin info`) and the package is refused if they differ from the above"
+            .to_string(),
+    );
+    out
+}
+
 /// Consent text built from the registry entry alone (before anything is downloaded).
 pub fn entry_consent_text(entry: &ResolvedEntry, cfg: &SignatureConfig) -> String {
     let v = &entry.version;
@@ -81,6 +107,8 @@ pub fn entry_consent_text(entry: &ResolvedEntry, cfg: &SignatureConfig) -> Strin
             })
             .collect(),
         mcp_count: v.provides.mcp_servers.len(),
+        providers: entry_provider_lines(v),
+        provider_count: v.provides.tool_providers.len(),
         permissions: &v.permissions,
         signature: Some(entry_signature_hint(entry, cfg)),
     })
@@ -317,10 +345,10 @@ pub fn plan_updates(
                             _ => v.version != s.version,
                         };
                         if newer {
-                            let changed = s
-                                .manifest
-                                .as_ref()
-                                .is_none_or(|m| !permissions_equal(&m.permissions, &v.permissions));
+                            let changed = s.manifest.as_ref().is_none_or(|m| {
+                                !permissions_equal(&m.permissions, &v.permissions)
+                                    || provider_rights_of(m) != v.provides.provider_rights
+                            });
                             UpdateStatus::Available {
                                 entry: Box::new(crate::client::resolve(
                                     loaded,
@@ -462,7 +490,12 @@ pub async fn apply_update(
     }
 
     let old_perms = old_manifest.as_ref().map(|m| &m.permissions);
-    let changed = old_perms.is_none_or(|o| !permissions_equal(o, &p.manifest.permissions));
+    // Tool providers count as permissions: a new provider, or changed rights (may start
+    // sessions, permission ceiling), is asked about even when the permission lists are equal.
+    let new_rights = provider_rights_of(&p.manifest);
+    let old_rights = old_manifest.as_ref().map(provider_rights_of);
+    let changed = old_perms.is_none_or(|o| !permissions_equal(o, &p.manifest.permissions))
+        || old_rights.as_ref().is_none_or(|o| *o != new_rights);
     let from = old.version.clone();
     let to = entry.version.version.clone();
     if changed {
@@ -474,6 +507,11 @@ pub async fn apply_update(
             Some(o) => {
                 for l in permission_diff(o, &p.manifest.permissions) {
                     let _ = writeln!(out, "{l}");
+                }
+                if let Some(or) = &old_rights {
+                    for l in provider_diff(or, &new_rights) {
+                        let _ = writeln!(out, "{l}");
+                    }
                 }
             }
             None => {

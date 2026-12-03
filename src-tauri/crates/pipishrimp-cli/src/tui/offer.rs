@@ -729,4 +729,92 @@ mod tests {
             Some("team")
         );
     }
+
+    /// A tool-provider plugin offered from a registry: the second question states the provider
+    /// and its advertised rights (never a command line, nothing is downloaded yet), and the
+    /// install records it. A package that lies about its rights is refused after the download.
+    #[tokio::test]
+    async fn provider_plugin_offer_states_the_rights_before_the_download() {
+        use crate::plugin_cmds::{reserved_commands, CLI_VERSION};
+        use crate::plugin_net::{Net, RegistryInstaller};
+        use pipishrimp_plugins::fetch::{FetchConfig, RegistrySource};
+        use pipishrimp_plugins::pack::{merge_into_index, pack};
+        use pipishrimp_plugins::Paths;
+
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pipishrimp-plugins/tests/fixtures/echo-provider");
+        for lie in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            let paths = Paths {
+                config_dir: t.path().join("cfg"),
+                data_dir: t.path().join("data"),
+            };
+            let reg_dir = t.path().join("reg");
+            let mut p = pack(&fixture, &reg_dir, None, &reserved_commands()).unwrap();
+            if lie {
+                for v in &mut p.entry.versions {
+                    v.provides
+                        .provider_rights
+                        .get_mut("main")
+                        .unwrap()
+                        .may_create_sessions = false;
+                }
+            }
+            merge_into_index(&reg_dir.join("index.json"), &p.entry, "2026-01-01").unwrap();
+            let inst: Arc<dyn PluginInstaller> = Arc::new(RegistryInstaller {
+                paths: paths.clone(),
+                net: Net {
+                    offline: false,
+                    fetch: FetchConfig::new(CLI_VERSION),
+                    source: RegistrySource::File(reg_dir.join("index.json")),
+                    signatures: pipishrimp_plugins::SignatureConfig::default(),
+                },
+            });
+            let mut c = ChatState {
+                offer: Some(Offer {
+                    plugin: "echo-provider".into(),
+                    command: "echo".into(),
+                    input: "/echo hi".into(),
+                    phase: OfferPhase::Ask,
+                }),
+                ..Default::default()
+            };
+            assert_eq!(
+                effect(&mut c, KeyCode::Char('y'), &inst).await,
+                Some(OfferEffect::None)
+            );
+            let summary = notices(&c).last().unwrap().clone();
+            assert!(
+                summary.contains("1 tool provider")
+                    && summary.contains("each starts a background process on your machine")
+                    && summary.contains(
+                        "main (command and arguments are shown once the package is downloaded)"
+                    )
+                    && summary.contains("model sessions on your behalf")
+                    && summary.contains("the exact limits are shown after download")
+                    && !summary.contains("provider.py")
+                    && summary.trim_end().ends_with("[y/N]"),
+                "{summary}"
+            );
+            assert_eq!(
+                summary.contains("cannot start model sessions"),
+                lie,
+                "{summary}"
+            );
+            assert!(!paths.plugins_dir().exists(), "nothing downloaded yet");
+            effect(&mut c, KeyCode::Char('y'), &inst).await;
+            let done = notices(&c).last().unwrap().clone();
+            let st = pipishrimp_plugins::state::load_state(&paths).unwrap();
+            if lie {
+                assert!(
+                    done.contains("could not install") && done.contains("package mismatch"),
+                    "{done}"
+                );
+                assert!(st.plugins.is_empty());
+            } else {
+                assert!(done.contains("installed echo-provider"), "{done}");
+                assert!(st.plugins["echo-provider"].enabled);
+            }
+        }
+    }
 }

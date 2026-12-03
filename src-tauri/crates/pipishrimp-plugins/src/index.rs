@@ -15,7 +15,7 @@
 
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::manifest::{
     check_compat_parts, valid_command_name, valid_plugin_name, Manifest, Permissions,
@@ -57,6 +57,56 @@ pub struct Provides {
     /// advertise is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<String>,
+    /// Names of the tool providers the package declares (each is a background process that
+    /// talks to the core). Omitted when none; a package whose manifest declares providers the
+    /// index did not advertise is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_providers: Vec<String>,
+    /// The rights each advertised provider has, keyed by provider name, so the consent shown
+    /// BEFORE the download can state them exactly. Required for every name in `tool_providers`
+    /// (and only for those); the downloaded manifest must say the same or the install is refused.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_rights: BTreeMap<String, ProviderRights>,
+}
+
+/// What a provider may do beyond offering tools: the two manifest fields that matter for the
+/// user's consent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderRights {
+    /// May start model sessions on the user's behalf.
+    pub may_create_sessions: bool,
+    /// Ceiling for the permission mode of those sessions: `deny`, `allow-read-only`, `ask`
+    /// or `allow-all`.
+    pub max_permission_mode: String,
+}
+
+impl ProviderRights {
+    pub fn of(d: &crate::tool_provider::ToolProviderDecl) -> Self {
+        ProviderRights {
+            may_create_sessions: d.may_create_sessions,
+            max_permission_mode: d.ceiling().to_string(),
+        }
+    }
+
+    /// `can start model sessions (max permission mode: ask)` / `cannot start model sessions`.
+    pub fn describe(&self) -> String {
+        if self.may_create_sessions {
+            format!(
+                "can start model sessions on your behalf (max permission mode: {})",
+                self.max_permission_mode
+            )
+        } else {
+            "cannot start model sessions".to_string()
+        }
+    }
+}
+
+/// Rights of every provider of a manifest, keyed by name.
+pub fn provider_rights_of(m: &Manifest) -> BTreeMap<String, ProviderRights> {
+    m.tool_providers
+        .iter()
+        .map(|d| (d.name.clone(), ProviderRights::of(d)))
+        .collect()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -414,9 +464,50 @@ impl IndexVersion {
                 );
             }
         }
+        check_list(
+            "provides.tool_providers",
+            &self.provides.tool_providers,
+            MAX_LIST_ITEMS,
+            MAX_ITEM_CHARS,
+        )?;
+        for n in &self.provides.tool_providers {
+            if !crate::mcp::valid_server_name(n) {
+                bail!(
+                    "provides.tool_providers has an invalid provider name '{}'",
+                    n.escape_debug()
+                );
+            }
+        }
+        let rights = &self.provides.provider_rights;
+        if rights.len() > MAX_LIST_ITEMS {
+            bail!("provides.provider_rights has more than {MAX_LIST_ITEMS} entries");
+        }
+        for n in &self.provides.tool_providers {
+            if !rights.contains_key(n) {
+                bail!("provides.tool_providers lists '{}' but provides.provider_rights has no entry for it (the rights must be advertised so they can be shown before the download)", n.escape_debug());
+            }
+        }
+        for (n, r) in rights {
+            if !self.provides.tool_providers.contains(n) {
+                bail!(
+                    "provides.provider_rights has an entry for '{}', which is not in provides.tool_providers",
+                    n.escape_debug()
+                );
+            }
+            if !matches!(
+                r.max_permission_mode.as_str(),
+                "deny" | "allow-read-only" | "ask" | "allow-all"
+            ) {
+                bail!(
+                    "provides.provider_rights['{}'].max_permission_mode must be deny, allow-read-only, ask or allow-all",
+                    n.escape_debug()
+                );
+            }
+        }
         if self.provides.skills.is_empty()
             && self.provides.commands.is_empty()
             && self.provides.mcp_servers.is_empty()
+            && self.provides.tool_providers.is_empty()
         {
             bail!("provides nothing");
         }
@@ -451,6 +542,8 @@ impl IndexVersion {
                 skills: m.skills.iter().map(|s| s.path.clone()).collect(),
                 commands: m.commands.iter().map(|c| c.name.clone()).collect(),
                 mcp_servers: m.mcp_servers.iter().map(|d| d.name.clone()).collect(),
+                tool_providers: m.tool_providers.iter().map(|d| d.name.clone()).collect(),
+                provider_rights: provider_rights_of(m),
             },
             m.permissions.clone(),
         )
@@ -494,11 +587,6 @@ pub fn check_manifest_matches(name: &str, v: &IndexVersion, m: &Manifest) -> Res
             m.plugin.version
         );
     }
-    if !m.tool_providers.is_empty() {
-        bail!(
-            "package declares tool providers (a plugin that starts a process and talks to the core), which is not supported from a registry yet; install it from a local directory or package file instead"
-        );
-    }
     let (compat, provides, perms) = IndexVersion::describe_manifest(m);
     if compat != v.compat {
         bail!(
@@ -511,6 +599,20 @@ pub fn check_manifest_matches(name: &str, v: &IndexVersion, m: &Manifest) -> Res
     {
         bail!("package mismatch: the skills/commands/MCP servers in plugin.toml differ from what the registry advertised");
     }
+    if sorted(&provides.tool_providers) != sorted(&v.provides.tool_providers) {
+        bail!(
+            "package mismatch: the tool providers in plugin.toml ({}) differ from what the registry advertised ({}); refusing to install",
+            list_or_none(&provides.tool_providers),
+            list_or_none(&v.provides.tool_providers)
+        );
+    }
+    if provides.provider_rights != v.provides.provider_rights {
+        bail!(
+            "package mismatch: the tool provider rights in plugin.toml ({}) differ from what the registry advertised ({}); refusing to install",
+            rights_line(&provides.provider_rights),
+            rights_line(&v.provides.provider_rights)
+        );
+    }
     if !permissions_equal(&perms, &v.permissions) {
         bail!(
             "package mismatch: the permissions in plugin.toml differ from the permissions the registry advertised; refusing to install.\n  registry:  {}\n  package:   {}",
@@ -519,6 +621,48 @@ pub fn check_manifest_matches(name: &str, v: &IndexVersion, m: &Manifest) -> Res
         );
     }
     Ok(())
+}
+
+fn list_or_none(v: &[String]) -> String {
+    if v.is_empty() {
+        "none".into()
+    } else {
+        v.join(", ")
+    }
+}
+
+fn rights_line(r: &BTreeMap<String, ProviderRights>) -> String {
+    if r.is_empty() {
+        return "none".into();
+    }
+    r.iter()
+        .map(|(n, r)| format!("{n}: {}", r.describe()))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Human-readable difference between the provider declarations of two manifests (names and
+/// rights); empty when nothing that needs consent changed.
+pub fn provider_diff(
+    old: &BTreeMap<String, ProviderRights>,
+    new: &BTreeMap<String, ProviderRights>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (n, r) in new {
+        match old.get(n) {
+            None => out.push(format!("  + tool provider: {n} ({})", r.describe())),
+            Some(o) if o != r => out.push(format!(
+                "  ~ tool provider {n}: {} (was: {})",
+                r.describe(),
+                o.describe()
+            )),
+            _ => {}
+        }
+    }
+    for n in old.keys().filter(|n| !new.contains_key(*n)) {
+        out.push(format!("  - tool provider: {n}"));
+    }
+    out
 }
 
 /// One-line permissions text.
@@ -800,17 +944,122 @@ mod tests {
         assert!(check_manifest_matches("p", &advertised, &with_server).is_err());
     }
 
-    #[test]
-    fn packages_with_tool_providers_are_refused_from_a_registry() {
-        let m = Manifest::parse(
-            "[plugin]\nname=\"p\"\nversion=\"1.0.0\"\n[compat]\nprotocol=1\n[[commands]]\nname=\"rev\"\nfile=\"commands/rev.md\"\n[[tool_providers]]\nname=\"srv\"\ncommand=\"python3\"\n",
-        )
-        .unwrap();
+    fn provider_manifest(extra: &str) -> Manifest {
+        Manifest::parse(&format!(
+            "[plugin]\nname=\"p\"\nversion=\"1.0.0\"\n[compat]\nprotocol=1\n[[commands]]\nname=\"rev\"\nfile=\"commands/rev.md\"\n[[tool_providers]]\nname=\"p\"\ncommand=\"python3\"\n{extra}"
+        ))
+        .unwrap()
+    }
+
+    fn rights(may: bool, mode: &str) -> ProviderRights {
+        ProviderRights {
+            may_create_sessions: may,
+            max_permission_mode: mode.into(),
+        }
+    }
+
+    fn advertised(names: &[&str], r: &[(&str, ProviderRights)]) -> IndexVersion {
         let mut v = idx(vec![ver("1.0.0", None)]).versions[0].clone();
         v.provides.commands = vec!["rev".into()];
         v.provides.skills = vec![];
-        let e = check_manifest_matches("p", &v, &m).unwrap_err().to_string();
-        assert!(e.contains("not supported from a registry yet"), "{e}");
+        v.provides.tool_providers = names.iter().map(|s| s.to_string()).collect();
+        v.provides.provider_rights = r.iter().map(|(n, r)| (n.to_string(), r.clone())).collect();
+        v
+    }
+
+    #[test]
+    fn tool_providers_and_their_rights_must_match_the_index() {
+        let m = provider_manifest(
+            "may_create_sessions=true\nmax_permission_mode=\"allow-read-only\"\n",
+        );
+        // Not advertised at all: refused.
+        let e = check_manifest_matches("p", &advertised(&[], &[]), &m)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("tool providers") && e.contains("none"), "{e}");
+        // Different name: refused.
+        let v = advertised(&["other"], &[("other", rights(true, "allow-read-only"))]);
+        assert!(check_manifest_matches("p", &v, &m).is_err());
+        // Right name, wrong rights: refused (both fields).
+        for r in [rights(false, "allow-read-only"), rights(true, "allow-all")] {
+            let v = advertised(&["p"], &[("p", r)]);
+            let e = check_manifest_matches("p", &v, &m).unwrap_err().to_string();
+            assert!(e.contains("rights"), "{e}");
+        }
+        // Equal: fine.
+        let v = advertised(&["p"], &[("p", rights(true, "allow-read-only"))]);
+        check_manifest_matches("p", &v, &m).unwrap();
+        // Without the fields the defaults are no sessions and `ask`.
+        let plain = provider_manifest("");
+        let v = advertised(&["p"], &[("p", rights(false, "ask"))]);
+        check_manifest_matches("p", &v, &plain).unwrap();
+        // An index that advertises a provider the manifest lacks is refused too.
+        let none = Manifest::parse(
+            "[plugin]\nname=\"p\"\nversion=\"1.0.0\"\n[compat]\nprotocol=1\n[[commands]]\nname=\"rev\"\nfile=\"commands/rev.md\"\n",
+        )
+        .unwrap();
+        assert!(check_manifest_matches("p", &v, &none).is_err());
+    }
+
+    #[test]
+    fn provides_tool_providers_and_rights_are_validated() {
+        let with = |provides: Value| {
+            let mut p = one(vec![ver("1.0.0", None)]);
+            p[0]["versions"][0]["provides"] = provides;
+            doc(p)
+        };
+        let r = json!({"may_create_sessions": true, "max_permission_mode": "ask"});
+        // A provider-only package provides something.
+        let ok = with(json!({"tool_providers": ["srv"], "provider_rights": {"srv": r}}));
+        let i = Index::parse(&ok).unwrap();
+        let v = &i.plugins[0].versions[0].provides;
+        assert_eq!(v.tool_providers, ["srv"]);
+        assert_eq!(v.provider_rights["srv"], rights(true, "ask"));
+        // Round trip keeps it, and an entry without providers serialises without the keys.
+        let back = serde_json::to_string(&i).unwrap();
+        assert!(back.contains("provider_rights"));
+        let plain =
+            serde_json::to_string(&Index::parse(&doc(one(vec![ver("1.0.0", None)]))).unwrap())
+                .unwrap();
+        assert!(!plain.contains("tool_providers") && !plain.contains("provider_rights"));
+        // Name syntax, count, missing/extra/invalid rights.
+        assert!(err(&with(
+            json!({"tool_providers": ["Bad Name!"], "provider_rights": {}})
+        ))
+        .contains("invalid provider name"));
+        assert!(err(&with(json!({"tool_providers": ["srv"]}))).contains("provider_rights"));
+        assert!(err(&with(
+            json!({"skills": ["skills/a"], "provider_rights": {"srv": r}})
+        ))
+        .contains("not in provides.tool_providers"));
+        let bad = json!({"may_create_sessions": false, "max_permission_mode": "yolo"});
+        assert!(err(&with(
+            json!({"tool_providers": ["srv"], "provider_rights": {"srv": bad}})
+        ))
+        .contains("max_permission_mode"));
+        let many: Vec<String> = (0..51).map(|i| format!("p{i}")).collect();
+        assert!(err(&with(
+            json!({"tool_providers": many, "provider_rights": {}})
+        ))
+        .contains("more than"));
+    }
+
+    #[test]
+    fn describe_manifest_fills_providers_and_rights() {
+        let m = provider_manifest("may_create_sessions=true\n");
+        let (_, p, _) = IndexVersion::describe_manifest(&m);
+        assert_eq!(p.tool_providers, ["p"]);
+        assert_eq!(p.provider_rights["p"], rights(true, "ask"));
+    }
+
+    #[test]
+    fn provider_diff_reports_changes() {
+        let a: BTreeMap<_, _> = [("p".to_string(), rights(false, "ask"))].into();
+        let b: BTreeMap<_, _> = [("p".to_string(), rights(true, "ask"))].into();
+        assert!(provider_diff(&a, &a).is_empty());
+        assert!(provider_diff(&a, &b)[0].contains("can start model sessions"));
+        assert!(provider_diff(&BTreeMap::new(), &a)[0].starts_with("  + tool provider"));
+        assert!(provider_diff(&a, &BTreeMap::new())[0].starts_with("  - tool provider"));
     }
 
     #[test]

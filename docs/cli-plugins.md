@@ -128,8 +128,7 @@ network  = []
 exec     = false
 ```
 
-`[[mcp_servers]]` is described below. `[[tool_providers]]` is reserved for a later version and is rejected
-with "not supported in this version".
+`[[mcp_servers]]` and `[[tool_providers]]` are described below.
 
 `skills/docs-guide/SKILL.md` (same format as the desktop app's skills):
 
@@ -289,9 +288,22 @@ tools = [                                 # what you claim about each tool (see 
   reported once, too. `timeout_secs` makes pipishrimp answer an overdue call itself with an error and send the
   program `capability.cancel`, without restarting it. Output lines of up to 4 MiB are accepted from the program.
 - **Logs.** The program's stderr goes to `<data dir>/plugins/<plugin>/logs/<name>.log` (1 MiB, 2 old files).
-- **Not from a registry yet.** `plugin install <name>` from a registry refuses a package that declares
-  `[[tool_providers]]` ("not supported from a registry yet"); install such a plugin from a local directory or
-  package file. `plugin pack` still builds the package.
+- **From a registry.** A registry entry advertises the provider names and their rights:
+  `provides.tool_providers = ["main"]` and `provides.provider_rights = {"main": {"may_create_sessions": true,
+  "max_permission_mode": "ask"}}` (both filled in by `plugin pack` from the manifest; every advertised name needs a
+  rights entry and the mode is `deny`, `allow-read-only`, `ask` or `allow-all`). Before the download the consent
+  text lists each provider ("starts a background process on your machine"; the command and arguments are shown once
+  the package is downloaded), the rights exactly as advertised, and says that provider plugins may start model
+  sessions on your behalf. After the download the package's `plugin.toml` must match the entry (same names, same
+  `may_create_sessions` and `max_permission_mode`), otherwise the install is refused ("package mismatch"). `plugin
+  install <name>` then shows the full consent from the manifest (command line, env keys, declared tools) and asks;
+  `--yes` skips the question only. The TUI offer's second question shows the pre-download text (names and rights are
+  verified against the package before anything is installed, so they cannot differ). `plugin info <name>` of a
+  registry plugin lists its providers and rights.
+- **Updates.** `plugin update` treats a new or removed provider, a change of `may_create_sessions` or of
+  `max_permission_mode` as a permissions change: it shows the diff (`+`/`~`/`-` tool provider lines) and asks, even
+  when the permission lists are identical. `--yes` skips only that question; the signature guard stays stricter, as
+  before. Non-interactive runs without `--yes` leave the old version in place.
 
 ### Writing a provider (the protocol)
 
@@ -387,6 +399,8 @@ pipishrimp plugin pack ./my-plugin --out ./registry/packages --base-url packages
       "sha256": "<64 hex>", "size": 1234,
       "compat": { "pipishrimp": ">=0.0.1", "protocol": 1 },
       "provides": { "skills": ["skills/docs-guide"], "commands": ["review"] },
+      // MCP servers / providers add "mcp_servers": ["tools"], "tool_providers": ["main"] and
+      // "provider_rights": {"main": {"may_create_sessions": true, "max_permission_mode": "ask"}} (plugin pack fills these)
       "permissions": { "fs_read": ["{workdir}"], "fs_write": [], "network": [], "exec": false, "env": [] } } ],
   "suggest": { "commands": ["review"], "keywords": [], "file_globs": [] } }
 ```

@@ -1,6 +1,6 @@
 # Plugins
 
-Status: agreed design. Phases 1, 2 and 3 are implemented (see "Phase 1 as built", "Phase 2 as built" and "Phase 3 as built" at the end); later phases are not.
+Status: agreed design. Phases 1, 2, 3 and 4 are implemented (see "Phase 1 as built", "Phase 2 as built" and "Phase 3 as built" at the end); later phases are not.
 
 ## Why
 
@@ -672,11 +672,7 @@ rights and ceiling, timeout, declared tools); `doctor` has a "tool providers" se
 platform, executable, inside the package, credential-like `permissions.env`; never starts anything); `plugin list`
 counts providers in PROVIDES.
 
-**Registry.** Not wired: `check_manifest_matches` refuses a registry package that declares `[[tool_providers]]` with
-"not supported from a registry yet" (a one-line additive change in `index.rs`, no `Provides` field, so it does not
-conflict with the signatures work). Local directory / package installs work. Adding `provides.tool_providers`
-(names, validated and compared like `mcp_servers`) and the registry consent lines is the follow-up once signatures
-land.
+**Registry.** Installable from a registry, see "Provider plugins from a registry (as built)" below.
 
 **Limits.** Unix-first (process groups; Windows has no group kill). The provider process is started once per CLI run
 with the CLI's working directory (`ensure_started` has no per-session work dir, unlike MCP's per-workdir handles).
@@ -686,5 +682,39 @@ The connection (and so the host and the runtime) is kept alive by the provider's
 process exit. Plugins are not sandboxed (decision).
 
 **Not shipped.** Browser as an official plugin (the `browser` capability stays a client capability); the orchestrator
-extracted into a plugin (it still lives in the core); registry install and `provides` for providers; signature
-wiring is a separate piece of work.
+extracted into a plugin (it still lives in the core).
+
+### Provider plugins from a registry (as built)
+
+Mirrors `provides.mcp_servers`. **Index** (`plugins/src/index.rs`): `provides.tool_providers: [name]` (serde default,
+omitted when empty, so existing indexes and `packaging/plugin-registry/index.json` are unchanged; caps and name
+syntax as `mcp_servers`; counts towards "provides nothing") and `provides.provider_rights: {name: {may_create_sessions:
+bool, max_permission_mode: "deny"|"allow-read-only"|"ask"|"allow-all"}}`. Decision: rights are advertised **per
+provider name** (a plugin has one provider today, the shape keeps working if that cap is lifted), they live inside
+`provides` so `IndexVersion::describe_manifest` and `plugin pack` fill everything from the manifest, and the index
+validator requires exactly one rights entry per advertised name. A manifest without the fields advertises
+`may_create_sessions: false`, `max_permission_mode: "ask"` (the manifest defaults).
+
+**Cross-check.** `check_manifest_matches` no longer refuses providers; it requires the manifest's provider names to
+equal the advertised ones (a package declaring providers the index did not advertise, or the reverse, is refused) and
+the rights to be equal, with messages naming both sides. All other checks are unchanged.
+
+**Consent.** `ConsentView` carries `providers` (lines) and `provider_count` next to `mcp`/`mcp_count`;
+`consent_text_with_providers` is gone, `consent_text` reads the view, and `consent_summary_signed` fills it from the
+manifest. `entry_consent_text` (CLI pre-download text and the TUI offer's second question) shows, per provider,
+`<name> (command and arguments are shown once the package is downloaded)`, the advertised rights line
+(`can start model sessions on your behalf (max permission mode: ...) (as advertised by the registry)` or `cannot start
+model sessions`) and a closing line that provider plugins may start model sessions on the user's behalf and that the
+exact limits are shown after download. Because the rights are in the pre-download text and verified against the
+manifest, the TUI path (one consent, no second prompt after the download) never installs something whose rights the
+user was not shown; the CLI path additionally prints the full manifest consent and asks after the download.
+
+**Update.** `plan_updates` marks `permissions_changed` when the installed manifest's provider rights differ from the
+index entry's; `apply_update` compares installed and downloaded manifests (names, `may_create_sessions`,
+`max_permission_mode`) and treats any difference as a permissions change: the diff (`+ tool provider`, `~ tool
+provider ... (was: ...)`, `- tool provider`) is printed and the question is asked even if the permission lists are
+equal. `--yes` skips only the question; the signature guard is unchanged.
+
+**Limits.** The command line, env and declared tools of a provider are not in the index (only names and rights), so
+they are first shown after the download; changing only those between versions does not trigger the update question
+(same as MCP servers). Not sandboxed (decision).

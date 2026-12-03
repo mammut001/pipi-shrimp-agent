@@ -73,6 +73,12 @@ pub struct ConsentView<'a> {
     pub mcp: Vec<String>,
     /// Number of MCP servers (`mcp` has several lines per server).
     pub mcp_count: usize,
+    /// One line per tool provider (each starts a background process): command, rights and
+    /// declared tools from a manifest (`tool_provider::summary_lines`); from a registry entry
+    /// the names and the advertised rights only.
+    pub providers: Vec<String>,
+    /// Number of tool providers (`providers` has several lines per provider).
+    pub provider_count: usize,
     pub permissions: &'a crate::manifest::Permissions,
     /// Full `signature: ...` line (registry installs); omitted for local installs.
     pub signature: Option<String>,
@@ -83,18 +89,7 @@ fn plural(k: usize, w: &str) -> String {
 }
 
 pub fn consent_text(v: &ConsentView<'_>) -> String {
-    consent_text_with_providers(v, &[], 0)
-}
-
-/// [`consent_text`] plus the tool providers (`provider_lines` as from
-/// `tool_provider::summary_lines`, `provider_count` declarations). A separate entry point so
-/// registry-side callers of [`ConsentView`] keep compiling: providers are not installable
-/// from a registry yet.
-pub fn consent_text_with_providers(
-    v: &ConsentView<'_>,
-    provider_lines: &[String],
-    provider_count: usize,
-) -> String {
+    let (provider_lines, provider_count) = (&v.providers, v.provider_count);
     let list = |v: &[String]| {
         if v.is_empty() {
             "none".to_string()
@@ -181,22 +176,20 @@ pub fn consent_summary_labeled(m: &Manifest, source: String) -> String {
 }
 
 pub fn consent_summary_signed(m: &Manifest, source: String, signature: Option<String>) -> String {
-    consent_text_with_providers(
-        &ConsentView {
-            name: &m.plugin.name,
-            version: &m.plugin.version,
-            description: &m.plugin.description,
-            source,
-            skills: m.skills.iter().map(|s| s.path.clone()).collect(),
-            commands: m.commands.iter().map(|c| c.name.clone()).collect(),
-            mcp: crate::mcp::summary_lines(&m.mcp_servers),
-            mcp_count: m.mcp_servers.len(),
-            permissions: &m.permissions,
-            signature,
-        },
-        &crate::tool_provider::summary_lines(&m.tool_providers),
-        m.tool_providers.len(),
-    )
+    consent_text(&ConsentView {
+        name: &m.plugin.name,
+        version: &m.plugin.version,
+        description: &m.plugin.description,
+        source,
+        skills: m.skills.iter().map(|s| s.path.clone()).collect(),
+        commands: m.commands.iter().map(|c| c.name.clone()).collect(),
+        mcp: crate::mcp::summary_lines(&m.mcp_servers),
+        mcp_count: m.mcp_servers.len(),
+        providers: crate::tool_provider::summary_lines(&m.tool_providers),
+        provider_count: m.tool_providers.len(),
+        permissions: &m.permissions,
+        signature,
+    })
 }
 
 pub fn install(
@@ -398,6 +391,8 @@ mod consent_view_tests {
                 "b (command and arguments are shown once the package is downloaded)".into(),
             ],
             mcp_count: 2,
+            providers: vec![],
+            provider_count: 0,
             permissions: &perms,
             signature: None,
         });
@@ -424,6 +419,8 @@ mod consent_view_tests {
             commands: vec![],
             mcp: vec![],
             mcp_count: 0,
+            providers: vec![],
+            provider_count: 0,
             permissions: &perms,
             signature: None,
         });
@@ -435,22 +432,20 @@ mod consent_view_tests {
     #[test]
     fn provider_consent_keeps_the_signature_line() {
         let perms = crate::manifest::Permissions::default();
-        let text = consent_text_with_providers(
-            &ConsentView {
-                name: "p",
-                version: "1.0.0",
-                description: "",
-                source: "registry:x".into(),
-                skills: vec![],
-                commands: vec![],
-                mcp: vec![],
-                mcp_count: 0,
-                permissions: &perms,
-                signature: Some("signature: verified (key team)".into()),
-            },
-            &["tools: ./bin/provider".to_string()],
-            1,
-        );
+        let text = consent_text(&ConsentView {
+            name: "p",
+            version: "1.0.0",
+            description: "",
+            source: "registry:x".into(),
+            skills: vec![],
+            commands: vec![],
+            mcp: vec![],
+            mcp_count: 0,
+            providers: vec!["tools: ./bin/provider".to_string()],
+            provider_count: 1,
+            permissions: &perms,
+            signature: Some("signature: verified (key team)".into()),
+        });
         assert!(text.contains("signature: verified (key team)"), "{text}");
         assert!(text.contains("starts a background process"), "{text}");
         assert!(text.contains("1 tool provider"), "{text}");
