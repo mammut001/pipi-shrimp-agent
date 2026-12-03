@@ -90,6 +90,11 @@ pub mod method {
     /// -> `{turnId}` immediately; progress arrives as `event` notifications.
     /// `SESSION_BUSY` if the session already has a running turn.
     pub const TURN_SEND: &str = "turn.send";
+    /// `{sessionId, instructions?}` -> `{compacted, beforeTokens, afterTokens, summarizedMessages,
+    /// reason?}`. Manual context compaction: summarises the older part of the session's model
+    /// context (the stored history is untouched). `SESSION_BUSY` while a turn runs. Emits a
+    /// `compaction` event when something was compacted; `compacted: false` + `reason` otherwise.
+    pub const SESSION_COMPACT: &str = "session.compact";
     /// `{sessionId, turnId?}` -> `{cancelled: bool}`.
     pub const TURN_CANCEL: &str = "turn.cancel";
     /// `{requestId, decision: "allow_once"|"allow_session"|"deny"}` -> `{}`.
@@ -237,6 +242,7 @@ pub struct AcceptanceCommandSpec {
 ///   `apiKey` is never printed by `Debug`.
 /// * `pathRewrites`: [`PathRewrite`] rules applied to tool arguments before the
 ///   gate, permission check and execution.
+/// * `contextWindow`: context window in tokens for automatic compaction.
 /// * `toolGate`: ask the client (`tool.gate`) before every tool call; needs the
 ///   `tool_gate` capability and fails closed.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -261,6 +267,10 @@ pub struct TurnOverrides {
     /// Orchestrator mode for this turn (spawn_agent & friends become available to the model).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchestrator: Option<OrchestratorConfig>,
+    /// Model context window (tokens) used for this turn's compaction
+    /// threshold, overriding the core's per-model table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
 }
 
 /// Per-turn path prefix rewrite applied by the core to tool arguments
@@ -425,6 +435,10 @@ pub enum Event {
         #[serde(default)]
         detail: Option<String>,
     },
+    /// The session's model context was compacted (older messages replaced by a
+    /// summary in model requests; stored history is unchanged). Token counts
+    /// are estimates.
+    Compaction { before_tokens: u64, after_tokens: u64, summarized_messages: u64 },
     TurnComplete { token_usage: Option<TokenUsage> },
     Error { error: String },
     /// Orchestrator mode: a worker agent was spawned. Its own events (text, tool calls...) flow
@@ -662,6 +676,29 @@ pub struct SessionResumeResult {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionListResult {
     pub sessions: Vec<SessionSummary>,
+}
+
+/// Params of `session.compact`: `{sessionId, instructions?}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCompactParams {
+    pub session_id: String,
+    /// Extra focus for the summary (e.g. "keep the API decisions").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+}
+
+/// Result of `session.compact`. `compacted: false` carries a `reason`
+/// (e.g. nothing old enough to summarise); the token fields are then equal.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCompactResult {
+    pub compacted: bool,
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+    pub summarized_messages: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Result of `turn.cancel`: `{cancelled}`.

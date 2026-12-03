@@ -502,6 +502,15 @@ fn event_agent_started() {
 }
 
 #[test]
+fn event_compaction() {
+    pin(
+        env(Event::Compaction { before_tokens: 9000, after_tokens: 2500, summarized_messages: 14 }),
+        json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"compaction",
+               "beforeTokens":9000,"afterTokens":2500,"summarizedMessages":14}),
+    );
+}
+
+#[test]
 fn event_agent_activity() {
     pin(
         env(Event::AgentActivity {
@@ -591,4 +600,39 @@ fn agent_summary_roundtrip() {
                "task":"t","status":"running","elapsedMs":10,"usage":null,"costUsd":null,
                "lastActivity":"edit_file a.rs","summary":null}),
     );
+}
+
+#[test]
+fn session_compact_messages() {
+    assert_eq!(method::SESSION_COMPACT, "session.compact");
+    pin(
+        SessionCompactParams { session_id: "s1".into(), instructions: None },
+        json!({"sessionId":"s1"}),
+    );
+    pin(
+        SessionCompactParams { session_id: "s1".into(), instructions: Some("keep API notes".into()) },
+        json!({"sessionId":"s1","instructions":"keep API notes"}),
+    );
+    pin(
+        SessionCompactResult {
+            compacted: true,
+            before_tokens: 9000,
+            after_tokens: 2500,
+            summarized_messages: 14,
+            reason: None,
+        },
+        json!({"compacted":true,"beforeTokens":9000,"afterTokens":2500,"summarizedMessages":14}),
+    );
+    pin(
+        SessionCompactResult {
+            compacted: false,
+            before_tokens: 10,
+            after_tokens: 10,
+            summarized_messages: 0,
+            reason: Some("nothing to compact".into()),
+        },
+        json!({"compacted":false,"beforeTokens":10,"afterTokens":10,"summarizedMessages":0,"reason":"nothing to compact"}),
+    );
+    let o: TurnOverrides = serde_json::from_value(json!({"contextWindow": 32000})).unwrap();
+    assert_eq!(o.context_window, Some(32000));
 }

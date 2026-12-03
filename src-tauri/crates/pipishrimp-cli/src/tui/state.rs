@@ -36,6 +36,8 @@ pub enum Command {
     Retry,
     /// `/model` shows the current model, `/model <id>` switches (and saves) it.
     Model(Option<String>),
+    /// `/compact [instructions]` summarises older context now.
+    Compact(Option<String>),
     Help,
     /// `/context` lists the loaded AGENTS.md / CLAUDE.md files.
     Context,
@@ -91,7 +93,7 @@ Keys
   Ctrl-C           cancel the turn (again to quit)
   Ctrl-D           quit (when the input is empty)
 Commands
-  /help  /sessions  /resume <id>  /new  /provider  /model [id]  /context  /retry  /quit";
+  /help  /sessions  /resume <id>  /new  /provider  /model [id]  /context  /compact [focus]  /retry  /quit";
 
 pub fn parse_command(text: &str) -> Option<Command> {
     let t = text.trim();
@@ -105,6 +107,10 @@ pub fn parse_command(text: &str) -> Option<Command> {
         ("retry", _) => Command::Retry,
         ("model", id) => Command::Model(id.map(str::to_string)),
         ("context", _) => Command::Context,
+        ("compact", _) => {
+            let focus = rest.trim_start_matches("compact").trim();
+            Command::Compact((!focus.is_empty()).then(|| focus.to_string()))
+        }
         ("help" | "?", _) => Command::Help,
         ("quit" | "exit", _) => Command::Quit,
         _ => Command::Unknown(t.to_string()),
@@ -180,6 +186,9 @@ impl ChatState {
                 self.notice(format!("tools cancelled: {}", names.join(", ")));
             }
             Event::StatusUpdate { message } => self.status = Some(message),
+            Event::Compaction { before_tokens, after_tokens, summarized_messages } => self.notice(format!(
+                "context compacted: ~{before_tokens} -> ~{after_tokens} tokens ({summarized_messages} messages summarised)"
+            )),
             Event::PermissionRequest { request_id, tool, risk, .. } => {
                 self.pending = Some(PendingPermission { request_id, tool, risk });
             }
@@ -533,6 +542,11 @@ mod tests {
         assert_eq!(parse_command("/model x-1"), Some(Command::Model(Some("x-1".into()))));
         assert_eq!(parse_command("/context"), Some(Command::Context));
         assert_eq!(parse_command("/quit"), Some(Command::Quit));
+        assert_eq!(parse_command("/compact"), Some(Command::Compact(None)));
+        assert_eq!(
+            parse_command("/compact keep the API notes"),
+            Some(Command::Compact(Some("keep the API notes".into())))
+        );
         assert!(matches!(parse_command("/resume"), Some(Command::Unknown(_))));
         assert_eq!(parse_command("hello"), None);
         let mut s = st();

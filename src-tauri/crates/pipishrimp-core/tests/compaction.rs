@@ -1,0 +1,494 @@
+mod common;
+
+use common::*;
+use pipishrimp_core::compaction::{
+    CompactionMarker, SessionContext, SUMMARY_HEADER, SUMMARY_SYSTEM_PROMPT, TOOL_PLACEHOLDER,
+};
+use pipishrimp_core::mock::{call, MockLlm, MockStep, MockTools};
+use pipishrimp_core::*;
+use pipishrimp_protocol::{Event, RiskLevel, TokenUsage};
+use std::sync::Arc;
+
+/// Window 400 tokens, no reserve: threshold 320, keep-recent budget 100.
+fn small_window() -> RuntimeConfig {
+    RuntimeConfig {
+        context_window: Some(400),
+        compaction: CompactionConfig {
+            reserve_tokens: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+async fn rig_small(steps: Vec<MockStep>, tools: MockTools) -> Rig {
+    rig_with(steps, tools, Arc::new(PolicyGate), small_window(), None).await
+}
+
+/// ~104 tokens each.
+fn big(tag: &str) -> String {
+    format!("{tag} {}", "x".repeat(400))
+}
+
+async fn preload(r: &Rig, msgs: &[ChatMessage]) {
+    r.store.append_messages(&r.session, msgs).await.unwrap();
+}
+
+fn four_big() -> Vec<ChatMessage> {
+    vec![
+        ChatMessage::user(big("OLD-U1")),
+        ChatMessage::assistant(big("OLD-A1"), vec![]),
+        ChatMessage::user(big("OLD-U2")),
+        ChatMessage::assistant(big("OLD-A2"), vec![]),
+    ]
+}
+
+fn is_summary_request(r: &ChatRequest) -> bool {
+    r.system.as_deref() == Some(SUMMARY_SYSTEM_PROMPT)
+}
+
+fn assert_tool_pairs(r: &ChatRequest) {
+    for (i, m) in r.messages.iter().enumerate() {
+        if m.role == Role::Tool {
+            let id = m.tool_call_id.as_deref().unwrap();
+            let owner = r.messages[..i]
+                .iter()
+                .rev()
+                .find(|p| p.role == Role::Assistant)
+                .expect("tool result without a preceding assistant message");
+            assert!(
+                owner.tool_calls.iter().any(|c| c.id == id),
+                "orphan tool result {id}"
+            );
+        }
+    }
+}
+
+async fn send(r: &Rig, text: &str, opts: TurnOptions) -> Vec<pipishrimp_protocol::EventEnvelope> {
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, text, opts).await.unwrap();
+    collect_turn(&mut rx, &r.session).await
+}
+
+#[tokio::test]
+async fn under_threshold_does_not_compact() {
+    let r = rig_small(vec![MockStep::text("ok")], MockTools::new()).await;
+    preload(
+        &r,
+        &[
+            ChatMessage::user("hi"),
+            ChatMessage::assistant("yo", vec![]),
+        ],
+    )
+    .await;
+    let ev = send(&r, "next", allow_all()).await;
+    assert!(!kinds(&ev).contains(&"compaction"));
+    assert_eq!(r.llm.requests().len(), 1);
+    assert_eq!(r.llm.requests()[0].messages.len(), 3);
+}
+
+#[tokio::test]
+async fn threshold_compacts_and_summary_replaces_prefix() {
+    let r = rig_small(
+        vec![MockStep::text("SUMMARY-TEXT"), MockStep::text("ok")],
+        MockTools::new(),
+    )
+    .await;
+    preload(&r, &four_big()).await;
+    let ev = send(&r, "next", allow_all()).await;
+
+    let reqs = r.llm.requests();
+    assert_eq!(reqs.len(), 2);
+    assert!(is_summary_request(&reqs[0]));
+    assert!(reqs[0].tools.is_empty());
+    assert!(reqs[0].messages[0].content.contains("OLD-U1"));
+    // The model request carries the summary instead of the old prefix.
+    let m = &reqs[1].messages;
+    assert!(m[0].content.starts_with(SUMMARY_HEADER) && m[0].content.contains("SUMMARY-TEXT"));
+    assert!(m
+        .iter()
+        .all(|x| !x.content.contains("OLD-U1") && !x.content.contains("OLD-A2")));
+    assert_eq!(m.last().unwrap().content, "next");
+
+    let k = kinds(&ev);
+    let ci = k.iter().position(|x| *x == "compaction").unwrap();
+    assert_eq!(k[ci + 1], "status");
+    match &ev[ci].event {
+        Event::Compaction {
+            before_tokens,
+            after_tokens,
+            summarized_messages,
+        } => {
+            assert!(before_tokens > after_tokens);
+            assert_eq!(*summarized_messages, 4);
+        }
+        _ => unreachable!(),
+    }
+    assert_eq!(k.last(), Some(&"turn_complete"));
+}
+
+#[tokio::test]
+async fn store_keeps_originals_and_reload_reconstructs() {
+    let r = rig_small(
+        vec![MockStep::text("SUMMARY-TEXT"), MockStep::text("ok")],
+        MockTools::new(),
+    )
+    .await;
+    preload(&r, &four_big()).await;
+    send(&r, "next", allow_all()).await;
+
+    let stored = r.store.load_messages(&r.session).await.unwrap();
+    // 4 originals + user + assistant + 1 marker, in order, originals untouched.
+    assert_eq!(stored.len(), 7);
+    assert!(stored[0].content.starts_with("OLD-U1"));
+    assert!(stored[3].content.starts_with("OLD-A2"));
+    let marker_rows: Vec<_> = stored.iter().filter_map(CompactionMarker::parse).collect();
+    assert_eq!(marker_rows.len(), 1);
+    assert_eq!(marker_rows[0].summarized_messages, 4);
+    assert_eq!(marker_rows[0].summary, "SUMMARY-TEXT");
+    let ctx = SessionContext::from_stored(stored.clone());
+    assert_eq!(ctx.raw.len(), 6);
+
+    // A fresh runtime over the same store sees the same model context.
+    let llm = Arc::new(MockLlm::new(vec![MockStep::text("again")]));
+    let rt2 = SessionRuntime::new(
+        RuntimeDeps {
+            llm: llm.clone(),
+            tools: Arc::new(MockTools::new()),
+            store: r.store.clone(),
+            permissions: Arc::new(PolicyGate),
+        },
+        small_window(),
+    );
+    let mut rx = rt2.subscribe();
+    rt2.send_turn(&r.session, "more", allow_all())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    let req = &llm.requests()[0];
+    assert!(req.messages[0].content.contains("SUMMARY-TEXT"));
+    assert!(req.messages.iter().all(|x| !x.content.contains("OLD-U1")));
+    assert!(req.messages.iter().any(|x| x.content == "next"));
+    assert_eq!(req.messages.last().unwrap().content, "more");
+    // Marker rows are not counted as messages.
+    let (_, count, _) = rt2.resume_session(&r.session).await.unwrap();
+    assert_eq!(count, 8);
+}
+
+#[tokio::test]
+async fn compaction_inside_a_tool_loop_never_orphans_tool_results() {
+    let tools = MockTools::new().tool("big", true, RiskLevel::Low, |_| {
+        ToolOutput::ok("y".repeat(1000))
+    });
+    let steps = vec![
+        MockStep::tool("c1", "big", "{}"),
+        MockStep::text("SUMMARY-TEXT"),
+        MockStep::text("final"),
+    ];
+    let r = rig_small(steps, tools).await;
+    preload(
+        &r,
+        &[
+            ChatMessage::user(big("OLD")),
+            ChatMessage::assistant("a", vec![]),
+        ],
+    )
+    .await;
+    let ev = send(&r, "go", allow_all()).await;
+    assert!(kinds(&ev).contains(&"compaction"), "{:?}", kinds(&ev));
+    assert_eq!(kinds(&ev).last(), Some(&"turn_complete"));
+    for req in r.llm.requests().iter().filter(|q| !is_summary_request(q)) {
+        assert_tool_pairs(req);
+    }
+}
+
+#[tokio::test]
+async fn failed_summary_falls_back_to_dropping_tool_output() {
+    let r = rig_small(
+        vec![MockStep::Fail("boom".into()), MockStep::text("ok")],
+        MockTools::new(),
+    )
+    .await;
+    preload(
+        &r,
+        &[
+            ChatMessage::user("start"),
+            ChatMessage::assistant("", vec![call("c1", "read", "{}")]),
+            ChatMessage::tool_result("c1", "z".repeat(1600), false),
+            ChatMessage::assistant(big("A2"), vec![]),
+        ],
+    )
+    .await;
+    let ev = send(&r, "next", allow_all()).await;
+    assert_eq!(
+        kinds(&ev).last(),
+        Some(&"turn_complete"),
+        "{:?}",
+        kinds(&ev)
+    );
+    assert!(!kinds(&ev).contains(&"compaction"));
+    assert!(ev.iter().any(|e| matches!(&e.event, Event::StatusUpdate { message } if message.contains("compaction failed"))));
+    let reqs = r.llm.requests();
+    assert_eq!(reqs.len(), 2);
+    let tool = reqs[1]
+        .messages
+        .iter()
+        .find(|m| m.role == Role::Tool)
+        .unwrap();
+    assert_eq!(tool.content, TOOL_PLACEHOLDER);
+    assert_tool_pairs(&reqs[1]);
+    // The store still has the full body and no marker.
+    let stored = r.store.load_messages(&r.session).await.unwrap();
+    assert_eq!(stored[2].content.len(), 1600);
+    assert!(stored.iter().all(|m| CompactionMarker::parse(m).is_none()));
+}
+
+#[tokio::test]
+async fn too_large_after_fallback_ends_the_turn_with_an_error() {
+    let r = rig_small(vec![MockStep::Fail("boom".into())], MockTools::new()).await;
+    preload(&r, &[ChatMessage::user("x".repeat(2000))]).await;
+    let ev = send(&r, "next", allow_all()).await;
+    match &ev.last().unwrap().event {
+        Event::Error { error } => assert!(error.contains("context window"), "{error}"),
+        other => panic!("expected error, got {other:?}"),
+    }
+    // Only the (failed) summary attempt reached the model: no looping.
+    assert_eq!(r.llm.requests().len(), 1);
+    assert!(is_summary_request(&r.llm.requests()[0]));
+}
+
+#[tokio::test]
+async fn provider_reported_usage_triggers_compaction() {
+    let steps = vec![
+        MockStep::Chunks(vec![
+            LlmChunk::ToolCall(call("c1", "t", "{}")),
+            LlmChunk::Usage(TokenUsage {
+                input_tokens: 5000,
+                output_tokens: 1,
+                model: None,
+            }),
+        ]),
+        MockStep::text("SUMMARY-TEXT"),
+        MockStep::text("final"),
+    ];
+    let tools = MockTools::new().tool("t", true, RiskLevel::Low, |_| ToolOutput::ok("short"));
+    let r = rig_small(steps, tools).await;
+    preload(
+        &r,
+        &[
+            ChatMessage::user(big("OLD")),
+            ChatMessage::assistant("a", vec![]),
+        ],
+    )
+    .await;
+    // Heuristic alone: ~120 tokens < 320; the reported 5000 forces compaction.
+    let ev = send(&r, "go", allow_all()).await;
+    assert!(kinds(&ev).contains(&"compaction"), "{:?}", kinds(&ev));
+    assert!(r.llm.requests().iter().any(is_summary_request));
+}
+
+#[tokio::test]
+async fn token_usage_events_are_unaffected_by_summarisation() {
+    let steps = vec![
+        MockStep::Chunks(vec![
+            LlmChunk::Text("SUMMARY-TEXT".into()),
+            LlmChunk::Usage(TokenUsage {
+                input_tokens: 999,
+                output_tokens: 999,
+                model: None,
+            }),
+        ]),
+        MockStep::Chunks(vec![
+            LlmChunk::Text("ok".into()),
+            LlmChunk::Usage(TokenUsage {
+                input_tokens: 7,
+                output_tokens: 3,
+                model: Some("m".into()),
+            }),
+        ]),
+    ];
+    let r = rig_small(steps, MockTools::new()).await;
+    preload(&r, &four_big()).await;
+    let ev = send(&r, "next", allow_all()).await;
+    match &ev.last().unwrap().event {
+        Event::TurnComplete {
+            token_usage: Some(u),
+        } => {
+            assert_eq!((u.input_tokens, u.output_tokens), (7, 3));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn turn_option_context_window_overrides_config() {
+    // Default config window (128k): nothing to do. Per-turn window 400: compacts.
+    let steps = vec![MockStep::text("SUMMARY-TEXT"), MockStep::text("ok")];
+    let r = rig_with(
+        steps,
+        MockTools::new(),
+        Arc::new(PolicyGate),
+        RuntimeConfig {
+            compaction: CompactionConfig {
+                reserve_tokens: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    preload(&r, &four_big()).await;
+    let ev = send(
+        &r,
+        "next",
+        TurnOptions {
+            context_window: Some(400),
+            ..allow_all()
+        },
+    )
+    .await;
+    assert!(kinds(&ev).contains(&"compaction"));
+}
+
+#[tokio::test]
+async fn disabled_compaction_never_summarises() {
+    let mut cfg = small_window();
+    cfg.compaction.enabled = false;
+    let r = rig_with(
+        vec![MockStep::text("ok")],
+        MockTools::new(),
+        Arc::new(PolicyGate),
+        cfg,
+        None,
+    )
+    .await;
+    preload(&r, &four_big()).await;
+    send(&r, "next", allow_all()).await;
+    assert_eq!(r.llm.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn manual_compact_summarises_and_keeps_history() {
+    let r = rig_small(vec![MockStep::text("MANUAL-SUMMARY")], MockTools::new()).await;
+    preload(
+        &r,
+        &[
+            ChatMessage::user("one"),
+            ChatMessage::assistant("two", vec![]),
+            ChatMessage::user("three"),
+            ChatMessage::assistant("four", vec![]),
+        ],
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    let out =
+        r.rt.compact_session(&r.session, Some("focus on API".into()))
+            .await
+            .unwrap();
+    assert!(out.compacted, "{out:?}");
+    assert_eq!(out.summarized_messages, 3);
+    let req = &r.llm.requests()[0];
+    assert!(is_summary_request(req));
+    assert!(req.messages[0].content.contains("focus on API"));
+    assert!(
+        req.messages[0].content.contains("one")
+            && req.messages[0].content.contains("three")
+            && !req.messages[0].content.contains("four")
+    );
+    let seen = wait_for(&mut rx, &r.session, |e| {
+        matches!(e, Event::StatusUpdate { .. })
+    })
+    .await;
+    assert!(kinds(&seen).contains(&"compaction"));
+    assert!(!r.rt.is_busy(&r.session));
+
+    let stored = r.store.load_messages(&r.session).await.unwrap();
+    assert_eq!(stored.len(), 5);
+    let ctx = SessionContext::from_stored(stored);
+    assert_eq!(ctx.raw.len(), 4);
+    assert_eq!(ctx.marker.as_ref().unwrap().summarized_messages, 3);
+
+    // The next turn builds on the summary.
+    r.llm.push(MockStep::text("ok"));
+    send(&r, "five", allow_all()).await;
+    let all = r.llm.requests();
+    let m = &all.last().unwrap().messages;
+    assert!(m[0].content.contains("MANUAL-SUMMARY"));
+    assert_eq!(m.len(), 3); // summary, four, five
+}
+
+#[tokio::test]
+async fn manual_compact_with_nothing_to_do_and_failures() {
+    let r = rig_small(vec![MockStep::Fail("boom".into())], MockTools::new()).await;
+    let out = r.rt.compact_session(&r.session, None).await.unwrap();
+    assert!(!out.compacted && out.reason.is_some());
+    preload(
+        &r,
+        &[
+            ChatMessage::user("a"),
+            ChatMessage::assistant("b", vec![]),
+            ChatMessage::user("c"),
+        ],
+    )
+    .await;
+    let err = r.rt.compact_session(&r.session, None).await.unwrap_err();
+    assert!(matches!(err, RuntimeError::Compaction(_)));
+    assert!(!r.rt.is_busy(&r.session));
+}
+
+#[tokio::test]
+async fn manual_compact_is_refused_while_a_turn_runs() {
+    let r = rig_small(
+        vec![MockStep::HangAfter(vec![LlmChunk::Text("partial".into())])],
+        MockTools::new(),
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "go", allow_all()).await.unwrap();
+    wait_for(&mut rx, &r.session, |e| {
+        matches!(e, Event::TextDelta { .. })
+    })
+    .await;
+    let err = r.rt.compact_session(&r.session, None).await.unwrap_err();
+    assert!(matches!(err, RuntimeError::SessionBusy(_)));
+    r.rt.cancel_turn(&r.session, None);
+    collect_turn(&mut rx, &r.session).await;
+}
+
+#[tokio::test]
+async fn second_compaction_merges_previous_summary() {
+    let r = rig_small(
+        vec![
+            MockStep::text("SUMMARY-ONE"),
+            MockStep::text("ok"),
+            MockStep::text("SUMMARY-TWO"),
+            MockStep::text("ok2"),
+        ],
+        MockTools::new(),
+    )
+    .await;
+    preload(&r, &four_big()).await;
+    send(&r, "next", allow_all()).await;
+    preload(
+        &r,
+        &[
+            ChatMessage::user(big("MID-U")),
+            ChatMessage::assistant(big("MID-A"), vec![]),
+        ],
+    )
+    .await;
+    send(&r, &big("LATE"), allow_all()).await;
+    let reqs = r.llm.requests();
+    let second = reqs
+        .iter()
+        .filter(|q| is_summary_request(q))
+        .nth(1)
+        .expect("second summary");
+    assert!(second.messages[0].content.contains("SUMMARY-ONE"));
+    let last = reqs.last().unwrap();
+    assert!(last.messages[0].content.contains("SUMMARY-TWO"));
+    let stored = r.store.load_messages(&r.session).await.unwrap();
+    let ctx = SessionContext::from_stored(stored);
+    assert!(ctx.marker.unwrap().summarized_messages > 4);
+}

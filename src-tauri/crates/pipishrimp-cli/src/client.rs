@@ -229,6 +229,19 @@ impl Client {
         self.call(method::CONFIG_SET, json!({"key": key, "value": value})).await.map(|_| ())
     }
 
+    /// `session.compact`: summarise the older part of the session's context.
+    pub async fn session_compact(
+        &self,
+        session_id: &str,
+        instructions: Option<String>,
+    ) -> Result<pipishrimp_protocol::SessionCompactResult, ClientError> {
+        let p = pipishrimp_protocol::SessionCompactParams {
+            session_id: session_id.to_string(),
+            instructions,
+        };
+        self.call_typed(method::SESSION_COMPACT, serde_json::to_value(p)?).await
+    }
+
     pub async fn turn_send(&self, params: TurnSendParams) -> Result<TurnSendResult, ClientError> {
         self.call_typed(method::TURN_SEND, serde_json::to_value(params)?).await
     }

@@ -91,6 +91,7 @@ from the wire when unset; older cores ignore them, so no protocol version bump.
 | `acceptanceCommands` | `[{command, timeoutMs?}]`, merged after `acceptCommands` |
 | `provider` | `ProviderConfig` for this turn only; missing `baseUrl`/`model`/`apiKey` fall back to the global `config.set "provider"`. Lets concurrent agents use different keys / endpoints. `Debug` never prints the key |
 | `pathRewrites` | `[{from, to, except?: string[]}]`. The core rewrites path-like tool arguments before the call is gated, permission-checked and executed (section 5.2) |
+| `contextWindow` | Context window in tokens used for this turn's automatic compaction threshold (overrides the per-model table) |
 | `toolGate` | `true`: the core asks the client (`tool.gate`, section 5.1) before every tool call and fails closed. Needs the `tool_gate` capability, else `turn.send` is `-32602` |
 
 ```json
@@ -112,6 +113,17 @@ Params `{sessionId, turnId?}`. With `turnId`, cancels only if it is the active t
 {"id":6,"result":{"cancelled":true}}
 ```
 A cancelled turn emits `status_update "turn cancelled"` then `turn_complete`.
+
+### session.compact
+Params `{sessionId, instructions?}`. Manual context compaction (see section 7): the older part of the
+session's model context is summarised with one model call; stored history is untouched. `-32001` while
+a turn is running. Emits a `compaction` event and a `status_update`.
+```json
+{"id":6,"method":"session.compact","params":{"sessionId":"s1","instructions":"keep the API decisions"}}
+{"id":6,"result":{"compacted":true,"beforeTokens":9000,"afterTokens":2500,"summarizedMessages":14}}
+```
+When there is nothing old enough to summarise: `{"compacted":false,...,"reason":"..."}`. A failed
+summary call is a JSON-RPC internal error (no fallback for the manual command).
 
 ### permission.respond
 ```json
@@ -184,6 +196,7 @@ terminal event: `turn_complete` or `error`.
 | `status_update` | `message` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"status_update","message":"working"}` |
 | `permission_request` | `requestId`, `tool`, `risk` (`low`/`medium`/`high`), `suggestedScope?` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"permission_request","requestId":"p1","tool":{"id":"c1","name":"bash","arguments":"{\"cmd\":\"ls\"}"},"risk":"high","suggestedScope":"bash"}` |
 | `completion_update` | `state` (`running`/`stalled`/`verifying`/`accepted`/`rejected`), `detail?` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"completion_update","state":"rejected","detail":"tests failed"}` |
+| `compaction` | `beforeTokens`, `afterTokens`, `summarizedMessages` (token counts are estimates) | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"compaction","beforeTokens":9000,"afterTokens":2500,"summarizedMessages":14}` |
 | `turn_complete` | `tokenUsage?{inputTokens,outputTokens,model}` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"turn_complete","tokenUsage":{"inputTokens":10,"outputTokens":5,"model":"m"}}` |
 | `error` | `error` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"error","error":"boom"}` |
 
@@ -333,3 +346,26 @@ the turn (first matching rule wins):
   `serve_with_options(reader, writer, deps, options)`,
   `serve_runtime_with_options(reader, writer, runtime, options)`.
 * `ProviderConfig` and `ConfigSetParams` print `<redacted>` in `Debug`.
+
+## 7. Context compaction
+
+The core keeps long runs inside the model's context window.
+
+* **Estimate**: chars/4 with CJK characters weighted ~1 token, plus the provider-reported prompt
+  size of the previous call (the larger of the two wins). Window: `contextWindow` override, else
+  `RuntimeConfig::context_window`, else a per-model table (claude-* 200k, unknown 128k).
+* **Trigger**: before each model call when the estimate exceeds `window * 0.8 - reserve` (reserve
+  default 8192 tokens), or on `session.compact`.
+* **Action**: the system prompt and the most recent ~25% of the window are kept verbatim (a cut never
+  falls between an assistant `tool_calls` message and its tool results); everything older is replaced
+  in model requests by ONE synthetic user message holding a structured summary
+  (`[Conversation summary ...]`). One extra model call produces the summary (its usage is not added
+  to the turn's `tokenUsage`).
+* **Storage**: the original messages stay in the store. The marker is persisted as one extra
+  `system`-role message whose content is `__PIPI_COMPACTION__:{"summarizedMessages":N,"summary":"...",
+  "beforeTokens":..,"afterTokens":..}` (`N` counts stored non-marker messages from the start that
+  are covered by the summary). No schema change; on reload the last marker wins. Clients that list
+  raw rows (the desktop app) should hide `system` rows with that prefix.
+* **Failure**: if summarising fails, the oldest tool-result bodies are replaced by a short
+  placeholder in the request (store unchanged); if the request still exceeds the window minus the
+  reserve, the turn ends with an `error` event.

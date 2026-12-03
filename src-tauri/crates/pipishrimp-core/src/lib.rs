@@ -8,6 +8,7 @@
 //! * [`mock`]: scripted implementations for tests and dry runs.
 
 pub mod capability;
+pub mod compaction;
 pub mod completion;
 pub mod config;
 pub mod mock;
@@ -21,11 +22,12 @@ pub mod traits;
 pub use capability::{
     browser_specs, capability_for_tool, CapabilityError, ClientCapabilityToolExecutor, ClientLink,
 };
+pub use compaction::CompactionConfig;
 pub use config::{
     redact_value, ConfigStore, InMemoryConfigStore, ProviderConfigListener, ServeOptions,
 };
 pub use permission::{InteractiveGate, PolicyGate};
-pub use runtime::{RuntimeConfig, RuntimeDeps, RuntimeError, SessionRuntime, TurnOptions};
+pub use runtime::{CompactOutcome, RuntimeConfig, RuntimeDeps, RuntimeError, SessionRuntime, TurnOptions};
 pub use run::run_start;
 pub use server::{serve, serve_runtime_with_options, serve_with_options, serve_with_runtime};
 pub use traits::*;

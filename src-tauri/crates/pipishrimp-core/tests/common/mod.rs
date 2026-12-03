@@ -140,6 +140,7 @@ pub fn kinds(events: &[EventEnvelope]) -> Vec<&'static str> {
             Event::StatusUpdate { .. } => "status",
             Event::PermissionRequest { .. } => "permission_request",
             Event::CompletionUpdate { .. } => "completion",
+            Event::Compaction { .. } => "compaction",
             Event::TurnComplete { .. } => "turn_complete",
             Event::Error { .. } => "error",
             Event::AgentStarted { .. } => "agent_started",

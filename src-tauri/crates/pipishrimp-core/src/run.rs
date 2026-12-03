@@ -87,6 +87,7 @@ pub async fn run_start(
                 provider: p.overrides.provider,
                 path_rewrites: p.overrides.path_rewrites,
                 tool_gate: p.overrides.tool_gate.unwrap_or(false),
+                context_window: p.overrides.context_window,
             },
         )
         .await?;

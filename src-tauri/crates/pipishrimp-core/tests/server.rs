@@ -696,3 +696,35 @@ async fn run_start_accepts_structured_acceptance_commands_and_repair_budget() {
     assert_eq!(r["state"], "rejected");
     assert_eq!(llm.requests().len(), 3);
 }
+
+#[tokio::test]
+async fn session_compact_over_the_wire() {
+    let steps = vec![MockStep::text("hi"), MockStep::text("SUMMARY")];
+    let (mut c, llm, _) = Client::start(steps, tools(), Arc::new(PolicyGate));
+    c.init().await;
+    let sid = c.call("session.create", json!({})).await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Nothing to compact yet.
+    let r = c.call("session.compact", json!({"sessionId": sid})).await;
+    assert_eq!(r["compacted"], false);
+    assert!(r["reason"].is_string());
+
+    c.call("turn.send", json!({"sessionId": sid, "text": "x".repeat(4000)})).await;
+    c.events_until_terminal().await;
+
+    let r = c
+        .call("session.compact", json!({"sessionId": sid, "instructions": "keep names"}))
+        .await;
+    assert_eq!(r["compacted"], true);
+    assert_eq!(r["summarizedMessages"], 1);
+    assert!(r["beforeTokens"].as_u64().unwrap() > r["afterTokens"].as_u64().unwrap());
+    assert!(llm.requests()[1].messages[0].content.contains("keep names"));
+    let ev = c.events_until("status_update").await;
+    assert!(ev.iter().any(|e| e["type"] == "compaction" && e["summarizedMessages"] == 1));
+
+    let missing = c.call_full("session.compact", json!({"sessionId": "nope"})).await;
+    assert_eq!(missing["error"]["code"], -32602);
+}
