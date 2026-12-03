@@ -99,7 +99,7 @@ pub async fn start_session_service() -> AppResult<String> {
     database::save_session(&session)
         .map_err(|e| AppError::InternalError(format!("Failed to save session: {}", e)))?;
 
-    eprintln!("📝 Created new session in database: {}", session_id);
+    crate::engine_log!("📝 Created new session in database: {}", session_id);
     Ok(session_id)
 }
 
@@ -210,7 +210,7 @@ pub async fn delete_session_service(session_id: String) -> AppResult<()> {
     database::delete_session(&session_id)
         .map_err(|e| AppError::InternalError(format!("Failed to delete session: {}", e)))?;
 
-    eprintln!("🗑️ Deleted session: {}", session_id);
+    crate::engine_log!("🗑️ Deleted session: {}", session_id);
     Ok(())
 }
 
@@ -218,7 +218,7 @@ pub async fn reset_token_estimate_service() -> AppResult<()> {
     database::delete_all_token_usage()
         .map_err(|e| AppError::InternalError(format!("Failed to reset token estimate: {}", e)))?;
 
-    eprintln!("🔄 Token estimate reset successfully");
+    crate::engine_log!("🔄 Token estimate reset successfully");
     Ok(())
 }
 

@@ -7,6 +7,24 @@
     dead_code
 )]
 
+/// True when informational engine logging is suppressed: `PIPISHRIMP_QUIET=1`
+/// (set by the CLI at process start) unless `PIPISHRIMP_VERBOSE=1` overrides.
+/// The desktop app sets neither, so its behaviour is unchanged.
+pub fn log_quiet() -> bool {
+    let on = |k: &str| std::env::var(k).map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
+    on("PIPISHRIMP_QUIET") && !on("PIPISHRIMP_VERBOSE")
+}
+
+/// `eprintln!` for informational startup/diagnostic lines; silent in quiet mode.
+#[macro_export]
+macro_rules! engine_log {
+    ($($arg:tt)*) => {
+        if !$crate::log_quiet() {
+            eprintln!($($arg)*);
+        }
+    };
+}
+
 pub mod browser;
 pub mod claude;
 pub mod code_exec;
