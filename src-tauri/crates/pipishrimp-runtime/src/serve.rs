@@ -8,7 +8,10 @@
 
 use crate::provider::{new_shared, ProviderConfig, SharedProvider};
 use crate::{EngineLlmClient, EngineToolExecutor, SqliteSessionStore};
-use pipishrimp_core::{serve, ClientCapabilityToolExecutor, InteractiveGate, RuntimeDeps};
+use pipishrimp_core::{
+    serve_with_runtime, ClientCapabilityToolExecutor, InteractiveGate, RuntimeConfig, RuntimeDeps,
+    SessionRuntime,
+};
 use pipishrimp_protocol::{error_code, method};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -81,7 +84,10 @@ where
     // core <-> proxy pipe
     let (proxy_end, core_end) = duplex(1 << 16);
     let (core_r, core_w) = tokio::io::split(core_end);
-    let core = tokio::spawn(serve(core_r, core_w, deps));
+    // Orchestrator cost accounting prices tokens from the engine pricing table.
+    let runtime = SessionRuntime::new(deps, RuntimeConfig::default())
+        .with_pricing(std::sync::Arc::new(crate::EnginePricing::load()));
+    let core = tokio::spawn(serve_with_runtime(core_r, core_w, runtime));
     let (from_core, mut to_core) = tokio::io::split(proxy_end);
 
     let out = Arc::new(Mutex::new(writer));

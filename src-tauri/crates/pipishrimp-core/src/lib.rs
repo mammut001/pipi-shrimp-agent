@@ -12,6 +12,7 @@ pub mod compaction;
 pub mod completion;
 pub mod config;
 pub mod mock;
+pub mod orchestrator;
 pub mod pathrewrite;
 pub mod permission;
 pub mod run;
@@ -25,6 +26,9 @@ pub use capability::{
 pub use compaction::CompactionConfig;
 pub use config::{
     redact_value, ConfigStore, InMemoryConfigStore, ProviderConfigListener, ServeOptions,
+};
+pub use orchestrator::{
+    ModelPrice, Orchestrator, OrchestratorToolExecutor, PricingProvider, StaticPricing,
 };
 pub use permission::{InteractiveGate, PolicyGate};
 pub use runtime::{CompactOutcome, RuntimeConfig, RuntimeDeps, RuntimeError, SessionRuntime, TurnOptions};
