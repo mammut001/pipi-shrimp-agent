@@ -1,8 +1,10 @@
 # pipishrimp plugins
 
-Plugins add **skills** (instructions the model can load on demand) and **slash commands** (prompt
-templates) to the CLI. In this version plugins are prompt text only: nothing in a package is ever
-executed and there are no install scripts. Design: `docs/design/plugins.md`.
+Plugins add **skills** (instructions the model can load on demand), **slash commands** (prompt
+templates) and **MCP servers** (background processes whose tools the model can call) to the CLI.
+There are no install scripts: installing only copies files. Skills and commands are prompt text only;
+an MCP server is the one thing a plugin can run, and only when a session first needs it (see
+"MCP server plugins" below). Design: `docs/design/plugins.md`.
 
 ## Quick start
 
@@ -69,8 +71,8 @@ network  = []
 exec     = false
 ```
 
-`[[mcp_servers]]` and `[[tool_providers]]` are reserved for later versions and are rejected with
-"not supported in this version".
+`[[mcp_servers]]` is described below. `[[tool_providers]]` is reserved for a later version and is rejected
+with "not supported in this version".
 
 `skills/docs-guide/SKILL.md` (same format as the desktop app's skills):
 
@@ -110,10 +112,66 @@ Review the following in {{workdir}}: {{args}}
 - **Limits.** Manifest 64 KiB; each SKILL.md and command file 256 KiB; package 10 MiB and 200 files; no
   symlinks, `..` or absolute paths inside a package.
 
+## MCP server plugins
+
+A plugin can ship [MCP](https://modelcontextprotocol.io) servers. Each `[[mcp_servers]]` entry:
+
+```toml
+[[mcp_servers]]
+name    = "tools"                       # ^[a-z0-9][a-z0-9-]{0,31}$, unique in the plugin
+command = "./bin/server.py"             # a path inside the package, or a bare name found on PATH (e.g. "npx")
+args    = ["--workdir", "{workdir}"]    # at most 32 args of at most 1024 characters
+env     = { ECHO_GREETING = "hi" }      # at most 32 literal variables
+timeout_secs = 5                        # per call, 1..=300 (default 60)
+tools = [                               # what you claim about the server's tools (see below)
+  { name = "echo", read_only = true, risk = "low" },
+  { name = "write_note", risk = "medium" },
+]
+```
+
+- `command` is either a bare executable name (looked up on `PATH`, never through a shell) or a path **relative
+  to the package** (contains a `/`, e.g. `./bin/server.py`). A packaged file must exist, be executable, and stay
+  inside the package: no `..`, no absolute path, no symlinks. The process is exec'd directly with the given args.
+- `{workdir}` (the session's working directory) and `{plugin_dir}` (the installed package) are replaced in `args`
+  and `env` values only. Other braces are left alone.
+- **When it runs.** Installing and `plugin info` / `doctor` never start anything. The first model turn of a session
+  starts the servers of enabled plugins (the model needs their tool list) and `--no-plugins` starts none. Servers
+  stop when the CLI exits (graceful, then the whole process group is killed, so children never outlive it).
+- **Environment.** The server starts from an empty environment: only `PATH HOME LANG LC_ALL TERM TMPDIR`, the
+  manifest's `env`, and the parent variables listed in `permissions.env` are passed. API keys, tokens and other
+  secrets (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*PASSWORD*`, `AWS_*`, `ANTHROPIC_*`, `OPENAI_*`, ...) reach it only if the
+  plugin lists them in `permissions.env`, which `doctor` flags. The working directory is the session directory.
+- **Tools.** Each tool appears to the model as `<plugin>__<server>__<tool>` (letters, digits, `_` and `-`, at most
+  64 characters; a name that was shortened or collides gets an 8-character hash suffix). It can never replace a
+  built-in tool. Every call goes through the normal permission prompt. What the manifest claims is clamped: a tool
+  that is not listed in `tools`, or not declared `read_only = true`, is not read-only; unlisted tools are high risk
+  and any not-read-only tool is at least medium. Descriptions are cut to 1 KiB, schemas must be object schemas of at
+  most 16 KiB (others are dropped), and results are capped at 64 KiB and shown to the model as untrusted data.
+- **Failures.** A crashed server is restarted on the next call, at most 3 times within 5 minutes; after that it is
+  `failed` for the rest of the session: its tools answer with a clear error, and one notice is printed (stderr in
+  `run`, the status line in the TUI). Per-call timeouts stop and restart the server. Cancelling a turn abandons the
+  call without restarting it.
+- **Logs.** The server's stderr goes to `<data dir>/plugins/<plugin>/logs/<server>.log` (1 MiB, 2 old files kept).
+- **Look.** `pipishrimp plugin info <name>` shows each server, its state (not started / running / failed), the log
+  path and timeout; `pipishrimp doctor` checks that each command resolves and each packaged file is present and
+  executable. Neither starts a process. `plugin enable` / `plugin disable` take effect the next time pipishrimp
+  starts; a failed server is tried again then.
+
+Example (also the test fixture): `src-tauri/crates/pipishrimp-plugins/tests/fixtures/echo-mcp/`, a plugin whose
+server is one python3 script speaking the MCP stdio protocol:
+
+```
+pipishrimp plugin install ./echo-mcp     # lists the server and says it starts a background process
+pipishrimp plugin info echo-mcp
+pipishrimp run "use the echo tool to say hi" --permission-mode allow-read-only
+```
+
 ## Trust
 
 Plugin text is added to the model's instructions, so install only plugins you trust. The permissions block is
-what the author says the plugin needs; it is shown, not sandboxed. Plugins run with your user permissions.
+what the author says the plugin needs; it is shown, **not enforced**. Plugins are not sandboxed (a project decision):
+an MCP server runs with your user permissions and can do anything you can, apart from the environment variables and
+tool-call permission prompts described above. Install only plugins you would be willing to run as a program.
 
 ## Exit codes
 

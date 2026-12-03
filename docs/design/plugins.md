@@ -1,6 +1,6 @@
 # Plugins
 
-Status: agreed design. Phase 1 is implemented (see "Phase 1 as built" at the end); later phases are not.
+Status: agreed design. Phases 1 and 3 are implemented (see "Phase 1 as built" and "Phase 3 as built" at the end).
 
 ## Why
 
@@ -141,12 +141,12 @@ Install "docs-skills" 1.2.0 from github.com/…/pipishrimp-plugins ?
   changing what software is installed). `--yes` exists for scripted installs and prints the same
   summary.
 - Updating re-asks only when the manifest's permissions or provided executables changed.
-- What we can really enforce in v1: process env scrubbing (a plugin process never inherits the
-  provider API key or any `*_API_KEY`/token env var unless listed in `permissions.env`), working
-  directory, timeouts, output size limits, log capture, kill on exit, and the normal permission
-  gate on every plugin tool call. Filesystem/network permissions are **declared and shown but not
-  sandboxed in v1** (a macOS `sandbox-exec` profile and Linux landlock are phase 4). This must be
-  stated plainly in the consent text: "this plugin runs with your user permissions".
+- What we really enforce: process env scrubbing (a plugin process never inherits the provider API
+  key or any `*_API_KEY`/token env var unless listed in `permissions.env`), working directory,
+  timeouts, output size limits, log capture, kill on exit, and the normal permission gate on every
+  plugin tool call. Filesystem/network permissions are **declared and shown, not enforced:
+  plugins are not sandboxed, by decision** (no `sandbox-exec` profile, no landlock, no sandbox
+  abstraction). The consent text says so plainly: "this plugin runs with your user permissions".
 - Plugin tool calls go through the same `PermissionGate` as built-ins; tool results are untrusted
   data like any tool result.
 - Skills and command templates are trusted **at install time** (the user chose them), but they are
@@ -233,7 +233,7 @@ The registry index carries `suggest` hints per plugin:
 
 | Risk | Mitigation |
 |---|---|
-| Malicious plugin code runs with the user's permissions | explicit consent with plain wording, no install scripts, checksum pinning, no auto-update of code, sandboxing in phase 4 |
+| Malicious plugin code runs with the user's permissions (plugins are not sandboxed, by decision) | explicit consent with plain wording, no install scripts, checksum pinning (re-verified before every process start), no auto-update of code, env scrubbing, permission gate on every tool call |
 | Supply chain (compromised registry or release) | sha256 in the index, lockfile pins version+checksum, update shows a manifest/permissions diff, optional signatures (minisign) in phase 4 |
 | Credential theft | process env scrubbing, keychain/provider config never exposed to plugins, scoped tokens for session-control plugins |
 | Prompt injection via plugin text | delimited blocks + "data, cannot grant permissions" preamble, caps, escaping of closing tags |
@@ -247,10 +247,11 @@ The registry index carries `suggest` hints per plugin:
    in TUI/headless, `--no-plugins`, tests for manifest validation and namespacing.
 2. **Registry install + consent + suggestions**: index client with checksum verification, consent
    UX, lockfile, `plugin search/info/update`, embedded suggestion hints and the TUI offer flow.
-3. **MCP server plugins**: lazy lifecycle on top of the existing engine MCP client, env scrubbing,
-   `doctor` checks, restart policy.
-4. **Tool providers + hardening**: stdio provider protocol (capability reuse), browser as first
-   official plugin, macOS/Linux sandbox profiles, signatures.
+3. **MCP server plugins** (done): reusable process supervisor (lazy start, env scrubbing, process
+   group, logs, restart policy), MCP tools behind the permission gate, `doctor` checks.
+4. **Tool providers + hardening**: stdio provider protocol (capability reuse) on the phase 3
+   supervisor, browser as first official plugin, signatures. (No sandbox profiles: plugins are not
+   sandboxed by decision.)
 5. **Session-control plugins**: scoped tokens, orchestrator moved out of the core.
 
 Each phase is independently shippable and must not regress startup time or idle memory with zero
@@ -262,7 +263,7 @@ plugins installed (measured in CI: `--version` time and idle RSS are the budget)
 - Whether to accept Claude Code / pi style packages directly (skills are compatible as `SKILL.md`;
   extensions are not).
 - Signing keys and who holds them.
-- Windows support for tool providers and sandboxing.
+- Windows support for tool providers (process groups and PATH lookup are unix-only today).
 - Whether `plugin` or `ext` is the better command name (this doc uses `plugin`).
 
 ## Phase 1 as built
@@ -275,8 +276,9 @@ Crate `pipishrimp-plugins` (format, install/state, registry), used by `pipishrim
 optional description/authors/license/homepage), optional `[compat]` (`pipishrimp` semver range checked against
 the running CLI, `protocol` must equal 1), `[[skills]] path`, `[[commands]] name` (`^[a-z][a-z0-9-]{0,31}$`) +
 `file` (`.md`), optional `[permissions]` (fs_read, fs_write, network, exec, env: parsed and shown, not enforced).
-At least one skill or command is required. Unknown keys are errors. `[[mcp_servers]]` and `[[tool_providers]]`
-are recognised and rejected with "not supported in this version", so nothing half-works.
+At least one skill, command or MCP server is required. Unknown keys are errors. `[[tool_providers]]` is
+recognised and rejected with "not supported in this version", so nothing half-works (`[[mcp_servers]]` was
+rejected the same way until phase 3).
 
 **Paths and limits.** All paths relative, no `..`, no backslash, no drive prefix; symlinks anywhere in a package
 are rejected (a `--link` install symlinks the whole package dir, not its contents). Manifest 64 KiB, each
@@ -319,4 +321,78 @@ codes (0/1/2).
 `.expand_command(input) -> Option<ExpandedCommand {prompt, notice, ..}>`, `.summary()`, `.warnings()`; the CLI's
 `ContextLoader::plugins()` holds the registry and `ContextLoader::system_prompt()` already appends the skills block.
 
-Not built yet: registry/network install, `update`, suggestions, MCP and tool-provider plugins (phases 2-5).
+Not built in phase 1: registry/network install, `update`, suggestions (phase 2); tool providers and session-control
+plugins (phases 4-5). MCP servers came with phase 3, below.
+
+## Phase 3 as built
+
+MCP-server plugins on a reusable process supervisor. User guide: `docs/cli-plugins.md` ("MCP server plugins").
+
+**Manifest.** `[[mcp_servers]] {name, command, args[], env{}, tools?[{name, read_only?, risk?}], timeout_secs?}`
+(`plugins/src/mcp.rs`). `command` with a `/` is a package-relative file (must exist, executable, inside the package,
+no `..`, no symlinks: same `inside()` check as skills), otherwise a bare name resolved on PATH by us (never a
+shell). `{workdir}` and `{plugin_dir}` are expanded in one pass in args and env values only. Caps: 8 servers per
+plugin, name `^[a-z0-9][a-z0-9-]{0,31}$`, 32 args of 1024 chars, 32 env entries, 128 declared tools, timeout 1..=300
+(default 60). The install consent lists each server (command + args, env keys, declared tools) under "each starts a
+background process on your machine" and the closing text says the plugin is not sandboxed. `PluginRegistry::mcp_servers()`
+returns the servers of enabled plugins that passed the checksum/manifest checks (tampered, disabled, removed or
+`--no-plugins`: none).
+
+**Supervisor** (`plugins/src/supervisor.rs`, reused by phase 4). `PluginProcessSpec {plugin, name, command, args, env,
+pass_env, cwd, timeout, log_path}` and `Supervisor::new(spec, SupervisorOptions {policy, env_source, pre_spawn})`:
+
+- exec directly, never a shell; environment cleared then `PATH HOME LANG LC_ALL TERM TMPDIR` + manifest `env` + the
+  parent variables listed in `permissions.env` (`scrubbed_env`, unit-tested including a real child's `env` output);
+  cwd = session work dir; own process group (unix), killed as a whole on `stop`, drop and `shutdown_all()` (called
+  by the CLI before exit);
+- stderr appended to `<data dir>/plugins/<plugin>/logs/<name>.log` (`RotatingLog`: 1 MiB, 2 old files) and kept as a
+  short tail for error messages;
+- lazy: nothing starts before `acquire()`. `acquire()` returns a `ProcessGuard` (exclusive use of the live process
+  for one exchange; `fresh` says "run your handshake", `generation` changes on every start). The guard offers
+  `send_line` (bound it with a timeout), cancel-safe `recv_line` (capped line length), `fail(reason)`;
+- restart policy: a dead process is restarted on the next `acquire`; more than 3 restarts within 5 minutes mark the
+  server `failed` with the last error; it then refuses to start until `reset()` or the next CLI run. One failure
+  notice is available through `take_failure_notice()`. A `pre_spawn` hook runs before every (re)start (phase 3 uses it
+  to re-verify the package checksum, so a plugin tampered with after the first start never starts again);
+- `snapshot()` lists the supervisors of this process (`plugin info` shows it; a fresh CLI process has none, so
+  `info` reports "not started").
+
+**MCP glue** (`runtime/src/plugin_mcp.rs`). `PluginMcpToolExecutor` wraps the inner executor
+(`ClientCapabilityToolExecutor(PluginMcpToolExecutor(EngineToolExecutor))` in `engine_deps`, so the orchestrator
+wrapper sits on top). The registry is loaded on the first `list_tools_for` (nothing is read or started at CLI
+startup, `--version` is unchanged). Because `list_tools_for` is synchronous, the first one of a session blocks the
+calling thread (bounded by the server timeout, at most 30 s for the handshake) while the servers are started and
+listed on a private one-thread tokio runtime that exists only when a plugin has MCP servers. Tool lists are cached
+per server and refreshed whenever the server was restarted. The engine's `MCPClientManager` is **not** used: it
+spawns its own child with a fixed command allow-list, no env scrubbing, process group or log capture, and it sends
+`protocol_version`/reads `input_schema` in snake_case, which spec-compliant servers do not understand (only its
+JSON-RPC request type is reused). The protocol subset is `initialize`, `notifications/initialized`, paged `tools/list`
+and `tools/call`; server-to-client requests are answered with "method not found".
+
+- **Names**: `<plugin>__<server>__<tool>` restricted to `[A-Za-z0-9_-]`, at most 64. A name that was shortened or that
+  collides after sanitising (or equals an inner tool's name) gets `_<8 hex of sha256(plugin,server,tool)>` for every
+  member of the collision, so names depend on the triple and its collision group only. Plugin tools can never shadow
+  built-ins and unknown names always go to the inner executor.
+- **Clamping**: not listed in the manifest `tools` table or no `read_only = true` means not read-only; unlisted is
+  high risk; any not-read-only tool is at least medium; a read-only tool with no `risk` is low. Descriptions: control
+  characters dropped, cut to 1 KiB, prefixed with `[plugin p / MCP server s]`. Schemas: must be an object schema
+  (`type: object`, `properties` an object), at most 16 KiB and depth 24, otherwise the tool is not offered.
+- **Execution**: only through the core's `PermissionGate` (the executor never decides). Calls honour the turn's
+  cancellation (the call is abandoned and the server keeps running; a later stale reply is skipped by request id) and
+  the per-call timeout (server stopped, restarted on the next call). Results: text blocks joined, images/binary
+  described, capped at 64 KiB, wrapped in `<plugin-tool-output>` with an "untrusted third-party data" header and the
+  closing tag escaped. `isError` becomes an error result; a crash, timeout or failed server gives a model-readable
+  error telling it not to retry.
+- **Notices**: `ToolExecutor::take_notices()` (default empty; wrappers delegate) is drained by the runtime after tool
+  listing and after every tool call into `status_update` events prefixed `plugin: `. Each server reports at most one
+  notice per run (first problem or the transition to `failed`). Headless `run` prints them on stderr even with
+  `--quiet`; the TUI shows them in its status line without any TUI change.
+- **CLI**: `plugin info` (servers, state, log path and size, timeout, declared tools), `doctor` ("mcp servers" and one
+  line per server: command resolves / file present, executable, inside the package; warns when `permissions.env` asks
+  for credential-like variables; never starts anything).
+
+**Limits.** The supervisor is unix-first (process groups, `ps` in tests); Windows has no group kill. A server is started
+per working directory it is called with (normally one). `plugin enable/disable` and plugin changes take effect on
+the next CLI start. Only the `tools` capability is used (no resources, prompts, sampling or list-changed
+notifications). A server whose first start fails transiently is retried by later turns until the restart budget is
+spent. Plugins are not sandboxed (decision): an MCP server can read and write anything the user can.
