@@ -6,10 +6,12 @@
 
 pub mod llm;
 pub mod provider;
+pub mod serve;
 pub mod store;
 pub mod tools;
 
 pub use llm::EngineLlmClient;
 pub use provider::{ProviderConfig, ProviderStyle, SharedProvider};
+pub use serve::{engine_deps, serve_engine, serve_with_deps};
 pub use store::SqliteSessionStore;
 pub use tools::EngineToolExecutor;
