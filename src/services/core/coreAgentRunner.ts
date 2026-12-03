@@ -46,6 +46,8 @@ import type {
   PermissionDecision,
   PermissionMode,
   ProviderConfig,
+  ToolGateParams,
+  ToolGateResult,
   TurnSendParams,
 } from './protocol';
 import {
@@ -103,13 +105,17 @@ async function defaultDeps(): Promise<CoreAgentRunnerDeps> {
 export function coreIneligibleReason(input: HeadlessAgentRunnerInput): string | null {
   const source = input.toolExecutionSource;
   if (source === 'autoresearch_phase') {
+    // The core expresses AutoResearch's path rewrite (pathRewrites) and tool-lane
+    // gate (tool.gate); the check lives next to the policy.
     const reason = autoResearchCoreIneligibleReason(input);
     if (reason) return reason;
-  } else if (source && source !== 'headless_agent' && source !== 'workflow_agent') {
-    return `toolExecutionSource=${source}`;
+  } else {
+    if (source && source !== 'headless_agent' && source !== 'workflow_agent') {
+      return `toolExecutionSource=${source}`;
+    }
+    if (input.rewriteToolArguments) return 'rewriteToolArguments';
+    if (input.allowToolExecution) return 'allowToolExecution';
   }
-  if (input.rewriteToolArguments) return 'rewriteToolArguments';
-  if (input.allowToolExecution) return 'allowToolExecution';
   if (input.resolveWorkDir && !input.workDir) return 'resolveWorkDir';
   if (input.pipiOutputDir) return 'pipiOutputDir';
   if (input.completionWorkDir && input.completionWorkDir !== input.workDir) {
@@ -230,10 +236,63 @@ export async function runHeadlessAgentTurnViaCore(
   let toolBudgetSummary = createToolBudgetSummary(maxToolRounds);
   const toolSummaries: string[] = [];
   const toolMeta = new Map<string, { name: string; startedAt: number }>();
+  // Legacy order is rewrite -> onToolCall -> gate. Over the core the `tool_call`
+  // event and the `tool.gate` request travel separately, so whichever arrives
+  // first runs the (memoized) hook and the gate waits for it.
+  const toolCallHooks = new Map<string, Promise<void>>();
+  const useGate = Boolean(input.allowToolExecution || input.rewriteToolArguments);
   let ledger: CompletionLedger | undefined;
 
   const client = await deps.getClient();
   await client.start();
+
+  /** Legacy `rewriteToolArguments` over a JSON arguments string; unchanged when not an object. */
+  function legacyRewrite(name: string, argumentsText: string): { text: string; object?: Record<string, unknown> } {
+    if (!input.rewriteToolArguments) return { text: argumentsText };
+    try {
+      const parsed = JSON.parse(argumentsText || '{}') as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { text: argumentsText };
+      const next = input.rewriteToolArguments(parsed as Record<string, unknown>, name);
+      return { text: JSON.stringify(next), object: next };
+    } catch {
+      return { text: argumentsText };
+    }
+  }
+
+  function runToolCallHook(id: string, name: string, argumentsText: string): Promise<void> {
+    let p = toolCallHooks.get(id);
+    if (!p) {
+      p = Promise.resolve(
+        input.onToolCall?.({ id, name, arguments: legacyRewrite(name, argumentsText).text }),
+      );
+      toolCallHooks.set(id, p);
+    }
+    return p;
+  }
+
+  const allowedToolSet = input.allowedTools?.length ? new Set(input.allowedTools) : undefined;
+
+  /** `tool.gate`: the legacy `executeToolBatch` gate, reproduced call for call. */
+  async function answerToolGate(p: ToolGateParams): Promise<ToolGateResult> {
+    const received = typeof p.arguments === 'string' ? p.arguments : JSON.stringify(p.arguments ?? {});
+    await runToolCallHook(p.toolCallId, p.tool, received);
+    const rewritten = legacyRewrite(p.tool, received);
+    const gate = input.allowToolExecution?.({ id: p.toolCallId, name: p.tool, arguments: rewritten.text });
+    if (gate && !gate.allowed) {
+      return { allow: false, reason: gate.reason || `Tool "${p.tool}" is blocked.` };
+    }
+    if (allowedToolSet && !allowedToolSet.has(p.tool)) {
+      const list = [...allowedToolSet].join(', ');
+      return {
+        allow: false,
+        reason: `Tool "${p.tool}" is disabled for this AutoResearch run. Allowed tools: ${list}`,
+        cause: `Allowed tools: ${list}`,
+      };
+    }
+    // Only replace the arguments when the legacy function changed them further.
+    if (rewritten.object && rewritten.text !== received) return { allow: true, arguments: rewritten.object };
+    return { allow: true };
+  }
 
   function checkAbort(): void {
     if (turnAbort.signal.aborted) throw abortError();
@@ -321,11 +380,7 @@ export async function runHeadlessAgentTurnViaCore(
             break;
           case 'tool_call':
             toolMeta.set(e.tool.id, { name: e.tool.name, startedAt: deps.now() });
-            await input.onToolCall?.({
-              id: e.tool.id,
-              name: e.tool.name,
-              arguments: e.tool.arguments,
-            });
+            await runToolCallHook(e.tool.id, e.tool.name, e.tool.arguments);
             break;
           case 'tool_result': {
             const meta = toolMeta.get(e.id);
@@ -413,6 +468,8 @@ export async function runHeadlessAgentTurnViaCore(
       systemPrompt,
       maxToolRounds,
       ...(allowedTools !== undefined ? { allowedTools } : {}),
+      ...(input.pathRewrites?.length ? { pathRewrites: input.pathRewrites } : {}),
+      ...(useGate ? { toolGate: true } : {}),
       ...(cfg?.model ? { model: cfg.model } : {}),
       ...(cfg ? { provider: agentConfigToProvider(cfg) } : {}),
       ...(typeof input.executionMode === 'string'
@@ -508,6 +565,7 @@ export async function runHeadlessAgentTurnViaCore(
   });
 
   let coreSessionId: string | null = null;
+  let unregisterGate: (() => void) | null = null;
   try {
     checkAbort();
     if (!input.agentConfig) {
@@ -523,6 +581,7 @@ export async function runHeadlessAgentTurnViaCore(
       ...(input.agentConfig?.model ? { model: input.agentConfig.model } : {}),
     });
     coreSessionId = created.sessionId;
+    if (useGate) unregisterGate = client.registerToolGate(coreSessionId, answerToolGate);
 
     const text = buildTurnText(input.initialMessages);
     const params: TurnSendParams = {
@@ -583,6 +642,7 @@ export async function runHeadlessAgentTurnViaCore(
     if (err instanceof Error && !(err.name === 'CoreRpcError')) throw err;
     throw new Error(mapCoreError(err));
   } finally {
+    unregisterGate?.();
     if (input.signal && onInputAbort) input.signal.removeEventListener('abort', onInputAbort);
     turnAbort.abort();
   }

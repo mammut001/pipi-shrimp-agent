@@ -349,6 +349,22 @@ describe('createAutoResearchSendMessage', () => {
       command: 'python3 run_experiment.py',
       cwd: '/tmp/research/runs/run-1/iter-002-2026-05-11T00-00-00Z/code',
     });
+
+    // The declarative twin the CLI core applies, next to the lane gate and the
+    // full tool catalog: this is the shape that routes through the core.
+    const input = mockRunHeadlessAgentTurn.mock.calls[0]?.[0];
+    expect(input.pathRewrites).toEqual([{
+      from: '/tmp/harness-smoke',
+      to: '/tmp/research/runs/run-1/iter-002-2026-05-11T00-00-00Z/code',
+      except: [
+        '/tmp/harness-smoke/runs',
+        '/tmp/research/runs/run-1/iter-002-2026-05-11T00-00-00Z',
+      ],
+    }]);
+    expect(typeof input.allowToolExecution).toBe('function');
+    expect(input.allowedTools).toContain('get_current_workspace');
+    const { coreIneligibleReason } = await import('@/services/core/coreAgentRunner');
+    expect(coreIneligibleReason(input)).toBeNull();
   });
 
   it('does not send requests when authorization would be empty', async () => {
