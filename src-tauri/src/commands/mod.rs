@@ -15,6 +15,7 @@ pub mod browser; // NEW - Browser window commands for PageAgent
 pub mod chat;
 pub mod claude_sdk; // Claude-compatible provider bridge commands
 pub mod code;
+pub mod core; // pipishrimp serve sidecar bridge commands
 pub mod compact; // Context compression system - Layer 1: Microcompact
 pub mod config;
 pub mod database_bridge; // SQLite persistence bridge commands

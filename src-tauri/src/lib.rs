@@ -11,6 +11,7 @@
  * The actual binary entry point is in main.rs which calls run().
  */
 mod commands;
+pub mod core_bridge;
 pub mod event_sink;
 
 pub use pipishrimp_engine::{
@@ -62,6 +63,7 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            app.manage(core_bridge::CoreBridge::new(Arc::new(commands::core::TauriEmitter(app.handle().clone()))));
             // Initialize database — start in degraded mode if it fails instead of
             // panicking. The frontend can query startup health and surface diagnostics.
             let db_health = match init_database_with_error() {
@@ -396,11 +398,26 @@ pub fn run() {
             commands::mcp::mcp_update_server,
             commands::mcp::mcp_remove_server,
             commands::mcp::mcp_get_preset_templates,
+            // pipishrimp core sidecar
+            commands::core::core_start,
+            commands::core::core_request,
+            commands::core::core_stop,
             // Startup health
             get_startup_health,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // Never leave the core sidecar behind when the app quits.
+            if let tauri::RunEvent::Exit = event {
+                if let Some(bridge) = app.try_state::<core_bridge::CoreBridge>() {
+                    let bridge = bridge.inner().clone();
+                    tauri::async_runtime::block_on(async move {
+                        let _ = bridge.stop().await;
+                    });
+                }
+            }
+        });
 
     // Clean up all PTY sessions on app exit
     commands::terminal::close_all_terminals();

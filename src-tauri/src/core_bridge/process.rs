@@ -1,0 +1,62 @@
+//! Locating and spawning the `pipishrimp serve` child process.
+
+use std::path::{Path, PathBuf};
+use tokio::process::Command;
+
+pub const BIN_NAME: &str = if cfg!(windows) { "pipishrimp.exe" } else { "pipishrimp" };
+
+/// A usable binary must exist and be non-empty (debug builds ship a 0-byte
+/// placeholder sidecar so `tauri-build` is satisfied; see build.rs).
+fn usable(p: &Path) -> bool {
+    std::fs::metadata(p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+}
+
+/// Resolution order: `PIPISHRIMP_BIN`, bundled sidecar next to the app
+/// executable, then `<repo>/src-tauri/target/{debug,release}/pipishrimp`.
+pub fn resolve_binary() -> Result<PathBuf, String> {
+    let mut tried = Vec::new();
+    if let Some(p) = std::env::var_os("PIPISHRIMP_BIN").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(p);
+        if usable(&p) {
+            return Ok(p);
+        }
+        tried.push(format!("PIPISHRIMP_BIN={}", p.display()));
+    }
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        // Tauri places externalBin next to the main executable, without the triple suffix.
+        let p = dir.join(BIN_NAME);
+        if usable(&p) {
+            return Ok(p);
+        }
+        tried.push(p.display().to_string());
+    }
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    let profiles: [&str; 2] = if cfg!(debug_assertions) { ["debug", "release"] } else { ["release", "debug"] };
+    for profile in profiles {
+        let p = target.join(profile).join(BIN_NAME);
+        if usable(&p) {
+            return Ok(p);
+        }
+        tried.push(p.display().to_string());
+    }
+    Err(format!(
+        "pipishrimp binary not found (tried: {}). Run `cargo build -p pipishrimp-cli` in src-tauri or set PIPISHRIMP_BIN.",
+        tried.join(", ")
+    ))
+}
+
+/// `pipishrimp serve` command (stdio is configured by the bridge).
+pub fn serve_command() -> Result<Command, String> {
+    let bin = resolve_binary()?;
+    let mut cmd = Command::new(bin);
+    cmd.arg("serve");
+    Ok(cmd)
+}
+
+/// Piped stdio; the child is killed if its handle drops.
+pub(crate) fn configure(cmd: &mut Command) {
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+}

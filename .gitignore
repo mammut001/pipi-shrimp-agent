@@ -103,3 +103,6 @@ docs/architecture/refactor-plan.md
 
 # Local AI tooling cache
 .commandcode/
+
+# CLI sidecar binaries (built by tools/build-cli-sidecar.sh)
+src-tauri/binaries/
