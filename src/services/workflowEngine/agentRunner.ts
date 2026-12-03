@@ -17,6 +17,7 @@ import type {
   WorkflowTranscriptManager,
 } from './transcript';
 import { runHeadlessAgentTurn } from '@/services/headless/agentRunner';
+import { shouldUseCliCore } from '@/services/core/cliCoreSeam';
 import {
   buildWorkflowCompletionContract,
   normalizeAcceptanceCommands,
@@ -331,6 +332,12 @@ async function invokeWithStreaming(
       (error instanceof DOMException && error.name === 'AbortError') ||
       (error instanceof Error && error.message.includes('timed out'))
     ) {
+      throw error;
+    }
+    // With the CLI core active every agent run already went through the core;
+    // a core/transport failure must surface, not silently re-run the agent via
+    // the legacy direct-invoke path.
+    if (shouldUseCliCore()) {
       throw error;
     }
 

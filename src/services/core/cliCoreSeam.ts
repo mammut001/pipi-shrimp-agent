@@ -85,7 +85,7 @@ export function readActiveProviderConfig(): ProviderConfig | null {
   };
 }
 
-async function requestPermissionViaModal(req: CorePermissionRequest): Promise<PermissionDecision> {
+export async function requestPermissionViaModal(req: CorePermissionRequest): Promise<PermissionDecision> {
   let commandPreview: string | null = null;
   try {
     const parsed = JSON.parse(req.tool.arguments) as Record<string, unknown>;

@@ -94,13 +94,33 @@ export interface SessionListResult {
   sessions: SessionSummary[];
 }
 
-export interface TurnSendParams {
+export interface AcceptanceCommandSpec {
+  command: string;
+  timeoutMs?: number;
+}
+
+/** Optional per-turn overrides shared by turn.send and run.start (core-protocol.md). */
+export interface TurnOverrides {
+  /** Replaces the core's default system prompt for this turn. */
+  systemPrompt?: string;
+  /** Absent = all tools, [] = no tools. */
+  allowedTools?: string[];
+  maxToolRounds?: number;
+  /** Attach a contract requiring a valid [[DELIVERY]] block even without commands. */
+  requireDeliveryReport?: boolean;
+  acceptanceCommands?: AcceptanceCommandSpec[];
+  /** Provider for this turn only (agent-specific key / endpoint). */
+  provider?: ProviderConfig;
+}
+
+export interface TurnSendParams extends TurnOverrides {
   sessionId: string;
   text: string;
   model?: string;
   executionMode?: string;
   permissionMode?: PermissionMode;
   acceptCommands?: string[];
+  maxRepairTurns?: number;
 }
 export interface TurnSendResult {
   turnId: string;
@@ -127,7 +147,7 @@ export interface ConfigGetResult {
   value: unknown;
 }
 
-export interface RunStartParams {
+export interface RunStartParams extends TurnOverrides {
   text: string;
   title?: string;
   projectFolder?: string;

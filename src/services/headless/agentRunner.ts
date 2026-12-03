@@ -30,6 +30,11 @@ import {
   type CompletionRecord,
 } from '@/services/completion';
 import { CompletionRejectedError } from '@/services/completion/errors';
+import { buildAllowedToolsSystemPrompt, previewToolResult } from './toolLane';
+import {
+  runHeadlessAgentTurnViaCore,
+  shouldRunHeadlessViaCore,
+} from '@/services/core/coreAgentRunner';
 
 type HeadlessMessage = {
   role: 'user' | 'assistant';
@@ -115,37 +120,6 @@ export interface HeadlessAgentRunnerResult {
   tokenUsage?: TokenUsage;
   toolBudgetSummary: ToolBudgetSummary;
   completion?: CompletionRecord;
-}
-
-function buildAllowedToolsSystemPrompt(basePrompt: string, allowedTools: string[]): string {
-  const allowedSet = new Set(allowedTools);
-  const hardRules = [
-    '## Tool Lane Constraints',
-    `- HARD RULE: you may call only these tools in this run: ${allowedTools.join(', ')}.`,
-  ];
-
-  if (!allowedSet.has('list_files')) {
-    if (allowedSet.has('execute_command')) {
-      hardRules.push('- HARD RULE: do not call list_files. It is disabled in this lane. Use execute_command with `ls -la` or `ls -la <path>` instead.');
-    } else if (allowedSet.has('ssh_exec')) {
-      hardRules.push('- HARD RULE: do not call list_files. It is disabled in this lane. Use ssh_exec with `ls -la` or `ls -la <path>` instead.');
-    } else {
-      hardRules.push('- HARD RULE: do not call list_files. It is disabled in this lane.');
-    }
-  }
-
-  return `${basePrompt}\n\n${hardRules.join('\n')}`;
-}
-
-function previewToolResult(content: string): string {
-  const normalized = content.trim();
-  if (!normalized) {
-    return '(empty result)';
-  }
-
-  return normalized.length > 200
-    ? `${normalized.slice(0, 200)}…`
-    : normalized;
 }
 
 function toolResultContent(toolName: string, content: string, errorMessage?: string): string {
@@ -397,7 +371,22 @@ async function getNextEngineEvent<T>(
   }
 }
 
+/**
+ * Run one headless agent turn. Inside the Tauri desktop app (CLI core on) the
+ * run is executed by the Rust core via `CoreAgentRunner`; otherwise, and for
+ * runs that need legacy-only hooks (autoresearch path rewrites, lazy workdir
+ * resolution, browser tools, ...), the in-webview loop below is used.
+ */
 export async function runHeadlessAgentTurn(
+  input: HeadlessAgentRunnerInput,
+): Promise<HeadlessAgentRunnerResult> {
+  if (shouldRunHeadlessViaCore(input)) {
+    return runHeadlessAgentTurnViaCore(input);
+  }
+  return runHeadlessAgentTurnLegacy(input);
+}
+
+export async function runHeadlessAgentTurnLegacy(
   input: HeadlessAgentRunnerInput,
 ): Promise<HeadlessAgentRunnerResult> {
   const executor = new StreamingToolExecutor({ timeoutMs: input.timeoutMs ?? 300_000 });

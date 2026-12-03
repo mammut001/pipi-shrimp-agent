@@ -62,7 +62,7 @@ function fingerprint(p: ProviderConfig): string {
   return [p.id, p.style, p.baseUrl ?? '', p.model ?? '', p.apiKey ?? ''].join('\u0000');
 }
 
-async function ensureProvider(deps: CoreChatDeps): Promise<void> {
+export async function ensureProvider(deps: CoreChatDeps): Promise<void> {
   const provider = deps.getProvider();
   if (!provider) return;
   const fp = fingerprint(provider);

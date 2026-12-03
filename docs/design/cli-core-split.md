@@ -218,3 +218,7 @@ workspace 根在 `src-tauri/Cargo.toml`(保持 `src-tauri/target` 不变,不影�
 | `pipishrimp-engine` | 从 `src-tauri/src` 抽出的、与 Tauri 无关的基础设施:providers、database、mcp、tools、claude 流式、models、pricing 等;Tauri app 通过 re-export 使用 |
 | `pipishrimp-core` | agent 运行时:会话循环(对应 `queryLoop`/`SessionRuntime`)、工具调度、权限、completion、协议服务端 |
 | `pipishrimp-cli` | 二进制 `pipishrimp`:`run` / `serve` / TUI(ratatui) |
+
+### 阶段 5 进展:agent 执行走 core
+
+`runHeadlessAgentTurn`(`src/services/headless/agentRunner.ts`)现为分发器:Tauri 内(CLI core 开启)走 `src/services/core/coreAgentRunner.ts`(`CoreAgentRunner`,每次运行一个 core session,验收/重试预算/stall 由 core 负责),否则或遇到仅 legacy 支持的钩子(autoresearch 的 `toolExecutionSource`/`rewriteToolArguments`/`allowToolExecution`、`resolveWorkDir`、`pipiOutputDir`、tool 历史消息)回退到 `runHeadlessAgentTurnLegacy`。workflow 引擎经由该分发器,开启 core 时不再回退到直连 `send_claude_sdk_chat_streaming`。协议增量见 core-protocol.md「Per-turn overrides」。
