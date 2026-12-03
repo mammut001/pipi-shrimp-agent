@@ -13,10 +13,10 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-bin="$root/src-tauri/target/release/pipishrimp"
+bin="$root/src-tauri/target/cli-release/pipishrimp"
 identifier="com.pipishrimp.cli"
 
-(cd "$root/src-tauri" && cargo build --release -p pipishrimp-cli)
+(cd "$root/src-tauri" && cargo build --profile cli-release -p pipishrimp-cli)
 
 if [ "$(uname)" = "Darwin" ]; then
   identity="${PIPISHRIMP_SIGN_IDENTITY:-}"

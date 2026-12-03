@@ -25,6 +25,7 @@ macro_rules! engine_log {
     };
 }
 
+#[cfg(feature = "browser")]
 pub mod browser;
 pub mod claude;
 pub mod code_exec;

@@ -13,11 +13,11 @@ case "$TRIPLE" in *windows*) EXT=".exe" ;; esac
 
 cd "$TAURI"
 if [ "$TRIPLE" = "$(rustc -vV | sed -n 's/^host: //p')" ]; then
-  cargo build --release -p pipishrimp-cli
-  SRC="target/release/pipishrimp$EXT"
+  cargo build --profile cli-release -p pipishrimp-cli
+  SRC="target/cli-release/pipishrimp$EXT"
 else
-  cargo build --release -p pipishrimp-cli --target "$TRIPLE"
-  SRC="target/$TRIPLE/release/pipishrimp$EXT"
+  cargo build --profile cli-release -p pipishrimp-cli --target "$TRIPLE"
+  SRC="target/$TRIPLE/cli-release/pipishrimp$EXT"
 fi
 
 mkdir -p binaries
