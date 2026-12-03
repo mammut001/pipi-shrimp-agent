@@ -18,8 +18,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned so a new Rust release cannot turn CI red by adding lints; bump deliberately together
+      # with a local `rustup update` and a clean `cargo clippy` run.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.96.0
           components: rustfmt, clippy
       - name: System libraries (keyring needs libdbus on Linux)
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config

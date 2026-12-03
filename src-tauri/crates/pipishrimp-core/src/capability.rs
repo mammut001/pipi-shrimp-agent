@@ -453,10 +453,10 @@ impl ToolExecutor for ClientCapabilityToolExecutor {
     fn list_tools(&self) -> Vec<ToolSpec> {
         let mut tools = self.inner.list_tools();
         if let Some(link) = self.live_link() {
-            for cap in [capability::BROWSER] {
-                if link.has(cap) {
-                    tools.extend(specs_for(cap));
-                }
+            // Only the browser capability provides tools today; add more here as they appear.
+            let cap = capability::BROWSER;
+            if link.has(cap) {
+                tools.extend(specs_for(cap));
             }
         }
         tools
