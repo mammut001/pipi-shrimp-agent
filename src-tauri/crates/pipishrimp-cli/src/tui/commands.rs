@@ -76,22 +76,88 @@ struct Def {
 }
 
 const BUILTIN_DEFS: &[Def] = &[
-    Def { name: "help", aliases: &["?"], hint: None, required: false, desc: "show keys and commands", arg: ArgDef::None },
-    Def { name: "sessions", aliases: &[], hint: None, required: false, desc: "list saved sessions", arg: ArgDef::None },
-    Def { name: "resume", aliases: &[], hint: Some("<id>"), required: true, desc: "resume a saved session", arg: ArgDef::Sessions },
-    Def { name: "new", aliases: &[], hint: None, required: false, desc: "start a fresh session", arg: ArgDef::None },
-    Def { name: "provider", aliases: &[], hint: None, required: false, desc: "change provider / API key", arg: ArgDef::None },
-    Def { name: "model", aliases: &[], hint: Some("[id]"), required: false, desc: "show or switch the model", arg: ArgDef::Models },
-    Def { name: "context", aliases: &[], hint: None, required: false, desc: "list loaded AGENTS.md / CLAUDE.md files", arg: ArgDef::None },
-    Def { name: "compact", aliases: &[], hint: Some("[focus]"), required: false, desc: "summarise older context now", arg: ArgDef::Free },
-    Def { name: "retry", aliases: &[], hint: None, required: false, desc: "reconnect with the saved provider / key", arg: ArgDef::None },
+    Def {
+        name: "help",
+        aliases: &["?"],
+        hint: None,
+        required: false,
+        desc: "show keys and commands",
+        arg: ArgDef::None,
+    },
+    Def {
+        name: "sessions",
+        aliases: &[],
+        hint: None,
+        required: false,
+        desc: "list saved sessions",
+        arg: ArgDef::None,
+    },
+    Def {
+        name: "resume",
+        aliases: &[],
+        hint: Some("<id>"),
+        required: true,
+        desc: "resume a saved session",
+        arg: ArgDef::Sessions,
+    },
+    Def {
+        name: "new",
+        aliases: &[],
+        hint: None,
+        required: false,
+        desc: "start a fresh session",
+        arg: ArgDef::None,
+    },
+    Def {
+        name: "provider",
+        aliases: &[],
+        hint: None,
+        required: false,
+        desc: "change provider / API key",
+        arg: ArgDef::None,
+    },
+    Def {
+        name: "model",
+        aliases: &[],
+        hint: Some("[id]"),
+        required: false,
+        desc: "show or switch the model",
+        arg: ArgDef::Models,
+    },
+    Def {
+        name: "context",
+        aliases: &[],
+        hint: None,
+        required: false,
+        desc: "list loaded AGENTS.md / CLAUDE.md files",
+        arg: ArgDef::None,
+    },
+    Def {
+        name: "compact",
+        aliases: &[],
+        hint: Some("[focus]"),
+        required: false,
+        desc: "summarise older context now",
+        arg: ArgDef::Free,
+    },
+    Def {
+        name: "retry",
+        aliases: &[],
+        hint: None,
+        required: false,
+        desc: "reconnect with the saved provider / key",
+        arg: ArgDef::None,
+    },
     Def {
         name: "orchestrate",
         aliases: &["orchestrator"],
         hint: Some("[on|off]"),
         required: false,
         desc: "delegate work to parallel worker agents",
-        arg: ArgDef::Fixed(&[("on", "enable orchestrator mode"), ("off", "disable orchestrator mode")]),
+        arg: ArgDef::Fixed(&[
+            ("on", "enable orchestrator mode"),
+            ("off", "disable orchestrator mode"),
+        ]),
     },
     Def {
         name: "agents",
@@ -101,12 +167,22 @@ const BUILTIN_DEFS: &[Def] = &[
         desc: "show/hide the agents panel, or list workers",
         arg: ArgDef::Fixed(&[("list", "print the workers")]),
     },
-    Def { name: "quit", aliases: &["exit"], hint: None, required: false, desc: "leave the TUI", arg: ArgDef::None },
+    Def {
+        name: "quit",
+        aliases: &["exit"],
+        hint: None,
+        required: false,
+        desc: "leave the TUI",
+        arg: ArgDef::None,
+    },
 ];
 
 /// Canonical built-in name for a typed word (name or alias), used by `parse_command`.
 pub fn canonical_builtin(word: &str) -> Option<&'static str> {
-    BUILTIN_DEFS.iter().find(|d| d.name == word || d.aliases.contains(&word)).map(|d| d.name)
+    BUILTIN_DEFS
+        .iter()
+        .find(|d| d.name == word || d.aliases.contains(&word))
+        .map(|d| d.name)
 }
 
 fn builtin_entries() -> Vec<CommandEntry> {
@@ -124,9 +200,11 @@ fn builtin_entries() -> Vec<CommandEntry> {
                 ArgDef::Free => ArgKind::Free,
                 ArgDef::Models => ArgKind::Models,
                 ArgDef::Sessions => ArgKind::Sessions,
-                ArgDef::Fixed(v) => {
-                    ArgKind::Fixed(v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect())
-                }
+                ArgDef::Fixed(v) => ArgKind::Fixed(
+                    v.iter()
+                        .map(|(a, b)| (a.to_string(), b.to_string()))
+                        .collect(),
+                ),
             },
         })
         .collect()
@@ -145,7 +223,9 @@ impl Default for CommandCatalog {
 
 impl CommandCatalog {
     pub fn builtin() -> Self {
-        CommandCatalog { entries: builtin_entries() }
+        CommandCatalog {
+            entries: builtin_entries(),
+        }
     }
 
     pub fn entries(&self) -> &[CommandEntry] {
@@ -158,12 +238,18 @@ impl CommandCatalog {
     pub fn extend(&mut self, extra: impl IntoIterator<Item = CommandEntry>) {
         for mut e in extra {
             e.name = e.name.trim_start_matches('/').to_string();
-            if e.name.is_empty() || e.name.contains(char::is_whitespace) || self.resolve(&e.name).is_some() {
+            if e.name.is_empty()
+                || e.name.contains(char::is_whitespace)
+                || self.resolve(&e.name).is_some()
+            {
                 continue;
             }
             e.aliases.retain(|a| {
                 let a = a.trim_start_matches('/');
-                !a.is_empty() && !a.contains(char::is_whitespace) && self.resolve(a).is_none() && a != e.name
+                !a.is_empty()
+                    && !a.contains(char::is_whitespace)
+                    && self.resolve(a).is_none()
+                    && a != e.name
             });
             self.entries.push(e);
         }
@@ -171,7 +257,9 @@ impl CommandCatalog {
 
     /// Exact name or alias.
     pub fn resolve(&self, word: &str) -> Option<&CommandEntry> {
-        self.entries.iter().find(|e| e.name == word || e.aliases.iter().any(|a| a == word))
+        self.entries
+            .iter()
+            .find(|e| e.name == word || e.aliases.iter().any(|a| a == word))
     }
 
     /// Entries matching `query` (the text after `/`): prefix matches first, then
@@ -183,11 +271,23 @@ impl CommandCatalog {
         for (i, e) in self.entries.iter().enumerate() {
             let name = e.name.to_lowercase();
             if name.starts_with(&q) {
-                prefix.push(Match { index: i, positions: (0..q.chars().count()).collect(), prefix: true });
+                prefix.push(Match {
+                    index: i,
+                    positions: (0..q.chars().count()).collect(),
+                    prefix: true,
+                });
             } else if e.aliases.iter().any(|a| a.to_lowercase().starts_with(&q)) {
-                prefix.push(Match { index: i, positions: vec![], prefix: true });
+                prefix.push(Match {
+                    index: i,
+                    positions: vec![],
+                    prefix: true,
+                });
             } else if let Some(p) = subsequence(&name, &q) {
-                fuzzy.push(Match { index: i, positions: p, prefix: false });
+                fuzzy.push(Match {
+                    index: i,
+                    positions: p,
+                    prefix: false,
+                });
             }
         }
         prefix.extend(fuzzy);
@@ -207,7 +307,10 @@ impl CommandCatalog {
         self.entries
             .iter()
             .filter_map(|e| {
-                let d = std::iter::once(&e.name).chain(e.aliases.iter()).map(|n| edit_distance(&w, &n.to_lowercase())).min()?;
+                let d = std::iter::once(&e.name)
+                    .chain(e.aliases.iter())
+                    .map(|n| edit_distance(&w, &n.to_lowercase()))
+                    .min()?;
                 (d <= limit).then_some((d, e))
             })
             .min_by_key(|(d, _)| *d)
@@ -224,7 +327,12 @@ impl CommandCatalog {
             }
             s
         };
-        let w = self.entries.iter().map(|e| head(e).chars().count()).max().unwrap_or(0);
+        let w = self
+            .entries
+            .iter()
+            .map(|e| head(e).chars().count())
+            .max()
+            .unwrap_or(0);
         let mut out = String::new();
         for e in &self.entries {
             let h = head(e);
@@ -236,7 +344,14 @@ impl CommandCatalog {
             let alias = if e.aliases.is_empty() {
                 String::new()
             } else {
-                format!("  (also {})", e.aliases.iter().map(|a| format!("/{a}")).collect::<Vec<_>>().join(" "))
+                format!(
+                    "  (also {})",
+                    e.aliases
+                        .iter()
+                        .map(|a| format!("/{a}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
             };
             out.push_str(&format!("  {h}{pad}  {}{alias}{plugin}\n", e.description));
         }
@@ -246,10 +361,19 @@ impl CommandCatalog {
 
     /// Message for a command the parser rejected.
     pub fn unknown_message(&self, text: &str) -> String {
-        let word = text.trim().trim_start_matches('/').split_whitespace().next().unwrap_or("");
+        let word = text
+            .trim()
+            .trim_start_matches('/')
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
         if let Some(e) = self.resolve(word) {
             // Known command, bad or missing argument.
-            let hint = e.argument_hint.as_deref().map(|h| format!(" {h}")).unwrap_or_default();
+            let hint = e
+                .argument_hint
+                .as_deref()
+                .map(|h| format!(" {h}"))
+                .unwrap_or_default();
             return format!("usage: /{}{hint}  ({})", e.name, e.description);
         }
         match self.suggest(word) {
@@ -349,7 +473,11 @@ pub fn arg_candidates(entry: &CommandEntry, data: &ArgData) -> Vec<(String, Stri
         ArgKind::Fixed(v) => v.clone(),
         ArgKind::Sessions => data.sessions.clone(),
         ArgKind::Models => {
-            let base = if data.models.is_empty() { &data.model_fallback } else { &data.models };
+            let base = if data.models.is_empty() {
+                &data.model_fallback
+            } else {
+                &data.models
+            };
             let mut out: Vec<(String, String)> = Vec::new();
             if let Some(cur) = &data.current_model {
                 out.push((cur.clone(), "current".into()));
@@ -366,10 +494,18 @@ pub fn arg_candidates(entry: &CommandEntry, data: &ArgData) -> Vec<(String, Stri
 
 /// Longest common prefix (by chars, case-sensitive).
 pub fn common_prefix(items: &[&str]) -> String {
-    let Some(first) = items.first() else { return String::new() };
+    let Some(first) = items.first() else {
+        return String::new();
+    };
     let mut n = first.chars().count();
     for s in &items[1..] {
-        n = n.min(first.chars().zip(s.chars()).take_while(|(a, b)| a == b).count());
+        n = n.min(
+            first
+                .chars()
+                .zip(s.chars())
+                .take_while(|(a, b)| a == b)
+                .count(),
+        );
     }
     first.chars().take(n).collect()
 }
@@ -407,9 +543,16 @@ mod tests {
         let cat = CommandCatalog::builtin();
         for e in cat.entries() {
             for w in std::iter::once(&e.name).chain(e.aliases.iter()) {
-                let text = if e.arg_required { format!("/{w} x") } else { format!("/{w}") };
+                let text = if e.arg_required {
+                    format!("/{w} x")
+                } else {
+                    format!("/{w}")
+                };
                 let c = parse_command(&text).unwrap_or_else(|| panic!("{text} not parsed"));
-                assert!(!matches!(c, Command::Unknown(_)), "{text} parsed as unknown");
+                assert!(
+                    !matches!(c, Command::Unknown(_)),
+                    "{text} parsed as unknown"
+                );
             }
         }
     }
@@ -418,8 +561,21 @@ mod tests {
     fn every_parseable_builtin_is_in_the_catalog() {
         let cat = CommandCatalog::builtin();
         for w in [
-            "sessions", "resume", "new", "provider", "retry", "model", "context", "orchestrate", "orchestrator",
-            "agents", "compact", "help", "?", "quit", "exit",
+            "sessions",
+            "resume",
+            "new",
+            "provider",
+            "retry",
+            "model",
+            "context",
+            "orchestrate",
+            "orchestrator",
+            "agents",
+            "compact",
+            "help",
+            "?",
+            "quit",
+            "exit",
         ] {
             assert!(cat.resolve(w).is_some(), "{w} missing from catalog");
             assert!(canonical_builtin(w).is_some());
@@ -448,7 +604,10 @@ mod tests {
     fn fuzzy_ranking_prefix_before_subsequence_and_stable() {
         let cat = CommandCatalog::builtin();
         let names = |q: &str| -> Vec<String> {
-            cat.matches(q).iter().map(|m| cat.entries()[m.index].name.clone()).collect()
+            cat.matches(q)
+                .iter()
+                .map(|m| cat.entries()[m.index].name.clone())
+                .collect()
         };
         // "re": prefix resume, retry; fuzzy: provider? (p-r-o-v-i-d-e-r has r,e) , compact? no.
         let n = names("re");
@@ -473,7 +632,11 @@ mod tests {
         let cat = CommandCatalog::builtin();
         let m = &cat.matches("mo")[0];
         assert_eq!(m.positions, vec![0, 1]);
-        let m = cat.matches("mdl").into_iter().find(|m| cat.entries()[m.index].name == "model").unwrap();
+        let m = cat
+            .matches("mdl")
+            .into_iter()
+            .find(|m| cat.entries()[m.index].name == "model")
+            .unwrap();
         assert_eq!(m.positions, vec![0, 2, 4]);
         assert!(!m.prefix);
     }
@@ -500,11 +663,21 @@ mod tests {
     #[test]
     fn did_you_mean() {
         let cat = CommandCatalog::builtin();
-        assert_eq!(cat.unknown_message("/modle"), "unknown command: /modle — did you mean /model?");
-        assert_eq!(cat.unknown_message("/sesions"), "unknown command: /sesions — did you mean /sessions?");
+        assert_eq!(
+            cat.unknown_message("/modle"),
+            "unknown command: /modle — did you mean /model?"
+        );
+        assert_eq!(
+            cat.unknown_message("/sesions"),
+            "unknown command: /sesions — did you mean /sessions?"
+        );
         assert!(cat.unknown_message("/qqqqqqq").contains("try /help"));
-        assert!(cat.unknown_message("/resume").starts_with("usage: /resume <id>"));
-        assert!(cat.unknown_message("/orchestrate maybe").starts_with("usage: /orchestrate [on|off]"));
+        assert!(cat
+            .unknown_message("/resume")
+            .starts_with("usage: /resume <id>"));
+        assert!(cat
+            .unknown_message("/orchestrate maybe")
+            .starts_with("usage: /orchestrate [on|off]"));
     }
 
     #[test]
@@ -514,21 +687,42 @@ mod tests {
             models: vec!["gpt-4o".into(), "gpt-4o-mini".into(), "o3".into()],
             model_fallback: vec!["fallback-1".into()],
             current_model: Some("o3".into()),
-            sessions: vec![("s-1".into(), "first".into()), ("s-2".into(), "第二个会话".into())],
+            sessions: vec![
+                ("s-1".into(), "first".into()),
+                ("s-2".into(), "第二个会话".into()),
+            ],
         };
         let model = arg_candidates(cat.resolve("model").unwrap(), &data);
-        assert_eq!(model.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["o3", "gpt-4o", "gpt-4o-mini"]);
+        assert_eq!(
+            model.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(),
+            ["o3", "gpt-4o", "gpt-4o-mini"]
+        );
         assert_eq!(model[0].1, "current");
-        let none = ArgData { model_fallback: vec!["fallback-1".into()], ..Default::default() };
-        assert_eq!(arg_candidates(cat.resolve("model").unwrap(), &none)[0].0, "fallback-1");
+        let none = ArgData {
+            model_fallback: vec!["fallback-1".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            arg_candidates(cat.resolve("model").unwrap(), &none)[0].0,
+            "fallback-1"
+        );
         let res = arg_candidates(cat.resolve("resume").unwrap(), &data);
         assert_eq!(res[1], ("s-2".into(), "第二个会话".into()));
         let orch = arg_candidates(cat.resolve("orchestrate").unwrap(), &data);
-        assert_eq!(orch.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["on", "off"]);
-        assert_eq!(arg_candidates(cat.resolve("agents").unwrap(), &data)[0].0, "list");
+        assert_eq!(
+            orch.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(),
+            ["on", "off"]
+        );
+        assert_eq!(
+            arg_candidates(cat.resolve("agents").unwrap(), &data)[0].0,
+            "list"
+        );
         assert!(arg_candidates(cat.resolve("compact").unwrap(), &data).is_empty());
         assert_eq!(rank("4m", &model).len(), 1);
-        assert_eq!(rank("gpt", &model).iter().map(|r| r.0).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(
+            rank("gpt", &model).iter().map(|r| r.0).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
     }
 
     #[test]

@@ -48,7 +48,11 @@ impl std::fmt::Display for CapabilityError {
             Self::Disconnected => write!(f, "the client disconnected during the call"),
             Self::Timeout(d) => write!(f, "the client did not answer within {}s", d.as_secs_f32()),
             Self::Cancelled => write!(f, "cancelled"),
-            Self::Rpc(e) => write!(f, "the client reported an error ({}): {}", e.code, e.message),
+            Self::Rpc(e) => write!(
+                f,
+                "the client reported an error ({}): {}",
+                e.code, e.message
+            ),
             Self::BadResult(m) => write!(f, "the client returned an invalid result: {m}"),
         }
     }
@@ -146,12 +150,20 @@ impl ClientLink {
             request_id: request_id.clone(),
         };
         let value = self
-            .request(request_id, method::CAPABILITY_INVOKE, json!(params), ctx, timeout)
+            .request(
+                request_id,
+                method::CAPABILITY_INVOKE,
+                json!(params),
+                ctx,
+                timeout,
+            )
             .await?;
-        Ok(serde_json::from_value(value).unwrap_or_else(|e| CapabilityInvokeResult {
-            content: format!("invalid result from client: {e}"),
-            is_error: true,
-        }))
+        Ok(
+            serde_json::from_value(value).unwrap_or_else(|e| CapabilityInvokeResult {
+                content: format!("invalid result from client: {e}"),
+                is_error: true,
+            }),
+        )
     }
 
     /// Issue one `tool.gate` and wait for the answer. Every failure is an
@@ -432,11 +444,7 @@ impl ClientCapabilityToolExecutor {
     }
 
     fn live_link(&self) -> Option<Arc<ClientLink>> {
-        self.link
-            .read()
-            .unwrap()
-            .clone()
-            .filter(|l| !l.is_closed())
+        self.link.read().unwrap().clone().filter(|l| !l.is_closed())
     }
 }
 
@@ -483,10 +491,18 @@ impl ToolExecutor for ClientCapabilityToolExecutor {
                 }
             }
         };
-        Ok(match link.invoke(cap, call, arguments, ctx, self.timeout).await {
-            Ok(r) => ToolOutput { content: r.content, is_error: r.is_error },
-            Err(e) => ToolOutput::error(format!("Client capability call '{}' failed: {e}", call.name)),
-        })
+        Ok(
+            match link.invoke(cap, call, arguments, ctx, self.timeout).await {
+                Ok(r) => ToolOutput {
+                    content: r.content,
+                    is_error: r.is_error,
+                },
+                Err(e) => ToolOutput::error(format!(
+                    "Client capability call '{}' failed: {e}",
+                    call.name
+                )),
+            },
+        )
     }
 
     fn attach_client(&self, link: Option<Arc<ClientLink>>) {
@@ -505,15 +521,31 @@ mod tests {
         assert_eq!(
             names,
             [
-                "browser_navigate", "browser_get_page", "browser_click", "browser_type",
-                "browser_scroll", "browser_get_text", "browser_screenshot",
-                "browser_extract_content", "browser_press_key", "browser_wait",
+                "browser_navigate",
+                "browser_get_page",
+                "browser_click",
+                "browser_type",
+                "browser_scroll",
+                "browser_get_text",
+                "browser_screenshot",
+                "browser_extract_content",
+                "browser_press_key",
+                "browser_wait",
             ]
         );
-        let ro: Vec<_> = specs.iter().filter(|s| s.read_only).map(|s| s.name.as_str()).collect();
+        let ro: Vec<_> = specs
+            .iter()
+            .filter(|s| s.read_only)
+            .map(|s| s.name.as_str())
+            .collect();
         assert_eq!(
             ro,
-            ["browser_get_page", "browser_get_text", "browser_screenshot", "browser_extract_content"]
+            [
+                "browser_get_page",
+                "browser_get_text",
+                "browser_screenshot",
+                "browser_extract_content"
+            ]
         );
         // Nothing on a live browser is "low": reads ask under `ask` mode.
         assert!(specs.iter().all(|s| s.risk != RiskLevel::Low));

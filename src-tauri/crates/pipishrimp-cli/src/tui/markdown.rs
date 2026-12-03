@@ -46,7 +46,11 @@ fn inline_chars(chars: &[char], base: Style, out: &mut Vec<Cell>) {
                 i += 2;
             }
             '`' => {
-                if let Some(j) = chars[i + 1..].iter().position(|&x| x == '`').map(|p| p + i + 1) {
+                if let Some(j) = chars[i + 1..]
+                    .iter()
+                    .position(|&x| x == '`')
+                    .map(|p| p + i + 1)
+                {
                     let st = base.patch(inline_code_style());
                     out.extend(chars[i + 1..j].iter().map(|&x| (x, st)));
                     i = j + 1;
@@ -175,7 +179,10 @@ fn push_block(
     width: usize,
 ) {
     let pw: usize = first.chars().map(|c| c.width().unwrap_or(0)).sum();
-    for (i, l) in wrap_cells(cells, width.saturating_sub(pw).max(1)).iter().enumerate() {
+    for (i, l) in wrap_cells(cells, width.saturating_sub(pw).max(1))
+        .iter()
+        .enumerate()
+    {
         lines.push(to_line(if i == 0 { first } else { cont }, prefix_style, l));
     }
 }
@@ -197,7 +204,10 @@ fn list_item(line: &str) -> Option<(String, &str)> {
     let digits = rest.chars().take_while(char::is_ascii_digit).count();
     if (1..=9).contains(&digits) {
         let after = &rest[digits..];
-        if let Some(r) = after.strip_prefix(". ").or_else(|| after.strip_prefix(") ")) {
+        if let Some(r) = after
+            .strip_prefix(". ")
+            .or_else(|| after.strip_prefix(") "))
+        {
             return Some((format!("{pad}{}. ", &rest[..digits]), r));
         }
     }
@@ -206,7 +216,10 @@ fn list_item(line: &str) -> Option<(String, &str)> {
 
 fn is_rule(t: &str) -> bool {
     let t = t.trim();
-    t.len() >= 3 && ["-", "*", "_"].iter().any(|m| t.chars().all(|c| m.starts_with(c)))
+    t.len() >= 3
+        && ["-", "*", "_"]
+            .iter()
+            .any(|m| t.chars().all(|c| m.starts_with(c)))
 }
 
 /// Render `text` as styled lines no wider than `width` columns.
@@ -217,7 +230,8 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
     let mut in_fence = false;
     for raw in text.split('\n') {
         if in_fence {
-            if fence_marker(raw).is_some_and(|m| m.trim_end().chars().all(|c| c == '`' || c == '~')) {
+            if fence_marker(raw).is_some_and(|m| m.trim_end().chars().all(|c| c == '`' || c == '~'))
+            {
                 in_fence = false;
                 continue;
             }
@@ -247,13 +261,22 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
             let level = 1 + h.chars().take_while(|&c| c == '#').count();
             let body = h.trim_start_matches('#');
             if level <= 6 && (body.is_empty() || body.starts_with(' ')) {
-                let mut st = Style::default().add_modifier(Modifier::BOLD).fg(Color::Cyan);
+                let mut st = Style::default()
+                    .add_modifier(Modifier::BOLD)
+                    .fg(Color::Cyan);
                 if level == 1 {
                     st = st.add_modifier(Modifier::UNDERLINED);
                 }
                 push_block(&mut lines, "", "", st, inline(body.trim(), st), width);
             } else {
-                push_block(&mut lines, "", "", dim, inline(raw, Style::default()), width);
+                push_block(
+                    &mut lines,
+                    "",
+                    "",
+                    dim,
+                    inline(raw, Style::default()),
+                    width,
+                );
             }
         } else if is_rule(t) {
             lines.push(Line::from(Span::styled("─".repeat(width.min(60)), dim)));
@@ -263,9 +286,23 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
             push_block(&mut lines, "▎ ", "▎ ", dim, inline(q, st), width);
         } else if let Some((marker, body)) = list_item(raw) {
             let cont = " ".repeat(marker.chars().count());
-            push_block(&mut lines, &marker, &cont, dim, inline(body, Style::default()), width);
+            push_block(
+                &mut lines,
+                &marker,
+                &cont,
+                dim,
+                inline(body, Style::default()),
+                width,
+            );
         } else {
-            push_block(&mut lines, "", "", dim, inline(raw, Style::default()), width);
+            push_block(
+                &mut lines,
+                "",
+                "",
+                dim,
+                inline(raw, Style::default()),
+                width,
+            );
         }
     }
     while lines.last().is_some_and(|l| l.spans.is_empty()) {
@@ -279,10 +316,16 @@ mod tests {
     use super::*;
 
     fn plain(lines: &[Line]) -> Vec<String> {
-        lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect()
+        lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
     }
     fn has_mod(lines: &[Line], text: &str, m: Modifier) -> bool {
-        lines.iter().flat_map(|l| &l.spans).any(|s| s.content.contains(text) && s.style.add_modifier.contains(m))
+        lines
+            .iter()
+            .flat_map(|l| &l.spans)
+            .any(|s| s.content.contains(text) && s.style.add_modifier.contains(m))
     }
 
     #[test]
@@ -296,7 +339,10 @@ mod tests {
 
     #[test]
     fn literals_are_kept() {
-        assert_eq!(plain(&render("2 * 3 * 4 and snake_case_name", 80)), vec!["2 * 3 * 4 and snake_case_name"]);
+        assert_eq!(
+            plain(&render("2 * 3 * 4 and snake_case_name", 80)),
+            vec!["2 * 3 * 4 and snake_case_name"]
+        );
         assert_eq!(plain(&render("a ** b", 80)), vec!["a ** b"]);
     }
 
@@ -334,7 +380,12 @@ mod tests {
             acc.push(ch);
             for w in [8usize, 9, 13, 40] {
                 for l in render(&acc, w) {
-                    let n: usize = l.spans.iter().flat_map(|s| s.content.chars()).map(|c| c.width().unwrap_or(0)).sum();
+                    let n: usize = l
+                        .spans
+                        .iter()
+                        .flat_map(|s| s.content.chars())
+                        .map(|c| c.width().unwrap_or(0))
+                        .sum();
                     assert!(n <= w.max(4), "line too wide ({n} > {w}) for {acc:?}");
                 }
             }
@@ -350,7 +401,10 @@ mod tests {
 
     #[test]
     fn wraps_words_and_cjk() {
-        assert_eq!(plain(&render("hello world foo", 11)), vec!["hello world", "foo"]);
+        assert_eq!(
+            plain(&render("hello world foo", 11)),
+            vec!["hello world", "foo"]
+        );
         let p = plain(&render("你好世界你好", 8));
         assert_eq!(p, vec!["你好世界", "你好"]);
         let p = plain(&render("- 你好世界你好", 8));

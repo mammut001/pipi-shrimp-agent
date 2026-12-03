@@ -108,7 +108,11 @@ impl EngineToolExecutor {
     fn load_skill(&self, arguments: &str) -> ToolOutput {
         let args: Value = match serde_json::from_str(arguments) {
             Ok(v) => v,
-            Err(e) => return ToolOutput::error(format!("Invalid JSON arguments for tool 'load_skill': {e}")),
+            Err(e) => {
+                return ToolOutput::error(format!(
+                    "Invalid JSON arguments for tool 'load_skill': {e}"
+                ))
+            }
         };
         let Some(obj) = args.as_object() else {
             return ToolOutput::error("load_skill expects an object with a `name` string");
@@ -262,7 +266,9 @@ impl ToolExecutor for EngineToolExecutor {
         match preview.decision.as_str() {
             "rejected" => {
                 return Ok(ToolOutput::error(
-                    preview.reason.unwrap_or_else(|| "rejected by policy".into()),
+                    preview
+                        .reason
+                        .unwrap_or_else(|| "rejected by policy".into()),
                 ))
             }
             // The core's PermissionGate already approved this call.
@@ -313,12 +319,19 @@ mod tests {
 
     fn no_plugins(dir: &std::path::Path) -> pipishrimp_plugins::LoadOptions {
         let mut o = pipishrimp_plugins::LoadOptions::new("0.0.6", vec![]);
-        o.paths = Some(pipishrimp_plugins::Paths { config_dir: dir.join("cfg"), data_dir: dir.join("data") });
+        o.paths = Some(pipishrimp_plugins::Paths {
+            config_dir: dir.join("cfg"),
+            data_dir: dir.join("data"),
+        });
         o
     }
 
     fn call(name: &str, args: Value) -> ToolCall {
-        ToolCall { id: format!("c-{name}"), name: name.into(), arguments: args.to_string() }
+        ToolCall {
+            id: format!("c-{name}"),
+            name: name.into(),
+            arguments: args.to_string(),
+        }
     }
 
     #[test]
@@ -330,7 +343,14 @@ mod tests {
         assert_eq!(specs.len(), EXPOSED_TOOLS.len() - 1);
         assert!(specs.iter().all(|s| s.name != LOAD_SKILL_TOOL));
         let get = |n: &str| specs.iter().find(|s| s.name == n).unwrap().clone();
-        for n in ["read_file", "list_files", "path_exists", "search_files", "glob_search", "grep_files"] {
+        for n in [
+            "read_file",
+            "list_files",
+            "path_exists",
+            "search_files",
+            "glob_search",
+            "grep_files",
+        ] {
             let s = get(n);
             assert!(s.read_only, "{n}");
             assert_eq!(s.risk, RiskLevel::Low, "{n}");
@@ -350,7 +370,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ex = EngineToolExecutor::new();
         let out = ex
-            .execute(&call("execute_command", serde_json::json!({"command": "echo hello-cli && pwd"})), &ctx(dir.path()))
+            .execute(
+                &call(
+                    "execute_command",
+                    serde_json::json!({"command": "echo hello-cli && pwd"}),
+                ),
+                &ctx(dir.path()),
+            )
             .await
             .unwrap();
         assert!(!out.is_error, "{}", out.content);
@@ -363,11 +389,20 @@ mod tests {
         let ex = EngineToolExecutor::new();
         let c = ctx(dir.path());
         let w = ex
-            .execute(&call("write_file", serde_json::json!({"path": "a.txt", "content": "payload"})), &c)
+            .execute(
+                &call(
+                    "write_file",
+                    serde_json::json!({"path": "a.txt", "content": "payload"}),
+                ),
+                &c,
+            )
             .await
             .unwrap();
         assert!(!w.is_error, "{}", w.content);
-        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "payload");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "payload"
+        );
         let r = ex
             .execute(&call("read_file", serde_json::json!({"path": "a.txt"})), &c)
             .await
@@ -381,7 +416,10 @@ mod tests {
         let empty = tempfile::tempdir().unwrap();
         let ex = EngineToolExecutor::new().with_plugin_options(no_plugins(empty.path()));
         let specs = ex.list_tools();
-        let s = specs.iter().find(|s| s.name == "edit_file").expect("edit_file exposed");
+        let s = specs
+            .iter()
+            .find(|s| s.name == "edit_file")
+            .expect("edit_file exposed");
         assert!(!s.read_only);
         assert_eq!(s.risk, RiskLevel::Medium);
         assert!(s.description.contains("EXACTLY ONCE"));
@@ -408,29 +446,58 @@ mod tests {
             .await
             .unwrap();
         assert!(!ok.is_error, "{}", ok.content);
-        assert!(ok.content.contains("-alpha") && ok.content.contains("+ALPHA"), "{}", ok.content);
-        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "ALPHA\nbeta\n");
+        assert!(
+            ok.content.contains("-alpha") && ok.content.contains("+ALPHA"),
+            "{}",
+            ok.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "ALPHA\nbeta\n"
+        );
 
         // single-edit shape; ambiguous match fails atomically with a readable error
         std::fs::write(dir.path().join("b.txt"), "x\nx\n").unwrap();
         let bad = ex
-            .execute(&call("edit_file", serde_json::json!({"path": "b.txt", "old_text": "x", "new_text": "y"})), &c)
+            .execute(
+                &call(
+                    "edit_file",
+                    serde_json::json!({"path": "b.txt", "old_text": "x", "new_text": "y"}),
+                ),
+                &c,
+            )
             .await
             .unwrap();
         assert!(bad.is_error);
-        assert!(bad.content.contains("2 times") && bad.content.contains("lines 1, 2"), "{}", bad.content);
-        assert_eq!(std::fs::read_to_string(dir.path().join("b.txt")).unwrap(), "x\nx\n");
+        assert!(
+            bad.content.contains("2 times") && bad.content.contains("lines 1, 2"),
+            "{}",
+            bad.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+            "x\nx\n"
+        );
 
         // escape attempts are refused
         let out = tempfile::tempdir().unwrap();
         std::fs::write(out.path().join("s.txt"), "secret").unwrap();
         let abs = out.path().join("s.txt").to_string_lossy().into_owned();
         let esc = ex
-            .execute(&call("edit_file", serde_json::json!({"path": abs, "old_text": "secret", "new_text": "x"})), &c)
+            .execute(
+                &call(
+                    "edit_file",
+                    serde_json::json!({"path": abs, "old_text": "secret", "new_text": "x"}),
+                ),
+                &c,
+            )
             .await
             .unwrap();
         assert!(esc.is_error, "{}", esc.content);
-        assert_eq!(std::fs::read_to_string(out.path().join("s.txt")).unwrap(), "secret");
+        assert_eq!(
+            std::fs::read_to_string(out.path().join("s.txt")).unwrap(),
+            "secret"
+        );
     }
 
     #[tokio::test]
@@ -438,31 +505,51 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ex = EngineToolExecutor::new();
         let c = ctx(dir.path());
-        let o = ex.execute(&call("rm_rf", serde_json::json!({})), &c).await.unwrap();
+        let o = ex
+            .execute(&call("rm_rf", serde_json::json!({})), &c)
+            .await
+            .unwrap();
         assert!(o.is_error);
-        let bad = ToolCall { id: "x".into(), name: "read_file".into(), arguments: "{nope".into() };
+        let bad = ToolCall {
+            id: "x".into(),
+            name: "read_file".into(),
+            arguments: "{nope".into(),
+        };
         assert!(ex.execute(&bad, &c).await.unwrap().is_error);
         // ssh tools exist in the registry but are not exposed.
-        let o = ex.execute(&call("ssh_exec", serde_json::json!({"command": "ls"})), &c).await.unwrap();
+        let o = ex
+            .execute(&call("ssh_exec", serde_json::json!({"command": "ls"})), &c)
+            .await
+            .unwrap();
         assert!(o.is_error);
     }
 
     #[tokio::test]
     async fn get_current_workspace_returns_the_bound_dir() {
         let dir = tempfile::tempdir().unwrap();
-        let ex = EngineToolExecutor::new().with_default_work_dir(Some("/should/not/be/used".into()));
+        let ex =
+            EngineToolExecutor::new().with_default_work_dir(Some("/should/not/be/used".into()));
         let out = ex
-            .execute(&call(WORKSPACE_TOOL, serde_json::json!({})), &ctx(dir.path()))
+            .execute(
+                &call(WORKSPACE_TOOL, serde_json::json!({})),
+                &ctx(dir.path()),
+            )
             .await
             .unwrap();
         assert!(!out.is_error, "{}", out.content);
         let v: Value = serde_json::from_str(&out.content).unwrap();
         assert_eq!(v["work_dir"], dir.path().to_string_lossy().as_ref());
-        assert!(v["message"].as_str().unwrap().starts_with("Current working directory: "));
+        assert!(v["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Current working directory: "));
 
         let mut unbound = ctx(dir.path());
         unbound.work_dir = None;
-        let out = ex.execute(&call(WORKSPACE_TOOL, serde_json::json!({})), &unbound).await.unwrap();
+        let out = ex
+            .execute(&call(WORKSPACE_TOOL, serde_json::json!({})), &unbound)
+            .await
+            .unwrap();
         assert!(out.is_error);
         let v: Value = serde_json::from_str(&out.content).unwrap();
         assert_eq!(v["error"], true);
@@ -474,7 +561,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ex = EngineToolExecutor::new();
         let o = ex
-            .execute(&call("execute_command", serde_json::json!({"command": "rm -rf /"})), &ctx(dir.path()))
+            .execute(
+                &call(
+                    "execute_command",
+                    serde_json::json!({"command": "rm -rf /"}),
+                ),
+                &ctx(dir.path()),
+            )
             .await
             .unwrap();
         assert!(o.is_error, "{}", o.content);
@@ -492,7 +585,13 @@ mod tests {
         });
         let start = std::time::Instant::now();
         let o = ex
-            .execute(&call("execute_command", serde_json::json!({"command": "sleep 20"})), &c)
+            .execute(
+                &call(
+                    "execute_command",
+                    serde_json::json!({"command": "sleep 20"}),
+                ),
+                &c,
+            )
             .await
             .unwrap();
         assert!(o.is_error);

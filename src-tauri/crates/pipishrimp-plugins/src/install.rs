@@ -43,18 +43,31 @@ pub type InstallResult = Result<Option<InstallReport>>;
 
 /// The text shown before every install.
 pub fn consent_summary(m: &Manifest, source: &Path, link: bool) -> String {
-    let list = |v: &[String]| if v.is_empty() { "none".to_string() } else { v.join(", ") };
+    let list = |v: &[String]| {
+        if v.is_empty() {
+            "none".to_string()
+        } else {
+            v.join(", ")
+        }
+    };
     let skills: Vec<String> = m.skills.iter().map(|s| s.path.clone()).collect();
     let cmds: Vec<String> = m.commands.iter().map(|c| format!("/{}", c.name)).collect();
     let p = &m.permissions;
-    let mut s = format!("Install plugin \"{}\" {}\n", m.plugin.name, m.plugin.version);
+    let mut s = format!(
+        "Install plugin \"{}\" {}\n",
+        m.plugin.name, m.plugin.version
+    );
     if !m.plugin.description.is_empty() {
         s.push_str(&format!("  {}\n", m.plugin.description));
     }
     s.push_str(&format!(
         "  source:     {} ({})\n",
         source.display(),
-        if link { "linked, development only" } else { "copied" }
+        if link {
+            "linked, development only"
+        } else {
+            "copied"
+        }
     ));
     s.push_str(&format!("  provides:   {}\n", m.provides()));
     if !skills.is_empty() {
@@ -67,7 +80,10 @@ pub fn consent_summary(m: &Manifest, source: &Path, link: bool) -> String {
     s.push_str(&format!("    read files:  {}\n", list(&p.fs_read)));
     s.push_str(&format!("    write files: {}\n", list(&p.fs_write)));
     s.push_str(&format!("    network:     {}\n", list(&p.network)));
-    s.push_str(&format!("    run commands: {}\n", if p.exec { "yes" } else { "no" }));
+    s.push_str(&format!(
+        "    run commands: {}\n",
+        if p.exec { "yes" } else { "no" }
+    ));
     s.push_str(&format!("    environment: {}\n", list(&p.env)));
     s.push_str(
         "  In this version skills and commands are prompt text only: nothing in the package is executed,\n\
@@ -77,7 +93,12 @@ pub fn consent_summary(m: &Manifest, source: &Path, link: bool) -> String {
     s
 }
 
-pub fn install(paths: &Paths, src: &Path, opts: InstallOptions<'_>, out: &mut dyn Write) -> InstallResult {
+pub fn install(
+    paths: &Paths,
+    src: &Path,
+    opts: InstallOptions<'_>,
+    out: &mut dyn Write,
+) -> InstallResult {
     let canon_src = fs::canonicalize(src)
         .map_err(|e| anyhow!("cannot read plugin directory {}: {e}", src.display()))?;
     if !canon_src.is_dir() {
@@ -90,13 +111,19 @@ pub fn install(paths: &Paths, src: &Path, opts: InstallOptions<'_>, out: &mut dy
     manifest.check_compat(&opts.cli_version)?;
     for c in &manifest.commands {
         if opts.reserved_commands.iter().any(|r| r == &c.name) {
-            bail!("command /{} is a built-in command and cannot be provided by a plugin", c.name);
+            bail!(
+                "command /{} is a built-in command and cannot be provided by a plugin",
+                c.name
+            );
         }
     }
     scan(&canon_src)?;
     manifest.validate_files(&canon_src)?;
     let sha = sha256_tree(&canon_src)?;
-    let (name, version) = (manifest.plugin.name.clone(), manifest.plugin.version.clone());
+    let (name, version) = (
+        manifest.plugin.name.clone(),
+        manifest.plugin.version.clone(),
+    );
     debug_assert!(valid_plugin_name(&name));
 
     let target = paths.version_dir(&name, &version);
@@ -117,7 +144,8 @@ pub fn install(paths: &Paths, src: &Path, opts: InstallOptions<'_>, out: &mut dy
             let _ = write!(out, "Install? [y/N] ");
             let _ = out.flush();
             let mut line = String::new();
-            r.read_line(&mut line).map_err(|e| anyhow!("cannot read answer: {e}"))?;
+            r.read_line(&mut line)
+                .map_err(|e| anyhow!("cannot read answer: {e}"))?;
             matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
         }
     };
@@ -152,7 +180,8 @@ pub fn install(paths: &Paths, src: &Path, opts: InstallOptions<'_>, out: &mut dy
     }
 
     let mut lock = load_lock(paths).unwrap_or_default();
-    lock.plugins.retain(|e| !(e.name == name && e.version == version));
+    lock.plugins
+        .retain(|e| !(e.name == name && e.version == version));
     lock.plugins.push(LockEntry {
         name: name.clone(),
         version: version.clone(),
@@ -161,10 +190,21 @@ pub fn install(paths: &Paths, src: &Path, opts: InstallOptions<'_>, out: &mut dy
         linked: opts.link,
     });
     let mut state = load_state(paths)?;
-    state.plugins.insert(name.clone(), PluginState { enabled: true, version: version.clone() });
+    state.plugins.insert(
+        name.clone(),
+        PluginState {
+            enabled: true,
+            version: version.clone(),
+        },
+    );
     save_lock(paths, &lock)?;
     save_state(paths, &state)?;
-    Ok(Some(InstallReport { name, version, dir: target, sha256: sha }))
+    Ok(Some(InstallReport {
+        name,
+        version,
+        dir: target,
+        sha256: sha,
+    }))
 }
 
 fn remove_version_dir(p: &Path) -> Result<()> {

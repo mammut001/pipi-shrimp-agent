@@ -24,7 +24,12 @@ fn load_cfg(path: &Path) -> (Option<Config>, Option<String>) {
 }
 
 /// `pipishrimp config show`.
-pub fn config_show(cfg_path: &Path, env: EnvLookup, store: &dyn SecretStore, out: &mut dyn Write) -> i32 {
+pub fn config_show(
+    cfg_path: &Path,
+    env: EnvLookup,
+    store: &dyn SecretStore,
+    out: &mut dyn Write,
+) -> i32 {
     let (cfg, err) = load_cfg(cfg_path);
     let _ = writeln!(out, "config file: {}", cfg_path.display());
     if let Some(e) = err {
@@ -33,7 +38,10 @@ pub fn config_show(cfg_path: &Path, env: EnvLookup, store: &dyn SecretStore, out
     }
     let Some(cfg) = cfg.filter(|c| c.provider.is_some()) else {
         let _ = writeln!(out, "no provider configured; run `pipishrimp login`");
-        let orch = config::load_from(cfg_path).ok().flatten().and_then(|c| c.orchestrator);
+        let orch = config::load_from(cfg_path)
+            .ok()
+            .flatten()
+            .and_then(|c| c.orchestrator);
         crate::orchestrator::write_block(orch.as_ref(), out);
         return 0;
     };
@@ -52,14 +60,26 @@ pub fn config_show(cfg_path: &Path, env: EnvLookup, store: &dyn SecretStore, out
         (None, Some(p)) if !p.base_url.is_empty() => (p.base_url.to_string(), "default"),
         _ => ("(not set)".into(), ""),
     };
-    let _ = writeln!(out, "base_url:    {url}{}", if how.is_empty() { String::new() } else { format!(" ({how})") });
+    let _ = writeln!(
+        out,
+        "base_url:    {url}{}",
+        if how.is_empty() {
+            String::new()
+        } else {
+            format!(" ({how})")
+        }
+    );
     let key = match store.get(&account_for(&id)) {
         Ok(Some(_)) => "stored (OS keychain)".to_string(),
         Ok(None) => "not stored".to_string(),
         Err(e) => format!("unknown ({e})"),
     };
     let env_note = info
-        .and_then(|p| env(p.env_var).filter(|k| !k.is_empty()).map(|_| format!("; ${} is set and takes precedence", p.env_var)))
+        .and_then(|p| {
+            env(p.env_var)
+                .filter(|k| !k.is_empty())
+                .map(|_| format!("; ${} is set and takes precedence", p.env_var))
+        })
         .unwrap_or_default();
     let _ = writeln!(out, "api key:     {key}{env_note}");
     crate::orchestrator::write_block(cfg.orchestrator.as_ref(), out);
@@ -87,10 +107,17 @@ pub async fn config_set_orchestrator(
     o.enabled = on;
     let mut suggested = None;
     if on && o.default_worker_model.is_none() {
-        if let Some(info) = cfg.provider.as_deref().and_then(providers::find).filter(|p| p.id == "anthropic") {
+        if let Some(info) = cfg
+            .provider
+            .as_deref()
+            .and_then(providers::find)
+            .filter(|p| p.id == "anthropic")
+        {
             let url = effective_url(Some(&cfg), info);
             match live_models(info, &url, env, store).await {
-                Ok(list) => suggested = crate::orchestrator::apply_suggestion(&mut o, info.id, &list),
+                Ok(list) => {
+                    suggested = crate::orchestrator::apply_suggestion(&mut o, info.id, &list)
+                }
                 Err(why) => {
                     let _ = writeln!(err, "note: could not fetch the live model list ({why}); workers will use the orchestrator model");
                 }
@@ -134,7 +161,12 @@ pub fn config_set_worker_model(
         let _ = writeln!(err, "error: could not save config: {e}");
         return 1;
     }
-    let _ = writeln!(out, "worker model for {}: {}", role.trim().to_lowercase(), model.trim());
+    let _ = writeln!(
+        out,
+        "worker model for {}: {}",
+        role.trim().to_lowercase(),
+        model.trim()
+    );
     0
 }
 
@@ -148,8 +180,14 @@ pub fn logout(
     out: &mut dyn Write,
 ) -> i32 {
     let (cfg, _) = load_cfg(cfg_path);
-    let Some(id) = provider.map(String::from).or_else(|| cfg.as_ref().and_then(|c| c.provider.clone())) else {
-        let _ = writeln!(out, "nothing to log out of: no provider configured (pass --provider <id>)");
+    let Some(id) = provider
+        .map(String::from)
+        .or_else(|| cfg.as_ref().and_then(|c| c.provider.clone()))
+    else {
+        let _ = writeln!(
+            out,
+            "nothing to log out of: no provider configured (pass --provider <id>)"
+        );
         return 1;
     };
     let Some(info) = providers::find(&id) else {
@@ -157,7 +195,11 @@ pub fn logout(
         return 2;
     };
     if !yes {
-        let _ = write!(out, "Remove the saved API key for {} and its config entry? [y/N] ", info.name);
+        let _ = write!(
+            out,
+            "Remove the saved API key for {} and its config entry? [y/N] ",
+            info.name
+        );
         let _ = out.flush();
         let mut line = String::new();
         let _ = input.read_line(&mut line);
@@ -172,9 +214,19 @@ pub fn logout(
     }
     let _ = writeln!(out, "{OK} removed the saved API key for {}", info.name);
     if cfg.as_ref().and_then(|c| c.provider.as_deref()) == Some(info.id) {
-        match config::save_to(cfg_path, &Config { orchestrator: cfg.as_ref().and_then(|c| c.orchestrator.clone()), ..Default::default() }) {
+        match config::save_to(
+            cfg_path,
+            &Config {
+                orchestrator: cfg.as_ref().and_then(|c| c.orchestrator.clone()),
+                ..Default::default()
+            },
+        ) {
             Ok(()) => {
-                let _ = writeln!(out, "{OK} cleared the config entry ({})", cfg_path.display());
+                let _ = writeln!(
+                    out,
+                    "{OK} cleared the config entry ({})",
+                    cfg_path.display()
+                );
             }
             Err(e) => {
                 let _ = writeln!(out, "error: could not update config: {e}");
@@ -185,7 +237,6 @@ pub fn logout(
     let _ = writeln!(out, "run `pipishrimp login` to set up a provider again");
     0
 }
-
 
 /// API key for `info`: env var first, then the secret store. Err = readable reason
 /// (e.g. keychain timeout); Ok(None) = no key anywhere.
@@ -221,7 +272,10 @@ async fn live_models(
     }
     match lookup_key(info, env, store)? {
         Some(k) => fetch_models(info.style, url, &k).await,
-        None => Err(format!("no API key (run `pipishrimp login` or set {})", info.env_var)),
+        None => Err(format!(
+            "no API key (run `pipishrimp login` or set {})",
+            info.env_var
+        )),
     }
 }
 
@@ -236,8 +290,14 @@ pub async fn models(
     err: &mut dyn Write,
 ) -> i32 {
     let (cfg, _) = load_cfg(cfg_path);
-    let Some(id) = provider.map(String::from).or_else(|| cfg.as_ref().and_then(|c| c.provider.clone())) else {
-        let _ = writeln!(err, "error: no provider configured; run `pipishrimp login` (or pass --provider <id>)");
+    let Some(id) = provider
+        .map(String::from)
+        .or_else(|| cfg.as_ref().and_then(|c| c.provider.clone()))
+    else {
+        let _ = writeln!(
+            err,
+            "error: no provider configured; run `pipishrimp login` (or pass --provider <id>)"
+        );
         return 2;
     };
     let Some(info) = providers::find(&id) else {
@@ -252,16 +312,26 @@ pub async fn models(
     let list = match live_models(info, &url, env, store).await {
         Ok(l) => l,
         Err(why) => {
-            let _ = writeln!(err, "note: could not fetch the live model list ({why}); showing built-in suggestions");
+            let _ = writeln!(
+                err,
+                "note: could not fetch the live model list ({why}); showing built-in suggestions"
+            );
             info.models.iter().map(|m| m.to_string()).collect()
         }
     };
     for m in &list {
-        let mark = if current.as_deref() == Some(m.as_str()) { "*" } else { " " };
+        let mark = if current.as_deref() == Some(m.as_str()) {
+            "*"
+        } else {
+            " "
+        };
         let _ = writeln!(out, "{mark} {m}");
     }
     if let Some(cur) = current.filter(|c| !list.contains(c)) {
-        let _ = writeln!(err, "note: your configured model \"{cur}\" is not in this list");
+        let _ = writeln!(
+            err,
+            "note: your configured model \"{cur}\" is not in this list"
+        );
     }
     0
 }
@@ -314,10 +384,19 @@ pub async fn config_set_model(
 
 /// `pipishrimp config set provider <id>`. The saved model and base URL belong to
 /// the old provider, so they are reset when the provider actually changes.
-pub fn config_set_provider(cfg_path: &Path, id: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+pub fn config_set_provider(
+    cfg_path: &Path,
+    id: &str,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     let Some(info) = providers::find(id.trim()) else {
         let ids: Vec<&str> = providers::PROVIDERS.iter().map(|p| p.id).collect();
-        let _ = writeln!(err, "error: unknown provider '{id}'; choose one of: {}", ids.join(", "));
+        let _ = writeln!(
+            err,
+            "error: unknown provider '{id}'; choose one of: {}",
+            ids.join(", ")
+        );
         return 2;
     };
     let (cfg, perr) = load_cfg(cfg_path);
@@ -330,7 +409,11 @@ pub fn config_set_provider(cfg_path: &Path, id: &str, out: &mut dyn Write, err: 
     let new_cfg = if cfg.provider.as_deref() == Some(info.id) {
         cfg
     } else {
-        Config { provider: Some(info.id.into()), orchestrator: cfg.orchestrator.clone(), ..Default::default() }
+        Config {
+            provider: Some(info.id.into()),
+            orchestrator: cfg.orchestrator.clone(),
+            ..Default::default()
+        }
     };
     if let Err(e) = config::save_to(cfg_path, &new_cfg) {
         let _ = writeln!(err, "error: could not save config: {e}");
@@ -339,7 +422,11 @@ pub fn config_set_provider(cfg_path: &Path, id: &str, out: &mut dyn Write, err: 
     let _ = writeln!(out, "provider: {old} -> {}", info.id);
     if old != info.id {
         let _ = writeln!(out, "model and base URL reset; run `pipishrimp models` and `pipishrimp config set model <id>`");
-        let _ = writeln!(out, "if no key is saved for {}, run `pipishrimp login --provider {}`", info.name, info.id);
+        let _ = writeln!(
+            out,
+            "if no key is saved for {}, run `pipishrimp login --provider {}`",
+            info.name, info.id
+        );
     }
     0
 }
@@ -374,7 +461,11 @@ fn doctor_plugins(c: &mut Check<'_>, paths: &pipishrimp_plugins::Paths) {
     let list = match inspect_all(paths, CLI_VERSION) {
         Ok(l) => l,
         Err(e) => {
-            c.fail("plugins", &format!("{e:#}"), "fix or delete the plugins state file; installed plugins stay on disk");
+            c.fail(
+                "plugins",
+                &format!("{e:#}"),
+                "fix or delete the plugins state file; installed plugins stay on disk",
+            );
             return;
         }
     };
@@ -383,7 +474,10 @@ fn doctor_plugins(c: &mut Check<'_>, paths: &pipishrimp_plugins::Paths) {
         return;
     }
     let enabled = list.iter().filter(|s| s.enabled).count();
-    c.pass("plugins", &format!("{} installed, {enabled} enabled", list.len()));
+    c.pass(
+        "plugins",
+        &format!("{} installed, {enabled} enabled", list.len()),
+    );
     for s in &list {
         let Some(p) = &s.problem else { continue };
         let (label, fix) = match p.kind {
@@ -392,7 +486,11 @@ fn doctor_plugins(c: &mut Check<'_>, paths: &pipishrimp_plugins::Paths) {
             ProblemKind::Compat => ("not compatible", "upgrade pipishrimp or install a compatible plugin version"),
             ProblemKind::Missing => ("package missing", "reinstall the plugin or `pipishrimp plugin remove`"),
         };
-        c.fail(label, &format!("{} {}: {}", s.name, s.version, p.message), fix);
+        c.fail(
+            label,
+            &format!("{} {}: {}", s.name, s.version, p.message),
+            fix,
+        );
     }
     let mut o = LoadOptions::new(CLI_VERSION, reserved_commands());
     o.paths = Some(paths.clone());
@@ -401,11 +499,18 @@ fn doctor_plugins(c: &mut Check<'_>, paths: &pipishrimp_plugins::Paths) {
         c.warn(
             "ambiguous command",
             &format!("/{name} is defined by {}", forms.join(" and ")),
-            &format!("use the qualified form ({}) or disable one plugin", forms.join(" / ")),
+            &format!(
+                "use the qualified form ({}) or disable one plugin",
+                forms.join(" / ")
+            ),
         );
     }
     for w in reg.warnings().iter().filter(|w| w.contains("shadow")) {
-        c.fail("reserved command", w, "the plugin's command was skipped; ask the author to rename it");
+        c.fail(
+            "reserved command",
+            w,
+            "the plugin's command was skipped; ask the author to rename it",
+        );
     }
 }
 
@@ -430,9 +535,19 @@ pub async fn doctor(
     let (cfg, err) = load_cfg(cfg_path);
     let mut cfg_ok = false;
     match (&cfg, err) {
-        (_, Some(e)) => c.fail("config file", &format!("cannot parse {}: {e}", cfg_path.display()), "fix or delete the file, then run `pipishrimp login`"),
-        (None, None) => c.fail("config file", &format!("not found at {}", cfg_path.display()), "run `pipishrimp login`"),
-        (Some(cf), None) if cf.provider.is_none() => c.fail("config file", "no provider set", "run `pipishrimp login`"),
+        (_, Some(e)) => c.fail(
+            "config file",
+            &format!("cannot parse {}: {e}", cfg_path.display()),
+            "fix or delete the file, then run `pipishrimp login`",
+        ),
+        (None, None) => c.fail(
+            "config file",
+            &format!("not found at {}", cfg_path.display()),
+            "run `pipishrimp login`",
+        ),
+        (Some(cf), None) if cf.provider.is_none() => {
+            c.fail("config file", "no provider set", "run `pipishrimp login`")
+        }
         (Some(_), None) => {
             cfg_ok = true;
             c.pass("config file", &cfg_path.display().to_string());
@@ -445,22 +560,41 @@ pub async fn doctor(
     if cfg_ok {
         match info {
             Some(p) => {
-                let model = cfg.as_ref().and_then(|cf| cf.model.clone()).or_else(|| p.models.first().map(|m| m.to_string()));
-                c.pass("provider", &format!("{} / {}", p.name, model.unwrap_or_else(|| "(no model)".into())));
+                let model = cfg
+                    .as_ref()
+                    .and_then(|cf| cf.model.clone())
+                    .or_else(|| p.models.first().map(|m| m.to_string()));
+                c.pass(
+                    "provider",
+                    &format!(
+                        "{} / {}",
+                        p.name,
+                        model.unwrap_or_else(|| "(no model)".into())
+                    ),
+                );
             }
-            None => c.fail("provider", "unknown provider id in config", "run `pipishrimp login` and pick one from the list"),
+            None => c.fail(
+                "provider",
+                "unknown provider id in config",
+                "run `pipishrimp login` and pick one from the list",
+            ),
         }
     }
 
     // 2. keychain
-    let account = info.map(|p| account_for(p.id)).unwrap_or_else(|| account_for("anthropic"));
+    let account = info
+        .map(|p| account_for(p.id))
+        .unwrap_or_else(|| account_for("anthropic"));
     let stored = match store.get(&account) {
         Ok(v) => {
             c.pass("keychain access", "readable");
             v.filter(|k| !k.is_empty())
         }
         Err(e) => {
-            let e = e.to_string().replace("<PROVIDER>_API_KEY", info.map(|p| p.env_var).unwrap_or("<PROVIDER>_API_KEY"));
+            let e = e.to_string().replace(
+                "<PROVIDER>_API_KEY",
+                info.map(|p| p.env_var).unwrap_or("<PROVIDER>_API_KEY"),
+            );
             c.fail("keychain access", &e, "unlock the OS keychain / allow access, or set the provider's API key env var instead");
             None
         }
@@ -473,7 +607,11 @@ pub async fn doctor(
         match (&env_key, &stored) {
             (Some(_), _) => c.pass("api key", &format!("from ${}", p.env_var)),
             (None, Some(_)) => c.pass("api key", "saved in the OS keychain"),
-            _ => c.fail("api key", "none found", &format!("run `pipishrimp login` or export {}", p.env_var)),
+            _ => c.fail(
+                "api key",
+                "none found",
+                &format!("run `pipishrimp login` or export {}", p.env_var),
+            ),
         }
     } else {
         c.skip("api key", "no provider");
@@ -487,7 +625,11 @@ pub async fn doctor(
                 .and_then(|cf| cf.base_url.clone())
                 .unwrap_or_else(|| p.base_url.to_string());
             if url.is_empty() {
-                c.fail("provider reachable", "no base URL configured", "run `pipishrimp login` and enter the endpoint URL");
+                c.fail(
+                    "provider reachable",
+                    "no base URL configured",
+                    "run `pipishrimp login` and enter the endpoint URL",
+                );
             } else {
                 match validate_key(p.style, &url, &k).await {
                     Ok(()) => {
@@ -526,7 +668,10 @@ pub async fn doctor(
     match std::fs::create_dir_all(data_dir).and_then(|_| std::fs::write(&probe, b"ok")) {
         Ok(()) => {
             let _ = std::fs::remove_file(&probe);
-            c.pass("database location", &format!("{} is writable", data_dir.display()));
+            c.pass(
+                "database location",
+                &format!("{} is writable", data_dir.display()),
+            );
         }
         Err(e) => c.fail(
             "database location",
@@ -545,7 +690,15 @@ pub async fn doctor(
     );
 
     let failed = c.failed;
-    let _ = writeln!(c.out, "{}", if failed { "some checks failed" } else { "all checks passed" });
+    let _ = writeln!(
+        c.out,
+        "{}",
+        if failed {
+            "some checks failed"
+        } else {
+            "all checks passed"
+        }
+    );
     if failed {
         1
     } else {
@@ -569,7 +722,12 @@ mod tests {
         let p = d.path().join("config.toml");
         config::save_to(
             &p,
-            &Config { provider: Some(provider.into()), base_url: url.map(String::from), model: Some("m1".into()), orchestrator: None },
+            &Config {
+                provider: Some(provider.into()),
+                base_url: url.map(String::from),
+                model: Some("m1".into()),
+                orchestrator: None,
+            },
         )
         .unwrap();
         (d, p)
@@ -579,11 +737,17 @@ mod tests {
     fn doctor_plugins_reports_counts_tamper_and_ambiguity() {
         use pipishrimp_plugins::{install, Consent, InstallOptions, Paths};
         let t = tempfile::tempdir().unwrap();
-        let paths = Paths { config_dir: t.path().join("cfg"), data_dir: t.path().join("data") };
+        let paths = Paths {
+            config_dir: t.path().join("cfg"),
+            data_dir: t.path().join("data"),
+        };
         let run = |paths: &Paths| {
             let mut out = Vec::new();
             let failed = {
-                let mut c = Check { out: &mut out, failed: false };
+                let mut c = Check {
+                    out: &mut out,
+                    failed: false,
+                };
                 doctor_plugins(&mut c, paths);
                 c.failed
             };
@@ -614,9 +778,18 @@ mod tests {
         mk("bbb");
         let (failed, s) = run(&paths);
         assert!(!failed, "ambiguity only warns: {s}");
-        assert!(s.contains("2 installed, 2 enabled") && s.contains("ambiguous command") && s.contains("aaa:dup"), "{s}");
+        assert!(
+            s.contains("2 installed, 2 enabled")
+                && s.contains("ambiguous command")
+                && s.contains("aaa:dup"),
+            "{s}"
+        );
 
-        std::fs::write(paths.version_dir("bbb", "1.0.0").join("commands/dup.md"), "tampered").unwrap();
+        std::fs::write(
+            paths.version_dir("bbb", "1.0.0").join("commands/dup.md"),
+            "tampered",
+        )
+        .unwrap();
         let (failed, s) = run(&paths);
         assert!(failed && s.contains("checksum mismatch"), "{s}");
     }
@@ -625,7 +798,10 @@ mod tests {
     fn context_cmd_reports_disabled_empty_and_files() {
         use pipishrimp_runtime::context_files::{DiscoverOptions, Limits};
         let mut out = Vec::new();
-        assert_eq!(context(&crate::session::ContextLoader::default(), &mut out), 0);
+        assert_eq!(
+            context(&crate::session::ContextLoader::default(), &mut out),
+            0
+        );
         assert!(String::from_utf8(out).unwrap().contains("disabled"));
 
         let t = tempfile::tempdir().unwrap();
@@ -646,16 +822,26 @@ mod tests {
         let l = mk(&cwd);
         let mut out = Vec::new();
         context(&l, &mut out);
-        assert_eq!(String::from_utf8(out).unwrap(), "context: ./AGENTS.md (2 B)\n");
-        assert!(l.system_prompt().unwrap().contains("<project-context path=\"./AGENTS.md\">\nhi\n"));
-        assert!(crate::session::ContextLoader::default().system_prompt().is_none());
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "context: ./AGENTS.md (2 B)\n"
+        );
+        assert!(l
+            .system_prompt()
+            .unwrap()
+            .contains("<project-context path=\"./AGENTS.md\">\nhi\n"));
+        assert!(crate::session::ContextLoader::default()
+            .system_prompt()
+            .is_none());
     }
 
     #[test]
     fn show_never_prints_key() {
         let (_d, p) = setup("anthropic", None);
         let store = MemorySecretStore::default();
-        store.set(&account_for("anthropic"), "sk-ant-TOPSECRET9999").unwrap();
+        store
+            .set(&account_for("anthropic"), "sk-ant-TOPSECRET9999")
+            .unwrap();
         let mut out = Vec::new();
         assert_eq!(config_show(&p, &no_env, &store, &mut out), 0);
         let s = String::from_utf8(out).unwrap();
@@ -673,7 +859,12 @@ mod tests {
     fn show_unconfigured() {
         let d = tempfile::tempdir().unwrap();
         let mut out = Vec::new();
-        let code = config_show(&d.path().join("c.toml"), &no_env, &MemorySecretStore::default(), &mut out);
+        let code = config_show(
+            &d.path().join("c.toml"),
+            &no_env,
+            &MemorySecretStore::default(),
+            &mut out,
+        );
         assert_eq!(code, 0);
         assert!(String::from_utf8(out).unwrap().contains("pipishrimp login"));
     }
@@ -690,7 +881,10 @@ mod tests {
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("removed the saved API key for OpenAI"), "{s}");
         assert_eq!(store.get(&account_for("openai")).unwrap(), None);
-        assert!(store.get(&account_for("groq")).unwrap().is_some(), "other keys untouched");
+        assert!(
+            store.get(&account_for("groq")).unwrap().is_some(),
+            "other keys untouched"
+        );
         assert_eq!(config::load_from(&p).unwrap().unwrap(), Config::default());
     }
 
@@ -700,9 +894,22 @@ mod tests {
         let store = MemorySecretStore::default();
         store.set(&account_for("groq"), "gsk").unwrap();
         let mut out = Vec::new();
-        assert_eq!(logout(&store, &p, Some("groq"), true, &mut std::io::empty(), &mut out), 0);
+        assert_eq!(
+            logout(
+                &store,
+                &p,
+                Some("groq"),
+                true,
+                &mut std::io::empty(),
+                &mut out
+            ),
+            0
+        );
         assert_eq!(store.get(&account_for("groq")).unwrap(), None);
-        assert_eq!(config::load_from(&p).unwrap().unwrap().provider.as_deref(), Some("openai"));
+        assert_eq!(
+            config::load_from(&p).unwrap().unwrap().provider.as_deref(),
+            Some("openai")
+        );
     }
 
     #[test]
@@ -711,11 +918,17 @@ mod tests {
         let store = MemorySecretStore::default();
         store.set(&account_for("openai"), "sk-x").unwrap();
         let mut out = Vec::new();
-        assert_eq!(logout(&store, &p, None, false, &mut "n\n".as_bytes(), &mut out), 1);
+        assert_eq!(
+            logout(&store, &p, None, false, &mut "n\n".as_bytes(), &mut out),
+            1
+        );
         assert!(store.get(&account_for("openai")).unwrap().is_some());
         assert!(String::from_utf8(out).unwrap().contains("[y/N]"));
         let mut out = Vec::new();
-        assert_eq!(logout(&store, &p, None, false, &mut "y\n".as_bytes(), &mut out), 0);
+        assert_eq!(
+            logout(&store, &p, None, false, &mut "y\n".as_bytes(), &mut out),
+            0
+        );
         assert_eq!(store.get(&account_for("openai")).unwrap(), None);
     }
 
@@ -724,14 +937,38 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let store = MemorySecretStore::default();
         let mut out = Vec::new();
-        assert_eq!(logout(&store, &d.path().join("c.toml"), None, true, &mut std::io::empty(), &mut out), 1);
-        assert_eq!(logout(&store, &d.path().join("c.toml"), Some("nope"), true, &mut std::io::empty(), &mut out), 2);
+        assert_eq!(
+            logout(
+                &store,
+                &d.path().join("c.toml"),
+                None,
+                true,
+                &mut std::io::empty(),
+                &mut out
+            ),
+            1
+        );
+        assert_eq!(
+            logout(
+                &store,
+                &d.path().join("c.toml"),
+                Some("nope"),
+                true,
+                &mut std::io::empty(),
+                &mut out
+            ),
+            2
+        );
     }
 
     #[tokio::test]
     async fn doctor_all_green_and_key_never_printed() {
         let s = MockServer::start().await;
-        Mock::given(method("GET")).and(path("/v1/models")).respond_with(ResponseTemplate::new(200).set_body_string("{}")).mount(&s).await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&s)
+            .await;
         let (d, p) = setup("openai", Some(&format!("{}/v1", s.uri())));
         let store = MemorySecretStore::default();
         store.set(&account_for("openai"), "sk-HIDDEN-0000").unwrap();
@@ -746,7 +983,10 @@ mod tests {
     #[tokio::test]
     async fn doctor_reports_failures_with_fixes() {
         let s = MockServer::start().await;
-        Mock::given(method("GET")).respond_with(ResponseTemplate::new(401)).mount(&s).await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&s)
+            .await;
         let (d, p) = setup("openai", Some(&format!("{}/v1", s.uri())));
         let store = MemorySecretStore::default();
         store.set(&account_for("openai"), "sk-bad").unwrap();
@@ -757,7 +997,10 @@ mod tests {
         let code = doctor(&p, &no_env, &store, &file.join("sub"), &mut out).await;
         let t = String::from_utf8(out).unwrap();
         assert_eq!(code, 1);
-        assert!(t.contains("provider reachable") && t.contains("key rejected (HTTP 401)"), "{t}");
+        assert!(
+            t.contains("provider reachable") && t.contains("key rejected (HTTP 401)"),
+            "{t}"
+        );
         assert!(t.contains("database location") && t.contains("not writable"));
         assert!(t.matches("fix:").count() >= 2);
     }
@@ -767,7 +1010,9 @@ mod tests {
         let data: Vec<_> = ids.iter().map(|i| serde_json::json!({"id": i})).collect();
         Mock::given(method("GET"))
             .and(path("/v1/models"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": data })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": data })),
+            )
             .mount(&s)
             .await;
         s
@@ -784,7 +1029,18 @@ mod tests {
         let s = models_server(&["m3", "m2", "m1"]).await;
         let (_d, p) = setup("openai", Some(&format!("{}/v1", s.uri())));
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(models(&p, &no_env, &keyed_store("openai"), None, &mut out, &mut err).await, 0);
+        assert_eq!(
+            models(
+                &p,
+                &no_env,
+                &keyed_store("openai"),
+                None,
+                &mut out,
+                &mut err
+            )
+            .await,
+            0
+        );
         let o = String::from_utf8(out).unwrap();
         assert_eq!(o, "  m3\n  m2\n* m1\n");
         assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
@@ -795,15 +1051,41 @@ mod tests {
     async fn models_falls_back_to_suggestions_with_note() {
         let (_d, p) = setup("anthropic", Some("http://127.0.0.1:1/v1"));
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = models(&p, &no_env, &keyed_store("anthropic"), None, &mut out, &mut err).await;
+        let code = models(
+            &p,
+            &no_env,
+            &keyed_store("anthropic"),
+            None,
+            &mut out,
+            &mut err,
+        )
+        .await;
         assert_eq!(code, 0);
-        let (o, e) = (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap());
-        assert!(o.contains(crate::onboarding::providers::find("anthropic").unwrap().models[0]), "{o}");
+        let (o, e) = (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        );
+        assert!(
+            o.contains(
+                crate::onboarding::providers::find("anthropic")
+                    .unwrap()
+                    .models[0]
+            ),
+            "{o}"
+        );
         assert!(e.contains("could not fetch the live model list"), "{e}");
         assert!(!e.contains("sk-k"));
         // no key at all
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        models(&p, &no_env, &MemorySecretStore::default(), None, &mut out, &mut err).await;
+        models(
+            &p,
+            &no_env,
+            &MemorySecretStore::default(),
+            None,
+            &mut out,
+            &mut err,
+        )
+        .await;
         assert!(String::from_utf8(err).unwrap().contains("no API key"));
     }
 
@@ -813,24 +1095,63 @@ mod tests {
         let (_d, p) = setup("openai", Some(&format!("{}/v1", s.uri())));
         let store = keyed_store("openai");
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(config_set_model(&p, &no_env, &store, "good", &mut out, &mut err).await, 0);
+        assert_eq!(
+            config_set_model(&p, &no_env, &store, "good", &mut out, &mut err).await,
+            0
+        );
         assert_eq!(String::from_utf8(out).unwrap(), "model: m1 -> good\n");
         assert!(err.is_empty());
-        assert_eq!(config::load_from(&p).unwrap().unwrap().model.as_deref(), Some("good"));
+        assert_eq!(
+            config::load_from(&p).unwrap().unwrap().model.as_deref(),
+            Some("good")
+        );
         // unknown to the live list: warn, still saved
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(config_set_model(&p, &no_env, &store, "bad", &mut out, &mut err).await, 0);
-        assert!(String::from_utf8(err).unwrap().contains("not in the provider's live model list"));
-        assert_eq!(config::load_from(&p).unwrap().unwrap().model.as_deref(), Some("bad"));
+        assert_eq!(
+            config_set_model(&p, &no_env, &store, "bad", &mut out, &mut err).await,
+            0
+        );
+        assert!(String::from_utf8(err)
+            .unwrap()
+            .contains("not in the provider's live model list"));
+        assert_eq!(
+            config::load_from(&p).unwrap().unwrap().model.as_deref(),
+            Some("bad")
+        );
         // list unavailable (no key): warn, still saved
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(config_set_model(&p, &no_env, &MemorySecretStore::default(), "x", &mut out, &mut err).await, 0);
+        assert_eq!(
+            config_set_model(
+                &p,
+                &no_env,
+                &MemorySecretStore::default(),
+                "x",
+                &mut out,
+                &mut err
+            )
+            .await,
+            0
+        );
         assert!(String::from_utf8(err).unwrap().contains("could not verify"));
-        assert_eq!(config::load_from(&p).unwrap().unwrap().model.as_deref(), Some("x"));
+        assert_eq!(
+            config::load_from(&p).unwrap().unwrap().model.as_deref(),
+            Some("x")
+        );
         // no provider configured
         let d2 = tempfile::tempdir().unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(config_set_model(&d2.path().join("c.toml"), &no_env, &store, "x", &mut out, &mut err).await, 1);
+        assert_eq!(
+            config_set_model(
+                &d2.path().join("c.toml"),
+                &no_env,
+                &store,
+                "x",
+                &mut out,
+                &mut err
+            )
+            .await,
+            1
+        );
     }
 
     #[test]
@@ -839,13 +1160,24 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(config_set_provider(&p, "openai", &mut out, &mut err), 0);
         let c = config::load_from(&p).unwrap().unwrap();
-        assert_eq!((c.model.as_deref(), c.base_url.as_deref()), (Some("m1"), Some("https://x.example/v1")));
+        assert_eq!(
+            (c.model.as_deref(), c.base_url.as_deref()),
+            (Some("m1"), Some("https://x.example/v1"))
+        );
         let mut out = Vec::new();
         assert_eq!(config_set_provider(&p, "groq", &mut out, &mut err), 0);
         let c = config::load_from(&p).unwrap().unwrap();
-        assert_eq!((c.provider.as_deref(), c.model, c.base_url), (Some("groq"), None, None));
-        assert!(String::from_utf8(out).unwrap().contains("provider: openai -> groq"));
-        assert_eq!(config_set_provider(&p, "nope", &mut Vec::new(), &mut err), 2);
+        assert_eq!(
+            (c.provider.as_deref(), c.model, c.base_url),
+            (Some("groq"), None, None)
+        );
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("provider: openai -> groq"));
+        assert_eq!(
+            config_set_provider(&p, "nope", &mut Vec::new(), &mut err),
+            2
+        );
     }
 
     #[tokio::test]
@@ -853,16 +1185,37 @@ mod tests {
         let s = models_server(&["other"]).await;
         let (d, p) = setup("openai", Some(&format!("{}/v1", s.uri())));
         let mut out = Vec::new();
-        let code = doctor(&p, &no_env, &keyed_store("openai"), &d.path().join("data"), &mut out).await;
+        let code = doctor(
+            &p,
+            &no_env,
+            &keyed_store("openai"),
+            &d.path().join("data"),
+            &mut out,
+        )
+        .await;
         let t = String::from_utf8(out).unwrap();
         assert_eq!(code, 1, "{t}");
-        assert!(t.contains("configured model") && t.contains("m1 is not in the provider's live model list"), "{t}");
+        assert!(
+            t.contains("configured model")
+                && t.contains("m1 is not in the provider's live model list"),
+            "{t}"
+        );
         assert!(t.contains("pipishrimp config set model"));
         // present model passes
         let s = models_server(&["m1"]).await;
         let (d, p) = setup("openai", Some(&format!("{}/v1", s.uri())));
         let mut out = Vec::new();
-        assert_eq!(doctor(&p, &no_env, &keyed_store("openai"), &d.path().join("data"), &mut out).await, 0);
+        assert_eq!(
+            doctor(
+                &p,
+                &no_env,
+                &keyed_store("openai"),
+                &d.path().join("data"),
+                &mut out
+            )
+            .await,
+            0
+        );
         assert!(String::from_utf8(out).unwrap().contains("m1 is available"));
     }
 
@@ -870,7 +1223,14 @@ mod tests {
     async fn doctor_without_config() {
         let d = tempfile::tempdir().unwrap();
         let mut out = Vec::new();
-        let code = doctor(&d.path().join("c.toml"), &no_env, &MemorySecretStore::default(), d.path(), &mut out).await;
+        let code = doctor(
+            &d.path().join("c.toml"),
+            &no_env,
+            &MemorySecretStore::default(),
+            d.path(),
+            &mut out,
+        )
+        .await;
         let t = String::from_utf8(out).unwrap();
         assert_eq!(code, 1);
         assert!(t.contains("not found") && t.contains("skipped"), "{t}");
@@ -881,10 +1241,24 @@ mod tests {
         let s = models_server(&["claude-opus-9", "claude-haiku-9", "claude-sonnet-9"]).await;
         let (_d, p) = setup("anthropic", Some(&format!("{}/v1", s.uri())));
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = config_set_orchestrator(&p, &no_env, &keyed_store("anthropic"), true, &mut out, &mut err).await;
-        let (o, e) = (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap());
+        let code = config_set_orchestrator(
+            &p,
+            &no_env,
+            &keyed_store("anthropic"),
+            true,
+            &mut out,
+            &mut err,
+        )
+        .await;
+        let (o, e) = (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        );
         assert_eq!(code, 0, "{e}");
-        assert!(o.contains("orchestrator: off -> on") && o.contains("claude-haiku-9"), "{o}");
+        assert!(
+            o.contains("orchestrator: off -> on") && o.contains("claude-haiku-9"),
+            "{o}"
+        );
         let cfg = config::load_from(&p).unwrap().unwrap();
         assert_eq!(cfg.model.as_deref(), Some("m1"));
         let orch = cfg.orchestrator.unwrap();
@@ -892,8 +1266,23 @@ mod tests {
         assert_eq!(orch.default_worker_model.as_deref(), Some("claude-haiku-9"));
         // switching off keeps the worker model; switching on again does not re-suggest over it
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(config_set_orchestrator(&p, &no_env, &keyed_store("anthropic"), false, &mut out, &mut err).await, 0);
-        let o = config::load_from(&p).unwrap().unwrap().orchestrator.unwrap();
+        assert_eq!(
+            config_set_orchestrator(
+                &p,
+                &no_env,
+                &keyed_store("anthropic"),
+                false,
+                &mut out,
+                &mut err
+            )
+            .await,
+            0
+        );
+        let o = config::load_from(&p)
+            .unwrap()
+            .unwrap()
+            .orchestrator
+            .unwrap();
         assert!(!o.enabled && o.default_worker_model.as_deref() == Some("claude-haiku-9"));
     }
 
@@ -901,8 +1290,23 @@ mod tests {
     async fn config_set_orchestrator_for_other_providers_does_not_guess() {
         let (_d, p) = setup("openai", Some("http://127.0.0.1:1/v1"));
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(config_set_orchestrator(&p, &no_env, &MemorySecretStore::default(), true, &mut out, &mut err).await, 0);
-        let o = config::load_from(&p).unwrap().unwrap().orchestrator.unwrap();
+        assert_eq!(
+            config_set_orchestrator(
+                &p,
+                &no_env,
+                &MemorySecretStore::default(),
+                true,
+                &mut out,
+                &mut err
+            )
+            .await,
+            0
+        );
+        let o = config::load_from(&p)
+            .unwrap()
+            .unwrap()
+            .orchestrator
+            .unwrap();
         assert!(o.enabled && o.default_worker_model.is_none());
     }
 
@@ -910,14 +1314,31 @@ mod tests {
     fn worker_model_and_show_block() {
         let (_d, p) = setup("openai", None);
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(config_set_worker_model(&p, "explore", "cheap-1", &mut out, &mut err), 0);
-        assert_eq!(config_set_worker_model(&p, "default", "cheap-2", &mut out, &mut err), 0);
-        assert_eq!(config_set_worker_model(&p, "boss", "x", &mut out, &mut err), 2);
+        assert_eq!(
+            config_set_worker_model(&p, "explore", "cheap-1", &mut out, &mut err),
+            0
+        );
+        assert_eq!(
+            config_set_worker_model(&p, "default", "cheap-2", &mut out, &mut err),
+            0
+        );
+        assert_eq!(
+            config_set_worker_model(&p, "boss", "x", &mut out, &mut err),
+            2
+        );
         assert!(String::from_utf8_lossy(&err).contains("unknown role"));
         let mut out = Vec::new();
-        assert_eq!(config_show(&p, &no_env, &MemorySecretStore::default(), &mut out), 0);
+        assert_eq!(
+            config_show(&p, &no_env, &MemorySecretStore::default(), &mut out),
+            0
+        );
         let t = String::from_utf8(out).unwrap();
-        assert!(t.contains("orchestrator: off") && t.contains("explore=cheap-1") && t.contains("cheap-2"), "{t}");
+        assert!(
+            t.contains("orchestrator: off")
+                && t.contains("explore=cheap-1")
+                && t.contains("cheap-2"),
+            "{t}"
+        );
         assert!(t.contains("model:       m1"));
     }
 
@@ -926,6 +1347,8 @@ mod tests {
         let (_d, p) = setup("openai", None);
         let mut out = Vec::new();
         config_show(&p, &no_env, &MemorySecretStore::default(), &mut out);
-        assert!(String::from_utf8(out).unwrap().contains("orchestrator: off"));
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("orchestrator: off"));
     }
 }

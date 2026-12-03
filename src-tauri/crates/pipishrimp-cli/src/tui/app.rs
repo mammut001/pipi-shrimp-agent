@@ -12,8 +12,8 @@ use tokio::sync::mpsc;
 
 use super::input::{self, History};
 use super::render;
-use super::term;
 use super::state::{Action, ChatState, Command};
+use super::term;
 use crate::client::ClientError;
 use crate::client::{turn_params, with_orchestrator, Client, EventRx};
 use crate::launcher::CoreLauncher;
@@ -34,7 +34,10 @@ enum Internal {
     Sessions(Vec<(String, String)>),
 }
 
-pub async fn run_tui(launcher: &dyn CoreLauncher, store: Arc<dyn SecretStore>) -> anyhow::Result<()> {
+pub async fn run_tui(
+    launcher: &dyn CoreLauncher,
+    store: Arc<dyn SecretStore>,
+) -> anyhow::Result<()> {
     run(launcher, store, false, vec![]).await
 }
 
@@ -66,9 +69,16 @@ async fn next_event(rx: &mut Option<EventRx>) -> Option<pipishrimp_protocol::Eve
     }
 }
 
-fn try_resolve(store: &dyn SecretStore) -> Result<crate::onboarding::resolve::Resolved, ResolveError> {
+fn try_resolve(
+    store: &dyn SecretStore,
+) -> Result<crate::onboarding::resolve::Resolved, ResolveError> {
     let cfg = config::load().ok().flatten();
-    resolve(&Overrides::default(), cfg.as_ref(), &|k| std::env::var(k).ok(), store)
+    resolve(
+        &Overrides::default(),
+        cfg.as_ref(),
+        &|k| std::env::var(k).ok(),
+        store,
+    )
 }
 
 async fn run(
@@ -260,7 +270,13 @@ async fn connect(
             *events = Some(e);
         }
         let c = client.as_ref().unwrap();
-        let sid = session::start(c, ClientKind::Tui, vec!["permission.prompt".into()], resolved).await?;
+        let sid = session::start(
+            c,
+            ClientKind::Tui,
+            vec!["permission.prompt".into()],
+            resolved,
+        )
+        .await?;
         chat.model = resolved.map(|r| r.model.clone());
         // Remembered in memory for the lazy `/model <prefix>` list (never printed or logged).
         chat.model_source = resolved.map(|r| super::menu::ModelSource {
@@ -270,13 +286,17 @@ async fn connect(
         });
         chat.models_fetch = super::menu::Fetch::Idle;
         chat.arg_data.models.clear();
-        chat.arg_data.model_fallback = resolved.map(|r| r.provider.models.iter().map(|m| m.to_string()).collect()).unwrap_or_default();
+        chat.arg_data.model_fallback = resolved
+            .map(|r| r.provider.models.iter().map(|m| m.to_string()).collect())
+            .unwrap_or_default();
         chat.reset_session(sid);
         // A saved `[orchestrator] enabled = true` applies to every new session.
         if chat.agents.enabled() {
             match c.config_set_orchestrator(&chat.agents.cfg).await {
                 Ok(()) => {}
-                Err(ClientError::Rpc(e)) if e.code == pipishrimp_protocol::error_code::METHOD_NOT_FOUND => {
+                Err(ClientError::Rpc(e))
+                    if e.code == pipishrimp_protocol::error_code::METHOD_NOT_FOUND =>
+                {
                     chat.notice("this core does not support orchestrator mode");
                 }
                 Err(e) => chat.notice(format!("could not enable orchestrator mode: {e}")),
@@ -288,12 +308,18 @@ async fn connect(
     if let Err(e) = res {
         *client = None;
         *events = None;
-        chat.blocks.push(super::state::Block::Error(format!("could not start core: {e}")));
+        chat.blocks.push(super::state::Block::Error(format!(
+            "could not start core: {e}"
+        )));
     }
 }
 
 /// Start the lazy background fetches the completion menu asked for; never blocks.
-fn request_arg_data(chat: &mut ChatState, client: Option<&Client>, tx: &mpsc::UnboundedSender<Internal>) {
+fn request_arg_data(
+    chat: &mut ChatState,
+    client: Option<&Client>,
+    tx: &mpsc::UnboundedSender<Internal>,
+) {
     if let Some(src) = chat.take_models_request() {
         let tx = tx.clone();
         tokio::spawn(async move {
@@ -307,7 +333,10 @@ fn request_arg_data(chat: &mut ChatState, client: Option<&Client>, tx: &mpsc::Un
                 let tx = tx.clone();
                 tokio::spawn(async move {
                     if let Ok(list) = c.session_list().await {
-                        let rows = list.into_iter().map(|s| (s.session_id, s.title.unwrap_or_default())).collect();
+                        let rows = list
+                            .into_iter()
+                            .map(|s| (s.session_id, s.title.unwrap_or_default()))
+                            .collect();
                         let _ = tx.send(Internal::Sessions(rows));
                     }
                 });
@@ -319,7 +348,12 @@ fn request_arg_data(chat: &mut ChatState, client: Option<&Client>, tx: &mpsc::Un
 
 /// Send one user turn. `display` is what the transcript shows (what the user typed); `prompt` is
 /// what the model receives (differs when a plugin slash command was expanded).
-async fn send_user_turn(chat: &mut ChatState, client: &Option<Client>, display: &str, prompt: &str) {
+async fn send_user_turn(
+    chat: &mut ChatState,
+    client: &Option<Client>,
+    display: &str,
+    prompt: &str,
+) {
     let (Some(c), Some(sid)) = (client.as_ref(), chat.session_id.clone()) else {
         chat.notice("not connected to a core");
         return;
@@ -334,7 +368,10 @@ async fn send_user_turn(chat: &mut ChatState, client: &Option<Client>, display: 
     let mut params = turn_params(&sid, prompt, Some(PermissionMode::AllowAll), vec![]);
     params.model = chat.model.clone();
     params.overrides.system_prompt = chat.context.system_prompt();
-    let params = with_orchestrator(params, chat.agents.enabled().then(|| chat.agents.cfg.clone()));
+    let params = with_orchestrator(
+        params,
+        chat.agents.enabled().then(|| chat.agents.cfg.clone()),
+    );
     if let Err(e) = c.turn_send(params).await {
         chat.busy = false;
         chat.blocks.push(super::state::Block::Error(e.to_string()));
@@ -517,10 +554,19 @@ async fn handle_action(
 }
 
 /// `/orchestrate [on|off]`: switch the mode for this and future sessions.
-async fn orchestrate(arg: Option<bool>, chat: &mut ChatState, client: Option<&Client>, store: &dyn SecretStore) {
+async fn orchestrate(
+    arg: Option<bool>,
+    chat: &mut ChatState,
+    client: Option<&Client>,
+    store: &dyn SecretStore,
+) {
     let on = arg.unwrap_or(!chat.agents.enabled());
     // Keep whatever else the user saved under [orchestrator].
-    let mut settings = config::load().ok().flatten().and_then(|c| c.orchestrator).unwrap_or_default();
+    let mut settings = config::load()
+        .ok()
+        .flatten()
+        .and_then(|c| c.orchestrator)
+        .unwrap_or_default();
     settings.enabled = on;
     let mut suggested = None;
     if on && settings.default_worker_model.is_none() {
@@ -528,7 +574,8 @@ async fn orchestrate(arg: Option<bool>, chat: &mut ChatState, client: Option<&Cl
             if r.provider.id == "anthropic" {
                 let fetch = validate::fetch_models(r.provider.style, &r.base_url, &r.api_key);
                 if let Ok(Ok(list)) = tokio::time::timeout(Duration::from_secs(4), fetch).await {
-                    suggested = crate::orchestrator::apply_suggestion(&mut settings, r.provider.id, &list);
+                    suggested =
+                        crate::orchestrator::apply_suggestion(&mut settings, r.provider.id, &list);
                 }
             }
         }
@@ -537,7 +584,9 @@ async fn orchestrate(arg: Option<bool>, chat: &mut ChatState, client: Option<&Cl
     if let Some(c) = client {
         match c.config_set_orchestrator(&chat.agents.cfg).await {
             Ok(()) => {}
-            Err(ClientError::Rpc(e)) if e.code == pipishrimp_protocol::error_code::METHOD_NOT_FOUND => {
+            Err(ClientError::Rpc(e))
+                if e.code == pipishrimp_protocol::error_code::METHOD_NOT_FOUND =>
+            {
                 chat.notice("this core does not support orchestrator mode yet");
             }
             Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
@@ -545,9 +594,14 @@ async fn orchestrate(arg: Option<bool>, chat: &mut ChatState, client: Option<&Cl
     }
     let saved = config::save_orchestrator(settings.clone());
     let workers = match (&suggested, &settings.default_worker_model) {
-        (Some(m), _) => format!("workers on {m} (suggested, the cheapest-looking model your key lists)"),
+        (Some(m), _) => {
+            format!("workers on {m} (suggested, the cheapest-looking model your key lists)")
+        }
         (None, Some(m)) => format!("workers on {m}"),
-        (None, None) => "workers use the same model (set one with `config set worker-model default <id>`)".into(),
+        (None, None) => {
+            "workers use the same model (set one with `config set worker-model default <id>`)"
+                .into()
+        }
     };
     chat.notice(if on {
         format!(
@@ -555,6 +609,9 @@ async fn orchestrate(arg: Option<bool>, chat: &mut ChatState, client: Option<&Cl
             if saved { "" } else { " (this session only)" }
         )
     } else {
-        format!("orchestrator mode off{}", if saved { "" } else { " (this session only)" })
+        format!(
+            "orchestrator mode off{}",
+            if saved { "" } else { " (this session only)" }
+        )
     });
 }

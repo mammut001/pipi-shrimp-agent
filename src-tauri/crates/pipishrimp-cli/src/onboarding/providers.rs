@@ -169,9 +169,12 @@ pub fn filter(query: &str) -> Vec<&'static ProviderInfo> {
     let q = query.to_lowercase();
     PROVIDERS
         .iter()
-        .filter(|p| q.is_empty() || p.id.contains(&q)
-                    || p.name.to_lowercase().contains(&q)
-                    || p.note.to_lowercase().contains(&q))
+        .filter(|p| {
+            q.is_empty()
+                || p.id.contains(&q)
+                || p.name.to_lowercase().contains(&q)
+                || p.note.to_lowercase().contains(&q)
+        })
         .collect()
 }
 
@@ -212,7 +215,11 @@ mod tests {
     fn names_are_clean() {
         for p in PROVIDERS {
             assert!(!p.name.contains('('), "{}", p.name);
-            assert!(!p.name.contains(p.id) || p.name.eq_ignore_ascii_case(p.id), "{}", p.name);
+            assert!(
+                !p.name.contains(p.id) || p.name.eq_ignore_ascii_case(p.id),
+                "{}",
+                p.name
+            );
         }
     }
 }

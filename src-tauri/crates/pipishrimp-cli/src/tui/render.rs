@@ -8,8 +8,8 @@ use ratatui::widgets::{Block as UiBlock, Borders, Paragraph};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthChar;
 
-use super::input::layout_input;
 use super::agents::cost_label;
+use super::input::layout_input;
 use super::markdown;
 use super::panel;
 use super::state::{Block, ChatState};
@@ -42,7 +42,13 @@ pub fn wrap_text(s: &str, width: usize) -> Vec<String> {
     out
 }
 
-fn push_wrapped(lines: &mut Vec<Line<'static>>, prefix: &str, text: &str, width: usize, style: Style) {
+fn push_wrapped(
+    lines: &mut Vec<Line<'static>>,
+    prefix: &str,
+    text: &str,
+    width: usize,
+    style: Style,
+) {
     push_wrapped_p(lines, prefix, style, text, width, style);
 }
 
@@ -55,9 +61,19 @@ fn push_wrapped_p(
     style: Style,
 ) {
     let pw = prefix.chars().count();
-    for (i, l) in wrap_text(text, width.saturating_sub(pw).max(1)).into_iter().enumerate() {
-        let p = if i == 0 { prefix.to_string() } else { " ".repeat(pw) };
-        lines.push(Line::from(vec![Span::styled(p, prefix_style), Span::styled(l, style)]));
+    for (i, l) in wrap_text(text, width.saturating_sub(pw).max(1))
+        .into_iter()
+        .enumerate()
+    {
+        let p = if i == 0 {
+            prefix.to_string()
+        } else {
+            " ".repeat(pw)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(p, prefix_style),
+            Span::styled(l, style),
+        ]));
     }
 }
 
@@ -66,7 +82,12 @@ pub fn spinner(tick: u64) -> &'static str {
 }
 
 /// Transcript as styled lines. `tick`/`busy` only drive the running spinner.
-pub fn scrollback_lines(blocks: &[Block], width: usize, tick: u64, busy: bool) -> Vec<Line<'static>> {
+pub fn scrollback_lines(
+    blocks: &[Block],
+    width: usize,
+    tick: u64,
+    busy: bool,
+) -> Vec<Line<'static>> {
     let dim = Style::default().add_modifier(Modifier::DIM);
     let mut lines: Vec<Line<'static>> = Vec::new();
     for (i, b) in blocks.iter().enumerate() {
@@ -79,7 +100,9 @@ pub fn scrollback_lines(blocks: &[Block], width: usize, tick: u64, busy: bool) -
                 push_wrapped_p(
                     &mut lines,
                     "❯ ",
-                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
                     t,
                     width,
                     Style::default().add_modifier(Modifier::BOLD),
@@ -90,7 +113,9 @@ pub fn scrollback_lines(blocks: &[Block], width: usize, tick: u64, busy: bool) -
                 if matches!(prev, Some(Block::User(_))) {
                     lines.push(Line::from(Span::styled(
                         "◆ assistant",
-                        Style::default().fg(Color::Magenta).add_modifier(Modifier::DIM),
+                        Style::default()
+                            .fg(Color::Magenta)
+                            .add_modifier(Modifier::DIM),
                     )));
                 }
                 for mut l in markdown::render(t, width.saturating_sub(2)) {
@@ -98,9 +123,21 @@ pub fn scrollback_lines(blocks: &[Block], width: usize, tick: u64, busy: bool) -
                     lines.push(l);
                 }
             }
-            Block::Reasoning(t) => push_wrapped(&mut lines, "· ", t, width, dim.add_modifier(Modifier::ITALIC)),
+            Block::Reasoning(t) => push_wrapped(
+                &mut lines,
+                "· ",
+                t,
+                width,
+                dim.add_modifier(Modifier::ITALIC),
+            ),
             Block::Notice(t) => push_wrapped(&mut lines, "• ", t, width, dim),
-            Block::Error(t) => push_wrapped(&mut lines, "error: ", t, width, Style::default().fg(Color::Red)),
+            Block::Error(t) => push_wrapped(
+                &mut lines,
+                "error: ",
+                t,
+                width,
+                Style::default().fg(Color::Red),
+            ),
             Block::Agent { status, text } => {
                 let (mark, color) = match status {
                     None | Some(AgentStatus::Running) => ("↳", Color::Cyan),
@@ -109,13 +146,22 @@ pub fn scrollback_lines(blocks: &[Block], width: usize, tick: u64, busy: bool) -
                     Some(AgentStatus::Cancelled) => ("⊘", Color::DarkGray),
                     Some(AgentStatus::TimedOut) => ("⏱", Color::Yellow),
                 };
-                let one = truncate(text.lines().next().unwrap_or(""), width.saturating_sub(5).max(8));
+                let one = truncate(
+                    text.lines().next().unwrap_or(""),
+                    width.saturating_sub(5).max(8),
+                );
                 lines.push(Line::from(vec![
                     Span::styled(format!("  {mark} "), Style::default().fg(color)),
                     Span::styled(one, dim),
                 ]));
             }
-            Block::Tool { name, args, result, collapsed, .. } => {
+            Block::Tool {
+                name,
+                args,
+                result,
+                collapsed,
+                ..
+            } => {
                 let (mark, color): (&str, Color) = match result {
                     None if busy => (spinner(tick), Color::Yellow),
                     None => ("…", Color::Yellow),
@@ -130,9 +176,16 @@ pub fn scrollback_lines(blocks: &[Block], width: usize, tick: u64, busy: bool) -
                 let is_err = matches!(result, Some((_, true)));
                 if let Some((content, _)) = result {
                     if *collapsed {
-                        let st = if is_err { Style::default().fg(Color::Red) } else { dim };
+                        let st = if is_err {
+                            Style::default().fg(Color::Red)
+                        } else {
+                            dim
+                        };
                         lines.push(Line::from(Span::styled(
-                            format!("    ↳ {}", result_preview(content, width.saturating_sub(6).max(8))),
+                            format!(
+                                "    ↳ {}",
+                                result_preview(content, width.saturating_sub(6).max(8))
+                            ),
                             st,
                         )));
                     }
@@ -140,14 +193,21 @@ pub fn scrollback_lines(blocks: &[Block], width: usize, tick: u64, busy: bool) -
                 if !*collapsed {
                     push_wrapped(&mut lines, "    args: ", args, width, dim);
                     if let Some((content, _)) = result {
-                        let st = if is_err { Style::default().fg(Color::Red) } else { dim };
+                        let st = if is_err {
+                            Style::default().fg(Color::Red)
+                        } else {
+                            dim
+                        };
                         let all = wrap_text(content, width.saturating_sub(4).max(1));
                         let extra = all.len().saturating_sub(TOOL_BODY_MAX_LINES);
                         for l in all.into_iter().take(TOOL_BODY_MAX_LINES) {
                             lines.push(Line::from(Span::styled(format!("    {l}"), st)));
                         }
                         if extra > 0 {
-                            lines.push(Line::from(Span::styled(format!("    … {extra} more lines"), dim)));
+                            lines.push(Line::from(Span::styled(
+                                format!("    … {extra} more lines"),
+                                dim,
+                            )));
                         }
                     }
                 }
@@ -174,7 +234,12 @@ fn completion_label(s: &ChatState) -> String {
 }
 
 pub fn status_line(s: &ChatState) -> String {
-    let model = s.usage.model.clone().or(s.model.clone()).unwrap_or_else(|| "-".into());
+    let model = s
+        .usage
+        .model
+        .clone()
+        .or(s.model.clone())
+        .unwrap_or_else(|| "-".into());
     let mut out = format!(
         " {model} | in {} out {} | {}",
         s.usage.input_tokens,
@@ -257,15 +322,16 @@ pub fn draw(f: &mut Frame, s: &ChatState) {
 
     let ind = indicator_line(s, scroll);
     let ind_h = ind.is_some() as u16;
-    let [scroll_area, ind_area, panel_area, perm_area, input_area, status_area] = Layout::vertical([
-        Constraint::Min(1),
-        Constraint::Length(ind_h),
-        Constraint::Length(panel_h),
-        Constraint::Length(perm_h),
-        Constraint::Length(visible as u16 + 2),
-        Constraint::Length(1),
-    ])
-    .areas::<6>(area);
+    let [scroll_area, ind_area, panel_area, perm_area, input_area, status_area] =
+        Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(ind_h),
+            Constraint::Length(panel_h),
+            Constraint::Length(perm_h),
+            Constraint::Length(visible as u16 + 2),
+            Constraint::Length(1),
+        ])
+        .areas::<6>(area);
 
     let h = scroll_area.height as usize;
     s.view_h.set(h);
@@ -274,7 +340,12 @@ pub fn draw(f: &mut Frame, s: &ChatState) {
     let shown = lines[start..end].to_vec();
     // Anchor to the bottom so the newest content sits right above the input.
     let n = shown.len() as u16;
-    let body = Rect::new(scroll_area.x, scroll_area.y + scroll_area.height.saturating_sub(n), scroll_area.width, n.min(scroll_area.height));
+    let body = Rect::new(
+        scroll_area.x,
+        scroll_area.y + scroll_area.height.saturating_sub(n),
+        scroll_area.width,
+        n.min(scroll_area.height),
+    );
     f.render_widget(Paragraph::new(shown), body);
 
     if let Some(l) = ind {
@@ -287,31 +358,54 @@ pub fn draw(f: &mut Frame, s: &ChatState) {
 
     if let Some(p) = &s.pending {
         let text = vec![
-            Line::from(format!("Allow {} ({:?} risk)?", truncate(&summarize_tool(&p.tool.name, &p.tool.arguments), (area.width as usize).saturating_sub(24).max(8)), p.risk)),
+            Line::from(format!(
+                "Allow {} ({:?} risk)?",
+                truncate(
+                    &summarize_tool(&p.tool.name, &p.tool.arguments),
+                    (area.width as usize).saturating_sub(24).max(8)
+                ),
+                p.risk
+            )),
             Line::from(Span::styled(
                 "y: allow once   a: allow for session   n: deny",
                 Style::default().fg(Color::Yellow),
             )),
         ];
         f.render_widget(
-            Paragraph::new(text).block(UiBlock::default().borders(Borders::TOP).title(" permission ")),
+            Paragraph::new(text).block(
+                UiBlock::default()
+                    .borders(Borders::TOP)
+                    .title(" permission "),
+            ),
             perm_area,
         );
     }
 
     let menu = s.menu_view();
-    let title = if s.busy { " message (Ctrl-C cancels) " } else { " message (/help for commands) " };
-    let top = crow.saturating_sub(visible - 1).min(rows.len().saturating_sub(visible));
+    let title = if s.busy {
+        " message (Ctrl-C cancels) "
+    } else {
+        " message (/help for commands) "
+    };
+    let top = crow
+        .saturating_sub(visible - 1)
+        .min(rows.len().saturating_sub(visible));
     let shown_rows: Vec<Line> = if s.input.is_empty() {
         vec![Line::from(Span::styled(
             "Type a message. Enter sends, Shift-Enter adds a newline.",
             Style::default().add_modifier(Modifier::DIM),
         ))]
     } else {
-        rows[top..(top + visible).min(rows.len())].iter().map(|r| Line::raw(r.clone())).collect()
+        rows[top..(top + visible).min(rows.len())]
+            .iter()
+            .map(|r| Line::raw(r.clone()))
+            .collect()
     };
     let mut shown_rows = shown_rows;
-    if let (Some(g), false) = (menu.as_ref().and_then(|m| m.ghost.as_deref()), s.input.is_empty()) {
+    if let (Some(g), false) = (
+        menu.as_ref().and_then(|m| m.ghost.as_deref()),
+        s.input.is_empty(),
+    ) {
         if crow + 1 == rows.len() && crow >= top && crow - top < shown_rows.len() {
             let used = unicode_width::UnicodeWidthStr::width(rows[crow].as_str());
             if let Some(sp) = super::menu::ghost_span(g, used, inner_w) {
@@ -355,7 +449,11 @@ mod tests {
         let t = term(s, w, h);
         let buf = t.backend().buffer().clone();
         (0..buf.area.height)
-            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -382,7 +480,11 @@ mod tests {
         s.blocks.push(Block::User("hello".into()));
         s.blocks.push(Block::Assistant("world".into()));
         s.blocks.push(Block::Reasoning("thinking".into()));
-        s.blocks.push(tool("write_file", r#"{"path":"notes.txt"}"#, Some(("wrote 3 bytes\nmore", false))));
+        s.blocks.push(tool(
+            "write_file",
+            r#"{"path":"notes.txt"}"#,
+            Some(("wrote 3 bytes\nmore", false)),
+        ));
         s.usage.input_tokens = 12;
         s.usage.model = Some("gpt-x".into());
         s.session_id = Some("abcdef0123456789".into());
@@ -390,8 +492,16 @@ mod tests {
         assert!(out.contains("❯ hello") && out.contains("world") && out.contains("thinking"));
         assert!(out.contains("◆ assistant"));
         assert!(out.contains("✓ write_file notes.txt"));
-        assert!(out.contains("↳ wrote 3 bytes") && !out.contains("more\n"), "{out}");
-        assert!(out.contains("gpt-x") && out.contains("in 12") && out.contains("idle") && out.contains("#abcdef01"));
+        assert!(
+            out.contains("↳ wrote 3 bytes") && !out.contains("more\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("gpt-x")
+                && out.contains("in 12")
+                && out.contains("idle")
+                && out.contains("#abcdef01")
+        );
         if let Block::Tool { collapsed, .. } = &mut s.blocks[3] {
             *collapsed = false;
         }
@@ -401,17 +511,30 @@ mod tests {
     #[test]
     fn errors_always_show_first_line() {
         let mut s = ChatState::default();
-        s.blocks.push(tool("execute_command", r#"{"command":"false"}"#, Some(("boom: failed\ntrace", true))));
+        s.blocks.push(tool(
+            "execute_command",
+            r#"{"command":"false"}"#,
+            Some(("boom: failed\ntrace", true)),
+        ));
         let out = dump(&s, 60, 10);
-        assert!(out.contains("✗ execute_command: false") && out.contains("↳ boom: failed"), "{out}");
+        assert!(
+            out.contains("✗ execute_command: false") && out.contains("↳ boom: failed"),
+            "{out}"
+        );
     }
 
     #[test]
     fn running_tool_and_working_indicator() {
-        let mut s = ChatState { busy: true, ..Default::default() };
+        let mut s = ChatState {
+            busy: true,
+            ..Default::default()
+        };
         s.blocks.push(tool("bash", "{}", None));
         let out = dump(&s, 60, 10);
-        assert!(out.contains(SPINNER[0]) && out.contains("working") && out.contains("0s"), "{out}");
+        assert!(
+            out.contains(SPINNER[0]) && out.contains("working") && out.contains("0s"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -419,7 +542,11 @@ mod tests {
         let s = ChatState {
             pending: Some(super::super::state::PendingPermission {
                 request_id: "p".into(),
-                tool: ToolCall { id: "c".into(), name: "rm".into(), arguments: "{}".into() },
+                tool: ToolCall {
+                    id: "c".into(),
+                    name: "rm".into(),
+                    arguments: "{}".into(),
+                },
                 risk: RiskLevel::High,
             }),
             ..Default::default()
@@ -467,7 +594,10 @@ mod tests {
             s.blocks.push(Block::Notice(format!("line{i}")));
         }
         let after = dump(&s, 40, 10);
-        assert_eq!(before.lines().take(3).collect::<Vec<_>>(), after.lines().take(3).collect::<Vec<_>>());
+        assert_eq!(
+            before.lines().take(3).collect::<Vec<_>>(),
+            after.lines().take(3).collect::<Vec<_>>()
+        );
         // scrolled back to 0 follows again
         s.scroll.set(0);
         assert!(dump(&s, 40, 10).contains("line59"));
@@ -508,20 +638,43 @@ mod tests {
     fn assistant_markdown_is_rendered() {
         let mut s = ChatState::default();
         s.blocks.push(Block::User("q".into()));
-        s.blocks.push(Block::Assistant("# Head\n**bold** text\n```rs\nlet x = 1;\n```".into()));
+        s.blocks.push(Block::Assistant(
+            "# Head\n**bold** text\n```rs\nlet x = 1;\n```".into(),
+        ));
         let out = dump(&s, 40, 16);
-        assert!(!out.contains("**") && !out.contains("```") && !out.contains("# Head"), "{out}");
+        assert!(
+            !out.contains("**") && !out.contains("```") && !out.contains("# Head"),
+            "{out}"
+        );
         assert!(out.contains("Head") && out.contains("╭─ rs") && out.contains("let x = 1;"));
     }
 
     fn with_workers() -> ChatState {
         use pipishrimp_protocol::{AgentActivityKind, AgentRole, AgentStatus, TokenUsage};
-        let mut s = ChatState { session_id: Some("s1".into()), model: Some("claude-opus-5-5".into()), ..Default::default() };
-        s.agents.started("a1", "w1", AgentRole::Explore, "claude-haiku-5-5", "scan");
-        s.agents.started("a2", "w2", AgentRole::Code, "claude-sonnet-5-5", "写代码");
-        s.agents.activity("a1", AgentActivityKind::Tool, "grep_search login(");
-        let u = TokenUsage { input_tokens: 2100, output_tokens: 300, model: None };
-        s.agents.finished("a2", AgentStatus::Done, "all done", Some(u), Some(0.0042), 9000);
+        let mut s = ChatState {
+            session_id: Some("s1".into()),
+            model: Some("claude-opus-5-5".into()),
+            ..Default::default()
+        };
+        s.agents
+            .started("a1", "w1", AgentRole::Explore, "claude-haiku-5-5", "scan");
+        s.agents
+            .started("a2", "w2", AgentRole::Code, "claude-sonnet-5-5", "写代码");
+        s.agents
+            .activity("a1", AgentActivityKind::Tool, "grep_search login(");
+        let u = TokenUsage {
+            input_tokens: 2100,
+            output_tokens: 300,
+            model: None,
+        };
+        s.agents.finished(
+            "a2",
+            AgentStatus::Done,
+            "all done",
+            Some(u),
+            Some(0.0042),
+            9000,
+        );
         s.agents.cost_update(0.42, 0.06, Some(0.31));
         s
     }
@@ -532,15 +685,32 @@ mod tests {
         for (w, h) in [(80u16, 24u16), (120, 30), (50, 20)] {
             let out = dump(&s, w, h);
             let rows: Vec<&str> = out.lines().collect();
-            let hdr = rows.iter().position(|r| r.contains("⟡ orchestrator")).unwrap_or_else(|| panic!("{out}"));
+            let hdr = rows
+                .iter()
+                .position(|r| r.contains("⟡ orchestrator"))
+                .unwrap_or_else(|| panic!("{out}"));
             let input = rows.iter().position(|r| r.starts_with('┌')).unwrap();
             assert!(hdr < input && input - hdr >= 3, "{out}");
-            assert!(rows[hdr + 1].contains("├─") && rows[hdr + 1].contains("explore"), "{out}");
-            assert!(rows[hdr + 2].contains("└─") && rows[hdr + 2].contains("✓") && rows[hdr + 2].contains("all done"), "{out}");
-            assert!(rows.iter().all(|r| unicode_width::UnicodeWidthStr::width(*r) <= w as usize));
+            assert!(
+                rows[hdr + 1].contains("├─") && rows[hdr + 1].contains("explore"),
+                "{out}"
+            );
+            assert!(
+                rows[hdr + 2].contains("└─")
+                    && rows[hdr + 2].contains("✓")
+                    && rows[hdr + 2].contains("all done"),
+                "{out}"
+            );
+            assert!(rows
+                .iter()
+                .all(|r| unicode_width::UnicodeWidthStr::width(*r) <= w as usize));
         }
         let out = dump(&s, 120, 30);
-        assert!(out.contains("⟡ 1 running") && out.contains("orch $0.42 · workers $0.06 · saved ≈ $0.31"), "{out}");
+        assert!(
+            out.contains("⟡ 1 running")
+                && out.contains("orch $0.42 · workers $0.06 · saved ≈ $0.31"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -551,7 +721,10 @@ mod tests {
         assert!(!status_line(&s).contains("orch"));
         s.agents.cost_update(0.5, 0.25, None);
         let l = status_line(&s);
-        assert!(l.contains("orch $0.50 · workers $0.25") && !l.contains("saved"), "{l}");
+        assert!(
+            l.contains("orch $0.50 · workers $0.25") && !l.contains("saved"),
+            "{l}"
+        );
     }
 
     #[test]
@@ -576,7 +749,13 @@ mod tests {
         use pipishrimp_protocol::AgentRole;
         let mut s = ChatState::default();
         for i in 1..=10 {
-            s.agents.started(&format!("a{i}"), &format!("w{i}"), AgentRole::General, "m", "t");
+            s.agents.started(
+                &format!("a{i}"),
+                &format!("w{i}"),
+                AgentRole::General,
+                "m",
+                "t",
+            );
         }
         let out = dump(&s, 100, 30);
         assert!(out.contains("+4 more"), "{out}");
@@ -588,7 +767,12 @@ mod tests {
         s.blocks.clear();
         s.agents.reset();
         use pipishrimp_protocol::{AgentRole, AgentStatus, Event, EventEnvelope};
-        let env = |e| EventEnvelope { session_id: "s1".into(), turn_id: None, seq: 1, event: e };
+        let env = |e| EventEnvelope {
+            session_id: "s1".into(),
+            turn_id: None,
+            seq: 1,
+            event: e,
+        };
         s.apply_event(env(Event::AgentStarted {
             agent_id: "a1".into(),
             parent_session_id: "s1".into(),
@@ -606,8 +790,14 @@ mod tests {
             elapsed_ms: 4200,
         }));
         let out = dump(&s, 80, 20);
-        assert!(out.contains("↳ spawned explore agent a1: find the auth code"), "{out}");
-        assert!(out.contains("✓ a1 finished (4.2s, $0.001): found it"), "{out}");
+        assert!(
+            out.contains("↳ spawned explore agent a1: find the auth code"),
+            "{out}"
+        );
+        assert!(
+            out.contains("✓ a1 finished (4.2s, $0.001): found it"),
+            "{out}"
+        );
         assert!(!out.contains("and more"));
     }
 
@@ -615,23 +805,54 @@ mod tests {
     fn worker_transcript_overlay() {
         use pipishrimp_protocol::{Event, EventEnvelope, ToolCall};
         let mut s = with_workers();
-        let wenv = |e| EventEnvelope { session_id: "w1".into(), turn_id: None, seq: 1, event: e };
-        s.apply_event(wenv(Event::TextDelta { content: "looking at **auth**".into() }));
-        s.apply_event(wenv(Event::ToolCall {
-            tool: ToolCall { id: "c1".into(), name: "grep_search".into(), arguments: r#"{"pattern":"login"}"#.into() },
+        let wenv = |e| EventEnvelope {
+            session_id: "w1".into(),
+            turn_id: None,
+            seq: 1,
+            event: e,
+        };
+        s.apply_event(wenv(Event::TextDelta {
+            content: "looking at **auth**".into(),
         }));
-        s.apply_event(wenv(Event::ToolResult { id: "c1".into(), content: "src/a.rs:1".into(), is_error: false }));
+        s.apply_event(wenv(Event::ToolCall {
+            tool: ToolCall {
+                id: "c1".into(),
+                name: "grep_search".into(),
+                arguments: r#"{"pattern":"login"}"#.into(),
+            },
+        }));
+        s.apply_event(wenv(Event::ToolResult {
+            id: "c1".into(),
+            content: "src/a.rs:1".into(),
+            is_error: false,
+        }));
         // worker events never leak into the main transcript
         assert!(s.blocks.is_empty());
         s.agents.view = Some("a1".into());
         let out = dump(&s, 70, 14);
         let first = out.lines().next().unwrap();
-        assert!(first.contains("◆ explore · claude-haiku-5-5 · ") && first.contains("running"), "{out}");
-        assert!(out.contains("looking at") && !out.contains("**") && out.contains("✓ grep_search"), "{out}");
-        assert!(out.contains("Esc back") && !out.contains("message ("), "{out}");
+        assert!(
+            first.contains("◆ explore · claude-haiku-5-5 · ") && first.contains("running"),
+            "{out}"
+        );
+        assert!(
+            out.contains("looking at") && !out.contains("**") && out.contains("✓ grep_search"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Esc back") && !out.contains("message ("),
+            "{out}"
+        );
         // finished worker shows its summary
         s.agents.view = Some("a2".into());
         let out = dump(&s, 70, 14);
-        assert!(out.contains("done 9s") && out.contains("── summary ──") && out.replace(" ", "").contains("all done".replace(" ", "").as_str()), "{out}");
+        assert!(
+            out.contains("done 9s")
+                && out.contains("── summary ──")
+                && out
+                    .replace(" ", "")
+                    .contains("all done".replace(" ", "").as_str()),
+            "{out}"
+        );
     }
 }

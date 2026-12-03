@@ -147,7 +147,12 @@ impl OnboardState {
                     .flatten()
                     .filter(|k| !k.is_empty())
             }))
-            .with_configured(super::config::load().ok().flatten().and_then(|c| c.provider));
+            .with_configured(
+                super::config::load()
+                    .ok()
+                    .flatten()
+                    .and_then(|c| c.provider),
+            );
         if let Some(id) = START_PROVIDER.get() {
             s.start_at_provider(id);
         }
@@ -184,7 +189,10 @@ impl OnboardState {
     pub fn model_options(&self) -> Vec<String> {
         let base: Vec<String> = match &self.live_models {
             Some(l) => l.clone(),
-            None => self.provider.map(|p| p.models.iter().map(|m| m.to_string()).collect()).unwrap_or_default(),
+            None => self
+                .provider
+                .map(|p| p.models.iter().map(|m| m.to_string()).collect())
+                .unwrap_or_default(),
         };
         let mut out = base;
         if self.live_models.is_some() && !self.model.is_empty() && !out.contains(&self.model) {
@@ -205,7 +213,9 @@ impl OnboardState {
         self.fetch_sig = Some(sig);
         self.live_models = None;
         self.models_loading = false;
-        let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
         self.models_loading = true;
         let slot: ModelSlot = Arc::default();
         self.models_slot = slot.clone();
@@ -230,7 +240,8 @@ impl OnboardState {
             },
             api_key: self.api_key.clone(),
             provider,
-            key_unchanged: self.key_from_saved && self.saved_key.as_deref() == Some(self.api_key.as_str()),
+            key_unchanged: self.key_from_saved
+                && self.saved_key.as_deref() == Some(self.api_key.as_str()),
         })
     }
 
@@ -322,7 +333,8 @@ impl OnboardState {
                     KeyCode::Enter => {
                         let u = self.base_url.trim().to_string();
                         if !(u.starts_with("https://") || u.starts_with("http://")) {
-                            self.error = Some("Base URL must start with https:// (or http://)".into());
+                            self.error =
+                                Some("Base URL must start with https:// (or http://)".into());
                         } else {
                             self.base_url = u.trim_end_matches('/').to_string();
                             self.step = Step::Model;
@@ -488,7 +500,11 @@ mod tests {
         assert_eq!(s.on_key(k(KeyCode::Enter)), Action::None);
         assert_eq!(s.step, Step::Validate);
         assert_eq!(s.on_key(k(KeyCode::Enter)), Action::StartValidation);
-        assert_eq!(s.on_key(k(KeyCode::Enter)), Action::None, "ignored while running");
+        assert_eq!(
+            s.on_key(k(KeyCode::Enter)),
+            Action::None,
+            "ignored while running"
+        );
         s.set_validation(Err("network error".into()));
         assert_eq!(s.on_key(k(KeyCode::Char('r'))), Action::StartValidation);
         s.set_validation(Err("network error".into()));
@@ -557,13 +573,17 @@ mod tests {
         type_str(&mut s, "my-model");
         s.on_key(k(KeyCode::Enter));
         let o = s.outcome().unwrap();
-        assert_eq!(o.config.base_url.as_deref(), Some("https://llm.example.com/v1"));
+        assert_eq!(
+            o.config.base_url.as_deref(),
+            Some("https://llm.example.com/v1")
+        );
         assert_eq!(o.config.model.as_deref(), Some("my-model"));
     }
 
     fn with_saved(provider: &'static str, key: &'static str) -> OnboardState {
-        OnboardState::new(Box::new(|_| None))
-            .with_saved_keys(Box::new(move |id| (id == provider).then(|| key.to_string())))
+        OnboardState::new(Box::new(|_| None)).with_saved_keys(Box::new(move |id| {
+            (id == provider).then(|| key.to_string())
+        }))
     }
 
     #[test]
@@ -580,7 +600,11 @@ mod tests {
         assert_eq!(o.api_key, "sk-ant-SAVED-1234");
         let store = crate::onboarding::secrets::MemorySecretStore::default();
         crate::onboarding::persist(&o, &store).unwrap();
-        assert_eq!(store.get("provider-api-key:anthropic").unwrap(), None, "unchanged key is not rewritten");
+        assert_eq!(
+            store.get("provider-api-key:anthropic").unwrap(),
+            None,
+            "unchanged key is not rewritten"
+        );
     }
 
     #[test]
@@ -596,13 +620,18 @@ mod tests {
         assert!(!o.key_unchanged);
         let store = crate::onboarding::secrets::MemorySecretStore::default();
         crate::onboarding::persist(&o, &store).unwrap();
-        assert_eq!(store.get("provider-api-key:anthropic").unwrap().as_deref(), Some("n"));
+        assert_eq!(
+            store.get("provider-api-key:anthropic").unwrap().as_deref(),
+            Some("n")
+        );
     }
 
     #[test]
     fn env_key_beats_saved_key() {
-        let mut s = OnboardState::new(Box::new(|k| (k == "ANTHROPIC_API_KEY").then(|| "env".to_string())))
-            .with_saved_keys(Box::new(|_| Some("saved".into())));
+        let mut s = OnboardState::new(Box::new(|k| {
+            (k == "ANTHROPIC_API_KEY").then(|| "env".to_string())
+        }))
+        .with_saved_keys(Box::new(|_| Some("saved".into())));
         s.on_key(k(KeyCode::Enter));
         s.on_key(k(KeyCode::Enter));
         assert!(s.key_from_env && !s.key_from_saved);
@@ -642,7 +671,10 @@ mod tests {
         let srv = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/v1/models"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data":[{"id":"zz"},{"id":"aa"}]})))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data":[{"id":"zz"},{"id":"aa"}]})),
+            )
             .mount(&srv)
             .await;
         let mut s = state();

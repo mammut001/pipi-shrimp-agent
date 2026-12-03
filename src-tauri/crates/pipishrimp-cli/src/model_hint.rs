@@ -7,11 +7,21 @@ pub fn model_error_hint(error_text: &str, model: &str) -> Option<String> {
     if !t.contains("model") {
         return None;
     }
-    const PATTERNS: [&str; 5] = ["not found", "retired", "deprecated", "does not exist", "invalid model"];
+    const PATTERNS: [&str; 5] = [
+        "not found",
+        "retired",
+        "deprecated",
+        "does not exist",
+        "invalid model",
+    ];
     if !PATTERNS.iter().any(|p| t.contains(p)) {
         return None;
     }
-    let m = if model.trim().is_empty() { "(unknown)" } else { model };
+    let m = if model.trim().is_empty() {
+        "(unknown)"
+    } else {
+        model
+    };
     Some(format!(
         "hint: your configured model \"{m}\" is unavailable. Run `pipishrimp models` and `pipishrimp config set model <id>`."
     ))
@@ -32,20 +42,28 @@ mod tests {
         ] {
             let h = model_error_hint(e, "claude-x").unwrap_or_else(|| panic!("{e}"));
             assert!(h.starts_with("hint: your configured model \"claude-x\" is unavailable."));
-            assert!(h.contains("`pipishrimp models`") && h.contains("`pipishrimp config set model <id>`"));
+            assert!(
+                h.contains("`pipishrimp models`")
+                    && h.contains("`pipishrimp config set model <id>`")
+            );
         }
     }
 
     #[test]
     fn ignores_unrelated_errors() {
         assert!(model_error_hint("rate limit exceeded", "m").is_none());
-        assert!(model_error_hint("file not found: a.txt", "m").is_none(), "needs the word model");
+        assert!(
+            model_error_hint("file not found: a.txt", "m").is_none(),
+            "needs the word model"
+        );
         assert!(model_error_hint("model overloaded, try later", "m").is_none());
         assert!(model_error_hint("", "m").is_none());
     }
 
     #[test]
     fn empty_model_name() {
-        assert!(model_error_hint("model not found", "").unwrap().contains("(unknown)"));
+        assert!(model_error_hint("model not found", "")
+            .unwrap()
+            .contains("(unknown)"));
     }
 }

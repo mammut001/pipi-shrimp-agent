@@ -6,6 +6,11 @@
 //! end, or cancelled) or `error` (model failure, tool-round budget exceeded,
 //! completion rejected).
 
+use crate::capability::{CapabilityError, ClientLink};
+use crate::compaction::{
+    self, compact_context, CompactError, CompactParams, CompactionConfig, CompactionMarker,
+    SessionContext,
+};
 use crate::completion::acceptance::AcceptanceRunDeps;
 use crate::completion::{
     append_completion_ledger_entry, build_completion_repair_message, build_stall_nudge,
@@ -13,18 +18,14 @@ use crate::completion::{
     run_acceptance_commands, CompletionContract, CompletionLedger, CompletionLedgerEntry,
     StallSignalInput,
 };
-use crate::compaction::{
-    self, compact_context, CompactParams, CompactError, CompactionConfig, CompactionMarker,
-    SessionContext,
-};
+use crate::orchestrator::{self, Orchestrator, OrchestratorToolExecutor};
 use crate::traits::*;
 use futures::StreamExt;
 use pipishrimp_protocol::{
-    CancelReason, CompletionState, Event, EventEnvelope, PathRewrite, PermissionDecision,
-    PermissionMode, RiskLevel, OrchestratorConfig, SessionCreateParams, TokenUsage, ToolCall, ToolRef,
+    CancelReason, CompletionState, Event, EventEnvelope, OrchestratorConfig, PathRewrite,
+    PermissionDecision, PermissionMode, RiskLevel, SessionCreateParams, TokenUsage, ToolCall,
+    ToolRef,
 };
-use crate::orchestrator::{self, Orchestrator, OrchestratorToolExecutor};
-use crate::capability::{CapabilityError, ClientLink};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -276,7 +277,12 @@ impl SessionRuntime {
     pub(crate) fn emit_to(&self, session_id: &str, turn_id: Option<String>, event: Event) {
         let state = self.inner.sessions.lock().unwrap().get(session_id).cloned();
         if let Some(state) = state {
-            Emitter { state, tx: self.inner.tx.clone(), turn_id }.emit(event);
+            Emitter {
+                state,
+                tx: self.inner.tx.clone(),
+                turn_id,
+            }
+            .emit(event);
         }
     }
 
@@ -413,7 +419,8 @@ impl SessionRuntime {
         id: &str,
     ) -> Result<(SessionMeta, usize, u64), RuntimeError> {
         let state = self.ensure_state(id).await?;
-        let count = compaction::visible_messages(self.inner.deps.store.load_messages(id).await?).len();
+        let count =
+            compaction::visible_messages(self.inner.deps.store.load_messages(id).await?).len();
         let last_seq = state.log.lock().unwrap().next_seq - 1;
         let meta = state.meta.lock().unwrap().clone();
         Ok((meta, count, last_seq))
@@ -604,7 +611,12 @@ impl SessionRuntime {
     }
 
     /// Effective context window: turn override, config override, model table.
-    fn window_for(&self, turn: Option<u64>, provider_model: Option<&str>, model: Option<&str>) -> u64 {
+    fn window_for(
+        &self,
+        turn: Option<u64>,
+        provider_model: Option<&str>,
+        model: Option<&str>,
+    ) -> u64 {
         turn.or(self.inner.config.context_window)
             .unwrap_or_else(|| compaction::context_window_for_model(provider_model.or(model)))
             .max(1)
@@ -852,7 +864,8 @@ impl TurnCtx {
     /// Estimated size of the next request (heuristic, raised to the
     /// provider-reported size of the previous call plus what was added since).
     fn estimate_request(&self, overhead: u64) -> u64 {
-        let heuristic = overhead + compaction::estimate_messages_tokens(&self.ctx.view(self.trunc_upto));
+        let heuristic =
+            overhead + compaction::estimate_messages_tokens(&self.ctx.view(self.trunc_upto));
         match self.last_prompt {
             Some((real, raw_len)) if raw_len <= self.ctx.raw.len() => {
                 heuristic.max(real + compaction::estimate_messages_tokens(&self.ctx.raw[raw_len..]))
@@ -889,27 +902,29 @@ impl TurnCtx {
             Ok(None)
         } else {
             compact_context(
-            &self.ctx,
-            CompactParams {
-                llm: self.deps().llm.as_ref(),
-                model: model.clone().or(provider_model),
-                provider: self.options.provider.clone(),
-                window,
-                config: &cfg,
-                overhead_tokens: overhead,
-                keep_cap_ratio: None,
-                instructions: None,
-                cancel: self.cancel.clone(),
-            },
-        )
-        .await
+                &self.ctx,
+                CompactParams {
+                    llm: self.deps().llm.as_ref(),
+                    model: model.clone().or(provider_model),
+                    provider: self.options.provider.clone(),
+                    window,
+                    config: &cfg,
+                    overhead_tokens: overhead,
+                    keep_cap_ratio: None,
+                    instructions: None,
+                    cancel: self.cancel.clone(),
+                },
+            )
+            .await
         };
         match res {
             Err(CompactError::Cancelled) => return Err(LoopEnd::Cancelled),
             Err(CompactError::Failed(e)) => {
                 self.summary_failed = true;
                 self.emitter.emit(Event::StatusUpdate {
-                    message: format!("context compaction failed ({e}); dropping old tool output instead"),
+                    message: format!(
+                        "context compaction failed ({e}); dropping old tool output instead"
+                    ),
                 });
             }
             Ok(None) => {}
@@ -986,7 +1001,11 @@ impl TurnCtx {
                     self.emitter.emit(Event::StatusUpdate {
                         message: format!("{n} agent result(s) delivered to the orchestrator"),
                     });
-                    text = if text.trim().is_empty() { block } else { format!("{block}\n\n{text}") };
+                    text = if text.trim().is_empty() {
+                        block
+                    } else {
+                        format!("{block}\n\n{text}")
+                    };
                 }
                 None if self.continuation => return Outcome::Done,
                 None => {}
@@ -1196,7 +1215,9 @@ impl TurnCtx {
                     }
                     Some(Ok(LlmChunk::ToolCall(c))) => {
                         // Observers see the call as it will run (after path rewrites).
-                        self.emitter.emit(Event::ToolCall { tool: self.rewritten(&c) });
+                        self.emitter.emit(Event::ToolCall {
+                            tool: self.rewritten(&c),
+                        });
                         calls.push(c);
                     }
                     Some(Ok(LlmChunk::Usage(u))) => {
@@ -1253,20 +1274,21 @@ impl TurnCtx {
                 // Path rewrites first, then the client's gate, then permissions:
                 // every later check (and the engine's path_security) sees the
                 // rewritten call; the stored history keeps the model's original.
-                let authorized: Result<ToolCall, String> = match self.gate(self.rewritten(call)).await {
-                    // A gate/permission wait that ended because of cancellation is not a denial.
-                    Err(_) if self.cancel.is_cancelled() => {
-                        return self.cancel_remaining(&calls[i..]).await
-                    }
-                    Err(msg) => Err(msg),
-                    Ok(exec_call) => match self.authorize(&exec_call).await {
+                let authorized: Result<ToolCall, String> =
+                    match self.gate(self.rewritten(call)).await {
+                        // A gate/permission wait that ended because of cancellation is not a denial.
                         Err(_) if self.cancel.is_cancelled() => {
                             return self.cancel_remaining(&calls[i..]).await
                         }
                         Err(msg) => Err(msg),
-                        Ok(()) => Ok(exec_call),
-                    },
-                };
+                        Ok(exec_call) => match self.authorize(&exec_call).await {
+                            Err(_) if self.cancel.is_cancelled() => {
+                                return self.cancel_remaining(&calls[i..]).await
+                            }
+                            Err(msg) => Err(msg),
+                            Ok(()) => Ok(exec_call),
+                        },
+                    };
                 let (content, is_error) = match authorized {
                     Err(msg) => (msg, true),
                     Ok(exec_call) => {
@@ -1330,8 +1352,14 @@ impl TurnCtx {
 
     /// The call with this turn's `pathRewrites` applied (a clone when none apply).
     fn rewritten(&self, call: &ToolCall) -> ToolCall {
-        match crate::pathrewrite::rewrite_arguments_str(&call.arguments, &self.options.path_rewrites) {
-            Some(arguments) => ToolCall { arguments, ..call.clone() },
+        match crate::pathrewrite::rewrite_arguments_str(
+            &call.arguments,
+            &self.options.path_rewrites,
+        ) {
+            Some(arguments) => ToolCall {
+                arguments,
+                ..call.clone()
+            },
             None => call.clone(),
         }
     }
@@ -1363,16 +1391,21 @@ impl TurnCtx {
         let timeout = self.rt.inner.config.tool_gate_timeout;
         match link.tool_gate(&call, arguments, &tctx, timeout).await {
             Ok(r) if r.allow => match r.arguments {
-                Some(v @ serde_json::Value::Object(_)) => {
-                    Ok(ToolCall { arguments: v.to_string(), ..call })
-                }
+                Some(v @ serde_json::Value::Object(_)) => Ok(ToolCall {
+                    arguments: v.to_string(),
+                    ..call
+                }),
                 _ => Ok(call),
             },
             Ok(r) => {
                 let reason = r
                     .reason
                     .unwrap_or_else(|| format!("Tool \"{}\" is blocked.", call.name));
-                Err(tool_disabled_result(&call.name, &reason, r.cause.as_deref()))
+                Err(tool_disabled_result(
+                    &call.name,
+                    &reason,
+                    r.cause.as_deref(),
+                ))
             }
             Err(CapabilityError::Cancelled) => Err("Cancelled by user.".to_string()),
             Err(e) => Err(tool_disabled_result(
@@ -1392,7 +1425,11 @@ impl TurnCtx {
                 return Err(format!(
                     "Tool '{}' is disabled for this run. Allowed tools: {}",
                     call.name,
-                    if allowed.is_empty() { "(none)".to_string() } else { allowed.join(", ") }
+                    if allowed.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        allowed.join(", ")
+                    }
                 ));
             }
         }

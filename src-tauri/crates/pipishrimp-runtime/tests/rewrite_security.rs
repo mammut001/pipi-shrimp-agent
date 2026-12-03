@@ -56,7 +56,9 @@ async fn run_call(
             .expect("timeout")
             .unwrap();
         match env.event {
-            Event::ToolResult { content, is_error, .. } => result = Some((content, is_error)),
+            Event::ToolResult {
+                content, is_error, ..
+            } => result = Some((content, is_error)),
             Event::TurnComplete { .. } | Event::Error { .. } => break,
             _ => {}
         }
@@ -87,8 +89,14 @@ async fn rewritten_path_is_used_for_a_normal_write() {
     )
     .await;
     assert!(!is_error, "{content}");
-    assert_eq!(std::fs::read_to_string(code.join("a.txt")).unwrap(), "hello");
-    assert!(!exp.join("a.txt").exists(), "the original dir must stay untouched");
+    assert_eq!(
+        std::fs::read_to_string(code.join("a.txt")).unwrap(),
+        "hello"
+    );
+    assert!(
+        !exp.join("a.txt").exists(),
+        "the original dir must stay untouched"
+    );
 }
 
 #[tokio::test]
@@ -109,7 +117,10 @@ async fn dotdot_through_the_rewritten_prefix_cannot_escape() {
         let (content, is_error) =
             run_call(&work, "read_file", json!({"path": p}), rule(&exp, &code)).await;
         assert!(!content.contains("TOPSECRET"), "{p}: {content}");
-        assert!(is_error, "{p}: expected a path_security error, got {content}");
+        assert!(
+            is_error,
+            "{p}: expected a path_security error, got {content}"
+        );
     }
     // A write through `..` must not create a file outside the work dir either.
     let target = root.join("planted.txt");
@@ -154,5 +165,8 @@ async fn symlink_inside_the_rewrite_target_cannot_escape() {
         rule(&exp, &code),
     )
     .await;
-    assert!(!outside.join("planted.txt").exists(), "symlink write escaped");
+    assert!(
+        !outside.join("planted.txt").exists(),
+        "symlink write escaped"
+    );
 }

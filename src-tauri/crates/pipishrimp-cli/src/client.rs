@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use pipishrimp_protocol::{
     method, AgentCancelParams, AgentCancelResult, AgentListParams, AgentListResult, AgentSummary,
-    ClientKind, EventEnvelope, OrchestratorConfig, InitializeParams, InitializeResult, PermissionDecision,
-    PermissionMode, PermissionRespondParams, RequestId, RpcError, SessionCreateParams, SessionRef,
-    TurnCancelParams, TurnSendParams, TurnSendResult, PROTOCOL_VERSION,
+    ClientKind, EventEnvelope, InitializeParams, InitializeResult, OrchestratorConfig,
+    PermissionDecision, PermissionMode, PermissionRespondParams, RequestId, RpcError,
+    SessionCreateParams, SessionRef, TurnCancelParams, TurnSendParams, TurnSendResult,
+    PROTOCOL_VERSION,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -50,13 +51,21 @@ impl ChildTransport {
             .spawn()?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
-        Ok(Self { child, stdin, stdout })
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+        })
     }
 }
 
 impl Transport for ChildTransport {
     fn into_io(self: Box<Self>) -> TransportIo {
-        let Self { child, stdin, stdout } = *self;
+        let Self {
+            child,
+            stdin,
+            stdout,
+        } = *self;
         TransportIo {
             reader: Box::new(stdout),
             writer: Box::new(stdin),
@@ -84,7 +93,11 @@ impl DuplexTransport {
 impl Transport for DuplexTransport {
     fn into_io(self: Box<Self>) -> TransportIo {
         let (r, w) = tokio::io::split(self.io);
-        TransportIo { reader: Box::new(r), writer: Box::new(w), guard: None }
+        TransportIo {
+            reader: Box::new(r),
+            writer: Box::new(w),
+            guard: None,
+        }
     }
 }
 
@@ -160,7 +173,12 @@ impl Client {
             next_id: AtomicI64::new(1),
             _guard: StdMutex::new(io.guard),
         };
-        (Client { inner: Arc::new(inner) }, rx)
+        (
+            Client {
+                inner: Arc::new(inner),
+            },
+            rx,
+        )
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, ClientError> {
@@ -198,19 +216,26 @@ impl Client {
         client: ClientKind,
         capabilities: Vec<String>,
     ) -> Result<InitializeResult, ClientError> {
-        let p = InitializeParams { protocol_version: PROTOCOL_VERSION, client, capabilities };
-        self.call_typed(method::INITIALIZE, serde_json::to_value(p)?).await
+        let p = InitializeParams {
+            protocol_version: PROTOCOL_VERSION,
+            client,
+            capabilities,
+        };
+        self.call_typed(method::INITIALIZE, serde_json::to_value(p)?)
+            .await
     }
 
     pub async fn session_create(
         &self,
         params: SessionCreateParams,
     ) -> Result<SessionRef, ClientError> {
-        self.call_typed(method::SESSION_CREATE, serde_json::to_value(params)?).await
+        self.call_typed(method::SESSION_CREATE, serde_json::to_value(params)?)
+            .await
     }
 
     pub async fn session_resume(&self, session_id: &str) -> Result<SessionRef, ClientError> {
-        self.call_typed(method::SESSION_RESUME, json!({"sessionId": session_id})).await
+        self.call_typed(method::SESSION_RESUME, json!({"sessionId": session_id}))
+            .await
     }
 
     /// Accepts either a bare array or `{ "sessions": [...] }`.
@@ -227,7 +252,9 @@ impl Client {
     /// `config.set` { key, value }. Cores that do not implement it answer
     /// method-not-found; callers may ignore that.
     pub async fn config_set(&self, key: &str, value: Value) -> Result<(), ClientError> {
-        self.call(method::CONFIG_SET, json!({"key": key, "value": value})).await.map(|_| ())
+        self.call(method::CONFIG_SET, json!({"key": key, "value": value}))
+            .await
+            .map(|_| ())
     }
 
     /// `session.compact`: summarise the older part of the session's context.
@@ -240,11 +267,13 @@ impl Client {
             session_id: session_id.to_string(),
             instructions,
         };
-        self.call_typed(method::SESSION_COMPACT, serde_json::to_value(p)?).await
+        self.call_typed(method::SESSION_COMPACT, serde_json::to_value(p)?)
+            .await
     }
 
     pub async fn turn_send(&self, params: TurnSendParams) -> Result<TurnSendResult, ClientError> {
-        self.call_typed(method::TURN_SEND, serde_json::to_value(params)?).await
+        self.call_typed(method::TURN_SEND, serde_json::to_value(params)?)
+            .await
     }
 
     pub async fn turn_cancel(
@@ -252,27 +281,44 @@ impl Client {
         session_id: &str,
         turn_id: Option<String>,
     ) -> Result<(), ClientError> {
-        let p = TurnCancelParams { session_id: session_id.to_string(), turn_id };
-        self.call(method::TURN_CANCEL, serde_json::to_value(p)?).await.map(|_| ())
+        let p = TurnCancelParams {
+            session_id: session_id.to_string(),
+            turn_id,
+        };
+        self.call(method::TURN_CANCEL, serde_json::to_value(p)?)
+            .await
+            .map(|_| ())
     }
 
     /// `agent.list`: the workers spawned by an orchestrator session.
     pub async fn agent_list(&self, session_id: &str) -> Result<Vec<AgentSummary>, ClientError> {
-        let p = AgentListParams { session_id: session_id.to_string() };
-        let r: AgentListResult = self.call_typed(method::AGENT_LIST, serde_json::to_value(p)?).await?;
+        let p = AgentListParams {
+            session_id: session_id.to_string(),
+        };
+        let r: AgentListResult = self
+            .call_typed(method::AGENT_LIST, serde_json::to_value(p)?)
+            .await?;
         Ok(r.agents)
     }
 
     /// `agent.cancel`: true when a running worker was cancelled.
     pub async fn agent_cancel(&self, agent_id: &str) -> Result<bool, ClientError> {
-        let p = AgentCancelParams { agent_id: agent_id.to_string() };
-        let r: AgentCancelResult = self.call_typed(method::AGENT_CANCEL, serde_json::to_value(p)?).await?;
+        let p = AgentCancelParams {
+            agent_id: agent_id.to_string(),
+        };
+        let r: AgentCancelResult = self
+            .call_typed(method::AGENT_CANCEL, serde_json::to_value(p)?)
+            .await?;
         Ok(r.cancelled)
     }
 
     /// `config.set "orchestrator"`.
-    pub async fn config_set_orchestrator(&self, cfg: &OrchestratorConfig) -> Result<(), ClientError> {
-        self.config_set("orchestrator", serde_json::to_value(cfg)?).await
+    pub async fn config_set_orchestrator(
+        &self,
+        cfg: &OrchestratorConfig,
+    ) -> Result<(), ClientError> {
+        self.config_set("orchestrator", serde_json::to_value(cfg)?)
+            .await
     }
 
     pub async fn permission_respond(
@@ -280,8 +326,13 @@ impl Client {
         request_id: &str,
         decision: PermissionDecision,
     ) -> Result<(), ClientError> {
-        let p = PermissionRespondParams { request_id: request_id.to_string(), decision };
-        self.call(method::PERMISSION_RESPOND, serde_json::to_value(p)?).await.map(|_| ())
+        let p = PermissionRespondParams {
+            request_id: request_id.to_string(),
+            decision,
+        };
+        self.call(method::PERMISSION_RESPOND, serde_json::to_value(p)?)
+            .await
+            .map(|_| ())
     }
 }
 
@@ -312,13 +363,19 @@ pub fn with_orchestrator(mut p: TurnSendParams, cfg: Option<OrchestratorConfig>)
     p
 }
 
-async fn read_loop(reader: BoxRead, pending: Pending, events: mpsc::UnboundedSender<EventEnvelope>) {
+async fn read_loop(
+    reader: BoxRead,
+    pending: Pending,
+    events: mpsc::UnboundedSender<EventEnvelope>,
+) {
     let mut lines = BufReader::new(reader).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
         if v.get("method").and_then(Value::as_str) == Some(method::EVENT) {
             if let Some(p) = v.get("params") {
                 if let Ok(env) = serde_json::from_value::<EventEnvelope>(p.clone()) {
@@ -327,7 +384,9 @@ async fn read_loop(reader: BoxRead, pending: Pending, events: mpsc::UnboundedSen
             }
             continue;
         }
-        let Some(id) = v.get("id").and_then(|i| serde_json::from_value::<RequestId>(i.clone()).ok())
+        let Some(id) = v
+            .get("id")
+            .and_then(|i| serde_json::from_value::<RequestId>(i.clone()).ok())
         else {
             continue;
         };

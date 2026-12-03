@@ -28,7 +28,9 @@ pub fn spawn_sessions(script: Vec<(Option<String>, Event)>) -> (DuplexTransport,
         let perm = Arc::new(Notify::new());
         let mut lines = BufReader::new(r).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            let Ok(req) = serde_json::from_str::<Value>(&line) else { continue };
+            let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
             let id = req["id"].clone();
             let m = req["method"].as_str().unwrap_or("").to_string();
             let params = req["params"].clone();
@@ -98,22 +100,36 @@ mod tests {
     #[tokio::test]
     async fn client_roundtrip_and_events() {
         let (t, rec) = spawn(vec![
-            Event::TextDelta { content: "hi".into() },
+            Event::TextDelta {
+                content: "hi".into(),
+            },
             Event::TurnComplete { token_usage: None },
         ]);
         let (client, mut events) = Client::connect(Box::new(t));
         let init = client.initialize(ClientKind::Tui, vec![]).await.unwrap();
         assert_eq!(init.core_version, "mock");
-        let s = client.session_create(SessionCreateParams::default()).await.unwrap();
+        let s = client
+            .session_create(SessionCreateParams::default())
+            .await
+            .unwrap();
         assert_eq!(s.session_id, "s1");
         assert_eq!(client.session_list().await.unwrap().len(), 2);
-        client.turn_send(turn_params("s1", "yo", None, vec![])).await.unwrap();
+        client
+            .turn_send(turn_params("s1", "yo", None, vec![]))
+            .await
+            .unwrap();
         let e1 = events.recv().await.unwrap();
         assert!(matches!(e1.event, Event::TextDelta { .. }));
         assert_eq!(e1.seq, 1);
-        assert!(matches!(events.recv().await.unwrap().event, Event::TurnComplete { .. }));
+        assert!(matches!(
+            events.recv().await.unwrap().event,
+            Event::TurnComplete { .. }
+        ));
         client.turn_cancel("s1", None).await.unwrap();
-        client.permission_respond("p", PermissionDecision::Deny).await.unwrap();
+        client
+            .permission_respond("p", PermissionDecision::Deny)
+            .await
+            .unwrap();
         let methods: Vec<String> = rec.lock().unwrap().iter().map(|(m, _)| m.clone()).collect();
         assert!(methods.contains(&"turn.cancel".to_string()));
         let err = client.call("nope", json!({})).await.unwrap_err();
@@ -135,7 +151,10 @@ mod tests {
         let (client, _events) = Client::connect(Box::new(t));
         assert!(client.agent_list("s1").await.unwrap().is_empty());
         assert!(client.agent_cancel("a1").await.unwrap());
-        let cfg = pipishrimp_protocol::OrchestratorConfig { enabled: true, ..Default::default() };
+        let cfg = pipishrimp_protocol::OrchestratorConfig {
+            enabled: true,
+            ..Default::default()
+        };
         client.config_set_orchestrator(&cfg).await.unwrap();
         let got = rec.lock().unwrap().clone();
         assert!(got.contains(&("agent.list".to_string(), json!({"sessionId":"s1"}))));
@@ -149,8 +168,14 @@ mod tests {
     #[test]
     fn turn_override_is_set_only_when_asked() {
         let p = crate::client::turn_params("s", "t", None, vec![]);
-        assert!(crate::client::with_orchestrator(p.clone(), None).overrides.orchestrator.is_none());
-        let cfg = pipishrimp_protocol::OrchestratorConfig { enabled: true, ..Default::default() };
+        assert!(crate::client::with_orchestrator(p.clone(), None)
+            .overrides
+            .orchestrator
+            .is_none());
+        let cfg = pipishrimp_protocol::OrchestratorConfig {
+            enabled: true,
+            ..Default::default()
+        };
         let q = crate::client::with_orchestrator(p, Some(cfg.clone()));
         assert_eq!(q.overrides.orchestrator, Some(cfg));
         let v = serde_json::to_value(&q).unwrap();

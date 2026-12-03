@@ -10,9 +10,7 @@
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use pipishrimp_core::{ChatMessage, Role, SessionMeta, SessionStore};
-use pipishrimp_engine::database::{
-    self, DbMessage, DbSession,
-};
+use pipishrimp_engine::database::{self, DbMessage, DbSession};
 use pipishrimp_protocol::ToolCall;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
@@ -126,9 +124,8 @@ pub fn to_db_message(session_id: &str, m: &ChatMessage) -> DbMessage {
         Role::Assistant => (
             "assistant",
             m.content.clone(),
-            (!m.tool_calls.is_empty()).then(|| {
-                serde_json::to_string(&m.tool_calls).unwrap_or_else(|_| "[]".to_string())
-            }),
+            (!m.tool_calls.is_empty())
+                .then(|| serde_json::to_string(&m.tool_calls).unwrap_or_else(|_| "[]".to_string())),
         ),
         Role::Tool => (
             "user",
@@ -166,7 +163,11 @@ pub fn from_db_message(m: DbMessage) -> ChatMessage {
                         .filter_map(|v| {
                             // Accepts both our {id,..} and the desktop's {tool_call_id,..}.
                             Some(ToolCall {
-                                id: v.get("id").or_else(|| v.get("tool_call_id"))?.as_str()?.to_string(),
+                                id: v
+                                    .get("id")
+                                    .or_else(|| v.get("tool_call_id"))?
+                                    .as_str()?
+                                    .to_string(),
                                 name: v.get("name")?.as_str()?.to_string(),
                                 arguments: match v.get("arguments")? {
                                     serde_json::Value::String(s) => s.clone(),
@@ -194,9 +195,7 @@ pub fn from_db_message(m: DbMessage) -> ChatMessage {
     }
 }
 
-async fn blocking<T: Send + 'static>(
-    f: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| anyhow!("storage task failed: {e}"))?
@@ -289,9 +288,15 @@ mod tests {
 
     #[test]
     fn title_prefix_roundtrip() {
-        assert_eq!(decode_title(&encode_title("job", Some("p-1"))), (Some("p-1".into()), "job".into()));
+        assert_eq!(
+            decode_title(&encode_title("job", Some("p-1"))),
+            (Some("p-1".into()), "job".into())
+        );
         assert_eq!(decode_title("plain"), (None, "plain".into()));
-        assert_eq!(decode_title("[agent-of:] x"), (None, "[agent-of:] x".into()));
+        assert_eq!(
+            decode_title("[agent-of:] x"),
+            (None, "[agent-of:] x".into())
+        );
     }
 
     #[tokio::test]
@@ -313,14 +318,23 @@ mod tests {
         assert_eq!(got.project_folder.as_deref(), Some("/tmp/p"));
         assert_eq!(got.title.as_deref(), Some("t"));
         assert!(s.get_session("nope").await.unwrap().is_none());
-        assert!(s.list_sessions().await.unwrap().iter().any(|m| m.id == "rt-1"));
+        assert!(s
+            .list_sessions()
+            .await
+            .unwrap()
+            .iter()
+            .any(|m| m.id == "rt-1"));
     }
 
     #[tokio::test]
     async fn messages_roundtrip_in_order_with_tools() {
         let s = store();
         s.create_session(meta("rt-2")).await.unwrap();
-        let call = ToolCall { id: "c1".into(), name: "read_file".into(), arguments: "{\"path\":\"a\"}".into() };
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{\"path\":\"a\"}".into(),
+        };
         let msgs = vec![
             ChatMessage::user("hi"),
             ChatMessage::assistant("", vec![call.clone()]),
@@ -337,8 +351,12 @@ mod tests {
     async fn append_does_not_wipe_history_and_bumps_updated_at() {
         let s = store();
         s.create_session(meta("rt-3")).await.unwrap();
-        s.append_messages("rt-3", &[ChatMessage::user("one")]).await.unwrap();
-        s.append_messages("rt-3", &[ChatMessage::user("two")]).await.unwrap();
+        s.append_messages("rt-3", &[ChatMessage::user("one")])
+            .await
+            .unwrap();
+        s.append_messages("rt-3", &[ChatMessage::user("two")])
+            .await
+            .unwrap();
         assert_eq!(s.load_messages("rt-3").await.unwrap().len(), 2);
         assert!(s.get_session("rt-3").await.unwrap().unwrap().updated_at > 10);
     }
@@ -356,7 +374,11 @@ mod tests {
         };
         s.append_messages(
             "rt-4",
-            &[ChatMessage::user("old"), marker.to_message(), ChatMessage::user("new")],
+            &[
+                ChatMessage::user("old"),
+                marker.to_message(),
+                ChatMessage::user("new"),
+            ],
         )
         .await
         .unwrap();

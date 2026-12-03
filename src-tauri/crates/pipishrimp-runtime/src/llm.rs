@@ -121,7 +121,11 @@ fn convert_messages(request: &ChatRequest) -> (Vec<Message>, Option<String>) {
 
 /// Known provider ids the engine can use as a hint; others are inferred.
 fn provider_hint(id: &str) -> Option<&str> {
-    matches!(id, "anthropic" | "openai" | "minimax" | "deepseek" | "gemini").then_some(id)
+    matches!(
+        id,
+        "anthropic" | "openai" | "minimax" | "deepseek" | "gemini"
+    )
+    .then_some(id)
 }
 
 /// Effective provider for one request: the per-turn override (missing fields
@@ -138,10 +142,16 @@ fn resolve_provider(
     let style = match o.style.as_str() {
         "anthropic" => ProviderStyle::Anthropic,
         "openai" => ProviderStyle::OpenAi,
-        other => return Err(anyhow!("unsupported provider style `{other}` in turn override")),
+        other => {
+            return Err(anyhow!(
+                "unsupported provider style `{other}` in turn override"
+            ))
+        }
     };
     let pick = |ov: &Option<String>, fallback: Option<&String>| {
-        ov.clone().filter(|s| !s.is_empty()).or_else(|| fallback.cloned())
+        ov.clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| fallback.cloned())
     };
     let base_url = pick(&o.base_url, global.as_ref().map(|g| &g.base_url));
     let model = pick(&o.model, global.as_ref().map(|g| &g.model));
@@ -236,7 +246,11 @@ impl LlmClient for EngineLlmClient {
                     let _ = tx.send(Ok(LlmChunk::Usage(TokenUsage {
                         input_tokens: resp.usage.input_tokens.max(0) as u64,
                         output_tokens: resp.usage.output_tokens.max(0) as u64,
-                        model: Some(if resp.model.is_empty() { model } else { resp.model }),
+                        model: Some(if resp.model.is_empty() {
+                            model
+                        } else {
+                            resp.model
+                        }),
                     })));
                 }
                 Err(e) => {
@@ -308,14 +322,26 @@ mod tests {
     fn text_of(chunks: &[LlmChunk]) -> String {
         chunks
             .iter()
-            .filter_map(|c| if let LlmChunk::Text(t) = c { Some(t.as_str()) } else { None })
+            .filter_map(|c| {
+                if let LlmChunk::Text(t) = c {
+                    Some(t.as_str())
+                } else {
+                    None
+                }
+            })
             .collect()
     }
 
     fn calls_of(chunks: &[LlmChunk]) -> Vec<ToolCall> {
         chunks
             .iter()
-            .filter_map(|c| if let LlmChunk::ToolCall(t) = c { Some(t.clone()) } else { None })
+            .filter_map(|c| {
+                if let LlmChunk::ToolCall(t) = c {
+                    Some(t.clone())
+                } else {
+                    None
+                }
+            })
             .collect()
     }
 
@@ -357,16 +383,30 @@ mod tests {
             ]))
             .mount(&server)
             .await;
-        let c = client(ProviderStyle::Anthropic, "anthropic", format!("{}/v1", server.uri()));
+        let c = client(
+            ProviderStyle::Anthropic,
+            "anthropic",
+            format!("{}/v1", server.uri()),
+        );
         let mut s = c.stream_chat(core_defined_request()).await.unwrap();
         while s.next().await.is_some() {}
         let tools = sent_tools(&server).await;
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-        assert!(names.contains(&"read_file") && names.contains(&"spawn_agent"), "{names:?}");
+        assert!(
+            names.contains(&"read_file") && names.contains(&"spawn_agent"),
+            "{names:?}"
+        );
         let spawn = tools.iter().find(|t| t["name"] == "spawn_agent").unwrap();
         assert_eq!(spawn["input_schema"]["required"][0], "task");
-        assert_eq!(names.iter().filter(|n| **n == "read_file").count(), 1, "no duplicates");
-        assert!(!names.contains(&"write_file"), "catalog tools not allowed stay filtered out: {names:?}");
+        assert_eq!(
+            names.iter().filter(|n| **n == "read_file").count(),
+            1,
+            "no duplicates"
+        );
+        assert!(
+            !names.contains(&"write_file"),
+            "catalog tools not allowed stay filtered out: {names:?}"
+        );
     }
 
     #[tokio::test]
@@ -380,7 +420,11 @@ mod tests {
             ]))
             .mount(&server)
             .await;
-        let c = client(ProviderStyle::OpenAi, "openai", format!("{}/v1", server.uri()));
+        let c = client(
+            ProviderStyle::OpenAi,
+            "openai",
+            format!("{}/v1", server.uri()),
+        );
         let mut s = c.stream_chat(core_defined_request()).await.unwrap();
         while s.next().await.is_some() {}
         let tools = sent_tools(&server).await;
@@ -388,8 +432,14 @@ mod tests {
             .iter()
             .filter_map(|t| t["function"]["name"].as_str())
             .collect();
-        assert!(names.contains(&"read_file") && names.contains(&"spawn_agent"), "{names:?}");
-        let spawn = tools.iter().find(|t| t["function"]["name"] == "spawn_agent").unwrap();
+        assert!(
+            names.contains(&"read_file") && names.contains(&"spawn_agent"),
+            "{names:?}"
+        );
+        let spawn = tools
+            .iter()
+            .find(|t| t["function"]["name"] == "spawn_agent")
+            .unwrap();
         assert_eq!(spawn["type"], "function");
         assert_eq!(spawn["function"]["parameters"]["required"][0], "task");
         assert!(!names.contains(&"write_file"), "{names:?}");
@@ -416,7 +466,11 @@ mod tests {
             ]))
             .mount(&server)
             .await;
-        let c = client(ProviderStyle::Anthropic, "anthropic", format!("{}/v1", server.uri()));
+        let c = client(
+            ProviderStyle::Anthropic,
+            "anthropic",
+            format!("{}/v1", server.uri()),
+        );
         let chunks = collect(&c).await;
         assert_eq!(text_of(&chunks), "Hello");
         let calls = calls_of(&chunks);
@@ -449,7 +503,11 @@ mod tests {
             ]))
             .mount(&server)
             .await;
-        let c = client(ProviderStyle::OpenAi, "openai", format!("{}/v1", server.uri()));
+        let c = client(
+            ProviderStyle::OpenAi,
+            "openai",
+            format!("{}/v1", server.uri()),
+        );
         let chunks = collect(&c).await;
         assert_eq!(text_of(&chunks), "Hi there");
         let calls = calls_of(&chunks);
@@ -465,10 +523,16 @@ mod tests {
     async fn http_error_surfaces_as_stream_error() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(401).set_body_string("{\"error\":{\"message\":\"bad key\"}}"))
+            .respond_with(
+                ResponseTemplate::new(401).set_body_string("{\"error\":{\"message\":\"bad key\"}}"),
+            )
             .mount(&server)
             .await;
-        let c = client(ProviderStyle::OpenAi, "openai", format!("{}/v1", server.uri()));
+        let c = client(
+            ProviderStyle::OpenAi,
+            "openai",
+            format!("{}/v1", server.uri()),
+        );
         let mut s = c.stream_chat(req()).await.unwrap();
         let mut saw_err = false;
         while let Some(i) = s.next().await {
@@ -512,7 +576,10 @@ mod tests {
         // incomplete override without a global provider
         assert!(resolve_provider(None, Some(&over)).is_err());
         // bad style
-        let bad = pipishrimp_protocol::ProviderConfig { style: "weird".into(), ..over };
+        let bad = pipishrimp_protocol::ProviderConfig {
+            style: "weird".into(),
+            ..over
+        };
         assert!(resolve_provider(None, Some(&bad)).is_err());
     }
 
@@ -525,7 +592,11 @@ mod tests {
                 ChatMessage::user("q"),
                 ChatMessage::assistant(
                     "",
-                    vec![ToolCall { id: "c1".into(), name: "n".into(), arguments: "{}".into() }],
+                    vec![ToolCall {
+                        id: "c1".into(),
+                        name: "n".into(),
+                        arguments: "{}".into(),
+                    }],
                 ),
                 ChatMessage::tool_result("c1", "out", false),
             ],

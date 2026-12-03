@@ -22,18 +22,17 @@ pub mod tools;
 use crate::runtime::{RuntimeError, SessionRuntime, TurnOptions, WeakRuntime};
 use crate::traits::SessionMeta;
 use locks::{LockRegistry, WorkerLocks};
-pub use pricing::{ModelPrice, PricingProvider, StaticPricing};
 use pipishrimp_protocol::{
-    AgentActivityKind, AgentRole, AgentStatus, AgentSummary, Event, OrchestratorConfig,
-    TokenUsage,
+    AgentActivityKind, AgentRole, AgentStatus, AgentSummary, Event, OrchestratorConfig, TokenUsage,
 };
+pub use pricing::{ModelPrice, PricingProvider, StaticPricing};
 use prompts::{cap_summary, result_block, results_message, role_allowlist, role_name};
-pub use tools::OrchestratorToolExecutor;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
+pub use tools::OrchestratorToolExecutor;
 
 /// Minimum spacing of `agent_activity` events per agent (<= 4 per second).
 pub const ACTIVITY_MIN_INTERVAL: Duration = Duration::from_millis(250);
@@ -81,7 +80,9 @@ impl Worker {
         let elapsed_ms = if s.finished {
             s.elapsed_ms
         } else {
-            s.started_at.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0)
+            s.started_at
+                .map(|t| t.elapsed().as_millis() as u64)
+                .unwrap_or(0)
         };
         AgentSummary {
             agent_id: self.id.clone(),
@@ -207,7 +208,12 @@ impl Orchestrator {
     }
 
     pub(crate) fn locks_for(&self, parent: &str) -> Option<Arc<LockRegistry>> {
-        self.state.lock().unwrap().sessions.get(parent).map(|s| s.locks.clone())
+        self.state
+            .lock()
+            .unwrap()
+            .sessions
+            .get(parent)
+            .map(|s| s.locks.clone())
     }
 
     /// Snapshots of the workers spawned by `sid`, in spawn order.
@@ -254,26 +260,29 @@ impl Orchestrator {
             }
             return false;
         };
-        let s = st.sessions.entry(sid.to_string()).or_insert_with(|| OrchSession {
-            enabled: true,
-            config: cfg.clone(),
-            options: options.clone(),
-            orch_model: None,
-            base_system: None,
-            semaphore: Arc::new(Semaphore::new(cfg.max_concurrent as usize)),
-            locks: LockRegistry::new(),
-            agents: vec![],
-            pending: VecDeque::new(),
-            spawned_this_user_turn: 0,
-            continuations: 0,
-            limit_notified: false,
-            cancelled: false,
-            orchestrator_usd: 0.0,
-            workers_usd: 0.0,
-            saved_usd: 0.0,
-            saved_priced: 0,
-            saved_unknown: 0,
-        });
+        let s = st
+            .sessions
+            .entry(sid.to_string())
+            .or_insert_with(|| OrchSession {
+                enabled: true,
+                config: cfg.clone(),
+                options: options.clone(),
+                orch_model: None,
+                base_system: None,
+                semaphore: Arc::new(Semaphore::new(cfg.max_concurrent as usize)),
+                locks: LockRegistry::new(),
+                agents: vec![],
+                pending: VecDeque::new(),
+                spawned_this_user_turn: 0,
+                continuations: 0,
+                limit_notified: false,
+                cancelled: false,
+                orchestrator_usd: 0.0,
+                workers_usd: 0.0,
+                saved_usd: 0.0,
+                saved_priced: 0,
+                saved_unknown: 0,
+            });
         s.enabled = true;
         if s.config.max_concurrent != cfg.max_concurrent {
             s.semaphore = Arc::new(Semaphore::new(cfg.max_concurrent as usize));
@@ -320,7 +329,9 @@ impl Orchestrator {
             .or_else(|| self.price(resolved_model));
         {
             let mut st = self.state.lock().unwrap();
-            let Some(s) = st.sessions.get_mut(sid) else { return };
+            let Some(s) = st.sessions.get_mut(sid) else {
+                return;
+            };
             if let Some(p) = price {
                 s.orchestrator_usd += p.cost_usd(usage.input_tokens, usage.output_tokens);
             }
@@ -332,11 +343,14 @@ impl Orchestrator {
         let Some(rt) = self.rt() else { return };
         let ev = {
             let st = self.state.lock().unwrap();
-            let Some(s) = st.sessions.get(sid) else { return };
+            let Some(s) = st.sessions.get(sid) else {
+                return;
+            };
             Event::CostUpdate {
                 orchestrator_usd: s.orchestrator_usd,
                 workers_usd: s.workers_usd,
-                saved_estimate_usd: (s.saved_unknown == 0 && s.saved_priced > 0).then_some(s.saved_usd),
+                saved_estimate_usd: (s.saved_unknown == 0 && s.saved_priced > 0)
+                    .then_some(s.saved_usd),
             }
         };
         rt.emit_to(sid, None, ev);
@@ -351,7 +365,9 @@ impl Orchestrator {
         let max = *self.max_auto_continuations.lock().unwrap();
         let opts = {
             let mut st = self.state.lock().unwrap();
-            let Some(s) = st.sessions.get_mut(sid) else { return };
+            let Some(s) = st.sessions.get_mut(sid) else {
+                return;
+            };
             if !s.enabled || !s.config.auto_continue || s.cancelled || s.pending.is_empty() {
                 return;
             }
@@ -426,7 +442,14 @@ impl Orchestrator {
     }
 
     pub(crate) fn cancel_all(&self) {
-        let sids: Vec<String> = self.state.lock().unwrap().sessions.keys().cloned().collect();
+        let sids: Vec<String> = self
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .keys()
+            .cloned()
+            .collect();
         for sid in sids {
             self.cancel_session(&sid, true);
         }
@@ -489,7 +512,11 @@ impl Orchestrator {
             (id, cfg, options, orch_model, base_system, sem, locks, model)
         };
 
-        let title = format!("agent {id} ({}): {}", role_name(args.role), first_line(&args.task, 60));
+        let title = format!(
+            "agent {id} ({}): {}",
+            role_name(args.role),
+            first_line(&args.task, 60)
+        );
         let meta: SessionMeta = rt
             .create_child_session(parent, title, work_dir, model_str.clone())
             .await
@@ -500,7 +527,10 @@ impl Orchestrator {
         let worker = Arc::new(Worker {
             id: id.clone(),
             role: args.role,
-            model: model_str.clone().or(orch_model.clone()).unwrap_or_else(|| "default".into()),
+            model: model_str
+                .clone()
+                .or(orch_model.clone())
+                .unwrap_or_else(|| "default".into()),
             task: args.task.clone(),
             session_id: meta.id.clone(),
             parent: parent.to_string(),
@@ -575,7 +605,17 @@ impl Orchestrator {
     }
 
     async fn run_worker(&self, rt: SessionRuntime, job: WorkerJob) -> (AgentStatus, String) {
-        let WorkerJob { permit, worker, cfg, options, base_system, model, context, sem, locks } = job;
+        let WorkerJob {
+            permit,
+            worker,
+            cfg,
+            options,
+            base_system,
+            model,
+            context,
+            sem,
+            locks,
+        } = job;
         let w = worker.clone();
         let mut throttle = Throttle::new(&rt, &w);
         let _permit = match permit {
@@ -600,10 +640,15 @@ impl Orchestrator {
         let topts = TurnOptions {
             model,
             permission_mode: Some(
-                options.permission_mode.unwrap_or(rt.config().default_permission_mode),
+                options
+                    .permission_mode
+                    .unwrap_or(rt.config().default_permission_mode),
             ),
             completion: None,
-            system_prompt: Some(prompts::worker_system_prompt(w.role, base_system.as_deref())),
+            system_prompt: Some(prompts::worker_system_prompt(
+                w.role,
+                base_system.as_deref(),
+            )),
             allowed_tools: role_allowlist(w.role),
             max_tool_rounds: Some(cfg.worker_max_tool_rounds),
             provider: options.provider.clone(),
@@ -615,7 +660,10 @@ impl Orchestrator {
         };
         let message = prompts::worker_user_message(&w.task, &context);
         if let Err(e) = rt.send_turn(&w.session_id, &message, topts).await {
-            return (AgentStatus::Failed, format!("could not start the worker turn: {e}"));
+            return (
+                AgentStatus::Failed,
+                format!("could not start the worker turn: {e}"),
+            );
         }
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(cfg.worker_timeout_secs);
@@ -666,7 +714,10 @@ impl Orchestrator {
             (Some(AgentStatus::TimedOut), _) => (
                 AgentStatus::TimedOut,
                 with_partial(
-                    &format!("Timed out after {}s and was stopped.", cfg.worker_timeout_secs),
+                    &format!(
+                        "Timed out after {}s and was stopped.",
+                        cfg.worker_timeout_secs
+                    ),
                     &partial,
                 ),
             ),
@@ -679,9 +730,10 @@ impl Orchestrator {
                     partial
                 },
             ),
-            (None, Some(Terminal::Failed(e))) => {
-                (AgentStatus::Failed, with_partial(&format!("Worker failed: {e}"), &partial))
-            }
+            (None, Some(Terminal::Failed(e))) => (
+                AgentStatus::Failed,
+                with_partial(&format!("Worker failed: {e}"), &partial),
+            ),
             (None, None) => (
                 AgentStatus::Failed,
                 with_partial("Worker ended unexpectedly (event stream closed).", &partial),
@@ -713,7 +765,10 @@ impl Orchestrator {
             s.finished = true;
             s.status = status;
             s.summary = Some(summary.clone());
-            s.elapsed_ms = s.started_at.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+            s.elapsed_ms = s
+                .started_at
+                .map(|t| t.elapsed().as_millis() as u64)
+                .unwrap_or(0);
             (s.usage.clone(), s.cost_usd, s.elapsed_ms)
         };
         let parent = w.parent.clone();
@@ -779,7 +834,10 @@ impl Orchestrator {
     ) -> Result<WaitOutcome, String> {
         let targets: Vec<Arc<Worker>> = {
             let st = self.state.lock().unwrap();
-            let s = st.sessions.get(sid).ok_or("no agents were spawned in this session")?;
+            let s = st
+                .sessions
+                .get(sid)
+                .ok_or("no agents were spawned in this session")?;
             match &ids {
                 Some(list) => {
                     let mut v = vec![];
@@ -821,7 +879,12 @@ impl Orchestrator {
         for w in &targets {
             if w.is_finished() {
                 let s = w.state.lock().unwrap();
-                finished.push((w.id.clone(), w.role, s.status, s.summary.clone().unwrap_or_default()));
+                finished.push((
+                    w.id.clone(),
+                    w.role,
+                    s.status,
+                    s.summary.clone().unwrap_or_default(),
+                ));
             } else {
                 still.push(w.id.clone());
             }
@@ -832,7 +895,12 @@ impl Orchestrator {
                 s.pending.retain(|p| !finished.iter().any(|f| f.0 == p.id));
             }
         }
-        Ok(WaitOutcome { finished, still_running: still, timed_out, cancelled })
+        Ok(WaitOutcome {
+            finished,
+            still_running: still,
+            timed_out,
+            cancelled,
+        })
     }
 }
 
@@ -895,7 +963,10 @@ impl Fold {
             }
             Event::ToolCall { tool } => {
                 self.buf.clear();
-                Some((AgentActivityKind::Tool, tool_line(&tool.name, &tool.arguments)))
+                Some((
+                    AgentActivityKind::Tool,
+                    tool_line(&tool.name, &tool.arguments),
+                ))
             }
             Event::ToolResult { .. } => {
                 self.buf.clear();
@@ -930,11 +1001,19 @@ fn snippet(s: &str, max: usize) -> String {
 /// `tool_name arg-summary` (one line).
 pub fn tool_line(name: &str, arguments: &str) -> String {
     let v: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
-    let arg = ["path", "file_path", "command", "pattern", "query", "directory", "glob"]
-        .iter()
-        .find_map(|k| v.get(*k).and_then(|x| x.as_str()))
-        .map(|s| s.replace('\n', " "))
-        .unwrap_or_default();
+    let arg = [
+        "path",
+        "file_path",
+        "command",
+        "pattern",
+        "query",
+        "directory",
+        "glob",
+    ]
+    .iter()
+    .find_map(|k| v.get(*k).and_then(|x| x.as_str()))
+    .map(|s| s.replace('\n', " "))
+    .unwrap_or_default();
     if arg.is_empty() {
         name.to_string()
     } else {
@@ -954,7 +1033,13 @@ struct Throttle<'a> {
 
 impl<'a> Throttle<'a> {
     fn new(rt: &'a SessionRuntime, w: &'a Worker) -> Self {
-        Self { rt, w, last_emit: None, last_line: None, pending: None }
+        Self {
+            rt,
+            w,
+            last_emit: None,
+            last_line: None,
+            pending: None,
+        }
     }
     fn emit(&mut self, kind: AgentActivityKind, line: String) {
         if self.last_line.as_deref() == Some(&line) {
@@ -966,11 +1051,16 @@ impl<'a> Throttle<'a> {
         self.rt.emit_to(
             &self.w.parent,
             None,
-            Event::AgentActivity { agent_id: self.w.id.clone(), kind, summary: line },
+            Event::AgentActivity {
+                agent_id: self.w.id.clone(),
+                kind,
+                summary: line,
+            },
         );
     }
     fn due(&self) -> bool {
-        self.last_emit.is_none_or(|t| t.elapsed() >= ACTIVITY_MIN_INTERVAL)
+        self.last_emit
+            .is_none_or(|t| t.elapsed() >= ACTIVITY_MIN_INTERVAL)
     }
     fn force(&mut self, kind: AgentActivityKind, line: &str) {
         self.pending = None;

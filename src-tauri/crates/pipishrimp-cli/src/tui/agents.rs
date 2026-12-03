@@ -35,7 +35,10 @@ pub fn is_running(s: AgentStatus) -> bool {
 
 /// First non-empty line, trimmed.
 pub fn first_line(s: &str) -> &str {
-    s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("")
+    s.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
 }
 
 /// `$0.42`, `$0.0042`, `$0.001`: two decimals from a cent up, otherwise up to four with
@@ -58,7 +61,11 @@ pub fn fmt_usd(v: f64) -> String {
 pub fn fmt_elapsed(ms: u64, precise: bool) -> String {
     let secs = ms / 1000;
     if secs < 60 {
-        return if precise { format!("{:.1}s", ms as f64 / 1000.0) } else { format!("{secs}s") };
+        return if precise {
+            format!("{:.1}s", ms as f64 / 1000.0)
+        } else {
+            format!("{secs}s")
+        };
     }
     if secs < 3600 {
         return format!("{}m{:02}s", secs / 60, secs % 60);
@@ -78,7 +85,11 @@ pub fn fmt_tokens(n: u64) -> String {
 
 /// `1.2k↑ 340↓` (input up, output down).
 pub fn fmt_usage(u: &TokenUsage) -> String {
-    format!("{}↑ {}↓", fmt_tokens(u.input_tokens), fmt_tokens(u.output_tokens))
+    format!(
+        "{}↑ {}↓",
+        fmt_tokens(u.input_tokens),
+        fmt_tokens(u.output_tokens)
+    )
 }
 
 /// Short model label: drops a `vendor/` path, a `claude-` prefix and a trailing `-YYYYMMDD`.
@@ -98,7 +109,11 @@ pub fn cost_label(c: &CostSplit) -> Option<String> {
     if c.orchestrator_usd <= 0.0 && c.workers_usd <= 0.0 && saved.is_none() {
         return None;
     }
-    let mut s = format!("orch {} · workers {}", fmt_usd(c.orchestrator_usd), fmt_usd(c.workers_usd));
+    let mut s = format!(
+        "orch {} · workers {}",
+        fmt_usd(c.orchestrator_usd),
+        fmt_usd(c.workers_usd)
+    );
     if let Some(v) = saved {
         s.push_str(&format!(" · saved ≈ {}", fmt_usd(v)));
     }
@@ -121,9 +136,11 @@ pub struct Transcript {
 
 fn est_lines(b: &Block) -> usize {
     match b {
-        Block::User(t) | Block::Assistant(t) | Block::Reasoning(t) | Block::Notice(t) | Block::Error(t) => {
-            t.matches('\n').count() + 1
-        }
+        Block::User(t)
+        | Block::Assistant(t)
+        | Block::Reasoning(t)
+        | Block::Notice(t)
+        | Block::Error(t) => t.matches('\n').count() + 1,
         Block::Tool { .. } => 2,
         Block::Agent { .. } => 1,
     }
@@ -209,12 +226,23 @@ impl Transcript {
         });
         match slot {
             Some(r) => *r = Some((content, is_error)),
-            None => self.push_block(Block::Notice(format!("tool result {id}: {}", first_line(&content)))),
+            None => self.push_block(Block::Notice(format!(
+                "tool result {id}: {}",
+                first_line(&content)
+            ))),
         }
     }
 
     pub fn toggle_tools(&mut self) {
-        let any_collapsed = self.blocks.iter().any(|b| matches!(b, Block::Tool { collapsed: true, .. }));
+        let any_collapsed = self.blocks.iter().any(|b| {
+            matches!(
+                b,
+                Block::Tool {
+                    collapsed: true,
+                    ..
+                }
+            )
+        });
         for b in &mut self.blocks {
             if let Block::Tool { collapsed, .. } = b {
                 *collapsed = !any_collapsed;
@@ -270,7 +298,8 @@ impl Worker {
     }
 
     pub fn elapsed_ms(&self) -> u64 {
-        self.final_ms.unwrap_or_else(|| self.base_ms + self.started.elapsed().as_millis() as u64)
+        self.final_ms
+            .unwrap_or_else(|| self.base_ms + self.started.elapsed().as_millis() as u64)
     }
 }
 
@@ -303,7 +332,10 @@ impl Agents {
 
     pub fn reset(&mut self) {
         let cfg = self.cfg.clone();
-        *self = Self { cfg, ..Default::default() };
+        *self = Self {
+            cfg,
+            ..Default::default()
+        };
     }
 
     pub fn running_count(&self) -> usize {
@@ -342,7 +374,14 @@ impl Agents {
         self.selected = (self.selected + 1).min(self.workers.len().saturating_sub(1));
     }
 
-    fn upsert(&mut self, id: &str, session_id: &str, role: AgentRole, model: &str, task: &str) -> &mut Worker {
+    fn upsert(
+        &mut self,
+        id: &str,
+        session_id: &str,
+        role: AgentRole,
+        model: &str,
+        task: &str,
+    ) -> &mut Worker {
         if let Some(i) = self.workers.iter().position(|w| w.id == id) {
             let w = &mut self.workers[i];
             if !session_id.is_empty() {
@@ -356,7 +395,8 @@ impl Agents {
                 self.clamp_selection();
             }
         }
-        self.workers.push(Worker::new(id, session_id, role, model, task));
+        self.workers
+            .push(Worker::new(id, session_id, role, model, task));
         self.workers.last_mut().expect("just pushed")
     }
 
@@ -372,7 +412,11 @@ impl Agents {
         self.upsert(id, session_id, role, model, task);
         // Revive the panel if the user had hidden it.
         self.hidden = false;
-        format!("spawned {} agent {id}: {}", role_name(role), truncate(first_line(task), 400))
+        format!(
+            "spawned {} agent {id}: {}",
+            role_name(role),
+            truncate(first_line(task), 400)
+        )
     }
 
     pub fn activity(&mut self, id: &str, kind: AgentActivityKind, summary: &str) {
@@ -416,18 +460,29 @@ impl Agents {
             meta.push_str(&format!(", {}", fmt_usd(c)));
         }
         let first = first_line(summary);
-        let tail = if first.is_empty() { String::new() } else { format!(": {}", truncate(first, 400)) };
+        let tail = if first.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", truncate(first, 400))
+        };
         format!("{id} {word} ({meta}){tail}")
     }
 
     pub fn cost_update(&mut self, orchestrator_usd: f64, workers_usd: f64, saved: Option<f64>) {
-        self.cost = Some(CostSplit { orchestrator_usd, workers_usd, saved_estimate_usd: saved });
+        self.cost = Some(CostSplit {
+            orchestrator_usd,
+            workers_usd,
+            saved_estimate_usd: saved,
+        });
     }
 
     /// Route an event delivered under a worker's own session id into its transcript.
     /// Returns true when `session_id` belongs to a worker (the event is consumed).
     pub fn route_worker_event(&mut self, session_id: &str, ev: &Event) -> bool {
-        let Some(w) = self.workers.iter_mut().find(|w| !w.session_id.is_empty() && w.session_id == session_id)
+        let Some(w) = self
+            .workers
+            .iter_mut()
+            .find(|w| !w.session_id.is_empty() && w.session_id == session_id)
         else {
             return false;
         };
@@ -441,9 +496,11 @@ impl Agents {
                 result: None,
                 collapsed: true,
             }),
-            Event::ToolResult { id, content, is_error } => {
-                w.transcript.set_result(id, content.clone(), *is_error)
-            }
+            Event::ToolResult {
+                id,
+                content,
+                is_error,
+            } => w.transcript.set_result(id, content.clone(), *is_error),
             Event::Error { error } => w.transcript.push_block(Block::Error(error.clone())),
             Event::StatusUpdate { message } => {
                 w.last_activity = Some((AgentActivityKind::Status, first_line(message).to_string()))
@@ -531,7 +588,11 @@ mod tests {
         assert_eq!(fmt_tokens(1234), "1.2k");
         assert_eq!(fmt_tokens(48_000), "48k");
         assert_eq!(fmt_tokens(2_100_000), "2.1M");
-        let u = TokenUsage { input_tokens: 1234, output_tokens: 340, model: None };
+        let u = TokenUsage {
+            input_tokens: 1234,
+            output_tokens: 340,
+            model: None,
+        };
         assert_eq!(fmt_usage(&u), "1.2k↑ 340↓");
     }
 
@@ -547,32 +608,78 @@ mod tests {
     fn cost_label_rules() {
         let z = CostSplit::default();
         assert_eq!(cost_label(&z), None);
-        assert_eq!(cost_label(&CostSplit { saved_estimate_usd: Some(0.0), ..z }), None);
-        let c = CostSplit { orchestrator_usd: 0.42, workers_usd: 0.06, saved_estimate_usd: Some(0.31) };
-        assert_eq!(cost_label(&c).unwrap(), "orch $0.42 · workers $0.06 · saved ≈ $0.31");
-        let c = CostSplit { saved_estimate_usd: None, ..c };
+        assert_eq!(
+            cost_label(&CostSplit {
+                saved_estimate_usd: Some(0.0),
+                ..z
+            }),
+            None
+        );
+        let c = CostSplit {
+            orchestrator_usd: 0.42,
+            workers_usd: 0.06,
+            saved_estimate_usd: Some(0.31),
+        };
+        assert_eq!(
+            cost_label(&c).unwrap(),
+            "orch $0.42 · workers $0.06 · saved ≈ $0.31"
+        );
+        let c = CostSplit {
+            saved_estimate_usd: None,
+            ..c
+        };
         assert_eq!(cost_label(&c).unwrap(), "orch $0.42 · workers $0.06");
-        let c = CostSplit { saved_estimate_usd: Some(-0.1), ..c };
+        let c = CostSplit {
+            saved_estimate_usd: Some(-0.1),
+            ..c
+        };
         assert_eq!(cost_label(&c).unwrap(), "orch $0.42 · workers $0.06");
     }
 
     #[test]
     fn lifecycle_and_notices() {
         let mut a = Agents::default();
-        let n = a.started("a1", "w1", AgentRole::Explore, "claude-haiku-5-5", "\n  find the auth code\nmore");
+        let n = a.started(
+            "a1",
+            "w1",
+            AgentRole::Explore,
+            "claude-haiku-5-5",
+            "\n  find the auth code\nmore",
+        );
         assert_eq!(n, "spawned explore agent a1: find the auth code");
         a.started("a2", "w2", AgentRole::Code, "m", "t");
         assert_eq!(a.running_count(), 2);
-        a.activity("a1", AgentActivityKind::Tool, "read_file src/lib.rs\nsecond");
-        assert_eq!(a.find("a1").unwrap().last_activity.as_ref().unwrap().1, "read_file src/lib.rs");
-        let u = TokenUsage { input_tokens: 10, output_tokens: 2, model: None };
-        let n = a.finished("a1", AgentStatus::Done, "found it\nmore", Some(u), Some(0.001), 4200);
+        a.activity(
+            "a1",
+            AgentActivityKind::Tool,
+            "read_file src/lib.rs\nsecond",
+        );
+        assert_eq!(
+            a.find("a1").unwrap().last_activity.as_ref().unwrap().1,
+            "read_file src/lib.rs"
+        );
+        let u = TokenUsage {
+            input_tokens: 10,
+            output_tokens: 2,
+            model: None,
+        };
+        let n = a.finished(
+            "a1",
+            AgentStatus::Done,
+            "found it\nmore",
+            Some(u),
+            Some(0.001),
+            4200,
+        );
         assert_eq!(n, "a1 finished (4.2s, $0.001): found it");
         assert_eq!(a.running_count(), 1);
         assert_eq!(a.find("a1").unwrap().elapsed_ms(), 4200);
         // activity after the end is ignored
         a.activity("a1", AgentActivityKind::Text, "late");
-        assert_eq!(a.find("a1").unwrap().last_activity.as_ref().unwrap().1, "read_file src/lib.rs");
+        assert_eq!(
+            a.find("a1").unwrap().last_activity.as_ref().unwrap().1,
+            "read_file src/lib.rs"
+        );
         let n = a.finished("a2", AgentStatus::TimedOut, "", None, None, 600_000);
         assert_eq!(n, "a2 timed out (10m00s)");
         // finish without start creates a stub
@@ -587,15 +694,48 @@ mod tests {
     fn worker_events_route_by_session_id() {
         let mut a = Agents::default();
         a.started("a1", "w1", AgentRole::Explore, "m", "t");
-        assert!(!a.route_worker_event("other", &Event::TextDelta { content: "x".into() }));
-        assert!(a.route_worker_event("w1", &Event::TextDelta { content: "he".into() }));
-        a.route_worker_event("w1", &Event::TextDelta { content: "llo".into() });
+        assert!(!a.route_worker_event(
+            "other",
+            &Event::TextDelta {
+                content: "x".into()
+            }
+        ));
+        assert!(a.route_worker_event(
+            "w1",
+            &Event::TextDelta {
+                content: "he".into()
+            }
+        ));
         a.route_worker_event(
             "w1",
-            &Event::ToolCall { tool: ToolCall { id: "c".into(), name: "grep".into(), arguments: "{}".into() } },
+            &Event::TextDelta {
+                content: "llo".into(),
+            },
         );
-        a.route_worker_event("w1", &Event::ToolResult { id: "c".into(), content: "ok".into(), is_error: false });
-        a.route_worker_event("w1", &Event::ReasoningDelta { content: "hm".into() });
+        a.route_worker_event(
+            "w1",
+            &Event::ToolCall {
+                tool: ToolCall {
+                    id: "c".into(),
+                    name: "grep".into(),
+                    arguments: "{}".into(),
+                },
+            },
+        );
+        a.route_worker_event(
+            "w1",
+            &Event::ToolResult {
+                id: "c".into(),
+                content: "ok".into(),
+                is_error: false,
+            },
+        );
+        a.route_worker_event(
+            "w1",
+            &Event::ReasoningDelta {
+                content: "hm".into(),
+            },
+        );
         let t = &a.find("a1").unwrap().transcript;
         assert_eq!(t.blocks.len(), 3);
         assert_eq!(t.blocks[0], Block::Assistant("hello".into()));
@@ -624,9 +764,17 @@ mod tests {
         assert!(matches!(&t.blocks[0], Block::Assistant(s) if s.len() <= TEXT_BLOCK_MAX_BYTES));
         // huge tool results are truncated
         let mut t = Transcript::default();
-        t.push_block(Block::Tool { id: "c".into(), name: "n".into(), args: "{}".into(), result: None, collapsed: true });
+        t.push_block(Block::Tool {
+            id: "c".into(),
+            name: "n".into(),
+            args: "{}".into(),
+            result: None,
+            collapsed: true,
+        });
         t.set_result("c", "x".repeat(100_000), false);
-        assert!(matches!(&t.blocks[0], Block::Tool { result: Some((r, _)), .. } if r.len() < 40_000));
+        assert!(
+            matches!(&t.blocks[0], Block::Tool { result: Some((r, _)), .. } if r.len() < 40_000)
+        );
     }
 
     #[test]
@@ -649,9 +797,17 @@ mod tests {
         a.sync(std::slice::from_ref(&s));
         assert_eq!(a.workers.len(), 1);
         assert!(a.find("a1").unwrap().elapsed_ms() >= 5000);
-        let done = AgentSummary { status: AgentStatus::Done, elapsed_ms: 7000, summary: Some("ok".into()), ..s };
+        let done = AgentSummary {
+            status: AgentStatus::Done,
+            elapsed_ms: 7000,
+            summary: Some("ok".into()),
+            ..s
+        };
         a.sync(&[done]);
         let w = a.find("a1").unwrap();
-        assert_eq!((w.status, w.elapsed_ms(), w.summary.as_deref()), (AgentStatus::Done, 7000, Some("ok")));
+        assert_eq!(
+            (w.status, w.elapsed_ms(), w.summary.as_deref()),
+            (AgentStatus::Done, 7000, Some("ok"))
+        );
     }
 }

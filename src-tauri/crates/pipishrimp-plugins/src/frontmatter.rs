@@ -4,7 +4,11 @@
 use std::collections::BTreeMap;
 
 pub fn trim_value(v: &str) -> String {
-    v.trim().trim_matches('"').trim_matches('\'').trim().to_string()
+    v.trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
+        .to_string()
 }
 
 /// Returns (keys, body). Text without a leading `---` line has no keys.

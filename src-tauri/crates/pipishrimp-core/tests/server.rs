@@ -437,16 +437,32 @@ async fn wire_uses_camel_case_everywhere() {
     c.init().await;
     let created = c.call("session.create", json!({"title":"t"})).await;
     let sid = created["sessionId"].as_str().unwrap().to_string();
-    for k in ["sessionId", "title", "createdAt", "updatedAt", "projectFolder", "model"] {
+    for k in [
+        "sessionId",
+        "title",
+        "createdAt",
+        "updatedAt",
+        "projectFolder",
+        "model",
+    ] {
         assert!(created["session"].get(k).is_some(), "missing {k}");
     }
-    c.call("turn.send", json!({"sessionId": sid, "text": "x"})).await;
+    c.call("turn.send", json!({"sessionId": sid, "text": "x"}))
+        .await;
     let ev = c.events_until_terminal().await;
     let all = serde_json::to_string(&ev).unwrap();
-    for bad in ["is_error", "request_id", "token_usage", "input_tokens", "session_id"] {
+    for bad in [
+        "is_error",
+        "request_id",
+        "token_usage",
+        "input_tokens",
+        "session_id",
+    ] {
         assert!(!all.contains(bad), "{bad} in {all}");
     }
-    assert!(ev.iter().any(|e| e["type"] == "tool_result" && e["isError"] == false));
+    assert!(ev
+        .iter()
+        .any(|e| e["type"] == "tool_result" && e["isError"] == false));
     let done = ev.last().unwrap();
     assert!(done["tokenUsage"]["inputTokens"].is_u64());
     let listed = c.call("session.list", json!({})).await;
@@ -476,7 +492,10 @@ async fn config_provider_is_redacted_and_notifies_listener() {
         .await;
     assert_eq!(set, json!({"key":"provider"}));
     assert_eq!(seen.lock().unwrap().len(), 1);
-    assert_eq!(seen.lock().unwrap()[0].api_key.as_deref(), Some("sk-secret"));
+    assert_eq!(
+        seen.lock().unwrap()[0].api_key.as_deref(),
+        Some("sk-secret")
+    );
 
     let got = c.call("config.get", json!({"key":"provider"})).await;
     assert!(!got.to_string().contains("sk-secret"));
@@ -495,9 +514,17 @@ async fn config_provider_is_redacted_and_notifies_listener() {
     assert_eq!(seen.lock().unwrap().len(), 1);
 
     // generic keys round-trip; secret-looking fields are still masked
-    c.call("config.set", json!({"key":"theme","value":"dark"})).await;
-    assert_eq!(c.call("config.get", json!({"key":"theme"})).await["value"], "dark");
-    c.call("config.set", json!({"key":"x","value":{"token":"tok-1","a":1}})).await;
+    c.call("config.set", json!({"key":"theme","value":"dark"}))
+        .await;
+    assert_eq!(
+        c.call("config.get", json!({"key":"theme"})).await["value"],
+        "dark"
+    );
+    c.call(
+        "config.set",
+        json!({"key":"x","value":{"token":"tok-1","a":1}}),
+    )
+    .await;
     let x = c.call("config.get", json!({"key":"x"})).await;
     assert!(!x.to_string().contains("tok-1"));
 }
@@ -521,7 +548,10 @@ async fn run_start_accepted_and_rejected_with_repair_budget() {
     let (mut c, _, _) = Client::start(vec![MockStep::text("ok")], tools(), Arc::new(PolicyGate));
     c.init().await;
     let r = c
-        .call("run.start", json!({"text":"x","projectFolder":folder,"acceptCommands":["exit 0"]}))
+        .call(
+            "run.start",
+            json!({"text":"x","projectFolder":folder,"acceptCommands":["exit 0"]}),
+        )
         .await;
     assert_eq!(r["state"], "accepted");
 
@@ -545,7 +575,11 @@ async fn run_start_accepted_and_rejected_with_repair_budget() {
 
 #[tokio::test]
 async fn run_start_error_state_and_invalid_params() {
-    let (mut c, _, _) = Client::start(vec![MockStep::Fail("boom".into())], tools(), Arc::new(PolicyGate));
+    let (mut c, _, _) = Client::start(
+        vec![MockStep::Fail("boom".into())],
+        tools(),
+        Arc::new(PolicyGate),
+    );
     c.init().await;
     let r = c.call("run.start", json!({"text":"x"})).await;
     assert_eq!(r["state"], "error");
@@ -567,8 +601,15 @@ async fn run_start_keeps_serving_permission_respond_while_running() {
     )
     .await;
     let seen = c.events_until("permission_request").await;
-    let rid = seen.last().unwrap()["requestId"].as_str().unwrap().to_string();
-    c.call("permission.respond", json!({"requestId": rid, "decision":"allow_once"})).await;
+    let rid = seen.last().unwrap()["requestId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.call(
+        "permission.respond",
+        json!({"requestId": rid, "decision":"allow_once"}),
+    )
+    .await;
     loop {
         let m = c.read_msg().await;
         if m.get("id") == Some(&json!(100)) {
@@ -615,7 +656,11 @@ async fn turn_send_overrides_system_prompt_tools_and_provider() {
     let reqs = llm.requests();
     assert_eq!(reqs[0].system.as_deref(), Some("agent prompt"));
     assert_eq!(
-        reqs[0].tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        reqs[0]
+            .tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
         vec!["echo"]
     );
     assert_eq!(reqs[0].provider.as_ref().unwrap().id, "p");
@@ -627,7 +672,11 @@ async fn turn_send_empty_allowlist_means_no_tools() {
     let (mut c, llm, _) = Client::start(vec![MockStep::text("hi")], tools(), Arc::new(PolicyGate));
     c.init().await;
     let sid = new_session(&mut c).await;
-    c.call("turn.send", json!({"sessionId": sid, "text": "go", "allowedTools": []})).await;
+    c.call(
+        "turn.send",
+        json!({"sessionId": sid, "text": "go", "allowedTools": []}),
+    )
+    .await;
     c.events_until_terminal().await;
     assert!(llm.requests()[0].tools.is_empty());
 }
@@ -653,7 +702,10 @@ async fn turn_send_max_tool_rounds_overrides_core_default() {
     let ev = c.events_until_terminal().await;
     let last = ev.last().unwrap();
     assert_eq!(last["type"], "error");
-    assert!(last["error"].as_str().unwrap().contains("max tool rounds (2)"));
+    assert!(last["error"]
+        .as_str()
+        .unwrap()
+        .contains("max tool rounds (2)"));
 }
 
 #[tokio::test]
@@ -667,10 +719,15 @@ async fn turn_send_delivery_report_contract_without_commands() {
     );
     c.init().await;
     let sid = new_session(&mut c).await;
-    c.call("turn.send", json!({"sessionId": sid, "text": "go", "requireDeliveryReport": true}))
-        .await;
+    c.call(
+        "turn.send",
+        json!({"sessionId": sid, "text": "go", "requireDeliveryReport": true}),
+    )
+    .await;
     let ev = c.events_until_terminal().await;
-    assert!(ev.iter().any(|e| e["type"] == "completion_update" && e["state"] == "rejected"));
+    assert!(ev
+        .iter()
+        .any(|e| e["type"] == "completion_update" && e["state"] == "rejected"));
     assert_eq!(ev.last().unwrap()["type"], "error");
     assert_eq!(llm.requests().len(), 2);
 }
@@ -681,7 +738,11 @@ async fn run_start_accepts_structured_acceptance_commands_and_repair_budget() {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().to_string_lossy().to_string();
     let (mut c, llm, _) = Client::start(
-        vec![MockStep::text("a"), MockStep::text("b"), MockStep::text("c")],
+        vec![
+            MockStep::text("a"),
+            MockStep::text("b"),
+            MockStep::text("c"),
+        ],
         tools(),
         Arc::new(PolicyGate),
     );
@@ -712,19 +773,30 @@ async fn session_compact_over_the_wire() {
     assert_eq!(r["compacted"], false);
     assert!(r["reason"].is_string());
 
-    c.call("turn.send", json!({"sessionId": sid, "text": "x".repeat(4000)})).await;
+    c.call(
+        "turn.send",
+        json!({"sessionId": sid, "text": "x".repeat(4000)}),
+    )
+    .await;
     c.events_until_terminal().await;
 
     let r = c
-        .call("session.compact", json!({"sessionId": sid, "instructions": "keep names"}))
+        .call(
+            "session.compact",
+            json!({"sessionId": sid, "instructions": "keep names"}),
+        )
         .await;
     assert_eq!(r["compacted"], true);
     assert_eq!(r["summarizedMessages"], 1);
     assert!(r["beforeTokens"].as_u64().unwrap() > r["afterTokens"].as_u64().unwrap());
     assert!(llm.requests()[1].messages[0].content.contains("keep names"));
     let ev = c.events_until("status_update").await;
-    assert!(ev.iter().any(|e| e["type"] == "compaction" && e["summarizedMessages"] == 1));
+    assert!(ev
+        .iter()
+        .any(|e| e["type"] == "compaction" && e["summarizedMessages"] == 1));
 
-    let missing = c.call_full("session.compact", json!({"sessionId": "nope"})).await;
+    let missing = c
+        .call_full("session.compact", json!({"sessionId": "nope"}))
+        .await;
     assert_eq!(missing["error"]["code"], -32602);
 }

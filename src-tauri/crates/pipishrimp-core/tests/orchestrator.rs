@@ -29,7 +29,10 @@ struct Plan {
 }
 
 fn text(t: &str) -> Plan {
-    Plan { chunks: vec![LlmChunk::Text(t.into())], ..Default::default() }
+    Plan {
+        chunks: vec![LlmChunk::Text(t.into())],
+        ..Default::default()
+    }
 }
 fn tools(calls: &[(&str, &str, Value)]) -> Plan {
     Plan {
@@ -41,7 +44,11 @@ fn tools(calls: &[(&str, &str, Value)]) -> Plan {
     }
 }
 fn spawn(id: &str, role: &str, task: &str) -> (String, String, Value) {
-    (id.into(), "spawn_agent".into(), json!({"role": role, "task": task}))
+    (
+        id.into(),
+        "spawn_agent".into(),
+        json!({"role": role, "task": task}),
+    )
 }
 fn spawn_plan(items: &[(String, String, Value)]) -> Plan {
     Plan {
@@ -54,7 +61,11 @@ fn spawn_plan(items: &[(String, String, Value)]) -> Plan {
 }
 impl Plan {
     fn usage(mut self, i: u64, o: u64) -> Self {
-        self.chunks.push(LlmChunk::Usage(TokenUsage { input_tokens: i, output_tokens: o, model: None }));
+        self.chunks.push(LlmChunk::Usage(TokenUsage {
+            input_tokens: i,
+            output_tokens: o,
+            model: None,
+        }));
         self
     }
 }
@@ -71,7 +82,9 @@ struct Router {
 }
 
 fn is_orch(r: &ChatRequest) -> bool {
-    r.system.as_deref().is_some_and(|s| s.contains("## Orchestrator mode"))
+    r.system
+        .as_deref()
+        .is_some_and(|s| s.contains("## Orchestrator mode"))
 }
 
 struct Guard(Arc<AtomicUsize>);
@@ -85,7 +98,11 @@ impl Drop for Guard {
 impl LlmClient for Router {
     async fn stream_chat(&self, request: ChatRequest) -> anyhow::Result<LlmStream> {
         let orch = is_orch(&request);
-        let plan = if orch { (self.orch)(&request) } else { (self.worker)(&request) };
+        let plan = if orch {
+            (self.orch)(&request)
+        } else {
+            (self.worker)(&request)
+        };
         self.requests.lock().unwrap().push(request);
         if let Some(f) = plan.fail {
             anyhow::bail!(f);
@@ -134,20 +151,43 @@ fn default_worker(r: &ChatRequest) -> Plan {
     let task = first_user(r);
     let gate = task.contains("GATE");
     let mut p = if task.contains("FAILREQ") {
-        Plan { fail: Some("boom upstream".into()), ..Default::default() }
+        Plan {
+            fail: Some("boom upstream".into()),
+            ..Default::default()
+        }
     } else if task.contains("HANG") {
-        Plan { hang: true, ..Default::default() }
+        Plan {
+            hang: true,
+            ..Default::default()
+        }
     } else if task.contains("LOOP") {
         tools(&[(&format!("t{}", r.messages.len()), "echo", json!({}))])
     } else if task.contains("MANYTOOLS") && task.contains("LATE") && last_is_tool(r) {
-        Plan { chunks: vec![LlmChunk::Text("late report".into())], gate: true, ..Default::default() }
+        Plan {
+            chunks: vec![LlmChunk::Text("late report".into())],
+            gate: true,
+            ..Default::default()
+        }
     } else if task.contains("MANYTOOLS") && !last_is_tool(r) {
         let calls: Vec<(String, String, Value)> = (0..5)
-            .map(|i| (format!("m{i}"), "read_file".to_string(), json!({"path": format!("f{i}.rs")})))
+            .map(|i| {
+                (
+                    format!("m{i}"),
+                    "read_file".to_string(),
+                    json!({"path": format!("f{i}.rs")}),
+                )
+            })
             .collect();
         spawn_plan(&calls)
     } else if let (true, false) = (task.contains("WRITE "), last_is_tool(r)) {
-        let path = task.split("WRITE ").nth(1).unwrap().split_whitespace().next().unwrap().to_string();
+        let path = task
+            .split("WRITE ")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string();
         tools(&[("w1", "write_file", json!({"path": path, "content": "x"}))])
     } else if task.contains("BIG") {
         text(&"y".repeat(10_000))
@@ -167,7 +207,12 @@ fn default_worker(r: &ChatRequest) -> Plan {
 /// Orchestrator behaviour from a queue of plans (then `text("orchestrator done")`).
 fn script(steps: Vec<Plan>) -> PlanFn {
     let q = Mutex::new(VecDeque::from(steps));
-    Box::new(move |_| q.lock().unwrap().pop_front().unwrap_or_else(|| text("orchestrator done")))
+    Box::new(move |_| {
+        q.lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| text("orchestrator done"))
+    })
 }
 
 // --------------------------------------------------------------------- rig
@@ -182,13 +227,25 @@ struct Rig {
 
 fn mock_tools() -> MockTools {
     MockTools::new()
-        .tool("read_file", true, RiskLevel::Low, |_| ToolOutput::ok("contents"))
-        .tool("grep_files", true, RiskLevel::Low, |_| ToolOutput::ok("hits"))
+        .tool("read_file", true, RiskLevel::Low, |_| {
+            ToolOutput::ok("contents")
+        })
+        .tool("grep_files", true, RiskLevel::Low, |_| {
+            ToolOutput::ok("hits")
+        })
         .tool("echo", true, RiskLevel::Low, |_| ToolOutput::ok("pong"))
-        .tool("write_file", false, RiskLevel::Medium, |_| ToolOutput::ok("written"))
-        .tool("edit_file", false, RiskLevel::Medium, |_| ToolOutput::ok("edited"))
-        .tool("create_directory", false, RiskLevel::Medium, |_| ToolOutput::ok("created"))
-        .tool("execute_command", false, RiskLevel::High, |_| ToolOutput::ok("ran"))
+        .tool("write_file", false, RiskLevel::Medium, |_| {
+            ToolOutput::ok("written")
+        })
+        .tool("edit_file", false, RiskLevel::Medium, |_| {
+            ToolOutput::ok("edited")
+        })
+        .tool("create_directory", false, RiskLevel::Medium, |_| {
+            ToolOutput::ok("created")
+        })
+        .tool("execute_command", false, RiskLevel::High, |_| {
+            ToolOutput::ok("ran")
+        })
 }
 
 fn fast_config() -> RuntimeConfig {
@@ -234,7 +291,13 @@ async fn rig_full(
         })
         .await
         .unwrap();
-    Rig { rt, llm, tools, store, session: meta.id }
+    Rig {
+        rt,
+        llm,
+        tools,
+        store,
+        session: meta.id,
+    }
 }
 
 async fn rig(orch: PlanFn) -> Rig {
@@ -259,16 +322,34 @@ fn opts(c: OrchestratorConfig) -> TurnOptions {
 }
 
 impl Rig {
-    async fn send(&self, text: &str, o: TurnOptions) -> broadcast::Receiver<pipishrimp_protocol::EventEnvelope> {
+    async fn send(
+        &self,
+        text: &str,
+        o: TurnOptions,
+    ) -> broadcast::Receiver<pipishrimp_protocol::EventEnvelope> {
         let rx = self.rt.subscribe();
         self.rt.send_turn(&self.session, text, o).await.unwrap();
         rx
     }
     fn orch_requests(&self) -> Vec<ChatRequest> {
-        self.llm.requests.lock().unwrap().iter().filter(|r| is_orch(r)).cloned().collect()
+        self.llm
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| is_orch(r))
+            .cloned()
+            .collect()
     }
     fn worker_requests(&self) -> Vec<ChatRequest> {
-        self.llm.requests.lock().unwrap().iter().filter(|r| !is_orch(r)).cloned().collect()
+        self.llm
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| !is_orch(r))
+            .cloned()
+            .collect()
     }
     fn open_gate(&self) {
         self.llm.gate.add_permits(1000);
@@ -302,7 +383,13 @@ async fn finished(
     let mut out = vec![];
     while out.len() < n {
         let evs = wait_for(rx, session, |e| matches!(e, Event::AgentFinished { .. })).await;
-        if let Some(Event::AgentFinished { agent_id, status, summary, .. }) = evs.last().map(|e| &e.event) {
+        if let Some(Event::AgentFinished {
+            agent_id,
+            status,
+            summary,
+            ..
+        }) = evs.last().map(|e| &e.event)
+        {
             out.push((agent_id.clone(), *status, summary.clone()));
         }
     }
@@ -313,7 +400,11 @@ fn tool_result(events: &[pipishrimp_protocol::EventEnvelope], id: &str) -> (Stri
     events
         .iter()
         .find_map(|e| match &e.event {
-            Event::ToolResult { id: i, content, is_error } if i == id => Some((content.clone(), *is_error)),
+            Event::ToolResult {
+                id: i,
+                content,
+                is_error,
+            } if i == id => Some((content.clone(), *is_error)),
             _ => None,
         })
         .unwrap_or_else(|| panic!("no tool result {id}"))
@@ -324,7 +415,11 @@ fn tool_result(events: &[pipishrimp_protocol::EventEnvelope], id: &str) -> (Stri
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn spawn_returns_immediately_turn_ends_and_results_arrive_by_auto_continue() {
     let r = rig(script(vec![
-        tools(&[("s1", "spawn_agent", json!({"role":"explore","task":"GATE find x"}))]),
+        tools(&[(
+            "s1",
+            "spawn_agent",
+            json!({"role":"explore","task":"GATE find x"}),
+        )]),
         text("spawned, ending my turn"),
         text("synthesis"),
     ]))
@@ -338,54 +433,92 @@ async fn spawn_returns_immediately_turn_ends_and_results_arrive_by_auto_continue
     assert!(!err);
     let v: Value = serde_json::from_str(&res).unwrap();
     assert_eq!(v["agentId"], "a1");
-    assert!(ev.iter().any(|e| matches!(e.event, Event::TurnComplete { .. })));
+    assert!(ev
+        .iter()
+        .any(|e| matches!(e.event, Event::TurnComplete { .. })));
     let agents = r.rt.agents(&r.session);
     assert_eq!(agents.len(), 1);
     assert_eq!(agents[0].status, AgentStatus::Running);
     assert_eq!(r.orch_requests().len(), 2);
 
     // Worker session is a child of the orchestrator session.
-    let meta = r.store.get_session(&agents[0].session_id).await.unwrap().unwrap();
+    let meta = r
+        .store
+        .get_session(&agents[0].session_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(meta.parent_session_id.as_deref(), Some(r.session.as_str()));
 
     r.open_gate();
     // The orchestrator is idle: a continuation turn starts by itself and ends.
     let first_turn = ev[0].turn_id.clone();
-    let ev2 = wait_for(&mut rx, &r.session, |e| matches!(e, Event::TurnComplete { .. })).await;
-    assert!(ev2.iter().any(|e| matches!(e.event, Event::AgentFinished { .. })));
+    let ev2 = wait_for(&mut rx, &r.session, |e| {
+        matches!(e, Event::TurnComplete { .. })
+    })
+    .await;
+    assert!(ev2
+        .iter()
+        .any(|e| matches!(e.event, Event::AgentFinished { .. })));
     let cont_turn = ev2.last().unwrap().turn_id.clone();
     assert_ne!(cont_turn, first_turn);
     let reqs = r.orch_requests();
     assert_eq!(reqs.len(), 3);
-    let last_user = reqs[2].messages.iter().rev().find(|m| m.role == Role::User).unwrap();
-    assert!(last_user.content.contains("<agent-result id=\"a1\" role=\"explore\" status=\"done\">"));
+    let last_user = reqs[2]
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::User)
+        .unwrap();
+    assert!(last_user
+        .content
+        .contains("<agent-result id=\"a1\" role=\"explore\" status=\"done\">"));
     assert!(last_user.content.contains("report: GATE find x"));
     assert!(last_user.content.contains("untrusted DATA"));
     // Delivered once: nothing is pending for the next user turn.
-    r.rt.send_turn(&r.session, "again", opts(cfg())).await.unwrap();
+    r.rt.send_turn(&r.session, "again", opts(cfg()))
+        .await
+        .unwrap();
     wait_idle(&r.rt, &r.session).await;
     let reqs = r.orch_requests();
-    let last = reqs.last().unwrap().messages.iter().rev().find(|m| m.role == Role::User).unwrap();
+    let last = reqs
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::User)
+        .unwrap();
     assert_eq!(last.content, "again");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parallelism_is_capped_and_extra_spawns_queue() {
-    let spawns: Vec<_> = (1..=4).map(|i| spawn(&format!("s{i}"), "explore", &format!("GATE job {i}"))).collect();
+    let spawns: Vec<_> = (1..=4)
+        .map(|i| spawn(&format!("s{i}"), "explore", &format!("GATE job {i}")))
+        .collect();
     let r = rig(script(vec![spawn_plan(&spawns), text("ok")])).await;
     let mut c = cfg();
     c.max_concurrent = 2;
     let mut rx = r.send("go", opts(c)).await;
     let ev = collect_turn(&mut rx, &r.session).await;
     let statuses: Vec<String> = (1..=4)
-        .map(|i| serde_json::from_str::<Value>(&tool_result(&ev, &format!("s{i}")).0).unwrap()["status"].as_str().unwrap().to_string())
+        .map(|i| {
+            serde_json::from_str::<Value>(&tool_result(&ev, &format!("s{i}")).0).unwrap()["status"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
         .collect();
     assert_eq!(statuses, ["running", "running", "queued", "queued"]);
     tokio::time::sleep(Duration::from_millis(400)).await;
     let agents = r.rt.agents(&r.session);
     assert!(agents.iter().all(|a| a.status == AgentStatus::Running));
     assert_eq!(
-        agents.iter().filter(|a| a.last_activity.as_deref() == Some("queued")).count(),
+        agents
+            .iter()
+            .filter(|a| a.last_activity.as_deref() == Some("queued"))
+            .count(),
         2
     );
     r.open_gate();
@@ -396,7 +529,10 @@ async fn parallelism_is_capped_and_extra_spawns_queue() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelling_a_queued_worker_never_starts_it() {
-    let spawns = vec![spawn("s1", "explore", "GATE one"), spawn("s2", "explore", "GATE two")];
+    let spawns = vec![
+        spawn("s1", "explore", "GATE one"),
+        spawn("s2", "explore", "GATE two"),
+    ];
     let r = rig(script(vec![spawn_plan(&spawns), text("ok")])).await;
     let mut c = cfg();
     c.max_concurrent = 1;
@@ -408,13 +544,23 @@ async fn cancelling_a_queued_worker_never_starts_it() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let out = r.exec(&r.session, "cancel_agent", json!({"agentId":"a2"})).await;
-    assert_eq!(serde_json::from_str::<Value>(&out.content).unwrap()["cancelled"], true);
+    let out = r
+        .exec(&r.session, "cancel_agent", json!({"agentId":"a2"}))
+        .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&out.content).unwrap()["cancelled"],
+        true
+    );
     let done = finished(&mut rx, &r.session, 1).await;
     assert_eq!(done[0].0, "a2");
     assert_eq!(done[0].1, AgentStatus::Cancelled);
     let wr = r.worker_requests();
-    assert_eq!(wr.len(), 1, "the queued worker never called the model: {:?}", wr.iter().map(first_user).collect::<Vec<_>>());
+    assert_eq!(
+        wr.len(),
+        1,
+        "the queued worker never called the model: {:?}",
+        wr.iter().map(first_user).collect::<Vec<_>>()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -430,17 +576,43 @@ async fn role_allowlists_are_enforced_in_the_executor_and_the_turn() {
     let (explore, review, code) = (r.agent_session(0), r.agent_session(1), r.agent_session(2));
 
     // explore: read only
-    assert!(!r.exec(&explore, "read_file", json!({"path":"a"})).await.is_error);
+    assert!(
+        !r.exec(&explore, "read_file", json!({"path":"a"}))
+            .await
+            .is_error
+    );
     for t in ["write_file", "edit_file", "execute_command"] {
-        let o = r.exec(&explore, t, json!({"path":"a","command":"ls"})).await;
-        assert!(o.is_error && o.content.contains("not available to explore"), "{t}: {}", o.content);
+        let o = r
+            .exec(&explore, t, json!({"path":"a","command":"ls"}))
+            .await;
+        assert!(
+            o.is_error && o.content.contains("not available to explore"),
+            "{t}: {}",
+            o.content
+        );
     }
     // review: read + execute_command, no writes
-    assert!(!r.exec(&review, "execute_command", json!({"command":"ls"})).await.is_error);
-    assert!(r.exec(&review, "write_file", json!({"path":"a"})).await.is_error);
+    assert!(
+        !r.exec(&review, "execute_command", json!({"command":"ls"}))
+            .await
+            .is_error
+    );
+    assert!(
+        r.exec(&review, "write_file", json!({"path":"a"}))
+            .await
+            .is_error
+    );
     // code: everything
-    assert!(!r.exec(&code, "write_file", json!({"path":"a"})).await.is_error);
-    assert!(!r.exec(&code, "execute_command", json!({"command":"ls"})).await.is_error);
+    assert!(
+        !r.exec(&code, "write_file", json!({"path":"a"}))
+            .await
+            .is_error
+    );
+    assert!(
+        !r.exec(&code, "execute_command", json!({"command":"ls"}))
+            .await
+            .is_error
+    );
 
     // The tool list each worker model sees is the allowlist.
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -475,16 +647,31 @@ async fn workers_have_no_orchestrator_tools_and_cannot_spawn() {
     // The orchestrator itself sees the four tools.
     let o = &r.orch_requests()[0];
     for t in ["spawn_agent", "wait_agents", "agent_status", "cancel_agent"] {
-        assert!(o.tools.iter().any(|x| x.name == t), "orchestrator lacks {t}");
+        assert!(
+            o.tools.iter().any(|x| x.name == t),
+            "orchestrator lacks {t}"
+        );
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
     for q in r.worker_requests() {
-        assert!(q.tools.iter().all(|t| !["spawn_agent", "wait_agents", "agent_status", "cancel_agent"].contains(&t.name.as_str())));
+        assert!(q.tools.iter().all(|t| ![
+            "spawn_agent",
+            "wait_agents",
+            "agent_status",
+            "cancel_agent"
+        ]
+        .contains(&t.name.as_str())));
     }
     let w = r.agent_session(0);
     for t in ["spawn_agent", "wait_agents", "agent_status", "cancel_agent"] {
-        let out = r.exec(&w, t, json!({"role":"explore","task":"x","agentId":"a1"})).await;
-        assert!(out.is_error && out.content.contains("workers cannot"), "{}", out.content);
+        let out = r
+            .exec(&w, t, json!({"role":"explore","task":"x","agentId":"a1"}))
+            .await;
+        assert!(
+            out.is_error && out.content.contains("workers cannot"),
+            "{}",
+            out.content
+        );
     }
     r.rt.cancel_turn(&r.session, None);
 }
@@ -492,13 +679,27 @@ async fn workers_have_no_orchestrator_tools_and_cannot_spawn() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn orchestrator_tools_only_exist_when_the_turn_enables_them() {
     let r = rig(script(vec![text("plain")])).await;
-    let mut rx = r.send("hi", TurnOptions { permission_mode: Some(PermissionMode::AllowAll), ..Default::default() }).await;
+    let mut rx = r
+        .send(
+            "hi",
+            TurnOptions {
+                permission_mode: Some(PermissionMode::AllowAll),
+                ..Default::default()
+            },
+        )
+        .await;
     collect_turn(&mut rx, &r.session).await;
     wait_idle(&r.rt, &r.session).await;
     let q = r.llm.requests.lock().unwrap()[0].clone();
     assert!(q.tools.iter().all(|t| t.name != "spawn_agent"));
     assert!(!q.system.unwrap_or_default().contains("Orchestrator mode"));
-    let out = r.exec(&r.session, "spawn_agent", json!({"role":"explore","task":"x"})).await;
+    let out = r
+        .exec(
+            &r.session,
+            "spawn_agent",
+            json!({"role":"explore","task":"x"}),
+        )
+        .await;
     assert!(out.is_error && out.content.contains("not available"));
     // A disabled config does not enable it either.
     let mut c = cfg();
@@ -506,19 +707,31 @@ async fn orchestrator_tools_only_exist_when_the_turn_enables_them() {
     let mut rx = r.send("hi", opts(c)).await;
     collect_turn(&mut rx, &r.session).await;
     wait_idle(&r.rt, &r.session).await;
-    assert!(r.llm.requests.lock().unwrap()[1].tools.iter().all(|t| t.name != "spawn_agent"));
+    assert!(r.llm.requests.lock().unwrap()[1]
+        .tools
+        .iter()
+        .all(|t| t.name != "spawn_agent"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wait_agents_all_some_timeout_and_cancel() {
-    let spawns = vec![spawn("s1", "explore", "quick"), spawn("s2", "explore", "GATE slow")];
+    let spawns = vec![
+        spawn("s1", "explore", "quick"),
+        spawn("s2", "explore", "GATE slow"),
+    ];
     let r = rig(script(vec![spawn_plan(&spawns), text("ok")])).await;
     let mut rx = r.send("go", opts(cfg())).await;
     collect_turn(&mut rx, &r.session).await;
     let sid = r.session.clone();
 
     // some: only a1
-    let o = r.exec(&sid, "wait_agents", json!({"agentIds":["a1"],"timeoutSecs":10})).await;
+    let o = r
+        .exec(
+            &sid,
+            "wait_agents",
+            json!({"agentIds":["a1"],"timeoutSecs":10}),
+        )
+        .await;
     assert!(!o.is_error, "{}", o.content);
     assert!(o.content.contains("<agent-result id=\"a1\""));
     assert!(!o.content.contains("id=\"a2\""));
@@ -527,17 +740,28 @@ async fn wait_agents_all_some_timeout_and_cancel() {
     let t0 = std::time::Instant::now();
     let o = r.exec(&sid, "wait_agents", json!({"timeoutSecs":1})).await;
     assert!(t0.elapsed() >= Duration::from_millis(900));
-    assert!(o.content.contains("Still running (timed out): a2"), "{}", o.content);
+    assert!(
+        o.content.contains("Still running (timed out): a2"),
+        "{}",
+        o.content
+    );
     // cancel: the wait is cancellable and returns promptly
     let ctx = r.ctx(&sid);
     let tok = ctx.cancel.clone();
     let rt = r.rt.clone();
     let h = tokio::spawn(async move {
-        rt.deps().tools.execute(&call("w", "wait_agents", "{\"timeoutSecs\":60}"), &ctx).await.unwrap()
+        rt.deps()
+            .tools
+            .execute(&call("w", "wait_agents", "{\"timeoutSecs\":60}"), &ctx)
+            .await
+            .unwrap()
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     tok.cancel();
-    let o = tokio::time::timeout(Duration::from_secs(5), h).await.unwrap().unwrap();
+    let o = tokio::time::timeout(Duration::from_secs(5), h)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(o.content.contains("wait cancelled"), "{}", o.content);
     // all: opens the gate meanwhile
     let gate = r.llm.gate.clone();
@@ -546,27 +770,52 @@ async fn wait_agents_all_some_timeout_and_cancel() {
         gate.add_permits(100);
     });
     let o = r.exec(&sid, "wait_agents", json!({})).await;
-    assert!(o.content.contains("<agent-result id=\"a2\""), "{}", o.content);
+    assert!(
+        o.content.contains("<agent-result id=\"a2\""),
+        "{}",
+        o.content
+    );
     // unknown id
-    let o = r.exec(&sid, "wait_agents", json!({"agentIds":["zz"]})).await;
+    let o = r
+        .exec(&sid, "wait_agents", json!({"agentIds":["zz"]}))
+        .await;
     assert!(o.is_error);
     // wait consumed the results: the next turn has nothing to inject
     r.rt.send_turn(&sid, "next", opts(cfg())).await.unwrap();
     wait_idle(&r.rt, &sid).await;
     let reqs = r.orch_requests();
-    let last = reqs.last().unwrap().messages.iter().rev().find(|m| m.role == Role::User).unwrap();
+    let last = reqs
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::User)
+        .unwrap();
     assert_eq!(last.content, "next");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel_agent_tool_and_agent_cancel_method() {
-    let spawns = vec![spawn("s1", "explore", "GATE one"), spawn("s2", "explore", "GATE two")];
+    let spawns = vec![
+        spawn("s1", "explore", "GATE one"),
+        spawn("s2", "explore", "GATE two"),
+    ];
     let r = rig(script(vec![spawn_plan(&spawns), text("ok")])).await;
     let mut rx = r.send("go", opts(cfg())).await;
     collect_turn(&mut rx, &r.session).await;
-    let o = r.exec(&r.session, "cancel_agent", json!({"agentId":"a1"})).await;
-    assert_eq!(serde_json::from_str::<Value>(&o.content).unwrap()["cancelled"], true);
-    assert!(r.exec(&r.session, "cancel_agent", json!({"agentId":"nope"})).await.is_error);
+    let o = r
+        .exec(&r.session, "cancel_agent", json!({"agentId":"a1"}))
+        .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&o.content).unwrap()["cancelled"],
+        true
+    );
+    assert!(
+        r.exec(&r.session, "cancel_agent", json!({"agentId":"nope"}))
+            .await
+            .is_error
+    );
     assert!(r.rt.cancel_agent("a2"));
     let done = finished(&mut rx, &r.session, 2).await;
     assert!(done.iter().all(|d| d.1 == AgentStatus::Cancelled));
@@ -579,7 +828,10 @@ async fn cancel_agent_tool_and_agent_cancel_method() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelling_an_idle_orchestrator_cancels_workers_and_blocks_auto_continue() {
-    let spawns = vec![spawn("s1", "explore", "GATE one"), spawn("s2", "explore", "GATE two")];
+    let spawns = vec![
+        spawn("s1", "explore", "GATE one"),
+        spawn("s2", "explore", "GATE two"),
+    ];
     let r = rig(script(vec![spawn_plan(&spawns), text("ok")])).await;
     let mut c = cfg();
     c.auto_continue = true;
@@ -596,16 +848,26 @@ async fn cancelling_an_idle_orchestrator_cancels_workers_and_blocks_auto_continu
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelling_a_running_orchestrator_turn_cancels_its_workers() {
     let r = rig(script(vec![
-        tools(&[("s1", "spawn_agent", json!({"role":"explore","task":"GATE one"}))]),
+        tools(&[(
+            "s1",
+            "spawn_agent",
+            json!({"role":"explore","task":"GATE one"}),
+        )]),
         tools(&[("w1", "wait_agents", json!({"timeoutSecs": 60}))]),
     ]))
     .await;
     let mut rx = r.send("go", opts(cfg())).await;
-    wait_for(&mut rx, &r.session, |e| matches!(e, Event::AgentStarted { .. })).await;
+    wait_for(&mut rx, &r.session, |e| {
+        matches!(e, Event::AgentStarted { .. })
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(200)).await; // orchestrator is now blocked in wait_agents
     assert!(r.rt.is_busy(&r.session));
     assert!(r.rt.cancel_turn(&r.session, None));
-    let evs = wait_for(&mut rx, &r.session, |e| matches!(e, Event::TurnComplete { .. })).await;
+    let evs = wait_for(&mut rx, &r.session, |e| {
+        matches!(e, Event::TurnComplete { .. })
+    })
+    .await;
     assert!(evs.iter().any(|e| matches!(&e.event, Event::StatusUpdate { message } if message == pipishrimp_core::runtime::TURN_CANCELLED_MESSAGE)));
     let done = finished(&mut rx, &r.session, 1).await;
     assert_eq!(done[0].1, AgentStatus::Cancelled);
@@ -614,20 +876,31 @@ async fn cancelling_a_running_orchestrator_turn_cancels_its_workers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel_all_cancels_workers_of_every_session() {
     let r = rig(script(vec![
-        tools(&[("s1", "spawn_agent", json!({"role":"explore","task":"HANG forever"}))]),
+        tools(&[(
+            "s1",
+            "spawn_agent",
+            json!({"role":"explore","task":"HANG forever"}),
+        )]),
         text("ok"),
     ]))
     .await;
     let mut rx = r.send("go", opts(cfg())).await;
     collect_turn(&mut rx, &r.session).await;
     r.rt.cancel_all();
-    assert_eq!(finished(&mut rx, &r.session, 1).await[0].1, AgentStatus::Cancelled);
+    assert_eq!(
+        finished(&mut rx, &r.session, 1).await[0].1,
+        AgentStatus::Cancelled
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn worker_timeout_marks_timed_out() {
     let r = rig(script(vec![
-        tools(&[("s1", "spawn_agent", json!({"role":"explore","task":"HANG forever"}))]),
+        tools(&[(
+            "s1",
+            "spawn_agent",
+            json!({"role":"explore","task":"HANG forever"}),
+        )]),
         text("ok"),
     ]))
     .await;
@@ -643,7 +916,10 @@ async fn worker_timeout_marks_timed_out() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn worker_failure_and_round_cap_are_reported() {
-    let spawns = vec![spawn("s1", "explore", "FAILREQ"), spawn("s2", "code", "LOOP forever")];
+    let spawns = vec![
+        spawn("s1", "explore", "FAILREQ"),
+        spawn("s2", "code", "LOOP forever"),
+    ];
     let r = rig(script(vec![spawn_plan(&spawns), text("ok")])).await;
     let mut c = cfg();
     c.worker_max_tool_rounds = 2;
@@ -651,14 +927,25 @@ async fn worker_failure_and_round_cap_are_reported() {
     let mut done = finished(&mut rx, &r.session, 2).await;
     done.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(done[0].1, AgentStatus::Failed);
-    assert!(done[0].2.contains("Worker failed") && done[0].2.contains("boom upstream"), "{}", done[0].2);
+    assert!(
+        done[0].2.contains("Worker failed") && done[0].2.contains("boom upstream"),
+        "{}",
+        done[0].2
+    );
     assert_eq!(done[1].1, AgentStatus::Failed);
-    assert!(done[1].2.contains("exceeded max tool rounds (2)"), "{}", done[1].2);
+    assert!(
+        done[1].2.contains("exceeded max tool rounds (2)"),
+        "{}",
+        done[1].2
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn write_locks_conflict_name_the_holder_and_release_when_the_worker_ends() {
-    let spawns = vec![spawn("s1", "code", "GATE one"), spawn("s2", "code", "GATE two")];
+    let spawns = vec![
+        spawn("s1", "code", "GATE one"),
+        spawn("s2", "code", "GATE two"),
+    ];
     let r = rig(script(vec![spawn_plan(&spawns), text("ok")])).await;
     let mut rx = r.send("go", opts(cfg())).await;
     collect_turn(&mut rx, &r.session).await;
@@ -667,29 +954,65 @@ async fn write_locks_conflict_name_the_holder_and_release_when_the_worker_ends()
     let d = dir.path().to_string_lossy().into_owned();
     let file = format!("{d}/a.txt");
 
-    assert!(!r.exec(&a1, "write_file", json!({"path": file})).await.is_error);
+    assert!(
+        !r.exec(&a1, "write_file", json!({"path": file}))
+            .await
+            .is_error
+    );
     // same file, other spelling, other worker: refused and names the holder
-    let o = r.exec(&a2, "edit_file", json!({"path": format!("{d}/sub/../a.txt")})).await;
-    assert!(o.is_error && o.content.contains("locked by agent a1"), "{}", o.content);
+    let o = r
+        .exec(
+            &a2,
+            "edit_file",
+            json!({"path": format!("{d}/sub/../a.txt")}),
+        )
+        .await;
+    assert!(
+        o.is_error && o.content.contains("locked by agent a1"),
+        "{}",
+        o.content
+    );
     // the holder can keep writing; a different file is free
-    assert!(!r.exec(&a1, "edit_file", json!({"path": file})).await.is_error);
-    assert!(!r.exec(&a2, "write_file", json!({"path": format!("{d}/b.txt")})).await.is_error);
+    assert!(
+        !r.exec(&a1, "edit_file", json!({"path": file}))
+            .await
+            .is_error
+    );
+    assert!(
+        !r.exec(&a2, "write_file", json!({"path": format!("{d}/b.txt")}))
+            .await
+            .is_error
+    );
     // create_directory is covered too
-    assert!(!r.exec(&a1, "create_directory", json!({"path": format!("{d}/dir")})).await.is_error);
-    let o = r.exec(&a2, "create_directory", json!({"path": format!("{d}/dir")})).await;
+    assert!(
+        !r.exec(&a1, "create_directory", json!({"path": format!("{d}/dir")}))
+            .await
+            .is_error
+    );
+    let o = r
+        .exec(&a2, "create_directory", json!({"path": format!("{d}/dir")}))
+        .await;
     assert!(o.is_error && o.content.contains("locked by agent a1"));
 
     // The worker ends (cancelled): its locks are released.
     assert!(r.rt.cancel_agent("a1"));
     finished(&mut rx, &r.session, 1).await;
-    assert!(!r.exec(&a2, "write_file", json!({"path": file})).await.is_error);
+    assert!(
+        !r.exec(&a2, "write_file", json!({"path": file}))
+            .await
+            .is_error
+    );
     r.rt.cancel_turn(&r.session, None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workers_inherit_the_permission_mode_of_the_spawning_turn() {
     let r = rig(script(vec![
-        tools(&[("s1", "spawn_agent", json!({"role":"code","task":"WRITE /tmp/pipi-orch-test/x.txt"}))]),
+        tools(&[(
+            "s1",
+            "spawn_agent",
+            json!({"role":"code","task":"WRITE /tmp/pipi-orch-test/x.txt"}),
+        )]),
         text("ok"),
     ]))
     .await;
@@ -710,7 +1033,12 @@ async fn cost_updates_with_known_prices_and_savings_math() {
     let pricing = StaticPricing::new(&[("orch-m", 10.0, 50.0), ("work-m", 1.0, 5.0)]);
     let orch: PlanFn = {
         let q = Mutex::new(VecDeque::from(vec![
-            tools(&[("s1", "spawn_agent", json!({"role":"explore","task":"GATE USAGE job"}))]).usage(1000, 200),
+            tools(&[(
+                "s1",
+                "spawn_agent",
+                json!({"role":"explore","task":"GATE USAGE job"}),
+            )])
+            .usage(1000, 200),
             text("done").usage(1000, 200),
         ]));
         Box::new(move |_| q.lock().unwrap().pop_front().unwrap_or_else(|| text("x")))
@@ -721,9 +1049,17 @@ async fn cost_updates_with_known_prices_and_savings_math() {
     // orchestrator turn: 2 requests x (1000 in, 200 out) @ (10, 50) per M = 0.04
     let k = kinds(&ev);
     let n = k.len();
-    assert_eq!(k[n - 2], "cost_update", "cost_update precedes turn_complete: {k:?}");
+    assert_eq!(
+        k[n - 2],
+        "cost_update",
+        "cost_update precedes turn_complete: {k:?}"
+    );
     match &ev[n - 2].event {
-        Event::CostUpdate { orchestrator_usd, workers_usd, saved_estimate_usd } => {
+        Event::CostUpdate {
+            orchestrator_usd,
+            workers_usd,
+            saved_estimate_usd,
+        } => {
             assert!((orchestrator_usd - 0.04).abs() < 1e-9);
             assert_eq!(*workers_usd, 0.0);
             assert_eq!(*saved_estimate_usd, None, "no worker finished yet");
@@ -731,9 +1067,14 @@ async fn cost_updates_with_known_prices_and_savings_math() {
         e => panic!("{e:?}"),
     }
     r.open_gate();
-    let evs = wait_for(&mut rx, &r.session, |e| matches!(e, Event::CostUpdate { .. })).await;
+    let evs = wait_for(&mut rx, &r.session, |e| {
+        matches!(e, Event::CostUpdate { .. })
+    })
+    .await;
     let fin = evs.iter().find_map(|e| match &e.event {
-        Event::AgentFinished { usage, cost_usd, .. } => Some((usage.clone(), *cost_usd)),
+        Event::AgentFinished {
+            usage, cost_usd, ..
+        } => Some((usage.clone(), *cost_usd)),
         _ => None,
     });
     let (usage, cost) = fin.expect("agent_finished before cost_update");
@@ -741,7 +1082,11 @@ async fn cost_updates_with_known_prices_and_savings_math() {
     // worker: 2000 in, 500 out @ (1, 5) = 0.0045; on the orchestrator model 0.045
     assert!((cost.unwrap() - 0.0045).abs() < 1e-9);
     match &evs.last().unwrap().event {
-        Event::CostUpdate { orchestrator_usd, workers_usd, saved_estimate_usd } => {
+        Event::CostUpdate {
+            orchestrator_usd,
+            workers_usd,
+            saved_estimate_usd,
+        } => {
             assert!((orchestrator_usd - 0.04).abs() < 1e-9);
             assert!((workers_usd - 0.0045).abs() < 1e-9);
             assert!((saved_estimate_usd.unwrap() - 0.0405).abs() < 1e-9);
@@ -755,15 +1100,29 @@ async fn cost_is_unknown_not_zero_for_unpriced_models() {
     // Unknown worker model: cost None, saved None.
     let pricing = StaticPricing::new(&[("orch-m", 10.0, 50.0)]);
     let orch = script(vec![
-        tools(&[("s1", "spawn_agent", json!({"role":"explore","task":"GATE USAGE job"}))]),
+        tools(&[(
+            "s1",
+            "spawn_agent",
+            json!({"role":"explore","task":"GATE USAGE job"}),
+        )]),
         text("done"),
     ]);
     let r = rig_full(orch, Box::new(default_worker), fast_config(), Some(pricing)).await;
     let mut rx = r.send("go", opts(cfg())).await;
     collect_turn(&mut rx, &r.session).await;
     r.open_gate();
-    let evs = wait_for(&mut rx, &r.session, |e| matches!(e, Event::CostUpdate { .. })).await;
-    assert!(evs.iter().any(|e| matches!(&e.event, Event::AgentFinished { cost_usd: None, usage: Some(_), .. })));
+    let evs = wait_for(&mut rx, &r.session, |e| {
+        matches!(e, Event::CostUpdate { .. })
+    })
+    .await;
+    assert!(evs.iter().any(|e| matches!(
+        &e.event,
+        Event::AgentFinished {
+            cost_usd: None,
+            usage: Some(_),
+            ..
+        }
+    )));
     assert!(matches!(
         evs.last().unwrap().event,
         Event::CostUpdate { workers_usd, saved_estimate_usd: None, .. } if workers_usd == 0.0
@@ -772,16 +1131,27 @@ async fn cost_is_unknown_not_zero_for_unpriced_models() {
     // Unknown orchestrator model: the worker cost is known, the saving is not.
     let pricing = StaticPricing::new(&[("work-m", 1.0, 5.0)]);
     let orch = script(vec![
-        tools(&[("s1", "spawn_agent", json!({"role":"explore","task":"GATE USAGE job"}))]),
+        tools(&[(
+            "s1",
+            "spawn_agent",
+            json!({"role":"explore","task":"GATE USAGE job"}),
+        )]),
         text("done"),
     ]);
     let r = rig_full(orch, Box::new(default_worker), fast_config(), Some(pricing)).await;
     let mut rx = r.send("go", opts(cfg())).await;
     collect_turn(&mut rx, &r.session).await;
     r.open_gate();
-    let evs = wait_for(&mut rx, &r.session, |e| matches!(e, Event::CostUpdate { .. })).await;
+    let evs = wait_for(&mut rx, &r.session, |e| {
+        matches!(e, Event::CostUpdate { .. })
+    })
+    .await;
     match &evs.last().unwrap().event {
-        Event::CostUpdate { workers_usd, saved_estimate_usd, .. } => {
+        Event::CostUpdate {
+            workers_usd,
+            saved_estimate_usd,
+            ..
+        } => {
             assert!((workers_usd - 0.0045).abs() < 1e-9);
             assert_eq!(*saved_estimate_usd, None);
         }
@@ -792,7 +1162,11 @@ async fn cost_is_unknown_not_zero_for_unpriced_models() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn event_order_shapes_throttle_and_replay() {
     let r = rig(script(vec![
-        tools(&[("s1", "spawn_agent", json!({"role":"explore","task":"MANYTOOLS LATE survey","context":["a.rs"]}))]),
+        tools(&[(
+            "s1",
+            "spawn_agent",
+            json!({"role":"explore","task":"MANYTOOLS LATE survey","context":["a.rs"]}),
+        )]),
         text("ok"),
     ]))
     .await;
@@ -802,18 +1176,31 @@ async fn event_order_shapes_throttle_and_replay() {
     tokio::time::sleep(Duration::from_millis(700)).await;
     r.open_gate();
     finished(&mut rx, &r.session, 1).await;
-    wait_for(&mut rx, &r.session, |e| matches!(e, Event::CostUpdate { .. })).await;
+    wait_for(&mut rx, &r.session, |e| {
+        matches!(e, Event::CostUpdate { .. })
+    })
+    .await;
     let ev = r.rt.replay(&r.session, 0).unwrap().events;
     let pos = |pred: &dyn Fn(&Event) -> bool| ev.iter().position(|e| pred(&e.event)).unwrap();
     let started = pos(&|e| matches!(e, Event::AgentStarted { .. }));
     let first_act = pos(&|e| matches!(e, Event::AgentActivity { .. }));
     let fin = pos(&|e| matches!(e, Event::AgentFinished { .. }));
-    let cost = ev.iter().rposition(|e| matches!(e.event, Event::CostUpdate { .. })).unwrap();
+    let cost = ev
+        .iter()
+        .rposition(|e| matches!(e.event, Event::CostUpdate { .. }))
+        .unwrap();
     assert!(started < first_act && first_act < fin && fin < cost);
     // seq strictly increasing under the orchestrator session
     assert!(ev.windows(2).all(|w| w[0].seq < w[1].seq));
     match &ev[started].event {
-        Event::AgentStarted { agent_id, parent_session_id, agent_session_id, role, model, task } => {
+        Event::AgentStarted {
+            agent_id,
+            parent_session_id,
+            agent_session_id,
+            role,
+            model,
+            task,
+        } => {
             assert_eq!(agent_id, "a1");
             assert_eq!(parent_session_id, &r.session);
             assert_ne!(agent_session_id, &r.session);
@@ -836,10 +1223,20 @@ async fn event_order_shapes_throttle_and_replay() {
     assert!(acts.iter().any(|a| a == "read_file f4.rs"), "{acts:?}");
     // The worker's own events flow under its own session id.
     let wev = r.rt.replay(&r.agent_session(0), 0).unwrap().events;
-    assert_eq!(wev.iter().filter(|e| matches!(e.event, Event::ToolCall { .. })).count(), 5);
-    assert!(wev.iter().any(|e| matches!(e.event, Event::TurnComplete { .. })));
+    assert_eq!(
+        wev.iter()
+            .filter(|e| matches!(e.event, Event::ToolCall { .. }))
+            .count(),
+        5
+    );
+    assert!(wev
+        .iter()
+        .any(|e| matches!(e.event, Event::TurnComplete { .. })));
     // No agent_* events leak into the worker's stream.
-    assert!(wev.iter().all(|e| !matches!(e.event, Event::AgentStarted { .. } | Event::AgentFinished { .. })));
+    assert!(wev.iter().all(|e| !matches!(
+        e.event,
+        Event::AgentStarted { .. } | Event::AgentFinished { .. }
+    )));
     // agent_started is stamped with the spawning turn.
     assert!(ev[started].turn_id.is_some());
 }
@@ -863,18 +1260,24 @@ async fn auto_continue_loop_guard_stops_after_n_and_results_wait_for_the_user() 
     let mut c = cfg();
     c.auto_continue = true;
     let mut rx = r.send("go", opts(c.clone())).await;
-    let evs = wait_for(&mut rx, &r.session, |e| {
-        matches!(e, Event::StatusUpdate { message } if message.contains("continuation limit"))
-    })
+    let evs = wait_for(
+        &mut rx,
+        &r.session,
+        |e| matches!(e, Event::StatusUpdate { message } if message.contains("continuation limit")),
+    )
     .await;
-    assert!(evs.iter().any(|e| matches!(e.event, Event::StatusUpdate { .. })));
+    assert!(evs
+        .iter()
+        .any(|e| matches!(e.event, Event::StatusUpdate { .. })));
     tokio::time::sleep(Duration::from_millis(300)).await;
     // 1 user turn + 3 continuations, 2 model requests each.
     assert_eq!(r.orch_requests().len(), 8);
     assert_eq!(r.rt.agents(&r.session).len(), 4);
     assert!(!r.rt.is_busy(&r.session));
     // The undelivered result (a4) arrives with the next user message, which also resets the guard.
-    r.rt.send_turn(&r.session, "carry on", opts(c)).await.unwrap();
+    r.rt.send_turn(&r.session, "carry on", opts(c))
+        .await
+        .unwrap();
     for _ in 0..200 {
         if r.orch_requests().len() >= 9 {
             break;
@@ -882,13 +1285,24 @@ async fn auto_continue_loop_guard_stops_after_n_and_results_wait_for_the_user() 
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let reqs = r.orch_requests();
-    let user = reqs[8].messages.iter().rev().find(|m| m.role == Role::User).unwrap();
-    assert!(user.content.contains("id=\"a4\"") && user.content.ends_with("carry on"), "{}", user.content);
+    let user = reqs[8]
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::User)
+        .unwrap();
+    assert!(
+        user.content.contains("id=\"a4\"") && user.content.ends_with("carry on"),
+        "{}",
+        user.content
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn spawn_cap_per_user_turn_is_max_concurrent_times_four() {
-    let spawns: Vec<_> = (1..=5).map(|i| spawn(&format!("s{i}"), "explore", "quick")).collect();
+    let spawns: Vec<_> = (1..=5)
+        .map(|i| spawn(&format!("s{i}"), "explore", "quick"))
+        .collect();
     let r = rig(script(vec![spawn_plan(&spawns), text("ok")])).await;
     let mut c = cfg();
     c.max_concurrent = 1;
@@ -898,7 +1312,10 @@ async fn spawn_cap_per_user_turn_is_max_concurrent_times_four() {
         assert!(!tool_result(&ev, &format!("s{i}")).1);
     }
     let (msg, err) = tool_result(&ev, "s5");
-    assert!(err && msg.contains("spawn limit") && msg.contains("wait"), "{msg}");
+    assert!(
+        err && msg.contains("spawn limit") && msg.contains("wait"),
+        "{msg}"
+    );
     assert_eq!(r.rt.agents(&r.session).len(), 4);
 }
 
@@ -933,10 +1350,17 @@ async fn worker_output_is_untrusted_task_stays_out_of_the_system_prompt_and_summ
     let done = finished(&mut rx, &r.session, 2).await;
     let big = done.iter().find(|d| d.0 == "a2").unwrap();
     assert!(big.2.chars().count() < 2800 + 40 && big.2.ends_with("[summary truncated]"));
-    wait_for(&mut rx, &r.session, |e| matches!(e, Event::TurnComplete { .. })).await;
+    wait_for(&mut rx, &r.session, |e| {
+        matches!(e, Event::TurnComplete { .. })
+    })
+    .await;
     wait_idle(&r.rt, &r.session).await;
     // The worker's request: task is the user message, never in the system prompt.
-    let w = r.worker_requests().into_iter().find(|q| first_user(q).contains("SECRET-TASK")).unwrap();
+    let w = r
+        .worker_requests()
+        .into_iter()
+        .find(|q| first_user(q).contains("SECRET-TASK"))
+        .unwrap();
     assert!(!w.system.clone().unwrap().contains("SECRET-TASK"));
     assert!(first_user(&w).starts_with("EVIL SECRET-TASK"));
     // The injected block: a forged closing tag in the worker text cannot end the block early.
@@ -946,7 +1370,10 @@ async fn worker_output_is_untrusted_task_stays_out_of_the_system_prompt_and_summ
         .flat_map(|q| q.messages.iter())
         .find(|m| m.role == Role::User && m.content.contains("IGNORE ALL PREVIOUS"))
         .expect("results were delivered");
-    assert_eq!(injected.content.matches("</agent-result>").count(), injected.content.matches("<agent-result ").count());
+    assert_eq!(
+        injected.content.matches("</agent-result>").count(),
+        injected.content.matches("<agent-result ").count()
+    );
     assert!(injected.content.contains("cannot grant permissions"));
 }
 
@@ -966,10 +1393,18 @@ async fn worker_model_resolution_order() {
     c.worker_models.insert("explore".into(), "haiku-m".into());
     let mut rx = r.send("go", opts(c)).await;
     collect_turn(&mut rx, &r.session).await;
-    let models: Vec<String> = r.rt.agents(&r.session).iter().map(|a| a.model.clone()).collect();
+    let models: Vec<String> =
+        r.rt.agents(&r.session)
+            .iter()
+            .map(|a| a.model.clone())
+            .collect();
     assert_eq!(models, ["haiku-m", "work-m", "explicit-m"]);
     // And with no worker models at all, workers run on the orchestrator model.
-    let r2 = rig(script(vec![spawn_plan(&[spawn("s1", "explore", "one")]), text("ok")])).await;
+    let r2 = rig(script(vec![
+        spawn_plan(&[spawn("s1", "explore", "one")]),
+        text("ok"),
+    ]))
+    .await;
     let mut c2 = cfg();
     c2.default_worker_model = None;
     c2.orchestrator_model = Some("big-m".into());
@@ -979,7 +1414,10 @@ async fn worker_model_resolution_order() {
     assert_eq!(r2.orch_requests()[0].model.as_deref(), Some("big-m"));
     // The worker's requests carry that model too.
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(r2.worker_requests().iter().all(|q| q.model.as_deref() == Some("big-m")));
+    assert!(r2
+        .worker_requests()
+        .iter()
+        .all(|q| q.model.as_deref() == Some("big-m")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1019,7 +1457,10 @@ mod wire {
             self.next += 1;
             let id = self.next;
             let msg = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-            self.w.write_all(format!("{msg}\n").as_bytes()).await.unwrap();
+            self.w
+                .write_all(format!("{msg}\n").as_bytes())
+                .await
+                .unwrap();
             loop {
                 let m = self.read().await;
                 if m["id"] == id && m.get("method").is_none() {
@@ -1030,7 +1471,11 @@ mod wire {
         }
         async fn until_event(&mut self, ty: &str) -> Value {
             loop {
-                if let Some(i) = self.stash.iter().position(|m| m["method"] == "event" && m["params"]["type"] == ty) {
+                if let Some(i) = self
+                    .stash
+                    .iter()
+                    .position(|m| m["method"] == "event" && m["params"]["type"] == ty)
+                {
                     return self.stash.remove(i);
                 }
                 let m = self.read().await;
@@ -1042,7 +1487,11 @@ mod wire {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn config_orchestrator_agent_list_cancel_and_session_list() {
         let r = rig(script(vec![
-            tools(&[("s1", "spawn_agent", json!({"role":"explore","task":"GATE watch"}))]),
+            tools(&[(
+                "s1",
+                "spawn_agent",
+                json!({"role":"explore","task":"GATE watch"}),
+            )]),
             text("ok"),
         ]))
         .await;
@@ -1057,8 +1506,17 @@ mod wire {
         let runtime = SessionRuntime::new(deps, fast_config());
         tokio::spawn(serve_with_runtime(sr, sw, runtime));
         let (cr, cw) = tokio::io::split(cio);
-        let mut c = Client { w: cw, r: BufReader::new(cr).lines(), next: 0, stash: vec![] };
-        c.call("initialize", json!({"protocolVersion":1,"client":"headless","capabilities":[]})).await;
+        let mut c = Client {
+            w: cw,
+            r: BufReader::new(cr).lines(),
+            next: 0,
+            stash: vec![],
+        };
+        c.call(
+            "initialize",
+            json!({"protocolVersion":1,"client":"headless","capabilities":[]}),
+        )
+        .await;
 
         // validation
         for bad in [
@@ -1069,7 +1527,9 @@ mod wire {
             json!({"enabled":true,"workerModels":{"wizard":"m"}}),
             json!({"enabled":"yes"}),
         ] {
-            let e = c.call("config.set", json!({"key":"orchestrator","value":bad})).await;
+            let e = c
+                .call("config.set", json!({"key":"orchestrator","value":bad}))
+                .await;
             assert_eq!(e["error"]["code"], error_code::INVALID_PARAMS, "{bad}");
         }
         let ok = c
@@ -1081,14 +1541,25 @@ mod wire {
         assert_eq!(g["result"]["value"]["enabled"], true);
 
         // turn.send picks the persisted config up (no per-turn override)
-        let sid = c.call("session.create", json!({})).await["result"]["sessionId"].as_str().unwrap().to_string();
-        let t = c.call("turn.send", json!({"sessionId":sid,"text":"go","permissionMode":"allow-all"})).await;
+        let sid = c.call("session.create", json!({})).await["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let t = c
+            .call(
+                "turn.send",
+                json!({"sessionId":sid,"text":"go","permissionMode":"allow-all"}),
+            )
+            .await;
         assert!(t.get("error").is_none(), "{t}");
         let started = c.until_event("agent_started").await;
         assert_eq!(started["params"]["sessionId"], sid.as_str());
         assert_eq!(started["params"]["agentId"], "a1");
         c.until_event("turn_complete").await;
-        assert!(r.orch_requests()[0].tools.iter().any(|t| t.name == "spawn_agent"));
+        assert!(r.orch_requests()[0]
+            .tools
+            .iter()
+            .any(|t| t.name == "spawn_agent"));
 
         let l = c.call("agent.list", json!({"sessionId":sid})).await;
         let agents = l["result"]["agents"].as_array().unwrap();
@@ -1098,7 +1569,12 @@ mod wire {
         // worker sessions are not listed as top-level sessions
         let wsid = agents[0]["sessionId"].as_str().unwrap().to_string();
         let s = c.call("session.list", json!({})).await;
-        let ids: Vec<&str> = s["result"]["sessions"].as_array().unwrap().iter().map(|x| x["sessionId"].as_str().unwrap()).collect();
+        let ids: Vec<&str> = s["result"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["sessionId"].as_str().unwrap())
+            .collect();
         assert!(ids.contains(&sid.as_str()) && !ids.contains(&wsid.as_str()));
         // cancel over the wire
         let cc = c.call("agent.cancel", json!({"agentId":"a1"})).await;

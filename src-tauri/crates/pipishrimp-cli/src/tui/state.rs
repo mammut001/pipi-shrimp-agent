@@ -1,7 +1,8 @@
 //! Chat TUI state: events and keys in, state out. No I/O.
 
 use pipishrimp_protocol::{
-    AgentStatus, CompletionState, Event, EventEnvelope, PermissionDecision, RiskLevel, TokenUsage, ToolCall,
+    AgentStatus, CompletionState, Event, EventEnvelope, PermissionDecision, RiskLevel, TokenUsage,
+    ToolCall,
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::cell::Cell;
@@ -15,11 +16,20 @@ pub enum Block {
     User(String),
     Assistant(String),
     Reasoning(String),
-    Tool { id: String, name: String, args: String, result: Option<(String, bool)>, collapsed: bool },
+    Tool {
+        id: String,
+        name: String,
+        args: String,
+        result: Option<(String, bool)>,
+        collapsed: bool,
+    },
     Notice(String),
     Error(String),
     /// Orchestrator notice: `None` = a worker was spawned, `Some(status)` = it ended.
-    Agent { status: Option<AgentStatus>, text: String },
+    Agent {
+        status: Option<AgentStatus>,
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,7 +55,9 @@ pub enum Command {
     /// `/orchestrate [on|off]` (no argument toggles).
     Orchestrate(Option<bool>),
     /// `/agents` toggles the panel; `/agents list` prints the workers.
-    Agents { list: bool },
+    Agents {
+        list: bool,
+    },
     /// `/context` lists the loaded AGENTS.md / CLAUDE.md files.
     Context,
     Quit,
@@ -193,7 +205,11 @@ impl ChatState {
         if self.agents.route_worker_event(&env.session_id, &env.event) {
             return;
         }
-        if self.session_id.as_deref().is_some_and(|s| s != env.session_id) {
+        if self
+            .session_id
+            .as_deref()
+            .is_some_and(|s| s != env.session_id)
+        {
             return;
         }
         if env.turn_id.is_some() {
@@ -293,10 +309,15 @@ impl ChatState {
     }
 
     pub fn toggle_tools(&mut self) {
-        let any_collapsed = self
-            .blocks
-            .iter()
-            .any(|b| matches!(b, Block::Tool { collapsed: true, .. }));
+        let any_collapsed = self.blocks.iter().any(|b| {
+            matches!(
+                b,
+                Block::Tool {
+                    collapsed: true,
+                    ..
+                }
+            )
+        });
         for b in &mut self.blocks {
             if let Block::Tool { collapsed, .. } = b {
                 *collapsed = !any_collapsed;
@@ -307,7 +328,8 @@ impl ChatState {
     pub fn on_paste(&mut self, text: &str) {
         if self.pending.is_none() {
             self.history.stop_browsing();
-            self.input.insert_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
+            self.input
+                .insert_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
             self.sync_menu();
         }
     }
@@ -356,7 +378,10 @@ impl ChatState {
         match self.agents.find_mut(&id) {
             Some(w) if w.running() && !w.cancelling => {
                 w.cancelling = true;
-                w.last_activity = Some((pipishrimp_protocol::AgentActivityKind::Status, "cancelling…".into()));
+                w.last_activity = Some((
+                    pipishrimp_protocol::AgentActivityKind::Status,
+                    "cancelling…".into(),
+                ));
                 Action::CancelAgent(id)
             }
             _ => Action::None,
@@ -388,10 +413,17 @@ impl ChatState {
                 }
             }
             KeyCode::Left | KeyCode::Right => {
-                let cur = a.view.as_deref().and_then(|id| a.workers.iter().position(|w| w.id == id));
+                let cur = a
+                    .view
+                    .as_deref()
+                    .and_then(|id| a.workers.iter().position(|w| w.id == id));
                 if let Some(i) = cur {
                     let n = a.workers.len();
-                    let j = if key.code == KeyCode::Left { (i + n - 1) % n } else { (i + 1) % n };
+                    let j = if key.code == KeyCode::Left {
+                        (i + n - 1) % n
+                    } else {
+                        (i + 1) % n
+                    };
                     a.view = Some(a.workers[j].id.clone());
                     a.selected = j;
                     a.view_scroll.set(0);
@@ -510,7 +542,10 @@ impl ChatState {
                 Action::None
             }
             KeyCode::Enter => {
-                if key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) {
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                {
                     self.input.insert_char('\n');
                     return Action::None;
                 }
@@ -600,7 +635,8 @@ impl ChatState {
                 Action::None
             }
             KeyCode::PageDown => {
-                self.scroll.set(self.scroll.get().saturating_sub(self.page()));
+                self.scroll
+                    .set(self.scroll.get().saturating_sub(self.page()));
                 Action::None
             }
             KeyCode::Char(c) if !ctrl => {
@@ -618,7 +654,12 @@ mod tests {
     use crate::tui::commands::CommandCatalog;
 
     fn env(e: Event) -> EventEnvelope {
-        EventEnvelope { session_id: "s1".into(), turn_id: Some("t1".into()), seq: 1, event: e }
+        EventEnvelope {
+            session_id: "s1".into(),
+            turn_id: Some("t1".into()),
+            seq: 1,
+            event: e,
+        }
     }
     fn key(c: KeyCode) -> KeyEvent {
         KeyEvent::new(c, KeyModifiers::NONE)
@@ -627,7 +668,10 @@ mod tests {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
     }
     fn st() -> ChatState {
-        ChatState { session_id: Some("s1".into()), ..Default::default() }
+        ChatState {
+            session_id: Some("s1".into()),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -636,8 +680,12 @@ mod tests {
         for t in ["he", "llo"] {
             s.apply_event(env(Event::TextDelta { content: t.into() }));
         }
-        s.apply_event(env(Event::ReasoningDelta { content: "hmm".into() }));
-        s.apply_event(env(Event::TextDelta { content: "!".into() }));
+        s.apply_event(env(Event::ReasoningDelta {
+            content: "hmm".into(),
+        }));
+        s.apply_event(env(Event::TextDelta {
+            content: "!".into(),
+        }));
         assert_eq!(
             s.blocks,
             vec![
@@ -652,28 +700,68 @@ mod tests {
     fn tool_result_pairs_and_toggle() {
         let mut s = st();
         s.apply_event(env(Event::ToolCall {
-            tool: ToolCall { id: "c1".into(), name: "bash".into(), arguments: "{}".into() },
+            tool: ToolCall {
+                id: "c1".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            },
         }));
-        s.apply_event(env(Event::ToolResult { id: "c1".into(), content: "ok".into(), is_error: false }));
-        assert!(matches!(&s.blocks[0], Block::Tool { result: Some((r, false)), collapsed: true, .. } if r == "ok"));
+        s.apply_event(env(Event::ToolResult {
+            id: "c1".into(),
+            content: "ok".into(),
+            is_error: false,
+        }));
+        assert!(
+            matches!(&s.blocks[0], Block::Tool { result: Some((r, false)), collapsed: true, .. } if r == "ok")
+        );
         s.toggle_tools();
-        assert!(matches!(&s.blocks[0], Block::Tool { collapsed: false, .. }));
+        assert!(matches!(
+            &s.blocks[0],
+            Block::Tool {
+                collapsed: false,
+                ..
+            }
+        ));
         s.toggle_tools();
-        assert!(matches!(&s.blocks[0], Block::Tool { collapsed: true, .. }));
+        assert!(matches!(
+            &s.blocks[0],
+            Block::Tool {
+                collapsed: true,
+                ..
+            }
+        ));
     }
 
     #[test]
     fn spawn_agent_tool_block_is_hidden_but_failures_show() {
         let mut s = st();
         let call = |id: &str| Event::ToolCall {
-            tool: ToolCall { id: id.into(), name: "spawn_agent".into(), arguments: "{}".into() },
+            tool: ToolCall {
+                id: id.into(),
+                name: "spawn_agent".into(),
+                arguments: "{}".into(),
+            },
         };
         s.apply_event(env(call("c1")));
-        s.apply_event(env(Event::ToolResult { id: "c1".into(), content: "{\"agentId\":\"a1\"}".into(), is_error: false }));
-        assert!(s.blocks.is_empty(), "no tool block, no stray notice: {:?}", s.blocks.len());
+        s.apply_event(env(Event::ToolResult {
+            id: "c1".into(),
+            content: "{\"agentId\":\"a1\"}".into(),
+            is_error: false,
+        }));
+        assert!(
+            s.blocks.is_empty(),
+            "no tool block, no stray notice: {:?}",
+            s.blocks.len()
+        );
         s.apply_event(env(call("c2")));
-        s.apply_event(env(Event::ToolResult { id: "c2".into(), content: "too many agents".into(), is_error: true }));
-        assert!(matches!(s.blocks.last(), Some(Block::Notice(n)) if n.contains("spawn_agent failed") && n.contains("too many")));
+        s.apply_event(env(Event::ToolResult {
+            id: "c2".into(),
+            content: "too many agents".into(),
+            is_error: true,
+        }));
+        assert!(
+            matches!(s.blocks.last(), Some(Block::Notice(n)) if n.contains("spawn_agent failed") && n.contains("too many"))
+        );
         assert!(s.hidden_tool_ids.is_empty());
     }
 
@@ -697,13 +785,20 @@ mod tests {
             let mut s = st();
             s.apply_event(env(Event::PermissionRequest {
                 request_id: "p1".into(),
-                tool: ToolCall { id: "c".into(), name: "bash".into(), arguments: "{}".into() },
+                tool: ToolCall {
+                    id: "c".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                },
                 risk: RiskLevel::High,
                 suggested_scope: None,
             }));
             assert_eq!(s.on_key(key(KeyCode::Char('x'))), Action::None);
             assert!(s.pending.is_some());
-            assert_eq!(s.on_key(key(KeyCode::Char(c))), Action::Permission("p1".into(), d));
+            assert_eq!(
+                s.on_key(key(KeyCode::Char(c))),
+                Action::Permission("p1".into(), d)
+            );
             assert!(s.pending.is_none());
         }
     }
@@ -719,19 +814,28 @@ mod tests {
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
         s.on_key(key(KeyCode::Char('c')));
         assert_eq!(s.input.text(), "a\nb\nc");
-        assert_eq!(s.on_key(key(KeyCode::Enter)), Action::Submit("a\nb\nc".into()));
+        assert_eq!(
+            s.on_key(key(KeyCode::Enter)),
+            Action::Submit("a\nb\nc".into())
+        );
         assert!(s.input.is_empty());
     }
 
     #[test]
     fn commands() {
         assert_eq!(parse_command("/sessions"), Some(Command::Sessions));
-        assert_eq!(parse_command("/resume abc"), Some(Command::Resume("abc".into())));
+        assert_eq!(
+            parse_command("/resume abc"),
+            Some(Command::Resume("abc".into()))
+        );
         assert_eq!(parse_command("/new"), Some(Command::New));
         assert_eq!(parse_command("/provider"), Some(Command::Provider));
         assert_eq!(parse_command("/retry"), Some(Command::Retry));
         assert_eq!(parse_command("/model"), Some(Command::Model(None)));
-        assert_eq!(parse_command("/model x-1"), Some(Command::Model(Some("x-1".into()))));
+        assert_eq!(
+            parse_command("/model x-1"),
+            Some(Command::Model(Some("x-1".into())))
+        );
         assert_eq!(parse_command("/context"), Some(Command::Context));
         assert_eq!(parse_command("/quit"), Some(Command::Quit));
         assert_eq!(parse_command("/compact"), Some(Command::Compact(None)));
@@ -739,7 +843,10 @@ mod tests {
             parse_command("/compact keep the API notes"),
             Some(Command::Compact(Some("keep the API notes".into())))
         );
-        assert!(matches!(parse_command("/resume"), Some(Command::Unknown(_))));
+        assert!(matches!(
+            parse_command("/resume"),
+            Some(Command::Unknown(_))
+        ));
         assert_eq!(parse_command("hello"), None);
         let mut s = st();
         for c in "/new".chars() {
@@ -752,9 +859,16 @@ mod tests {
     fn usage_and_completion() {
         let mut s = st();
         s.begin_turn("x");
-        s.apply_event(env(Event::CompletionUpdate { state: CompletionState::Verifying, detail: None }));
+        s.apply_event(env(Event::CompletionUpdate {
+            state: CompletionState::Verifying,
+            detail: None,
+        }));
         s.apply_event(env(Event::TurnComplete {
-            token_usage: Some(TokenUsage { input_tokens: 10, output_tokens: 5, model: Some("m".into()) }),
+            token_usage: Some(TokenUsage {
+                input_tokens: 10,
+                output_tokens: 5,
+                model: Some("m".into()),
+            }),
         }));
         assert!(!s.busy);
         assert_eq!((s.usage.input_tokens, s.usage.output_tokens), (10, 5));
@@ -764,7 +878,9 @@ mod tests {
     #[test]
     fn other_session_events_ignored() {
         let mut s = st();
-        let mut e = env(Event::TextDelta { content: "x".into() });
+        let mut e = env(Event::TextDelta {
+            content: "x".into(),
+        });
         e.session_id = "other".into();
         s.apply_event(e);
         assert!(s.blocks.is_empty());
@@ -838,7 +954,9 @@ mod tests {
         let mut s = st();
         type_str(&mut s, "/help");
         assert_eq!(s.on_key(key(KeyCode::Enter)), Action::None);
-        assert!(matches!(s.blocks.last(), Some(Block::Notice(t)) if t.contains("Ctrl-K") && t.contains("/resume")));
+        assert!(
+            matches!(s.blocks.last(), Some(Block::Notice(t)) if t.contains("Ctrl-K") && t.contains("/resume"))
+        );
         assert!(s.history.entries().is_empty());
     }
 
@@ -857,10 +975,14 @@ mod tests {
         s.apply_event(env(Event::Error {
             error: "model: claude-old was not found. It was retired on 2026-11-30".into(),
         }));
-        assert!(matches!(s.blocks.last(), Some(Block::Notice(n)) if n.contains("claude-old") && n.contains("config set model")));
+        assert!(
+            matches!(s.blocks.last(), Some(Block::Notice(n)) if n.contains("claude-old") && n.contains("config set model"))
+        );
         // An unrelated error gets no hint.
         let mut s = st();
-        s.apply_event(env(Event::Error { error: "network down".into() }));
+        s.apply_event(env(Event::Error {
+            error: "network down".into(),
+        }));
         assert!(matches!(s.blocks.last(), Some(Block::Error(_))));
     }
 
@@ -890,10 +1012,29 @@ mod tests {
         use pipishrimp_protocol::{AgentActivityKind, AgentStatus};
         let mut s = two_workers();
         assert_eq!(s.agents.workers.len(), 2);
-        assert!(matches!(&s.blocks[0], Block::Agent { status: None, text } if text == "spawned explore agent a1: task a1"));
-        s.apply_event(env(Event::AgentActivity { agent_id: "a2".into(), kind: AgentActivityKind::Tool, summary: "edit_file x".into() }));
-        assert_eq!(s.agents.find("a2").unwrap().last_activity.as_ref().unwrap().1, "edit_file x");
-        s.apply_event(env(Event::CostUpdate { orchestrator_usd: 0.4, workers_usd: 0.1, saved_estimate_usd: Some(0.2) }));
+        assert!(
+            matches!(&s.blocks[0], Block::Agent { status: None, text } if text == "spawned explore agent a1: task a1")
+        );
+        s.apply_event(env(Event::AgentActivity {
+            agent_id: "a2".into(),
+            kind: AgentActivityKind::Tool,
+            summary: "edit_file x".into(),
+        }));
+        assert_eq!(
+            s.agents
+                .find("a2")
+                .unwrap()
+                .last_activity
+                .as_ref()
+                .unwrap()
+                .1,
+            "edit_file x"
+        );
+        s.apply_event(env(Event::CostUpdate {
+            orchestrator_usd: 0.4,
+            workers_usd: 0.1,
+            saved_estimate_usd: Some(0.2),
+        }));
         assert_eq!(s.agents.cost.unwrap().workers_usd, 0.1);
         s.apply_event(env(Event::AgentFinished {
             agent_id: "a1".into(),
@@ -904,9 +1045,18 @@ mod tests {
             elapsed_ms: 1500,
         }));
         assert_eq!(s.agents.running_count(), 1);
-        assert!(matches!(s.blocks.last(), Some(Block::Agent { status: Some(AgentStatus::Failed), text }) if text == "a1 failed (1.5s): boom"));
+        assert!(
+            matches!(s.blocks.last(), Some(Block::Agent { status: Some(AgentStatus::Failed), text }) if text == "a1 failed (1.5s): boom")
+        );
         // spawn order is kept
-        assert_eq!(s.agents.workers.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), ["a1", "a2"]);
+        assert_eq!(
+            s.agents
+                .workers
+                .iter()
+                .map(|w| w.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a1", "a2"]
+        );
         // a new session clears the workers but keeps the on/off setting
         s.agents.cfg.enabled = true;
         s.reset_session("s2".into());
@@ -917,13 +1067,38 @@ mod tests {
     fn worker_session_events_go_to_the_worker_only() {
         let mut s = two_workers();
         let before = s.blocks.len();
-        let wenv = |sid: &str, e| EventEnvelope { session_id: sid.into(), turn_id: Some("tw".into()), seq: 1, event: e };
-        s.apply_event(wenv("w1", Event::TextDelta { content: "hi".into() }));
-        s.apply_event(wenv("w2", Event::TurnComplete { token_usage: Some(TokenUsage { input_tokens: 99, output_tokens: 9, model: None }) }));
+        let wenv = |sid: &str, e| EventEnvelope {
+            session_id: sid.into(),
+            turn_id: Some("tw".into()),
+            seq: 1,
+            event: e,
+        };
+        s.apply_event(wenv(
+            "w1",
+            Event::TextDelta {
+                content: "hi".into(),
+            },
+        ));
+        s.apply_event(wenv(
+            "w2",
+            Event::TurnComplete {
+                token_usage: Some(TokenUsage {
+                    input_tokens: 99,
+                    output_tokens: 9,
+                    model: None,
+                }),
+            },
+        ));
         assert_eq!(s.blocks.len(), before);
-        assert_eq!(s.usage.input_tokens, 0, "worker usage must not count as the orchestrator's");
+        assert_eq!(
+            s.usage.input_tokens, 0,
+            "worker usage must not count as the orchestrator's"
+        );
         assert_eq!(s.turn_id, Some("t1".into()));
-        assert_eq!(s.agents.find("a1").unwrap().transcript.blocks, vec![Block::Assistant("hi".into())]);
+        assert_eq!(
+            s.agents.find("a1").unwrap().transcript.blocks,
+            vec![Block::Assistant("hi".into())]
+        );
     }
 
     #[test]
@@ -970,7 +1145,9 @@ mod tests {
         let mut s = st();
         assert_eq!(s.on_key(ctrl('g')), Action::None);
         assert!(!s.agents.focused);
-        assert!(matches!(s.blocks.last(), Some(Block::Notice(n)) if n.contains("no worker agents")));
+        assert!(
+            matches!(s.blocks.last(), Some(Block::Notice(n)) if n.contains("no worker agents"))
+        );
     }
 
     #[test]
@@ -979,9 +1156,16 @@ mod tests {
         let mut s = two_workers();
         s.on_key(ctrl('g'));
         s.on_key(key(KeyCode::Down));
-        assert_eq!(s.on_key(key(KeyCode::Char('x'))), Action::CancelAgent("a2".into()));
+        assert_eq!(
+            s.on_key(key(KeyCode::Char('x'))),
+            Action::CancelAgent("a2".into())
+        );
         assert!(s.agents.find("a2").unwrap().cancelling);
-        assert_eq!(s.on_key(key(KeyCode::Char('x'))), Action::None, "already cancelling");
+        assert_eq!(
+            s.on_key(key(KeyCode::Char('x'))),
+            Action::None,
+            "already cancelling"
+        );
         // finished workers cannot be cancelled
         s.apply_event(env(Event::AgentFinished {
             agent_id: "a1".into(),
@@ -996,7 +1180,10 @@ mod tests {
         // from inside the transcript view too
         let mut s = two_workers();
         s.agents.view = Some("a1".into());
-        assert_eq!(s.on_key(key(KeyCode::Char('x'))), Action::CancelAgent("a1".into()));
+        assert_eq!(
+            s.on_key(key(KeyCode::Char('x'))),
+            Action::CancelAgent("a1".into())
+        );
     }
 
     #[test]
@@ -1021,12 +1208,30 @@ mod tests {
 
     #[test]
     fn orchestrator_commands_parse() {
-        assert_eq!(parse_command("/orchestrate"), Some(Command::Orchestrate(None)));
-        assert_eq!(parse_command("/orchestrate on"), Some(Command::Orchestrate(Some(true))));
-        assert_eq!(parse_command("/orchestrate off"), Some(Command::Orchestrate(Some(false))));
-        assert!(matches!(parse_command("/orchestrate maybe"), Some(Command::Unknown(_))));
-        assert_eq!(parse_command("/agents"), Some(Command::Agents { list: false }));
-        assert_eq!(parse_command("/agents list"), Some(Command::Agents { list: true }));
+        assert_eq!(
+            parse_command("/orchestrate"),
+            Some(Command::Orchestrate(None))
+        );
+        assert_eq!(
+            parse_command("/orchestrate on"),
+            Some(Command::Orchestrate(Some(true)))
+        );
+        assert_eq!(
+            parse_command("/orchestrate off"),
+            Some(Command::Orchestrate(Some(false)))
+        );
+        assert!(matches!(
+            parse_command("/orchestrate maybe"),
+            Some(Command::Unknown(_))
+        ));
+        assert_eq!(
+            parse_command("/agents"),
+            Some(Command::Agents { list: false })
+        );
+        assert_eq!(
+            parse_command("/agents list"),
+            Some(Command::Agents { list: true })
+        );
         let h = help_text(&CommandCatalog::builtin());
         assert!(h.contains("/orchestrate") && h.contains("/agents") && h.contains("Ctrl-G"));
     }
@@ -1039,7 +1244,11 @@ mod tests {
         assert!(s.agents.collapsed);
         s.on_key(key(KeyCode::Esc));
         s.agents.hidden = true;
-        s.apply_event(env(started("a3", "w3", pipishrimp_protocol::AgentRole::Review)));
+        s.apply_event(env(started(
+            "a3",
+            "w3",
+            pipishrimp_protocol::AgentRole::Review,
+        )));
         assert!(!s.agents.hidden);
         // Ctrl-G on a folded panel expands it
         s.on_key(ctrl('g'));

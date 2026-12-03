@@ -2,7 +2,7 @@
 
 use pipishrimp_protocol::{ClientKind, SessionCreateParams};
 use pipishrimp_runtime::context_files::{
-    build_system_prompt, discover, disabled_by_env, notice_lines, DiscoverOptions, Discovery,
+    build_system_prompt, disabled_by_env, discover, notice_lines, DiscoverOptions, Discovery,
     DISABLE_ENV,
 };
 use serde_json::json;
@@ -53,7 +53,11 @@ impl ContextLoader {
 
     pub fn with_options(opts: DiscoverOptions) -> Self {
         let found = discover(&opts);
-        Self { opts: Some(opts), found, plugins: Default::default() }
+        Self {
+            opts: Some(opts),
+            found,
+            plugins: Default::default(),
+        }
     }
 
     pub fn enabled(&self) -> bool {
@@ -93,7 +97,8 @@ impl ContextLoader {
     /// Multi-line text for `/context`.
     pub fn describe(&self) -> String {
         if !self.enabled() {
-            return "context files are disabled (--no-context-files / PIPISHRIMP_NO_CONTEXT_FILES)".into();
+            return "context files are disabled (--no-context-files / PIPISHRIMP_NO_CONTEXT_FILES)"
+                .into();
         }
         let n = self.notices();
         if n.is_empty() {
@@ -157,12 +162,17 @@ pub async fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pipishrimp_plugins::{install, Consent, InstallOptions, LoadOptions, Paths, PluginRegistry};
+    use pipishrimp_plugins::{
+        install, Consent, InstallOptions, LoadOptions, Paths, PluginRegistry,
+    };
 
     #[test]
     fn system_prompt_includes_plugin_skills_even_without_context_files() {
         let t = tempfile::tempdir().unwrap();
-        let paths = Paths { config_dir: t.path().join("cfg"), data_dir: t.path().join("data") };
+        let paths = Paths {
+            config_dir: t.path().join("cfg"),
+            data_dir: t.path().join("data"),
+        };
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../pipishrimp-plugins/tests/fixtures/docs-skills");
         let o = InstallOptions {
@@ -172,7 +182,9 @@ mod tests {
             reserved_commands: vec![],
             consent: Consent::Yes,
         };
-        install(&paths, &fixture, o, &mut Vec::new()).unwrap().unwrap();
+        install(&paths, &fixture, o, &mut Vec::new())
+            .unwrap()
+            .unwrap();
         let mut lo = LoadOptions::new("0.0.6", vec![]);
         lo.paths = Some(paths);
 
@@ -180,7 +192,10 @@ mod tests {
         assert!(l.system_prompt().is_none());
         l.set_plugins(PluginRegistry::load(lo));
         let p = l.system_prompt().unwrap();
-        assert!(p.contains("<available-skills>") && p.contains("- docs-guide: "), "{p}");
+        assert!(
+            p.contains("<available-skills>") && p.contains("- docs-guide: "),
+            "{p}"
+        );
         assert!(!p.contains("project-context"));
         assert!(l.plugins().expand_command("/review x").is_some());
     }

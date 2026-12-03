@@ -214,7 +214,9 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     // Engine startup chatter (database paths, migrations) would corrupt the TUI
     // and pollute `run` output. Set this before the runtime spawns any threads.
-    let verbose = std::env::var("PIPISHRIMP_VERBOSE").map(|v| v == "1").unwrap_or(false)
+    let verbose = std::env::var("PIPISHRIMP_VERBOSE")
+        .map(|v| v == "1")
+        .unwrap_or(false)
         || matches!(cli.command, Some(Command::Run { verbose: true, .. }));
     if matches!(cli.command, Some(Command::DemoOrchestrator)) {
         pipishrimp_cli::demo::prepare_env();
@@ -228,7 +230,10 @@ fn main() -> ExitCode {
     } else {
         std::env::set_var("PIPISHRIMP_QUIET", "1");
     }
-    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("error: could not start async runtime: {e}");
@@ -253,33 +258,64 @@ async fn real_main(cli: Cli) -> i32 {
         }
         Some(Command::Login { provider }) => login(provider).await,
         Some(Command::Config { action: None }) => login(None).await,
-        Some(Command::Config { action: Some(ConfigCmd::Show) }) => {
+        Some(Command::Config {
+            action: Some(ConfigCmd::Show),
+        }) => {
             let store = secrets::default_store();
             match config::config_path() {
-                Some(p) => cmds::config_show(&p, &|k| std::env::var(k).ok(), store.as_ref(), &mut std::io::stdout()),
+                Some(p) => cmds::config_show(
+                    &p,
+                    &|k| std::env::var(k).ok(),
+                    store.as_ref(),
+                    &mut std::io::stdout(),
+                ),
                 None => no_config_dir(),
             }
         }
-        Some(Command::Config { action: Some(ConfigCmd::Set { field }) }) => {
-            let Some(p) = config::config_path() else { return no_config_dir() };
+        Some(Command::Config {
+            action: Some(ConfigCmd::Set { field }),
+        }) => {
+            let Some(p) = config::config_path() else {
+                return no_config_dir();
+            };
             let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
             match field {
                 SetCmd::Orchestrator { state } => {
                     let store = secrets::default_store();
                     let on = matches!(state, OnOff::On);
-                    cmds::config_set_orchestrator(&p, &|k| std::env::var(k).ok(), store.as_ref(), on, &mut out, &mut err).await
+                    cmds::config_set_orchestrator(
+                        &p,
+                        &|k| std::env::var(k).ok(),
+                        store.as_ref(),
+                        on,
+                        &mut out,
+                        &mut err,
+                    )
+                    .await
                 }
-                SetCmd::WorkerModel { role, model } => cmds::config_set_worker_model(&p, &role, &model, &mut out, &mut err),
+                SetCmd::WorkerModel { role, model } => {
+                    cmds::config_set_worker_model(&p, &role, &model, &mut out, &mut err)
+                }
                 SetCmd::Provider { id } => cmds::config_set_provider(&p, &id, &mut out, &mut err),
                 SetCmd::Model { id } => {
                     let store = secrets::default_store();
-                    cmds::config_set_model(&p, &|k| std::env::var(k).ok(), store.as_ref(), &id, &mut out, &mut err).await
+                    cmds::config_set_model(
+                        &p,
+                        &|k| std::env::var(k).ok(),
+                        store.as_ref(),
+                        &id,
+                        &mut out,
+                        &mut err,
+                    )
+                    .await
                 }
             }
         }
         Some(Command::Models { provider }) => {
             let store = secrets::default_store();
-            let Some(p) = config::config_path() else { return no_config_dir() };
+            let Some(p) = config::config_path() else {
+                return no_config_dir();
+            };
             cmds::models(
                 &p,
                 &|k| std::env::var(k).ok(),
@@ -306,13 +342,23 @@ async fn real_main(cli: Cli) -> i32 {
         }
         Some(Command::Doctor) => {
             let store = secrets::default_store();
-            let Some(p) = config::config_path() else { return no_config_dir() };
+            let Some(p) = config::config_path() else {
+                return no_config_dir();
+            };
             let data = pipishrimp_engine::database::get_data_directory();
-            cmds::doctor(&p, &|k| std::env::var(k).ok(), store.as_ref(), &data, &mut std::io::stdout()).await
+            cmds::doctor(
+                &p,
+                &|k| std::env::var(k).ok(),
+                store.as_ref(),
+                &data,
+                &mut std::io::stdout(),
+            )
+            .await
         }
-        Some(Command::Context) => {
-            cmds::context(&pipishrimp_cli::session::ContextLoader::from_process(), &mut std::io::stdout())
-        }
+        Some(Command::Context) => cmds::context(
+            &pipishrimp_cli::session::ContextLoader::from_process(),
+            &mut std::io::stdout(),
+        ),
         Some(Command::Plugin { action }) => plugin(action),
         Some(Command::Serve) => {
             // stdout carries the protocol; diagnostics go to stderr.
@@ -325,7 +371,17 @@ async fn real_main(cli: Cli) -> i32 {
         }
         Some(Command::DemoOrchestrator) => report(pipishrimp_cli::demo::run_demo()).await,
         Some(Command::Run {
-            prompt, json, accept, permission_mode, provider, model, base_url, quiet, verbose, orchestrate, worker_model,
+            prompt,
+            json,
+            accept,
+            permission_mode,
+            provider,
+            model,
+            base_url,
+            quiet,
+            verbose,
+            orchestrate,
+            worker_model,
         }) => {
             if prompt.trim().is_empty() {
                 eprintln!("error: prompt must not be empty");
@@ -336,7 +392,11 @@ async fn real_main(cli: Cli) -> i32 {
                     json,
                     accept,
                     permission_mode.into(),
-                    Overrides { provider, model, base_url },
+                    Overrides {
+                        provider,
+                        model,
+                        base_url,
+                    },
                     (quiet, verbose),
                     (orchestrate, worker_model),
                 )
@@ -355,7 +415,12 @@ fn plugin(action: PluginCmd) -> i32 {
         Err(code) => return code,
     };
     match action {
-        PluginCmd::Install { dir, link, yes, force } => pc::install_cmd(
+        PluginCmd::Install {
+            dir,
+            link,
+            yes,
+            force,
+        } => pc::install_cmd(
             &paths,
             &dir,
             (link, force, yes),
@@ -381,7 +446,10 @@ async fn login(provider: Option<String>) -> i32 {
     if let Some(id) = provider {
         if providers::find(&id).is_none() {
             let ids: Vec<&str> = providers::PROVIDERS.iter().map(|p| p.id).collect();
-            eprintln!("error: unknown provider '{id}'; choose one of: {}", ids.join(", "));
+            eprintln!(
+                "error: unknown provider '{id}'; choose one of: {}",
+                ids.join(", ")
+            );
             return EXIT_USAGE;
         }
         state::set_start_provider(&id);
@@ -411,7 +479,12 @@ async fn run(
 ) -> i32 {
     let store = secrets::default_store();
     let cfg = config::load().ok().flatten();
-    let resolved = match resolve(&ov, cfg.as_ref(), &|k| std::env::var(k).ok(), store.as_ref()) {
+    let resolved = match resolve(
+        &ov,
+        cfg.as_ref(),
+        &|k| std::env::var(k).ok(),
+        store.as_ref(),
+    ) {
         Ok(r) => r,
         Err(e @ (ResolveError::NotConfigured(_) | ResolveError::Invalid(_))) => {
             eprintln!("error: {e}");
@@ -447,5 +520,12 @@ async fn run(
         ),
         ..RunOptions::new(prompt, permission_mode)
     };
-    run_headless(client, events, opts, &mut std::io::stdout(), &mut std::io::stderr()).await
+    run_headless(
+        client,
+        events,
+        opts,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )
+    .await
 }

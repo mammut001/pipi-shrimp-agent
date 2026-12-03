@@ -77,7 +77,9 @@ impl InputBuffer {
         self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1)
     }
     fn line_end(&self) -> usize {
-        self.text[self.cursor..].find('\n').map_or(self.text.len(), |i| self.cursor + i)
+        self.text[self.cursor..]
+            .find('\n')
+            .map_or(self.text.len(), |i| self.cursor + i)
     }
     pub fn home(&mut self) {
         self.cursor = self.line_start();
@@ -168,7 +170,9 @@ impl InputBuffer {
         }
         let col = self.col_width();
         let next_start = self.line_end() + 1;
-        let next_end = self.text[next_start..].find('\n').map_or(self.text.len(), |i| next_start + i);
+        let next_end = self.text[next_start..]
+            .find('\n')
+            .map_or(self.text.len(), |i| next_start + i);
         self.cursor = next_start + Self::byte_at_col(&self.text[next_start..next_end], col);
         true
     }
@@ -227,7 +231,11 @@ impl History {
     pub fn from_entries(mut entries: Vec<String>) -> Self {
         let n = entries.len().saturating_sub(HISTORY_MAX);
         entries.drain(..n);
-        Self { entries, idx: None, draft: String::new() }
+        Self {
+            entries,
+            idx: None,
+            draft: String::new(),
+        }
     }
     pub fn entries(&self) -> &[String] {
         &self.entries
@@ -282,7 +290,10 @@ pub fn should_record(s: &str) -> bool {
         return false;
     }
     let lower = t.to_lowercase();
-    !(lower.contains("sk-") || lower.contains("bearer ") || lower.contains("api_key") || lower.contains("apikey"))
+    !(lower.contains("sk-")
+        || lower.contains("bearer ")
+        || lower.contains("api_key")
+        || lower.contains("apikey"))
 }
 
 pub fn history_path() -> Option<PathBuf> {
@@ -291,8 +302,13 @@ pub fn history_path() -> Option<PathBuf> {
 
 /// One JSON string per line, so multi-line entries survive.
 pub fn load_history(path: &Path) -> Vec<String> {
-    let Ok(s) = std::fs::read_to_string(path) else { return vec![] };
-    let mut v: Vec<String> = s.lines().filter_map(|l| serde_json::from_str::<String>(l).ok()).collect();
+    let Ok(s) = std::fs::read_to_string(path) else {
+        return vec![];
+    };
+    let mut v: Vec<String> = s
+        .lines()
+        .filter_map(|l| serde_json::from_str::<String>(l).ok())
+        .collect();
     let n = v.len().saturating_sub(HISTORY_MAX);
     v.drain(..n);
     v
@@ -308,7 +324,10 @@ pub fn append_history(path: &Path, entry: &str) {
     }
     v.push(entry.to_string());
     let n = v.len().saturating_sub(HISTORY_MAX);
-    let out: String = v[n..].iter().map(|e| format!("{}\n", serde_json::to_string(e).unwrap_or_default())).collect();
+    let out: String = v[n..]
+        .iter()
+        .map(|e| format!("{}\n", serde_json::to_string(e).unwrap_or_default()))
+        .collect();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }

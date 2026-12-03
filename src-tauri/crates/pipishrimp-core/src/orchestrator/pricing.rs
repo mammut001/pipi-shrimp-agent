@@ -11,7 +11,8 @@ pub struct ModelPrice {
 
 impl ModelPrice {
     pub fn cost_usd(&self, input_tokens: u64, output_tokens: u64) -> f64 {
-        (input_tokens as f64 * self.input_per_million + output_tokens as f64 * self.output_per_million)
+        (input_tokens as f64 * self.input_per_million
+            + output_tokens as f64 * self.output_per_million)
             / 1_000_000.0
     }
 }
@@ -34,7 +35,10 @@ impl StaticPricing {
                 .map(|(m, i, o)| {
                     (
                         m.to_string(),
-                        ModelPrice { input_per_million: *i, output_per_million: *o },
+                        ModelPrice {
+                            input_per_million: *i,
+                            output_per_million: *o,
+                        },
                     )
                 })
                 .collect(),

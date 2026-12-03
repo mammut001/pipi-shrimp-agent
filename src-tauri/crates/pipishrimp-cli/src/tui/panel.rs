@@ -15,9 +15,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use unicode_width::UnicodeWidthChar;
 
-use super::agents::{
-    first_line, fmt_elapsed, fmt_usage, fmt_usd, role_name, short_model, Worker,
-};
+use super::agents::{first_line, fmt_elapsed, fmt_usage, fmt_usd, role_name, short_model, Worker};
 use super::markdown;
 use super::render::{scrollback_lines, spinner};
 use super::state::ChatState;
@@ -143,23 +141,46 @@ fn single_line(s: &ChatState, width: usize) -> Line<'static> {
     let r = s.agents.running_count();
     let accent = if r > 0 { Color::Yellow } else { Color::Cyan };
     let mut spans = vec![
-        Span::styled(" ⟡ ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            " ⟡ ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::styled(counts(s), Style::default().fg(accent)),
     ];
     spans.push(Span::styled(
-        if s.agents.focused { "   Space expands · Esc leaves" } else { "   Ctrl-G to expand" },
+        if s.agents.focused {
+            "   Space expands · Esc leaves"
+        } else {
+            "   Ctrl-G to expand"
+        },
         dim(),
     ));
     clip_line(Line::from(spans), width)
 }
 
 fn header(s: &ChatState, width: usize) -> Line<'static> {
-    let model = orchestrator_model(s).map(|m| format!(" · {m}")).unwrap_or_default();
-    let bold = if s.agents.focused { Modifier::BOLD } else { Modifier::empty() };
+    let model = orchestrator_model(s)
+        .map(|m| format!(" · {m}"))
+        .unwrap_or_default();
+    let bold = if s.agents.focused {
+        Modifier::BOLD
+    } else {
+        Modifier::empty()
+    };
     clip_line(
         Line::from(vec![
-            Span::styled(" ⟡ ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::styled("orchestrator", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " ⟡ ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "orchestrator",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
             Span::styled(model, dim()),
             Span::styled(format!(" · {}", counts(s)), dim().add_modifier(bold)),
         ]),
@@ -183,7 +204,12 @@ fn plan_columns(ws: &[&Worker], width: usize) -> (Cols, usize) {
     let want_cost = max_of(&|w| w.cost_usd.map(fmt_usd).unwrap_or_default());
     let want_model = max_of(&|w| truncate(&short_model(&w.model), MODEL_MAX)).min(MODEL_MAX);
     let want_tokens = max_of(&|w| w.usage.as_ref().map(fmt_usage).unwrap_or_default());
-    let mut cols = Cols { model: 0, elapsed: 0, tokens: 0, cost: 0 };
+    let mut cols = Cols {
+        model: 0,
+        elapsed: 0,
+        tokens: 0,
+        cost: 0,
+    };
     let mut take = |want: usize, slot: &mut usize| {
         if want > 0 && rem >= want + 1 + MIN_ACTIVITY {
             *slot = want;
@@ -211,11 +237,19 @@ fn activity(w: &Worker) -> (String, Style) {
             None => ("starting…".into(), dim()),
         };
     }
-    let text = w.summary.as_deref().map(first_line).filter(|t| !t.is_empty());
-    let text = text.map(str::to_string).unwrap_or_else(|| status_word(w.status).to_string());
+    let text = w
+        .summary
+        .as_deref()
+        .map(first_line)
+        .filter(|t| !t.is_empty());
+    let text = text
+        .map(str::to_string)
+        .unwrap_or_else(|| status_word(w.status).to_string());
     let st = match w.status {
         AgentStatus::Failed => Style::default().fg(Color::Red).add_modifier(Modifier::DIM),
-        AgentStatus::TimedOut => Style::default().fg(Color::Yellow).add_modifier(Modifier::DIM),
+        AgentStatus::TimedOut => Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::DIM),
         _ => dim(),
     };
     (text, st)
@@ -234,28 +268,48 @@ fn worker_row(
     width: usize,
 ) -> Line<'static> {
     let (glyph, gst) = status_glyph(w, tick, phase);
-    let bold = if selected { Modifier::BOLD } else { Modifier::empty() };
+    let bold = if selected {
+        Modifier::BOLD
+    } else {
+        Modifier::empty()
+    };
     let mut spans = vec![
-        Span::styled(if selected { "▸" } else { " " }, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            if selected { "▸" } else { " " },
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::styled(format!("{branch} "), dim()),
         Span::styled(format!("{glyph} "), gst),
         Span::styled(
             pad_right(role_name(w.role), ROLE_W),
-            Style::default().fg(role_color(w.role)).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(role_color(w.role))
+                .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
     ];
     if cols.model > 0 {
         let m = truncate(&short_model(&w.model), mw);
-        spans.push(Span::styled(format!("{} ", pad_right(&m, cols.model)), dim().add_modifier(bold)));
+        spans.push(Span::styled(
+            format!("{} ", pad_right(&m, cols.model)),
+            dim().add_modifier(bold),
+        ));
     }
     if cols.elapsed > 0 {
         let e = fmt_elapsed(w.elapsed_ms(), false);
-        spans.push(Span::styled(format!("{} ", pad_left(&e, cols.elapsed)), Style::default().add_modifier(bold)));
+        spans.push(Span::styled(
+            format!("{} ", pad_left(&e, cols.elapsed)),
+            Style::default().add_modifier(bold),
+        ));
     }
     if cols.tokens > 0 {
         let t = w.usage.as_ref().map(fmt_usage).unwrap_or_default();
-        spans.push(Span::styled(format!("{} ", pad_left(&t, cols.tokens)), dim()));
+        spans.push(Span::styled(
+            format!("{} ", pad_left(&t, cols.tokens)),
+            dim(),
+        ));
     }
     if cols.cost > 0 {
         let c = w.cost_usd.map(fmt_usd).unwrap_or_default();
@@ -304,7 +358,11 @@ pub fn panel_lines(s: &ChatState, width: usize, max_rows: usize) -> Vec<Line<'st
     let start = if focused {
         (a.selected + 1).saturating_sub(slots).min(n - slots)
     } else {
-        a.workers.iter().position(|w| w.running()).unwrap_or(n - slots).min(n - slots)
+        a.workers
+            .iter()
+            .position(|w| w.running())
+            .unwrap_or(n - slots)
+            .min(n - slots)
     };
     let shown: Vec<&Worker> = a.workers[start..start + slots].iter().collect();
     let (cols, act_w) = plan_columns(&shown, width);
@@ -336,7 +394,10 @@ pub fn panel_lines(s: &ChatState, width: usize, max_rows: usize) -> Vec<Line<'st
             spans.push(Span::raw("     "));
         }
         if focused {
-            spans.push(Span::styled(hint(width), Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM)));
+            spans.push(Span::styled(
+                hint(width),
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM),
+            ));
         }
         lines.push(clip_line(Line::from(spans), width));
     }
@@ -349,7 +410,11 @@ pub fn panel_rows_for(s: &ChatState, width: usize, space: usize) -> Vec<Line<'st
 }
 
 fn view_status(w: &Worker) -> String {
-    format!("{} {}", status_word(w.status), fmt_elapsed(w.elapsed_ms(), false))
+    format!(
+        "{} {}",
+        status_word(w.status),
+        fmt_elapsed(w.elapsed_ms(), false)
+    )
 }
 
 /// Full-area, read-only live transcript of the worker `agents.view` points at.
@@ -360,8 +425,18 @@ pub fn draw_worker_view(f: &mut Frame, s: &ChatState) {
     let (glyph, gst) = status_glyph(w, s.tick, 0);
 
     let mut head = vec![
-        Span::styled(" ◆ ", Style::default().fg(role_color(w.role)).add_modifier(Modifier::BOLD)),
-        Span::styled(role_name(w.role), Style::default().fg(role_color(w.role)).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            " ◆ ",
+            Style::default()
+                .fg(role_color(w.role))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            role_name(w.role),
+            Style::default()
+                .fg(role_color(w.role))
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::styled(format!(" · {}", w.model), dim()),
         Span::raw(" · "),
         Span::styled(format!("{glyph} "), gst),
@@ -377,10 +452,18 @@ pub fn draw_worker_view(f: &mut Frame, s: &ChatState) {
     if !extra.is_empty() {
         head.push(Span::styled(format!(" · {}", extra.join(" · ")), dim()));
     }
-    let task = format!(" {} {}", w.id, truncate(first_line(&w.task), width.saturating_sub(6).max(8)));
+    let task = format!(
+        " {} {}",
+        w.id,
+        truncate(first_line(&w.task), width.saturating_sub(6).max(8))
+    );
 
     let mut lines = scrollback_lines(&w.transcript.blocks, width, s.tick, w.running());
-    if let Some(sum) = w.summary.as_deref().filter(|t| !t.trim().is_empty() && !w.running()) {
+    if let Some(sum) = w
+        .summary
+        .as_deref()
+        .filter(|t| !t.trim().is_empty() && !w.running())
+    {
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(" ── summary ──", dim())));
         for mut l in markdown::render(sum, width.saturating_sub(2)) {
@@ -390,7 +473,11 @@ pub fn draw_worker_view(f: &mut Frame, s: &ChatState) {
     }
     if lines.is_empty() {
         lines.push(Line::from(Span::styled(
-            if w.running() { "  waiting for output…" } else { "  (no output)" },
+            if w.running() {
+                "  waiting for output…"
+            } else {
+                "  (no output)"
+            },
             dim(),
         )));
     }
@@ -402,8 +489,14 @@ pub fn draw_worker_view(f: &mut Frame, s: &ChatState) {
         Constraint::Length(1),
     ])
     .areas::<4>(area);
-    f.render_widget(Paragraph::new(clip_line(Line::from(head), width)), head_area);
-    f.render_widget(Paragraph::new(Line::from(Span::styled(task, dim()))), task_area);
+    f.render_widget(
+        Paragraph::new(clip_line(Line::from(head), width)),
+        head_area,
+    );
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(task, dim()))),
+        task_area,
+    );
 
     let h = body_area.height as usize;
     let total = lines.len();
@@ -416,9 +509,16 @@ pub fn draw_worker_view(f: &mut Frame, s: &ChatState) {
     let end = total - scroll;
     let start = end.saturating_sub(h);
     let shown: Vec<Line<'static>> = lines[start..end].to_vec();
-    f.render_widget(Paragraph::new(shown), Rect::new(body_area.x, body_area.y, body_area.width, body_area.height));
+    f.render_widget(
+        Paragraph::new(shown),
+        Rect::new(body_area.x, body_area.y, body_area.width, body_area.height),
+    );
 
-    let follow = if scroll > 0 { format!("↓ {scroll} newer · End follows") } else { "following".to_string() };
+    let follow = if scroll > 0 {
+        format!("↓ {scroll} newer · End follows")
+    } else {
+        "following".to_string()
+    };
     let foot = format!(
         " Esc back · ↑↓ PgUp/PgDn scroll · ←→ switch · t tools{} · {follow}",
         if w.running() { " · x cancel" } else { "" }
@@ -441,7 +541,13 @@ mod tests {
     fn state(n: usize) -> ChatState {
         let mut s = ChatState::default();
         for i in 1..=n {
-            s.agents.started(&format!("a{i}"), &format!("w{i}"), AgentRole::Explore, "claude-haiku-5-5", "task");
+            s.agents.started(
+                &format!("a{i}"),
+                &format!("w{i}"),
+                AgentRole::Explore,
+                "claude-haiku-5-5",
+                "task",
+            );
         }
         s
     }
@@ -469,28 +575,90 @@ mod tests {
     fn rows_for_each_status() {
         let mut s = state(0);
         s.model = Some("claude-opus-5-5".into());
-        s.agents.started("a1", "w1", AgentRole::Explore, "claude-haiku-5-5", "t");
-        s.agents.started("a2", "w2", AgentRole::Code, "claude-sonnet-5-5", "t");
-        s.agents.started("a3", "w3", AgentRole::Review, "claude-haiku-5-5", "t");
+        s.agents
+            .started("a1", "w1", AgentRole::Explore, "claude-haiku-5-5", "t");
+        s.agents
+            .started("a2", "w2", AgentRole::Code, "claude-sonnet-5-5", "t");
+        s.agents
+            .started("a3", "w3", AgentRole::Review, "claude-haiku-5-5", "t");
         s.agents.started("a4", "w4", AgentRole::General, "m", "t");
         s.agents.started("a5", "w5", AgentRole::General, "m", "t");
-        s.agents.activity("a1", AgentActivityKind::Tool, "reading src/main.rs");
+        s.agents
+            .activity("a1", AgentActivityKind::Tool, "reading src/main.rs");
         s.agents.workers[0].base_ms = 12_000;
-        let u = TokenUsage { input_tokens: 1234, output_tokens: 340, model: None };
-        s.agents.finished("a2", AgentStatus::Done, "added the flag", Some(u), Some(0.0042), 31_000);
-        s.agents.finished("a3", AgentStatus::Failed, "2 tests failed", None, None, 9_000);
-        s.agents.finished("a4", AgentStatus::Cancelled, "", None, None, 3_000);
-        s.agents.finished("a5", AgentStatus::TimedOut, "", None, None, 600_000);
+        let u = TokenUsage {
+            input_tokens: 1234,
+            output_tokens: 340,
+            model: None,
+        };
+        s.agents.finished(
+            "a2",
+            AgentStatus::Done,
+            "added the flag",
+            Some(u),
+            Some(0.0042),
+            31_000,
+        );
+        s.agents.finished(
+            "a3",
+            AgentStatus::Failed,
+            "2 tests failed",
+            None,
+            None,
+            9_000,
+        );
+        s.agents
+            .finished("a4", AgentStatus::Cancelled, "", None, None, 3_000);
+        s.agents
+            .finished("a5", AgentStatus::TimedOut, "", None, None, 600_000);
         let rows: Vec<String> = panel_lines(&s, 100, 8).iter().map(text).collect();
         assert_eq!(rows.len(), 6, "{rows:#?}");
-        assert!(rows[0].contains("⟡ orchestrator · claude-opus-5-5") && rows[0].contains("5 agents · 1 running"), "{}", rows[0]);
-        assert!(rows[1].contains("├─") && rows[1].contains(SPIN) && rows[1].contains("explore") && rows[1].contains("12s"), "{}", rows[1]);
-        assert!(rows[1].contains("reading src/main.rs") && rows[1].contains("haiku-5-5"), "{}", rows[1]);
-        assert!(rows[2].contains("✓") && rows[2].contains("code") && rows[2].contains("31s"), "{}", rows[2]);
-        assert!(rows[2].contains("1.2k↑ 340↓") && rows[2].contains("$0.0042") && rows[2].contains("added the flag"), "{}", rows[2]);
-        assert!(rows[3].contains("✗") && rows[3].contains("2 tests failed"), "{}", rows[3]);
-        assert!(rows[4].contains("⊘") && rows[4].contains("cancelled"), "{}", rows[4]);
-        assert!(rows[5].contains("└─") && rows[5].contains("⏱") && rows[5].contains("10m00s"), "{}", rows[5]);
+        assert!(
+            rows[0].contains("⟡ orchestrator · claude-opus-5-5")
+                && rows[0].contains("5 agents · 1 running"),
+            "{}",
+            rows[0]
+        );
+        assert!(
+            rows[1].contains("├─")
+                && rows[1].contains(SPIN)
+                && rows[1].contains("explore")
+                && rows[1].contains("12s"),
+            "{}",
+            rows[1]
+        );
+        assert!(
+            rows[1].contains("reading src/main.rs") && rows[1].contains("haiku-5-5"),
+            "{}",
+            rows[1]
+        );
+        assert!(
+            rows[2].contains("✓") && rows[2].contains("code") && rows[2].contains("31s"),
+            "{}",
+            rows[2]
+        );
+        assert!(
+            rows[2].contains("1.2k↑ 340↓")
+                && rows[2].contains("$0.0042")
+                && rows[2].contains("added the flag"),
+            "{}",
+            rows[2]
+        );
+        assert!(
+            rows[3].contains("✗") && rows[3].contains("2 tests failed"),
+            "{}",
+            rows[3]
+        );
+        assert!(
+            rows[4].contains("⊘") && rows[4].contains("cancelled"),
+            "{}",
+            rows[4]
+        );
+        assert!(
+            rows[5].contains("└─") && rows[5].contains("⏱") && rows[5].contains("10m00s"),
+            "{}",
+            rows[5]
+        );
     }
 
     const SPIN: &str = "⠋";
@@ -498,11 +666,33 @@ mod tests {
     #[test]
     fn never_wider_than_the_terminal() {
         let mut s = state(0);
-        s.agents.started("a1", "w1", AgentRole::Code, "claude-sonnet-5-5-20250929", "t");
-        s.agents.started("a2", "w2", AgentRole::Review, "模型名称很长的模型", "t");
-        s.agents.activity("a1", AgentActivityKind::Text, "正在读取很长的文件路径并且分析其中的内容 and then some more text");
-        let u = TokenUsage { input_tokens: 123_456, output_tokens: 7_890, model: None };
-        s.agents.finished("a2", AgentStatus::Done, "完成了，一切正常 ✓ done", Some(u), Some(1.5), 3_725_000);
+        s.agents.started(
+            "a1",
+            "w1",
+            AgentRole::Code,
+            "claude-sonnet-5-5-20250929",
+            "t",
+        );
+        s.agents
+            .started("a2", "w2", AgentRole::Review, "模型名称很长的模型", "t");
+        s.agents.activity(
+            "a1",
+            AgentActivityKind::Text,
+            "正在读取很长的文件路径并且分析其中的内容 and then some more text",
+        );
+        let u = TokenUsage {
+            input_tokens: 123_456,
+            output_tokens: 7_890,
+            model: None,
+        };
+        s.agents.finished(
+            "a2",
+            AgentStatus::Done,
+            "完成了，一切正常 ✓ done",
+            Some(u),
+            Some(1.5),
+            3_725_000,
+        );
         for w in [9, 12, 20, 30, 40, 60, 80, 120, 200] {
             for rows in [1, 2, 3, 8] {
                 for focused in [false, true] {
@@ -519,21 +709,33 @@ mod tests {
     #[test]
     fn narrow_drops_columns_but_keeps_role_and_activity() {
         let mut s = state(0);
-        s.agents.started("a1", "w1", AgentRole::Explore, "claude-haiku-5-5", "t");
-        s.agents.activity("a1", AgentActivityKind::Tool, "grep fn main");
-        let u = TokenUsage { input_tokens: 5000, output_tokens: 900, model: None };
+        s.agents
+            .started("a1", "w1", AgentRole::Explore, "claude-haiku-5-5", "t");
+        s.agents
+            .activity("a1", AgentActivityKind::Tool, "grep fn main");
+        let u = TokenUsage {
+            input_tokens: 5000,
+            output_tokens: 900,
+            model: None,
+        };
         s.agents.workers[0].usage = Some(u);
         s.agents.workers[0].cost_usd = Some(0.0123);
         let wide = text(&panel_lines(&s, 120, 8)[1]);
-        assert!(wide.contains("5.0k↑ 900↓") && wide.contains("$0.01") && wide.contains("haiku-5-5"));
+        assert!(
+            wide.contains("5.0k↑ 900↓") && wide.contains("$0.01") && wide.contains("haiku-5-5")
+        );
         let narrow = text(&panel_lines(&s, 44, 8)[1]);
-        assert!(!narrow.contains("↑") && narrow.contains("explore") && narrow.contains("grep fn main"), "{narrow}");
+        assert!(
+            !narrow.contains("↑") && narrow.contains("explore") && narrow.contains("grep fn main"),
+            "{narrow}"
+        );
     }
 
     #[test]
     fn collapses_when_short_and_when_folded() {
         let mut s = state(3);
-        s.agents.finished("a1", AgentStatus::Done, "x", None, Some(0.004), 1000);
+        s.agents
+            .finished("a1", AgentStatus::Done, "x", None, Some(0.004), 1000);
         s.agents.cost_update(0.0, 0.006, None);
         let one = panel_lines(&s, 80, 2);
         assert_eq!(one.len(), 1);
@@ -556,8 +758,15 @@ mod tests {
         s.agents.focused = true;
         s.agents.selected = 11;
         let rows: Vec<String> = panel_lines(&s, 90, 8).iter().map(text).collect();
-        assert!(rows[6].contains("▸") && rows[6].contains("explore"), "{rows:#?}");
-        assert!(rows[7].contains("+6 more") && rows[7].contains("Enter transcript"), "{}", rows[7]);
+        assert!(
+            rows[6].contains("▸") && rows[6].contains("explore"),
+            "{rows:#?}"
+        );
+        assert!(
+            rows[7].contains("+6 more") && rows[7].contains("Enter transcript"),
+            "{}",
+            rows[7]
+        );
         // a handful of workers fit; the hint gets its own line only when focused
         let mut few = state(3);
         assert_eq!(panel_lines(&few, 90, 8).len(), 4);
@@ -571,7 +780,8 @@ mod tests {
     fn unfocused_window_prefers_running_workers() {
         let mut s = state(10);
         for i in 1..=7 {
-            s.agents.finished(&format!("a{i}"), AgentStatus::Done, "ok", None, None, 1);
+            s.agents
+                .finished(&format!("a{i}"), AgentStatus::Done, "ok", None, None, 1);
         }
         let rows: Vec<String> = panel_lines(&s, 90, 8).iter().map(text).collect();
         // first running worker is a8 and it is within the window; a1 is not

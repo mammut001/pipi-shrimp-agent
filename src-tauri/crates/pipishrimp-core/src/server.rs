@@ -10,13 +10,14 @@ use crate::completion::CompletionContract;
 use crate::config::{redact_value, ServeOptions};
 use crate::runtime::{RuntimeConfig, RuntimeDeps, RuntimeError, SessionRuntime, TurnOptions};
 use pipishrimp_protocol::{
-    error_code, method, ConfigGetParams, ConfigGetResult, ConfigSetParams, ConfigSetResult,
-    EventsLaggedParams, EventsReplayParams, EventsReplayResult, InitializeParams,
-    InitializeResult, Notification, PermissionRespondParams, ProviderConfig, Request, RequestId,
-    RunStartParams, SessionCompactParams, SessionCompactResult, SessionCreateParams, SessionCreateResult, SessionListResult, SessionRef,
-    SessionResumeResult, SessionSummary, TurnCancelParams, TurnCancelResult, TurnSendParams,
-    TurnSendResult, AgentCancelParams, AgentCancelResult, AgentListParams, AgentListResult,
-    OrchestratorConfig, CONFIG_KEY_ORCHESTRATOR, CONFIG_KEY_PROVIDER, PROTOCOL_VERSION,
+    error_code, method, AgentCancelParams, AgentCancelResult, AgentListParams, AgentListResult,
+    ConfigGetParams, ConfigGetResult, ConfigSetParams, ConfigSetResult, EventsLaggedParams,
+    EventsReplayParams, EventsReplayResult, InitializeParams, InitializeResult, Notification,
+    OrchestratorConfig, PermissionRespondParams, ProviderConfig, Request, RequestId,
+    RunStartParams, SessionCompactParams, SessionCompactResult, SessionCreateParams,
+    SessionCreateResult, SessionListResult, SessionRef, SessionResumeResult, SessionSummary,
+    TurnCancelParams, TurnCancelResult, TurnSendParams, TurnSendResult, CONFIG_KEY_ORCHESTRATOR,
+    CONFIG_KEY_PROVIDER, PROTOCOL_VERSION,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -275,7 +276,8 @@ fn require_tool_gate(runtime: &SessionRuntime, tool_gate: Option<bool>) -> Resul
     if tool_gate == Some(true) && !runtime.client_has(pipishrimp_protocol::capability::TOOL_GATE) {
         return Err(RpcFail(
             error_code::INVALID_PARAMS,
-            "toolGate requires the client to advertise the `tool_gate` capability in `initialize`".into(),
+            "toolGate requires the client to advertise the `tool_gate` capability in `initialize`"
+                .into(),
         ));
     }
     Ok(())
@@ -340,7 +342,10 @@ async fn dispatch(
                 params(p)?
             };
             let meta = summary(runtime.create_session(cp).await?);
-            to_json(SessionCreateResult { session_id: meta.session_id.clone(), session: meta })
+            to_json(SessionCreateResult {
+                session_id: meta.session_id.clone(),
+                session: meta,
+            })
         }
         method::SESSION_RESUME => {
             let r: SessionRef = params(p)?;
@@ -406,7 +411,9 @@ async fn dispatch(
         }
         method::SESSION_COMPACT => {
             let c: SessionCompactParams = params(p)?;
-            let o = runtime.compact_session(&c.session_id, c.instructions).await?;
+            let o = runtime
+                .compact_session(&c.session_id, c.instructions)
+                .await?;
             to_json(SessionCompactResult {
                 compacted: o.compacted,
                 before_tokens: o.before_tokens,
@@ -422,11 +429,15 @@ async fn dispatch(
         }
         method::AGENT_LIST => {
             let a: AgentListParams = params(p)?;
-            to_json(AgentListResult { agents: runtime.agents(&a.session_id) })
+            to_json(AgentListResult {
+                agents: runtime.agents(&a.session_id),
+            })
         }
         method::AGENT_CANCEL => {
             let a: AgentCancelParams = params(p)?;
-            to_json(AgentCancelResult { cancelled: runtime.cancel_agent(&a.agent_id) })
+            to_json(AgentCancelResult {
+                cancelled: runtime.cancel_agent(&a.agent_id),
+            })
         }
         method::PERMISSION_RESPOND => {
             let r: PermissionRespondParams = params(p)?;
@@ -486,13 +497,23 @@ async fn dispatch(
                     l.provider_changed(&pc);
                 }
             } else if s.key == CONFIG_KEY_ORCHESTRATOR {
-                let oc: OrchestratorConfig = serde_json::from_value(s.value.clone()).map_err(|e| {
-                    RpcFail(error_code::INVALID_PARAMS, format!("invalid orchestrator config: {e}"))
-                })?;
+                let oc: OrchestratorConfig =
+                    serde_json::from_value(s.value.clone()).map_err(|e| {
+                        RpcFail(
+                            error_code::INVALID_PARAMS,
+                            format!("invalid orchestrator config: {e}"),
+                        )
+                    })?;
                 oc.validate().map_err(|e| {
-                    RpcFail(error_code::INVALID_PARAMS, format!("invalid orchestrator config: {e}"))
+                    RpcFail(
+                        error_code::INVALID_PARAMS,
+                        format!("invalid orchestrator config: {e}"),
+                    )
                 })?;
-                options.config.set(&s.key, to_json(&oc)?).map_err(internal)?;
+                options
+                    .config
+                    .set(&s.key, to_json(&oc)?)
+                    .map_err(internal)?;
             } else {
                 options.config.set(&s.key, s.value).map_err(internal)?;
             }

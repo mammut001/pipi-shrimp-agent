@@ -15,17 +15,19 @@ use pipishrimp_core::{
 use pipishrimp_protocol::{error_code, method};
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tokio::io::{
-    duplex, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader,
-};
+use tokio::io::{duplex, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 
 /// Build the production dependencies. The provider cell starts empty.
-pub fn engine_deps(provider: SharedProvider) -> anyhow::Result<(RuntimeDeps, Arc<InteractiveGate>)> {
+pub fn engine_deps(
+    provider: SharedProvider,
+) -> anyhow::Result<(RuntimeDeps, Arc<InteractiveGate>)> {
     let gate = Arc::new(InteractiveGate::new());
     let deps = RuntimeDeps {
         llm: Arc::new(EngineLlmClient::new(provider)),
-        tools: Arc::new(ClientCapabilityToolExecutor::new(Arc::new(EngineToolExecutor::new()))),
+        tools: Arc::new(ClientCapabilityToolExecutor::new(Arc::new(
+            EngineToolExecutor::new(),
+        ))),
         store: Arc::new(SqliteSessionStore::open()?),
         permissions: gate.clone(),
     };
@@ -44,7 +46,9 @@ pub fn intercept_config_set(line: &str, provider: &SharedProvider) -> Option<Val
         return None;
     }
     let id = v.get("id")?.clone();
-    let reply = match serde_json::from_value::<ProviderConfig>(params.get("value").cloned().unwrap_or(Value::Null)) {
+    let reply = match serde_json::from_value::<ProviderConfig>(
+        params.get("value").cloned().unwrap_or(Value::Null),
+    ) {
         Ok(cfg) => {
             *provider.write().unwrap() = Some(cfg);
             json!({"jsonrpc": "2.0", "id": id, "result": {}})
@@ -65,8 +69,8 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let provider = new_shared();
-    let (deps, _gate) = engine_deps(provider.clone())
-        .map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+    let (deps, _gate) =
+        engine_deps(provider.clone()).map_err(|e| std::io::Error::other(format!("{e:#}")))?;
     serve_with_deps(reader, writer, deps, provider).await
 }
 
@@ -151,7 +155,11 @@ mod tests {
 
         let other = r#"{"jsonrpc":"2.0","id":4,"method":"config.set","params":{"key":"theme","value":"dark"}}"#;
         assert!(intercept_config_set(other, &p).is_none());
-        assert!(intercept_config_set(r#"{"jsonrpc":"2.0","id":5,"method":"turn.send","params":{}}"#, &p).is_none());
+        assert!(intercept_config_set(
+            r#"{"jsonrpc":"2.0","id":5,"method":"turn.send","params":{}}"#,
+            &p
+        )
+        .is_none());
         assert!(intercept_config_set("not json", &p).is_none());
 
         let bad = r#"{"jsonrpc":"2.0","id":6,"method":"config.set","params":{"key":"provider","value":{"id":"x"}}}"#;
@@ -170,7 +178,9 @@ mod tests {
                 MockStep::tool("c1", "browser_get_page", "{}"),
                 MockStep::text("done"),
             ])),
-            tools: Arc::new(ClientCapabilityToolExecutor::new(Arc::new(MockTools::new()))),
+            tools: Arc::new(ClientCapabilityToolExecutor::new(
+                Arc::new(MockTools::new()),
+            )),
             store: Arc::new(MemoryStore::new()),
             permissions: Arc::new(PolicyGate),
         };
@@ -182,7 +192,9 @@ mod tests {
         async fn send(w: &mut (impl AsyncWriteExt + Unpin), v: Value) {
             w.write_all(format!("{v}\n").as_bytes()).await.unwrap();
         }
-        async fn next(l: &mut tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>) -> Value {
+        async fn next(
+            l: &mut tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        ) -> Value {
             let line = tokio::time::timeout(std::time::Duration::from_secs(10), l.next_line())
                 .await
                 .unwrap()
@@ -192,9 +204,20 @@ mod tests {
         }
         send(&mut cw, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"client":"desktop","capabilities":["browser"]}})).await;
         let init = next(&mut lines).await;
-        assert!(init["result"]["tools"].as_array().unwrap().iter().any(|t| t == "browser_get_page"));
-        send(&mut cw, json!({"jsonrpc":"2.0","id":2,"method":"session.create","params":{}})).await;
-        let sid = next(&mut lines).await["result"]["sessionId"].as_str().unwrap().to_string();
+        assert!(init["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "browser_get_page"));
+        send(
+            &mut cw,
+            json!({"jsonrpc":"2.0","id":2,"method":"session.create","params":{}}),
+        )
+        .await;
+        let sid = next(&mut lines).await["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
         send(&mut cw, json!({"jsonrpc":"2.0","id":3,"method":"turn.send","params":{"sessionId":sid,"text":"go","permissionMode":"allow-all"}})).await;
         let mut result_content = None;
         loop {

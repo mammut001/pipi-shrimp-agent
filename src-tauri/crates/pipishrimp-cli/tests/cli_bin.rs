@@ -44,14 +44,26 @@ async fn run_bin_ctx(
     agents_md: Option<&str>,
 ) -> (i32, String, String, Vec<String>) {
     let server = MockServer::start().await;
-    Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(tool_turn()).up_to_n_times(1).mount(&server).await;
-    Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(final_turn()).mount(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(tool_turn())
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(final_turn())
+        .mount(&server)
+        .await;
     let cfg = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
     std::fs::write(
         cfg.path().join("config.toml"),
-        format!("provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n", server.uri()),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
     )
     .unwrap();
     if let Some(t) = agents_md {
@@ -94,10 +106,19 @@ async fn run_bin_ctx(
 async fn context_file_is_announced_and_injected() {
     let (code, _, err, bodies) = run_bin_ctx(&[], &[], Some("Always say moo.")).await;
     assert_eq!(code, 0, "{err}");
-    assert!(err.lines().next().unwrap().starts_with("context: ./AGENTS.md (15 B)"), "{err}");
+    assert!(
+        err.lines()
+            .next()
+            .unwrap()
+            .starts_with("context: ./AGENTS.md (15 B)"),
+        "{err}"
+    );
     assert!(!bodies.is_empty());
     for b in &bodies {
-        assert!(b.contains("<project-context path=") && b.contains("Always say moo."), "{b}");
+        assert!(
+            b.contains("<project-context path=") && b.contains("Always say moo."),
+            "{b}"
+        );
     }
 }
 
@@ -111,7 +132,9 @@ async fn context_files_can_be_disabled_by_flag_and_env() {
         assert_eq!(code, 0, "{err}");
         assert!(!err.contains("context:"), "{err}");
         assert!(!bodies.is_empty());
-        assert!(bodies.iter().all(|b| !b.contains("moo") && !b.contains("project-context")));
+        assert!(bodies
+            .iter()
+            .all(|b| !b.contains("moo") && !b.contains("project-context")));
     }
 }
 
@@ -119,11 +142,23 @@ async fn context_files_can_be_disabled_by_flag_and_env() {
 async fn human_output_is_clean_and_engine_is_quiet() {
     let (code, out, err) = run_bin(&[], &[]).await;
     assert_eq!(code, 0, "stderr: {err}");
-    assert_eq!(out, "Creating the file.\nAll done.\n", "stdout carries only assistant text");
-    assert!(!err.contains("Database") && !err.contains("migration"), "engine chatter leaked: {err}");
+    assert_eq!(
+        out, "Creating the file.\nAll done.\n",
+        "stdout carries only assistant text"
+    );
+    assert!(
+        !err.contains("Database") && !err.contains("migration"),
+        "engine chatter leaked: {err}"
+    );
     let lines: Vec<&str> = err.lines().collect();
-    assert_eq!(lines[0], "  \u{2713} execute_command echo hi > out.txt", "{err}");
-    assert!(lines[1].starts_with("\u{2713} complete \u{b7} 1,220 in / 8 out tokens \u{b7} "), "{err}");
+    assert_eq!(
+        lines[0], "  \u{2713} execute_command echo hi > out.txt",
+        "{err}"
+    );
+    assert!(
+        lines[1].starts_with("\u{2713} complete \u{b7} 1,220 in / 8 out tokens \u{b7} "),
+        "{err}"
+    );
     assert_eq!(lines.len(), 2, "{err}");
 }
 
@@ -166,7 +201,10 @@ async fn retired_model_error_gets_a_hint() {
     let data = tempfile::tempdir().unwrap();
     std::fs::write(
         cfg.path().join("config.toml"),
-        format!("provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n", server.uri()),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
     )
     .unwrap();
     let o = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
@@ -181,14 +219,21 @@ async fn retired_model_error_gets_a_hint() {
     assert_eq!(o.status.code(), Some(1));
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(
-        err.contains("hint: your configured model \"fake-model\" is unavailable. Run `pipishrimp models`"),
+        err.contains(
+            "hint: your configured model \"fake-model\" is unavailable. Run `pipishrimp models`"
+        ),
         "{err}"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn run_orchestrate_flag_is_accepted_end_to_end() {
-    let (code, out, err, _) = run_bin_ctx(&["--orchestrate", "--worker-model", "cheap-fake"], &[], None).await;
+    let (code, out, err, _) = run_bin_ctx(
+        &["--orchestrate", "--worker-model", "cheap-fake"],
+        &[],
+        None,
+    )
+    .await;
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("All done."), "{out}");
     assert!(err.contains("complete"), "{err}");
@@ -200,23 +245,42 @@ async fn run_orchestrate_flag_is_accepted_end_to_end() {
 #[tokio::test]
 async fn demo_command_is_hidden_and_config_set_orchestrator_roundtrips() {
     let cfg = tempfile::tempdir().unwrap();
-    std::fs::write(cfg.path().join("config.toml"), "provider = \"openai\"\nmodel = \"m\"\n").unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        "provider = \"openai\"\nmodel = \"m\"\n",
+    )
+    .unwrap();
     let bin = |args: &[&str]| {
         let mut c = Command::new(env!("CARGO_BIN_EXE_pipishrimp"));
-        c.args(args).env("PIPISHRIMP_CONFIG_DIR", cfg.path()).env("OPENAI_API_KEY", "sk-fake").stdin(Stdio::null());
+        c.args(args)
+            .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+            .env("OPENAI_API_KEY", "sk-fake")
+            .stdin(Stdio::null());
         c
     };
     let help = bin(&["--help"]).output().await.unwrap();
     assert!(!String::from_utf8_lossy(&help.stdout).contains("__demo-orchestrator"));
-    let o = bin(&["config", "set", "worker-model", "explore", "cheap-1"]).output().await.unwrap();
+    let o = bin(&["config", "set", "worker-model", "explore", "cheap-1"])
+        .output()
+        .await
+        .unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    let o = bin(&["config", "set", "orchestrator", "on"]).output().await.unwrap();
+    let o = bin(&["config", "set", "orchestrator", "on"])
+        .output()
+        .await
+        .unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let show = bin(&["config", "show"]).output().await.unwrap();
     let t = String::from_utf8_lossy(&show.stdout).into_owned();
-    assert!(t.contains("orchestrator: on") && t.contains("explore=cheap-1"), "{t}");
+    assert!(
+        t.contains("orchestrator: on") && t.contains("explore=cheap-1"),
+        "{t}"
+    );
     // the saved file keeps the provider and stays a plain TOML table
     let file = std::fs::read_to_string(cfg.path().join("config.toml")).unwrap();
-    assert!(file.contains("provider = \"openai\"") && file.contains("[orchestrator]"), "{file}");
+    assert!(
+        file.contains("provider = \"openai\"") && file.contains("[orchestrator]"),
+        "{file}"
+    );
     assert!(!file.to_lowercase().contains("sk-fake"));
 }

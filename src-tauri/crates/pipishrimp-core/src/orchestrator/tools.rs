@@ -99,8 +99,14 @@ fn parse_args(call: &ToolCall) -> Result<Value, String> {
     }
     match serde_json::from_str::<Value>(&call.arguments) {
         Ok(v @ Value::Object(_)) => Ok(v),
-        Ok(_) => Err(format!("Arguments for tool '{}' must be a JSON object", call.name)),
-        Err(e) => Err(format!("Invalid JSON arguments for tool '{}': {e}", call.name)),
+        Ok(_) => Err(format!(
+            "Arguments for tool '{}' must be a JSON object",
+            call.name
+        )),
+        Err(e) => Err(format!(
+            "Invalid JSON arguments for tool '{}': {e}",
+            call.name
+        )),
     }
 }
 
@@ -109,7 +115,11 @@ fn str_list(v: Option<&Value>) -> Result<Vec<String>, String> {
         None | Some(Value::Null) => Ok(vec![]),
         Some(Value::Array(a)) => a
             .iter()
-            .map(|x| x.as_str().map(|s| s.to_string()).ok_or_else(|| "expected an array of strings".to_string()))
+            .map(|x| {
+                x.as_str()
+                    .map(|s| s.to_string())
+                    .ok_or_else(|| "expected an array of strings".to_string())
+            })
             .collect(),
         Some(_) => Err("expected an array of strings".into()),
     }
@@ -149,7 +159,9 @@ impl ToolExecutor for OrchestratorToolExecutor {
                 }
             }
             if WRITE_TOOLS.contains(&call.name.as_str()) {
-                if let (Some(raw), Some(locks)) = (path_arg(&call.arguments), self.hub.locks_for(&w.parent)) {
+                if let (Some(raw), Some(locks)) =
+                    (path_arg(&call.arguments), self.hub.locks_for(&w.parent))
+                {
                     let path = canonical_path(&raw, ctx.work_dir.as_deref());
                     if let Err(holder) = locks.try_lock(&path, &w.id) {
                         return Ok(ToolOutput::error(format!(
@@ -185,22 +197,44 @@ impl OrchestratorToolExecutor {
         let sid = ctx.session_id.as_str();
         match call.name.as_str() {
             TOOL_SPAWN => {
-                let Some(role) = args.get("role").and_then(|v| v.as_str()).and_then(parse_role) else {
-                    return ToolOutput::error("spawn_agent: 'role' must be one of explore, code, review, general");
+                let Some(role) = args
+                    .get("role")
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_role)
+                else {
+                    return ToolOutput::error(
+                        "spawn_agent: 'role' must be one of explore, code, review, general",
+                    );
                 };
-                let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let task = args
+                    .get("task")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
                 if task.is_empty() {
-                    return ToolOutput::error("spawn_agent: 'task' is required and must be non-empty");
+                    return ToolOutput::error(
+                        "spawn_agent: 'task' is required and must be non-empty",
+                    );
                 }
                 if task.chars().count() > MAX_TASK_CHARS {
-                    return ToolOutput::error(format!("spawn_agent: 'task' is too long (max {MAX_TASK_CHARS} characters)"));
+                    return ToolOutput::error(format!(
+                        "spawn_agent: 'task' is too long (max {MAX_TASK_CHARS} characters)"
+                    ));
                 }
                 let context = match str_list(args.get("context")) {
                     Ok(c) if c.len() <= MAX_CONTEXT_FILES => c,
-                    Ok(_) => return ToolOutput::error(format!("spawn_agent: at most {MAX_CONTEXT_FILES} context paths")),
+                    Ok(_) => {
+                        return ToolOutput::error(format!(
+                            "spawn_agent: at most {MAX_CONTEXT_FILES} context paths"
+                        ))
+                    }
                     Err(e) => return ToolOutput::error(format!("spawn_agent: context: {e}")),
                 };
-                let model = args.get("model").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let model = args
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
                 match self
                     .hub
                     .spawn(sid, &ctx.turn_id, ctx.work_dir.clone(), &ctx.cancel, SpawnArgs { role, task, context, model })
@@ -231,7 +265,11 @@ impl OrchestratorToolExecutor {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(DEFAULT_WAIT_SECS)
                     .clamp(1, MAX_WAIT_SECS);
-                match self.hub.wait(sid, ids, Duration::from_secs(secs), &ctx.cancel).await {
+                match self
+                    .hub
+                    .wait(sid, ids, Duration::from_secs(secs), &ctx.cancel)
+                    .await
+                {
                     Err(e) => ToolOutput::error(format!("wait_agents: {e}")),
                     Ok(o) => {
                         let mut out = String::new();

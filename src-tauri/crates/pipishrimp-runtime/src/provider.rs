@@ -33,7 +33,11 @@ pub struct ProviderConfig {
 // Deliberately redacts the key.
 impl std::fmt::Debug for ProviderConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ProviderConfig({} {} {})", self.id, self.base_url, self.model)
+        write!(
+            f,
+            "ProviderConfig({} {} {})",
+            self.id, self.base_url, self.model
+        )
     }
 }
 

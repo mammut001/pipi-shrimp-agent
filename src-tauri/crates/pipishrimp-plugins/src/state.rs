@@ -25,7 +25,10 @@ impl Paths {
             Ok(d) if !d.is_empty() => PathBuf::from(d),
             _ => dirs::data_local_dir()?.join("pipi-shrimp-agent"),
         };
-        Some(Paths { config_dir, data_dir })
+        Some(Paths {
+            config_dir,
+            data_dir,
+        })
     }
 
     pub fn state_file(&self) -> PathBuf {
@@ -77,10 +80,13 @@ pub struct LockFile {
 
 impl LockFile {
     pub fn find(&self, name: &str, version: &str) -> Option<&LockEntry> {
-        self.plugins.iter().find(|e| e.name == name && e.version == version)
+        self.plugins
+            .iter()
+            .find(|e| e.name == name && e.version == version)
     }
     fn sort(&mut self) {
-        self.plugins.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
+        self.plugins
+            .sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
     }
 }
 
@@ -109,7 +115,9 @@ pub fn load_lock(paths: &Paths) -> Result<LockFile> {
 
 /// Write via a temp file in the same directory, then rename.
 pub fn atomic_write(path: &Path, content: &str) -> Result<()> {
-    let dir = path.parent().ok_or_else(|| anyhow!("no parent directory for {}", path.display()))?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| anyhow!("no parent directory for {}", path.display()))?;
     fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(
         ".{}.tmp-{}",
@@ -134,7 +142,10 @@ pub fn save_state(paths: &Paths, s: &StateFile) -> Result<()> {
 pub fn save_lock(paths: &Paths, l: &LockFile) -> Result<()> {
     let mut l = l.clone();
     l.sort();
-    let body = format!("# Managed by `pipishrimp plugin`. Do not edit.\n{}", toml::to_string_pretty(&l)?);
+    let body = format!(
+        "# Managed by `pipishrimp plugin`. Do not edit.\n{}",
+        toml::to_string_pretty(&l)?
+    );
     atomic_write(&paths.lock_file(), &body)
 }
 
@@ -143,7 +154,10 @@ mod tests {
     use super::*;
 
     fn paths(t: &Path) -> Paths {
-        Paths { config_dir: t.join("cfg"), data_dir: t.join("data") }
+        Paths {
+            config_dir: t.join("cfg"),
+            data_dir: t.join("data"),
+        }
     }
 
     #[test]
@@ -152,16 +166,31 @@ mod tests {
         let p = paths(t.path());
         assert!(load_state(&p).unwrap().plugins.is_empty());
         let mut s = StateFile::default();
-        s.plugins.insert("a".into(), PluginState { enabled: true, version: "1.0.0".into() });
+        s.plugins.insert(
+            "a".into(),
+            PluginState {
+                enabled: true,
+                version: "1.0.0".into(),
+            },
+        );
         save_state(&p, &s).unwrap();
         assert_eq!(load_state(&p).unwrap(), s);
         let l = LockFile {
-            plugins: vec![LockEntry { name: "a".into(), version: "1.0.0".into(), sha256: "ab".into(), source: "/x".into(), linked: false }],
+            plugins: vec![LockEntry {
+                name: "a".into(),
+                version: "1.0.0".into(),
+                sha256: "ab".into(),
+                source: "/x".into(),
+                linked: false,
+            }],
         };
         save_lock(&p, &l).unwrap();
         assert_eq!(load_lock(&p).unwrap(), l);
         // no temp files left behind
-        let left: Vec<_> = fs::read_dir(&p.config_dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let left: Vec<_> = fs::read_dir(&p.config_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
         assert_eq!(left.len(), 2, "{left:?}");
     }
 

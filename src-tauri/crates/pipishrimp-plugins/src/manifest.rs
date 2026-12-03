@@ -85,7 +85,8 @@ pub fn valid_plugin_name(s: &str) -> bool {
     !b.is_empty()
         && b.len() <= 64
         && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
-        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
 /// `^[a-z][a-z0-9-]{0,31}$`
@@ -94,7 +95,8 @@ pub fn valid_command_name(s: &str) -> bool {
     !b.is_empty()
         && b.len() <= 32
         && b[0].is_ascii_lowercase()
-        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
 /// `^[a-z0-9][a-z0-9_-]{0,63}$` (desktop skills may use underscores).
@@ -103,7 +105,8 @@ pub fn valid_skill_name(s: &str) -> bool {
     !b.is_empty()
         && b.len() <= 64
         && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
-        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-' || *c == b'_')
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-' || *c == b'_')
 }
 
 /// A path inside the package: relative, no `..`, no backslash, no drive prefix.
@@ -134,7 +137,9 @@ impl Manifest {
             bail!("manifest is larger than {} KiB", MAX_MANIFEST_BYTES / 1024);
         }
         let value: toml::Value = toml::from_str(text).context("invalid plugin.toml")?;
-        let table = value.as_table().ok_or_else(|| anyhow!("plugin.toml must be a table"))?;
+        let table = value
+            .as_table()
+            .ok_or_else(|| anyhow!("plugin.toml must be a table"))?;
         for key in UNSUPPORTED_TABLES {
             if table.contains_key(*key) {
                 bail!(
@@ -148,7 +153,9 @@ impl Manifest {
                 bail!("unknown key `{key}` in plugin.toml");
             }
         }
-        let m: Manifest = value.try_into().map_err(|e| anyhow!("invalid plugin.toml: {e}"))?;
+        let m: Manifest = value
+            .try_into()
+            .map_err(|e| anyhow!("invalid plugin.toml: {e}"))?;
         m.validate()?;
         Ok(m)
     }
@@ -213,7 +220,9 @@ impl Manifest {
     pub fn check_compat(&self, cli_version: &str) -> Result<()> {
         if let Some(p) = self.compat.protocol {
             if p != PROTOCOL_VERSION {
-                bail!("needs core protocol {p}, this pipishrimp speaks protocol {PROTOCOL_VERSION}");
+                bail!(
+                    "needs core protocol {p}, this pipishrimp speaks protocol {PROTOCOL_VERSION}"
+                );
             }
         }
         if let Some(range) = &self.compat.pipishrimp {
@@ -240,8 +249,12 @@ impl Manifest {
             if !dir.is_dir() {
                 bail!("skill path '{}' is not a directory", s.path);
             }
-            let md = inside(root, &canon_root, &format!("{}/SKILL.md", s.path.trim_end_matches('/')))
-                .with_context(|| format!("skill '{}' needs a SKILL.md", s.path))?;
+            let md = inside(
+                root,
+                &canon_root,
+                &format!("{}/SKILL.md", s.path.trim_end_matches('/')),
+            )
+            .with_context(|| format!("skill '{}' needs a SKILL.md", s.path))?;
             check_prompt_file(&md, &format!("{}/SKILL.md", s.path))?;
         }
         for c in &self.commands {
@@ -275,7 +288,10 @@ fn check_prompt_file(path: &Path, shown: &str) -> Result<()> {
         bail!("{shown} is not a regular file");
     }
     if meta.len() > MAX_PROMPT_FILE_BYTES {
-        bail!("{shown} is larger than {} KiB", MAX_PROMPT_FILE_BYTES / 1024);
+        bail!(
+            "{shown} is larger than {} KiB",
+            MAX_PROMPT_FILE_BYTES / 1024
+        );
     }
     Ok(())
 }
@@ -295,7 +311,8 @@ pub fn inside(root: &Path, canon_root: &Path, rel: &str) -> Result<PathBuf> {
             }
         }
     }
-    let canon = fs::canonicalize(&cur).map_err(|_| anyhow!("'{rel}' does not exist in the package"))?;
+    let canon =
+        fs::canonicalize(&cur).map_err(|_| anyhow!("'{rel}' does not exist in the package"))?;
     if !canon.starts_with(canon_root) {
         bail!("'{rel}' resolves outside the package");
     }
@@ -338,7 +355,11 @@ fs_read = ["{workdir}"]
         assert_eq!(m.provides(), "1 skill, 1 command");
         assert_eq!(m.permissions.fs_read, vec!["{workdir}"]);
         m.check_compat("0.5.1").unwrap();
-        assert!(m.check_compat("0.1.0").unwrap_err().to_string().contains(">=0.2"));
+        assert!(m
+            .check_compat("0.1.0")
+            .unwrap_err()
+            .to_string()
+            .contains(">=0.2"));
         m.check_compat("0.2.0-rc.1").unwrap();
     }
 
@@ -347,7 +368,11 @@ fs_read = ["{workdir}"]
         for bad in ["", "Bad", "-x", "a_b", "a b", &"a".repeat(65)] {
             assert!(!valid_plugin_name(bad), "{bad}");
         }
-        assert!(valid_plugin_name("a") && valid_plugin_name("0a-b") && valid_plugin_name(&"a".repeat(64)));
+        assert!(
+            valid_plugin_name("a")
+                && valid_plugin_name("0a-b")
+                && valid_plugin_name(&"a".repeat(64))
+        );
         for bad in ["", "1a", "A", "a_b", &"a".repeat(33)] {
             assert!(!valid_command_name(bad), "{bad}");
         }
@@ -379,7 +404,10 @@ fs_read = ["{workdir}"]
     fn unsupported_and_unknown_tables() {
         let t = format!("{GOOD}\n[[mcp_servers]]\nname = \"x\"\ncommand = \"npx\"\n");
         let e = err(&t);
-        assert!(e.contains("mcp_servers") && e.contains("not supported in this version"), "{e}");
+        assert!(
+            e.contains("mcp_servers") && e.contains("not supported in this version"),
+            "{e}"
+        );
         let t = format!("{GOOD}\n[[tool_providers]]\nname = \"x\"\n");
         assert!(err(&t).contains("tool_providers"));
         let t = format!("{GOOD}\n[hooks]\nx = 1\n");
@@ -400,7 +428,11 @@ fs_read = ["{workdir}"]
     #[test]
     fn compat_protocol_mismatch() {
         let m = Manifest::parse(&GOOD.replace("protocol = 1", "protocol = 2")).unwrap();
-        assert!(m.check_compat("0.5.0").unwrap_err().to_string().contains("protocol"));
+        assert!(m
+            .check_compat("0.5.0")
+            .unwrap_err()
+            .to_string()
+            .contains("protocol"));
     }
 
     #[cfg(unix)]

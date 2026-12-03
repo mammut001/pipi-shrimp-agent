@@ -25,7 +25,8 @@ fn start(
     gate: Arc<dyn PermissionGate>,
     timeout: Duration,
 ) -> (Client, Arc<MockTools>) {
-    let inner = Arc::new(MockTools::new().tool("echo", true, RiskLevel::Low, |_| ToolOutput::ok("pong")));
+    let inner =
+        Arc::new(MockTools::new().tool("echo", true, RiskLevel::Low, |_| ToolOutput::ok("pong")));
     let tools = Arc::new(ClientCapabilityToolExecutor::new(inner.clone()).with_timeout(timeout));
     let deps = RuntimeDeps {
         llm: Arc::new(MockLlm::new(steps)),
@@ -38,7 +39,13 @@ fn start(
     let server = tokio::spawn(serve(sr, sw, deps));
     let (cr, cw) = tokio::io::split(client_io);
     (
-        Client { w: cw, r: BufReader::new(cr).lines(), next_id: 1, stash: vec![], server },
+        Client {
+            w: cw,
+            r: BufReader::new(cr).lines(),
+            next_id: 1,
+            stash: vec![],
+            server,
+        },
         inner,
     )
 }
@@ -61,7 +68,8 @@ impl Client {
     async fn call(&mut self, method: &str, params: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
-        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).await;
+        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await;
         loop {
             let m = self.read().await;
             if m.get("id") == Some(&json!(id)) && m.get("method").is_none() {
@@ -74,17 +82,32 @@ impl Client {
 
     async fn init(&mut self, caps: &[&str]) -> Vec<String> {
         let r = self
-            .call("initialize", json!({"protocolVersion":1,"client":"desktop","capabilities":caps}))
+            .call(
+                "initialize",
+                json!({"protocolVersion":1,"client":"desktop","capabilities":caps}),
+            )
             .await;
-        r["tools"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect()
+        r["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
     }
 
     async fn session(&mut self) -> String {
-        self.call("session.create", json!({})).await["sessionId"].as_str().unwrap().to_string()
+        self.call("session.create", json!({})).await["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string()
     }
 
     async fn turn(&mut self, sid: &str, mode: &str) {
-        self.call("turn.send", json!({"sessionId":sid,"text":"go","permissionMode":mode})).await;
+        self.call(
+            "turn.send",
+            json!({"sessionId":sid,"text":"go","permissionMode":mode}),
+        )
+        .await;
     }
 
     /// Next message matching `pred`, from the stash first.
@@ -102,15 +125,19 @@ impl Client {
     }
 
     async fn core_request(&mut self, method: &'static str) -> Value {
-        self.next_where(move |m| m["method"] == method && m.get("id").is_some()).await
+        self.next_where(move |m| m["method"] == method && m.get("id").is_some())
+            .await
     }
 
     async fn event(&mut self, ty: &'static str) -> Value {
-        self.next_where(move |m| m["method"] == "event" && m["params"]["type"] == ty).await["params"].clone()
+        self.next_where(move |m| m["method"] == "event" && m["params"]["type"] == ty)
+            .await["params"]
+            .clone()
     }
 
     async fn respond(&mut self, req: &Value, result: Value) {
-        self.send(json!({"jsonrpc":"2.0","id":req["id"],"result":result})).await;
+        self.send(json!({"jsonrpc":"2.0","id":req["id"],"result":result}))
+            .await;
     }
 }
 
@@ -142,7 +169,13 @@ async fn unadvertised_browser_call_is_an_error_result_not_a_client_request() {
     c.turn(&sid, "allow-all").await;
     let r = c.event("tool_result").await;
     assert_eq!(r["isError"], true);
-    assert!(r["content"].as_str().unwrap().contains("'browser' capability"), "{r}");
+    assert!(
+        r["content"]
+            .as_str()
+            .unwrap()
+            .contains("'browser' capability"),
+        "{r}"
+    );
     c.event("turn_complete").await;
     assert!(c.stash.iter().all(|m| m["method"] != "capability.invoke"));
 }
@@ -161,7 +194,8 @@ async fn invoke_roundtrip_carries_ids_and_arguments() {
     assert_eq!(p["sessionId"], sid);
     assert!(p["turnId"].as_str().is_some_and(|t| !t.is_empty()));
     assert_eq!(p["requestId"], req["id"]);
-    c.respond(&req, json!({"content":"navigated","isError":false})).await;
+    c.respond(&req, json!({"content":"navigated","isError":false}))
+        .await;
     let r = c.event("tool_result").await;
     assert_eq!(r["content"], "navigated");
     assert_eq!(r["isError"], false);
@@ -178,7 +212,13 @@ async fn client_error_response_becomes_error_tool_result() {
     c.send(json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32003,"message":"browser not connected"}})).await;
     let r = c.event("tool_result").await;
     assert_eq!(r["isError"], true);
-    assert!(r["content"].as_str().unwrap().contains("browser not connected"), "{r}");
+    assert!(
+        r["content"]
+            .as_str()
+            .unwrap()
+            .contains("browser not connected"),
+        "{r}"
+    );
     c.event("turn_complete").await;
 }
 
@@ -202,7 +242,10 @@ async fn read_only_policy_blocks_mutating_browser_tools_without_asking_the_clien
     c.turn(&sid, "allow-read-only").await;
     let r = c.event("tool_result").await;
     assert_eq!(r["isError"], true);
-    assert!(r["content"].as_str().unwrap().contains("Permission denied"), "{r}");
+    assert!(
+        r["content"].as_str().unwrap().contains("Permission denied"),
+        "{r}"
+    );
     c.event("turn_complete").await;
     assert!(c.stash.iter().all(|m| m["method"] != "capability.invoke"));
 }
@@ -210,7 +253,10 @@ async fn read_only_policy_blocks_mutating_browser_tools_without_asking_the_clien
 #[tokio::test]
 async fn ask_mode_prompts_before_invoking_the_client() {
     let (mut c, _) = start(
-        vec![MockStep::tool("c1", "browser_get_page", "{}"), MockStep::text("done")],
+        vec![
+            MockStep::tool("c1", "browser_get_page", "{}"),
+            MockStep::text("done"),
+        ],
         Arc::new(InteractiveGate::new()),
         Duration::from_secs(5),
     );
@@ -222,7 +268,11 @@ async fn ask_mode_prompts_before_invoking_the_client() {
     assert_eq!(pr["tool"]["name"], "browser_get_page");
     assert_eq!(pr["risk"], "medium");
     assert!(c.stash.iter().all(|m| m["method"] != "capability.invoke"));
-    c.call("permission.respond", json!({"requestId":pr["requestId"],"decision":"allow_once"})).await;
+    c.call(
+        "permission.respond",
+        json!({"requestId":pr["requestId"],"decision":"allow_once"}),
+    )
+    .await;
     let req = c.core_request("capability.invoke").await;
     c.respond(&req, json!({"content":"{\"url\":\"x\"}"})).await;
     assert_eq!(c.event("tool_result").await["content"], "{\"url\":\"x\"}");
@@ -245,19 +295,32 @@ async fn turn_cancel_sends_capability_cancel() {
     c.event("turn_complete").await;
     // A late response for the abandoned call is ignored, not an error.
     c.respond(&req, json!({"content":"late"})).await;
-    assert_eq!(c.call("session.list", json!({})).await["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        c.call("session.list", json!({})).await["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]
 async fn timeout_fails_the_call_and_cancels_on_the_client() {
-    let (mut c, _) = start(nav_steps(), Arc::new(PolicyGate), Duration::from_millis(150));
+    let (mut c, _) = start(
+        nav_steps(),
+        Arc::new(PolicyGate),
+        Duration::from_millis(150),
+    );
     c.init(&["browser"]).await;
     let sid = c.session().await;
     c.turn(&sid, "allow-all").await;
     let req = c.core_request("capability.invoke").await;
     let r = c.event("tool_result").await;
     assert_eq!(r["isError"], true);
-    assert!(r["content"].as_str().unwrap().contains("did not answer"), "{r}");
+    assert!(
+        r["content"].as_str().unwrap().contains("did not answer"),
+        "{r}"
+    );
     let cancel = c.next_where(|m| m["method"] == "capability.cancel").await;
     assert_eq!(cancel["params"]["requestId"], req["id"]);
     c.event("turn_complete").await;
@@ -273,14 +336,20 @@ async fn disconnect_mid_call_fails_the_call_and_the_server_exits() {
     let Client { w, r, server, .. } = c;
     drop(w);
     drop(r);
-    tokio::time::timeout(Duration::from_secs(10), server).await.expect("server hangs").unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("server hangs")
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
 async fn executor_reports_disconnect_clearly() {
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
-    let exec = Arc::new(ClientCapabilityToolExecutor::new(Arc::new(MockTools::new())));
+    let exec = Arc::new(ClientCapabilityToolExecutor::new(
+        Arc::new(MockTools::new()),
+    ));
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let link = ClientLink::new(tx);
     link.set_capabilities(["browser".to_string()]);
@@ -295,7 +364,9 @@ async fn executor_reports_disconnect_clearly() {
     };
     let e2 = exec.clone();
     let task = tokio::spawn(async move {
-        e2.execute(&call("c1", "browser_click", r#"{"element_id":1}"#), &ctx).await.unwrap()
+        e2.execute(&call("c1", "browser_click", r#"{"element_id":1}"#), &ctx)
+            .await
+            .unwrap()
     });
     let sent = rx.recv().await.unwrap();
     assert!(sent.contains("capability.invoke"));

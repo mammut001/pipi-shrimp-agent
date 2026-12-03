@@ -11,7 +11,9 @@ use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::commands::{arg_candidates, clip, common_prefix, rank, ArgData, ArgKind, CommandCatalog};
+use super::commands::{
+    arg_candidates, clip, common_prefix, rank, ArgData, ArgKind, CommandCatalog,
+};
 use super::state::{Action, ChatState};
 
 /// Most rows the popup lists at once.
@@ -34,7 +36,10 @@ pub struct Item {
 pub enum Kind {
     Commands,
     /// Argument of the named command; `needs` says which data it reads.
-    Args { cmd: String, arg: ArgKind },
+    Args {
+        cmd: String,
+        arg: ArgKind,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -105,7 +110,12 @@ pub fn compute(text: &str, cursor: usize, cat: &CommandCatalog, data: &ArgData) 
                     label: format!("/{}", e.name),
                     hint: e.argument_hint.clone().unwrap_or_default(),
                     desc: e.description.clone(),
-                    positions: m.positions.iter().map(|p| p + 1).chain(std::iter::once(0)).collect(),
+                    positions: m
+                        .positions
+                        .iter()
+                        .map(|p| p + 1)
+                        .chain(std::iter::once(0))
+                        .collect(),
                     prefix: m.prefix,
                 }
             })
@@ -113,7 +123,12 @@ pub fn compute(text: &str, cursor: usize, cat: &CommandCatalog, data: &ArgData) 
         if items.is_empty() {
             return None;
         }
-        return Some(Menu { kind: Kind::Commands, items, range: (0, tok_end), hint: None });
+        return Some(Menu {
+            kind: Kind::Commands,
+            items,
+            range: (0, tok_end),
+            hint: None,
+        });
     }
     // Argument position: only with the cursor at the very end, still in the first argument.
     if cursor != text.len() {
@@ -125,14 +140,20 @@ pub fn compute(text: &str, cursor: usize, cat: &CommandCatalog, data: &ArgData) 
     if argtext.contains(char::is_whitespace) {
         return None;
     }
-    let kind = Kind::Args { cmd: entry.name.clone(), arg: entry.arg_kind.clone() };
+    let kind = Kind::Args {
+        cmd: entry.name.clone(),
+        arg: entry.arg_kind.clone(),
+    };
     let cands = arg_candidates(entry, data);
     let ranked = rank(argtext, &cands);
     if !ranked.is_empty() {
         let items = ranked
             .into_iter()
             .map(|(i, pos)| {
-                let prefix = cands[i].0.to_lowercase().starts_with(&argtext.to_lowercase());
+                let prefix = cands[i]
+                    .0
+                    .to_lowercase()
+                    .starts_with(&argtext.to_lowercase());
                 Item {
                     insert: cands[i].0.clone(),
                     label: cands[i].0.clone(),
@@ -143,7 +164,12 @@ pub fn compute(text: &str, cursor: usize, cat: &CommandCatalog, data: &ArgData) 
                 }
             })
             .collect();
-        return Some(Menu { kind, items, range: (arg_start, text.len()), hint: None });
+        return Some(Menu {
+            kind,
+            items,
+            range: (arg_start, text.len()),
+            hint: None,
+        });
     }
     if argtext.is_empty() {
         if let Some(h) = &entry.argument_hint {
@@ -165,7 +191,11 @@ pub fn compute(text: &str, cursor: usize, cat: &CommandCatalog, data: &ArgData) 
 impl ChatState {
     /// The popup to show for the current input, if any.
     pub fn menu_view(&self) -> Option<MenuView> {
-        if self.pending.is_some() || self.agents.view.is_some() || self.agents.focused || self.history.browsing() {
+        if self.pending.is_some()
+            || self.agents.view.is_some()
+            || self.agents.focused
+            || self.history.browsing()
+        {
             return None;
         }
         let text = self.input.text();
@@ -186,7 +216,10 @@ impl ChatState {
     }
 
     pub fn arg_data(&self) -> ArgData {
-        ArgData { current_model: self.model.clone(), ..self.arg_data.clone() }
+        ArgData {
+            current_model: self.model.clone(),
+            ..self.arg_data.clone()
+        }
     }
 
     /// Keep the selection in step with the input and request lazy argument data.
@@ -199,8 +232,12 @@ impl ChatState {
         if let Some(v) = self.menu_view() {
             if let Kind::Args { arg, .. } = &v.menu.kind {
                 match arg {
-                    ArgKind::Models if self.models_fetch == Fetch::Idle => self.models_fetch = Fetch::Wanted,
-                    ArgKind::Sessions if self.sessions_fetch == Fetch::Idle => self.sessions_fetch = Fetch::Wanted,
+                    ArgKind::Models if self.models_fetch == Fetch::Idle => {
+                        self.models_fetch = Fetch::Wanted
+                    }
+                    ArgKind::Sessions if self.sessions_fetch == Fetch::Idle => {
+                        self.sessions_fetch = Fetch::Wanted
+                    }
                     _ => {}
                 }
             }
@@ -212,7 +249,13 @@ impl ChatState {
         let text = self.input.text().to_string();
         let rest = &text[range.1..];
         let add_space = space && !rest.starts_with(char::is_whitespace);
-        let out = format!("{}{}{}{}", &text[..range.0], s, if add_space { " " } else { "" }, rest);
+        let out = format!(
+            "{}{}{}{}",
+            &text[..range.0],
+            s,
+            if add_space { " " } else { "" },
+            rest
+        );
         let cur = range.0 + s.len() + usize::from(space);
         self.input.set_with_cursor(&out, cur);
     }
@@ -253,11 +296,20 @@ impl ChatState {
                     v.sel
                 } else {
                     let pre: Vec<usize> = (0..n).filter(|i| v.menu.items[*i].prefix).collect();
-                    let pool: Vec<usize> = if pre.is_empty() { (0..n).collect() } else { pre };
+                    let pool: Vec<usize> = if pre.is_empty() {
+                        (0..n).collect()
+                    } else {
+                        pre
+                    };
                     if pool.len() > 1 {
-                        let ins: Vec<&str> = pool.iter().map(|i| v.menu.items[*i].insert.as_str()).collect();
+                        let ins: Vec<&str> = pool
+                            .iter()
+                            .map(|i| v.menu.items[*i].insert.as_str())
+                            .collect();
                         let lcp = common_prefix(&ins);
-                        if lcp.chars().count() > typed.chars().count() && lcp.to_lowercase().starts_with(&typed.to_lowercase()) {
+                        if lcp.chars().count() > typed.chars().count()
+                            && lcp.to_lowercase().starts_with(&typed.to_lowercase())
+                        {
                             self.apply_completion(v.menu.range, &lcp, false);
                             return Some(Action::None);
                         }
@@ -270,7 +322,11 @@ impl ChatState {
                 self.apply_completion(v.menu.range, &ins, is_cmd);
                 Some(Action::None)
             }
-            KeyCode::Enter if !key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
+            KeyCode::Enter
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
                 let text = self.input.text().to_string();
                 let item = &v.menu.items[v.sel];
                 if is_cmd {
@@ -295,8 +351,16 @@ impl ChatState {
                     let argtext = &text[v.menu.range.0..];
                     // Closed sets (on/off, list) always take the selection; open ones
                     // (model ids, session ids) keep what was typed unless the user navigated.
-                    let closed = matches!(&v.menu.kind, Kind::Args { arg: ArgKind::Fixed(_), .. });
-                    if (self.menu_ui.touched || closed) && !argtext.eq_ignore_ascii_case(&item.insert) {
+                    let closed = matches!(
+                        &v.menu.kind,
+                        Kind::Args {
+                            arg: ArgKind::Fixed(_),
+                            ..
+                        }
+                    );
+                    if (self.menu_ui.touched || closed)
+                        && !argtext.eq_ignore_ascii_case(&item.insert)
+                    {
                         let ins = item.insert.clone();
                         self.apply_completion(v.menu.range, &ins, false);
                     }
@@ -362,7 +426,10 @@ fn emphasised(text: &str, positions: &[usize], base: Style, hi: Style) -> Vec<Sp
     for (i, c) in text.chars().enumerate() {
         let h = positions.contains(&i);
         if h != run_hi && !run.is_empty() {
-            out.push(Span::styled(std::mem::take(&mut run), if run_hi { hi } else { base }));
+            out.push(Span::styled(
+                std::mem::take(&mut run),
+                if run_hi { hi } else { base },
+            ));
         }
         run_hi = h;
         run.push(c);
@@ -395,13 +462,26 @@ pub fn popup_lines(v: &MenuView, width: usize, avail: usize) -> Vec<Line<'static
     }
     if let Some(hint) = &v.menu.hint {
         let t = clip(&format!(" {hint}"), width);
-        return vec![Line::from(Span::styled(pad(&t, width), Style::default().fg(Color::Yellow).add_modifier(Modifier::DIM)))];
+        return vec![Line::from(Span::styled(
+            pad(&t, width),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::DIM),
+        ))];
     }
     let items = &v.menu.items;
     let footer = avail >= 4 && items.len() > 1;
     let vis = h - usize::from(footer);
-    let start = v.sel.saturating_sub(vis / 2).min(items.len().saturating_sub(vis));
-    let name_w = items.iter().map(|i| cw(&i.label)).max().unwrap_or(0).min((width / 2).max(6));
+    let start = v
+        .sel
+        .saturating_sub(vis / 2)
+        .min(items.len().saturating_sub(vis));
+    let name_w = items
+        .iter()
+        .map(|i| cw(&i.label))
+        .max()
+        .unwrap_or(0)
+        .min((width / 2).max(6));
     let hint_w = items.iter().map(|i| cw(&i.hint)).max().unwrap_or(0).min(14);
     // Narrow terminals drop the hint, then the description.
     let show_hint = hint_w > 0 && width >= 56;
@@ -411,11 +491,17 @@ pub fn popup_lines(v: &MenuView, width: usize, avail: usize) -> Vec<Line<'static
         let selected = row == v.sel;
         let more_up = row == start && start > 0;
         let more_down = row + 1 == start + vis && start + vis < items.len();
-        let base = if selected { Style::default().add_modifier(Modifier::REVERSED) } else { Style::default().fg(Color::Cyan) };
+        let base = if selected {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default().fg(Color::Cyan)
+        };
         let hi = if selected {
             base.add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
         } else {
-            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
         };
         let sub = if selected { base } else { dim };
         let mut spans = vec![Span::styled(" ", sub)];
@@ -423,7 +509,10 @@ pub fn popup_lines(v: &MenuView, width: usize, avail: usize) -> Vec<Line<'static
         let label = clip(&it.label, name_w);
         used += name_w;
         spans.extend(emphasised(&label, &it.positions, base, hi));
-        spans.push(Span::styled(" ".repeat(name_w.saturating_sub(cw(&label))), base));
+        spans.push(Span::styled(
+            " ".repeat(name_w.saturating_sub(cw(&label))),
+            base,
+        ));
         if show_hint {
             let t = clip(&it.hint, hint_w);
             spans.push(Span::styled(format!("  {}", pad(&t, hint_w)), sub));
@@ -448,7 +537,11 @@ pub fn popup_lines(v: &MenuView, width: usize, avail: usize) -> Vec<Line<'static
     }
     if footer {
         let total = items.len();
-        let t = format!(" ↑↓ select  Tab complete  Esc close   {}/{}", v.sel + 1, total);
+        let t = format!(
+            " ↑↓ select  Tab complete  Esc close   {}/{}",
+            v.sel + 1,
+            total
+        );
         lines.push(Line::from(Span::styled(pad(&clip(&t, width), width), dim)));
     }
     lines
@@ -501,7 +594,10 @@ mod tests {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
     }
     fn st() -> ChatState {
-        ChatState { session_id: Some("s1".into()), ..Default::default() }
+        ChatState {
+            session_id: Some("s1".into()),
+            ..Default::default()
+        }
     }
     fn press(s: &mut ChatState, k: KeyEvent) -> Action {
         s.on_key(k)
@@ -512,7 +608,9 @@ mod tests {
         }
     }
     fn names(s: &ChatState) -> Vec<String> {
-        s.menu_view().map(|v| v.menu.items.iter().map(|i| i.label.clone()).collect()).unwrap_or_default()
+        s.menu_view()
+            .map(|v| v.menu.items.iter().map(|i| i.label.clone()).collect())
+            .unwrap_or_default()
     }
 
     #[test]
@@ -627,7 +725,10 @@ mod tests {
     fn enter_runs_argless_selection_or_waits_for_required_arg() {
         let mut s = st();
         type_str(&mut s, "/ne");
-        assert_eq!(press(&mut s, key(KeyCode::Enter)), Action::Command(super::super::state::Command::New));
+        assert_eq!(
+            press(&mut s, key(KeyCode::Enter)),
+            Action::Command(super::super::state::Command::New)
+        );
         assert!(s.input.is_empty());
         // Required argument: inserts and waits.
         type_str(&mut s, "/res");
@@ -636,11 +737,17 @@ mod tests {
         // Exactly a command: just runs it (even `/model`, which takes an optional arg).
         let mut s = st();
         type_str(&mut s, "/model");
-        assert_eq!(press(&mut s, key(KeyCode::Enter)), Action::Command(super::super::state::Command::Model(None)));
+        assert_eq!(
+            press(&mut s, key(KeyCode::Enter)),
+            Action::Command(super::super::state::Command::Model(None))
+        );
         // Alias exactly typed runs as typed.
         let mut s = st();
         type_str(&mut s, "/exit");
-        assert_eq!(press(&mut s, key(KeyCode::Enter)), Action::Command(super::super::state::Command::Quit));
+        assert_eq!(
+            press(&mut s, key(KeyCode::Enter)),
+            Action::Command(super::super::state::Command::Quit)
+        );
     }
 
     #[test]
@@ -648,7 +755,10 @@ mod tests {
         let mut s = st();
         type_str(&mut s, "/");
         press(&mut s, key(KeyCode::Down)); // help -> sessions
-        assert_eq!(press(&mut s, key(KeyCode::Enter)), Action::Command(super::super::state::Command::Sessions));
+        assert_eq!(
+            press(&mut s, key(KeyCode::Enter)),
+            Action::Command(super::super::state::Command::Sessions)
+        );
     }
 
     #[test]
@@ -689,7 +799,7 @@ mod tests {
         assert_eq!(s.input.text(), "/model gpt-4o");
         press(&mut s, key(KeyCode::Tab));
         assert_eq!(s.input.text(), "/model gpt-4o"); // completes the selected (same) one
-        // Custom id not in the list: Enter runs what was typed.
+                                                     // Custom id not in the list: Enter runs what was typed.
         let mut s = st();
         s.arg_data.models = vec!["gpt-4o".into()];
         type_str(&mut s, "/model gpt-");
@@ -734,7 +844,10 @@ mod tests {
         type_str(&mut s, "keep");
         assert!(s.menu_view().is_none());
         let mut s = st();
-        s.arg_data.sessions = vec![("abc-1".into(), "first chat".into()), ("xyz-2".into(), "second".into())];
+        s.arg_data.sessions = vec![
+            ("abc-1".into(), "first chat".into()),
+            ("xyz-2".into(), "second".into()),
+        ];
         type_str(&mut s, "/resume ");
         assert_eq!(names(&s), ["abc-1", "xyz-2"]);
         assert_eq!(s.menu_view().unwrap().menu.items[0].desc, "first chat");
@@ -815,7 +928,13 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         t.draw(|f| crate::tui::render::draw(f, s)).unwrap();
         let b = t.backend().buffer().clone();
-        (0..h).map(|y| (0..w).map(|x| b[(x, y)].symbol().to_string()).collect::<String>()).collect()
+        (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| b[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect()
     }
 
     #[test]
@@ -827,16 +946,26 @@ mod tests {
             }
             type_str(&mut s, "/m");
             let rows = render(&s, w, 24);
-            let input_top = rows.iter().position(|r| r.contains("message (/help")).unwrap();
+            let input_top = rows
+                .iter()
+                .position(|r| r.contains("message (/help"))
+                .unwrap();
             let pop = rows.iter().position(|r| r.contains("/model")).unwrap();
-            assert!(pop < input_top, "popup must sit above the input box:\n{}", rows.join("\n"));
+            assert!(
+                pop < input_top,
+                "popup must sit above the input box:\n{}",
+                rows.join("\n")
+            );
             assert!(rows[pop].contains("[id]") && rows[pop].contains("show or switch the model"));
             // Input box intact: typed text visible inside it.
             assert!(rows[input_top + 1].contains("/m"));
             // Ghost suffix next to the typed text.
             assert!(rows[input_top + 1].contains("/model") || rows[input_top + 1].contains("odel"));
             for r in &rows {
-                assert_eq!(unicode_width::UnicodeWidthStr::width(r.as_str()), w as usize);
+                assert_eq!(
+                    unicode_width::UnicodeWidthStr::width(r.as_str()),
+                    w as usize
+                );
             }
         }
     }
@@ -844,16 +973,21 @@ mod tests {
     #[test]
     fn popup_handles_cjk_and_never_overflows() {
         let mut s = st();
-        s.catalog.extend([super::super::commands::CommandEntry::plugin(
-            "p",
-            "部署",
-            "把当前项目部署到测试环境并且发送通知给所有人，这是一段很长的中文描述",
-        )]);
+        s.catalog
+            .extend([super::super::commands::CommandEntry::plugin(
+                "p",
+                "部署",
+                "把当前项目部署到测试环境并且发送通知给所有人，这是一段很长的中文描述",
+            )]);
         type_str(&mut s, "/");
         for w in [24u16, 30, 40, 80, 120] {
             let rows = render(&s, w, 20);
             for r in &rows {
-                assert_eq!(unicode_width::UnicodeWidthStr::width(r.as_str()), w as usize, "{r:?}");
+                assert_eq!(
+                    unicode_width::UnicodeWidthStr::width(r.as_str()),
+                    w as usize,
+                    "{r:?}"
+                );
             }
         }
         let v = view(&s);
@@ -871,8 +1005,13 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(60, 5)).unwrap();
         t.draw(|f| crate::tui::render::draw(f, &s)).unwrap();
         let b = t.backend().buffer().clone();
-        let rows: Vec<String> = (0..5).map(|y| (0..60).map(|x| b[(x, y)].symbol().to_string()).collect()).collect();
-        let input_top = rows.iter().position(|r| r.contains("message (/help")).unwrap();
+        let rows: Vec<String> = (0..5)
+            .map(|y| (0..60).map(|x| b[(x, y)].symbol().to_string()).collect())
+            .collect();
+        let input_top = rows
+            .iter()
+            .position(|r| r.contains("message (/help"))
+            .unwrap();
         assert!(rows[input_top - 1].contains("/help"), "{}", rows.join("\n"));
         assert_eq!(input_top, 1, "exactly one popup row");
         // Too short for any popup row: must not panic.
@@ -900,7 +1039,17 @@ mod tests {
         type_str(&mut s, "/");
         let n = s.catalog.entries().len();
         assert!(n > MAX_ROWS);
-        let text = |v: &MenuView| popup_lines(v, 80, 30).iter().map(|l| l.spans.iter().map(|s| s.content.to_string()).collect::<String>()).collect::<Vec<_>>();
+        let text = |v: &MenuView| {
+            popup_lines(v, 80, 30)
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
         let t = text(&view(&s));
         assert!(t[MAX_ROWS - 1].trim_end().ends_with('▼') && !t[0].trim_end().ends_with('▲'));
         for _ in 0..n - 1 {
@@ -918,7 +1067,14 @@ mod tests {
         let mut s = st();
         type_str(&mut s, "/resume ");
         let rows = render(&s, 80, 20);
-        let input_top = rows.iter().position(|r| r.contains("message (/help")).unwrap();
-        assert!(rows[input_top - 1].contains("/resume <id>"), "{}", rows.join("\n"));
+        let input_top = rows
+            .iter()
+            .position(|r| r.contains("message (/help"))
+            .unwrap();
+        assert!(
+            rows[input_top - 1].contains("/resume <id>"),
+            "{}",
+            rows.join("\n")
+        );
     }
 }

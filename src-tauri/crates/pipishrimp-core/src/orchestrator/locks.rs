@@ -60,7 +60,10 @@ pub struct WorkerLocks {
 
 impl WorkerLocks {
     pub fn new(registry: Arc<LockRegistry>, agent: impl Into<String>) -> Self {
-        Self { registry, agent: agent.into() }
+        Self {
+            registry,
+            agent: agent.into(),
+        }
     }
 }
 
@@ -105,7 +108,10 @@ pub fn canonical_path(raw: &str, work_dir: Option<&str>) -> PathBuf {
             }
             return out;
         }
-        match (cur.file_name().map(|f| f.to_os_string()), cur.parent().map(|p| p.to_path_buf())) {
+        match (
+            cur.file_name().map(|f| f.to_os_string()),
+            cur.parent().map(|p| p.to_path_buf()),
+        ) {
             (Some(name), Some(parent)) => {
                 tail.push(name);
                 cur = parent;

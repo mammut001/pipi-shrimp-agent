@@ -34,7 +34,11 @@ mod imp {
             if let Some(d) = path.parent() {
                 let _ = std::fs::create_dir_all(d);
             }
-            let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .ok()?;
             // SAFETY: plain fd duplication; failures are checked.
             unsafe {
                 let saved = libc::dup(2);

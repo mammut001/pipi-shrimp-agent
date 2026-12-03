@@ -169,14 +169,20 @@ mod tests {
         });
         save_to(&path, &cfg).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("[orchestrator]") && text.contains("defaultWorkerModel = \"w\""), "{text}");
+        assert!(
+            text.contains("[orchestrator]") && text.contains("defaultWorkerModel = \"w\""),
+            "{text}"
+        );
         assert!(text.contains("[orchestrator.workerModels]"), "{text}");
         let back = load_from(&path).unwrap().unwrap();
         assert_eq!(back, cfg);
         let wire = back.orchestrator.unwrap().to_protocol();
         assert!(wire.enabled && wire.max_concurrent == 3);
         assert_eq!(wire.default_worker_model.as_deref(), Some("w"));
-        assert_eq!(wire.worker_models.get("explore").map(String::as_str), Some("e"));
+        assert_eq!(
+            wire.worker_models.get("explore").map(String::as_str),
+            Some("e")
+        );
         assert_eq!(wire.worker_max_tool_rounds, 25);
     }
 }

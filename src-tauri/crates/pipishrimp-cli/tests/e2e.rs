@@ -76,7 +76,12 @@ struct RunResult {
     stderr: String,
 }
 
-async fn run(provider_id: &str, base_url: String, accept: Vec<String>, mode: PermissionMode) -> RunResult {
+async fn run(
+    provider_id: &str,
+    base_url: String,
+    accept: Vec<String>,
+    mode: PermissionMode,
+) -> RunResult {
     let transport = InProcessCoreLauncher.launch().unwrap();
     let (client, events) = Client::connect(transport);
     let resolved = Resolved {
@@ -104,7 +109,11 @@ async fn run(provider_id: &str, base_url: String, accept: Vec<String>, mode: Per
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    RunResult { code, events, stderr: String::from_utf8(err).unwrap() }
+    RunResult {
+        code,
+        events,
+        stderr: String::from_utf8(err).unwrap(),
+    }
 }
 
 fn types(events: &[Value]) -> Vec<&str> {
@@ -129,8 +138,17 @@ async fn run_with_tool_round_trip_both_endpoint_styles() {
 
     // ---- Anthropic style, with an acceptance gate.
     let server = MockServer::start().await;
-    Mock::given(method("POST")).and(path("/v1/messages")).respond_with(anthropic_tool_turn()).up_to_n_times(1).mount(&server).await;
-    Mock::given(method("POST")).and(path("/v1/messages")).respond_with(anthropic_final_turn()).mount(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(anthropic_tool_turn())
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(anthropic_final_turn())
+        .mount(&server)
+        .await;
     let r = run(
         "anthropic",
         format!("{}/v1", server.uri()),
@@ -138,44 +156,129 @@ async fn run_with_tool_round_trip_both_endpoint_styles() {
         PermissionMode::AllowAll,
     )
     .await;
-    assert_eq!(r.code, 0, "stderr: {}\nevents: {:?}", r.stderr, types(&r.events));
+    assert_eq!(
+        r.code,
+        0,
+        "stderr: {}\nevents: {:?}",
+        r.stderr,
+        types(&r.events)
+    );
     let t = types(&r.events);
     assert!(t.contains(&"tool_call"), "{t:?}");
-    let result = r.events.iter().find(|e| e["type"] == "tool_result").unwrap();
-    let is_err = result.get("isError").or_else(|| result.get("is_error")).unwrap();
+    let result = r
+        .events
+        .iter()
+        .find(|e| e["type"] == "tool_result")
+        .unwrap();
+    let is_err = result
+        .get("isError")
+        .or_else(|| result.get("is_error"))
+        .unwrap();
     assert_eq!(is_err, false, "{result}");
-    assert!(result["content"].as_str().unwrap().contains("e2e-ok"), "{result}");
+    assert!(
+        result["content"].as_str().unwrap().contains("e2e-ok"),
+        "{result}"
+    );
     assert_eq!(text(&r.events), "all done");
     assert!(t.contains(&"turn_complete"));
-    assert_eq!(std::fs::read_to_string(work.path().join("out.txt")).unwrap().trim(), "e2e-ok");
-    let accepted = r.events.iter().any(|e| e["type"] == "completion_update" && e["state"] == "accepted");
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("out.txt"))
+            .unwrap()
+            .trim(),
+        "e2e-ok"
+    );
+    let accepted = r
+        .events
+        .iter()
+        .any(|e| e["type"] == "completion_update" && e["state"] == "accepted");
     assert!(accepted, "{t:?}");
 
     // ---- OpenAI style.
     std::fs::remove_file(work.path().join("out.txt")).unwrap();
     let server = MockServer::start().await;
-    Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(openai_tool_turn()).up_to_n_times(1).mount(&server).await;
-    Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(openai_final_turn()).mount(&server).await;
-    let r = run("openai", format!("{}/v1", server.uri()), vec![], PermissionMode::AllowAll).await;
-    assert_eq!(r.code, 0, "stderr: {}\nevents: {:?}", r.stderr, types(&r.events));
-    let result = r.events.iter().find(|e| e["type"] == "tool_result").unwrap();
-    assert!(result["content"].as_str().unwrap().contains("e2e-ok"), "{result}");
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(openai_tool_turn())
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(openai_final_turn())
+        .mount(&server)
+        .await;
+    let r = run(
+        "openai",
+        format!("{}/v1", server.uri()),
+        vec![],
+        PermissionMode::AllowAll,
+    )
+    .await;
+    assert_eq!(
+        r.code,
+        0,
+        "stderr: {}\nevents: {:?}",
+        r.stderr,
+        types(&r.events)
+    );
+    let result = r
+        .events
+        .iter()
+        .find(|e| e["type"] == "tool_result")
+        .unwrap();
+    assert!(
+        result["content"].as_str().unwrap().contains("e2e-ok"),
+        "{result}"
+    );
     assert_eq!(text(&r.events), "all done");
     assert!(work.path().join("out.txt").exists());
 
     // ---- Deny mode: the high-risk command is not executed and the model gets the refusal.
     std::fs::remove_file(work.path().join("out.txt")).unwrap();
     let server = MockServer::start().await;
-    Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(openai_tool_turn()).up_to_n_times(1).mount(&server).await;
-    Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(openai_final_turn()).mount(&server).await;
-    let r = run("openai", format!("{}/v1", server.uri()), vec![], PermissionMode::Deny).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(openai_tool_turn())
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(openai_final_turn())
+        .mount(&server)
+        .await;
+    let r = run(
+        "openai",
+        format!("{}/v1", server.uri()),
+        vec![],
+        PermissionMode::Deny,
+    )
+    .await;
     assert_eq!(r.code, 0, "stderr: {}", r.stderr);
-    assert!(!work.path().join("out.txt").exists(), "denied command must not run");
+    assert!(
+        !work.path().join("out.txt").exists(),
+        "denied command must not run"
+    );
 
     // ---- Provider failure maps to a non-zero exit.
     let server = MockServer::start().await;
-    Mock::given(method("POST")).respond_with(ResponseTemplate::new(401).set_body_string("{\"error\":{\"message\":\"bad key\"}}")).mount(&server).await;
-    let r = run("openai", format!("{}/v1", server.uri()), vec![], PermissionMode::AllowAll).await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(401).set_body_string("{\"error\":{\"message\":\"bad key\"}}"),
+        )
+        .mount(&server)
+        .await;
+    let r = run(
+        "openai",
+        format!("{}/v1", server.uri()),
+        vec![],
+        PermissionMode::AllowAll,
+    )
+    .await;
     assert_eq!(r.code, 1);
-    assert!(r.events.iter().any(|e| e["type"] == "error"), "{:?}", types(&r.events));
+    assert!(
+        r.events.iter().any(|e| e["type"] == "error"),
+        "{:?}",
+        types(&r.events)
+    );
 }

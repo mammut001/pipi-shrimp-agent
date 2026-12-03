@@ -4,8 +4,7 @@
 use crate::completion::CompletionContract;
 use crate::runtime::{RuntimeError, SessionRuntime, TurnOptions, TURN_CANCELLED_MESSAGE};
 use pipishrimp_protocol::{
-    CompletionState, Event, EventEnvelope, RunResult, RunStartParams, RunState,
-    SessionCreateParams,
+    CompletionState, Event, EventEnvelope, RunResult, RunStartParams, RunState, SessionCreateParams,
 };
 use tokio::sync::broadcast::error::RecvError;
 
@@ -94,7 +93,8 @@ pub async fn run_start(
         )
         .await?;
 
-    let mine = |e: &EventEnvelope| e.session_id == session_id && e.turn_id.as_deref() == Some(&turn_id);
+    let mine =
+        |e: &EventEnvelope| e.session_id == session_id && e.turn_id.as_deref() == Some(&turn_id);
     let mut acc = Acc::default();
     let (state, detail) = loop {
         match rx.recv().await {
@@ -124,5 +124,10 @@ pub async fn run_start(
             }
         }
     };
-    Ok(RunResult { session_id, turn_id, state, detail })
+    Ok(RunResult {
+        session_id,
+        turn_id,
+        state,
+        detail,
+    })
 }

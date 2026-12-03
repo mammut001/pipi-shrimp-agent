@@ -23,36 +23,61 @@ pub fn truncate(s: &str, max: usize) -> String {
 }
 
 fn first_line(s: &str) -> &str {
-    s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("")
+    s.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
 }
 
 fn str_field<'a>(v: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter().find_map(|k| v.get(*k).and_then(|x| x.as_str())).filter(|s| !s.is_empty())
+    keys.iter()
+        .find_map(|k| v.get(*k).and_then(|x| x.as_str()))
+        .filter(|s| !s.is_empty())
 }
 
 /// `write_file notes.txt`, `execute_command: ls -la`, ... (single line, untruncated).
 pub fn summarize_tool(name: &str, args: &str) -> String {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(args) else {
         let one = args.split_whitespace().collect::<Vec<_>>().join(" ");
-        return if one.is_empty() { name.to_string() } else { format!("{name} {one}") };
+        return if one.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name} {one}")
+        };
     };
     if let Some(cmd) = str_field(&v, &["command", "cmd", "script"]) {
         return format!("{name}: {}", first_line(cmd));
     }
     if name == "edit_file" {
         if let Some(p) = str_field(&v, &["path", "file_path"]) {
-            let n = v.get("edits").and_then(|e| e.as_array()).map_or(1, |a| a.len());
+            let n = v
+                .get("edits")
+                .and_then(|e| e.as_array())
+                .map_or(1, |a| a.len());
             return format!("{name} {p} ({n} edit{})", if n == 1 { "" } else { "s" });
         }
     }
-    if let Some(p) = str_field(&v, &["path", "file_path", "filepath", "file", "filename", "target_file"]) {
+    if let Some(p) = str_field(
+        &v,
+        &[
+            "path",
+            "file_path",
+            "filepath",
+            "file",
+            "filename",
+            "target_file",
+        ],
+    ) {
         return format!("{name} {p}");
     }
     if let Some(q) = str_field(&v, &["query", "pattern", "url", "q", "text"]) {
         return format!("{name}: {}", first_line(q));
     }
     if let Some(obj) = v.as_object() {
-        if let Some(s) = obj.values().find_map(|x| x.as_str().filter(|s| !s.is_empty())) {
+        if let Some(s) = obj
+            .values()
+            .find_map(|x| x.as_str().filter(|s| !s.is_empty()))
+        {
             return format!("{name}: {}", first_line(s));
         }
         if obj.is_empty() {
@@ -77,7 +102,10 @@ pub fn result_preview_in(content: &str, max: usize, cwd: Option<&str>) -> String
     };
     let more = lines.count();
     let mut first = first.to_string();
-    if let Some(dir) = cwd.map(|d| d.trim_end_matches('/')).filter(|d| !d.is_empty()) {
+    if let Some(dir) = cwd
+        .map(|d| d.trim_end_matches('/'))
+        .filter(|d| !d.is_empty())
+    {
         first = first.replace(&format!("{dir}/"), "").replace(dir, ".");
     }
     let suffix = match more {
@@ -95,17 +123,32 @@ mod tests {
 
     #[test]
     fn summaries() {
-        assert_eq!(summarize_tool("write_file", r#"{"path":"notes.txt","content":"x"}"#), "write_file notes.txt");
         assert_eq!(
-            summarize_tool("edit_file", r#"{"path":"a.rs","edits":[{"old_text":"a","new_text":"b"},{"old_text":"c","new_text":"d"}]}"#),
+            summarize_tool("write_file", r#"{"path":"notes.txt","content":"x"}"#),
+            "write_file notes.txt"
+        );
+        assert_eq!(
+            summarize_tool(
+                "edit_file",
+                r#"{"path":"a.rs","edits":[{"old_text":"a","new_text":"b"},{"old_text":"c","new_text":"d"}]}"#
+            ),
             "edit_file a.rs (2 edits)"
         );
-        assert_eq!(summarize_tool("edit_file", r#"{"path":"a.rs","old_text":"a","new_text":"b"}"#), "edit_file a.rs (1 edit)");
+        assert_eq!(
+            summarize_tool(
+                "edit_file",
+                r#"{"path":"a.rs","old_text":"a","new_text":"b"}"#
+            ),
+            "edit_file a.rs (1 edit)"
+        );
         assert_eq!(
             summarize_tool("execute_command", r#"{"command":"ls -la\necho hi"}"#),
             "execute_command: ls -la"
         );
-        assert_eq!(summarize_tool("search", r#"{"query":"foo"}"#), "search: foo");
+        assert_eq!(
+            summarize_tool("search", r#"{"query":"foo"}"#),
+            "search: foo"
+        );
         assert_eq!(summarize_tool("noop", "{}"), "noop");
         assert_eq!(summarize_tool("x", r#"{"n":3}"#), r#"x {"n":3}"#);
         assert_eq!(summarize_tool("x", "not json"), "x not json");
@@ -113,14 +156,24 @@ mod tests {
 
     #[test]
     fn previews_and_truncate() {
-        assert_eq!(result_preview_in("\n\n  first\nsecond", 40, None), "first  (+1 line)");
+        assert_eq!(
+            result_preview_in("\n\n  first\nsecond", 40, None),
+            "first  (+1 line)"
+        );
         assert_eq!(result_preview_in("a\nb\nc", 40, None), "a  (+2 lines)");
         assert_eq!(result_preview_in("", 40, None), "(no output)");
         assert_eq!(
-            result_preview_in("Successfully wrote 6 bytes to /work/proj/notes.txt", 80, Some("/work/proj")),
+            result_preview_in(
+                "Successfully wrote 6 bytes to /work/proj/notes.txt",
+                80,
+                Some("/work/proj")
+            ),
             "Successfully wrote 6 bytes to notes.txt"
         );
-        assert_eq!(result_preview_in("cwd is /work/proj", 80, Some("/work/proj/")), "cwd is .");
+        assert_eq!(
+            result_preview_in("cwd is /work/proj", 80, Some("/work/proj/")),
+            "cwd is ."
+        );
         assert_eq!(truncate("abcdef", 4), "abc…");
         assert_eq!(truncate("abcd", 4), "abcd");
         assert_eq!(truncate("你好世界", 5), "你好…");

@@ -22,7 +22,11 @@ pub struct Resolved {
 // Deliberately no Debug: must never print the key.
 impl std::fmt::Debug for Resolved {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Resolved({} {} {})", self.provider.id, self.base_url, self.model)
+        write!(
+            f,
+            "Resolved({} {} {})",
+            self.provider.id, self.base_url, self.model
+        )
     }
 }
 
@@ -82,21 +86,25 @@ pub fn resolve(
             Ok(v) => v,
             Err(e) if super::secrets::is_keychain_timeout(&e) => {
                 return Err(ResolveError::Invalid(
-                    e.to_string().replace("<PROVIDER>_API_KEY", provider.env_var),
+                    e.to_string()
+                        .replace("<PROVIDER>_API_KEY", provider.env_var),
                 ));
             }
             Err(_) => None,
         }
     };
-    let api_key = env_key
-        .or(stored)
-        .ok_or_else(|| {
-            ResolveError::NotConfigured(format!(
-                "no API key for '{}': set {} or {hint}",
-                provider.id, provider.env_var
-            ))
-        })?;
-    Ok(Resolved { provider, base_url, model, api_key })
+    let api_key = env_key.or(stored).ok_or_else(|| {
+        ResolveError::NotConfigured(format!(
+            "no API key for '{}': set {} or {hint}",
+            provider.id, provider.env_var
+        ))
+    })?;
+    Ok(Resolved {
+        provider,
+        base_url,
+        model,
+        api_key,
+    })
 }
 
 #[cfg(test)]
@@ -110,7 +118,12 @@ mod tests {
 
     #[test]
     fn nothing_configured() {
-        let r = resolve(&Overrides::default(), None, &no_env, &MemorySecretStore::default());
+        let r = resolve(
+            &Overrides::default(),
+            None,
+            &no_env,
+            &MemorySecretStore::default(),
+        );
         assert!(matches!(r, Err(ResolveError::NotConfigured(m)) if m.contains("pipishrimp login")));
     }
 
@@ -129,10 +142,17 @@ mod tests {
                 Ok(())
             }
         }
-        let ov = Overrides { provider: Some("anthropic".into()), ..Default::default() };
+        let ov = Overrides {
+            provider: Some("anthropic".into()),
+            ..Default::default()
+        };
         match resolve(&ov, None, &no_env, &Hung) {
             Err(ResolveError::Invalid(m)) => {
-                assert!(m.contains("macOS is waiting for permission") && m.contains("ANTHROPIC_API_KEY"), "{m}")
+                assert!(
+                    m.contains("macOS is waiting for permission")
+                        && m.contains("ANTHROPIC_API_KEY"),
+                    "{m}"
+                )
             }
             _ => panic!("expected Invalid"),
         }
@@ -143,7 +163,10 @@ mod tests {
 
     #[test]
     fn env_only_with_flag_provider() {
-        let ov = Overrides { provider: Some("openai".into()), ..Default::default() };
+        let ov = Overrides {
+            provider: Some("openai".into()),
+            ..Default::default()
+        };
         let env = |k: &str| (k == "OPENAI_API_KEY").then(|| "sk-env".to_string());
         let r = resolve(&ov, None, &env, &MemorySecretStore::default()).unwrap();
         assert_eq!(r.api_key, "sk-env");
@@ -162,9 +185,15 @@ mod tests {
             orchestrator: None,
         };
         let r = resolve(&Overrides::default(), Some(&cfg), &no_env, &store).unwrap();
-        assert_eq!((r.model.as_str(), r.api_key.as_str()), ("deepseek-reasoner", "sk-saved"));
+        assert_eq!(
+            (r.model.as_str(), r.api_key.as_str()),
+            ("deepseek-reasoner", "sk-saved")
+        );
         // Overriding the provider ignores saved model.
-        let ov = Overrides { provider: Some("openai".into()), ..Default::default() };
+        let ov = Overrides {
+            provider: Some("openai".into()),
+            ..Default::default()
+        };
         let env = |k: &str| (k == "OPENAI_API_KEY").then(|| "x".to_string());
         assert_eq!(
             resolve(&ov, Some(&cfg), &env, &store).unwrap().model,
@@ -174,7 +203,10 @@ mod tests {
 
     #[test]
     fn compat_requires_base_url() {
-        let ov = Overrides { provider: Some("openai-compatible".into()), ..Default::default() };
+        let ov = Overrides {
+            provider: Some("openai-compatible".into()),
+            ..Default::default()
+        };
         let env = |_: &str| Some("k".to_string());
         let r = resolve(&ov, None, &env, &MemorySecretStore::default());
         assert!(matches!(r, Err(ResolveError::Invalid(_))));

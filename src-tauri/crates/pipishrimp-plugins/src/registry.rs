@@ -83,7 +83,11 @@ pub fn inspect_all(paths: &Paths, cli_version: &str) -> Result<Vec<PluginStatus>
     let mut out = Vec::new();
     for (name, st) in &state.plugins {
         let dir = paths.version_dir(name, &st.version);
-        let entry = lock.as_ref().ok().and_then(|l| l.find(name, &st.version)).cloned();
+        let entry = lock
+            .as_ref()
+            .ok()
+            .and_then(|l| l.find(name, &st.version))
+            .cloned();
         let mut s = PluginStatus {
             name: name.clone(),
             version: st.version.clone(),
@@ -96,15 +100,24 @@ pub fn inspect_all(paths: &Paths, cli_version: &str) -> Result<Vec<PluginStatus>
         };
         let problem = |kind, message: String| Some(Problem { kind, message });
         s.problem = if !dir.exists() {
-            problem(ProblemKind::Missing, format!("package directory {} is missing", dir.display()))
+            problem(
+                ProblemKind::Missing,
+                format!("package directory {} is missing", dir.display()),
+            )
         } else {
             match (&entry, &lock) {
                 (_, Err(e)) => problem(ProblemKind::Checksum, e.to_string()),
                 (None, _) => problem(ProblemKind::Checksum, "no entry in plugins.lock".into()),
                 (Some(e), _) if !e.linked => match sha256_tree(&dir) {
                     Ok(h) if h == e.sha256 => None,
-                    Ok(_) => problem(ProblemKind::Checksum, "files changed since install (checksum mismatch with plugins.lock)".into()),
-                    Err(err) => problem(ProblemKind::Checksum, format!("package tree is not valid: {err}")),
+                    Ok(_) => problem(
+                        ProblemKind::Checksum,
+                        "files changed since install (checksum mismatch with plugins.lock)".into(),
+                    ),
+                    Err(err) => problem(
+                        ProblemKind::Checksum,
+                        format!("package tree is not valid: {err}"),
+                    ),
                 },
                 _ => None,
             }
@@ -114,7 +127,13 @@ pub fn inspect_all(paths: &Paths, cli_version: &str) -> Result<Vec<PluginStatus>
                 Err(e) => s.problem = problem(ProblemKind::Invalid, format!("{e:#}")),
                 Ok(m) => {
                     if m.plugin.name != *name || m.plugin.version != st.version {
-                        s.problem = problem(ProblemKind::Invalid, format!("manifest says {} {}, expected {name} {}", m.plugin.name, m.plugin.version, st.version));
+                        s.problem = problem(
+                            ProblemKind::Invalid,
+                            format!(
+                                "manifest says {} {}, expected {name} {}",
+                                m.plugin.name, m.plugin.version, st.version
+                            ),
+                        );
                     } else if let Err(e) = m.check_compat(cli_version) {
                         s.problem = problem(ProblemKind::Compat, e.to_string());
                     } else if let Err(e) = m.validate_files(&dir) {
@@ -191,7 +210,11 @@ pub struct PluginRegistry {
 
 fn read_head(path: &Path, max: u64) -> Option<String> {
     let mut buf = Vec::new();
-    fs::File::open(path).ok()?.take(max).read_to_end(&mut buf).ok()?;
+    fs::File::open(path)
+        .ok()?
+        .take(max)
+        .read_to_end(&mut buf)
+        .ok()?;
     let mut s = String::from_utf8_lossy(&buf).into_owned();
     s = s.replace('\u{fffd}', "");
     Some(s)
@@ -208,7 +231,12 @@ fn first_line_description(body: &str) -> String {
 }
 
 fn one_line(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_DESCRIPTION_CHARS).collect()
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_DESCRIPTION_CHARS)
+        .collect()
 }
 
 impl PluginRegistry {
@@ -222,14 +250,20 @@ impl PluginRegistry {
     /// [`warnings`](Self::warnings); a plugin with a problem contributes nothing.
     pub fn load(opts: LoadOptions) -> PluginRegistry {
         let mut reg = PluginRegistry {
-            workdir: opts.workdir.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+            workdir: opts
+                .workdir
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
             ..Default::default()
         };
         if opts.disabled || truthy(std::env::var(DISABLE_ENV).ok().as_deref()) {
             reg.disabled = true;
             return reg;
         }
-        let Some(paths) = opts.paths.clone().or_else(Paths::from_env) else { return reg };
+        let Some(paths) = opts.paths.clone().or_else(Paths::from_env) else {
+            return reg;
+        };
         // Cheap exit for the common case: nothing installed.
         if !paths.state_file().exists() {
             return reg;
@@ -243,7 +277,10 @@ impl PluginRegistry {
         };
         for st in statuses.into_iter().filter(|s| s.enabled) {
             if let Some(p) = &st.problem {
-                reg.warnings.push(format!("plugin {} {} skipped: {}", st.name, st.version, p.message));
+                reg.warnings.push(format!(
+                    "plugin {} {} skipped: {}",
+                    st.name, st.version, p.message
+                ));
                 continue;
             }
             let Some(m) = &st.manifest else { continue };
@@ -260,18 +297,32 @@ impl PluginRegistry {
             let dir = st.dir.join(&decl.path);
             let md = dir.join("SKILL.md");
             let Some(head) = read_head(&md, 16 * 1024) else {
-                self.warnings.push(format!("plugin {plugin}: cannot read {}/SKILL.md", decl.path));
+                self.warnings.push(format!(
+                    "plugin {plugin}: cannot read {}/SKILL.md",
+                    decl.path
+                ));
                 continue;
             };
             let (fm, body) = frontmatter::parse(&head);
-            let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-            let name = fm.get("name").cloned().filter(|n| !n.is_empty()).unwrap_or(dir_name);
+            let dir_name = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            let name = fm
+                .get("name")
+                .cloned()
+                .filter(|n| !n.is_empty())
+                .unwrap_or(dir_name);
             if !valid_skill_name(&name) {
-                self.warnings.push(format!("plugin {plugin}: skill '{name}' skipped (invalid name)"));
+                self.warnings.push(format!(
+                    "plugin {plugin}: skill '{name}' skipped (invalid name)"
+                ));
                 continue;
             }
             if skill_names.contains(&name) {
-                self.warnings.push(format!("plugin {plugin}: duplicate skill '{name}' skipped"));
+                self.warnings
+                    .push(format!("plugin {plugin}: duplicate skill '{name}' skipped"));
                 continue;
             }
             let description = match fm.get("description").filter(|d| !d.is_empty()) {
@@ -279,7 +330,12 @@ impl PluginRegistry {
                 None => first_line_description(body),
             };
             skill_names.push(name.clone());
-            self.skills.push(PluginSkill { name, description, path: md, plugin: plugin.clone() });
+            self.skills.push(PluginSkill {
+                name,
+                description,
+                path: md,
+                plugin: plugin.clone(),
+            });
         }
         let mut n_cmds = 0;
         for decl in &m.commands {
@@ -292,7 +348,8 @@ impl PluginRegistry {
             }
             let path = st.dir.join(&decl.file);
             let Some(text) = read_head(&path, MAX_PROMPT_FILE_BYTES) else {
-                self.warnings.push(format!("plugin {plugin}: cannot read {}", decl.file));
+                self.warnings
+                    .push(format!("plugin {plugin}: cannot read {}", decl.file));
                 continue;
             };
             let (fm, body) = frontmatter::parse(&text);
@@ -362,7 +419,9 @@ impl PluginRegistry {
     pub fn ambiguous_commands(&self) -> Vec<(String, Vec<String>)> {
         let mut m: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for c in self.commands.iter().filter(|c| c.ambiguous) {
-            m.entry(c.name.clone()).or_default().push(c.qualified_name.clone());
+            m.entry(c.name.clone())
+                .or_default()
+                .push(c.qualified_name.clone());
         }
         m.into_iter().collect()
     }
@@ -394,7 +453,9 @@ impl PluginRegistry {
             return None;
         }
         let cmd = if let Some((plugin, name)) = token.split_once(':') {
-            self.commands.iter().find(|c| c.plugin == plugin && c.name == name)?
+            self.commands
+                .iter()
+                .find(|c| c.plugin == plugin && c.name == name)?
         } else {
             let mut it = self.commands.iter().filter(|c| c.name == token);
             let first = it.next()?;
@@ -430,20 +491,34 @@ impl PluginRegistry {
             if self.skills.is_empty() {
                 "no plugin skills are available".to_string()
             } else {
-                let names: Vec<String> = self.skills.iter().map(|s| self.skill_display_name(s)).collect();
+                let names: Vec<String> = self
+                    .skills
+                    .iter()
+                    .map(|s| self.skill_display_name(s))
+                    .collect();
                 format!("available skills: {}", names.join(", "))
             }
         };
         let matches: Vec<&PluginSkill> = match query.split_once(':') {
-            Some((p, n)) => self.skills.iter().filter(|s| s.plugin == p && s.name == n).collect(),
+            Some((p, n)) => self
+                .skills
+                .iter()
+                .filter(|s| s.plugin == p && s.name == n)
+                .collect(),
             None => self.skills.iter().filter(|s| s.name == query).collect(),
         };
         let skill = match matches.as_slice() {
             [] => return Err(format!("unknown skill '{query}'; {}", available())),
             [one] => *one,
             many => {
-                let q: Vec<String> = many.iter().map(|s| format!("{}:{}", s.plugin, s.name)).collect();
-                return Err(format!("skill name '{query}' is ambiguous; use one of: {}", q.join(", ")));
+                let q: Vec<String> = many
+                    .iter()
+                    .map(|s| format!("{}:{}", s.plugin, s.name))
+                    .collect();
+                return Err(format!(
+                    "skill name '{query}' is ambiguous; use one of: {}",
+                    q.join(", ")
+                ));
             }
         };
         let root = self
@@ -452,10 +527,11 @@ impl PluginRegistry {
             .find(|p| p.name == skill.plugin)
             .map(|p| p.root.clone())
             .ok_or_else(|| "plugin root missing".to_string())?;
-        let (canon_root, canon_file) = match (fs::canonicalize(&root), fs::canonicalize(&skill.path)) {
-            (Ok(r), Ok(f)) => (r, f),
-            _ => return Err(format!("skill '{query}' is no longer readable")),
-        };
+        let (canon_root, canon_file) =
+            match (fs::canonicalize(&root), fs::canonicalize(&skill.path)) {
+                (Ok(r), Ok(f)) => (r, f),
+                _ => return Err(format!("skill '{query}' is no longer readable")),
+            };
         if !canon_file.starts_with(&canon_root) {
             return Err(format!("skill '{query}' resolves outside its plugin"));
         }
@@ -471,6 +547,11 @@ impl PluginRegistry {
             }
             body.truncate(cut);
         }
-        Ok(SkillBody { name: skill.name.clone(), plugin: skill.plugin.clone(), body, truncated })
+        Ok(SkillBody {
+            name: skill.name.clone(),
+            plugin: skill.plugin.clone(),
+            body,
+            truncated,
+        })
     }
 }

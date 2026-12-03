@@ -31,7 +31,10 @@ impl ChildCoreLauncher {
         let cmd = std::env::var("PIPISHRIMP_CORE_CMD").ok()?;
         let mut parts = cmd.split_whitespace().map(String::from);
         let program = parts.next()?;
-        Some(Self { program, args: parts.collect() })
+        Some(Self {
+            program,
+            args: parts.collect(),
+        })
     }
 }
 

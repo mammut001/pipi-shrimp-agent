@@ -121,7 +121,9 @@ async fn reasoning_deltas_are_forwarded() {
 /// Runs one turn calling write (high), peek (read-only, medium) and echo
 /// (read-only, low) under `mode`; returns (is_error per call, executed tools).
 async fn modes_rig(mode: PermissionMode) -> (Vec<bool>, Vec<String>) {
-    let tools = echo_tools().tool("peek", true, RiskLevel::Medium, |_| ToolOutput::ok("peeked"));
+    let tools = echo_tools().tool("peek", true, RiskLevel::Medium, |_| {
+        ToolOutput::ok("peeked")
+    });
     let steps = vec![
         MockStep::Chunks(vec![
             LlmChunk::ToolCall(call("c1", "write", "{}")),
@@ -132,14 +134,22 @@ async fn modes_rig(mode: PermissionMode) -> (Vec<bool>, Vec<String>) {
     ];
     let r = rig(steps, tools).await;
     let mut rx = r.rt.subscribe();
-    let opts = TurnOptions { permission_mode: Some(mode), ..Default::default() };
+    let opts = TurnOptions {
+        permission_mode: Some(mode),
+        ..Default::default()
+    };
     r.rt.send_turn(&r.session, "go", opts).await.unwrap();
     let ev = collect_turn(&mut rx, &r.session).await;
-    assert!(matches!(ev.last().unwrap().event, Event::TurnComplete { .. }));
+    assert!(matches!(
+        ev.last().unwrap().event,
+        Event::TurnComplete { .. }
+    ));
     let errs = ev
         .iter()
         .filter_map(|e| match &e.event {
-            Event::ToolResult { is_error, content, .. } => {
+            Event::ToolResult {
+                is_error, content, ..
+            } => {
                 assert!(!*is_error || content.contains("Permission denied"));
                 Some(*is_error)
             }
@@ -185,7 +195,10 @@ async fn deny_mode_blocks_even_after_an_allow_all_turn() {
     r.rt.send_turn(
         &r.session,
         "a",
-        TurnOptions { permission_mode: Some(PermissionMode::AllowAll), ..Default::default() },
+        TurnOptions {
+            permission_mode: Some(PermissionMode::AllowAll),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
@@ -193,7 +206,10 @@ async fn deny_mode_blocks_even_after_an_allow_all_turn() {
     r.rt.send_turn(
         &r.session,
         "b",
-        TurnOptions { permission_mode: Some(PermissionMode::Deny), ..Default::default() },
+        TurnOptions {
+            permission_mode: Some(PermissionMode::Deny),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
@@ -247,10 +263,17 @@ async fn interactive_permission_allow_once_session_and_deny() {
         MockStep::text("t3"),
     ];
     let gate = Arc::new(InteractiveGate::new());
-    let r = rig_with(steps, echo_tools(), gate, RuntimeConfig {
+    let r = rig_with(
+        steps,
+        echo_tools(),
+        gate,
+        RuntimeConfig {
             default_permission_mode: PermissionMode::Ask,
             ..RuntimeConfig::default()
-        }, None).await;
+        },
+        None,
+    )
+    .await;
     let mut rx = r.rt.subscribe();
 
     // Turn 1: deny first.

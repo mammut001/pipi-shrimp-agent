@@ -129,7 +129,9 @@ impl SecretStore for FallbackStore {
         match self.primary.set(a, v) {
             Ok(()) => Ok(()),
             Err(e1) => self.fallback.set(a, v).map_err(|e2| {
-                anyhow::anyhow!("could not store the API key securely ({e1}); fallback file failed: {e2}")
+                anyhow::anyhow!(
+                    "could not store the API key securely ({e1}); fallback file failed: {e2}"
+                )
             }),
         }
     }
@@ -243,7 +245,10 @@ mod tests {
     #[test]
     fn timeout_store_gives_up_on_blocked_backend() {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
-        let s = TimeoutStore::new(Arc::new(Blocking(Mutex::new(rx))), Duration::from_millis(100));
+        let s = TimeoutStore::new(
+            Arc::new(Blocking(Mutex::new(rx))),
+            Duration::from_millis(100),
+        );
         let t = std::time::Instant::now();
         let e = s.get("a").unwrap_err();
         assert!(is_keychain_timeout(&e), "{e}");
@@ -256,7 +261,10 @@ mod tests {
 
     #[test]
     fn timeout_store_passes_through_fast_backends() {
-        let s = TimeoutStore::new(Arc::new(MemorySecretStore::default()), Duration::from_secs(5));
+        let s = TimeoutStore::new(
+            Arc::new(MemorySecretStore::default()),
+            Duration::from_secs(5),
+        );
         s.set("a", "v").unwrap();
         assert_eq!(s.get("a").unwrap().as_deref(), Some("v"));
         s.delete("a").unwrap();
@@ -278,7 +286,9 @@ mod tests {
     #[test]
     fn file_roundtrip_and_mode() {
         let dir = tempfile::tempdir().unwrap();
-        let s = FileSecretStore { path: dir.path().join("secrets.toml") };
+        let s = FileSecretStore {
+            path: dir.path().join("secrets.toml"),
+        };
         s.set("provider-api-key:x", "k").unwrap();
         assert_eq!(s.get("provider-api-key:x").unwrap().as_deref(), Some("k"));
         #[cfg(unix)]

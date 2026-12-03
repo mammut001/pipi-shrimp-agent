@@ -40,7 +40,9 @@ fn dim() -> Style {
 #[allow(clippy::needless_late_init)]
 pub fn draw(f: &mut Frame, s: &OnboardState) {
     let area = f.area();
-    let block = Block::default().borders(Borders::ALL).title(" pipishrimp setup ");
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" pipishrimp setup ");
     let inner = block.inner(area);
     f.render_widget(block, area);
     let [body, footer] =
@@ -52,12 +54,19 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
         Step::Welcome => {
             lines.push(Line::from("Welcome to pipishrimp."));
             lines.push(Line::from(""));
-            lines.push(Line::from("Pick an AI provider and paste an API key to get started."));
-            lines.push(Line::from("Your key is stored in the OS keychain, never in a plain config file."));
+            lines.push(Line::from(
+                "Pick an AI provider and paste an API key to get started.",
+            ));
+            lines.push(Line::from(
+                "Your key is stored in the OS keychain, never in a plain config file.",
+            ));
             hint = "Enter: continue   Esc: skip";
         }
         Step::Provider => {
-            lines.push(Line::from(format!("Choose a provider  (filter: {}_)", s.filter)));
+            lines.push(Line::from(format!(
+                "Choose a provider  (filter: {}_)",
+                s.filter
+            )));
             lines.push(Line::from(""));
             let list = s.visible_providers();
             if list.is_empty() {
@@ -66,11 +75,16 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
             for (i, p) in list.iter().enumerate() {
                 let sel = i == s.selected;
                 let st = if sel {
-                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default()
                 };
-                let mut spans = vec![Span::styled(format!("{} {}", if sel { ">" } else { " " }, p.name), st)];
+                let mut spans = vec![Span::styled(
+                    format!("{} {}", if sel { ">" } else { " " }, p.name),
+                    st,
+                )];
                 if !p.note.is_empty() {
                     spans.push(Span::styled(format!("  {}", p.note), dim()));
                 }
@@ -84,7 +98,10 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
         Step::ApiKey => {
             let p = s.provider.expect("provider chosen");
             lines.push(Line::from(format!("{} API key", p.name)));
-            lines.push(Line::from(Span::styled(format!("hint: {}", p.key_hint), dim())));
+            lines.push(Line::from(Span::styled(
+                format!("hint: {}", p.key_hint),
+                dim(),
+            )));
             lines.push(Line::from(""));
             let shown = if s.key_from_env {
                 format!("(from ${})", p.env_var)
@@ -103,9 +120,15 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
             let p = s.provider.expect("provider chosen");
             lines.push(Line::from("Base URL"));
             if p.needs_base_url() {
-                lines.push(Line::from(Span::styled("required for this provider", dim())));
+                lines.push(Line::from(Span::styled(
+                    "required for this provider",
+                    dim(),
+                )));
             } else {
-                lines.push(Line::from(Span::styled("default is fine for most users; edit to override", dim())));
+                lines.push(Line::from(Span::styled(
+                    "default is fine for most users; edit to override",
+                    dim(),
+                )));
             }
             lines.push(Line::from(""));
             lines.push(Line::from(format!("URL: {}_", s.base_url)));
@@ -118,19 +141,30 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
             // Window of at most 8 rows that follows the selection, so long live lists stay readable.
             const ROWS: usize = 8;
             let cur = opts.iter().position(|m| *m == s.model).unwrap_or(0);
-            let start = cur.saturating_sub(ROWS - 1).min(opts.len().saturating_sub(ROWS));
+            let start = cur
+                .saturating_sub(ROWS - 1)
+                .min(opts.len().saturating_sub(ROWS));
             if start > 0 {
-                lines.push(Line::from(Span::styled(format!("  ... {} more above", start), dim())));
+                lines.push(Line::from(Span::styled(
+                    format!("  ... {} more above", start),
+                    dim(),
+                )));
             }
             for m in opts.iter().skip(start).take(ROWS) {
                 let sel = *m == s.model;
                 lines.push(Line::from(format!("{} {}", if sel { ">" } else { " " }, m)));
             }
             if opts.len() > start + ROWS {
-                lines.push(Line::from(Span::styled(format!("  ... {} more below", opts.len() - start - ROWS), dim())));
+                lines.push(Line::from(Span::styled(
+                    format!("  ... {} more below", opts.len() - start - ROWS),
+                    dim(),
+                )));
             }
             if s.models_loading {
-                lines.push(Line::from(Span::styled("  fetching available models...", dim())));
+                lines.push(Line::from(Span::styled(
+                    "  fetching available models...",
+                    dim(),
+                )));
             }
             lines.push(Line::from(""));
             lines.push(Line::from(format!("Selected: {}_", s.model)));
@@ -141,9 +175,18 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
             lines.push(Line::from(""));
             let (msg, st) = match &s.validation {
                 Validation::Idle => ("Not checked yet.".to_string(), Style::default()),
-                Validation::Running => ("Checking...".to_string(), Style::default().fg(Color::Yellow)),
-                Validation::Ok => ("Key accepted.".to_string(), Style::default().fg(Color::Green)),
-                Validation::Failed(e) => (format!("Check failed: {e}"), Style::default().fg(Color::Red)),
+                Validation::Running => (
+                    "Checking...".to_string(),
+                    Style::default().fg(Color::Yellow),
+                ),
+                Validation::Ok => (
+                    "Key accepted.".to_string(),
+                    Style::default().fg(Color::Green),
+                ),
+                Validation::Failed(e) => (
+                    format!("Check failed: {e}"),
+                    Style::default().fg(Color::Red),
+                ),
             };
             lines.push(Line::from(Span::styled(msg, st)));
             if let Some(p) = s.provider {
@@ -161,11 +204,16 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
             };
         }
         Step::Done => {
-            lines.push(Line::from(Span::styled("Saved.", Style::default().fg(Color::Green))));
+            lines.push(Line::from(Span::styled(
+                "Saved.",
+                Style::default().fg(Color::Green),
+            )));
             if let Some(n) = &s.saved_note {
                 lines.push(Line::from(n.clone()));
             }
-            lines.push(Line::from("Re-run any time with /provider or `pipishrimp login`."));
+            lines.push(Line::from(
+                "Re-run any time with /provider or `pipishrimp login`.",
+            ));
             hint = "Enter: start chatting";
         }
     }
@@ -173,7 +221,10 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
 
     let mut foot: Vec<Line> = Vec::new();
     if let Some(e) = &s.error {
-        foot.push(Line::from(Span::styled(e.clone(), Style::default().fg(Color::Red))));
+        foot.push(Line::from(Span::styled(
+            e.clone(),
+            Style::default().fg(Color::Red),
+        )));
     }
     foot.push(Line::from(Span::styled(hint, dim())));
     f.render_widget(Paragraph::new(foot), Rect { ..footer });
@@ -191,7 +242,11 @@ mod tests {
         t.draw(|f| draw(f, s)).unwrap();
         let buf = t.backend().buffer().clone();
         (0..buf.area.height)
-            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -226,7 +281,9 @@ mod tests {
 
     #[test]
     fn env_key_not_displayed() {
-        let mut s = OnboardState::new(Box::new(|k| (k == "ANTHROPIC_API_KEY").then(|| "sk-ant-ENVSECRET1234".into())));
+        let mut s = OnboardState::new(Box::new(|k| {
+            (k == "ANTHROPIC_API_KEY").then(|| "sk-ant-ENVSECRET1234".into())
+        }));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let out = dump(&s);
@@ -238,14 +295,23 @@ mod tests {
         let mut s = OnboardState::new(Box::new(|_| None)).with_configured(Some("groq".into()));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let out = dump(&s);
-        assert!(!out.contains("(groq)") && !out.contains("(zhipu)") && !out.contains("(anthropic)"), "{out}");
+        assert!(
+            !out.contains("(groq)") && !out.contains("(zhipu)") && !out.contains("(anthropic)"),
+            "{out}"
+        );
         assert!(out.contains("Zhipu GLM"));
-        assert!(out.contains("Anthropic-compatible  custom base URL"), "{out}");
+        assert!(
+            out.contains("Anthropic-compatible  custom base URL"),
+            "{out}"
+        );
         let groq = out.lines().find(|l| l.contains("Groq")).unwrap();
         assert!(groq.contains('\u{2713}'), "{groq}");
         assert_eq!(out.matches('\u{2713}').count(), 1);
         let first = out.lines().find(|l| l.contains("Anthropic")).unwrap();
-        assert!(first.contains("> Anthropic"), "Anthropic stays first/selected: {first}");
+        assert!(
+            first.contains("> Anthropic"),
+            "Anthropic stays first/selected: {first}"
+        );
     }
 
     #[test]
@@ -255,7 +321,10 @@ mod tests {
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let out = dump(&s);
-        assert!(out.contains("wxyz") && out.contains("saved in keychain"), "{out}");
+        assert!(
+            out.contains("wxyz") && out.contains("saved in keychain"),
+            "{out}"
+        );
         assert!(!out.contains("SECRET"));
     }
 
@@ -270,6 +339,9 @@ mod tests {
         s.set_live_models((0..40).map(|i| format!("model-{i:02}")).collect());
         s.model = "model-30".into();
         let out = dump(&s);
-        assert!(out.contains("> model-30") && out.contains("more above") && out.contains("more below"), "{out}");
+        assert!(
+            out.contains("> model-30") && out.contains("more above") && out.contains("more below"),
+            "{out}"
+        );
     }
 }

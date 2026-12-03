@@ -7,7 +7,9 @@ use std::path::Path;
 
 use pipishrimp_plugins::install::{install, remove, set_enabled, Consent, InstallOptions};
 use pipishrimp_plugins::manifest::valid_plugin_name;
-use pipishrimp_plugins::{inspect_all, LoadOptions, Paths, PluginRegistry, PluginStatus, ProblemKind};
+use pipishrimp_plugins::{
+    inspect_all, LoadOptions, Paths, PluginRegistry, PluginStatus, ProblemKind,
+};
 
 /// Version used for `[compat]` checks.
 pub const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -15,13 +17,36 @@ pub const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Slash commands a plugin may never provide (built-in TUI commands plus names
 /// reserved for the CLI's own features).
 pub const BUILTIN_SLASH_COMMANDS: &[&str] = &[
-    "sessions", "resume", "new", "provider", "retry", "model", "context", "orchestrate", "orchestrator",
-    "agents", "compact", "help", "quit", "exit", "clear", "config", "login", "logout", "models", "doctor",
-    "plugin", "plugins", "skills",
+    "sessions",
+    "resume",
+    "new",
+    "provider",
+    "retry",
+    "model",
+    "context",
+    "orchestrate",
+    "orchestrator",
+    "agents",
+    "compact",
+    "help",
+    "quit",
+    "exit",
+    "clear",
+    "config",
+    "login",
+    "logout",
+    "models",
+    "doctor",
+    "plugin",
+    "plugins",
+    "skills",
 ];
 
 pub fn reserved_commands() -> Vec<String> {
-    BUILTIN_SLASH_COMMANDS.iter().map(|s| s.to_string()).collect()
+    BUILTIN_SLASH_COMMANDS
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
 }
 
 /// Registry for this process: honours `PIPISHRIMP_NO_PLUGINS` (set by `--no-plugins`).
@@ -36,7 +61,11 @@ pub fn tui_command_entries(reg: &PluginRegistry) -> Vec<crate::tui::commands::Co
     reg.commands()
         .iter()
         .map(|c| {
-            let name = if c.ambiguous { &c.qualified_name } else { &c.name };
+            let name = if c.ambiguous {
+                &c.qualified_name
+            } else {
+                &c.name
+            };
             let mut e = CommandEntry::plugin(&c.plugin, name, &c.description);
             if let Some(hint) = &c.argument_hint {
                 e.argument_hint = Some(hint.clone());
@@ -78,9 +107,18 @@ pub fn install_cmd(
     };
     match install(paths, src, opts, out) {
         Ok(Some(r)) => {
-            let _ = writeln!(out, "installed {} {} -> {}", r.name, r.version, r.dir.display());
+            let _ = writeln!(
+                out,
+                "installed {} {} -> {}",
+                r.name,
+                r.version,
+                r.dir.display()
+            );
             let _ = writeln!(out, "sha256 {}", r.sha256);
-            let _ = writeln!(out, "enabled; changes apply the next time pipishrimp starts");
+            let _ = writeln!(
+                out,
+                "enabled; changes apply the next time pipishrimp starts"
+            );
             0
         }
         Ok(None) => {
@@ -99,7 +137,10 @@ pub fn install_cmd(
 }
 
 fn provides_of(s: &PluginStatus) -> String {
-    s.manifest.as_ref().map(|m| m.provides()).unwrap_or_else(|| "?".into())
+    s.manifest
+        .as_ref()
+        .map(|m| m.provides())
+        .unwrap_or_else(|| "?".into())
 }
 
 pub fn list_cmd(paths: &Paths, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
@@ -111,13 +152,20 @@ pub fn list_cmd(paths: &Paths, out: &mut dyn Write, err: &mut dyn Write) -> i32 
         }
     };
     if list.is_empty() {
-        let _ = writeln!(out, "no plugins installed (try `pipishrimp plugin install <dir>`)");
+        let _ = writeln!(
+            out,
+            "no plugins installed (try `pipishrimp plugin install <dir>`)"
+        );
         return 0;
     }
     let rows: Vec<[String; 5]> = list
         .iter()
         .map(|s| {
-            let source = if s.linked { format!("{} (linked)", s.source) } else { s.source.clone() };
+            let source = if s.linked {
+                format!("{} (linked)", s.source)
+            } else {
+                s.source.clone()
+            };
             [
                 s.name.clone(),
                 s.version.clone(),
@@ -137,7 +185,15 @@ pub fn list_cmd(paths: &Paths, out: &mut dyn Write, err: &mut dyn Write) -> i32 
     let line = |cells: [&str; 5]| {
         format!(
             "{:<a$}  {:<b$}  {:<c$}  {:<d$}  {}",
-            cells[0], cells[1], cells[2], cells[3], cells[4], a = w[0], b = w[1], c = w[2], d = w[3]
+            cells[0],
+            cells[1],
+            cells[2],
+            cells[3],
+            cells[4],
+            a = w[0],
+            b = w[1],
+            c = w[2],
+            d = w[3]
         )
     };
     let _ = writeln!(out, "{}", line(head));
@@ -164,12 +220,28 @@ pub fn info_cmd(paths: &Paths, name: &str, out: &mut dyn Write, err: &mut dyn Wr
         let _ = writeln!(err, "error: plugin '{name}' is not installed");
         return 1;
     };
-    let _ = writeln!(out, "{} {}{}", s.name, s.version, if s.enabled { "" } else { " (disabled)" });
+    let _ = writeln!(
+        out,
+        "{} {}{}",
+        s.name,
+        s.version,
+        if s.enabled { "" } else { " (disabled)" }
+    );
     let _ = writeln!(out, "  location: {}", s.dir.display());
-    let _ = writeln!(out, "  source:   {}{}", s.source, if s.linked { " (linked)" } else { "" });
+    let _ = writeln!(
+        out,
+        "  source:   {}{}",
+        s.source,
+        if s.linked { " (linked)" } else { "" }
+    );
     match &s.problem {
         Some(p) => {
-            let _ = writeln!(out, "  status:   problem ({}): {}", kind_name(p.kind), p.message);
+            let _ = writeln!(
+                out,
+                "  status:   problem ({}): {}",
+                kind_name(p.kind),
+                p.message
+            );
         }
         None => {
             let _ = writeln!(out, "  status:   ok");
@@ -190,10 +262,26 @@ pub fn info_cmd(paths: &Paths, name: &str, out: &mut dyn Write, err: &mut dyn Wr
             let _ = writeln!(out, "    command: /{} ({})", c.name, c.file);
         }
         let p = &m.permissions;
-        let list = |v: &[String]| if v.is_empty() { "none".to_string() } else { v.join(", ") };
-        let _ = writeln!(out, "  declared permissions (not enforced in this version):");
-        let _ = writeln!(out, "    read: {} | write: {} | network: {} | exec: {} | env: {}",
-            list(&p.fs_read), list(&p.fs_write), list(&p.network), if p.exec { "yes" } else { "no" }, list(&p.env));
+        let list = |v: &[String]| {
+            if v.is_empty() {
+                "none".to_string()
+            } else {
+                v.join(", ")
+            }
+        };
+        let _ = writeln!(
+            out,
+            "  declared permissions (not enforced in this version):"
+        );
+        let _ = writeln!(
+            out,
+            "    read: {} | write: {} | network: {} | exec: {} | env: {}",
+            list(&p.fs_read),
+            list(&p.fs_write),
+            list(&p.network),
+            if p.exec { "yes" } else { "no" },
+            list(&p.env)
+        );
     }
     0
 }
@@ -207,10 +295,20 @@ fn kind_name(k: ProblemKind) -> &'static str {
     }
 }
 
-pub fn enable_cmd(paths: &Paths, name: &str, enabled: bool, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+pub fn enable_cmd(
+    paths: &Paths,
+    name: &str,
+    enabled: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     match set_enabled(paths, name, enabled) {
         Ok(()) => {
-            let _ = writeln!(out, "{name}: {}", if enabled { "enabled" } else { "disabled" });
+            let _ = writeln!(
+                out,
+                "{name}: {}",
+                if enabled { "enabled" } else { "disabled" }
+            );
             0
         }
         Err(e) => {

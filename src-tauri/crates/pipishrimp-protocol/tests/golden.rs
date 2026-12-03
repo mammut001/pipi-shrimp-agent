@@ -14,17 +14,28 @@ fn pin<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(v: T, expe
 }
 
 fn call() -> ToolCall {
-    ToolCall { id: "c1".into(), name: "bash".into(), arguments: "{\"cmd\":\"ls\"}".into() }
+    ToolCall {
+        id: "c1".into(),
+        name: "bash".into(),
+        arguments: "{\"cmd\":\"ls\"}".into(),
+    }
 }
 
 fn env(event: Event) -> EventEnvelope {
-    EventEnvelope { session_id: "s1".into(), turn_id: Some("t1".into()), seq: 3, event }
+    EventEnvelope {
+        session_id: "s1".into(),
+        turn_id: Some("t1".into()),
+        seq: 3,
+        event,
+    }
 }
 
 #[test]
 fn event_text_delta() {
     pin(
-        env(Event::TextDelta { content: "hi".into() }),
+        env(Event::TextDelta {
+            content: "hi".into(),
+        }),
         json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"text_delta","content":"hi"}),
     );
 }
@@ -32,7 +43,9 @@ fn event_text_delta() {
 #[test]
 fn event_reasoning_delta() {
     pin(
-        env(Event::ReasoningDelta { content: "hm".into() }),
+        env(Event::ReasoningDelta {
+            content: "hm".into(),
+        }),
         json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"reasoning_delta","content":"hm"}),
     );
 }
@@ -49,7 +62,11 @@ fn event_tool_call() {
 #[test]
 fn event_tool_result() {
     pin(
-        env(Event::ToolResult { id: "c1".into(), content: "ok".into(), is_error: true }),
+        env(Event::ToolResult {
+            id: "c1".into(),
+            content: "ok".into(),
+            is_error: true,
+        }),
         json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"tool_result",
                "id":"c1","content":"ok","isError":true}),
     );
@@ -59,7 +76,10 @@ fn event_tool_result() {
 fn event_tools_cancelled() {
     pin(
         env(Event::ToolsCancelled {
-            tools: vec![ToolRef { id: "c1".into(), name: "bash".into() }],
+            tools: vec![ToolRef {
+                id: "c1".into(),
+                name: "bash".into(),
+            }],
             reason: CancelReason::UserCancel,
         }),
         json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"tools_cancelled",
@@ -70,7 +90,9 @@ fn event_tools_cancelled() {
 #[test]
 fn event_status_update() {
     pin(
-        env(Event::StatusUpdate { message: "working".into() }),
+        env(Event::StatusUpdate {
+            message: "working".into(),
+        }),
         json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"status_update","message":"working"}),
     );
 }
@@ -120,7 +142,9 @@ fn event_turn_complete() {
 #[test]
 fn event_error() {
     pin(
-        env(Event::Error { error: "boom".into() }),
+        env(Event::Error {
+            error: "boom".into(),
+        }),
         json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"error","error":"boom"}),
     );
 }
@@ -131,26 +155,43 @@ fn event_without_turn_id_serialises_null() {
         session_id: "s1".into(),
         turn_id: None,
         seq: 1,
-        event: Event::StatusUpdate { message: "x".into() },
+        event: Event::StatusUpdate {
+            message: "x".into(),
+        },
     };
-    pin(e, json!({"sessionId":"s1","turnId":null,"seq":1,"type":"status_update","message":"x"}));
+    pin(
+        e,
+        json!({"sessionId":"s1","turnId":null,"seq":1,"type":"status_update","message":"x"}),
+    );
 }
 
 #[test]
 fn no_snake_case_field_leaks_in_any_event() {
     let events = vec![
-        Event::ToolResult { id: "i".into(), content: "c".into(), is_error: false },
+        Event::ToolResult {
+            id: "i".into(),
+            content: "c".into(),
+            is_error: false,
+        },
         Event::PermissionRequest {
             request_id: "p".into(),
             tool: call(),
             risk: RiskLevel::Low,
             suggested_scope: None,
         },
-        Event::TurnComplete { token_usage: Some(TokenUsage::default()) },
+        Event::TurnComplete {
+            token_usage: Some(TokenUsage::default()),
+        },
     ];
     for e in events {
         let s = serde_json::to_string(&e).unwrap();
-        for bad in ["is_error", "request_id", "suggested_scope", "token_usage", "input_tokens"] {
+        for bad in [
+            "is_error",
+            "request_id",
+            "suggested_scope",
+            "token_usage",
+            "input_tokens",
+        ] {
             assert!(!s.contains(bad), "{bad} leaked in {s}");
         }
     }
@@ -169,7 +210,11 @@ fn initialize() {
         json!({"protocolVersion":1,"client":"headless","capabilities":["permission.prompt"]}),
     );
     // the result type only derives (De)Serialize without PartialEq
-    let r = InitializeResult { protocol_version: 1, core_version: "0.1".into(), tools: vec!["bash".into()] };
+    let r = InitializeResult {
+        protocol_version: 1,
+        core_version: "0.1".into(),
+        tools: vec!["bash".into()],
+    };
     assert_eq!(
         serde_json::to_value(&r).unwrap(),
         json!({"protocolVersion":1,"coreVersion":"0.1","tools":["bash"]})
@@ -195,19 +240,32 @@ fn summary_json() -> Value {
 fn sessions() {
     pin(summary(), summary_json());
     pin(
-        SessionCreateResult { session_id: "s1".into(), session: summary() },
+        SessionCreateResult {
+            session_id: "s1".into(),
+            session: summary(),
+        },
         json!({"sessionId":"s1","session":summary_json()}),
     );
     pin(
-        SessionResumeResult { session_id: "s1".into(), session: summary(), message_count: 4, last_seq: 9 },
+        SessionResumeResult {
+            session_id: "s1".into(),
+            session: summary(),
+            message_count: 4,
+            last_seq: 9,
+        },
         json!({"sessionId":"s1","session":summary_json(),"messageCount":4,"lastSeq":9}),
     );
     pin(
-        SessionListResult { sessions: vec![summary()] },
+        SessionListResult {
+            sessions: vec![summary()],
+        },
         json!({"sessions":[summary_json()]}),
     );
     pin(
-        SessionRef { session_id: "s1".into() }.session_id,
+        SessionRef {
+            session_id: "s1".into(),
+        }
+        .session_id,
         json!("s1"),
     );
 }
@@ -230,14 +288,24 @@ fn turn_messages() {
                "permissionMode":"allow-read-only","acceptCommands":["cargo test"]})
     );
     assert_eq!(
-        serde_json::to_value(TurnSendResult { turn_id: "t1".into() }).unwrap(),
+        serde_json::to_value(TurnSendResult {
+            turn_id: "t1".into()
+        })
+        .unwrap(),
         json!({"turnId":"t1"})
     );
     assert_eq!(
-        serde_json::to_value(TurnCancelParams { session_id: "s1".into(), turn_id: None }).unwrap(),
+        serde_json::to_value(TurnCancelParams {
+            session_id: "s1".into(),
+            turn_id: None
+        })
+        .unwrap(),
         json!({"sessionId":"s1","turnId":null})
     );
-    pin(TurnCancelResult { cancelled: true }, json!({"cancelled":true}));
+    pin(
+        TurnCancelResult { cancelled: true },
+        json!({"cancelled":true}),
+    );
 }
 
 #[test]
@@ -263,18 +331,28 @@ fn turn_overrides_roundtrip_and_stay_off_the_wire_when_unset() {
     assert_eq!(back, p);
 
     // allowedTools: absent and [] are different
-    let none: TurnSendParams =
-        serde_json::from_value(json!({"sessionId":"s","text":"x"})).unwrap();
+    let none: TurnSendParams = serde_json::from_value(json!({"sessionId":"s","text":"x"})).unwrap();
     assert_eq!(none.overrides.allowed_tools, None);
     let v = serde_json::to_value(&none).unwrap();
     for k in [
-        "systemPrompt", "allowedTools", "maxToolRounds", "requireDeliveryReport",
-        "acceptanceCommands", "provider", "maxRepairTurns",
+        "systemPrompt",
+        "allowedTools",
+        "maxToolRounds",
+        "requireDeliveryReport",
+        "acceptanceCommands",
+        "provider",
+        "maxRepairTurns",
     ] {
         assert!(v.get(k).is_none(), "{k} must be omitted when unset");
     }
-    let empty = TurnOverrides { allowed_tools: Some(vec![]), ..Default::default() };
-    assert_eq!(serde_json::to_value(&empty).unwrap(), json!({"allowedTools":[]}));
+    let empty = TurnOverrides {
+        allowed_tools: Some(vec![]),
+        ..Default::default()
+    };
+    assert_eq!(
+        serde_json::to_value(&empty).unwrap(),
+        json!({"allowedTools":[]})
+    );
 
     // run.start shares the overrides
     let r: RunStartParams = serde_json::from_value(json!({
@@ -282,7 +360,10 @@ fn turn_overrides_roundtrip_and_stay_off_the_wire_when_unset() {
     }))
     .unwrap();
     assert_eq!(r.max_repair_turns, Some(1));
-    assert_eq!(r.overrides.allowed_tools, Some(vec!["read_file".to_string()]));
+    assert_eq!(
+        r.overrides.allowed_tools,
+        Some(vec!["read_file".to_string()])
+    );
 }
 
 #[test]
@@ -296,7 +377,10 @@ fn permission_modes_and_decisions() {
         pin(m, json!(s));
     }
     pin(
-        PermissionRespondParams { request_id: "p1".into(), decision: PermissionDecision::AllowSession },
+        PermissionRespondParams {
+            request_id: "p1".into(),
+            decision: PermissionDecision::AllowSession,
+        },
         json!({"requestId":"p1","decision":"allow_session"}),
     );
 }
@@ -304,7 +388,10 @@ fn permission_modes_and_decisions() {
 #[test]
 fn events_replay_and_lagged() {
     pin(
-        EventsReplayParams { session_id: "s1".into(), after_seq: 5 },
+        EventsReplayParams {
+            session_id: "s1".into(),
+            after_seq: 5,
+        },
         json!({"sessionId":"s1","afterSeq":5}),
     );
     // afterSeq is optional
@@ -312,7 +399,9 @@ fn events_replay_and_lagged() {
     assert_eq!(p.after_seq, 0);
     pin(
         EventsReplayResult {
-            events: vec![env(Event::StatusUpdate { message: "x".into() })],
+            events: vec![env(Event::StatusUpdate {
+                message: "x".into(),
+            })],
             truncated: false,
         },
         json!({"events":[{"sessionId":"s1","turnId":"t1","seq":3,"type":"status_update","message":"x"}],
@@ -325,13 +414,24 @@ fn events_replay_and_lagged() {
 
 #[test]
 fn config_messages() {
-    pin(ConfigGetParams { key: "provider".into() }, json!({"key":"provider"}));
     pin(
-        ConfigGetResult { key: "provider".into(), value: Value::Null },
+        ConfigGetParams {
+            key: "provider".into(),
+        },
+        json!({"key":"provider"}),
+    );
+    pin(
+        ConfigGetResult {
+            key: "provider".into(),
+            value: Value::Null,
+        },
         json!({"key":"provider","value":null}),
     );
     pin(
-        ConfigSetParams { key: "k".into(), value: json!(1) },
+        ConfigSetParams {
+            key: "k".into(),
+            value: json!(1),
+        },
         json!({"key":"k","value":1}),
     );
     pin(ConfigSetResult { key: "k".into() }, json!({"key":"k"}));
@@ -359,7 +459,10 @@ fn provider_config_never_debug_prints_key() {
     assert!(!format!("{p:?}").contains("sk-secret"));
     assert!(!format!("{:#?}", p).contains("sk-secret"));
     assert_eq!(p.redacted().api_key.as_deref(), Some(REDACTED));
-    let s = ConfigSetParams { key: "provider".into(), value: json!({"apiKey":"sk-secret"}) };
+    let s = ConfigSetParams {
+        key: "provider".into(),
+        value: json!({"apiKey":"sk-secret"}),
+    };
     assert!(!format!("{s:?}").contains("sk-secret"));
 }
 
@@ -409,7 +512,11 @@ fn jsonrpc_envelopes() {
         jsonrpc: "2.0".into(),
         id: RequestId::Num(1),
         result: None,
-        error: Some(RpcError { code: error_code::METHOD_NOT_FOUND, message: "m".into(), data: None }),
+        error: Some(RpcError {
+            code: error_code::METHOD_NOT_FOUND,
+            message: "m".into(),
+            data: None,
+        }),
     };
     assert_eq!(
         serde_json::to_value(&r).unwrap(),
@@ -432,14 +539,21 @@ fn capability_messages() {
                "sessionId":"s1","turnId":"t1","requestId":"cap-1"}),
     );
     pin(
-        CapabilityInvokeResult { content: "navigated".into(), is_error: false },
+        CapabilityInvokeResult {
+            content: "navigated".into(),
+            is_error: false,
+        },
         json!({"content":"navigated","isError":false}),
     );
     // `isError` defaults to false when a client omits it.
     let r: CapabilityInvokeResult = serde_json::from_value(json!({"content":"x"})).unwrap();
     assert!(!r.is_error);
     pin(
-        CapabilityCancelParams { request_id: "cap-1".into(), session_id: "s1".into(), turn_id: "t1".into() },
+        CapabilityCancelParams {
+            request_id: "cap-1".into(),
+            session_id: "s1".into(),
+            turn_id: "t1".into(),
+        },
         json!({"requestId":"cap-1","sessionId":"s1","turnId":"t1"}),
     );
     assert_eq!(method::CAPABILITY_INVOKE, "capability.invoke");
@@ -455,12 +569,25 @@ fn path_rewrites_and_tool_gate_messages() {
     }))
     .unwrap();
     assert_eq!(o.path_rewrites.len(), 2);
-    assert_eq!(o.path_rewrites[0].except, vec!["/iter".to_string(), "/exp/runs".to_string()]);
+    assert_eq!(
+        o.path_rewrites[0].except,
+        vec!["/iter".to_string(), "/exp/runs".to_string()]
+    );
     assert!(o.path_rewrites[1].except.is_empty());
     assert_eq!(o.tool_gate, Some(true));
     // Unset: both stay off the wire (older cores keep working).
-    assert_eq!(serde_json::to_value(TurnOverrides::default()).unwrap(), json!({}));
-    pin(PathRewrite { from: "/a".into(), to: "/b".into(), except: vec![] }, json!({"from":"/a","to":"/b"}));
+    assert_eq!(
+        serde_json::to_value(TurnOverrides::default()).unwrap(),
+        json!({})
+    );
+    pin(
+        PathRewrite {
+            from: "/a".into(),
+            to: "/b".into(),
+            except: vec![],
+        },
+        json!({"from":"/a","to":"/b"}),
+    );
     pin(
         ToolGateParams {
             session_id: "s1".into(),
@@ -472,12 +599,24 @@ fn path_rewrites_and_tool_gate_messages() {
         },
         json!({"sessionId":"s1","turnId":"t1","toolCallId":"c1","tool":"write_file","arguments":{"path":"/b/x"},"requestId":"gate-1"}),
     );
-    pin(ToolGateResult { allow: true, ..Default::default() }, json!({"allow":true}));
     pin(
-        ToolGateResult { allow: false, reason: Some("r".into()), cause: Some("c".into()), arguments: None },
+        ToolGateResult {
+            allow: true,
+            ..Default::default()
+        },
+        json!({"allow":true}),
+    );
+    pin(
+        ToolGateResult {
+            allow: false,
+            reason: Some("r".into()),
+            cause: Some("c".into()),
+            arguments: None,
+        },
         json!({"allow":false,"reason":"r","cause":"c"}),
     );
-    let r: ToolGateResult = serde_json::from_value(json!({"allow":true,"arguments":{"k":1}})).unwrap();
+    let r: ToolGateResult =
+        serde_json::from_value(json!({"allow":true,"arguments":{"k":1}})).unwrap();
     assert_eq!(r.arguments, Some(json!({"k":1})));
     assert_eq!(method::TOOL_GATE, "tool.gate");
     assert_eq!(capability::TOOL_GATE, "tool_gate");
@@ -504,7 +643,11 @@ fn event_agent_started() {
 #[test]
 fn event_compaction() {
     pin(
-        env(Event::Compaction { before_tokens: 9000, after_tokens: 2500, summarized_messages: 14 }),
+        env(Event::Compaction {
+            before_tokens: 9000,
+            after_tokens: 2500,
+            summarized_messages: 14,
+        }),
         json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"compaction",
                "beforeTokens":9000,"afterTokens":2500,"summarizedMessages":14}),
     );
@@ -530,7 +673,11 @@ fn event_agent_finished() {
             agent_id: "a1".into(),
             status: AgentStatus::Done,
             summary: "3 entry points".into(),
-            usage: Some(TokenUsage { input_tokens: 10, output_tokens: 5, model: Some("m".into()) }),
+            usage: Some(TokenUsage {
+                input_tokens: 10,
+                output_tokens: 5,
+                model: Some("m".into()),
+            }),
             cost_usd: Some(0.0012),
             elapsed_ms: 4200,
         }),
@@ -606,11 +753,17 @@ fn agent_summary_roundtrip() {
 fn session_compact_messages() {
     assert_eq!(method::SESSION_COMPACT, "session.compact");
     pin(
-        SessionCompactParams { session_id: "s1".into(), instructions: None },
+        SessionCompactParams {
+            session_id: "s1".into(),
+            instructions: None,
+        },
         json!({"sessionId":"s1"}),
     );
     pin(
-        SessionCompactParams { session_id: "s1".into(), instructions: Some("keep API notes".into()) },
+        SessionCompactParams {
+            session_id: "s1".into(),
+            instructions: Some("keep API notes".into()),
+        },
         json!({"sessionId":"s1","instructions":"keep API notes"}),
     );
     pin(
@@ -642,17 +795,26 @@ fn orchestrator_config_validation_and_config_key() {
     assert_eq!(CONFIG_KEY_ORCHESTRATOR, "orchestrator");
     assert!(OrchestratorConfig::default().validate().is_ok());
     let check = |f: fn(&mut OrchestratorConfig)| {
-        let mut c = OrchestratorConfig { enabled: true, ..Default::default() };
+        let mut c = OrchestratorConfig {
+            enabled: true,
+            ..Default::default()
+        };
         f(&mut c);
         c.validate()
     };
     assert!(check(|c| c.max_concurrent = 1).is_ok());
     assert!(check(|c| c.max_concurrent = 16).is_ok());
-    assert!(check(|c| c.max_concurrent = 0).unwrap_err().contains("maxConcurrent"));
+    assert!(check(|c| c.max_concurrent = 0)
+        .unwrap_err()
+        .contains("maxConcurrent"));
     assert!(check(|c| c.max_concurrent = 17).is_err());
-    assert!(check(|c| c.worker_max_tool_rounds = 0).unwrap_err().contains("workerMaxToolRounds"));
+    assert!(check(|c| c.worker_max_tool_rounds = 0)
+        .unwrap_err()
+        .contains("workerMaxToolRounds"));
     assert!(check(|c| c.worker_max_tool_rounds = 201).is_err());
-    assert!(check(|c| c.worker_timeout_secs = 0).unwrap_err().contains("workerTimeoutSecs"));
+    assert!(check(|c| c.worker_timeout_secs = 0)
+        .unwrap_err()
+        .contains("workerTimeoutSecs"));
     assert!(check(|c| {
         c.worker_models.insert("explore".into(), "m".into());
     })

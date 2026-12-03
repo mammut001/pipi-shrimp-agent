@@ -59,11 +59,16 @@ pub fn prepare_env() -> PathBuf {
 pub async fn run_demo() -> anyhow::Result<()> {
     let store = MemorySecretStore::default();
     store.set(&account_for("openai"), "sk-demo-not-a-real-key")?;
-    let speed = std::env::var("PIPISHRIMP_DEMO_SPEED").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0);
+    let speed = std::env::var("PIPISHRIMP_DEMO_SPEED")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(1.0);
     let r = crate::tui::run_tui(&DemoLauncher { speed }, Arc::new(store)).await;
     // Remove the throw-away config dir (history, log, settings) again.
     if let Some(d) = std::env::var_os("PIPISHRIMP_CONFIG_DIR").map(PathBuf::from) {
-        if d.file_name().is_some_and(|n| n.to_string_lossy().starts_with("pipishrimp-demo-")) {
+        if d.file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("pipishrimp-demo-"))
+        {
             let _ = std::fs::remove_dir_all(d);
         }
     }
@@ -104,7 +109,9 @@ async fn serve(io: DuplexStream, speed: f64) {
     let runs = Arc::new(AtomicU64::new(0));
     let mut lines = BufReader::new(r).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        let Ok(req) = serde_json::from_str::<Value>(&line) else { continue };
+        let Ok(req) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
         let id = req["id"].clone();
         let params = req["params"].clone();
         let result = match req["method"].as_str().unwrap_or("") {
@@ -117,14 +124,18 @@ async fn serve(io: DuplexStream, speed: f64) {
                 if let Some(t) = started {
                     let c = ctx.clone();
                     tokio::spawn(async move {
-                        emit(&c, &c.orch_session.clone(), Event::AgentFinished {
-                            agent_id: agent,
-                            status: AgentStatus::Cancelled,
-                            summary: "cancelled by the user".into(),
-                            usage: None,
-                            cost_usd: None,
-                            elapsed_ms: t.elapsed().as_millis() as u64,
-                        })
+                        emit(
+                            &c,
+                            &c.orch_session.clone(),
+                            Event::AgentFinished {
+                                agent_id: agent,
+                                status: AgentStatus::Cancelled,
+                                summary: "cancelled by the user".into(),
+                                usage: None,
+                                cost_usd: None,
+                                elapsed_ms: t.elapsed().as_millis() as u64,
+                            },
+                        )
                         .await;
                     });
                     json!({"cancelled": true})
@@ -152,11 +163,21 @@ struct Step {
 }
 
 fn st(delay: u64, kind: K, line: &'static str) -> Step {
-    Step { delay, activity: Some((kind, line)), tool: None, text: None }
+    Step {
+        delay,
+        activity: Some((kind, line)),
+        tool: None,
+        text: None,
+    }
 }
 
 fn tool(delay: u64, name: &'static str, args: &'static str, result: &'static str) -> Step {
-    Step { delay, activity: Some((K::Tool, "")), tool: Some((name, args, result)), text: None }
+    Step {
+        delay,
+        activity: Some((K::Tool, "")),
+        tool: Some((name, args, result)),
+        text: None,
+    }
 }
 
 struct Plan {
@@ -233,25 +254,70 @@ async fn run_worker(c: Arc<Ctx>, id: String, session: String, plan: Plan) {
         }
         if let Some((name, args, result)) = s.tool {
             let call_id = format!("{id}-c{i}");
-            emit(&c, &session, Event::ToolCall { tool: ToolCall { id: call_id.clone(), name: name.into(), arguments: args.into() } }).await;
+            emit(
+                &c,
+                &session,
+                Event::ToolCall {
+                    tool: ToolCall {
+                        id: call_id.clone(),
+                        name: name.into(),
+                        arguments: args.into(),
+                    },
+                },
+            )
+            .await;
             pause(&c, 250).await;
-            emit(&c, &session, Event::ToolResult { id: call_id, content: result.into(), is_error: false }).await;
+            emit(
+                &c,
+                &session,
+                Event::ToolResult {
+                    id: call_id,
+                    content: result.into(),
+                    is_error: false,
+                },
+            )
+            .await;
             let shown = crate::tui::tools::summarize_tool(name, args);
-            emit(&c, &c.orch_session.clone(), Event::AgentActivity { agent_id: id.clone(), kind: K::Tool, summary: shown }).await;
+            emit(
+                &c,
+                &c.orch_session.clone(),
+                Event::AgentActivity {
+                    agent_id: id.clone(),
+                    kind: K::Tool,
+                    summary: shown,
+                },
+            )
+            .await;
             continue;
         }
         if let Some(t) = s.text {
             emit(&c, &session, Event::TextDelta { content: t.into() }).await;
         }
         if let Some((kind, line)) = s.activity {
-            emit(&c, &c.orch_session.clone(), Event::AgentActivity { agent_id: id.clone(), kind, summary: line.into() }).await;
+            emit(
+                &c,
+                &c.orch_session.clone(),
+                Event::AgentActivity {
+                    agent_id: id.clone(),
+                    kind,
+                    summary: line.into(),
+                },
+            )
+            .await;
         }
     }
     pause(&c, 600).await;
     if c.running.lock().unwrap().remove(&id).is_none() {
         return;
     }
-    emit(&c, &session, Event::TextDelta { content: plan.summary.into() }).await;
+    emit(
+        &c,
+        &session,
+        Event::TextDelta {
+            content: plan.summary.into(),
+        },
+    )
+    .await;
     emit(
         &c,
         &c.orch_session.clone(),
@@ -259,7 +325,11 @@ async fn run_worker(c: Arc<Ctx>, id: String, session: String, plan: Plan) {
             agent_id: id,
             status: plan.status,
             summary: plan.summary.into(),
-            usage: Some(TokenUsage { input_tokens: plan.usage.0, output_tokens: plan.usage.1, model: Some(plan.model.into()) }),
+            usage: Some(TokenUsage {
+                input_tokens: plan.usage.0,
+                output_tokens: plan.usage.1,
+                model: Some(plan.model.into()),
+            }),
             cost_usd: Some(plan.cost),
             elapsed_ms: t0.elapsed().as_millis() as u64,
         },
@@ -275,7 +345,14 @@ async fn scenario(c: Arc<Ctx>, base: u64) {
         "- **code** the `--version` flag\n",
         "- **review** by running the test suite\n\n",
     ] {
-        emit(&c, &orch, Event::TextDelta { content: chunk.into() }).await;
+        emit(
+            &c,
+            &orch,
+            Event::TextDelta {
+                content: chunk.into(),
+            },
+        )
+        .await;
         pause(&c, 350).await;
     }
     let mut handles = Vec::new();
@@ -299,11 +376,38 @@ async fn scenario(c: Arc<Ctx>, base: u64) {
         handles.push(tokio::spawn(run_worker(c.clone(), id, session, plan)));
         pause(&c, 450).await;
     }
-    emit(&c, &orch, Event::TextDelta { content: "Workers are running; I will pick up their summaries as they land.\n".into() }).await;
-    emit(&c, &orch, Event::CostUpdate { orchestrator_usd: 0.0121, workers_usd: 0.0, saved_estimate_usd: None }).await;
+    emit(
+        &c,
+        &orch,
+        Event::TextDelta {
+            content: "Workers are running; I will pick up their summaries as they land.\n".into(),
+        },
+    )
+    .await;
+    emit(
+        &c,
+        &orch,
+        Event::CostUpdate {
+            orchestrator_usd: 0.0121,
+            workers_usd: 0.0,
+            saved_estimate_usd: None,
+        },
+    )
+    .await;
     // The orchestrator's turn ends here: the user may keep talking while the workers run.
-    let first_turn = TokenUsage { input_tokens: 3_100, output_tokens: 380, model: Some("claude-opus-5-5".into()) };
-    emit(&c, &orch, Event::TurnComplete { token_usage: Some(first_turn) }).await;
+    let first_turn = TokenUsage {
+        input_tokens: 3_100,
+        output_tokens: 380,
+        model: Some("claude-opus-5-5".into()),
+    };
+    emit(
+        &c,
+        &orch,
+        Event::TurnComplete {
+            token_usage: Some(first_turn),
+        },
+    )
+    .await;
     let mut done_cost = 0.0;
     for h in handles {
         let _ = h.await;
@@ -311,7 +415,11 @@ async fn scenario(c: Arc<Ctx>, base: u64) {
         emit(
             &c,
             &orch,
-            Event::CostUpdate { orchestrator_usd: 0.0121 + done_cost * 0.1, workers_usd: done_cost * 0.4, saved_estimate_usd: Some(done_cost * 1.3) },
+            Event::CostUpdate {
+                orchestrator_usd: 0.0121 + done_cost * 0.1,
+                workers_usd: done_cost * 0.4,
+                saved_estimate_usd: Some(done_cost * 1.3),
+            },
         )
         .await;
     }
@@ -322,14 +430,36 @@ async fn scenario(c: Arc<Ctx>, base: u64) {
         "- **review**: **2 tests failed** (`expired_token`, `login_rate_limit`).\n\n",
         "Next I would fix the two failing tests.\n",
     ] {
-        emit(&c, &orch, Event::TextDelta { content: chunk.into() }).await;
+        emit(
+            &c,
+            &orch,
+            Event::TextDelta {
+                content: chunk.into(),
+            },
+        )
+        .await;
         pause(&c, 300).await;
     }
-    emit(&c, &orch, Event::CostUpdate { orchestrator_usd: 0.0421, workers_usd: 0.0402, saved_estimate_usd: Some(0.3118) }).await;
     emit(
         &c,
         &orch,
-        Event::TurnComplete { token_usage: Some(TokenUsage { input_tokens: 5_200, output_tokens: 610, model: Some("claude-opus-5-5".into()) }) },
+        Event::CostUpdate {
+            orchestrator_usd: 0.0421,
+            workers_usd: 0.0402,
+            saved_estimate_usd: Some(0.3118),
+        },
+    )
+    .await;
+    emit(
+        &c,
+        &orch,
+        Event::TurnComplete {
+            token_usage: Some(TokenUsage {
+                input_tokens: 5_200,
+                output_tokens: 610,
+                model: Some("claude-opus-5-5".into()),
+            }),
+        },
     )
     .await;
 }
@@ -345,11 +475,24 @@ mod tests {
     async fn scripted_scenario_drives_the_ui_state() {
         let (client, mut events) = Client::connect(DemoLauncher { speed: 0.01 }.launch().unwrap());
         client.initialize(ClientKind::Tui, vec![]).await.unwrap();
-        let sid = client.session_create(Default::default()).await.unwrap().session_id;
-        client.turn_send(turn_params(&sid, "go", None, vec![])).await.unwrap();
-        let mut chat = ChatState { session_id: Some(sid), ..Default::default() };
+        let sid = client
+            .session_create(Default::default())
+            .await
+            .unwrap()
+            .session_id;
+        client
+            .turn_send(turn_params(&sid, "go", None, vec![]))
+            .await
+            .unwrap();
+        let mut chat = ChatState {
+            session_id: Some(sid),
+            ..Default::default()
+        };
         let mut completes = 0;
-        while let Some(env) = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.unwrap() {
+        while let Some(env) = tokio::time::timeout(Duration::from_secs(20), events.recv())
+            .await
+            .unwrap()
+        {
             if matches!(env.event, Event::TurnComplete { .. }) {
                 completes += 1;
             }
@@ -361,8 +504,14 @@ mod tests {
         let a = &chat.agents;
         assert_eq!(a.workers.len(), 3);
         let st: Vec<_> = a.workers.iter().map(|w| w.status).collect();
-        assert_eq!(st, [AgentStatus::Done, AgentStatus::Done, AgentStatus::Failed]);
-        assert!(a.workers.iter().all(|w| w.transcript.line_count() > 0), "worker transcripts filled");
+        assert_eq!(
+            st,
+            [AgentStatus::Done, AgentStatus::Done, AgentStatus::Failed]
+        );
+        assert!(
+            a.workers.iter().all(|w| w.transcript.line_count() > 0),
+            "worker transcripts filled"
+        );
         assert!(a.cost.unwrap().saved_estimate_usd.unwrap() > 0.0);
         assert_eq!(a.running_count(), 0);
     }
@@ -371,19 +520,38 @@ mod tests {
     async fn cancel_ends_a_running_worker_once() {
         let (client, mut events) = Client::connect(DemoLauncher { speed: 1.0 }.launch().unwrap());
         client.initialize(ClientKind::Tui, vec![]).await.unwrap();
-        let sid = client.session_create(Default::default()).await.unwrap().session_id;
-        client.turn_send(turn_params(&sid, "go", None, vec![])).await.unwrap();
+        let sid = client
+            .session_create(Default::default())
+            .await
+            .unwrap()
+            .session_id;
+        client
+            .turn_send(turn_params(&sid, "go", None, vec![]))
+            .await
+            .unwrap();
         loop {
-            let env = tokio::time::timeout(Duration::from_secs(10), events.recv()).await.unwrap().unwrap();
+            let env = tokio::time::timeout(Duration::from_secs(10), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
             if matches!(env.event, Event::AgentStarted { ref agent_id, .. } if agent_id == "a3") {
                 break;
             }
         }
         assert!(client.agent_cancel("a1").await.unwrap());
-        assert!(!client.agent_cancel("a1").await.unwrap(), "second cancel finds nothing running");
+        assert!(
+            !client.agent_cancel("a1").await.unwrap(),
+            "second cancel finds nothing running"
+        );
         loop {
-            let env = tokio::time::timeout(Duration::from_secs(10), events.recv()).await.unwrap().unwrap();
-            if let Event::AgentFinished { agent_id, status, .. } = env.event {
+            let env = tokio::time::timeout(Duration::from_secs(10), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let Event::AgentFinished {
+                agent_id, status, ..
+            } = env.event
+            {
                 assert_eq!((agent_id.as_str(), status), ("a1", AgentStatus::Cancelled));
                 break;
             }

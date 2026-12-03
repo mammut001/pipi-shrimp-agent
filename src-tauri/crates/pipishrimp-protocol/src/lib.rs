@@ -415,14 +415,33 @@ pub struct EventEnvelope {
 
 /// Core -> client event. The `type` tag is snake_case; every field is camelCase.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum Event {
-    TextDelta { content: String },
-    ReasoningDelta { content: String },
-    ToolCall { tool: ToolCall },
-    ToolResult { id: String, content: String, is_error: bool },
-    ToolsCancelled { tools: Vec<ToolRef>, reason: CancelReason },
-    StatusUpdate { message: String },
+    TextDelta {
+        content: String,
+    },
+    ReasoningDelta {
+        content: String,
+    },
+    ToolCall {
+        tool: ToolCall,
+    },
+    ToolResult {
+        id: String,
+        content: String,
+        is_error: bool,
+    },
+    ToolsCancelled {
+        tools: Vec<ToolRef>,
+        reason: CancelReason,
+    },
+    StatusUpdate {
+        message: String,
+    },
     PermissionRequest {
         request_id: String,
         tool: ToolCall,
@@ -438,9 +457,17 @@ pub enum Event {
     /// The session's model context was compacted (older messages replaced by a
     /// summary in model requests; stored history is unchanged). Token counts
     /// are estimates.
-    Compaction { before_tokens: u64, after_tokens: u64, summarized_messages: u64 },
-    TurnComplete { token_usage: Option<TokenUsage> },
-    Error { error: String },
+    Compaction {
+        before_tokens: u64,
+        after_tokens: u64,
+        summarized_messages: u64,
+    },
+    TurnComplete {
+        token_usage: Option<TokenUsage>,
+    },
+    Error {
+        error: String,
+    },
     /// Orchestrator mode: a worker agent was spawned. Its own events (text, tool calls...) flow
     /// under its own session id, given here as `agentSessionId` (NOT `sessionId`, which the event
     /// envelope already uses for the session the event is delivered under).
@@ -596,8 +623,14 @@ impl OrchestratorConfig {
             ));
         }
         let known = ["explore", "code", "review", "general"];
-        if let Some(k) = self.worker_models.keys().find(|k| !known.contains(&k.as_str())) {
-            return Err(format!("workerModels: unknown role '{k}' (expected explore, code, review or general)"));
+        if let Some(k) = self
+            .worker_models
+            .keys()
+            .find(|k| !known.contains(&k.as_str()))
+        {
+            return Err(format!(
+                "workerModels: unknown role '{k}' (expected explore, code, review or general)"
+            ));
         }
         Ok(())
     }
@@ -971,7 +1004,9 @@ mod tests {
             session_id: "s1".into(),
             turn_id: Some("t1".into()),
             seq: 7,
-            event: Event::TextDelta { content: "hi".into() },
+            event: Event::TextDelta {
+                content: "hi".into(),
+            },
         };
         let json = serde_json::to_string(&env).unwrap();
         assert!(json.contains("\"type\":\"text_delta\""));
@@ -985,12 +1020,22 @@ mod tests {
     fn permission_request_roundtrip() {
         let ev = Event::PermissionRequest {
             request_id: "p1".into(),
-            tool: ToolCall { id: "c1".into(), name: "bash".into(), arguments: "{}".into() },
+            tool: ToolCall {
+                id: "c1".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            },
             risk: RiskLevel::High,
             suggested_scope: None,
         };
         let json = serde_json::to_string(&ev).unwrap();
         let back: Event = serde_json::from_str(&json).unwrap();
-        assert!(matches!(back, Event::PermissionRequest { risk: RiskLevel::High, .. }));
+        assert!(matches!(
+            back,
+            Event::PermissionRequest {
+                risk: RiskLevel::High,
+                ..
+            }
+        ));
     }
 }

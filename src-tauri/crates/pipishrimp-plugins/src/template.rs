@@ -42,21 +42,37 @@ mod tests {
 
     #[test]
     fn substitutes() {
-        assert_eq!(expand_template("Review {{args}} in {{workdir}}.", " auth ", "/w"), "Review auth in /w.");
-        assert_eq!(expand_template("a {{args}} b {{args}}", "x", "/w"), "a x b x");
-        assert_eq!(expand_template("{{other}} {{", "x", "/w"), "{{other}} {{\n\nArguments: x");
+        assert_eq!(
+            expand_template("Review {{args}} in {{workdir}}.", " auth ", "/w"),
+            "Review auth in /w."
+        );
+        assert_eq!(
+            expand_template("a {{args}} b {{args}}", "x", "/w"),
+            "a x b x"
+        );
+        assert_eq!(
+            expand_template("{{other}} {{", "x", "/w"),
+            "{{other}} {{\n\nArguments: x"
+        );
     }
 
     #[test]
     fn no_args_placeholder_appends() {
-        assert_eq!(expand_template("Do it.\n", "now", "/w"), "Do it.\n\nArguments: now");
+        assert_eq!(
+            expand_template("Do it.\n", "now", "/w"),
+            "Do it.\n\nArguments: now"
+        );
         assert_eq!(expand_template("Do it.", "", "/w"), "Do it.");
     }
 
     #[test]
     fn args_are_text_only() {
         // args containing placeholders or template syntax are not re-expanded
-        let out = expand_template("Q: {{args}} @ {{workdir}}", "{{workdir}} {{args}} $(rm -rf /)", "/real");
+        let out = expand_template(
+            "Q: {{args}} @ {{workdir}}",
+            "{{workdir}} {{args}} $(rm -rf /)",
+            "/real",
+        );
         assert_eq!(out, "Q: {{workdir}} {{args}} $(rm -rf /) @ /real");
     }
 }

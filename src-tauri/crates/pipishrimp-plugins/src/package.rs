@@ -20,7 +20,10 @@ pub struct PackageScan {
 /// Walk `root` without following symlinks. Symlinks, special files, more than
 /// [`MAX_PACKAGE_FILES`] files or more than [`MAX_PACKAGE_BYTES`] bytes are errors.
 pub fn scan(root: &Path) -> Result<PackageScan> {
-    let mut out = PackageScan { files: vec![], total_bytes: 0 };
+    let mut out = PackageScan {
+        files: vec![],
+        total_bytes: 0,
+    };
     walk(root, "", &mut out)?;
     out.files.sort();
     Ok(out)
@@ -35,7 +38,11 @@ fn walk(dir: &Path, prefix: &str, out: &mut PackageScan) -> Result<()> {
             .to_str()
             .ok_or_else(|| anyhow!("non-UTF-8 file name in package: {:?}", entry.file_name()))?
             .to_string();
-        let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
         let ft = entry.file_type()?;
         if ft.is_symlink() {
             bail!("'{rel}' is a symlink; symlinks are not allowed in packages");
@@ -50,7 +57,10 @@ fn walk(dir: &Path, prefix: &str, out: &mut PackageScan) -> Result<()> {
             }
             out.total_bytes += entry.metadata()?.len();
             if out.total_bytes > MAX_PACKAGE_BYTES {
-                bail!("package is larger than {} MiB", MAX_PACKAGE_BYTES / (1024 * 1024));
+                bail!(
+                    "package is larger than {} MiB",
+                    MAX_PACKAGE_BYTES / (1024 * 1024)
+                );
             }
             out.files.push(rel);
         } else {
@@ -128,7 +138,10 @@ mod tests {
         for i in 0..=MAX_PACKAGE_FILES {
             w(&t.path().join(format!("f{i}")), "x");
         }
-        assert!(scan(t.path()).unwrap_err().to_string().contains("more than 200 files"));
+        assert!(scan(t.path())
+            .unwrap_err()
+            .to_string()
+            .contains("more than 200 files"));
         let t = tempfile::tempdir().unwrap();
         for i in 0..11 {
             w(&t.path().join(format!("big{i}")), &"x".repeat(1024 * 1024));

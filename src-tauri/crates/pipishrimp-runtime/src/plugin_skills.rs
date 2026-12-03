@@ -59,7 +59,10 @@ pub fn build_skills_block(reg: &PluginRegistry) -> Option<String> {
         shown += 1;
     }
     if shown < skills.len() {
-        out.push_str(&format!("\n- ({} more skills not listed)", skills.len() - shown));
+        out.push_str(&format!(
+            "\n- ({} more skills not listed)",
+            skills.len() - shown
+        ));
     }
     out.push_str("\n</available-skills>");
     Some(out)

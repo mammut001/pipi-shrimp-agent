@@ -92,7 +92,11 @@ fn is_win_path(s: &str) -> bool {
 /// Lexical components of an absolute path (`None` for relative paths).
 /// `.` is dropped and `..` pops (never above the root).
 fn components(path: &str, win: bool) -> Option<Vec<String>> {
-    let p: String = if win { path.replace('\\', "/") } else { path.to_string() };
+    let p: String = if win {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    };
     let p = p.trim();
     let drive = win && is_win_path(path) && !path.starts_with("\\\\");
     if !(p.starts_with('/') || drive) {
@@ -110,7 +114,11 @@ fn components(path: &str, win: bool) -> Option<Vec<String>> {
             }
             continue;
         }
-        out.push(if win { seg.to_ascii_lowercase() } else { seg.to_string() });
+        out.push(if win {
+            seg.to_ascii_lowercase()
+        } else {
+            seg.to_string()
+        });
     }
     Some(out)
 }
@@ -131,11 +139,25 @@ impl Rule {
         }
         let except = r.except.iter().filter_map(|e| components(e, win)).collect();
         let to_text = {
-            let t = if win { r.to.replace('\\', "/") } else { r.to.clone() };
+            let t = if win {
+                r.to.replace('\\', "/")
+            } else {
+                r.to.clone()
+            };
             let t = t.trim_end_matches('/').to_string();
-            if t.is_empty() { "/".to_string() } else { t }
+            if t.is_empty() {
+                "/".to_string()
+            } else {
+                t
+            }
         };
-        Some(Self { from, to_text, to, except, win })
+        Some(Self {
+            from,
+            to_text,
+            to,
+            except,
+            win,
+        })
     }
 
     fn exempt(&self, comps: &[String]) -> bool {
@@ -155,7 +177,11 @@ impl Rule {
 
     /// Remainder after the `from` prefix, in the original spelling, with `.`/`..` resolved.
     fn remainder_text(&self, value: &str) -> Vec<String> {
-        let p: String = if self.win { value.replace('\\', "/") } else { value.to_string() };
+        let p: String = if self.win {
+            value.replace('\\', "/")
+        } else {
+            value.to_string()
+        };
         let mut out: Vec<String> = Vec::new();
         for seg in p.trim().split('/') {
             match seg {
@@ -255,11 +281,20 @@ mod tests {
     fn prefix_on_component_boundaries() {
         let r = [rule("/exp", "/iter/code", &[])];
         assert_eq!(rw(json!({"path":"/exp"}), &r), json!({"path":"/iter/code"}));
-        assert_eq!(rw(json!({"path":"/exp/a/b.py"}), &r), json!({"path":"/iter/code/a/b.py"}));
-        assert_eq!(rw(json!({"path":"/exp/"}), &r), json!({"path":"/iter/code"}));
+        assert_eq!(
+            rw(json!({"path":"/exp/a/b.py"}), &r),
+            json!({"path":"/iter/code/a/b.py"})
+        );
+        assert_eq!(
+            rw(json!({"path":"/exp/"}), &r),
+            json!({"path":"/iter/code"})
+        );
         // Not a component match.
         assert_eq!(rw(json!({"path":"/exp2/a"}), &r), json!({"path":"/exp2/a"}));
-        assert_eq!(rw(json!({"path":"/other/exp/a"}), &r), json!({"path":"/other/exp/a"}));
+        assert_eq!(
+            rw(json!({"path":"/other/exp/a"}), &r),
+            json!({"path":"/other/exp/a"})
+        );
         // Relative paths are never touched.
         assert_eq!(rw(json!({"path":"exp/a"}), &r), json!({"path":"exp/a"}));
         assert_eq!(rw(json!({"path":"."}), &r), json!({"path":"."}));
@@ -286,10 +321,22 @@ mod tests {
     #[test]
     fn already_rewritten_and_exceptions_are_left_alone() {
         let r = [rule("/exp", "/iter/code", &["/exp/runs", "/iter"])];
-        assert_eq!(rw(json!({"path":"/iter/code/a"}), &r), json!({"path":"/iter/code/a"}));
-        assert_eq!(rw(json!({"path":"/exp/runs/3/log"}), &r), json!({"path":"/exp/runs/3/log"}));
-        assert_eq!(rw(json!({"path":"/exp/runs"}), &r), json!({"path":"/exp/runs"}));
-        assert_eq!(rw(json!({"path":"/exp/runs2/x"}), &r), json!({"path":"/iter/code/runs2/x"}));
+        assert_eq!(
+            rw(json!({"path":"/iter/code/a"}), &r),
+            json!({"path":"/iter/code/a"})
+        );
+        assert_eq!(
+            rw(json!({"path":"/exp/runs/3/log"}), &r),
+            json!({"path":"/exp/runs/3/log"})
+        );
+        assert_eq!(
+            rw(json!({"path":"/exp/runs"}), &r),
+            json!({"path":"/exp/runs"})
+        );
+        assert_eq!(
+            rw(json!({"path":"/exp/runs2/x"}), &r),
+            json!({"path":"/iter/code/runs2/x"})
+        );
         // Idempotent.
         let once = rw(json!({"path":"/exp/a"}), &r);
         assert_eq!(rw(once.clone(), &r), once);
@@ -299,14 +346,29 @@ mod tests {
     fn dotdot_cannot_smuggle_a_path_into_or_out_of_the_rewrite() {
         let r = [rule("/exp", "/iter/code", &["/exp/runs"])];
         // Leaves /exp lexically: not rewritten (path_security then judges the original).
-        assert_eq!(rw(json!({"path":"/exp/../etc/passwd"}), &r), json!({"path":"/exp/../etc/passwd"}));
+        assert_eq!(
+            rw(json!({"path":"/exp/../etc/passwd"}), &r),
+            json!({"path":"/exp/../etc/passwd"})
+        );
         // Reaches /exp through `..`: rewritten onto the resolved remainder, never keeps `..` above `to`.
-        assert_eq!(rw(json!({"path":"/foo/../exp/a"}), &r), json!({"path":"/iter/code/a"}));
+        assert_eq!(
+            rw(json!({"path":"/foo/../exp/a"}), &r),
+            json!({"path":"/iter/code/a"})
+        );
         // Remainder `..` cannot climb above `to` textually: it is resolved before joining.
-        assert_eq!(rw(json!({"path":"/exp/a/../../../etc/shadow"}), &r), json!({"path":"/exp/a/../../../etc/shadow"}));
-        assert_eq!(rw(json!({"path":"/exp/a/../b"}), &r), json!({"path":"/iter/code/b"}));
+        assert_eq!(
+            rw(json!({"path":"/exp/a/../../../etc/shadow"}), &r),
+            json!({"path":"/exp/a/../../../etc/shadow"})
+        );
+        assert_eq!(
+            rw(json!({"path":"/exp/a/../b"}), &r),
+            json!({"path":"/iter/code/b"})
+        );
         // Hopping through the exception dir does not dodge it.
-        assert_eq!(rw(json!({"path":"/exp/x/../runs/1"}), &r), json!({"path":"/exp/x/../runs/1"}));
+        assert_eq!(
+            rw(json!({"path":"/exp/x/../runs/1"}), &r),
+            json!({"path":"/exp/x/../runs/1"})
+        );
     }
 
     #[test]
@@ -321,14 +383,23 @@ mod tests {
     #[test]
     fn embedded_command_paths() {
         let r = [rule("/exp", "/iter/code", &["/exp/runs"])];
-        let out = rw(json!({"command":"cd /exp && python /exp/train.py --out /exp/runs/3 --x=/exp/y \"/exp/z w\""}), &r);
+        let out = rw(
+            json!({"command":"cd /exp && python /exp/train.py --out /exp/runs/3 --x=/exp/y \"/exp/z w\""}),
+            &r,
+        );
         assert_eq!(
             out["command"],
             "cd /iter/code && python /iter/code/train.py --out /exp/runs/3 --x=/iter/code/y \"/iter/code/z w\""
         );
         // Not a path boundary / not our prefix.
-        let out = rw(json!({"command":"ls /tmp/exp /exp2 /expx/a a/exp /iter/code/exp"}), &r);
-        assert_eq!(out["command"], "ls /tmp/exp /exp2 /expx/a a/exp /iter/code/exp");
+        let out = rw(
+            json!({"command":"ls /tmp/exp /exp2 /expx/a a/exp /iter/code/exp"}),
+            &r,
+        );
+        assert_eq!(
+            out["command"],
+            "ls /tmp/exp /exp2 /expx/a a/exp /iter/code/exp"
+        );
     }
 
     #[test]
@@ -340,8 +411,17 @@ mod tests {
     #[test]
     fn windows_style_paths() {
         let r = [rule("C:\\exp", "C:\\iter\\code", &[])];
-        assert_eq!(rw(json!({"path":"C:\\exp\\a.py"}), &r), json!({"path":"C:/iter/code/a.py"}));
-        assert_eq!(rw(json!({"path":"c:/EXP/a"}), &r), json!({"path":"C:/iter/code/a"}));
-        assert_eq!(rw(json!({"path":"C:\\expo\\a"}), &r), json!({"path":"C:\\expo\\a"}));
+        assert_eq!(
+            rw(json!({"path":"C:\\exp\\a.py"}), &r),
+            json!({"path":"C:/iter/code/a.py"})
+        );
+        assert_eq!(
+            rw(json!({"path":"c:/EXP/a"}), &r),
+            json!({"path":"C:/iter/code/a"})
+        );
+        assert_eq!(
+            rw(json!({"path":"C:\\expo\\a"}), &r),
+            json!({"path":"C:\\expo\\a"})
+        );
     }
 }

@@ -28,8 +28,12 @@ struct Rig {
 fn start(steps: Vec<MockStep>, gate_timeout: Duration) -> Rig {
     let tools = Arc::new(
         MockTools::new()
-            .tool("write_file", false, RiskLevel::Medium, |_| ToolOutput::ok("written"))
-            .tool("read_file", true, RiskLevel::Low, |_| ToolOutput::ok("contents")),
+            .tool("write_file", false, RiskLevel::Medium, |_| {
+                ToolOutput::ok("written")
+            })
+            .tool("read_file", true, RiskLevel::Low, |_| {
+                ToolOutput::ok("contents")
+            }),
     );
     let llm = Arc::new(MockLlm::new(steps));
     let deps = RuntimeDeps {
@@ -38,13 +42,26 @@ fn start(steps: Vec<MockStep>, gate_timeout: Duration) -> Rig {
         store: Arc::new(MemoryStore::new()),
         permissions: Arc::new(PolicyGate),
     };
-    let config = RuntimeConfig { tool_gate_timeout: gate_timeout, ..Default::default() };
+    let config = RuntimeConfig {
+        tool_gate_timeout: gate_timeout,
+        ..Default::default()
+    };
     let (client_io, server_io) = duplex(64 * 1024);
     let (sr, sw) = tokio::io::split(server_io);
-    let server = tokio::spawn(serve_with_runtime(sr, sw, SessionRuntime::new(deps, config)));
+    let server = tokio::spawn(serve_with_runtime(
+        sr,
+        sw,
+        SessionRuntime::new(deps, config),
+    ));
     let (cr, cw) = tokio::io::split(client_io);
     Rig {
-        c: Client { w: cw, r: BufReader::new(cr).lines(), next_id: 1, stash: vec![], server },
+        c: Client {
+            w: cw,
+            r: BufReader::new(cr).lines(),
+            next_id: 1,
+            stash: vec![],
+            server,
+        },
         tools,
         llm,
     }
@@ -67,7 +84,8 @@ impl Client {
     async fn call_raw(&mut self, method: &str, params: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
-        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).await;
+        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await;
         loop {
             let m = self.read().await;
             if m.get("id") == Some(&json!(id)) && m.get("method").is_none() {
@@ -82,10 +100,17 @@ impl Client {
         m["result"].clone()
     }
     async fn init(&mut self, caps: &[&str]) {
-        self.call("initialize", json!({"protocolVersion":1,"client":"desktop","capabilities":caps})).await;
+        self.call(
+            "initialize",
+            json!({"protocolVersion":1,"client":"desktop","capabilities":caps}),
+        )
+        .await;
     }
     async fn session(&mut self) -> String {
-        self.call("session.create", json!({})).await["sessionId"].as_str().unwrap().to_string()
+        self.call("session.create", json!({})).await["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string()
     }
     async fn turn(&mut self, sid: &str, extra: Value) {
         let mut p = json!({"sessionId":sid,"text":"go","permissionMode":"allow-all"});
@@ -107,18 +132,25 @@ impl Client {
         }
     }
     async fn core_request(&mut self, method: &'static str) -> Value {
-        self.next_where(move |m| m["method"] == method && m.get("id").is_some()).await
+        self.next_where(move |m| m["method"] == method && m.get("id").is_some())
+            .await
     }
     async fn event(&mut self, ty: &'static str) -> Value {
-        self.next_where(move |m| m["method"] == "event" && m["params"]["type"] == ty).await["params"].clone()
+        self.next_where(move |m| m["method"] == "event" && m["params"]["type"] == ty)
+            .await["params"]
+            .clone()
     }
     async fn respond(&mut self, req: &Value, result: Value) {
-        self.send(json!({"jsonrpc":"2.0","id":req["id"],"result":result})).await;
+        self.send(json!({"jsonrpc":"2.0","id":req["id"],"result":result}))
+            .await;
     }
 }
 
 fn write_steps(args: &str) -> Vec<MockStep> {
-    vec![MockStep::tool("c1", "write_file", args), MockStep::text("done")]
+    vec![
+        MockStep::tool("c1", "write_file", args),
+        MockStep::text("done"),
+    ]
 }
 
 fn gated() -> Value {
@@ -127,7 +159,10 @@ fn gated() -> Value {
 
 #[tokio::test]
 async fn allow_roundtrip_carries_ids_and_arguments_then_executes() {
-    let mut rig = start(write_steps(r#"{"path":"/p/a.txt","content":"x"}"#), Duration::from_secs(5));
+    let mut rig = start(
+        write_steps(r#"{"path":"/p/a.txt","content":"x"}"#),
+        Duration::from_secs(5),
+    );
     let c = &mut rig.c;
     c.init(&["tool_gate"]).await;
     let sid = c.session().await;
@@ -150,7 +185,10 @@ async fn allow_roundtrip_carries_ids_and_arguments_then_executes() {
 
 #[tokio::test]
 async fn deny_is_a_model_visible_tool_disabled_result_and_never_executes() {
-    let mut rig = start(write_steps(r#"{"path":"/p/a.txt"}"#), Duration::from_secs(5));
+    let mut rig = start(
+        write_steps(r#"{"path":"/p/a.txt"}"#),
+        Duration::from_secs(5),
+    );
     let c = &mut rig.c;
     c.init(&["tool_gate"]).await;
     let sid = c.session().await;
@@ -170,9 +208,17 @@ async fn deny_is_a_model_visible_tool_disabled_result_and_never_executes() {
     // The model sees the same text on its next request.
     let reqs = rig.llm.requests();
     let last = reqs.last().unwrap();
-    let tool_msg = last.messages.iter().find(|m| m.tool_call_id.is_some()).unwrap();
+    let tool_msg = last
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.is_some())
+        .unwrap();
     assert!(tool_msg.is_error);
-    assert!(tool_msg.content.contains("tool_disabled"), "{}", tool_msg.content);
+    assert!(
+        tool_msg.content.contains("tool_disabled"),
+        "{}",
+        tool_msg.content
+    );
 }
 
 #[tokio::test]
@@ -198,7 +244,8 @@ async fn gate_may_replace_arguments_on_allow() {
     let sid = c.session().await;
     c.turn(&sid, gated()).await;
     let req = c.core_request("tool.gate").await;
-    c.respond(&req, json!({"allow":true,"arguments":{"path":"/replaced"}})).await;
+    c.respond(&req, json!({"allow":true,"arguments":{"path":"/replaced"}}))
+        .await;
     c.event("tool_result").await;
     c.event("turn_complete").await;
     assert_eq!(rig.tools.executed()[0].arguments, r#"{"path":"/replaced"}"#);
@@ -227,7 +274,10 @@ async fn fail_closed_on_timeout_and_cancel_the_request() {
     let r = c.event("tool_result").await;
     assert_eq!(r["isError"], true);
     let content = r["content"].as_str().unwrap();
-    assert!(content.contains("tool_disabled") && content.contains("did not answer"), "{content}");
+    assert!(
+        content.contains("tool_disabled") && content.contains("did not answer"),
+        "{content}"
+    );
     let cancel = c.next_where(|m| m["method"] == "capability.cancel").await;
     assert_eq!(cancel["params"]["requestId"], req["id"]);
     c.event("turn_complete").await;
@@ -240,8 +290,14 @@ async fn fail_closed_on_timeout_and_cancel_the_request() {
 #[tokio::test]
 async fn fail_closed_on_rpc_error_and_malformed_result() {
     for (answer, needle) in [
-        (json!({"jsonrpc":"2.0","error":{"code":-32603,"message":"boom"}}), "boom"),
-        (json!({"jsonrpc":"2.0","result":{"allowed":true}}), "invalid result"),
+        (
+            json!({"jsonrpc":"2.0","error":{"code":-32603,"message":"boom"}}),
+            "boom",
+        ),
+        (
+            json!({"jsonrpc":"2.0","result":{"allowed":true}}),
+            "invalid result",
+        ),
         (json!({"jsonrpc":"2.0","result":"yes"}), "invalid result"),
         (json!({"jsonrpc":"2.0","result":null}), "invalid result"),
     ] {
@@ -257,7 +313,10 @@ async fn fail_closed_on_rpc_error_and_malformed_result() {
         let r = c.event("tool_result").await;
         assert_eq!(r["isError"], true, "{answer}");
         let content = r["content"].as_str().unwrap();
-        assert!(content.contains("tool_disabled") && content.contains(needle), "{answer}: {content}");
+        assert!(
+            content.contains("tool_disabled") && content.contains(needle),
+            "{answer}: {content}"
+        );
         c.event("turn_complete").await;
         assert!(rig.tools.executed().is_empty(), "{answer}");
     }
@@ -270,17 +329,27 @@ async fn turn_requiring_a_gate_is_refused_when_the_client_never_advertised_it() 
     c.init(&["permission.prompt"]).await;
     let sid = c.session().await;
     let r = c
-        .call_raw("turn.send", json!({"sessionId":sid,"text":"go","toolGate":true}))
+        .call_raw(
+            "turn.send",
+            json!({"sessionId":sid,"text":"go","toolGate":true}),
+        )
         .await;
     assert_eq!(r["error"]["code"], -32602, "{r}");
-    assert!(r["error"]["message"].as_str().unwrap().contains("tool_gate"));
+    assert!(r["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("tool_gate"));
     assert!(rig.tools.executed().is_empty());
 }
 
 #[tokio::test]
 async fn runtime_without_any_client_denies_gated_calls() {
     // Embedded use: toolGate set but nobody attached. Fail closed per call.
-    let tools = Arc::new(MockTools::new().tool("write_file", false, RiskLevel::Medium, |_| ToolOutput::ok("written")));
+    let tools = Arc::new(
+        MockTools::new().tool("write_file", false, RiskLevel::Medium, |_| {
+            ToolOutput::ok("written")
+        }),
+    );
     let rt = SessionRuntime::new(
         RuntimeDeps {
             llm: Arc::new(MockLlm::new(write_steps("{}"))),
@@ -306,14 +375,19 @@ async fn runtime_without_any_client_denies_gated_calls() {
     let mut result = None;
     while let Ok(env) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
         match env.unwrap().event {
-            pipishrimp_protocol::Event::ToolResult { content, is_error, .. } => result = Some((content, is_error)),
+            pipishrimp_protocol::Event::ToolResult {
+                content, is_error, ..
+            } => result = Some((content, is_error)),
             pipishrimp_protocol::Event::TurnComplete { .. } => break,
             _ => {}
         }
     }
     let (content, is_error) = result.expect("tool result");
     assert!(is_error);
-    assert!(content.contains("tool_disabled") && content.contains("unavailable"), "{content}");
+    assert!(
+        content.contains("tool_disabled") && content.contains("unavailable"),
+        "{content}"
+    );
     assert!(tools.executed().is_empty());
 }
 
@@ -324,10 +398,18 @@ async fn disconnect_mid_gate_ends_the_server_without_executing() {
     let sid = rig.c.session().await;
     rig.c.turn(&sid, gated()).await;
     rig.c.core_request("tool.gate").await;
-    let Rig { c: Client { w, r, server, .. }, tools, .. } = rig;
+    let Rig {
+        c: Client { w, r, server, .. },
+        tools,
+        ..
+    } = rig;
     drop(w);
     drop(r);
-    tokio::time::timeout(Duration::from_secs(10), server).await.expect("server hangs").unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("server hangs")
+        .unwrap()
+        .unwrap();
     assert!(tools.executed().is_empty());
 }
 
@@ -366,7 +448,10 @@ async fn rewrite_applies_before_gate_and_execution_and_history_keeps_the_origina
     .await;
     // Observers see the call as it will run.
     let tc = c.event("tool_call").await;
-    assert_eq!(serde_json::from_str::<Value>(tc["tool"]["arguments"].as_str().unwrap()).unwrap()["path"], "/iter/code/a.py");
+    assert_eq!(
+        serde_json::from_str::<Value>(tc["tool"]["arguments"].as_str().unwrap()).unwrap()["path"],
+        "/iter/code/a.py"
+    );
     // The gate sees the rewritten path (as the legacy gate did).
     let req = c.core_request("tool.gate").await;
     assert_eq!(req["params"]["arguments"]["path"], "/iter/code/a.py");
@@ -377,7 +462,13 @@ async fn rewrite_applies_before_gate_and_execution_and_history_keeps_the_origina
     assert_eq!(args, json!({"path":"/iter/code/a.py","content":"x"}));
     // The stored/model-visible history still holds what the model wrote.
     let reqs = rig.llm.requests();
-    let assistant = reqs.last().unwrap().messages.iter().find(|m| !m.tool_calls.is_empty()).unwrap();
+    let assistant = reqs
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .find(|m| !m.tool_calls.is_empty())
+        .unwrap();
     assert!(assistant.tool_calls[0].arguments.contains("/exp/a.py"));
 }
 
@@ -399,7 +490,11 @@ async fn rewrite_works_without_a_gate_and_leaves_escapes_to_path_security() {
         let c = &mut rig.c;
         c.init(&[]).await;
         let sid = c.session().await;
-        c.turn(&sid, json!({"pathRewrites":[{"from":"/exp","to":"/iter/code","except":["/exp/runs"]}]})).await;
+        c.turn(
+            &sid,
+            json!({"pathRewrites":[{"from":"/exp","to":"/iter/code","except":["/exp/runs"]}]}),
+        )
+        .await;
         c.event("turn_complete").await;
         let args: Value = serde_json::from_str(&rig.tools.executed()[0].arguments).unwrap();
         assert_eq!(args["path"], expected, "given {given}");
@@ -410,7 +505,11 @@ async fn rewrite_works_without_a_gate_and_leaves_escapes_to_path_security() {
 async fn rewrite_covers_cwd_and_embedded_commands() {
     let mut rig = start(
         vec![
-            MockStep::tool("c1", "write_file", r#"{"cwd":"/exp/sub","command":"python /exp/train.py"}"#),
+            MockStep::tool(
+                "c1",
+                "write_file",
+                r#"{"cwd":"/exp/sub","command":"python /exp/train.py"}"#,
+            ),
             MockStep::text("done"),
         ],
         Duration::from_secs(5),
@@ -418,7 +517,11 @@ async fn rewrite_covers_cwd_and_embedded_commands() {
     let c = &mut rig.c;
     c.init(&[]).await;
     let sid = c.session().await;
-    c.turn(&sid, json!({"pathRewrites":[{"from":"/exp","to":"/iter/code"}]})).await;
+    c.turn(
+        &sid,
+        json!({"pathRewrites":[{"from":"/exp","to":"/iter/code"}]}),
+    )
+    .await;
     c.event("turn_complete").await;
     let args: Value = serde_json::from_str(&rig.tools.executed()[0].arguments).unwrap();
     assert_eq!(args["cwd"], "/iter/code/sub");
