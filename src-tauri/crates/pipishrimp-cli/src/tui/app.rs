@@ -72,7 +72,7 @@ async fn run(launcher: &dyn CoreLauncher, store: Arc<dyn SecretStore>, login_onl
     match &first {
         _ if login_only => mode = Mode::Onboard(Box::new(OnboardState::from_process_env())),
         Err(ResolveError::NotConfigured(_)) => mode = Mode::Onboard(Box::new(OnboardState::from_process_env())),
-        Err(e) => chat.notice(format!("provider config problem: {e} (use /provider)")),
+        Err(e) => chat.notice(format!("provider config problem: {e}\n  fix it, then type /retry (or /provider to reconfigure)")),
         Ok(_) => {}
     }
     if let (Mode::Chat, Ok(r)) = (&mode, &first) {
@@ -248,7 +248,6 @@ async fn handle_action(
     launcher: &dyn CoreLauncher,
     store: &dyn SecretStore,
 ) -> bool {
-    let _ = (events, launcher);
     match action {
         Action::None | Action::Redraw => {}
         Action::Quit | Action::Command(Command::Quit) => return true,
@@ -282,6 +281,16 @@ async fn handle_action(
         Action::Command(cmd) => match cmd {
             Command::Help => chat.notice(super::state::HELP_TEXT),
             Command::Provider => *mode = Mode::Onboard(Box::new(OnboardState::from_process_env())),
+            Command::Retry => {
+                if client.is_some() {
+                    chat.notice("already connected");
+                } else {
+                    match try_resolve(store) {
+                        Ok(r) => connect(launcher, chat, client, events, Some(&r)).await,
+                        Err(e) => chat.notice(format!("still not ready: {e}\n  fix it, then type /retry (or /provider to reconfigure)")),
+                    }
+                }
+            }
             Command::Model(None) => chat.notice(format!(
                 "model: {}  (switch with /model <id>; `pipishrimp models` lists what your key can use)",
                 chat.model.as_deref().unwrap_or("(default)")

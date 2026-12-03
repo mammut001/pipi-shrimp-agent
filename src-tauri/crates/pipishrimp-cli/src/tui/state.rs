@@ -32,6 +32,8 @@ pub enum Command {
     Resume(String),
     New,
     Provider,
+    /// `/retry` re-reads the saved provider/key and connects (e.g. after approving the keychain dialog).
+    Retry,
     /// `/model` shows the current model, `/model <id>` switches (and saves) it.
     Model(Option<String>),
     Help,
@@ -86,7 +88,7 @@ Keys
   Ctrl-C           cancel the turn (again to quit)
   Ctrl-D           quit (when the input is empty)
 Commands
-  /help  /sessions  /resume <id>  /new  /provider  /model [id]  /quit";
+  /help  /sessions  /resume <id>  /new  /provider  /model [id]  /retry  /quit";
 
 pub fn parse_command(text: &str) -> Option<Command> {
     let t = text.trim();
@@ -97,6 +99,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
         ("resume", Some(id)) => Command::Resume(id.to_string()),
         ("new", _) => Command::New,
         ("provider", _) => Command::Provider,
+        ("retry", _) => Command::Retry,
         ("model", id) => Command::Model(id.map(str::to_string)),
         ("help" | "?", _) => Command::Help,
         ("quit" | "exit", _) => Command::Quit,
@@ -516,6 +519,7 @@ mod tests {
         assert_eq!(parse_command("/resume abc"), Some(Command::Resume("abc".into())));
         assert_eq!(parse_command("/new"), Some(Command::New));
         assert_eq!(parse_command("/provider"), Some(Command::Provider));
+        assert_eq!(parse_command("/retry"), Some(Command::Retry));
         assert_eq!(parse_command("/model"), Some(Command::Model(None)));
         assert_eq!(parse_command("/model x-1"), Some(Command::Model(Some("x-1".into()))));
         assert_eq!(parse_command("/quit"), Some(Command::Quit));
