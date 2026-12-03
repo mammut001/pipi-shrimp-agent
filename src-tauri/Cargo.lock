@@ -4629,6 +4629,7 @@ dependencies = [
  "libc",
  "pipishrimp-core",
  "pipishrimp-engine",
+ "pipishrimp-plugins",
  "pipishrimp-protocol",
  "pipishrimp-runtime",
  "ratatui",

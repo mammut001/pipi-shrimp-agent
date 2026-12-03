@@ -28,6 +28,9 @@ Examples:
   pipishrimp config set orchestrator on     persist orchestrator mode (also /orchestrate in the chat)
   pipishrimp config set worker-model explore <id>   worker model per role (or `default`)
   pipishrimp context                 list the AGENTS.md / CLAUDE.md files the agent would load here
+  pipishrimp plugin install ./my-plugin   install a local plugin (asks first; --yes to skip)
+  pipishrimp plugin list             installed plugins; also: info|enable|disable|remove <name>
+  pipishrimp run \"/review the auth module\"   run a plugin slash command headless (--no-plugins disables)
   pipishrimp doctor                  check config, keychain, provider reachability and storage
   pipishrimp logout --provider groq  forget a saved key
 
@@ -45,6 +48,9 @@ struct Cli {
     /// Do not load AGENTS.md / CLAUDE.md project context (also PIPISHRIMP_NO_CONTEXT_FILES=1)
     #[arg(long, global = true)]
     no_context_files: bool,
+    /// Do not load plugins (skills, slash commands) for this run (also PIPISHRIMP_NO_PLUGINS=1)
+    #[arg(long, global = true)]
+    no_plugins: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -98,6 +104,34 @@ enum SetCmd {
     Model { id: String },
     /// Set the provider id (resets the saved model and base URL)
     Provider { id: String },
+}
+
+#[derive(Subcommand)]
+enum PluginCmd {
+    /// Install a plugin from a local directory (always shows what it provides and asks first)
+    Install {
+        /// Directory containing plugin.toml
+        dir: std::path::PathBuf,
+        /// Symlink the directory instead of copying it (development only)
+        #[arg(long)]
+        link: bool,
+        /// Skip the confirmation question (the summary is still printed)
+        #[arg(short, long)]
+        yes: bool,
+        /// Overwrite an installed copy of the same version
+        #[arg(long)]
+        force: bool,
+    },
+    /// List installed plugins
+    List,
+    /// Show one plugin's manifest, status and declared permissions
+    Info { name: String },
+    /// Enable an installed plugin
+    Enable { name: String },
+    /// Disable a plugin without removing it
+    Disable { name: String },
+    /// Delete a plugin's files and state entry
+    Remove { name: String },
 }
 
 #[derive(Subcommand)]
@@ -164,6 +198,11 @@ enum Command {
     Doctor,
     /// List the project context files (AGENTS.md / CLAUDE.md) that would be loaded here
     Context,
+    /// Install and manage plugins (skills and slash commands)
+    Plugin {
+        #[command(subcommand)]
+        action: PluginCmd,
+    },
     /// Serve the core protocol over stdio for GUI clients
     Serve,
     /// Hidden: the chat UI against a scripted fake orchestrator core (no model, no network)
@@ -179,6 +218,10 @@ fn main() -> ExitCode {
         || matches!(cli.command, Some(Command::Run { verbose: true, .. }));
     if matches!(cli.command, Some(Command::DemoOrchestrator)) {
         pipishrimp_cli::demo::prepare_env();
+    }
+    if cli.no_plugins {
+        // Also reaches a child core (`PIPISHRIMP_CORE_CMD` / `serve`) through the environment.
+        std::env::set_var(pipishrimp_plugins::DISABLE_ENV, "1");
     }
     if verbose {
         std::env::set_var("PIPISHRIMP_VERBOSE", "1");
@@ -268,6 +311,7 @@ async fn real_main(cli: Cli) -> i32 {
         Some(Command::Context) => {
             cmds::context(&pipishrimp_cli::session::ContextLoader::from_process(), &mut std::io::stdout())
         }
+        Some(Command::Plugin { action }) => plugin(action),
         Some(Command::Serve) => {
             // stdout carries the protocol; diagnostics go to stderr.
             report(async {
@@ -297,6 +341,32 @@ async fn real_main(cli: Cli) -> i32 {
                 .await
             }
         }
+    }
+}
+
+fn plugin(action: PluginCmd) -> i32 {
+    use pipishrimp_cli::plugin_cmds as pc;
+    use std::io::IsTerminal;
+    let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+    let paths = match pc::paths_or_err(&mut err) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    match action {
+        PluginCmd::Install { dir, link, yes, force } => pc::install_cmd(
+            &paths,
+            &dir,
+            (link, force, yes),
+            std::io::stdin().is_terminal(),
+            &mut std::io::stdin().lock(),
+            &mut out,
+            &mut err,
+        ),
+        PluginCmd::List => pc::list_cmd(&paths, &mut out, &mut err),
+        PluginCmd::Info { name } => pc::info_cmd(&paths, &name, &mut out, &mut err),
+        PluginCmd::Enable { name } => pc::enable_cmd(&paths, &name, true, &mut out, &mut err),
+        PluginCmd::Disable { name } => pc::enable_cmd(&paths, &name, false, &mut out, &mut err),
+        PluginCmd::Remove { name } => pc::remove_cmd(&paths, &name, &mut out, &mut err),
     }
 }
 

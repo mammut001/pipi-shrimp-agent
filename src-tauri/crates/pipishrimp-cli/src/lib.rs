@@ -7,6 +7,7 @@ pub mod headless;
 pub mod launcher;
 pub mod model_hint;
 pub mod onboarding;
+pub mod plugin_cmds;
 pub mod orchestrator;
 pub mod session;
 #[cfg(test)]

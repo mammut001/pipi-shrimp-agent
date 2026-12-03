@@ -22,6 +22,9 @@ pub fn set_context_files_disabled(v: bool) {
 pub struct ContextLoader {
     opts: Option<DiscoverOptions>,
     found: Discovery,
+    /// Enabled plugins (skills, commands). Loaded once at start; independent of
+    /// `--no-context-files`, controlled by `--no-plugins` / `PIPISHRIMP_NO_PLUGINS`.
+    plugins: pipishrimp_plugins::PluginRegistry,
 }
 
 impl ContextLoader {
@@ -30,15 +33,27 @@ impl ContextLoader {
         let off = CONTEXT_DISABLED.load(Ordering::Relaxed)
             || disabled_by_env(std::env::var(DISABLE_ENV).ok().as_deref());
         let cwd = std::env::current_dir().ok();
-        match (off, cwd) {
+        let mut me = match (off, cwd) {
             (false, Some(cwd)) => Self::with_options(DiscoverOptions::from_env(cwd)),
             _ => Self::default(),
-        }
+        };
+        me.plugins = crate::plugin_cmds::load_registry();
+        me
+    }
+
+    /// Plugin skills and slash commands for this client (see `PluginRegistry::expand_command`).
+    pub fn plugins(&self) -> &pipishrimp_plugins::PluginRegistry {
+        &self.plugins
+    }
+
+    /// Replace the plugin registry (tests, or after a reload).
+    pub fn set_plugins(&mut self, plugins: pipishrimp_plugins::PluginRegistry) {
+        self.plugins = plugins;
     }
 
     pub fn with_options(opts: DiscoverOptions) -> Self {
         let found = discover(&opts);
-        Self { opts: Some(opts), found }
+        Self { opts: Some(opts), found, plugins: Default::default() }
     }
 
     pub fn enabled(&self) -> bool {
@@ -68,8 +83,11 @@ impl ContextLoader {
 
     /// Per-turn `systemPrompt` override; `None` when no files are loaded.
     pub fn system_prompt(&self) -> Option<String> {
-        let o = self.opts.as_ref()?;
-        build_system_prompt(None, &self.found, &o.cwd, o.home.as_deref())
+        let base = self
+            .opts
+            .as_ref()
+            .and_then(|o| build_system_prompt(None, &self.found, &o.cwd, o.home.as_deref()));
+        pipishrimp_runtime::plugin_skills::with_skills(base, &self.plugins)
     }
 
     /// Multi-line text for `/context`.
@@ -134,4 +152,36 @@ pub async fn start(
         })
         .await?;
     Ok(s.session_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pipishrimp_plugins::{install, Consent, InstallOptions, LoadOptions, Paths, PluginRegistry};
+
+    #[test]
+    fn system_prompt_includes_plugin_skills_even_without_context_files() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths { config_dir: t.path().join("cfg"), data_dir: t.path().join("data") };
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pipishrimp-plugins/tests/fixtures/docs-skills");
+        let o = InstallOptions {
+            link: false,
+            force: false,
+            cli_version: "0.0.6".into(),
+            reserved_commands: vec![],
+            consent: Consent::Yes,
+        };
+        install(&paths, &fixture, o, &mut Vec::new()).unwrap().unwrap();
+        let mut lo = LoadOptions::new("0.0.6", vec![]);
+        lo.paths = Some(paths);
+
+        let mut l = ContextLoader::default();
+        assert!(l.system_prompt().is_none());
+        l.set_plugins(PluginRegistry::load(lo));
+        let p = l.system_prompt().unwrap();
+        assert!(p.contains("<available-skills>") && p.contains("- docs-guide: "), "{p}");
+        assert!(!p.contains("project-context"));
+        assert!(l.plugins().expand_command("/review x").is_some());
+    }
 }
