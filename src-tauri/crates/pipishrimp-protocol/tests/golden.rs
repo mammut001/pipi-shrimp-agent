@@ -221,6 +221,8 @@ fn turn_messages() {
         execution_mode: None,
         permission_mode: Some(PermissionMode::AllowReadOnly),
         accept_commands: vec!["cargo test".into()],
+        max_repair_turns: None,
+        overrides: TurnOverrides::default(),
     };
     assert_eq!(
         serde_json::to_value(&p).unwrap(),
@@ -236,6 +238,51 @@ fn turn_messages() {
         json!({"sessionId":"s1","turnId":null})
     );
     pin(TurnCancelResult { cancelled: true }, json!({"cancelled":true}));
+}
+
+#[test]
+fn turn_overrides_roundtrip_and_stay_off_the_wire_when_unset() {
+    let p: TurnSendParams = serde_json::from_value(json!({
+        "sessionId":"s1","text":"go","maxRepairTurns":2,
+        "systemPrompt":"be a reviewer","allowedTools":[],"maxToolRounds":3,
+        "requireDeliveryReport":true,
+        "acceptanceCommands":[{"command":"cargo test","timeoutMs":60000},{"command":"ls"}],
+        "provider":{"id":"openai","style":"openai","baseUrl":"http://x/v1","model":"m","apiKey":"sk-agent"}
+    }))
+    .unwrap();
+    assert_eq!(p.max_repair_turns, Some(2));
+    assert_eq!(p.overrides.system_prompt.as_deref(), Some("be a reviewer"));
+    assert_eq!(p.overrides.allowed_tools, Some(vec![]));
+    assert_eq!(p.overrides.max_tool_rounds, Some(3));
+    assert_eq!(p.overrides.require_delivery_report, Some(true));
+    assert_eq!(p.overrides.acceptance_commands.len(), 2);
+    assert_eq!(p.overrides.acceptance_commands[0].timeout_ms, Some(60000));
+    assert_eq!(p.overrides.acceptance_commands[1].timeout_ms, None);
+    assert!(!format!("{p:?}").contains("sk-agent"));
+    let back: TurnSendParams = serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+    assert_eq!(back, p);
+
+    // allowedTools: absent and [] are different
+    let none: TurnSendParams =
+        serde_json::from_value(json!({"sessionId":"s","text":"x"})).unwrap();
+    assert_eq!(none.overrides.allowed_tools, None);
+    let v = serde_json::to_value(&none).unwrap();
+    for k in [
+        "systemPrompt", "allowedTools", "maxToolRounds", "requireDeliveryReport",
+        "acceptanceCommands", "provider", "maxRepairTurns",
+    ] {
+        assert!(v.get(k).is_none(), "{k} must be omitted when unset");
+    }
+    let empty = TurnOverrides { allowed_tools: Some(vec![]), ..Default::default() };
+    assert_eq!(serde_json::to_value(&empty).unwrap(), json!({"allowedTools":[]}));
+
+    // run.start shares the overrides
+    let r: RunStartParams = serde_json::from_value(json!({
+        "text":"x","maxRepairTurns":1,"allowedTools":["read_file"],"systemPrompt":"sp"
+    }))
+    .unwrap();
+    assert_eq!(r.max_repair_turns, Some(1));
+    assert_eq!(r.overrides.allowed_tools, Some(vec!["read_file".to_string()]));
 }
 
 #[test]

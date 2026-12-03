@@ -81,7 +81,9 @@ pub mod method {
     pub const SESSION_RESUME: &str = "session.resume";
     /// `{}` -> `{sessions: SessionSummary[]}`.
     pub const SESSION_LIST: &str = "session.list";
-    /// `{sessionId, text, model?, executionMode?, permissionMode?, acceptCommands?: string[]}`
+    /// `{sessionId, text, model?, executionMode?, permissionMode?, acceptCommands?: string[],
+    /// maxRepairTurns?, systemPrompt?, allowedTools?, maxToolRounds?, requireDeliveryReport?,
+    /// acceptanceCommands?: {command, timeoutMs?}[], provider?: ProviderConfig}`
     /// -> `{turnId}` immediately; progress arrives as `event` notifications.
     /// `SESSION_BUSY` if the session already has a running turn.
     pub const TURN_SEND: &str = "turn.send";
@@ -161,6 +163,64 @@ pub struct TurnSendParams {
     /// Commands the run is expected to pass (completion acceptance gate).
     #[serde(default)]
     pub accept_commands: Vec<String>,
+    /// Repair-turn budget of the completion contract (default 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_repair_turns: Option<u32>,
+    /// Per-turn agent overrides (system prompt, tool allowlist, ...).
+    #[serde(flatten)]
+    pub overrides: TurnOverrides,
+}
+
+/// Acceptance command with an optional per-command timeout.
+///
+/// ```json
+/// {"command":"cargo test","timeoutMs":60000}
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AcceptanceCommandSpec {
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Optional per-turn overrides shared by `turn.send` and `run.start`
+/// (flattened into their params). Every field is optional and omitted from the
+/// wire when unset, so older clients/cores keep working.
+///
+/// ```json
+/// {"systemPrompt":"You are a reviewer","allowedTools":["read_file"],"maxToolRounds":3,
+///  "requireDeliveryReport":true,"acceptanceCommands":[{"command":"cargo test","timeoutMs":60000}]}
+/// ```
+///
+/// * `systemPrompt`: replaces the core's default system prompt for this turn.
+/// * `allowedTools`: tool allowlist. Absent = every tool; `[]` = no tools (the
+///   model can only answer in text). Calls to tools outside the list are
+///   refused with an error tool result.
+/// * `maxToolRounds`: model->tools round budget for this turn.
+/// * `requireDeliveryReport`: attach a completion contract that demands a
+///   valid `[[DELIVERY]]` block (and non-empty output), even without
+///   acceptance commands.
+/// * `acceptanceCommands`: like `acceptCommands` but with per-command timeouts;
+///   merged after `acceptCommands`.
+/// * `provider`: LLM provider for this turn only, overriding the global
+///   `config.set "provider"` (agents with their own key/base URL). Its
+///   `apiKey` is never printed by `Debug`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tool_rounds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_delivery_report: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acceptance_commands: Vec<AcceptanceCommandSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -490,6 +550,9 @@ pub struct RunStartParams {
     #[serde(default)]
     pub accept_commands: Vec<String>,
     pub max_repair_turns: Option<u32>,
+    /// Per-run agent overrides (see [`TurnOverrides`]).
+    #[serde(flatten)]
+    pub overrides: TurnOverrides,
 }
 
 /// Result of `run.start`, sent after the turn's terminal event.

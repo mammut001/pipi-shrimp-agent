@@ -8,7 +8,7 @@
 //! usage as final chunks. Dropping the stream aborts the task (and thereby the
 //! HTTP request).
 
-use crate::provider::SharedProvider;
+use crate::provider::{ProviderConfig, ProviderStyle, SharedProvider};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use pipishrimp_core::{ChatRequest, LlmChunk, LlmClient, LlmStream, Role};
@@ -123,17 +123,51 @@ fn provider_hint(id: &str) -> Option<&str> {
     matches!(id, "anthropic" | "openai" | "minimax" | "deepseek" | "gemini").then_some(id)
 }
 
+/// Effective provider for one request: the per-turn override (missing fields
+/// fall back to the global provider) or the global provider itself.
+fn resolve_provider(
+    global: Option<ProviderConfig>,
+    over: Option<&pipishrimp_protocol::ProviderConfig>,
+) -> Result<ProviderConfig> {
+    let Some(o) = over else {
+        return global.ok_or_else(|| {
+            anyhow!("no provider configured (client must send config.set provider)")
+        });
+    };
+    let style = match o.style.as_str() {
+        "anthropic" => ProviderStyle::Anthropic,
+        "openai" => ProviderStyle::OpenAi,
+        other => return Err(anyhow!("unsupported provider style `{other}` in turn override")),
+    };
+    let pick = |ov: &Option<String>, fallback: Option<&String>| {
+        ov.clone().filter(|s| !s.is_empty()).or_else(|| fallback.cloned())
+    };
+    let base_url = pick(&o.base_url, global.as_ref().map(|g| &g.base_url));
+    let model = pick(&o.model, global.as_ref().map(|g| &g.model));
+    let api_key = pick(&o.api_key, global.as_ref().map(|g| &g.api_key));
+    match (base_url, model, api_key) {
+        (Some(base_url), Some(model), Some(api_key)) => Ok(ProviderConfig {
+            id: o.id.clone(),
+            style,
+            base_url,
+            model,
+            api_key,
+        }),
+        _ => Err(anyhow!(
+            "incomplete provider override (needs baseUrl, model and apiKey, directly or from the global provider)"
+        )),
+    }
+}
+
 #[async_trait]
 impl LlmClient for EngineLlmClient {
     async fn stream_chat(&self, request: ChatRequest) -> Result<LlmStream> {
-        let cfg = self
+        let global = self
             .provider
             .read()
             .map_err(|_| anyhow!("provider lock poisoned"))?
-            .clone()
-            .ok_or_else(|| {
-                anyhow!("no provider configured (client must send config.set provider)")
-            })?;
+            .clone();
+        let cfg = resolve_provider(global, request.provider.as_ref())?;
         let model = request
             .model
             .clone()
@@ -207,7 +241,7 @@ impl LlmClient for EngineLlmClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::{new_shared, ProviderConfig, ProviderStyle};
+    use crate::provider::new_shared;
     use futures::StreamExt;
     use pipishrimp_core::{ChatMessage, ToolSpec};
     use pipishrimp_protocol::RiskLevel;
@@ -243,6 +277,7 @@ mod tests {
             system: Some("be brief".into()),
             messages: vec![ChatMessage::user("hi")],
             tools: vec![ToolSpec::new("read_file", true, RiskLevel::Low)],
+            provider: None,
         }
     }
 
@@ -360,6 +395,37 @@ mod tests {
     }
 
     #[test]
+    fn provider_override_wins_and_falls_back_field_by_field() {
+        let global = ProviderConfig {
+            id: "g".into(),
+            style: ProviderStyle::Anthropic,
+            base_url: "http://global".into(),
+            model: "gm".into(),
+            api_key: "gk".into(),
+        };
+        let over = pipishrimp_protocol::ProviderConfig {
+            id: "agent".into(),
+            style: "openai".into(),
+            base_url: Some("http://agent/v1".into()),
+            model: None,
+            api_key: Some("ak".into()),
+        };
+        let got = resolve_provider(Some(global.clone()), Some(&over)).unwrap();
+        assert_eq!(got.style, ProviderStyle::OpenAi);
+        assert_eq!(got.base_url, "http://agent/v1");
+        assert_eq!(got.model, "gm"); // fell back
+        assert_eq!(got.api_key, "ak");
+        // no override: global as is; nothing at all: error
+        assert_eq!(resolve_provider(Some(global), None).unwrap().id, "g");
+        assert!(resolve_provider(None, None).is_err());
+        // incomplete override without a global provider
+        assert!(resolve_provider(None, Some(&over)).is_err());
+        // bad style
+        let bad = pipishrimp_protocol::ProviderConfig { style: "weird".into(), ..over };
+        assert!(resolve_provider(None, Some(&bad)).is_err());
+    }
+
+    #[test]
     fn tool_results_become_engine_tool_messages() {
         let r = ChatRequest {
             model: None,
@@ -373,6 +439,7 @@ mod tests {
                 ChatMessage::tool_result("c1", "out", false),
             ],
             tools: vec![],
+            provider: None,
         };
         let (m, sys) = convert_messages(&r);
         assert!(sys.is_none());

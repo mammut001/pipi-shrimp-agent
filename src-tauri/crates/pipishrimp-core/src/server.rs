@@ -311,8 +311,12 @@ async fn dispatch(
         }
         method::TURN_SEND => {
             let t: TurnSendParams = params(p)?;
-            let completion = (!t.accept_commands.is_empty())
-                .then(|| CompletionContract::from_accept_commands(&t.accept_commands));
+            let completion = CompletionContract::from_request(
+                &t.accept_commands,
+                &t.overrides.acceptance_commands,
+                t.max_repair_turns,
+                t.overrides.require_delivery_report,
+            );
             let turn_id = runtime
                 .send_turn(
                     &t.session_id,
@@ -321,6 +325,10 @@ async fn dispatch(
                         model: t.model,
                         permission_mode: t.permission_mode,
                         completion,
+                        system_prompt: t.overrides.system_prompt,
+                        allowed_tools: t.overrides.allowed_tools,
+                        max_tool_rounds: t.overrides.max_tool_rounds,
+                        provider: t.overrides.provider,
                     },
                 )
                 .await?;

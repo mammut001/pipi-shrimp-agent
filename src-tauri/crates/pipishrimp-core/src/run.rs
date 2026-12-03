@@ -64,13 +64,12 @@ pub async fn run_start(
         })
         .await?;
     let session_id = meta.id;
-    let completion = (!p.accept_commands.is_empty()).then(|| {
-        let mut c = CompletionContract::from_accept_commands(&p.accept_commands);
-        if let Some(n) = p.max_repair_turns {
-            c.max_repair_turns = n;
-        }
-        c
-    });
+    let completion = CompletionContract::from_request(
+        &p.accept_commands,
+        &p.overrides.acceptance_commands,
+        p.max_repair_turns,
+        p.overrides.require_delivery_report,
+    );
     let has_contract = completion.is_some();
     // Subscribe before sending so the terminal event cannot be missed.
     let mut rx = runtime.subscribe();
@@ -82,6 +81,10 @@ pub async fn run_start(
                 model: p.model,
                 permission_mode: p.permission_mode,
                 completion,
+                system_prompt: p.overrides.system_prompt,
+                allowed_tools: p.overrides.allowed_tools,
+                max_tool_rounds: p.overrides.max_tool_rounds,
+                provider: p.overrides.provider,
             },
         )
         .await?;

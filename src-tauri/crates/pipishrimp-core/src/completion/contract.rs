@@ -62,6 +62,40 @@ impl CompletionContract {
     }
 }
 
+impl CompletionContract {
+    /// Build the contract for a `turn.send` / `run.start` request. `None` when
+    /// the request neither names acceptance commands nor asks for a delivery
+    /// report (no verification at all).
+    pub fn from_request(
+        accept_commands: &[String],
+        acceptance_commands: &[pipishrimp_protocol::AcceptanceCommandSpec],
+        max_repair_turns: Option<u32>,
+        require_delivery_report: Option<bool>,
+    ) -> Option<Self> {
+        let mut commands = normalize_acceptance_commands(&Value::from(accept_commands.to_vec()));
+        for spec in acceptance_commands {
+            let c = spec.command.trim();
+            if c.is_empty() {
+                continue;
+            }
+            commands.push(AcceptanceCommand {
+                command: c.to_string(),
+                timeout_ms: spec.timeout_ms.filter(|t| *t > 0),
+            });
+        }
+        let require_delivery_report = require_delivery_report.unwrap_or(false);
+        if commands.is_empty() && !require_delivery_report {
+            return None;
+        }
+        Some(Self {
+            require_non_empty: true,
+            require_delivery_report,
+            acceptance_commands: commands,
+            max_repair_turns: max_repair_turns.unwrap_or(COMPLETION_MAX_REPAIR_TURNS),
+        })
+    }
+}
+
 /// Accepts an array of strings and/or `{command, timeoutMs}` objects; anything
 /// else is dropped (port of `normalizeAcceptanceCommands`).
 pub fn normalize_acceptance_commands(raw: &Value) -> Vec<AcceptanceCommand> {

@@ -76,6 +76,10 @@ pub struct ChatRequest {
     pub system: Option<String>,
     pub messages: Vec<ChatMessage>,
     pub tools: Vec<ToolSpec>,
+    /// Per-turn provider override (agent-specific key / base URL); `None` =
+    /// the client's global provider. `Debug` never prints the api key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<pipishrimp_protocol::ProviderConfig>,
 }
 
 /// One item of a streaming model response.

@@ -578,3 +578,121 @@ async fn run_start_keeps_serving_permission_respond_while_running() {
     }
     assert_eq!(tools.executed().len(), 1);
 }
+
+// ------------------------------------------------- per-turn agent overrides
+
+async fn new_session(c: &mut Client) -> String {
+    c.call("session.create", json!({})).await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn turn_send_overrides_system_prompt_tools_and_provider() {
+    let steps = vec![
+        MockStep::tool("c1", "write", "{}"), // outside the allowlist
+        MockStep::text("gave up"),
+    ];
+    let (mut c, llm, tools) = Client::start(steps, tools(), Arc::new(PolicyGate));
+    c.init().await;
+    let sid = new_session(&mut c).await;
+    c.call(
+        "turn.send",
+        json!({
+            "sessionId": sid, "text": "go", "permissionMode": "allow-all",
+            "systemPrompt": "agent prompt", "allowedTools": ["echo"],
+            "provider": {"id":"p","style":"openai","baseUrl":"http://x","model":"m","apiKey":"sk-agent"},
+        }),
+    )
+    .await;
+    let ev = c.events_until_terminal().await;
+    // the disallowed call was refused, never executed
+    let res = ev.iter().find(|e| e["type"] == "tool_result").unwrap();
+    assert_eq!(res["isError"], true);
+    assert!(res["content"].as_str().unwrap().contains("disabled"));
+    assert!(tools.executed().is_empty());
+    let reqs = llm.requests();
+    assert_eq!(reqs[0].system.as_deref(), Some("agent prompt"));
+    assert_eq!(
+        reqs[0].tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        vec!["echo"]
+    );
+    assert_eq!(reqs[0].provider.as_ref().unwrap().id, "p");
+    assert!(!format!("{:?}", reqs[0]).contains("sk-agent"));
+}
+
+#[tokio::test]
+async fn turn_send_empty_allowlist_means_no_tools() {
+    let (mut c, llm, _) = Client::start(vec![MockStep::text("hi")], tools(), Arc::new(PolicyGate));
+    c.init().await;
+    let sid = new_session(&mut c).await;
+    c.call("turn.send", json!({"sessionId": sid, "text": "go", "allowedTools": []})).await;
+    c.events_until_terminal().await;
+    assert!(llm.requests()[0].tools.is_empty());
+}
+
+#[tokio::test]
+async fn turn_send_max_tool_rounds_overrides_core_default() {
+    let (mut c, _, _) = Client::start(
+        vec![
+            MockStep::tool("c1", "echo", "{}"),
+            MockStep::tool("c2", "echo", "{}"),
+            MockStep::tool("c3", "echo", "{}"),
+        ],
+        tools(),
+        Arc::new(PolicyGate),
+    );
+    c.init().await;
+    let sid = new_session(&mut c).await;
+    c.call(
+        "turn.send",
+        json!({"sessionId": sid, "text": "go", "maxToolRounds": 2, "permissionMode":"allow-all"}),
+    )
+    .await;
+    let ev = c.events_until_terminal().await;
+    let last = ev.last().unwrap();
+    assert_eq!(last["type"], "error");
+    assert!(last["error"].as_str().unwrap().contains("max tool rounds (2)"));
+}
+
+#[tokio::test]
+async fn turn_send_delivery_report_contract_without_commands() {
+    // requireDeliveryReport alone attaches a contract: text without a
+    // [[DELIVERY]] block is repaired once, then rejected.
+    let (mut c, llm, _) = Client::start(
+        vec![MockStep::text("no block"), MockStep::text("still none")],
+        tools(),
+        Arc::new(PolicyGate),
+    );
+    c.init().await;
+    let sid = new_session(&mut c).await;
+    c.call("turn.send", json!({"sessionId": sid, "text": "go", "requireDeliveryReport": true}))
+        .await;
+    let ev = c.events_until_terminal().await;
+    assert!(ev.iter().any(|e| e["type"] == "completion_update" && e["state"] == "rejected"));
+    assert_eq!(ev.last().unwrap()["type"], "error");
+    assert_eq!(llm.requests().len(), 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_start_accepts_structured_acceptance_commands_and_repair_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().to_string_lossy().to_string();
+    let (mut c, llm, _) = Client::start(
+        vec![MockStep::text("a"), MockStep::text("b"), MockStep::text("c")],
+        tools(),
+        Arc::new(PolicyGate),
+    );
+    c.init().await;
+    let r = c
+        .call(
+            "run.start",
+            json!({"text":"x","projectFolder":folder,"maxRepairTurns":2,
+                   "acceptanceCommands":[{"command":"exit 1","timeoutMs":5000}]}),
+        )
+        .await;
+    assert_eq!(r["state"], "rejected");
+    assert_eq!(llm.requests().len(), 3);
+}

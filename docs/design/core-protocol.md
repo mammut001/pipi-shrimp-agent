@@ -70,10 +70,32 @@ use it as `afterSeq` baseline for `events.replay`.
 ```
 
 ### turn.send
-Params `{sessionId, text, model?, executionMode?, permissionMode?, acceptCommands?: string[]}`.
+Params `{sessionId, text, model?, executionMode?, permissionMode?, acceptCommands?: string[], maxRepairTurns?}`
+plus the optional per-turn overrides below.
 Returns immediately; progress arrives as `event` notifications. With non-empty
-`acceptCommands` the turn is verified (acceptance commands run in the session's
-`projectFolder`) and repaired up to the default budget before it ends.
+`acceptCommands` (or `acceptanceCommands`, or `requireDeliveryReport`) the turn
+is verified (acceptance commands run in the session's `projectFolder`) and
+repaired up to `maxRepairTurns` (default 1) before it ends.
+
+#### Per-turn overrides (additive, also accepted by `run.start`)
+Added for agent runners (workflow engine, headless). All optional and omitted
+from the wire when unset; older cores ignore them, so no protocol version bump.
+
+| field | meaning |
+|---|---|
+| `systemPrompt` | replaces the core's default system prompt for this turn |
+| `allowedTools` | tool allowlist. Absent = every tool, `[]` = no tools (text only). Tools outside the list are not advertised, and a call to one is refused with an error tool result (`Tool 'x' is disabled for this run...`) |
+| `maxToolRounds` | model->tools round budget for this turn (also the stall detector's budget) |
+| `requireDeliveryReport` | attach a completion contract demanding non-empty output and a valid `[[DELIVERY]]` block, even with no acceptance commands |
+| `acceptanceCommands` | `[{command, timeoutMs?}]`, merged after `acceptCommands` |
+| `provider` | `ProviderConfig` for this turn only; missing `baseUrl`/`model`/`apiKey` fall back to the global `config.set "provider"`. Lets concurrent agents use different keys / endpoints. `Debug` never prints the key |
+
+```json
+{"id":5,"method":"turn.send","params":{"sessionId":"s1","text":"review","permissionMode":"allow-all",
+ "systemPrompt":"You are a reviewer","allowedTools":["read_file"],"maxToolRounds":3,
+ "requireDeliveryReport":true,"acceptanceCommands":[{"command":"cargo test","timeoutMs":60000}],
+ "provider":{"id":"openai","style":"openai","baseUrl":"http://x/v1","model":"m","apiKey":"sk-..."}}}
+```
 ```json
 {"id":5,"method":"turn.send","params":{"sessionId":"s1","text":"fix the bug","permissionMode":"allow-read-only","acceptCommands":["cargo test"]}}
 {"id":5,"result":{"turnId":"t1"}}
@@ -116,7 +138,8 @@ called with the unredacted config.
 ### run.start
 One call for headless clients: creates a session, sends one turn, replies after
 the terminal event. Params
-`{text, title?, projectFolder?, model?, executionMode?, permissionMode?, acceptCommands?, maxRepairTurns?}`.
+`{text, title?, projectFolder?, model?, executionMode?, permissionMode?, acceptCommands?, maxRepairTurns?}`
+plus the per-turn overrides documented under `turn.send`.
 Events still stream as notifications while it runs, and the connection keeps
 serving other requests (`permission.respond`, `turn.cancel`).
 ```json

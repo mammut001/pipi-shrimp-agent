@@ -80,6 +80,14 @@ pub struct TurnOptions {
     pub permission_mode: Option<PermissionMode>,
     /// When set, the turn is verified (and possibly repaired) before it ends.
     pub completion: Option<CompletionContract>,
+    /// Replaces [`RuntimeConfig::system_prompt`] for this turn.
+    pub system_prompt: Option<String>,
+    /// Tool allowlist: `None` = all tools, `Some([])` = no tools.
+    pub allowed_tools: Option<Vec<String>>,
+    /// Overrides [`RuntimeConfig::max_tool_rounds`] for this turn.
+    pub max_tool_rounds: Option<u32>,
+    /// LLM provider for this turn only (see `TurnOverrides::provider`).
+    pub provider: Option<pipishrimp_protocol::ProviderConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -399,6 +407,10 @@ impl SessionRuntime {
             tx: self.inner.tx.clone(),
             turn_id: Some(turn_id),
         };
+        let specs = filter_specs(
+            self.inner.deps.tools.list_tools(),
+            options.allowed_tools.as_deref(),
+        );
         let mut ctx = TurnCtx {
             rt: self.clone(),
             state,
@@ -406,7 +418,7 @@ impl SessionRuntime {
             cancel,
             options,
             history: Vec::new(),
-            specs: self.inner.deps.tools.list_tools(),
+            specs,
             usage: TokenUsage::default(),
             tool_names: Vec::new(),
             tool_rounds: 0,
@@ -435,6 +447,17 @@ impl SessionRuntime {
                 emitter.emit(Event::Error { error });
             }
         }
+    }
+}
+
+/// Apply a turn's tool allowlist to the advertised tool specs.
+fn filter_specs(specs: Vec<ToolSpec>, allowed: Option<&[String]>) -> Vec<ToolSpec> {
+    match allowed {
+        None => specs,
+        Some(list) => specs
+            .into_iter()
+            .filter(|s| list.iter().any(|n| n == &s.name))
+            .collect(),
     }
 }
 
@@ -533,7 +556,10 @@ impl TurnCtx {
                 tool_names: self.tool_names.clone(),
                 files_changed,
                 tool_rounds_used: self.tool_rounds,
-                tool_rounds_max: self.rt.inner.config.max_tool_rounds,
+                tool_rounds_max: self
+                    .options
+                    .max_tool_rounds
+                    .unwrap_or(self.rt.inner.config.max_tool_rounds),
             });
             let mut reasons = eval.reasons.clone();
             reasons.extend(stall.reasons.iter().cloned());
@@ -618,7 +644,10 @@ impl TurnCtx {
 
     /// Model call -> tools -> model call ... until the model stops requesting tools.
     async fn model_loop(&mut self) -> LoopEnd {
-        let max_rounds = self.rt.inner.config.max_tool_rounds;
+        let max_rounds = self
+            .options
+            .max_tool_rounds
+            .unwrap_or(self.rt.inner.config.max_tool_rounds);
         let mut rounds_here = 0u32;
         loop {
             if rounds_here >= max_rounds {
@@ -631,9 +660,14 @@ impl TurnCtx {
                 .or_else(|| self.state.meta.lock().unwrap().model.clone());
             let request = ChatRequest {
                 model,
-                system: self.rt.inner.config.system_prompt.clone(),
+                system: self
+                    .options
+                    .system_prompt
+                    .clone()
+                    .or_else(|| self.rt.inner.config.system_prompt.clone()),
                 messages: self.history.clone(),
                 tools: self.specs.clone(),
+                provider: self.options.provider.clone(),
             };
             let llm = self.deps().llm.clone();
             let stream = tokio::select! {
@@ -783,6 +817,16 @@ impl TurnCtx {
 
     /// Permission check. `Err` carries the message fed back to the model.
     async fn authorize(&mut self, call: &ToolCall) -> Result<(), String> {
+        // The model may hallucinate a tool outside this turn's allowlist.
+        if let Some(allowed) = &self.options.allowed_tools {
+            if !allowed.iter().any(|n| n == &call.name) {
+                return Err(format!(
+                    "Tool '{}' is disabled for this run. Allowed tools: {}",
+                    call.name,
+                    if allowed.is_empty() { "(none)".to_string() } else { allowed.join(", ") }
+                ));
+            }
+        }
         let (read_only, risk) = self
             .specs
             .iter()

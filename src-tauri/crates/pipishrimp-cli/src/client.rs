@@ -266,6 +266,8 @@ pub fn turn_params(
         execution_mode: None,
         permission_mode,
         accept_commands: accept,
+        max_repair_turns: None,
+        overrides: Default::default(),
     }
 }
 
