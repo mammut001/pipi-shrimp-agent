@@ -21,8 +21,9 @@ use crate::traits::*;
 use futures::StreamExt;
 use pipishrimp_protocol::{
     CancelReason, CompletionState, Event, EventEnvelope, PathRewrite, PermissionDecision,
-    PermissionMode, RiskLevel, SessionCreateParams, TokenUsage, ToolCall, ToolRef,
+    PermissionMode, RiskLevel, OrchestratorConfig, SessionCreateParams, TokenUsage, ToolCall, ToolRef,
 };
+use crate::orchestrator::{self, Orchestrator, OrchestratorToolExecutor};
 use crate::capability::{CapabilityError, ClientLink};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
@@ -43,6 +44,8 @@ pub enum RuntimeError {
     Store(#[from] anyhow::Error),
     #[error("compaction failed: {0}")]
     Compaction(String),
+    #[error("invalid options: {0}")]
+    InvalidOptions(String),
 }
 
 #[derive(Clone)]
@@ -72,6 +75,10 @@ pub struct RuntimeConfig {
     /// Context window (tokens) for every model; `None` = per-model table.
     pub context_window: Option<u64>,
     pub compaction: CompactionConfig,
+    /// Orchestrator: automatic continuation turns allowed per user turn (loop guard).
+    pub orchestrator_max_auto_continuations: u32,
+    /// Orchestrator: delay batching near-simultaneous worker finishes into one continuation.
+    pub orchestrator_continue_debounce: Duration,
 }
 
 impl Default for RuntimeConfig {
@@ -87,6 +94,8 @@ impl Default for RuntimeConfig {
             tool_gate_timeout: DEFAULT_TOOL_GATE_TIMEOUT,
             context_window: None,
             compaction: CompactionConfig::default(),
+            orchestrator_max_auto_continuations: orchestrator::DEFAULT_MAX_AUTO_CONTINUATIONS,
+            orchestrator_continue_debounce: orchestrator::DEFAULT_CONTINUE_DEBOUNCE,
         }
     }
 }
@@ -114,6 +123,11 @@ pub struct TurnOptions {
     pub tool_gate: bool,
     /// Context window (tokens) for this turn's compaction threshold.
     pub context_window: Option<u64>,
+    /// Orchestrator mode for this turn (`enabled: true` turns `spawn_agent` & co. on).
+    pub orchestrator: Option<OrchestratorConfig>,
+    /// Internal: an automatic continuation turn that delivers queued worker results
+    /// (no user text). Clients leave this `false`.
+    pub continuation: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +159,8 @@ struct SessionState {
     /// Tool names granted with `allow_session`.
     grants: Mutex<HashSet<String>>,
     ledger: Mutex<CompletionLedger>,
+    /// Token usage of the most recent turn (also set when it failed).
+    last_usage: Mutex<TokenUsage>,
 }
 
 #[derive(Clone)]
@@ -182,6 +198,17 @@ struct Inner {
     tx: broadcast::Sender<EventEnvelope>,
     /// The connected client, for `tool.gate`. `None` = nobody to ask.
     client: RwLock<Option<Arc<ClientLink>>>,
+    hub: Arc<Orchestrator>,
+}
+
+/// Non-owning handle (the orchestrator hub lives inside the runtime).
+#[derive(Clone)]
+pub struct WeakRuntime(std::sync::Weak<Inner>);
+
+impl WeakRuntime {
+    pub fn upgrade(&self) -> Option<SessionRuntime> {
+        self.0.upgrade().map(|inner| SessionRuntime { inner })
+    }
 }
 
 /// Cheap to clone (shared state).
@@ -204,17 +231,91 @@ fn now_ms() -> i64 {
 }
 
 impl SessionRuntime {
-    pub fn new(deps: RuntimeDeps, config: RuntimeConfig) -> Self {
+    pub fn new(mut deps: RuntimeDeps, config: RuntimeConfig) -> Self {
         let (tx, _) = broadcast::channel(config.broadcast_capacity.max(16));
-        Self {
+        let hub = Orchestrator::new(
+            config.orchestrator_max_auto_continuations,
+            config.orchestrator_continue_debounce,
+        );
+        deps.tools = Arc::new(OrchestratorToolExecutor::new(deps.tools, hub.clone()));
+        let rt = Self {
             inner: Arc::new(Inner {
                 deps,
                 config,
                 sessions: Mutex::new(HashMap::new()),
                 tx,
                 client: RwLock::new(None),
+                hub: hub.clone(),
             }),
+        };
+        hub.bind(rt.downgrade());
+        rt
+    }
+
+    pub fn downgrade(&self) -> WeakRuntime {
+        WeakRuntime(Arc::downgrade(&self.inner))
+    }
+
+    /// Price table for orchestrator cost accounting (unknown models cost `None`).
+    pub fn with_pricing(self, pricing: Arc<dyn orchestrator::PricingProvider>) -> Self {
+        self.inner.hub.set_pricing(pricing);
+        self
+    }
+
+    /// Workers spawned by an orchestrator session (`agent.list`).
+    pub fn agents(&self, session_id: &str) -> Vec<pipishrimp_protocol::AgentSummary> {
+        self.inner.hub.list(session_id)
+    }
+
+    /// Cancel one worker (`agent.cancel`). False when unknown or already finished.
+    pub fn cancel_agent(&self, agent_id: &str) -> bool {
+        self.inner.hub.cancel_agent(agent_id, None)
+    }
+
+    /// Emit an event under `session_id` (replay buffer + broadcast).
+    pub(crate) fn emit_to(&self, session_id: &str, turn_id: Option<String>, event: Event) {
+        let state = self.inner.sessions.lock().unwrap().get(session_id).cloned();
+        if let Some(state) = state {
+            Emitter { state, tx: self.inner.tx.clone(), turn_id }.emit(event);
         }
+    }
+
+    pub(crate) fn last_turn_usage(&self, session_id: &str) -> TokenUsage {
+        self.inner
+            .sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map(|s| s.last_usage.lock().unwrap().clone())
+            .unwrap_or_default()
+    }
+
+    /// Create a worker session. The parent link is persisted through the
+    /// `SessionStore` (the SQLite store encodes it in the title, see its docs).
+    pub(crate) async fn create_child_session(
+        &self,
+        parent: &str,
+        title: String,
+        project_folder: Option<String>,
+        model: Option<String>,
+    ) -> Result<SessionMeta, RuntimeError> {
+        let now = now_ms();
+        let meta = SessionMeta {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: Some(title),
+            project_folder,
+            model,
+            created_at: now,
+            updated_at: now,
+            parent_session_id: Some(parent.to_string()),
+        };
+        self.inner.deps.store.create_session(meta.clone()).await?;
+        self.inner
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(meta.id.clone(), self.new_state(meta.clone()));
+        Ok(meta)
     }
 
     /// Set (or clear) the client connection used for `tool.gate` requests.
@@ -258,6 +359,7 @@ impl SessionRuntime {
             active: Mutex::new(None),
             grants: Mutex::new(HashSet::new()),
             ledger: Mutex::new(CompletionLedger::default()),
+            last_usage: Mutex::new(TokenUsage::default()),
         })
     }
 
@@ -293,6 +395,7 @@ impl SessionRuntime {
             model: params.model,
             created_at: now,
             updated_at: now,
+            parent_session_id: None,
         };
         self.inner.deps.store.create_session(meta.clone()).await?;
         self.inner
@@ -373,12 +476,27 @@ impl SessionRuntime {
     /// Start a turn. Fails with `SessionBusy` if the session already has one
     /// (single owner per session). Returns the new turn id immediately; follow
     /// progress via [`subscribe`](Self::subscribe).
-    pub async fn send_turn(
+    ///
+    /// Boxed (not `async fn`) because a finished turn may start a continuation
+    /// turn, which would make the future type recursive.
+    pub fn send_turn<'a>(
+        &'a self,
+        session_id: &'a str,
+        text: &'a str,
+        options: TurnOptions,
+    ) -> futures::future::BoxFuture<'a, Result<String, RuntimeError>> {
+        Box::pin(self.send_turn_inner(session_id, text, options))
+    }
+
+    async fn send_turn_inner(
         &self,
         session_id: &str,
         text: &str,
         options: TurnOptions,
     ) -> Result<String, RuntimeError> {
+        if let Some(cfg) = options.orchestrator.as_ref().filter(|c| c.enabled) {
+            cfg.validate().map_err(RuntimeError::InvalidOptions)?;
+        }
         let state = self.ensure_state(session_id).await?;
         let turn_id = uuid::Uuid::new_v4().to_string();
         let cancel = CancellationToken::new();
@@ -396,9 +514,12 @@ impl SessionRuntime {
         let runtime = self.clone();
         let text = text.to_string();
         let tid = turn_id.clone();
+        let sid = session_id.to_string();
         tokio::spawn(async move {
-            let _guard = guard;
             runtime.run_turn(state, tid, text, options, cancel).await;
+            // Free the turn slot first so a continuation turn can start.
+            drop(guard);
+            runtime.inner.hub.maybe_continue(&sid).await;
         });
         Ok(turn_id)
     }
@@ -495,17 +616,28 @@ impl SessionRuntime {
         let Some(state) = self.inner.sessions.lock().unwrap().get(session_id).cloned() else {
             return false;
         };
-        let active = state.active.lock().unwrap();
-        match active.as_ref() {
-            Some(t) if turn_id.is_none_or(|id| id == t.turn_id) => {
-                t.cancel.cancel();
-                true
+        let signalled = {
+            let active = state.active.lock().unwrap();
+            match active.as_ref() {
+                Some(t) if turn_id.is_none_or(|id| id == t.turn_id) => {
+                    t.cancel.cancel();
+                    true
+                }
+                _ => false,
             }
-            _ => false,
-        }
+        };
+        // Cancelling an orchestrator (its turn, or the idle session when no turn id is
+        // given) cancels all of its workers and stops automatic continuation.
+        let workers = if signalled || turn_id.is_none() {
+            self.inner.hub.cancel_session(session_id, true)
+        } else {
+            0
+        };
+        signalled || workers > 0
     }
 
     pub fn cancel_all(&self) {
+        self.inner.hub.cancel_all();
         let states: Vec<_> = self
             .inner
             .sessions
@@ -538,11 +670,33 @@ impl SessionRuntime {
             tx: self.inner.tx.clone(),
             turn_id: Some(turn_id),
         };
+        let sid = state.id.clone();
+        let session_model = state.meta.lock().unwrap().model.clone();
+        let orch_cfg = options.orchestrator.clone().filter(|c| c.enabled);
+        // Model of the orchestrating thread (also the price basis for the savings estimate).
+        let resolved_model = orch_cfg
+            .as_ref()
+            .and_then(|c| c.orchestrator_model.clone())
+            .or_else(|| options.model.clone())
+            .or(session_model)
+            .or_else(|| options.provider.as_ref().and_then(|p| p.model.clone()));
+        let orch = self.inner.hub.begin_turn(
+            &sid,
+            &options,
+            resolved_model.clone(),
+            options
+                .system_prompt
+                .clone()
+                .or_else(|| self.inner.config.system_prompt.clone()),
+        );
         let specs = filter_specs(
-            self.inner.deps.tools.list_tools(),
+            self.inner.deps.tools.list_tools_for(&sid),
             options.allowed_tools.as_deref(),
         );
         let mut ctx = TurnCtx {
+            orch,
+            orch_model: orch_cfg.and_then(|c| c.orchestrator_model).filter(|_| orch),
+            continuation: options.continuation,
             rt: self.clone(),
             state,
             emitter: emitter.clone(),
@@ -563,6 +717,12 @@ impl SessionRuntime {
             output_tokens: ctx.usage.output_tokens,
             model: ctx.usage.model.clone(),
         };
+        *ctx.state.last_usage.lock().unwrap() = usage.clone();
+        if orch {
+            self.inner
+                .hub
+                .record_orchestrator_turn(&sid, &usage, resolved_model.as_deref());
+        }
         match outcome {
             Outcome::Done => {
                 emitter.emit(Event::TurnComplete {
@@ -620,13 +780,17 @@ fn tool_disabled_result(tool: &str, message: &str, cause: Option<&str>) -> Strin
     )
 }
 
-/// Apply a turn's tool allowlist to the advertised tool specs.
+/// Apply a turn's tool allowlist to the advertised tool specs. Orchestrator
+/// tools are exempt: they only appear when orchestrator mode is on for the turn.
 fn filter_specs(specs: Vec<ToolSpec>, allowed: Option<&[String]>) -> Vec<ToolSpec> {
     match allowed {
         None => specs,
         Some(list) => specs
             .into_iter()
-            .filter(|s| list.iter().any(|n| n == &s.name))
+            .filter(|s| {
+                orchestrator::tools::is_orchestrator_tool(&s.name)
+                    || list.iter().any(|n| n == &s.name)
+            })
             .collect(),
     }
 }
@@ -647,6 +811,11 @@ enum LoopEnd {
 }
 
 struct TurnCtx {
+    /// Orchestrator mode is active for this turn.
+    orch: bool,
+    /// `OrchestratorConfig::orchestrator_model`, when set.
+    orch_model: Option<String>,
+    continuation: bool,
     rt: SessionRuntime,
     state: Arc<SessionState>,
     emitter: Emitter,
@@ -809,6 +978,20 @@ impl TurnCtx {
             Ok(h) => self.ctx = SessionContext::from_stored(h),
             Err(e) => return Outcome::Failed(format!("failed to load session: {e}")),
         }
+        // Turn boundary: deliver finished worker results (delimited, marked as data).
+        let mut text = text;
+        if self.orch {
+            match self.rt.inner.hub.take_results_message(&self.state.id) {
+                Some((block, n)) => {
+                    self.emitter.emit(Event::StatusUpdate {
+                        message: format!("{n} agent result(s) delivered to the orchestrator"),
+                    });
+                    text = if text.trim().is_empty() { block } else { format!("{block}\n\n{text}") };
+                }
+                None if self.continuation => return Outcome::Done,
+                None => {}
+            }
+        }
         if let Err(e) = self.persist(ChatMessage::user(text)).await {
             return Outcome::Failed(e);
         }
@@ -955,15 +1138,21 @@ impl TurnCtx {
                 return LoopEnd::Failed(format!("exceeded max tool rounds ({max_rounds})"));
             }
             let model = self
-                .options
-                .model
+                .orch_model
                 .clone()
+                .or_else(|| self.options.model.clone())
                 .or_else(|| self.state.meta.lock().unwrap().model.clone());
-            let system = self
+            let mut system = self
                 .options
                 .system_prompt
                 .clone()
                 .or_else(|| self.rt.inner.config.system_prompt.clone());
+            if self.orch {
+                system = Some(match system {
+                    Some(s) => format!("{s}\n\n{}", orchestrator::prompts::ORCHESTRATOR_GUIDE),
+                    None => orchestrator::prompts::ORCHESTRATOR_GUIDE.to_string(),
+                });
+            }
             if let Err(end) = self.prepare_context(&model, system.as_deref()).await {
                 return end;
             }
@@ -1198,7 +1387,8 @@ impl TurnCtx {
     async fn authorize(&mut self, call: &ToolCall) -> Result<(), String> {
         // The model may hallucinate a tool outside this turn's allowlist.
         if let Some(allowed) = &self.options.allowed_tools {
-            if !allowed.iter().any(|n| n == &call.name) {
+            let exempt = self.orch && orchestrator::tools::is_orchestrator_tool(&call.name);
+            if !exempt && !allowed.iter().any(|n| n == &call.name) {
                 return Err(format!(
                     "Tool '{}' is disabled for this run. Allowed tools: {}",
                     call.name,

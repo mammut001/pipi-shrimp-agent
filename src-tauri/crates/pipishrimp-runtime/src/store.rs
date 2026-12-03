@@ -61,10 +61,36 @@ impl SqliteSessionStore {
     }
 }
 
+/// Orchestrator worker sessions record their parent without a schema change:
+/// the stored title is `[agent-of:<parent session id>] <title>`. `to_meta`
+/// strips the prefix again, so callers only see `parent_session_id` and the
+/// plain title (the desktop app shows the prefix, which marks them as workers).
+const PARENT_PREFIX: &str = "[agent-of:";
+
+fn encode_title(title: &str, parent: Option<&str>) -> String {
+    match parent {
+        Some(p) => format!("{PARENT_PREFIX}{p}] {title}"),
+        None => title.to_string(),
+    }
+}
+
+fn decode_title(stored: &str) -> (Option<String>, String) {
+    if let Some(rest) = stored.strip_prefix(PARENT_PREFIX) {
+        if let Some((parent, title)) = rest.split_once("] ") {
+            if !parent.is_empty() && !parent.contains(char::is_whitespace) {
+                return (Some(parent.to_string()), title.to_string());
+            }
+        }
+    }
+    (None, stored.to_string())
+}
+
 fn to_meta(s: DbSession) -> SessionMeta {
+    let (parent_session_id, title) = decode_title(&s.title);
     SessionMeta {
         id: s.id,
-        title: Some(s.title).filter(|t| !t.is_empty()),
+        parent_session_id,
+        title: Some(title).filter(|t| !t.is_empty()),
         project_folder: s.project_dir.or(s.work_dir).or(s.cwd),
         model: s.model,
         created_at: s.created_at,
@@ -75,7 +101,10 @@ fn to_meta(s: DbSession) -> SessionMeta {
 fn to_db_session(m: SessionMeta) -> DbSession {
     DbSession {
         id: m.id,
-        title: m.title.unwrap_or_else(|| "CLI session".to_string()),
+        title: encode_title(
+            &m.title.unwrap_or_else(|| "CLI session".to_string()),
+            m.parent_session_id.as_deref(),
+        ),
         created_at: m.created_at,
         updated_at: m.updated_at,
         cwd: m.project_folder.clone(),
@@ -254,7 +283,26 @@ mod tests {
             model: Some("m".into()),
             created_at: 10,
             updated_at: 10,
+            parent_session_id: None,
         }
+    }
+
+    #[test]
+    fn title_prefix_roundtrip() {
+        assert_eq!(decode_title(&encode_title("job", Some("p-1"))), (Some("p-1".into()), "job".into()));
+        assert_eq!(decode_title("plain"), (None, "plain".into()));
+        assert_eq!(decode_title("[agent-of:] x"), (None, "[agent-of:] x".into()));
+    }
+
+    #[tokio::test]
+    async fn parent_session_id_persists() {
+        let s = store();
+        let mut m = meta("rt-child");
+        m.parent_session_id = Some("rt-parent".into());
+        s.create_session(m).await.unwrap();
+        let got = s.get_session("rt-child").await.unwrap().unwrap();
+        assert_eq!(got.parent_session_id.as_deref(), Some("rt-parent"));
+        assert_eq!(got.title.as_deref(), Some("t"));
     }
 
     #[tokio::test]

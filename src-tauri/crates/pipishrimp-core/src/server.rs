@@ -15,7 +15,8 @@ use pipishrimp_protocol::{
     InitializeResult, Notification, PermissionRespondParams, ProviderConfig, Request, RequestId,
     RunStartParams, SessionCompactParams, SessionCompactResult, SessionCreateParams, SessionCreateResult, SessionListResult, SessionRef,
     SessionResumeResult, SessionSummary, TurnCancelParams, TurnCancelResult, TurnSendParams,
-    TurnSendResult, CONFIG_KEY_PROVIDER, PROTOCOL_VERSION,
+    TurnSendResult, AgentCancelParams, AgentCancelResult, AgentListParams, AgentListResult,
+    OrchestratorConfig, CONFIG_KEY_ORCHESTRATOR, CONFIG_KEY_PROVIDER, PROTOCOL_VERSION,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -176,7 +177,9 @@ struct RpcFail(i32, String);
 impl From<RuntimeError> for RpcFail {
     fn from(e: RuntimeError) -> Self {
         let code = match &e {
-            RuntimeError::SessionNotFound(_) => error_code::INVALID_PARAMS,
+            RuntimeError::SessionNotFound(_) | RuntimeError::InvalidOptions(_) => {
+                error_code::INVALID_PARAMS
+            }
             RuntimeError::SessionBusy(_) => error_code::SESSION_BUSY,
             RuntimeError::Store(_) | RuntimeError::Compaction(_) => error_code::INTERNAL_ERROR,
         };
@@ -351,14 +354,28 @@ async fn dispatch(
             })
         }
         method::SESSION_LIST => {
+            // Worker sessions of orchestrator mode are listed through `agent.list`.
             let sessions = runtime.list_sessions().await?;
             to_json(SessionListResult {
-                sessions: sessions.into_iter().map(summary).collect(),
+                sessions: sessions
+                    .into_iter()
+                    .filter(|m| m.parent_session_id.is_none())
+                    .map(summary)
+                    .collect(),
             })
         }
         method::TURN_SEND => {
             let t: TurnSendParams = params(p)?;
             require_tool_gate(runtime, t.overrides.tool_gate)?;
+            // Per-turn override wins; otherwise the persisted `config.set "orchestrator"`.
+            let orchestrator = match t.overrides.orchestrator.clone() {
+                Some(o) => Some(o),
+                None => options
+                    .config
+                    .get(CONFIG_KEY_ORCHESTRATOR)
+                    .map_err(internal)?
+                    .and_then(|v| serde_json::from_value::<OrchestratorConfig>(v).ok()),
+            };
             let completion = CompletionContract::from_request(
                 &t.accept_commands,
                 &t.overrides.acceptance_commands,
@@ -380,6 +397,8 @@ async fn dispatch(
                         path_rewrites: t.overrides.path_rewrites,
                         tool_gate: t.overrides.tool_gate.unwrap_or(false),
                         context_window: t.overrides.context_window,
+                        orchestrator,
+                        continuation: false,
                     },
                 )
                 .await?;
@@ -400,6 +419,14 @@ async fn dispatch(
             let c: TurnCancelParams = params(p)?;
             let cancelled = runtime.cancel_turn(&c.session_id, c.turn_id.as_deref());
             to_json(TurnCancelResult { cancelled })
+        }
+        method::AGENT_LIST => {
+            let a: AgentListParams = params(p)?;
+            to_json(AgentListResult { agents: runtime.agents(&a.session_id) })
+        }
+        method::AGENT_CANCEL => {
+            let a: AgentCancelParams = params(p)?;
+            to_json(AgentCancelResult { cancelled: runtime.cancel_agent(&a.agent_id) })
         }
         method::PERMISSION_RESPOND => {
             let r: PermissionRespondParams = params(p)?;
@@ -458,6 +485,14 @@ async fn dispatch(
                 if let Some(l) = &options.provider_listener {
                     l.provider_changed(&pc);
                 }
+            } else if s.key == CONFIG_KEY_ORCHESTRATOR {
+                let oc: OrchestratorConfig = serde_json::from_value(s.value.clone()).map_err(|e| {
+                    RpcFail(error_code::INVALID_PARAMS, format!("invalid orchestrator config: {e}"))
+                })?;
+                oc.validate().map_err(|e| {
+                    RpcFail(error_code::INVALID_PARAMS, format!("invalid orchestrator config: {e}"))
+                })?;
+                options.config.set(&s.key, to_json(&oc)?).map_err(internal)?;
             } else {
                 options.config.set(&s.key, s.value).map_err(internal)?;
             }

@@ -567,6 +567,42 @@ impl Default for OrchestratorConfig {
     }
 }
 
+impl OrchestratorConfig {
+    pub const MAX_CONCURRENT_RANGE: std::ops::RangeInclusive<u32> = 1..=16;
+    pub const MAX_TOOL_ROUNDS_RANGE: std::ops::RangeInclusive<u32> = 1..=200;
+    pub const TIMEOUT_SECS_RANGE: std::ops::RangeInclusive<u64> = 1..=86_400;
+
+    /// Reject nonsensical caps (`config.set "orchestrator"` returns the message as INVALID_PARAMS).
+    pub fn validate(&self) -> Result<(), String> {
+        if !Self::MAX_CONCURRENT_RANGE.contains(&self.max_concurrent) {
+            return Err(format!(
+                "maxConcurrent must be between {} and {}",
+                Self::MAX_CONCURRENT_RANGE.start(),
+                Self::MAX_CONCURRENT_RANGE.end()
+            ));
+        }
+        if !Self::MAX_TOOL_ROUNDS_RANGE.contains(&self.worker_max_tool_rounds) {
+            return Err(format!(
+                "workerMaxToolRounds must be between {} and {}",
+                Self::MAX_TOOL_ROUNDS_RANGE.start(),
+                Self::MAX_TOOL_ROUNDS_RANGE.end()
+            ));
+        }
+        if !Self::TIMEOUT_SECS_RANGE.contains(&self.worker_timeout_secs) {
+            return Err(format!(
+                "workerTimeoutSecs must be between {} and {}",
+                Self::TIMEOUT_SECS_RANGE.start(),
+                Self::TIMEOUT_SECS_RANGE.end()
+            ));
+        }
+        let known = ["explore", "code", "review", "general"];
+        if let Some(k) = self.worker_models.keys().find(|k| !known.contains(&k.as_str())) {
+            return Err(format!("workerModels: unknown role '{k}' (expected explore, code, review or general)"));
+        }
+        Ok(())
+    }
+}
+
 /// Snapshot of one worker for `agent.list` and the agents panel.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -736,6 +772,9 @@ pub const REDACTED: &str = "<redacted>";
 
 /// Config key carrying the active LLM provider ([`ProviderConfig`]).
 pub const CONFIG_KEY_PROVIDER: &str = "provider";
+
+/// Config key carrying the orchestrator settings ([`OrchestratorConfig`]).
+pub const CONFIG_KEY_ORCHESTRATOR: &str = "orchestrator";
 
 /// Value of config key `"provider"`.
 ///

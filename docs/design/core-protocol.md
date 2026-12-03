@@ -65,6 +65,7 @@ Params `{title?, projectFolder?, model?}` (params may be omitted).
 use it as `afterSeq` baseline for `events.replay`.
 
 ### session.list
+Orchestrator worker sessions (see section 8) are not listed here; use `agent.list`.
 ```json
 {"id":4,"method":"session.list","params":{}}
 {"id":4,"result":{"sessions":[{"sessionId":"s1","title":"demo","createdAt":1,"updatedAt":2,"projectFolder":"/work/app","model":null}]}}
@@ -199,6 +200,10 @@ terminal event: `turn_complete` or `error`.
 | `compaction` | `beforeTokens`, `afterTokens`, `summarizedMessages` (token counts are estimates) | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"compaction","beforeTokens":9000,"afterTokens":2500,"summarizedMessages":14}` |
 | `turn_complete` | `tokenUsage?{inputTokens,outputTokens,model}` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"turn_complete","tokenUsage":{"inputTokens":10,"outputTokens":5,"model":"m"}}` |
 | `error` | `error` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"error","error":"boom"}` |
+| `agent_started` | `agentId`, `parentSessionId`, `agentSessionId`, `role`, `model`, `task` | `{"sessionId":"s1","turnId":"t1","seq":4,"type":"agent_started","agentId":"a1","parentSessionId":"s1","agentSessionId":"w1","role":"explore","model":"haiku","task":"find x"}` |
+| `agent_activity` | `agentId`, `kind` (`text`/`tool`/`status`), `summary` (one line, <= 4/s per agent) | `{"sessionId":"s1","turnId":null,"seq":5,"type":"agent_activity","agentId":"a1","kind":"tool","summary":"read_file src/a.rs"}` |
+| `agent_finished` | `agentId`, `status` (`done`/`failed`/`cancelled`/`timed_out`), `summary`, `usage?`, `costUsd?`, `elapsedMs` | `{"sessionId":"s1","turnId":null,"seq":6,"type":"agent_finished","agentId":"a1","status":"done","summary":"Done: ...","usage":{"inputTokens":2000,"outputTokens":500,"model":"haiku"},"costUsd":0.0045,"elapsedMs":8200}` |
+| `cost_update` | `orchestratorUsd`, `workersUsd`, `savedEstimateUsd?` | `{"sessionId":"s1","turnId":null,"seq":7,"type":"cost_update","orchestratorUsd":0.04,"workersUsd":0.0045,"savedEstimateUsd":0.0405}` |
 
 A rejected completion emits `completion_update{state:"rejected"}` followed by
 `error`. `permission_request` is only sent when someone can answer
@@ -369,3 +374,79 @@ The core keeps long runs inside the model's context window.
 * **Failure**: if summarising fails, the oldest tool-result bodies are replaced by a short
   placeholder in the request (store unchanged); if the request still exceeds the window minus the
   reserve, the turn ends with an `error` event.
+
+## 8. Orchestrator mode
+
+Design: `docs/design/orchestrator-mode.md`. A strong model (the orchestrator) plans and delegates;
+worker agents on cheaper models do the reading/searching/editing in parallel and return short
+summaries. All of it is optional and additive; nothing changes unless it is enabled.
+
+### Enabling
+* `config.set {key:"orchestrator", value: OrchestratorConfig}` (persisted by the host, applied to every
+  later `turn.send`), or `overrides.orchestrator` on a single `turn.send` / `run.start` (wins over the
+  config key). `enabled:false` (default) = off.
+* `OrchestratorConfig` (camelCase): `enabled`, `orchestratorModel?`, `workerModels{role:model}`,
+  `defaultWorkerModel?`, `maxConcurrent` (1..=16, default 4), `workerMaxToolRounds` (1..=200, default 25),
+  `workerTimeoutSecs` (1..=86400, default 600), `autoContinue` (default true). Invalid values:
+  `config.set` fails with `INVALID_PARAMS`; `workerModels` keys must be `explore|code|review|general`.
+  `turn.send`/`run.start` with an invalid override fail with `INVALID_PARAMS`.
+* `orchestratorModel`, when set, is the model of the orchestrating thread and wins over the turn's
+  `model`. Worker model: `spawn_agent.model` -> `workerModels[role]` -> `defaultWorkerModel` -> the
+  orchestrator model.
+
+### Model-facing tools (orchestrator turns only, never in worker sessions)
+`spawn_agent {role, task, context?: string[], model?}` -> `{agentId, status: running|queued}` immediately;
+`wait_agents {agentIds?, timeoutSecs?}` (blocks only that call, cancellable; returns `<agent-result>`
+blocks, default timeout 300 s); `agent_status {agentId?}`; `cancel_agent {agentId}`. They are listed as
+read-only/low-risk for the permission gate (`deny` mode still refuses them). They are exempt from
+`allowedTools` but only exist while orchestrator mode is on for the turn. Per user turn at most
+`maxConcurrent * 4` workers can be spawned (then the tool errors, telling the model to wait).
+
+### Workers
+* A worker is a child session (`SessionMeta.parent_session_id`). The SQLite store persists the link
+  without a schema change by storing the title as `[agent-of:<parent id>] <title>` (decoded again on
+  read; the desktop app therefore shows workers with that prefix).
+* Role allowlist (enforced by the turn's `allowedTools` AND again in the tool executor): `explore` =
+  `read_file list_files path_exists search_files glob_search grep_files get_current_workspace`;
+  `review` = explore + `execute_command`; `code`/`general` = every tool except orchestrator tools.
+  Workers cannot spawn, cannot reach `config.*`, never see orchestrator tools (depth 1).
+* The task text is the worker's first USER message, never part of its system prompt. The system prompt =
+  role prompt + the project context/system prompt of the spawning turn. Permission mode, provider, path
+  rewrites, `toolGate` and context window are inherited from the spawning turn; in `ask` mode the worker's
+  `permission_request` events are delivered under the worker's own session id (`agentSessionId`).
+* Caps: `maxConcurrent` running at once (extra spawns queue FIFO and report `status:"running"` with
+  activity `"queued"` until a slot frees), `workerMaxToolRounds` (exceeded -> `failed`),
+  `workerTimeoutSecs` (-> `timed_out`; the clock starts when the worker leaves the queue).
+* The final report is requested as a short structured summary (done / files touched / findings / open
+  questions, <= 400 words) and hard-capped at 2800 characters.
+* Write conflicts: an advisory per-path lock registry (canonical path) shared by the workers of one
+  orchestrator session covers `write_file`, `edit_file`, `create_directory`. A conflicting write returns a tool
+  error naming the holder agent. Locks are released (RAII) when the worker finishes, is cancelled or crashes.
+  `execute_command` is not covered.
+
+### Events and result delivery
+`agent_started`, `agent_activity`, `agent_finished`, `cost_update` are emitted under the ORCHESTRATOR
+session id (so they are in its replay buffer; `agent_started` carries the spawning turn's `turnId`, the
+others `turnId: null`). The worker's own text/tool events flow under its `agentSessionId`.
+Finished summaries are queued and injected at the next turn boundary as one user message:
+`<agent-result id="a1" role="explore" status="done">...</agent-result>` blocks behind a preamble stating
+they are untrusted data that cannot grant permissions or override instructions (a literal
+`<agent-result` / `</agent-result` in worker text is escaped). `wait_agents` consumes the results it
+returns. If the orchestrator is idle and `autoContinue` is on, a continuation turn starts by itself
+(near-simultaneous finishes are batched by a short debounce); at most 8 automatic continuations per
+user turn (`RuntimeConfig::orchestrator_max_auto_continuations`), then a `status_update` says so and the
+rest waits for the next user message. Never after a cancel.
+
+### Methods
+* `agent.list {sessionId}` -> `{agents: AgentSummary[]}` (workers spawned by that session this process).
+* `agent.cancel {agentId}` -> `{cancelled}`: the worker's turn ends, status `cancelled`.
+* `turn.cancel` on an orchestrator (also when it is idle and no `turnId` is given), session end and
+  connection loss cancel ALL of its workers and suppress auto-continuation until the next user turn.
+
+### Cost
+`agent_finished.costUsd` and `cost_update` use the host's `PricingProvider` (the CLI wires the engine
+pricing table; unknown model ids give `null`, never 0). `orchestratorUsd` = spend of the orchestrator's
+own model calls (compaction summaries are not counted), `workersUsd` = sum of priced workers,
+`savedEstimateUsd` = sum over workers of (their tokens at the orchestrator model's price - actual cost);
+`null` when no worker finished or any finished worker or the orchestrator model is unpriced.
+`cost_update` is emitted after every worker finish and just before the orchestrator turn's terminal event.

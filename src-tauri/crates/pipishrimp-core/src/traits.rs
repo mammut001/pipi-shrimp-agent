@@ -158,6 +158,11 @@ impl ToolOutput {
 #[async_trait]
 pub trait ToolExecutor: Send + Sync {
     fn list_tools(&self) -> Vec<ToolSpec>;
+    /// Tools for a turn of `session_id`. Defaults to [`list_tools`](Self::list_tools);
+    /// the orchestrator wrapper adds `spawn_agent` & co. on orchestrator turns only.
+    fn list_tools_for(&self, _session_id: &str) -> Vec<ToolSpec> {
+        self.list_tools()
+    }
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> anyhow::Result<ToolOutput>;
 
     /// Called by the protocol server with the current client connection after
@@ -177,6 +182,9 @@ pub struct SessionMeta {
     pub model: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Set for orchestrator worker sessions: the orchestrator session that spawned it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
 }
 
 impl From<SessionMeta> for pipishrimp_protocol::SessionSummary {
