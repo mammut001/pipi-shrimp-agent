@@ -373,6 +373,12 @@ pub async fn run_headless<O: Write, E: Write>(
                 }
                 rep.note(&line);
             }
+            // A plugin process failed (once per server per session): always shown.
+            Event::StatusUpdate { message }
+                if message.starts_with(pipishrimp_plugins::NOTICE_PREFIX) =>
+            {
+                rep.error(&format!("  ! {message}"));
+            }
             Event::StatusUpdate { message } if opts.verbose => {
                 rep.note(&format!("  . {message}"));
             }

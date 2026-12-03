@@ -261,6 +261,7 @@ pub fn info_cmd(paths: &Paths, name: &str, out: &mut dyn Write, err: &mut dyn Wr
         for c in &m.commands {
             let _ = writeln!(out, "    command: /{} ({})", c.name, c.file);
         }
+        crate::plugin_mcp_cmds::info_lines(paths, s, out);
         let p = &m.permissions;
         let list = |v: &[String]| {
             if v.is_empty() {

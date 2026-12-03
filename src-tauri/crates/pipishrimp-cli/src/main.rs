@@ -240,7 +240,10 @@ fn main() -> ExitCode {
             return ExitCode::from(EXIT_FAILED as u8);
         }
     };
-    ExitCode::from(rt.block_on(real_main(cli)) as u8)
+    let code = rt.block_on(real_main(cli));
+    // Plugin processes (MCP servers) never outlive the CLI, even if a task held them open.
+    pipishrimp_plugins::supervisor::shutdown_all();
+    ExitCode::from(code as u8)
 }
 
 async fn real_main(cli: Cli) -> i32 {

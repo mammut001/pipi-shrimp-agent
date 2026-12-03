@@ -11,6 +11,7 @@ pub mod model_hint;
 pub mod onboarding;
 pub mod orchestrator;
 pub mod plugin_cmds;
+pub mod plugin_mcp_cmds;
 pub mod session;
 pub mod tui;
 
