@@ -10,7 +10,9 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 use tokio::sync::mpsc;
 
+use super::input::{self, History};
 use super::render;
+use super::term;
 use super::state::{Action, ChatState, Command};
 use crate::client::{turn_params, Client, EventRx};
 use crate::launcher::CoreLauncher;
@@ -58,6 +60,10 @@ fn try_resolve(store: &dyn SecretStore) -> Result<crate::onboarding::resolve::Re
 
 async fn run(launcher: &dyn CoreLauncher, store: Arc<dyn SecretStore>, login_only: bool) -> anyhow::Result<()> {
     let mut chat = ChatState::default();
+    let hist_path = input::history_path();
+    if let Some(p) = &hist_path {
+        chat.history = History::from_entries(input::load_history(p));
+    }
     let mut client: Option<Client> = None;
     let mut events: Option<EventRx> = None;
     let mut mode = Mode::Chat;
@@ -93,7 +99,14 @@ async fn run(launcher: &dyn CoreLauncher, store: Arc<dyn SecretStore>, login_onl
     let (int_tx, mut int_rx) = mpsc::unbounded_channel::<Internal>();
 
     let mut terminal = ratatui::init();
+    term::chain_panic_hook();
+    // Stray stderr writes (from the in-process core, panics in tasks, ...) must not
+    // corrupt the alternate screen; keep them in a log until we exit.
+    let _stderr_guard = term::log_path().and_then(|p| term::StderrGuard::redirect(&p));
+    let _ = terminal.clear();
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+    let mut ticker = tokio::time::interval(Duration::from_millis(200));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let result = async {
         loop {
             terminal.draw(|f| match &mode {
@@ -148,12 +161,21 @@ async fn run(launcher: &dyn CoreLauncher, store: Arc<dyn SecretStore>, login_onl
                         (Mode::Chat, TermEvent::Paste(t)) => chat.on_paste(&t),
                         (Mode::Chat, TermEvent::Key(k)) if k.kind != KeyEventKind::Release => {
                             let action = chat.on_key(k);
+                            if let (Action::Submit(text), Some(p)) = (&action, &hist_path) {
+                                input::append_history(p, text);
+                            }
+                            if action == Action::Redraw {
+                                let _ = terminal.clear();
+                            }
                             if handle_action(action, &mut chat, &mut client, &mut events, &mut mode, launcher, store.as_ref()).await {
                                 break;
                             }
                         }
                         _ => {}
                     }
+                }
+                _ = ticker.tick() => {
+                    chat.tick = chat.tick.wrapping_add(1);
                 }
                 Some(i) = int_rx.recv() => {
                     if let (Internal::Validation(r), Mode::Onboard(o)) = (i, &mut mode) {
@@ -179,6 +201,7 @@ async fn run(launcher: &dyn CoreLauncher, store: Arc<dyn SecretStore>, login_onl
     .await;
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
+    drop(_stderr_guard);
     result
 }
 
@@ -221,7 +244,7 @@ async fn handle_action(
 ) -> bool {
     let _ = (events, launcher);
     match action {
-        Action::None => {}
+        Action::None | Action::Redraw => {}
         Action::Quit | Action::Command(Command::Quit) => return true,
         Action::Cancel => {
             if let (Some(c), Some(sid)) = (client.clone(), chat.session_id.clone()) {
@@ -249,6 +272,7 @@ async fn handle_action(
             _ => chat.notice("not connected to a core"),
         },
         Action::Command(cmd) => match cmd {
+            Command::Help => chat.notice(super::state::HELP_TEXT),
             Command::Provider => *mode = Mode::Onboard(Box::new(OnboardState::from_process_env())),
             Command::Unknown(t) => chat.notice(format!("unknown command: {t}")),
             Command::Quit => return true,

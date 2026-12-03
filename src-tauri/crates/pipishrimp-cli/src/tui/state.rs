@@ -4,6 +4,10 @@ use pipishrimp_protocol::{
     CompletionState, Event, EventEnvelope, PermissionDecision, RiskLevel, TokenUsage, ToolCall,
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::cell::Cell;
+use std::time::Instant;
+
+use super::input::{History, InputBuffer};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
@@ -28,6 +32,7 @@ pub enum Command {
     Resume(String),
     New,
     Provider,
+    Help,
     Quit,
     Unknown(String),
 }
@@ -39,13 +44,15 @@ pub enum Action {
     Command(Command),
     Cancel,
     Quit,
+    Redraw,
     Permission(String, PermissionDecision),
 }
 
 #[derive(Default)]
 pub struct ChatState {
     pub blocks: Vec<Block>,
-    pub input: String,
+    pub input: InputBuffer,
+    pub history: History,
     pub pending: Option<PendingPermission>,
     pub busy: bool,
     pub cancel_requested: bool,
@@ -54,10 +61,28 @@ pub struct ChatState {
     pub usage: TokenUsage,
     pub status: Option<String>,
     pub session_id: Option<String>,
-    /// Lines scrolled up from the bottom.
-    pub scroll: usize,
+    /// Lines scrolled up from the bottom (0 = follow the newest output).
+    /// A `Cell` because the renderer anchors/clamps it as content grows.
+    pub scroll: Cell<usize>,
+    /// Renderer feedback: total transcript lines / viewport height last frame.
+    pub last_total: Cell<usize>,
+    pub view_h: Cell<usize>,
     pub turn_id: Option<String>,
+    /// Animation frame counter, bumped by the app's timer.
+    pub tick: u64,
+    pub turn_started: Option<Instant>,
 }
+
+pub const HELP_TEXT: &str = "\
+Keys
+  Enter            send            Shift-Enter / Ctrl-J / \\+Enter   newline
+  Left/Right       move cursor     Home/End, Ctrl-A/Ctrl-E            line start/end
+  Ctrl-U / Ctrl-K  kill to line start / end      Ctrl-W  delete word
+  Up/Down          move between lines; at the first/last line recall history
+  Esc              clear input     Ctrl-L  redraw      Ctrl-T  expand/collapse tool output
+  PageUp/PageDown  scroll          Ctrl-C  cancel the turn (again to quit)   Ctrl-D  quit (empty input)
+Commands
+  /help  /sessions  /resume <id>  /new  /provider  /quit";
 
 pub fn parse_command(text: &str) -> Option<Command> {
     let t = text.trim();
@@ -68,6 +93,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
         ("resume", Some(id)) => Command::Resume(id.to_string()),
         ("new", _) => Command::New,
         ("provider", _) => Command::Provider,
+        ("help" | "?", _) => Command::Help,
         ("quit" | "exit", _) => Command::Quit,
         _ => Command::Unknown(t.to_string()),
     })
@@ -83,7 +109,13 @@ impl ChatState {
         self.busy = true;
         self.cancel_requested = false;
         self.completion = None;
-        self.scroll = 0;
+        self.scroll.set(0);
+        self.turn_started = Some(Instant::now());
+        self.history.push(text);
+    }
+
+    pub fn elapsed_secs(&self) -> u64 {
+        self.turn_started.map_or(0, |t| t.elapsed().as_secs())
     }
 
     pub fn reset_session(&mut self, id: String) {
@@ -93,7 +125,9 @@ impl ChatState {
         self.pending = None;
         self.usage = TokenUsage::default();
         self.completion = None;
-        self.scroll = 0;
+        self.scroll.set(0);
+        self.last_total.set(0);
+        self.turn_started = None;
     }
 
     pub fn apply_event(&mut self, env: EventEnvelope) {
@@ -145,6 +179,7 @@ impl ChatState {
             }
             Event::TurnComplete { token_usage } => {
                 self.busy = false;
+                self.turn_started = None;
                 self.cancel_requested = false;
                 self.pending = None;
                 if let Some(u) = token_usage {
@@ -158,6 +193,7 @@ impl ChatState {
             Event::Error { error } => {
                 self.blocks.push(Block::Error(error));
                 self.busy = false;
+                self.turn_started = None;
                 self.cancel_requested = false;
             }
         }
@@ -177,18 +213,27 @@ impl ChatState {
 
     pub fn on_paste(&mut self, text: &str) {
         if self.pending.is_none() {
-            self.input.push_str(&text.replace('\r', "\n"));
+            self.history.stop_browsing();
+            self.input.insert_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
         }
+    }
+
+    fn page(&self) -> usize {
+        self.view_h.get().saturating_sub(1).max(1)
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         if ctrl && key.code == KeyCode::Char('c') {
             if self.busy && !self.cancel_requested {
                 self.cancel_requested = true;
                 return Action::Cancel;
             }
             return Action::Quit;
+        }
+        if ctrl && key.code == KeyCode::Char('l') {
+            return Action::Redraw;
         }
         if let Some(p) = &self.pending {
             let d = match key.code {
@@ -206,32 +251,76 @@ impl ChatState {
                 None => Action::None,
             };
         }
+        // Any edit leaves history browsing (Up/Down re-enter it).
+        if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            self.history.stop_browsing();
+        }
         match key.code {
             KeyCode::Char('d') if ctrl && self.input.is_empty() => Action::Quit,
+            KeyCode::Char('d') if ctrl => {
+                self.input.delete();
+                Action::None
+            }
             KeyCode::Char('t') if ctrl => {
                 self.toggle_tools();
                 Action::None
             }
             KeyCode::Char('j') if ctrl => {
-                self.input.push('\n');
+                self.input.insert_char('\n');
+                Action::None
+            }
+            KeyCode::Char('a') if ctrl => {
+                self.input.home();
+                Action::None
+            }
+            KeyCode::Char('e') if ctrl => {
+                self.input.end();
+                Action::None
+            }
+            KeyCode::Char('u') if ctrl => {
+                self.input.kill_to_start();
+                Action::None
+            }
+            KeyCode::Char('k') if ctrl => {
+                self.input.kill_to_end();
+                Action::None
+            }
+            KeyCode::Char('w') if ctrl => {
+                self.input.delete_word();
+                Action::None
+            }
+            KeyCode::Char('b') if alt => {
+                self.input.word_left();
+                Action::None
+            }
+            KeyCode::Char('f') if alt => {
+                self.input.word_right();
+                Action::None
+            }
+            KeyCode::Esc => {
+                self.input.clear();
                 Action::None
             }
             KeyCode::Enter => {
                 if key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) {
-                    self.input.push('\n');
+                    self.input.insert_char('\n');
                     return Action::None;
                 }
-                if self.input.ends_with('\\') {
-                    self.input.pop();
-                    self.input.push('\n');
+                if self.input.at_end() && self.input.text().ends_with('\\') {
+                    self.input.backspace();
+                    self.input.insert_char('\n');
                     return Action::None;
                 }
-                let text = self.input.trim().to_string();
+                let text = self.input.text().trim().to_string();
                 if text.is_empty() {
                     return Action::None;
                 }
                 if let Some(cmd) = parse_command(&text) {
                     self.input.clear();
+                    if cmd == Command::Help {
+                        self.notice(HELP_TEXT);
+                        return Action::None;
+                    }
                     return Action::Command(cmd);
                 }
                 if self.busy {
@@ -241,20 +330,72 @@ impl ChatState {
                 self.input.clear();
                 Action::Submit(text)
             }
+            KeyCode::Backspace if alt || ctrl => {
+                self.input.delete_word();
+                Action::None
+            }
             KeyCode::Backspace => {
-                self.input.pop();
+                self.input.backspace();
+                Action::None
+            }
+            KeyCode::Delete => {
+                self.input.delete();
+                Action::None
+            }
+            KeyCode::Left if ctrl || alt => {
+                self.input.word_left();
+                Action::None
+            }
+            KeyCode::Right if ctrl || alt => {
+                self.input.word_right();
+                Action::None
+            }
+            KeyCode::Left => {
+                self.input.left();
+                Action::None
+            }
+            KeyCode::Right => {
+                self.input.right();
+                Action::None
+            }
+            KeyCode::Home => {
+                self.input.home();
+                Action::None
+            }
+            KeyCode::End => {
+                self.input.end();
+                Action::None
+            }
+            KeyCode::Up => {
+                if !self.input.up() {
+                    let cur = self.input.text().to_string();
+                    if let Some(h) = self.history.prev(&cur) {
+                        let h = h.to_string();
+                        self.input.set(&h);
+                    }
+                }
+                Action::None
+            }
+            KeyCode::Down => {
+                if !self.input.down() && self.history.browsing() {
+                    if let Some(h) = self.history.newer() {
+                        let h = h.to_string();
+                        self.input.set(&h);
+                    }
+                }
                 Action::None
             }
             KeyCode::PageUp => {
-                self.scroll = self.scroll.saturating_add(10);
+                let max = self.last_total.get().saturating_sub(self.view_h.get());
+                self.scroll.set((self.scroll.get() + self.page()).min(max));
                 Action::None
             }
             KeyCode::PageDown => {
-                self.scroll = self.scroll.saturating_sub(10);
+                self.scroll.set(self.scroll.get().saturating_sub(self.page()));
                 Action::None
             }
             KeyCode::Char(c) if !ctrl => {
-                self.input.push(c);
+                self.input.insert_char(c);
                 Action::None
             }
             _ => Action::None,
@@ -352,7 +493,7 @@ mod tests {
         s.on_key(key(KeyCode::Char('b')));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
         s.on_key(key(KeyCode::Char('c')));
-        assert_eq!(s.input, "a\nb\nc");
+        assert_eq!(s.input.text(), "a\nb\nc");
         assert_eq!(s.on_key(key(KeyCode::Enter)), Action::Submit("a\nb\nc".into()));
         assert!(s.input.is_empty());
     }
@@ -393,5 +534,86 @@ mod tests {
         e.session_id = "other".into();
         s.apply_event(e);
         assert!(s.blocks.is_empty());
+    }
+
+    fn type_str(s: &mut ChatState, t: &str) {
+        for c in t.chars() {
+            s.on_key(key(KeyCode::Char(c)));
+        }
+    }
+
+    #[test]
+    fn line_editing_keys() {
+        let mut s = st();
+        type_str(&mut s, "hello world");
+        s.on_key(key(KeyCode::Left));
+        s.on_key(key(KeyCode::Backspace));
+        assert_eq!(s.input.text(), "hello word");
+        s.on_key(ctrl('a'));
+        s.on_key(key(KeyCode::Delete));
+        assert_eq!(s.input.text(), "ello word");
+        s.on_key(ctrl('e'));
+        s.on_key(ctrl('w'));
+        assert_eq!(s.input.text(), "ello ");
+        s.on_key(ctrl('u'));
+        assert_eq!(s.input.text(), "");
+        type_str(&mut s, "ab");
+        s.on_key(key(KeyCode::Home));
+        s.on_key(ctrl('k'));
+        assert_eq!(s.input.text(), "");
+        type_str(&mut s, "junk");
+        s.on_key(key(KeyCode::Esc));
+        assert!(s.input.is_empty());
+        assert_eq!(s.on_key(ctrl('l')), Action::Redraw);
+    }
+
+    #[test]
+    fn history_up_down_and_draft() {
+        let mut s = st();
+        for m in ["first", "second"] {
+            type_str(&mut s, m);
+            assert_eq!(s.on_key(key(KeyCode::Enter)), Action::Submit(m.into()));
+            s.begin_turn(m);
+            s.busy = false;
+        }
+        type_str(&mut s, "draft");
+        s.on_key(key(KeyCode::Up));
+        assert_eq!(s.input.text(), "second");
+        s.on_key(key(KeyCode::Up));
+        assert_eq!(s.input.text(), "first");
+        s.on_key(key(KeyCode::Down));
+        s.on_key(key(KeyCode::Down));
+        assert_eq!(s.input.text(), "draft");
+    }
+
+    #[test]
+    fn up_in_multiline_moves_cursor_first() {
+        let mut s = st();
+        s.history.push("old");
+        type_str(&mut s, "a");
+        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        type_str(&mut s, "b");
+        s.on_key(key(KeyCode::Up));
+        assert_eq!(s.input.text(), "a\nb");
+        s.on_key(key(KeyCode::Up));
+        assert_eq!(s.input.text(), "old");
+    }
+
+    #[test]
+    fn help_command_adds_notice_and_is_not_recorded() {
+        let mut s = st();
+        type_str(&mut s, "/help");
+        assert_eq!(s.on_key(key(KeyCode::Enter)), Action::None);
+        assert!(matches!(s.blocks.last(), Some(Block::Notice(t)) if t.contains("Ctrl-K") && t.contains("/resume")));
+        assert!(s.history.entries().is_empty());
+    }
+
+    #[test]
+    fn paste_inserts_at_cursor() {
+        let mut s = st();
+        type_str(&mut s, "ad");
+        s.on_key(key(KeyCode::Left));
+        s.on_paste("b\r\nc");
+        assert_eq!(s.input.text(), "ab\ncd");
     }
 }
