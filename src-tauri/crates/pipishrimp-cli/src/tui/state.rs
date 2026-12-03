@@ -80,7 +80,9 @@ Keys
   Ctrl-U / Ctrl-K  kill to line start / end      Ctrl-W  delete word
   Up/Down          move between lines; at the first/last line recall history
   Esc              clear input     Ctrl-L  redraw      Ctrl-T  expand/collapse tool output
-  PageUp/PageDown  scroll          Ctrl-C  cancel the turn (again to quit)   Ctrl-D  quit (empty input)
+  PageUp/PageDown  scroll
+  Ctrl-C           cancel the turn (again to quit)
+  Ctrl-D           quit (when the input is empty)
 Commands
   /help  /sessions  /resume <id>  /new  /provider  /quit";
 
