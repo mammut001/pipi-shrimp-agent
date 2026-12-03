@@ -68,6 +68,14 @@ pub mod error_code {
     /// Client -> core error response to `capability.invoke`: the client does
     /// not provide the capability / tool, or it is not usable right now.
     pub const CAPABILITY_UNAVAILABLE: i32 = -32003;
+    /// A plugin connection (restricted role) called a method it may not use, or
+    /// named a session it does not own. Deliberately identical for "not yours" and
+    /// "does not exist" so session ids cannot be probed.
+    pub const SCOPE_DENIED: i32 = -32004;
+    /// A per-connection limit was hit (sessions, concurrent turns, request size).
+    pub const LIMIT_EXCEEDED: i32 = -32005;
+    /// The connection's request rate limit (token bucket) is exhausted; retry later.
+    pub const RATE_LIMITED: i32 = -32006;
 }
 
 /// Method names. Each constant documents `params -> result` in a JSON-Schema-ish
@@ -135,6 +143,32 @@ pub mod method {
     pub const TOOL_GATE: &str = "tool.gate";
 }
 
+/// Every method name in [`method`], for completeness checks (tests, docs).
+pub mod method_all {
+    use super::method::*;
+    pub const ALL: &[&str] = &[
+        INITIALIZE,
+        SESSION_CREATE,
+        SESSION_RESUME,
+        SESSION_LIST,
+        TURN_SEND,
+        SESSION_COMPACT,
+        TURN_CANCEL,
+        PERMISSION_RESPOND,
+        CONFIG_GET,
+        CONFIG_SET,
+        RUN_START,
+        AGENT_LIST,
+        AGENT_CANCEL,
+        EVENTS_REPLAY,
+        EVENTS_LAGGED,
+        EVENT,
+        CAPABILITY_INVOKE,
+        CAPABILITY_CANCEL,
+        TOOL_GATE,
+    ];
+}
+
 /// Capability names a client may advertise in `initialize.capabilities`.
 pub mod capability {
     /// The client can drive a browser (`browser_*` tools).
@@ -153,6 +187,76 @@ pub struct InitializeParams {
     /// Capabilities the client itself provides (e.g. `permission.prompt`, `browser`).
     #[serde(default)]
     pub capabilities: Vec<String>,
+}
+
+/// `initialize` params of a plugin connection (restricted role, see
+/// docs/design/core-protocol.md "Plugin connections"). A superset of
+/// [`InitializeParams`]: `client` is ignored (a plugin is not a `ClientKind`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginInitializeParams {
+    pub protocol_version: u32,
+    #[serde(default)]
+    pub client: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub plugin: Option<PluginDeclaration>,
+}
+
+/// What a plugin declares in `initialize`: who it is and the tools it provides.
+///
+/// ```json
+/// {"name":"notes","version":"1.0.0","tools":[{"name":"add","description":"Add a note"}],"sessionScopedTools":true}
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginDeclaration {
+    /// Must equal the name the host started the connection with.
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Tools the plugin answers `capability.invoke` for. The model sees them as
+    /// `<plugin>__<tool>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ProviderToolSpec>,
+    /// Tools are visible only in sessions this plugin created (default: global).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub session_scoped_tools: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// One provider tool as declared by the provider. Everything is validated and
+/// clamped by the core: `readOnly` unspecified = false; `risk` unspecified =
+/// `high`; a tool that is not `readOnly` is never below `medium`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderToolSpec {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// JSON schema (an object) of the arguments.
+    #[serde(default = "default_schema")]
+    pub input_schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<RiskLevel>,
+}
+
+fn default_schema() -> Value {
+    serde_json::json!({"type": "object"})
+}
+
+/// Params of `session.list`: `{includePluginSessions?: bool}` (default false).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionListParams {
+    #[serde(default)]
+    pub include_plugin_sessions: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -720,6 +824,12 @@ pub struct SessionSummary {
     pub updated_at: i64,
     pub project_folder: Option<String>,
     pub model: Option<String>,
+    /// Name of the plugin that created the session (absent for client sessions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    /// The creating plugin's connection is gone (absent/false otherwise).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detached: bool,
 }
 
 /// Result of `session.create`: `{sessionId, session}`.

@@ -16,7 +16,7 @@ use crate::traits::{ToolContext, ToolExecutor, ToolOutput, ToolSpec};
 use async_trait::async_trait;
 use pipishrimp_protocol::{
     capability, method, CapabilityCancelParams, CapabilityInvokeParams, CapabilityInvokeResult,
-    RiskLevel, RpcError, ToolCall, ToolGateParams, ToolGateResult,
+    ProviderToolSpec, RiskLevel, RpcError, ToolCall, ToolGateParams, ToolGateResult,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -418,20 +418,344 @@ fn specs_for(capability: &str) -> Vec<ToolSpec> {
     }
 }
 
+// ------------------------------------------------------------- providers
+
+/// Most tools one provider may declare.
+pub const MAX_PROVIDER_TOOLS: usize = 64;
+/// Longest model-visible tool name (`<provider>__<tool>`).
+pub const MAX_TOOL_NAME_LEN: usize = 64;
+/// Longest accepted tool description, in bytes.
+pub const MAX_TOOL_DESCRIPTION_BYTES: usize = 2048;
+/// Longest accepted serialized input schema, in bytes.
+pub const MAX_TOOL_SCHEMA_BYTES: usize = 16 * 1024;
+/// Provider results are truncated to this many bytes.
+pub const MAX_PROVIDER_RESULT_BYTES: usize = 64 * 1024;
+
+/// Provider names that would read like a built-in namespace.
+const RESERVED_PROVIDER_NAMES: &[&str] = &[
+    "browser", "mcp", "core", "builtin", "system", "tool", "tools", "agent",
+];
+
+/// Why a provider could not be attached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderError {
+    /// Name charset/length, or a reserved name.
+    InvalidName(String),
+    /// A provider with this name is already attached.
+    Duplicate(String),
+    /// A declared tool is invalid (name, description/schema caps, duplicates, ...).
+    InvalidTool(String),
+    /// The executor has no provider support (not wrapped in a
+    /// [`ClientCapabilityToolExecutor`]).
+    Unsupported,
+}
+
+impl std::fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidName(m) => write!(f, "invalid provider name: {m}"),
+            Self::Duplicate(n) => write!(f, "a provider named '{n}' is already attached"),
+            Self::InvalidTool(m) => write!(f, "invalid provider tool: {m}"),
+            Self::Unsupported => write!(f, "this runtime's tool executor has no provider support"),
+        }
+    }
+}
+
+impl std::error::Error for ProviderError {}
+
+/// Options of [`ProviderRegistry::attach`].
+#[derive(Debug, Clone, Default)]
+pub struct ProviderOptions {
+    /// Tools are visible only in sessions created by `owner` (requires `owner`).
+    pub session_scoped: bool,
+    /// Plugin whose sessions a scoped provider's tools are visible in.
+    pub owner: Option<String>,
+}
+
+struct ProviderEntry {
+    id: u64,
+    name: String,
+    link: Arc<ClientLink>,
+    /// Model-visible specs (namespaced names).
+    specs: Vec<ToolSpec>,
+    /// namespaced name -> the provider's own tool name.
+    remote: HashMap<String, String>,
+    session_scoped: bool,
+    owner: Option<String>,
+}
+
+/// The extra capability providers of one executor. Cheap to share.
+pub struct ProviderRegistry {
+    inner: Arc<dyn ToolExecutor>,
+    entries: Mutex<Vec<Arc<ProviderEntry>>>,
+    next_id: AtomicU64,
+    owners: RwLock<Option<Arc<crate::scope::SessionOwners>>>,
+}
+
+/// Detaches its provider when dropped (or via [`detach`](Self::detach)).
+/// In-flight calls are not aborted by a detach; they end when their link
+/// closes or they time out. New calls fail with a clear error.
+pub struct ProviderHandle {
+    registry: Arc<ProviderRegistry>,
+    id: u64,
+    name: String,
+}
+
+impl ProviderHandle {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn detach(self) {}
+}
+
+impl Drop for ProviderHandle {
+    fn drop(&mut self) {
+        self.registry
+            .entries
+            .lock()
+            .unwrap()
+            .retain(|e| e.id != self.id);
+    }
+}
+
+impl std::fmt::Debug for ProviderHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderHandle")
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
+fn valid_tool_name(n: &str) -> bool {
+    let mut c = n.chars();
+    matches!(c.next(), Some(f) if f.is_ascii_alphanumeric())
+        && c.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Validate one declared tool and clamp its metadata. Unspecified = not
+/// read-only + `high`; a tool that is not read-only is never below `medium`;
+/// a read-only tool without a declared risk is `medium`.
+fn clamp_spec(provider: &str, t: &ProviderToolSpec) -> Result<ToolSpec, ProviderError> {
+    let bad = |m: String| ProviderError::InvalidTool(m);
+    if !valid_tool_name(&t.name) {
+        return Err(bad(format!(
+            "tool name '{}' must match [A-Za-z0-9][A-Za-z0-9_-]*",
+            t.name
+        )));
+    }
+    let full = format!("{provider}__{}", t.name);
+    if full.len() > MAX_TOOL_NAME_LEN {
+        return Err(bad(format!(
+            "'{full}' is longer than {MAX_TOOL_NAME_LEN} characters"
+        )));
+    }
+    if t.description.len() > MAX_TOOL_DESCRIPTION_BYTES {
+        return Err(bad(format!(
+            "description of '{}' exceeds {MAX_TOOL_DESCRIPTION_BYTES} bytes",
+            t.name
+        )));
+    }
+    if !t.input_schema.is_object() {
+        return Err(bad(format!(
+            "inputSchema of '{}' must be a JSON object",
+            t.name
+        )));
+    }
+    if t.input_schema.to_string().len() > MAX_TOOL_SCHEMA_BYTES {
+        return Err(bad(format!(
+            "inputSchema of '{}' exceeds {MAX_TOOL_SCHEMA_BYTES} bytes",
+            t.name
+        )));
+    }
+    let read_only = t.read_only == Some(true);
+    let risk = match (read_only, t.risk) {
+        (true, r) => r.unwrap_or(RiskLevel::Medium),
+        (false, None) => RiskLevel::High,
+        (false, Some(RiskLevel::Low)) => RiskLevel::Medium,
+        (false, Some(r)) => r,
+    };
+    Ok(ToolSpec {
+        name: full,
+        description: t.description.clone(),
+        input_schema: t.input_schema.clone(),
+        read_only,
+        risk,
+    })
+}
+
+impl ProviderRegistry {
+    fn new(inner: Arc<dyn ToolExecutor>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            entries: Mutex::new(Vec::new()),
+            next_id: AtomicU64::new(1),
+            owners: RwLock::new(None),
+        })
+    }
+
+    /// Session ownership used to scope tools (the runtime binds its own).
+    pub fn bind_owners(&self, owners: Arc<crate::scope::SessionOwners>) {
+        *self.owners.write().unwrap() = Some(owners);
+    }
+
+    /// Attach a provider. `specs` are validated (see [`clamp_spec`] rules in
+    /// the module docs); the model sees `<name>__<tool>`. Names that equal a
+    /// built-in tool or a browser tool are refused, as are duplicates.
+    pub fn attach(
+        self: &Arc<Self>,
+        name: &str,
+        link: Arc<ClientLink>,
+        specs: &[ProviderToolSpec],
+        options: ProviderOptions,
+    ) -> Result<ProviderHandle, ProviderError> {
+        if !crate::scope::valid_plugin_name(name) {
+            return Err(ProviderError::InvalidName(format!(
+                "'{name}' must match [a-z0-9][a-z0-9-]{{0,31}}"
+            )));
+        }
+        if RESERVED_PROVIDER_NAMES.contains(&name) {
+            return Err(ProviderError::InvalidName(format!("'{name}' is reserved")));
+        }
+        if options.session_scoped && options.owner.is_none() {
+            return Err(ProviderError::InvalidName(
+                "a session-scoped provider needs an owner".into(),
+            ));
+        }
+        if specs.len() > MAX_PROVIDER_TOOLS {
+            return Err(ProviderError::InvalidTool(format!(
+                "more than {MAX_PROVIDER_TOOLS} tools"
+            )));
+        }
+        let reserved: HashSet<String> = self
+            .inner
+            .list_tools()
+            .into_iter()
+            .map(|s| s.name)
+            .chain(browser_specs().into_iter().map(|s| s.name))
+            .collect();
+        let mut clamped = Vec::with_capacity(specs.len());
+        let mut remote = HashMap::new();
+        for t in specs {
+            let spec = clamp_spec(name, t)?;
+            if reserved.contains(&spec.name) {
+                return Err(ProviderError::InvalidTool(format!(
+                    "'{}' would shadow a built-in tool",
+                    spec.name
+                )));
+            }
+            if remote.insert(spec.name.clone(), t.name.clone()).is_some() {
+                return Err(ProviderError::InvalidTool(format!(
+                    "duplicate tool '{}'",
+                    t.name
+                )));
+            }
+            clamped.push(spec);
+        }
+        let mut entries = self.entries.lock().unwrap();
+        // A provider whose link closed is gone for good: reclaim its name.
+        entries.retain(|e| !e.link.is_closed());
+        if entries.iter().any(|e| e.name == name) {
+            return Err(ProviderError::Duplicate(name.to_string()));
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        entries.push(Arc::new(ProviderEntry {
+            id,
+            name: name.to_string(),
+            link,
+            specs: clamped,
+            remote,
+            session_scoped: options.session_scoped,
+            owner: options.owner,
+        }));
+        Ok(ProviderHandle {
+            registry: self.clone(),
+            id,
+            name: name.to_string(),
+        })
+    }
+
+    fn visible(&self, e: &ProviderEntry, session_id: Option<&str>) -> bool {
+        if e.link.is_closed() {
+            return false;
+        }
+        if !e.session_scoped {
+            return true;
+        }
+        let (Some(sid), Some(owner)) = (session_id, e.owner.as_deref()) else {
+            return false;
+        };
+        self.owners
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|o| o.plugin_of(sid))
+            .is_some_and(|p| p == owner)
+    }
+
+    /// Provider tools visible in `session_id` (`None` = global tools only).
+    fn specs_for(&self, session_id: Option<&str>) -> Vec<ToolSpec> {
+        let entries: Vec<_> = self.entries.lock().unwrap().clone();
+        entries
+            .iter()
+            .filter(|e| self.visible(e, session_id))
+            .flat_map(|e| e.specs.iter().cloned())
+            .collect()
+    }
+
+    fn find(&self, tool: &str) -> Option<(Arc<ProviderEntry>, String)> {
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|e| e.remote.get(tool).map(|r| (e.clone(), r.clone())))
+    }
+
+    /// Names of the attached providers (diagnostics).
+    pub fn provider_names(&self) -> Vec<String> {
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.name.clone())
+            .collect()
+    }
+}
+
+fn truncate_result(mut s: String) -> String {
+    if s.len() <= MAX_PROVIDER_RESULT_BYTES {
+        return s;
+    }
+    let mut cut = MAX_PROVIDER_RESULT_BYTES;
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let total = s.len();
+    s.truncate(cut);
+    s.push_str(&format!(
+        "\n[output truncated: {total} bytes, kept the first {cut}]"
+    ));
+    s
+}
+
 // ------------------------------------------------------------- executor
 
 /// Composes the engine executor with client-provided capability tools.
 /// Tool name routing: names of known capability tools go to the client (when
-/// it advertised the capability), everything else goes to `inner`.
+/// it advertised the capability), names of attached provider tools
+/// (`<provider>__<tool>`) go to that provider's link, everything else goes to
+/// `inner`.
 pub struct ClientCapabilityToolExecutor {
     inner: Arc<dyn ToolExecutor>,
     link: RwLock<Option<Arc<ClientLink>>>,
+    providers: Arc<ProviderRegistry>,
     timeout: Duration,
 }
 
 impl ClientCapabilityToolExecutor {
     pub fn new(inner: Arc<dyn ToolExecutor>) -> Self {
         Self {
+            providers: ProviderRegistry::new(inner.clone()),
             inner,
             link: RwLock::new(None),
             timeout: DEFAULT_CAPABILITY_TIMEOUT,
@@ -446,24 +770,80 @@ impl ClientCapabilityToolExecutor {
     fn live_link(&self) -> Option<Arc<ClientLink>> {
         self.link.read().unwrap().clone().filter(|l| !l.is_closed())
     }
+
+    fn parse_args(call: &ToolCall) -> Result<Value, ToolOutput> {
+        if call.arguments.trim().is_empty() {
+            return Ok(json!({}));
+        }
+        match serde_json::from_str(&call.arguments) {
+            Ok(v @ Value::Object(_)) => Ok(v),
+            Ok(_) => Err(ToolOutput::error(format!(
+                "Arguments for tool '{}' must be a JSON object",
+                call.name
+            ))),
+            Err(e) => Err(ToolOutput::error(format!(
+                "Invalid JSON arguments for tool '{}': {e}",
+                call.name
+            ))),
+        }
+    }
+
+    async fn execute_provider(
+        &self,
+        entry: Arc<ProviderEntry>,
+        remote_name: String,
+        call: &ToolCall,
+        ctx: &ToolContext,
+    ) -> ToolOutput {
+        if !self.providers.visible(&entry, Some(&ctx.session_id)) {
+            return ToolOutput::error(format!(
+                "Tool '{}' is not available: provider '{}' is disconnected or not usable in this session.",
+                call.name, entry.name
+            ));
+        }
+        let arguments = match Self::parse_args(call) {
+            Ok(v) => v,
+            Err(o) => return o,
+        };
+        let routed = ToolCall {
+            name: remote_name,
+            ..call.clone()
+        };
+        match entry
+            .link
+            .invoke(&entry.name, &routed, arguments, ctx, self.timeout)
+            .await
+        {
+            Ok(r) => ToolOutput {
+                content: truncate_result(r.content),
+                is_error: r.is_error,
+            },
+            Err(e) => ToolOutput::error(format!(
+                "Provider '{}' failed to run tool '{}': {e}",
+                entry.name, call.name
+            )),
+        }
+    }
 }
 
 #[async_trait]
 impl ToolExecutor for ClientCapabilityToolExecutor {
     fn list_tools(&self) -> Vec<ToolSpec> {
-        let mut tools = self.inner.list_tools();
-        if let Some(link) = self.live_link() {
-            // Only the browser capability provides tools today; add more here as they appear.
-            let cap = capability::BROWSER;
-            if link.has(cap) {
-                tools.extend(specs_for(cap));
-            }
-        }
-        tools
+        self.tools_in(None)
+    }
+
+    fn list_tools_for(&self, session_id: &str) -> Vec<ToolSpec> {
+        self.tools_in(Some(session_id))
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> anyhow::Result<ToolOutput> {
         let Some(cap) = capability_for_tool(&call.name) else {
+            // Provider tools never shadow what `inner` serves.
+            if let Some((entry, remote)) = self.providers.find(&call.name) {
+                if !self.inner.list_tools().iter().any(|s| s.name == call.name) {
+                    return Ok(self.execute_provider(entry, remote, call, ctx).await);
+                }
+            }
             return self.inner.execute(call, ctx).await;
         };
         let Some(link) = self.live_link().filter(|l| l.has(cap)) else {
@@ -472,24 +852,9 @@ impl ToolExecutor for ClientCapabilityToolExecutor {
                 call.name
             )));
         };
-        let arguments: Value = if call.arguments.trim().is_empty() {
-            json!({})
-        } else {
-            match serde_json::from_str(&call.arguments) {
-                Ok(v @ Value::Object(_)) => v,
-                Ok(_) => {
-                    return Ok(ToolOutput::error(format!(
-                        "Arguments for tool '{}' must be a JSON object",
-                        call.name
-                    )))
-                }
-                Err(e) => {
-                    return Ok(ToolOutput::error(format!(
-                        "Invalid JSON arguments for tool '{}': {e}",
-                        call.name
-                    )))
-                }
-            }
+        let arguments = match Self::parse_args(call) {
+            Ok(v) => v,
+            Err(o) => return Ok(o),
         };
         Ok(
             match link.invoke(cap, call, arguments, ctx, self.timeout).await {
@@ -508,8 +873,40 @@ impl ToolExecutor for ClientCapabilityToolExecutor {
     fn attach_client(&self, link: Option<Arc<ClientLink>>) {
         *self.link.write().unwrap() = link;
     }
+
+    fn provider_registry(&self) -> Option<Arc<ProviderRegistry>> {
+        Some(self.providers.clone())
+    }
 }
 
+impl ClientCapabilityToolExecutor {
+    fn tools_in(&self, session_id: Option<&str>) -> Vec<ToolSpec> {
+        let mut tools = match session_id {
+            Some(s) => self.inner.list_tools_for(s),
+            None => self.inner.list_tools(),
+        };
+        self.append_client_tools(&mut tools, session_id);
+        tools
+    }
+
+    fn append_client_tools(&self, tools: &mut Vec<ToolSpec>, session_id: Option<&str>) {
+        if let Some(link) = self.live_link() {
+            // Only the browser capability provides tools today; add more here as they appear.
+            let cap = capability::BROWSER;
+            if link.has(cap) {
+                tools.extend(specs_for(cap));
+            }
+        }
+        // A provider tool never shadows a name that is already listed.
+        let have: HashSet<String> = tools.iter().map(|t| t.name.clone()).collect();
+        tools.extend(
+            self.providers
+                .specs_for(session_id)
+                .into_iter()
+                .filter(|s| !have.contains(&s.name)),
+        );
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
