@@ -295,6 +295,29 @@ mod tests {
         assert!(s.get_session("rt-3").await.unwrap().unwrap().updated_at > 10);
     }
 
+    #[tokio::test]
+    async fn compaction_marker_survives_sqlite_roundtrip() {
+        use pipishrimp_core::compaction::{CompactionMarker, SessionContext};
+        let s = store();
+        s.create_session(meta("rt-4")).await.unwrap();
+        let marker = CompactionMarker {
+            summarized_messages: 1,
+            summary: "S: a\nb".into(),
+            before_tokens: 100,
+            after_tokens: 20,
+        };
+        s.append_messages(
+            "rt-4",
+            &[ChatMessage::user("old"), marker.to_message(), ChatMessage::user("new")],
+        )
+        .await
+        .unwrap();
+        let ctx = SessionContext::from_stored(s.load_messages("rt-4").await.unwrap());
+        assert_eq!(ctx.raw.len(), 2);
+        assert_eq!(ctx.marker, Some(marker));
+        assert_eq!(ctx.view(0).len(), 2);
+    }
+
     #[test]
     fn timestamps_strictly_increase() {
         let a = next_ts();

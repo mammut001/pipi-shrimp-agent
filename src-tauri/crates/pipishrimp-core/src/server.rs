@@ -13,7 +13,7 @@ use pipishrimp_protocol::{
     error_code, method, ConfigGetParams, ConfigGetResult, ConfigSetParams, ConfigSetResult,
     EventsLaggedParams, EventsReplayParams, EventsReplayResult, InitializeParams,
     InitializeResult, Notification, PermissionRespondParams, ProviderConfig, Request, RequestId,
-    RunStartParams, SessionCreateParams, SessionCreateResult, SessionListResult, SessionRef,
+    RunStartParams, SessionCompactParams, SessionCompactResult, SessionCreateParams, SessionCreateResult, SessionListResult, SessionRef,
     SessionResumeResult, SessionSummary, TurnCancelParams, TurnCancelResult, TurnSendParams,
     TurnSendResult, CONFIG_KEY_PROVIDER, PROTOCOL_VERSION,
 };
@@ -178,7 +178,7 @@ impl From<RuntimeError> for RpcFail {
         let code = match &e {
             RuntimeError::SessionNotFound(_) => error_code::INVALID_PARAMS,
             RuntimeError::SessionBusy(_) => error_code::SESSION_BUSY,
-            RuntimeError::Store(_) => error_code::INTERNAL_ERROR,
+            RuntimeError::Store(_) | RuntimeError::Compaction(_) => error_code::INTERNAL_ERROR,
         };
         RpcFail(code, e.to_string())
     }
@@ -379,10 +379,22 @@ async fn dispatch(
                         provider: t.overrides.provider,
                         path_rewrites: t.overrides.path_rewrites,
                         tool_gate: t.overrides.tool_gate.unwrap_or(false),
+                        context_window: t.overrides.context_window,
                     },
                 )
                 .await?;
             Ok(serde_json::to_value(TurnSendResult { turn_id }).unwrap())
+        }
+        method::SESSION_COMPACT => {
+            let c: SessionCompactParams = params(p)?;
+            let o = runtime.compact_session(&c.session_id, c.instructions).await?;
+            to_json(SessionCompactResult {
+                compacted: o.compacted,
+                before_tokens: o.before_tokens,
+                after_tokens: o.after_tokens,
+                summarized_messages: o.summarized_messages as u64,
+                reason: o.reason,
+            })
         }
         method::TURN_CANCEL => {
             let c: TurnCancelParams = params(p)?;

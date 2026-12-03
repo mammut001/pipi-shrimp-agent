@@ -117,6 +117,8 @@ export interface TurnOverrides {
   pathRewrites?: PathRewrite[];
   /** Ask this client (`tool.gate`) before every tool call. Needs the `tool_gate` capability. */
   toolGate?: boolean;
+  /** Context window (tokens) for this turn's automatic compaction threshold. */
+  contextWindow?: number;
 }
 
 /** See `PathRewrite` in pipishrimp-protocol: whole-component prefix mapping, `except` prefixes stay as-is. */
@@ -186,12 +188,25 @@ export interface EventsReplayResult {
   truncated: boolean;
 }
 
+export interface SessionCompactParams {
+  sessionId: string;
+  instructions?: string;
+}
+export interface SessionCompactResult {
+  compacted: boolean;
+  beforeTokens: number;
+  afterTokens: number;
+  summarizedMessages: number;
+  reason?: string;
+}
+
 export interface MethodMap {
   initialize: [InitializeParams, InitializeResult];
   'session.create': [SessionCreateParams | undefined, SessionCreateResult];
   'session.resume': [SessionResumeParams, SessionResumeResult];
   'session.list': [Record<string, never> | undefined, SessionListResult];
   'turn.send': [TurnSendParams, TurnSendResult];
+  'session.compact': [SessionCompactParams, SessionCompactResult];
   'turn.cancel': [TurnCancelParams, TurnCancelResult];
   'permission.respond': [PermissionRespondParams, Record<string, never>];
   'config.set': [ConfigSetParams, { key: string }];
@@ -228,6 +243,12 @@ export type CoreEventBody =
       suggestedScope?: string | null;
     }
   | { type: 'completion_update'; state: CompletionState; detail?: string | null }
+  | {
+      type: 'compaction';
+      beforeTokens: number;
+      afterTokens: number;
+      summarizedMessages: number;
+    }
   | { type: 'turn_complete'; tokenUsage?: TokenUsageWire | null }
   | { type: 'error'; error: string };
 

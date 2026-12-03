@@ -13,6 +13,10 @@ use crate::completion::{
     run_acceptance_commands, CompletionContract, CompletionLedger, CompletionLedgerEntry,
     StallSignalInput,
 };
+use crate::compaction::{
+    self, compact_context, CompactParams, CompactError, CompactionConfig, CompactionMarker,
+    SessionContext,
+};
 use crate::traits::*;
 use futures::StreamExt;
 use pipishrimp_protocol::{
@@ -37,6 +41,8 @@ pub enum RuntimeError {
     SessionBusy(String),
     #[error("storage error: {0}")]
     Store(#[from] anyhow::Error),
+    #[error("compaction failed: {0}")]
+    Compaction(String),
 }
 
 #[derive(Clone)]
@@ -63,6 +69,9 @@ pub struct RuntimeConfig {
     /// How long the client gets to answer one `tool.gate` request before the
     /// call is denied (fail closed).
     pub tool_gate_timeout: Duration,
+    /// Context window (tokens) for every model; `None` = per-model table.
+    pub context_window: Option<u64>,
+    pub compaction: CompactionConfig,
 }
 
 impl Default for RuntimeConfig {
@@ -76,6 +85,8 @@ impl Default for RuntimeConfig {
             input_per_million: None,
             output_per_million: None,
             tool_gate_timeout: DEFAULT_TOOL_GATE_TIMEOUT,
+            context_window: None,
+            compaction: CompactionConfig::default(),
         }
     }
 }
@@ -101,6 +112,8 @@ pub struct TurnOptions {
     pub path_rewrites: Vec<PathRewrite>,
     /// Ask the client (`tool.gate`) before every tool call; denies and fails closed.
     pub tool_gate: bool,
+    /// Context window (tokens) for this turn's compaction threshold.
+    pub context_window: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -297,7 +310,7 @@ impl SessionRuntime {
         id: &str,
     ) -> Result<(SessionMeta, usize, u64), RuntimeError> {
         let state = self.ensure_state(id).await?;
-        let count = self.inner.deps.store.load_messages(id).await?.len();
+        let count = compaction::visible_messages(self.inner.deps.store.load_messages(id).await?).len();
         let last_seq = state.log.lock().unwrap().next_seq - 1;
         let meta = state.meta.lock().unwrap().clone();
         Ok((meta, count, last_seq))
@@ -390,6 +403,92 @@ impl SessionRuntime {
         Ok(turn_id)
     }
 
+    /// Manual compaction (`session.compact`). Holds the session's turn slot
+    /// while it runs, so it fails with `SessionBusy` during a turn and no turn
+    /// can start meanwhile.
+    pub async fn compact_session(
+        &self,
+        session_id: &str,
+        instructions: Option<String>,
+    ) -> Result<CompactOutcome, RuntimeError> {
+        let state = self.ensure_state(session_id).await?;
+        let cancel = CancellationToken::new();
+        {
+            let mut active = state.active.lock().unwrap();
+            if active.is_some() {
+                return Err(RuntimeError::SessionBusy(session_id.to_string()));
+            }
+            *active = Some(ActiveTurn {
+                turn_id: String::new(),
+                cancel: cancel.clone(),
+            });
+        }
+        let _guard = ActiveGuard(state.clone());
+        let emitter = Emitter {
+            state: state.clone(),
+            tx: self.inner.tx.clone(),
+            turn_id: None,
+        };
+        let store = &self.inner.deps.store;
+        let ctx = SessionContext::from_stored(store.load_messages(session_id).await?);
+        let model = state.meta.lock().unwrap().model.clone();
+        let window = self.window_for(None, None, model.as_deref());
+        let system = self.inner.config.system_prompt.clone();
+        let overhead = compaction::estimate_overhead_tokens(
+            system.as_deref(),
+            &self.inner.deps.tools.list_tools(),
+        );
+        let before = overhead + compaction::estimate_messages_tokens(&ctx.view(0));
+        let none = |reason: &str| CompactOutcome {
+            compacted: false,
+            before_tokens: before,
+            after_tokens: before,
+            summarized_messages: 0,
+            reason: Some(reason.to_string()),
+        };
+        let res = compact_context(
+            &ctx,
+            CompactParams {
+                llm: self.inner.deps.llm.as_ref(),
+                model,
+                provider: None,
+                window,
+                config: &self.inner.config.compaction,
+                overhead_tokens: overhead,
+                keep_cap_ratio: Some(0.5),
+                instructions,
+                cancel,
+            },
+        )
+        .await;
+        match res {
+            Ok(None) => Ok(none("nothing old enough to compact")),
+            Err(CompactError::Cancelled) => Ok(none("cancelled")),
+            Err(CompactError::Failed(e)) => Err(RuntimeError::Compaction(e)),
+            Ok(Some(marker)) => {
+                store
+                    .append_messages(session_id, std::slice::from_ref(&marker.to_message()))
+                    .await?;
+                let summarized = marker.summarized_messages - ctx.live_start();
+                emit_compaction(&emitter, &marker, summarized);
+                Ok(CompactOutcome {
+                    compacted: true,
+                    before_tokens: marker.before_tokens,
+                    after_tokens: marker.after_tokens,
+                    summarized_messages: summarized,
+                    reason: None,
+                })
+            }
+        }
+    }
+
+    /// Effective context window: turn override, config override, model table.
+    fn window_for(&self, turn: Option<u64>, provider_model: Option<&str>, model: Option<&str>) -> u64 {
+        turn.or(self.inner.config.context_window)
+            .unwrap_or_else(|| compaction::context_window_for_model(provider_model.or(model)))
+            .max(1)
+    }
+
     /// Cancel the running turn. With `turn_id`, only if it is the active one.
     /// Returns whether a turn was signalled.
     pub fn cancel_turn(&self, session_id: &str, turn_id: Option<&str>) -> bool {
@@ -449,7 +548,10 @@ impl SessionRuntime {
             emitter: emitter.clone(),
             cancel,
             options,
-            history: Vec::new(),
+            ctx: SessionContext::default(),
+            trunc_upto: 0,
+            last_prompt: None,
+            summary_failed: false,
             specs,
             usage: TokenUsage::default(),
             tool_names: Vec::new(),
@@ -480,6 +582,30 @@ impl SessionRuntime {
             }
         }
     }
+}
+
+/// Result of a manual compaction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompactOutcome {
+    pub compacted: bool,
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+    pub summarized_messages: usize,
+    pub reason: Option<String>,
+}
+
+fn emit_compaction(emitter: &Emitter, marker: &CompactionMarker, summarized: usize) {
+    emitter.emit(Event::Compaction {
+        before_tokens: marker.before_tokens,
+        after_tokens: marker.after_tokens,
+        summarized_messages: summarized as u64,
+    });
+    emitter.emit(Event::StatusUpdate {
+        message: format!(
+            "context compacted: ~{} -> ~{} tokens ({} messages summarised)",
+            marker.before_tokens, marker.after_tokens, summarized
+        ),
+    });
 }
 
 /// Model-visible refusal in the same JSON shape the desktop's legacy runner
@@ -526,7 +652,14 @@ struct TurnCtx {
     emitter: Emitter,
     cancel: CancellationToken,
     options: TurnOptions,
-    history: Vec<ChatMessage>,
+    /// Stored messages + active compaction.
+    ctx: SessionContext,
+    /// Tool results at raw index below this are sent as placeholders.
+    trunc_upto: usize,
+    /// Provider-reported prompt tokens of the last call and the raw length then.
+    last_prompt: Option<(u64, usize)>,
+    /// A summary call failed this turn: do not retry it every round.
+    summary_failed: bool,
     specs: Vec<ToolSpec>,
     usage: TokenUsage,
     tool_names: Vec<String>,
@@ -539,7 +672,7 @@ impl TurnCtx {
     }
 
     async fn persist(&mut self, msg: ChatMessage) -> Result<(), String> {
-        self.history.push(msg.clone());
+        self.ctx.raw.push(msg.clone());
         self.deps()
             .store
             .append_messages(&self.state.id, std::slice::from_ref(&msg))
@@ -547,9 +680,133 @@ impl TurnCtx {
             .map_err(|e| format!("failed to persist message: {e}"))
     }
 
+    /// Estimated size of the next request (heuristic, raised to the
+    /// provider-reported size of the previous call plus what was added since).
+    fn estimate_request(&self, overhead: u64) -> u64 {
+        let heuristic = overhead + compaction::estimate_messages_tokens(&self.ctx.view(self.trunc_upto));
+        match self.last_prompt {
+            Some((real, raw_len)) if raw_len <= self.ctx.raw.len() => {
+                heuristic.max(real + compaction::estimate_messages_tokens(&self.ctx.raw[raw_len..]))
+            }
+            _ => heuristic,
+        }
+    }
+
+    /// Keep the next request inside the context window: compact (summarise the
+    /// older part) when over the threshold; if that fails or is not enough,
+    /// drop old tool-result bodies; if the request still cannot fit, fail.
+    async fn prepare_context(
+        &mut self,
+        model: &Option<String>,
+        system: Option<&str>,
+    ) -> Result<(), LoopEnd> {
+        let cfg = self.rt.inner.config.compaction.clone();
+        if !cfg.enabled {
+            return Ok(());
+        }
+        let provider_model = self.options.provider.as_ref().and_then(|p| p.model.clone());
+        let window = self.rt.window_for(
+            self.options.context_window,
+            provider_model.as_deref(),
+            model.as_deref(),
+        );
+        let threshold = cfg.threshold(window);
+        let overhead = compaction::estimate_overhead_tokens(system, &self.specs);
+        if self.estimate_request(overhead) <= threshold {
+            return Ok(());
+        }
+
+        let res = if self.summary_failed {
+            Ok(None)
+        } else {
+            compact_context(
+            &self.ctx,
+            CompactParams {
+                llm: self.deps().llm.as_ref(),
+                model: model.clone().or(provider_model),
+                provider: self.options.provider.clone(),
+                window,
+                config: &cfg,
+                overhead_tokens: overhead,
+                keep_cap_ratio: None,
+                instructions: None,
+                cancel: self.cancel.clone(),
+            },
+        )
+        .await
+        };
+        match res {
+            Err(CompactError::Cancelled) => return Err(LoopEnd::Cancelled),
+            Err(CompactError::Failed(e)) => {
+                self.summary_failed = true;
+                self.emitter.emit(Event::StatusUpdate {
+                    message: format!("context compaction failed ({e}); dropping old tool output instead"),
+                });
+            }
+            Ok(None) => {}
+            Ok(Some(marker)) => {
+                let summarized = marker.summarized_messages - self.ctx.live_start();
+                self.deps()
+                    .store
+                    .append_messages(&self.state.id, std::slice::from_ref(&marker.to_message()))
+                    .await
+                    .map_err(|e| LoopEnd::Failed(format!("failed to persist compaction: {e}")))?;
+                emit_compaction(&self.emitter, &marker, summarized);
+                self.ctx.marker = Some(marker);
+                self.last_prompt = None;
+            }
+        }
+
+        let mut est = self.estimate_request(overhead);
+        if est > threshold {
+            est = self.truncate_old_tool_results(est, threshold);
+        }
+        let hard = cfg.hard_limit(window);
+        if est > hard {
+            return Err(LoopEnd::Failed(format!(
+                "context window exceeded: the conversation needs about {est} tokens but the model allows {hard} \
+(window {window}); compaction could not make it fit. Start a new session or raise the context window."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Replace the oldest tool-result bodies (never the latest round) with a
+    /// placeholder until the estimate is at most `target`. Returns the new estimate.
+    fn truncate_old_tool_results(&mut self, mut est: u64, target: u64) -> u64 {
+        let limit = self
+            .ctx
+            .raw
+            .iter()
+            .rposition(|m| m.role == Role::Assistant)
+            .unwrap_or(0);
+        let placeholder = compaction::estimate_text_tokens(compaction::TOOL_PLACEHOLDER) + 4;
+        let start = self.ctx.live_start().max(self.trunc_upto);
+        let mut changed = false;
+        for i in start..limit {
+            if est <= target {
+                break;
+            }
+            let m = &self.ctx.raw[i];
+            if m.role == Role::Tool {
+                let t = compaction::estimate_message_tokens(m);
+                if t > placeholder {
+                    est = est.saturating_sub(t - placeholder);
+                }
+            }
+            self.trunc_upto = i + 1;
+            changed = true;
+        }
+        if changed {
+            // The provider-reported size no longer describes this request.
+            self.last_prompt = None;
+        }
+        est
+    }
+
     async fn drive(&mut self, text: String) -> Outcome {
         match self.deps().store.load_messages(&self.state.id).await {
-            Ok(h) => self.history = h,
+            Ok(h) => self.ctx = SessionContext::from_stored(h),
             Err(e) => return Outcome::Failed(format!("failed to load session: {e}")),
         }
         if let Err(e) = self.persist(ChatMessage::user(text)).await {
@@ -702,17 +959,22 @@ impl TurnCtx {
                 .model
                 .clone()
                 .or_else(|| self.state.meta.lock().unwrap().model.clone());
+            let system = self
+                .options
+                .system_prompt
+                .clone()
+                .or_else(|| self.rt.inner.config.system_prompt.clone());
+            if let Err(end) = self.prepare_context(&model, system.as_deref()).await {
+                return end;
+            }
             let request = ChatRequest {
                 model,
-                system: self
-                    .options
-                    .system_prompt
-                    .clone()
-                    .or_else(|| self.rt.inner.config.system_prompt.clone()),
-                messages: self.history.clone(),
+                system,
+                messages: self.ctx.view(self.trunc_upto),
                 tools: self.specs.clone(),
                 provider: self.options.provider.clone(),
             };
+            let prompt_raw_len = self.ctx.raw.len();
             let llm = self.deps().llm.clone();
             let stream = tokio::select! {
                 biased;
@@ -749,6 +1011,9 @@ impl TurnCtx {
                         calls.push(c);
                     }
                     Some(Ok(LlmChunk::Usage(u))) => {
+                        if u.input_tokens > 0 {
+                            self.last_prompt = Some((u.input_tokens, prompt_raw_len));
+                        }
                         self.usage.input_tokens += u.input_tokens;
                         self.usage.output_tokens += u.output_tokens;
                         if u.model.is_some() {
