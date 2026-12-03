@@ -1,0 +1,189 @@
+//! Capability traits the core is generic over. The CLI wires real
+//! implementations (from `pipishrimp-engine`); tests use [`crate::mock`].
+
+use async_trait::async_trait;
+use futures::stream::BoxStream;
+use pipishrimp_protocol::{PermissionDecision, PermissionMode, RiskLevel, TokenUsage, ToolCall};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+
+// ------------------------------------------------------------------ messages
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChatMessage {
+    pub role: Role,
+    pub content: String,
+    /// Tool calls requested by an assistant message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    /// For `Role::Tool`: the call this message answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_error: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl ChatMessage {
+    pub fn user(text: impl Into<String>) -> Self {
+        Self { role: Role::User, content: text.into(), tool_calls: vec![], tool_call_id: None, is_error: false }
+    }
+    pub fn assistant(text: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
+        Self { role: Role::Assistant, content: text.into(), tool_calls, tool_call_id: None, is_error: false }
+    }
+    pub fn tool_result(id: impl Into<String>, content: impl Into<String>, is_error: bool) -> Self {
+        Self {
+            role: Role::Tool,
+            content: content.into(),
+            tool_calls: vec![],
+            tool_call_id: Some(id.into()),
+            is_error,
+        }
+    }
+}
+
+// ----------------------------------------------------------------------- LLM
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatRequest {
+    pub model: Option<String>,
+    pub system: Option<String>,
+    pub messages: Vec<ChatMessage>,
+    pub tools: Vec<ToolSpec>,
+}
+
+/// One item of a streaming model response.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LlmChunk {
+    Text(String),
+    Reasoning(String),
+    /// A fully assembled tool call (arguments complete).
+    ToolCall(ToolCall),
+    Usage(TokenUsage),
+}
+
+pub type LlmStream = BoxStream<'static, anyhow::Result<LlmChunk>>;
+
+#[async_trait]
+pub trait LlmClient: Send + Sync {
+    /// Start a streaming chat completion. Dropping the stream aborts the request.
+    async fn stream_chat(&self, request: ChatRequest) -> anyhow::Result<LlmStream>;
+}
+
+// --------------------------------------------------------------------- tools
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    /// JSON schema of the arguments.
+    pub input_schema: Value,
+    pub read_only: bool,
+    pub risk: RiskLevel,
+}
+
+impl ToolSpec {
+    pub fn new(name: &str, read_only: bool, risk: RiskLevel) -> Self {
+        Self {
+            name: name.into(),
+            description: String::new(),
+            input_schema: serde_json::json!({"type": "object"}),
+            read_only,
+            risk,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolContext {
+    pub session_id: String,
+    pub work_dir: Option<String>,
+    /// Cancelled when the turn is cancelled; long-running tools should abort.
+    pub cancel: CancellationToken,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolOutput {
+    pub content: String,
+    pub is_error: bool,
+}
+
+impl ToolOutput {
+    pub fn ok(content: impl Into<String>) -> Self {
+        Self { content: content.into(), is_error: false }
+    }
+    pub fn error(content: impl Into<String>) -> Self {
+        Self { content: content.into(), is_error: true }
+    }
+}
+
+#[async_trait]
+pub trait ToolExecutor: Send + Sync {
+    fn list_tools(&self) -> Vec<ToolSpec>;
+    async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> anyhow::Result<ToolOutput>;
+}
+
+// ------------------------------------------------------------------- storage
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMeta {
+    pub id: String,
+    pub title: Option<String>,
+    pub project_folder: Option<String>,
+    pub model: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[async_trait]
+pub trait SessionStore: Send + Sync {
+    async fn create_session(&self, meta: SessionMeta) -> anyhow::Result<()>;
+    async fn get_session(&self, id: &str) -> anyhow::Result<Option<SessionMeta>>;
+    async fn list_sessions(&self) -> anyhow::Result<Vec<SessionMeta>>;
+    async fn append_messages(&self, id: &str, messages: &[ChatMessage]) -> anyhow::Result<()>;
+    async fn load_messages(&self, id: &str) -> anyhow::Result<Vec<ChatMessage>>;
+}
+
+// ---------------------------------------------------------------- permission
+
+#[derive(Clone)]
+pub struct PermissionQuery {
+    pub session_id: String,
+    pub request_id: String,
+    pub tool: ToolCall,
+    pub read_only: bool,
+    pub risk: RiskLevel,
+    pub mode: PermissionMode,
+    /// Call once the gate is genuinely waiting for a client answer: the runtime
+    /// uses it to emit the `permission_request` event (so a response can never
+    /// arrive before the gate is ready, and headless gates never emit it).
+    pub announce: Arc<dyn Fn() + Send + Sync>,
+}
+
+#[async_trait]
+pub trait PermissionGate: Send + Sync {
+    /// Decide whether a tool call may run. Must return promptly (as `Deny`)
+    /// when `cancel` fires.
+    async fn decide(&self, query: &PermissionQuery, cancel: &CancellationToken) -> PermissionDecision;
+
+    /// Deliver a client's answer to an outstanding request. Returns false when
+    /// the request is unknown (always, for headless gates).
+    fn respond(&self, _request_id: &str, _decision: PermissionDecision) -> bool {
+        false
+    }
+}
