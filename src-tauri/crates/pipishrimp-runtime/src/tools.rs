@@ -1,7 +1,9 @@
 //! `ToolExecutor` over the engine tool registry.
 //!
 //! Only a CLI-appropriate subset of the registry is exposed (no ssh, browser,
-//! bootstrap or test tools). Execution goes through the engine's own
+//! bootstrap or test tools). SSH tools stay out on purpose: they take the
+//! password/identity as call arguments, which the core would persist in the
+//! session store and event replay buffer (see docs/design/autoresearch-core-routing.md). Execution goes through the engine's own
 //! `execution_policy` (workspace binding, approval tokens) and `path_security`
 //! (inside the handlers). The `PermissionGate` in the core has already
 //! approved the call by the time `execute` runs, so a policy
@@ -29,7 +31,11 @@ pub const EXPOSED_TOOLS: &[(&str, RiskLevel)] = &[
     ("write_file", RiskLevel::Medium),
     ("create_directory", RiskLevel::Medium),
     ("execute_command", RiskLevel::High),
+    (WORKSPACE_TOOL, RiskLevel::Low),
 ];
+
+/// Answered by the executor itself (no registry handler): the session's work dir.
+pub const WORKSPACE_TOOL: &str = "get_current_workspace";
 
 /// Risk for a tool name; anything not in the table is High.
 pub fn risk_for(name: &str) -> RiskLevel {
@@ -81,6 +87,17 @@ impl ToolExecutor for EngineToolExecutor {
         EXPOSED_TOOLS
             .iter()
             .filter_map(|(name, risk)| {
+                if *name == WORKSPACE_TOOL {
+                    return Some(ToolSpec {
+                        name: WORKSPACE_TOOL.to_string(),
+                        description: "Get the current session's bound working directory path.".into(),
+                        input_schema: serde_json::json!({
+                            "type": "object", "properties": {}, "required": [], "additionalProperties": false
+                        }),
+                        read_only: true,
+                        risk: *risk,
+                    });
+                }
                 let s = schemas.iter().find(|s| s["name"] == *name)?;
                 Some(ToolSpec {
                     name: name.to_string(),
@@ -96,6 +113,24 @@ impl ToolExecutor for EngineToolExecutor {
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolOutput> {
         if !EXPOSED_TOOLS.iter().any(|(n, _)| *n == call.name) {
             return Ok(ToolOutput::error(format!("Unknown tool: {}", call.name)));
+        }
+        if call.name == WORKSPACE_TOOL {
+            // Same payloads as the desktop's legacy synthetic tool. Only the
+            // session's own folder counts: the process cwd fallback is not a binding.
+            let bound = ctx.work_dir.as_deref().filter(|d| !d.trim().is_empty());
+            return Ok(match bound {
+                Some(dir) => ToolOutput::ok(
+                    serde_json::json!({
+                        "work_dir": dir,
+                        "message": format!("Current working directory: {dir}"),
+                    })
+                    .to_string(),
+                ),
+                None => ToolOutput::error(
+                    serde_json::json!({"error": true, "message": "No working directory is currently bound."})
+                        .to_string(),
+                ),
+            });
         }
         let mut args: Value = match serde_json::from_str(&call.arguments) {
             Ok(v) => v,
@@ -213,6 +248,9 @@ mod tests {
         assert_eq!(get("execute_command").risk, RiskLevel::High);
         assert!(!get("execute_command").read_only);
         assert_eq!(risk_for("something_unknown"), RiskLevel::High);
+        let ws = get(WORKSPACE_TOOL);
+        assert!(ws.read_only);
+        assert_eq!(ws.risk, RiskLevel::Low);
     }
 
     #[tokio::test]
@@ -258,6 +296,28 @@ mod tests {
         // ssh tools exist in the registry but are not exposed.
         let o = ex.execute(&call("ssh_exec", serde_json::json!({"command": "ls"})), &c).await.unwrap();
         assert!(o.is_error);
+    }
+
+    #[tokio::test]
+    async fn get_current_workspace_returns_the_bound_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let ex = EngineToolExecutor::new().with_default_work_dir(Some("/should/not/be/used".into()));
+        let out = ex
+            .execute(&call(WORKSPACE_TOOL, serde_json::json!({})), &ctx(dir.path()))
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        let v: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(v["work_dir"], dir.path().to_string_lossy().as_ref());
+        assert!(v["message"].as_str().unwrap().starts_with("Current working directory: "));
+
+        let mut unbound = ctx(dir.path());
+        unbound.work_dir = None;
+        let out = ex.execute(&call(WORKSPACE_TOOL, serde_json::json!({})), &unbound).await.unwrap();
+        assert!(out.is_error);
+        let v: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(v["error"], true);
+        assert_eq!(v["message"], "No working directory is currently bound.");
     }
 
     #[tokio::test]

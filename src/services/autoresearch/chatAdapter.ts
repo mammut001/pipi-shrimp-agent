@@ -34,7 +34,10 @@ import {
   type AutoResearchReflectionDecisionResult,
 } from './reflection';
 import { getCurrentRunDir } from './terminalRunner';
-import { rewriteAutoResearchToolArguments } from './experimentPathRewrite';
+import {
+  buildAutoResearchPathRewrites,
+  rewriteAutoResearchToolArguments,
+} from './experimentPathRewrite';
 import type { AutoResearchEnvironmentSummary } from './preflight';
 import { buildAutoResearchToolCatalog } from './toolCatalog';
 import type { AutoResearchRunPhase } from './history';
@@ -196,6 +199,13 @@ export function createAutoResearchSendMessage(
           executionMode: 'bypass',
           rewriteToolArguments: rewriteExperimentPaths
             ? (args) => rewriteAutoResearchToolArguments(args, {
+              experimentDir: experimentDirForRewrite,
+              codeDir: currentRunDir?.codeDir,
+              iterDir: currentRunDir?.iterDir,
+            })
+            : undefined,
+          pathRewrites: rewriteExperimentPaths
+            ? buildAutoResearchPathRewrites({
               experimentDir: experimentDirForRewrite,
               codeDir: currentRunDir?.codeDir,
               iterDir: currentRunDir?.iterDir,

@@ -70,10 +70,10 @@ function arInput(over: Partial<HeadlessAgentRunnerInput> = {}): HeadlessAgentRun
 }
 
 describe('autoresearch core eligibility', () => {
-  it('CORE_EXPOSED_TOOLS covers the local autoresearch catalog except get_current_workspace', () => {
-    const local = buildAutoResearchToolCatalog({ mode: 'local' } as any).filter((n) => n !== 'get_current_workspace');
+  it('CORE_EXPOSED_TOOLS covers the whole local autoresearch catalog (incl. get_current_workspace)', () => {
+    const local = buildAutoResearchToolCatalog({ mode: 'local' } as any);
     expect(local.every((n) => CORE_EXPOSED_TOOLS.includes(n))).toBe(true);
-    expect(CORE_EXPOSED_TOOLS).toHaveLength(9);
+    expect(CORE_EXPOSED_TOOLS).toHaveLength(10);
   });
 
   it('admits a hookless local turn over exposed tools', () => {
@@ -82,17 +82,31 @@ describe('autoresearch core eligibility', () => {
     expect(shouldRunHeadlessViaCore(arInput())).toBe(true);
   });
 
-  it('keeps the real chatAdapter shape (path rewrite + lane gate + get_current_workspace) on legacy', () => {
+  it('admits the real chatAdapter shape (path rewrite + lane gate + get_current_workspace)', () => {
     const real = arInput({
+      allowedTools: buildAutoResearchToolCatalog({ mode: 'local' } as any),
+      rewriteToolArguments: (a) => a,
+      pathRewrites: [{ from: '/exp', to: '/iter/code', except: ['/exp/runs', '/iter'] }],
+      allowToolExecution: () => ({ allowed: true }),
+    });
+    expect(coreIneligibleReason(real)).toBeNull();
+    expect(shouldRunHeadlessViaCore(real)).toBe(true);
+  });
+
+  it('keeps a rewrite function without its declarative pathRewrites on legacy', () => {
+    const noDecl = arInput({
       allowedTools: buildAutoResearchToolCatalog({ mode: 'local' } as any),
       rewriteToolArguments: (a) => a,
       allowToolExecution: () => ({ allowed: true }),
     });
-    expect(coreIneligibleReason(real)).toMatch(/rewriteToolArguments/);
-    expect(coreIneligibleReason({ ...real, rewriteToolArguments: undefined })).toMatch(/allowToolExecution/);
-    expect(coreIneligibleReason({ ...real, rewriteToolArguments: undefined, allowToolExecution: undefined }))
-      .toMatch(/get_current_workspace/);
-    expect(shouldRunHeadlessViaCore(real)).toBe(false);
+    expect(coreIneligibleReason(noDecl)).toMatch(/pathRewrites/);
+    expect(shouldRunHeadlessViaCore(noDecl)).toBe(false);
+  });
+
+  it('non-autoresearch sources still reject rewrite/gate hooks', () => {
+    const wf = (over: Partial<HeadlessAgentRunnerInput>) => arInput({ toolExecutionSource: 'workflow_agent', ...over });
+    expect(coreIneligibleReason(wf({ rewriteToolArguments: (a) => a }))).toBe('rewriteToolArguments');
+    expect(coreIneligibleReason(wf({ allowToolExecution: () => ({ allowed: true }) }))).toBe('allowToolExecution');
   });
 
   it.each([

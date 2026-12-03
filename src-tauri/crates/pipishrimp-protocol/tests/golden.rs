@@ -446,3 +446,40 @@ fn capability_messages() {
     assert_eq!(method::CAPABILITY_CANCEL, "capability.cancel");
     assert_eq!(error_code::CAPABILITY_UNAVAILABLE, -32003);
 }
+
+#[test]
+fn path_rewrites_and_tool_gate_messages() {
+    let o: TurnOverrides = serde_json::from_value(json!({
+        "pathRewrites":[{"from":"/exp","to":"/iter/code","except":["/iter","/exp/runs"]},{"from":"/a","to":"/b"}],
+        "toolGate": true
+    }))
+    .unwrap();
+    assert_eq!(o.path_rewrites.len(), 2);
+    assert_eq!(o.path_rewrites[0].except, vec!["/iter".to_string(), "/exp/runs".to_string()]);
+    assert!(o.path_rewrites[1].except.is_empty());
+    assert_eq!(o.tool_gate, Some(true));
+    // Unset: both stay off the wire (older cores keep working).
+    assert_eq!(serde_json::to_value(TurnOverrides::default()).unwrap(), json!({}));
+    pin(PathRewrite { from: "/a".into(), to: "/b".into(), except: vec![] }, json!({"from":"/a","to":"/b"}));
+    pin(
+        ToolGateParams {
+            session_id: "s1".into(),
+            turn_id: "t1".into(),
+            tool_call_id: "c1".into(),
+            tool: "write_file".into(),
+            arguments: json!({"path":"/b/x"}),
+            request_id: "gate-1".into(),
+        },
+        json!({"sessionId":"s1","turnId":"t1","toolCallId":"c1","tool":"write_file","arguments":{"path":"/b/x"},"requestId":"gate-1"}),
+    );
+    pin(ToolGateResult { allow: true, ..Default::default() }, json!({"allow":true}));
+    pin(
+        ToolGateResult { allow: false, reason: Some("r".into()), cause: Some("c".into()), arguments: None },
+        json!({"allow":false,"reason":"r","cause":"c"}),
+    );
+    let r: ToolGateResult = serde_json::from_value(json!({"allow":true,"arguments":{"k":1}})).unwrap();
+    assert_eq!(r.arguments, Some(json!({"k":1})));
+    assert_eq!(method::TOOL_GATE, "tool.gate");
+    assert_eq!(capability::TOOL_GATE, "tool_gate");
+    assert_eq!(PROTOCOL_VERSION, 1);
+}

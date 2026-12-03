@@ -150,6 +150,7 @@ where
     // Fail in-flight capability calls first so turns unblock with a clear error.
     link.close();
     runtime.deps().tools.attach_client(None);
+    runtime.attach_client(None);
     runtime.cancel_all();
     event_task.abort();
     drop(link);
@@ -241,6 +242,9 @@ async fn handle_line(
             Ok(p) => p,
             Err(RpcFail(code, msg)) => return Some(err_response(Some(&req.id), code, msg)),
         };
+        if let Err(RpcFail(code, msg)) = require_tool_gate(runtime, rp.overrides.tool_gate) {
+            return Some(err_response(Some(&req.id), code, msg));
+        }
         let runtime = runtime.clone();
         let out = out_tx.clone();
         let id = req.id.clone();
@@ -260,6 +264,18 @@ async fn handle_line(
         Ok(result) => Some(ok_response(&req.id, result)),
         Err(RpcFail(code, msg)) => Some(err_response(Some(&req.id), code, msg)),
     }
+}
+
+/// `toolGate: true` is only accepted when the client advertised `tool_gate`:
+/// refusing up front beats denying every call later.
+fn require_tool_gate(runtime: &SessionRuntime, tool_gate: Option<bool>) -> Result<(), RpcFail> {
+    if tool_gate == Some(true) && !runtime.client_has(pipishrimp_protocol::capability::TOOL_GATE) {
+        return Err(RpcFail(
+            error_code::INVALID_PARAMS,
+            "toolGate requires the client to advertise the `tool_gate` capability in `initialize`".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn internal(e: impl std::fmt::Display) -> RpcFail {
@@ -299,6 +315,7 @@ async fn dispatch(
             // show up in `list_tools` from now on.
             link.set_capabilities(ip.capabilities.clone());
             runtime.deps().tools.attach_client(Some(link.clone()));
+            runtime.attach_client(Some(link.clone()));
             let tools = runtime
                 .deps()
                 .tools
@@ -341,6 +358,7 @@ async fn dispatch(
         }
         method::TURN_SEND => {
             let t: TurnSendParams = params(p)?;
+            require_tool_gate(runtime, t.overrides.tool_gate)?;
             let completion = CompletionContract::from_request(
                 &t.accept_commands,
                 &t.overrides.acceptance_commands,
@@ -359,6 +377,8 @@ async fn dispatch(
                         allowed_tools: t.overrides.allowed_tools,
                         max_tool_rounds: t.overrides.max_tool_rounds,
                         provider: t.overrides.provider,
+                        path_rewrites: t.overrides.path_rewrites,
+                        tool_gate: t.overrides.tool_gate.unwrap_or(false),
                     },
                 )
                 .await?;

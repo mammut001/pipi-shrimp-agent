@@ -97,6 +97,14 @@ export interface HeadlessAgentRunnerInput {
     args: Record<string, unknown>,
     toolName: string,
   ) => Record<string, unknown>;
+  /**
+   * Declarative path-prefix part of `rewriteToolArguments`, for the CLI core
+   * (which applies it lexically before gating and execution; see
+   * docs/design/autoresearch-core-routing.md). The legacy runner ignores it and
+   * uses the function; the core runner additionally runs the function from its
+   * `tool.gate` handler so both paths rewrite identically.
+   */
+  pathRewrites?: Array<{ from: string; to: string; except?: string[] }>;
   timeoutMs?: number;
   signal?: AbortSignal;
   completion?: CompletionContract;

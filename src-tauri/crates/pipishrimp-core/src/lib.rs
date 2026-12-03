@@ -11,6 +11,7 @@ pub mod capability;
 pub mod completion;
 pub mod config;
 pub mod mock;
+pub mod pathrewrite;
 pub mod permission;
 pub mod run;
 pub mod runtime;

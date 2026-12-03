@@ -113,6 +113,17 @@ export interface TurnOverrides {
   acceptanceCommands?: AcceptanceCommandSpec[];
   /** Provider for this turn only (agent-specific key / endpoint). */
   provider?: ProviderConfig;
+  /** Lexical path prefix rewrites the core applies to tool arguments before gate/permission/execution. */
+  pathRewrites?: PathRewrite[];
+  /** Ask this client (`tool.gate`) before every tool call. Needs the `tool_gate` capability. */
+  toolGate?: boolean;
+}
+
+/** See `PathRewrite` in pipishrimp-protocol: whole-component prefix mapping, `except` prefixes stay as-is. */
+export interface PathRewrite {
+  from: string;
+  to: string;
+  except?: string[];
 }
 
 export interface TurnSendParams extends TurnOverrides {
@@ -234,6 +245,30 @@ export type CoreWireEvent = CoreEvent | EventsLagged;
 
 /** Capability names a client may advertise in `initialize.capabilities`. */
 export const CAPABILITY_BROWSER = 'browser';
+/** The client answers `tool.gate` (per-call allow/deny) requests. */
+export const CAPABILITY_TOOL_GATE = 'tool_gate';
+
+/** `tool.gate` params (core -> client request). */
+export interface ToolGateParams {
+  sessionId: string;
+  turnId: string;
+  toolCallId: string;
+  tool: string;
+  /** Parsed JSON arguments after `pathRewrites`; the raw string when not valid JSON. */
+  arguments: unknown;
+  requestId: string;
+}
+/**
+ * `tool.gate` result. A denial reaches the model as a `tool_disabled` JSON tool
+ * result carrying `reason` (and `cause`, default `reason`). `arguments` on an
+ * allow replaces the call's arguments.
+ */
+export interface ToolGateResult {
+  allow: boolean;
+  reason?: string;
+  cause?: string;
+  arguments?: Record<string, unknown>;
+}
 
 /** `capability.invoke` params (core -> client request). */
 export interface CapabilityInvokeParams {

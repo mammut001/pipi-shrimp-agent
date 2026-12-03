@@ -1,17 +1,21 @@
 /**
  * Which AutoResearch agent turns may run through the CLI core.
  *
- * See docs/design/autoresearch-core-routing.md. The Rust ToolExecutor only
- * exposes the tools in CORE_EXPOSED_TOOLS, and the core has no per-call hook,
- * so anything AutoResearch relies on beyond "run the model with these exposed
- * tools" must stay on the legacy path rather than be silently dropped:
+ * See docs/design/autoresearch-core-routing.md. What AutoResearch relies on
+ * beyond "run the model with these exposed tools" is carried by the protocol:
  *
- *  - rewriteToolArguments: maps experimentDir paths onto the iteration code
- *    checkout. The core executes arguments verbatim.
- *  - allowToolExecution: the stateful tool-lane gate (phase ordering). The core
- *    cannot veto a single call with a model-visible `tool_disabled` result.
- *  - non-exposed tools: get_current_workspace (TS-only synthetic tool) and the
- *    ssh_* family (SSH mode).
+ *  - rewriteToolArguments (experimentDir -> iteration code checkout): the
+ *    declarative prefix rule travels as `pathRewrites` (applied by the core
+ *    before gate / permission / execution); the full legacy function also runs
+ *    from the `tool.gate` handler. A turn that has the function but no declared
+ *    `pathRewrites` stays on legacy.
+ *  - allowToolExecution (stateful tool-lane gate): answered per call over the
+ *    core -> client `tool.gate` request; a denial reaches the model as the same
+ *    `tool_disabled` JSON result. The core fails closed.
+ *  - get_current_workspace: a core tool.
+ *  - SSH mode tools (ssh_exec / ssh_read_file / ssh_upload_file) stay legacy:
+ *    they take the password/identity as call arguments, which the core would
+ *    persist in its session store and replay buffer.
  *
  * Keep CORE_EXPOSED_TOOLS in sync with EXPOSED_TOOLS in
  * src-tauri/crates/pipishrimp-runtime/src/tools.rs (a test pins it against the
@@ -29,17 +33,15 @@ export const CORE_EXPOSED_TOOLS: readonly string[] = [
   'write_file',
   'create_directory',
   'execute_command',
+  'get_current_workspace',
 ];
 
 /** null = eligible. Only called for toolExecutionSource === 'autoresearch_phase'. */
 export function autoResearchCoreIneligibleReason(
   input: HeadlessAgentRunnerInput,
 ): string | null {
-  if (input.rewriteToolArguments) {
-    return 'autoresearch: rewriteToolArguments (iteration path mapping not expressible in core)';
-  }
-  if (input.allowToolExecution) {
-    return 'autoresearch: allowToolExecution (tool-lane gate cannot run inside core)';
+  if (input.rewriteToolArguments && !input.pathRewrites?.length) {
+    return 'autoresearch: rewriteToolArguments without declarative pathRewrites';
   }
   const tools = input.allowedTools;
   if (!tools || tools.length === 0) {

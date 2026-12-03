@@ -42,14 +42,14 @@ describe('capability advertisement', () => {
   it('advertises registry capabilities next to the base ones', async () => {
     const { t, client } = setup();
     await client.start();
-    expect(t.callsOf('initialize')[0].params.capabilities).toEqual(['permission.prompt', 'browser']);
+    expect(t.callsOf('initialize')[0].params.capabilities).toEqual(['permission.prompt', 'browser', 'tool_gate']);
   });
 
   it('does not advertise browser without a registry (non-Tauri)', async () => {
     const t = new FakeTransport();
     const client = new CoreClient(t, { reconnectDelayMs: 0 });
     await client.start();
-    expect(t.callsOf('initialize')[0].params.capabilities).toEqual(['permission.prompt']);
+    expect(t.callsOf('initialize')[0].params.capabilities).toEqual(['permission.prompt', 'tool_gate']);
   });
 });
 

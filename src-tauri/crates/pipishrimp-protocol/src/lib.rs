@@ -118,12 +118,20 @@ pub mod method {
     /// in-flight `capability.invoke` with that `requestId` (turn cancelled or timed out).
     /// The client should stop work; any late response is ignored by the core.
     pub const CAPABILITY_CANCEL: &str = "capability.cancel";
+    /// **Core -> client request.** `{sessionId, turnId, toolCallId, tool, arguments, requestId}`
+    /// -> `{allow: bool, reason?: string, cause?: string, arguments?: object}` (or a JSON-RPC
+    /// error, which counts as a denial). Only sent when the client advertised `tool_gate`
+    /// AND the turn set `toolGate: true`. `arguments` is the call's JSON arguments after
+    /// the turn's `pathRewrites`. Abandoned calls are announced with `capability.cancel`.
+    pub const TOOL_GATE: &str = "tool.gate";
 }
 
 /// Capability names a client may advertise in `initialize.capabilities`.
 pub mod capability {
     /// The client can drive a browser (`browser_*` tools).
     pub const BROWSER: &str = "browser";
+    /// The client can answer `tool.gate` requests (per-call allow/deny).
+    pub const TOOL_GATE: &str = "tool_gate";
 }
 
 // ------------------------------------------------------------ request params
@@ -223,6 +231,10 @@ pub struct AcceptanceCommandSpec {
 /// * `provider`: LLM provider for this turn only, overriding the global
 ///   `config.set "provider"` (agents with their own key/base URL). Its
 ///   `apiKey` is never printed by `Debug`.
+/// * `pathRewrites`: [`PathRewrite`] rules applied to tool arguments before the
+///   gate, permission check and execution.
+/// * `toolGate`: ask the client (`tool.gate`) before every tool call; needs the
+///   `tool_gate` capability and fails closed.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnOverrides {
@@ -238,6 +250,61 @@ pub struct TurnOverrides {
     pub acceptance_commands: Vec<AcceptanceCommandSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<ProviderConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_rewrites: Vec<PathRewrite>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_gate: Option<bool>,
+}
+
+/// Per-turn path prefix rewrite applied by the core to tool arguments
+/// (path-like keys of file tools / `cwd`, and absolute occurrences inside an
+/// `execute_command` `command`) BEFORE the call is gated, permission-checked
+/// and executed. It is lexical only: the rewritten path still goes through the
+/// engine's `path_security` checks, so `..` and symlinks cannot be used to
+/// escape. Paths are matched on whole components (`/exp` does not match
+/// `/exp2`); `.`/`..` segments are resolved lexically before matching, so a
+/// path that only reaches `from` through `..` is rewritten and one that leaves
+/// it is not. A path already under `to`, or under any `except` prefix, is left
+/// as is.
+///
+/// ```json
+/// {"from":"/exp","to":"/iter/code","except":["/iter","/exp/runs"]}
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PathRewrite {
+    pub from: String,
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub except: Vec<String>,
+}
+
+/// Params of the core -> client request `tool.gate`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolGateParams {
+    pub session_id: String,
+    pub turn_id: String,
+    pub tool_call_id: String,
+    pub tool: String,
+    /// The call's arguments (JSON), after `pathRewrites`; the raw string when not valid JSON.
+    pub arguments: Value,
+    pub request_id: String,
+}
+
+/// Result of `tool.gate`. A denial reaches the model as a `tool_disabled`
+/// JSON tool result carrying `reason` (and `cause`, default `reason`).
+/// `arguments`, when an object on an allow, replaces the call's arguments.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolGateResult {
+    pub allow: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

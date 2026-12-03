@@ -165,6 +165,29 @@ function bindRelativeExperimentPath(value: string, codeDir: string): string {
   return trimmed;
 }
 
+/**
+ * Declarative equivalent of the prefix rules of {@link rewriteAutoResearchToolArguments}
+ * for the CLI core's `pathRewrites`: experimentDir -> codeDir, leaving paths
+ * already inside the iteration dir / code dir and `<experimentDir>/runs` alone.
+ * Returns undefined when the function would not rewrite either.
+ */
+export function buildAutoResearchPathRewrites(input: {
+  experimentDir?: string;
+  codeDir?: string;
+  iterDir?: string;
+}): Array<{ from: string; to: string; except?: string[] }> | undefined {
+  const experimentDir = input.experimentDir?.trim();
+  const codeDir = input.codeDir?.trim();
+  const iterDir = input.iterDir?.trim();
+  if (!experimentDir || !codeDir) return undefined;
+  const from = trimSlash(experimentDir);
+  const to = trimSlash(codeDir);
+  if (!from || !to || normalizeForCompare(from) === normalizeForCompare(to)) return undefined;
+  const except = [`${from}/runs`];
+  if (iterDir) except.push(trimSlash(iterDir));
+  return [{ from, to, except }];
+}
+
 export function rewriteAutoResearchToolArguments(
   args: Record<string, unknown>,
   input: { experimentDir?: string; codeDir?: string; iterDir?: string },

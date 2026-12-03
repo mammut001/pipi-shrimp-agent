@@ -1,5 +1,6 @@
 import { describe, expect, it } from '@jest/globals';
 import {
+  buildAutoResearchPathRewrites,
   mapExperimentFileToCheckout,
   rewriteAutoResearchToolArguments,
   rewriteEmbeddedExperimentPaths,
@@ -107,5 +108,22 @@ describe('rewriteAutoResearchToolArguments', () => {
     );
     expect(rewritten.path).toBe(`${codeDir}/run_experiment.py`);
     expect(rewritten.cwd).toBe(codeDir);
+  });
+});
+
+describe('buildAutoResearchPathRewrites', () => {
+  it('maps experimentDir onto codeDir and exempts runs/ and the iteration dir', () => {
+    expect(
+      buildAutoResearchPathRewrites({ experimentDir: `${experimentDir}/`, codeDir, iterDir: '/it/iter-001/' }),
+    ).toEqual([{ from: experimentDir, to: codeDir, except: [`${experimentDir}/runs`, '/it/iter-001'] }]);
+    expect(buildAutoResearchPathRewrites({ experimentDir, codeDir })).toEqual([
+      { from: experimentDir, to: codeDir, except: [`${experimentDir}/runs`] },
+    ]);
+  });
+
+  it('is undefined when the legacy prefix rule would be a no-op', () => {
+    expect(buildAutoResearchPathRewrites({ experimentDir: '', codeDir })).toBeUndefined();
+    expect(buildAutoResearchPathRewrites({ experimentDir, codeDir: '' })).toBeUndefined();
+    expect(buildAutoResearchPathRewrites({ experimentDir: codeDir, codeDir })).toBeUndefined();
   });
 });

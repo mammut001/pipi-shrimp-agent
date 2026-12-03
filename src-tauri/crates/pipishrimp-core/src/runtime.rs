@@ -16,11 +16,13 @@ use crate::completion::{
 use crate::traits::*;
 use futures::StreamExt;
 use pipishrimp_protocol::{
-    CancelReason, CompletionState, Event, EventEnvelope, PermissionDecision, PermissionMode,
-    RiskLevel, SessionCreateParams, TokenUsage, ToolCall, ToolRef,
+    CancelReason, CompletionState, Event, EventEnvelope, PathRewrite, PermissionDecision,
+    PermissionMode, RiskLevel, SessionCreateParams, TokenUsage, ToolCall, ToolRef,
 };
+use crate::capability::{CapabilityError, ClientLink};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -58,6 +60,9 @@ pub struct RuntimeConfig {
     /// Per-million-token USD pricing for the completion ledger estimate.
     pub input_per_million: Option<f64>,
     pub output_per_million: Option<f64>,
+    /// How long the client gets to answer one `tool.gate` request before the
+    /// call is denied (fail closed).
+    pub tool_gate_timeout: Duration,
 }
 
 impl Default for RuntimeConfig {
@@ -70,9 +75,13 @@ impl Default for RuntimeConfig {
             system_prompt: None,
             input_per_million: None,
             output_per_million: None,
+            tool_gate_timeout: DEFAULT_TOOL_GATE_TIMEOUT,
         }
     }
 }
+
+/// Default time a client gets to answer one `tool.gate` request.
+pub const DEFAULT_TOOL_GATE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Default)]
 pub struct TurnOptions {
@@ -88,6 +97,10 @@ pub struct TurnOptions {
     pub max_tool_rounds: Option<u32>,
     /// LLM provider for this turn only (see `TurnOverrides::provider`).
     pub provider: Option<pipishrimp_protocol::ProviderConfig>,
+    /// Path prefix rewrites applied to tool arguments before gating/execution.
+    pub path_rewrites: Vec<PathRewrite>,
+    /// Ask the client (`tool.gate`) before every tool call; denies and fails closed.
+    pub tool_gate: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +167,8 @@ struct Inner {
     config: RuntimeConfig,
     sessions: Mutex<HashMap<String, Arc<SessionState>>>,
     tx: broadcast::Sender<EventEnvelope>,
+    /// The connected client, for `tool.gate`. `None` = nobody to ask.
+    client: RwLock<Option<Arc<ClientLink>>>,
 }
 
 /// Cheap to clone (shared state).
@@ -184,8 +199,25 @@ impl SessionRuntime {
                 config,
                 sessions: Mutex::new(HashMap::new()),
                 tx,
+                client: RwLock::new(None),
             }),
         }
+    }
+
+    /// Set (or clear) the client connection used for `tool.gate` requests.
+    /// The protocol server calls this after `initialize` and when the client leaves.
+    pub fn attach_client(&self, link: Option<Arc<ClientLink>>) {
+        *self.inner.client.write().unwrap() = link;
+    }
+
+    /// Whether the attached client advertised `capability` (and is still connected).
+    pub fn client_has(&self, capability: &str) -> bool {
+        self.inner
+            .client
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|l| l.has(capability))
     }
 
     pub fn deps(&self) -> &RuntimeDeps {
@@ -450,6 +482,18 @@ impl SessionRuntime {
     }
 }
 
+/// Model-visible refusal in the same JSON shape the desktop's legacy runner
+/// uses for a blocked tool (`error_kind: "tool_disabled"`).
+fn tool_disabled_result(tool: &str, message: &str, cause: Option<&str>) -> String {
+    let q = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        "{{\"error\":true,\"error_kind\":\"tool_disabled\",\"tool\":{},\"message\":{},\"cause\":{}}}",
+        q(tool),
+        q(message),
+        q(cause.unwrap_or(message)),
+    )
+}
+
 /// Apply a turn's tool allowlist to the advertised tool specs.
 fn filter_specs(specs: Vec<ToolSpec>, allowed: Option<&[String]>) -> Vec<ToolSpec> {
     match allowed {
@@ -700,7 +744,8 @@ impl TurnCtx {
                         self.emitter.emit(Event::ReasoningDelta { content: t });
                     }
                     Some(Ok(LlmChunk::ToolCall(c))) => {
-                        self.emitter.emit(Event::ToolCall { tool: c.clone() });
+                        // Observers see the call as it will run (after path rewrites).
+                        self.emitter.emit(Event::ToolCall { tool: self.rewritten(&c) });
                         calls.push(c);
                     }
                     Some(Ok(LlmChunk::Usage(u))) => {
@@ -751,13 +796,26 @@ impl TurnCtx {
                 if self.cancel.is_cancelled() {
                     return self.cancel_remaining(&calls[i..]).await;
                 }
-                let (content, is_error) = match self.authorize(call).await {
-                    // A gate that returned because of cancellation is not a denial.
+                // Path rewrites first, then the client's gate, then permissions:
+                // every later check (and the engine's path_security) sees the
+                // rewritten call; the stored history keeps the model's original.
+                let authorized: Result<ToolCall, String> = match self.gate(self.rewritten(call)).await {
+                    // A gate/permission wait that ended because of cancellation is not a denial.
                     Err(_) if self.cancel.is_cancelled() => {
                         return self.cancel_remaining(&calls[i..]).await
                     }
+                    Err(msg) => Err(msg),
+                    Ok(exec_call) => match self.authorize(&exec_call).await {
+                        Err(_) if self.cancel.is_cancelled() => {
+                            return self.cancel_remaining(&calls[i..]).await
+                        }
+                        Err(msg) => Err(msg),
+                        Ok(()) => Ok(exec_call),
+                    },
+                };
+                let (content, is_error) = match authorized {
                     Err(msg) => (msg, true),
-                    Ok(()) => {
+                    Ok(exec_call) => {
                         if self.cancel.is_cancelled() {
                             return self.cancel_remaining(&calls[i..]).await;
                         }
@@ -771,7 +829,7 @@ impl TurnCtx {
                         let out = tokio::select! {
                             biased;
                             _ = self.cancel.cancelled() => None,
-                            r = tools.execute(call, &tctx) => Some(r),
+                            r = tools.execute(&exec_call, &tctx) => Some(r),
                         };
                         match out {
                             None => return self.cancel_remaining(&calls[i..]).await,
@@ -814,6 +872,61 @@ impl TurnCtx {
                 .await;
         }
         LoopEnd::Cancelled
+    }
+
+    /// The call with this turn's `pathRewrites` applied (a clone when none apply).
+    fn rewritten(&self, call: &ToolCall) -> ToolCall {
+        match crate::pathrewrite::rewrite_arguments_str(&call.arguments, &self.options.path_rewrites) {
+            Some(arguments) => ToolCall { arguments, ..call.clone() },
+            None => call.clone(),
+        }
+    }
+
+    /// Ask the client whether `call` may run now (`tool.gate`). Returns the call
+    /// to execute (the client may return replacement arguments) or the
+    /// model-visible denial. FAIL CLOSED: no client, no `tool_gate` capability,
+    /// disconnect, timeout, RPC error or a malformed answer all deny.
+    async fn gate(&self, call: ToolCall) -> Result<ToolCall, String> {
+        if !self.options.tool_gate {
+            return Ok(call);
+        }
+        let link = self.rt.inner.client.read().unwrap().clone();
+        let Some(link) = link.filter(|l| l.has(pipishrimp_protocol::capability::TOOL_GATE)) else {
+            return Err(tool_disabled_result(
+                &call.name,
+                "Tool execution gate is unavailable (the client does not provide `tool_gate`); the call was refused.",
+                None,
+            ));
+        };
+        let arguments = serde_json::from_str(&call.arguments)
+            .unwrap_or_else(|_| serde_json::Value::String(call.arguments.clone()));
+        let tctx = ToolContext {
+            session_id: self.state.id.clone(),
+            turn_id: self.emitter.turn_id.clone().unwrap_or_default(),
+            work_dir: None,
+            cancel: self.cancel.clone(),
+        };
+        let timeout = self.rt.inner.config.tool_gate_timeout;
+        match link.tool_gate(&call, arguments, &tctx, timeout).await {
+            Ok(r) if r.allow => match r.arguments {
+                Some(v @ serde_json::Value::Object(_)) => {
+                    Ok(ToolCall { arguments: v.to_string(), ..call })
+                }
+                _ => Ok(call),
+            },
+            Ok(r) => {
+                let reason = r
+                    .reason
+                    .unwrap_or_else(|| format!("Tool \"{}\" is blocked.", call.name));
+                Err(tool_disabled_result(&call.name, &reason, r.cause.as_deref()))
+            }
+            Err(CapabilityError::Cancelled) => Err("Cancelled by user.".to_string()),
+            Err(e) => Err(tool_disabled_result(
+                &call.name,
+                &format!("Tool execution gate failed ({e}); the call was refused."),
+                None,
+            )),
+        }
     }
 
     /// Permission check. `Err` carries the message fed back to the model.

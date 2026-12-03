@@ -90,6 +90,8 @@ from the wire when unset; older cores ignore them, so no protocol version bump.
 | `requireDeliveryReport` | attach a completion contract demanding non-empty output and a valid `[[DELIVERY]]` block, even with no acceptance commands |
 | `acceptanceCommands` | `[{command, timeoutMs?}]`, merged after `acceptCommands` |
 | `provider` | `ProviderConfig` for this turn only; missing `baseUrl`/`model`/`apiKey` fall back to the global `config.set "provider"`. Lets concurrent agents use different keys / endpoints. `Debug` never prints the key |
+| `pathRewrites` | `[{from, to, except?: string[]}]`. The core rewrites path-like tool arguments before the call is gated, permission-checked and executed (section 5.2) |
+| `toolGate` | `true`: the core asks the client (`tool.gate`, section 5.1) before every tool call and fails closed. Needs the `tool_gate` capability, else `turn.send` is `-32602` |
 
 ```json
 {"id":5,"method":"turn.send","params":{"sessionId":"s1","text":"review","permissionMode":"allow-all",
@@ -261,8 +263,64 @@ Wire note for clients: core -> client lines now include requests (`id` +
 (`{id?, method, params}`) and accepts answers through the `core_respond(id,
 result?, error?)` command.
 
+### 5.1 `tool.gate` (per-call allow/deny)
+
+Capability name `tool_gate`. A client that advertised it can ask the core to
+consult it before every tool call of a turn by setting `toolGate: true` in
+`turn.send` / `run.start` (with the capability missing the request fails with
+`-32602`). Per call, after `pathRewrites` and BEFORE the permission gate and the
+turn's `allowedTools` check, the core sends a request and waits for the answer:
+
+```json
+{"jsonrpc":"2.0","id":"gate-1","method":"tool.gate","params":{"sessionId":"s1","turnId":"t1","toolCallId":"c1","tool":"write_file","arguments":{"path":"/iter/code/a.py","content":"x"},"requestId":"gate-1"}}
+{"jsonrpc":"2.0","id":"gate-1","result":{"allow":true}}
+{"jsonrpc":"2.0","id":"gate-1","result":{"allow":false,"reason":"Tool lane transition is not allowed","cause":"optional, defaults to reason"}}
+{"jsonrpc":"2.0","id":"gate-1","result":{"allow":true,"arguments":{"path":"/iter/code/b.py","content":"x"}}}
+```
+
+* `arguments` in the request is the call's JSON after `pathRewrites` (the raw
+  string if the model sent invalid JSON). `arguments` in an allow replaces them
+  (the engine still enforces `path_security` on whatever runs).
+* A denial is delivered to the model as an error tool result whose content is
+  `{"error":true,"error_kind":"tool_disabled","tool":T,"message":reason,"cause":cause}`
+  and the tool does not run. This is the shape the desktop's legacy runner
+  produces for a blocked tool.
+* **Fail closed.** Anything but an explicit allow is a denial with a clear
+  `tool_disabled` result: no client / capability not advertised, the client
+  disconnecting, the timeout (`RuntimeConfig::tool_gate_timeout`, default 30 s),
+  a JSON-RPC error answer, or a malformed result. A late answer is ignored.
+  A turn cancelled while waiting is a cancellation, not a denial; the client is
+  told with `capability.cancel` `{requestId, sessionId, turnId}`.
+* Observers: the `tool_call` event is emitted before the gate request and carries
+  the arguments after `pathRewrites`; the `tool_result` event reports the denial.
+  The two travel on different channels, so a client must not assume the event
+  arrives before the request (the desktop memoizes its `onToolCall` hook per call).
+
+### 5.2 `pathRewrites`
+
+`{from, to, except?}` rules are applied to the arguments of every tool call of
+the turn (first matching rule wins):
+
+* keys `path, cwd, file_path, filePath, workDir, work_dir, directory, dir,
+  remotePath, remoteWorkDir` when they hold an absolute path, and absolute
+  occurrences of `from` inside a `command` string;
+* matching is on whole components (`/exp` does not match `/exp2`), after
+  resolving `.`/`..` lexically; a path already under `to` or under an `except`
+  prefix is left alone; relative paths are never touched; an empty/root `from`
+  or an identity rule is ignored; Windows (`C:\...`) rules match case-insensitively
+  and output `/` separators;
+* the rewrite is purely lexical and runs BEFORE the tool, so the engine's
+  `path_security` (canonicalisation, symlinks, work-dir containment) judges the
+  rewritten path. A rewrite cannot widen access: `/exp/../etc/x` is not inside
+  `/exp` and stays as written, a symlink under `to` is followed by
+  `path_security`, not by the rewrite. Rewriting inside a shell `command` is a
+  convenience, not a boundary; `execute_command`'s own command guard decides.
+* the stored conversation keeps the arguments the model wrote.
+
 ## 6. Host-side extension points (Rust)
 
+* `SessionRuntime::attach_client` hands the connection to the turn loop for
+  `tool.gate` (the server calls it after `initialize` and on disconnect).
 * `ClientCapabilityToolExecutor` (section 5) wraps the engine `ToolExecutor`;
   the server hands it the client connection via `ToolExecutor::attach_client`.
   `pipishrimp-runtime` wires it by default.

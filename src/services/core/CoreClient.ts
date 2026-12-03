@@ -1,4 +1,5 @@
 import {
+  CAPABILITY_TOOL_GATE,
   ERROR_CODES,
   PROTOCOL_VERSION,
   isTerminalEvent,
@@ -20,11 +21,16 @@ import {
   type SessionCreateResult,
   type SessionListResult,
   type SessionResumeResult,
+  type ToolGateParams,
+  type ToolGateResult,
   type TurnCancelResult,
   type TurnSendParams,
 } from './protocol';
 import { toRpcError, type CoreTransport } from './Transport';
 import { CapabilityError, isInvokeParams, type CapabilityRegistry } from './capabilities/registry';
+
+/** Answers `tool.gate` for one session. Throwing or rejecting counts as a denial (fail closed). */
+export type ToolGateHandler = (params: ToolGateParams) => ToolGateResult | Promise<ToolGateResult>;
 
 export interface CoreClientOptions {
   client?: ClientKind;
@@ -113,6 +119,7 @@ export class CoreClient {
   private readonly collectors = new Set<Collector>();
   private readonly listeners = new Set<(e: CoreEvent) => void>();
   private readonly unsubs: Array<() => void> = [];
+  private readonly toolGates = new Map<string, ToolGateHandler>();
 
   constructor(
     private readonly transport: CoreTransport,
@@ -181,7 +188,44 @@ export class CoreClient {
 
   /** Base capabilities plus everything the registry provides (de-duplicated). */
   private advertisedCapabilities(): string[] {
-    return [...new Set([...this.baseCapabilities, ...(this.capabilityRegistry?.capabilities() ?? [])])];
+    return [
+      ...new Set([
+        ...this.baseCapabilities,
+        ...(this.capabilityRegistry?.capabilities() ?? []),
+        CAPABILITY_TOOL_GATE,
+      ]),
+    ];
+  }
+
+  /**
+   * Answer the core's `tool.gate` requests for `sessionId` with `handler` until
+   * the returned function is called. Without a registered handler the core's
+   * request is denied.
+   */
+  registerToolGate(sessionId: string, handler: ToolGateHandler): () => void {
+    this.toolGates.set(sessionId, handler);
+    return () => {
+      if (this.toolGates.get(sessionId) === handler) this.toolGates.delete(sessionId);
+    };
+  }
+
+  private async answerToolGate(params: unknown): Promise<ToolGateResult> {
+    const p = params as Partial<ToolGateParams> | null | undefined;
+    const tool = typeof p?.tool === 'string' ? p.tool : 'unknown';
+    const handler = typeof p?.sessionId === 'string' ? this.toolGates.get(p.sessionId) : undefined;
+    if (!handler) {
+      return { allow: false, reason: `No tool gate is registered for this session; "${tool}" was refused.` };
+    }
+    try {
+      const result = await handler(p as ToolGateParams);
+      if (!result || typeof result.allow !== 'boolean') {
+        return { allow: false, reason: `Tool gate returned an invalid answer; "${tool}" was refused.` };
+      }
+      return result;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return { allow: false, reason: `Tool gate failed (${message}); "${tool}" was refused.` };
+    }
   }
 
   // ---- core -> client requests ----
@@ -201,6 +245,10 @@ export class CoreClient {
         // core gone; nothing to answer
       }
     };
+    if (req.method === 'tool.gate') {
+      await reply({ result: await this.answerToolGate(req.params) });
+      return;
+    }
     if (req.method !== 'capability.invoke') {
       await reply({ error: { code: ERROR_CODES.METHOD_NOT_FOUND, message: `method not found: ${req.method}` } });
       return;
