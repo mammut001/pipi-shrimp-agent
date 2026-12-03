@@ -103,6 +103,16 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+async fn drain(mut task: tokio::task::JoinHandle<String>) -> String {
+    match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
+        Ok(r) => r.unwrap_or_default(),
+        Err(_) => {
+            task.abort();
+            String::new()
+        }
+    }
+}
+
 async fn run_one(
     item: &AcceptanceCommand,
     work_dir: &str,
@@ -124,6 +134,10 @@ async fn run_one(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // Own process group, so a timeout/cancel can kill everything the command started (not just
+    // `sh`: on dash `sh -c "sleep 30"` keeps `sleep` as a child holding our output pipes).
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return blocked(&item.command, format!("无法启动验收命令：{e}")),
@@ -144,10 +158,18 @@ async fn run_one(
         _ = cancel.cancelled() => End::Cancelled,
     };
     if !matches!(end, End::Exited(_)) {
+        #[cfg(unix)]
+        if let Some(pid) = child.id() {
+            // SAFETY: plain kill(2) on the process group we created above (pgid == pid).
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
         let _ = child.kill().await;
     }
-    let stdout = out_task.await.unwrap_or_default();
-    let stderr = err_task.await.unwrap_or_default();
+    // A background process the command left running can still hold the pipes: never wait long.
+    let stdout = drain(out_task).await;
+    let stderr = drain(err_task).await;
     let duration_ms = started.elapsed().as_millis() as u64;
     let (status, exit_code, detail) = match end {
         End::Exited(Ok(s)) => match s.code() {
@@ -266,5 +288,34 @@ mod tests {
         assert_eq!(r[0].status, AcceptanceRunStatus::Failed);
         assert!(r[0].detail.as_deref().unwrap().contains("超时"));
         assert!(r[0].duration_ms < 5000);
+    }
+
+    /// A compound command keeps `sh` alive as the parent of `sleep` on every platform; killing only
+    /// the shell used to leave `sleep` holding the output pipes until it ended.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_kills_the_whole_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = AcceptanceCommand {
+            command: "sleep 30; true".into(),
+            timeout_ms: Some(100),
+        };
+        let r = run_acceptance_commands(&[cmd], &deps(dir.path())).await;
+        assert_eq!(r[0].status, AcceptanceRunStatus::Failed);
+        assert!(r[0].duration_ms < 3000, "took {} ms", r[0].duration_ms);
+    }
+
+    /// A background process left running by a finished command must not stall the run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_process_holding_the_pipes_does_not_stall() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = AcceptanceCommand {
+            command: "sleep 6 & echo hi".into(),
+            timeout_ms: Some(10_000),
+        };
+        let r = run_acceptance_commands(&[cmd], &deps(dir.path())).await;
+        assert_eq!(r[0].status, AcceptanceRunStatus::Pass);
+        assert!(r[0].duration_ms < 4500, "took {} ms", r[0].duration_ms);
     }
 }

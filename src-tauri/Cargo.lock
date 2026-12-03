@@ -4651,6 +4651,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "futures",
+ "libc",
  "pipishrimp-protocol",
  "regex",
  "serde",
