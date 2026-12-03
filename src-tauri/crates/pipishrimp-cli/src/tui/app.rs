@@ -317,6 +317,30 @@ fn request_arg_data(chat: &mut ChatState, client: Option<&Client>, tx: &mpsc::Un
     }
 }
 
+/// Send one user turn. `display` is what the transcript shows (what the user typed); `prompt` is
+/// what the model receives (differs when a plugin slash command was expanded).
+async fn send_user_turn(chat: &mut ChatState, client: &Option<Client>, display: &str, prompt: &str) {
+    let (Some(c), Some(sid)) = (client.as_ref(), chat.session_id.clone()) else {
+        chat.notice("not connected to a core");
+        return;
+    };
+    if chat.context.refresh() {
+        chat.notice("context files changed:");
+        for line in chat.context.notices() {
+            chat.notice(line);
+        }
+    }
+    chat.begin_turn(display);
+    let mut params = turn_params(&sid, prompt, Some(PermissionMode::AllowAll), vec![]);
+    params.model = chat.model.clone();
+    params.overrides.system_prompt = chat.context.system_prompt();
+    let params = with_orchestrator(params, chat.agents.enabled().then(|| chat.agents.cfg.clone()));
+    if let Err(e) = c.turn_send(params).await {
+        chat.busy = false;
+        chat.blocks.push(super::state::Block::Error(e.to_string()));
+    }
+}
+
 /// Returns true to quit.
 async fn handle_action(
     action: Action,
@@ -352,26 +376,7 @@ async fn handle_action(
                 });
             }
         }
-        Action::Submit(text) => match (client.as_ref(), chat.session_id.clone()) {
-            (Some(c), Some(sid)) => {
-                if chat.context.refresh() {
-                    chat.notice("context files changed:");
-                    for line in chat.context.notices() {
-                        chat.notice(line);
-                    }
-                }
-                chat.begin_turn(&text);
-                let mut params = turn_params(&sid, &text, Some(PermissionMode::AllowAll), vec![]);
-                params.model = chat.model.clone();
-                params.overrides.system_prompt = chat.context.system_prompt();
-                let params = with_orchestrator(params, chat.agents.enabled().then(|| chat.agents.cfg.clone()));
-                if let Err(e) = c.turn_send(params).await {
-                    chat.busy = false;
-                    chat.blocks.push(super::state::Block::Error(e.to_string()));
-                }
-            }
-            _ => chat.notice("not connected to a core"),
-        },
+        Action::Submit(text) => send_user_turn(chat, client, &text, &text).await,
         Action::Command(cmd) => match cmd {
             Command::Help => {
                 let t = super::state::help_text(&chat.catalog);
@@ -439,8 +444,19 @@ async fn handle_action(
                 });
             }
             Command::Unknown(t) => {
-                let m = chat.catalog.unknown_message(&t);
-                chat.notice(m);
+                // A plugin slash command (`/review args` or `/plugin:review args`) expands to a
+                // prompt template that is sent as a normal turn; the transcript shows what was typed.
+                if let Some(exp) = chat.context.plugins().expand_command(&t) {
+                    if chat.busy {
+                        chat.notice("a turn is in progress (Ctrl-C to cancel)");
+                    } else {
+                        chat.notice(exp.notice);
+                        send_user_turn(chat, client, &t, &exp.prompt).await;
+                    }
+                } else {
+                    let m = chat.catalog.unknown_message(&t);
+                    chat.notice(m);
+                }
             }
             Command::Quit => return true,
             other => {

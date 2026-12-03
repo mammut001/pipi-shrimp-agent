@@ -245,7 +245,9 @@ async fn real_main(cli: Cli) -> i32 {
             let store: Arc<dyn secrets::SecretStore> = Arc::from(secrets::default_store());
             report(async {
                 let launcher = default_launcher()?;
-                tui::run_tui(launcher.as_ref(), store).await
+                let registry = pipishrimp_cli::plugin_cmds::load_registry();
+                let extra = pipishrimp_cli::plugin_cmds::tui_command_entries(&registry);
+                tui::run_tui_with_commands(launcher.as_ref(), store, extra).await
             })
             .await
         }

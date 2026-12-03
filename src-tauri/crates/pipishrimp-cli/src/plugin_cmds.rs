@@ -29,6 +29,24 @@ pub fn load_registry() -> PluginRegistry {
     PluginRegistry::load(LoadOptions::new(CLI_VERSION, reserved_commands()))
 }
 
+/// Autocomplete entries for the TUI. A command another plugin also defines is only reachable as
+/// `/plugin:name`, so that is the name offered for it; otherwise the bare `/name`.
+pub fn tui_command_entries(reg: &PluginRegistry) -> Vec<crate::tui::commands::CommandEntry> {
+    use crate::tui::commands::{ArgKind, CommandEntry};
+    reg.commands()
+        .iter()
+        .map(|c| {
+            let name = if c.ambiguous { &c.qualified_name } else { &c.name };
+            let mut e = CommandEntry::plugin(&c.plugin, name, &c.description);
+            if let Some(hint) = &c.argument_hint {
+                e.argument_hint = Some(hint.clone());
+                e.arg_kind = ArgKind::Free;
+            }
+            e
+        })
+        .collect()
+}
+
 fn no_dirs(err: &mut dyn Write) -> i32 {
     let _ = writeln!(err, "error: no config/data directory available (set PIPISHRIMP_CONFIG_DIR and PIPI_SHRIMP_DATA_DIR)");
     1
