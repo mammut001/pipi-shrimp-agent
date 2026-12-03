@@ -164,7 +164,7 @@ impl OnboardState {
         if let Some(r) = done {
             self.models_loading = false;
             if let Ok(list) = r {
-                self.live_models = Some(list);
+                self.set_live_models(list);
             }
         }
     }
@@ -172,6 +172,9 @@ impl OnboardState {
     /// Install a live model list directly (also used by the background fetch).
     pub fn set_live_models(&mut self, list: Vec<String>) {
         self.models_loading = false;
+        let mut list = list;
+        list.sort();
+        list.dedup();
         self.live_models = (!list.is_empty()).then_some(list);
     }
 

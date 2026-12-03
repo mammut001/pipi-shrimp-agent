@@ -102,3 +102,36 @@ async fn json_mode_keeps_stdout_pure_and_stderr_empty() {
         assert!(v["type"].is_string() && v["seq"].is_number());
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retired_model_error_gets_a_hint() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(404).set_body_string(
+            r#"{"error":{"message":"The model `fake-model` does not exist or was retired"}}"#,
+        ))
+        .mount(&server)
+        .await;
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!("provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n", server.uri()),
+    )
+    .unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args(["run", "hi"])
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("hint: your configured model \"fake-model\" is unavailable. Run `pipishrimp models`"),
+        "{err}"
+    );
+}

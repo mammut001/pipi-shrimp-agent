@@ -5,22 +5,31 @@ use std::time::Duration;
 use super::providers::Style;
 
 /// Parse an OpenAI/Anthropic style `{ "data": [ { "id": "..." } ] }` body into a
-/// sorted, de-duplicated id list.
+/// de-duplicated id list, newest first: by `created` / `created_at` when every
+/// entry has one, otherwise in the server's order (Anthropic lists newest first).
 pub fn parse_models(body: &serde_json::Value) -> Vec<String> {
-    let mut ids: Vec<String> = body
-        .get("data")
-        .and_then(|d| d.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|m| m.get("id").and_then(|i| i.as_str()))
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    ids.sort();
-    ids.dedup();
-    ids
+    let empty = Vec::new();
+    let arr = body.get("data").and_then(|d| d.as_array()).unwrap_or(&empty);
+    let mut items: Vec<(String, Option<String>)> = Vec::new();
+    for m in arr {
+        let Some(id) = m.get("id").and_then(|i| i.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if items.iter().any(|(i, _)| i == id) {
+            continue;
+        }
+        // Zero-padded so numeric and RFC3339 timestamps both compare as strings.
+        let stamp = match (m.get("created").and_then(|c| c.as_i64()), m.get("created_at").and_then(|c| c.as_str())) {
+            (Some(n), _) => Some(format!("{n:020}")),
+            (None, Some(s)) => Some(s.to_string()),
+            _ => None,
+        };
+        items.push((id.to_string(), stamp));
+    }
+    if !items.is_empty() && items.iter().all(|(_, s)| s.is_some()) {
+        items.sort_by(|a, b| b.1.cmp(&a.1));
+    }
+    items.into_iter().map(|(i, _)| i).collect()
 }
 
 /// Err(message) never contains the key.
@@ -60,7 +69,11 @@ mod tests {
     #[test]
     fn parses_sorted_unique() {
         let v = serde_json::json!({"data":[{"id":"b"},{"id":"a"},{"id":"b"},{"x":1},{"id":" "}]});
-        assert_eq!(parse_models(&v), ["a", "b"]);
+        assert_eq!(parse_models(&v), ["b", "a"], "server order kept without timestamps");
+        let v = serde_json::json!({"data":[{"id":"old","created":1},{"id":"new","created":9}]});
+        assert_eq!(parse_models(&v), ["new", "old"]);
+        let v = serde_json::json!({"data":[{"id":"o","created_at":"2024-01-01T00:00:00Z"},{"id":"n","created_at":"2025-01-01T00:00:00Z"}]});
+        assert_eq!(parse_models(&v), ["n", "o"]);
         assert!(parse_models(&serde_json::json!({})).is_empty());
     }
 
@@ -72,7 +85,7 @@ mod tests {
             .and(header("x-api-key", "k"))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"data":[{"id":"m2"},{"id":"m1"}]})),
+                    .set_body_json(serde_json::json!({"data":[{"id":"m1"},{"id":"m2"}]})),
             )
             .mount(&s)
             .await;

@@ -9,7 +9,7 @@ use std::path::Path;
 use crate::onboarding::config::{self, Config};
 use crate::onboarding::providers;
 use crate::onboarding::secrets::{account_for, SecretStore};
-use crate::onboarding::validate::validate_key;
+use crate::onboarding::validate::{fetch_models, validate_key};
 
 const OK: &str = "\u{2713}";
 const BAD: &str = "\u{2717}";
@@ -111,6 +111,164 @@ pub fn logout(
     0
 }
 
+
+/// API key for `info`: env var first, then the secret store. Err = readable reason
+/// (e.g. keychain timeout); Ok(None) = no key anywhere.
+fn lookup_key(
+    info: &'static providers::ProviderInfo,
+    env: EnvLookup,
+    store: &dyn SecretStore,
+) -> Result<Option<String>, String> {
+    if let Some(k) = env(info.env_var).filter(|k| !k.is_empty()) {
+        return Ok(Some(k));
+    }
+    match store.get(&account_for(info.id)) {
+        Ok(v) => Ok(v.filter(|k| !k.is_empty())),
+        Err(e) => Err(e.to_string().replace("<PROVIDER>_API_KEY", info.env_var)),
+    }
+}
+
+fn effective_url(cfg: Option<&Config>, info: &providers::ProviderInfo) -> String {
+    cfg.filter(|c| c.provider.as_deref() == Some(info.id))
+        .and_then(|c| c.base_url.clone())
+        .unwrap_or_else(|| info.base_url.to_string())
+}
+
+/// Live model list for `info`, or a readable reason why it is unavailable.
+async fn live_models(
+    info: &'static providers::ProviderInfo,
+    url: &str,
+    env: EnvLookup<'_>,
+    store: &dyn SecretStore,
+) -> Result<Vec<String>, String> {
+    if url.is_empty() {
+        return Err("no base URL configured".into());
+    }
+    match lookup_key(info, env, store)? {
+        Some(k) => fetch_models(info.style, url, &k).await,
+        None => Err(format!("no API key (run `pipishrimp login` or set {})", info.env_var)),
+    }
+}
+
+/// `pipishrimp models [--provider id]`: stdout = one id per line (newest first),
+/// `*` marks the configured model; notes go to `err`.
+pub async fn models(
+    cfg_path: &Path,
+    env: EnvLookup<'_>,
+    store: &dyn SecretStore,
+    provider: Option<&str>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let (cfg, _) = load_cfg(cfg_path);
+    let Some(id) = provider.map(String::from).or_else(|| cfg.as_ref().and_then(|c| c.provider.clone())) else {
+        let _ = writeln!(err, "error: no provider configured; run `pipishrimp login` (or pass --provider <id>)");
+        return 2;
+    };
+    let Some(info) = providers::find(&id) else {
+        let _ = writeln!(err, "error: unknown provider '{id}'");
+        return 2;
+    };
+    let current = cfg
+        .as_ref()
+        .filter(|c| c.provider.as_deref() == Some(info.id))
+        .and_then(|c| c.model.clone());
+    let url = effective_url(cfg.as_ref(), info);
+    let list = match live_models(info, &url, env, store).await {
+        Ok(l) => l,
+        Err(why) => {
+            let _ = writeln!(err, "note: could not fetch the live model list ({why}); showing built-in suggestions");
+            info.models.iter().map(|m| m.to_string()).collect()
+        }
+    };
+    for m in &list {
+        let mark = if current.as_deref() == Some(m.as_str()) { "*" } else { " " };
+        let _ = writeln!(out, "{mark} {m}");
+    }
+    if let Some(cur) = current.filter(|c| !list.contains(c)) {
+        let _ = writeln!(err, "note: your configured model \"{cur}\" is not in this list");
+    }
+    0
+}
+
+/// `pipishrimp config set model <id>`.
+pub async fn config_set_model(
+    cfg_path: &Path,
+    env: EnvLookup<'_>,
+    store: &dyn SecretStore,
+    id: &str,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let id = id.trim();
+    if id.is_empty() {
+        let _ = writeln!(err, "error: model id must not be empty");
+        return 2;
+    }
+    let (cfg, perr) = load_cfg(cfg_path);
+    if let Some(e) = perr {
+        let _ = writeln!(err, "error: cannot read {}: {e}", cfg_path.display());
+        return 1;
+    }
+    let Some(mut cfg) = cfg.filter(|c| c.provider.is_some()) else {
+        let _ = writeln!(err, "error: no provider configured; run `pipishrimp login` or `pipishrimp config set provider <id>` first");
+        return 1;
+    };
+    let info = cfg.provider.as_deref().and_then(providers::find);
+    if let Some(info) = info {
+        let url = effective_url(Some(&cfg), info);
+        match live_models(info, &url, env, store).await {
+            Ok(l) if !l.iter().any(|m| m == id) => {
+                let _ = writeln!(err, "warning: \"{id}\" is not in the provider's live model list (run `pipishrimp models`); saving anyway");
+            }
+            Ok(_) => {}
+            Err(why) => {
+                let _ = writeln!(err, "warning: could not verify the model against the live list ({why}); saving anyway");
+            }
+        }
+    }
+    let old = cfg.model.clone().unwrap_or_else(|| "(default)".into());
+    cfg.model = Some(id.to_string());
+    if let Err(e) = config::save_to(cfg_path, &cfg) {
+        let _ = writeln!(err, "error: could not save config: {e}");
+        return 1;
+    }
+    let _ = writeln!(out, "model: {old} -> {id}");
+    0
+}
+
+/// `pipishrimp config set provider <id>`. The saved model and base URL belong to
+/// the old provider, so they are reset when the provider actually changes.
+pub fn config_set_provider(cfg_path: &Path, id: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(info) = providers::find(id.trim()) else {
+        let ids: Vec<&str> = providers::PROVIDERS.iter().map(|p| p.id).collect();
+        let _ = writeln!(err, "error: unknown provider '{id}'; choose one of: {}", ids.join(", "));
+        return 2;
+    };
+    let (cfg, perr) = load_cfg(cfg_path);
+    if let Some(e) = perr {
+        let _ = writeln!(err, "error: cannot read {}: {e}", cfg_path.display());
+        return 1;
+    }
+    let cfg = cfg.unwrap_or_default();
+    let old = cfg.provider.clone().unwrap_or_else(|| "(none)".into());
+    let new_cfg = if cfg.provider.as_deref() == Some(info.id) {
+        cfg
+    } else {
+        Config { provider: Some(info.id.into()), base_url: None, model: None }
+    };
+    if let Err(e) = config::save_to(cfg_path, &new_cfg) {
+        let _ = writeln!(err, "error: could not save config: {e}");
+        return 1;
+    }
+    let _ = writeln!(out, "provider: {old} -> {}", info.id);
+    if old != info.id {
+        let _ = writeln!(out, "model and base URL reset; run `pipishrimp models` and `pipishrimp config set model <id>`");
+        let _ = writeln!(out, "if no key is saved for {}, run `pipishrimp login --provider {}`", info.name, info.id);
+    }
+    0
+}
+
 struct Check<'a> {
     out: &'a mut dyn Write,
     failed: bool,
@@ -175,7 +333,8 @@ pub async fn doctor(
             v.filter(|k| !k.is_empty())
         }
         Err(e) => {
-            c.fail("keychain access", &e.to_string(), "unlock the OS keychain / allow access, or set the provider's API key env var instead");
+            let e = e.to_string().replace("<PROVIDER>_API_KEY", info.map(|p| p.env_var).unwrap_or("<PROVIDER>_API_KEY"));
+            c.fail("keychain access", &e, "unlock the OS keychain / allow access, or set the provider's API key env var instead");
             None
         }
     };
@@ -204,7 +363,21 @@ pub async fn doctor(
                 c.fail("provider reachable", "no base URL configured", "run `pipishrimp login` and enter the endpoint URL");
             } else {
                 match validate_key(p.style, &url, &k).await {
-                    Ok(()) => c.pass("provider reachable", &format!("{url}/models answered OK")),
+                    Ok(()) => {
+                        c.pass("provider reachable", &format!("{url}/models answered OK"));
+                        let configured = cfg.as_ref().and_then(|cf| cf.model.clone());
+                        match (configured, fetch_models(p.style, &url, &k).await) {
+                            (Some(m), Ok(list)) if list.contains(&m) => {
+                                c.pass("configured model", &format!("{m} is available"))
+                            }
+                            (Some(m), Ok(_)) => c.fail(
+                                "configured model",
+                                &format!("{m} is not in the provider's live model list (retired or misspelled)"),
+                                "run `pipishrimp models`, then `pipishrimp config set model <id>`",
+                            ),
+                            _ => c.skip("configured model", "live model list unavailable"),
+                        }
+                    }
                     Err(e) => {
                         let fix = if e.contains("rejected") {
                             "the key was refused; run `pipishrimp login` with a valid key"
@@ -375,6 +548,110 @@ mod tests {
         assert!(t.contains("provider reachable") && t.contains("key rejected (HTTP 401)"), "{t}");
         assert!(t.contains("database location") && t.contains("not writable"));
         assert!(t.matches("fix:").count() >= 2);
+    }
+
+    async fn models_server(ids: &[&str]) -> MockServer {
+        let s = MockServer::start().await;
+        let data: Vec<_> = ids.iter().map(|i| serde_json::json!({"id": i})).collect();
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": data })))
+            .mount(&s)
+            .await;
+        s
+    }
+
+    fn keyed_store(p: &str) -> MemorySecretStore {
+        let st = MemorySecretStore::default();
+        st.set(&account_for(p), "sk-k").unwrap();
+        st
+    }
+
+    #[tokio::test]
+    async fn models_lists_newest_first_and_marks_current() {
+        let s = models_server(&["m3", "m2", "m1"]).await;
+        let (_d, p) = setup("openai", Some(&format!("{}/v1", s.uri())));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(models(&p, &no_env, &keyed_store("openai"), None, &mut out, &mut err).await, 0);
+        let o = String::from_utf8(out).unwrap();
+        assert_eq!(o, "  m3\n  m2\n* m1\n");
+        assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+        assert!(!o.contains("sk-k"));
+    }
+
+    #[tokio::test]
+    async fn models_falls_back_to_suggestions_with_note() {
+        let (_d, p) = setup("anthropic", Some("http://127.0.0.1:1/v1"));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = models(&p, &no_env, &keyed_store("anthropic"), None, &mut out, &mut err).await;
+        assert_eq!(code, 0);
+        let (o, e) = (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap());
+        assert!(o.contains("claude-sonnet-4-5"), "{o}");
+        assert!(e.contains("could not fetch the live model list"), "{e}");
+        assert!(!e.contains("sk-k"));
+        // no key at all
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        models(&p, &no_env, &MemorySecretStore::default(), None, &mut out, &mut err).await;
+        assert!(String::from_utf8(err).unwrap().contains("no API key"));
+    }
+
+    #[tokio::test]
+    async fn set_model_validates_but_never_blocks() {
+        let s = models_server(&["good"]).await;
+        let (_d, p) = setup("openai", Some(&format!("{}/v1", s.uri())));
+        let store = keyed_store("openai");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(config_set_model(&p, &no_env, &store, "good", &mut out, &mut err).await, 0);
+        assert_eq!(String::from_utf8(out).unwrap(), "model: m1 -> good\n");
+        assert!(err.is_empty());
+        assert_eq!(config::load_from(&p).unwrap().unwrap().model.as_deref(), Some("good"));
+        // unknown to the live list: warn, still saved
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(config_set_model(&p, &no_env, &store, "bad", &mut out, &mut err).await, 0);
+        assert!(String::from_utf8(err).unwrap().contains("not in the provider's live model list"));
+        assert_eq!(config::load_from(&p).unwrap().unwrap().model.as_deref(), Some("bad"));
+        // list unavailable (no key): warn, still saved
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(config_set_model(&p, &no_env, &MemorySecretStore::default(), "x", &mut out, &mut err).await, 0);
+        assert!(String::from_utf8(err).unwrap().contains("could not verify"));
+        assert_eq!(config::load_from(&p).unwrap().unwrap().model.as_deref(), Some("x"));
+        // no provider configured
+        let d2 = tempfile::tempdir().unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(config_set_model(&d2.path().join("c.toml"), &no_env, &store, "x", &mut out, &mut err).await, 1);
+    }
+
+    #[test]
+    fn set_provider_resets_model_only_on_change() {
+        let (_d, p) = setup("openai", Some("https://x.example/v1"));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(config_set_provider(&p, "openai", &mut out, &mut err), 0);
+        let c = config::load_from(&p).unwrap().unwrap();
+        assert_eq!((c.model.as_deref(), c.base_url.as_deref()), (Some("m1"), Some("https://x.example/v1")));
+        let mut out = Vec::new();
+        assert_eq!(config_set_provider(&p, "groq", &mut out, &mut err), 0);
+        let c = config::load_from(&p).unwrap().unwrap();
+        assert_eq!((c.provider.as_deref(), c.model, c.base_url), (Some("groq"), None, None));
+        assert!(String::from_utf8(out).unwrap().contains("provider: openai -> groq"));
+        assert_eq!(config_set_provider(&p, "nope", &mut Vec::new(), &mut err), 2);
+    }
+
+    #[tokio::test]
+    async fn doctor_flags_retired_model() {
+        let s = models_server(&["other"]).await;
+        let (d, p) = setup("openai", Some(&format!("{}/v1", s.uri())));
+        let mut out = Vec::new();
+        let code = doctor(&p, &no_env, &keyed_store("openai"), &d.path().join("data"), &mut out).await;
+        let t = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{t}");
+        assert!(t.contains("configured model") && t.contains("m1 is not in the provider's live model list"), "{t}");
+        assert!(t.contains("pipishrimp config set model"));
+        // present model passes
+        let s = models_server(&["m1"]).await;
+        let (d, p) = setup("openai", Some(&format!("{}/v1", s.uri())));
+        let mut out = Vec::new();
+        assert_eq!(doctor(&p, &no_env, &keyed_store("openai"), &d.path().join("data"), &mut out).await, 0);
+        assert!(String::from_utf8(out).unwrap().contains("m1 is available"));
     }
 
     #[tokio::test]

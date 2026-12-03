@@ -235,6 +235,10 @@ pub async fn run_headless<O: Write, E: Write>(
             Event::Error { error } => {
                 if human {
                     rep.error(&format!("error: {error}"));
+                    let model = opts.resolved.as_ref().map(|r| r.model.as_str()).unwrap_or("");
+                    if let Some(h) = crate::model_hint::model_error_hint(&error, model) {
+                        rep.error(&h);
+                    }
                 }
                 failed = true;
                 finished = true;

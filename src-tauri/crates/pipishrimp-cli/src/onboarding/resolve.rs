@@ -74,9 +74,22 @@ pub fn resolve(
         .or_else(|| saved.and_then(|c| c.model.clone()))
         .or_else(|| provider.models.first().map(|m| m.to_string()))
         .ok_or_else(|| ResolveError::Invalid("no model configured; pass --model".into()))?;
-    let api_key = env(provider.env_var)
-        .filter(|k| !k.is_empty())
-        .or_else(|| store.get(&account_for(provider.id)).ok().flatten())
+    let env_key = env(provider.env_var).filter(|k| !k.is_empty());
+    let stored = if env_key.is_some() {
+        None
+    } else {
+        match store.get(&account_for(provider.id)) {
+            Ok(v) => v,
+            Err(e) if super::secrets::is_keychain_timeout(&e) => {
+                return Err(ResolveError::Invalid(
+                    e.to_string().replace("<PROVIDER>_API_KEY", provider.env_var),
+                ));
+            }
+            Err(_) => None,
+        }
+    };
+    let api_key = env_key
+        .or(stored)
         .ok_or_else(|| {
             ResolveError::NotConfigured(format!(
                 "no API key for '{}': set {} or {hint}",
@@ -99,6 +112,33 @@ mod tests {
     fn nothing_configured() {
         let r = resolve(&Overrides::default(), None, &no_env, &MemorySecretStore::default());
         assert!(matches!(r, Err(ResolveError::NotConfigured(m)) if m.contains("pipishrimp login")));
+    }
+
+    #[test]
+    fn keychain_timeout_is_reported_not_swallowed() {
+        use crate::onboarding::secrets::{KeychainTimeout, SecretStore};
+        struct Hung;
+        impl SecretStore for Hung {
+            fn get(&self, _: &str) -> anyhow::Result<Option<String>> {
+                Err(KeychainTimeout.into())
+            }
+            fn set(&self, _: &str, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn delete(&self, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        let ov = Overrides { provider: Some("anthropic".into()), ..Default::default() };
+        match resolve(&ov, None, &no_env, &Hung) {
+            Err(ResolveError::Invalid(m)) => {
+                assert!(m.contains("macOS is waiting for permission") && m.contains("ANTHROPIC_API_KEY"), "{m}")
+            }
+            _ => panic!("expected Invalid"),
+        }
+        // env var bypasses the store entirely
+        let env = |k: &str| (k == "ANTHROPIC_API_KEY").then(|| "sk".to_string());
+        assert!(resolve(&ov, None, &env, &Hung).is_ok());
     }
 
     #[test]

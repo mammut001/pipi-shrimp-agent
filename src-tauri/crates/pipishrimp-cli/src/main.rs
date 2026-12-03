@@ -21,6 +21,8 @@ Examples:
   pipishrimp run \"summarize README.md\" --quiet > summary.txt
   pipishrimp run \"fix the bug\" --json | jq .type
   pipishrimp config show             show provider, model, base URL and whether a key is stored
+  pipishrimp models                  list available models (newest first)
+  pipishrimp config set model <id>   switch model (e.g. after one is retired)
   pipishrimp doctor                  check config, keychain, provider reachability and storage
   pipishrimp logout --provider groq  forget a saved key
 
@@ -62,6 +64,19 @@ impl From<PermissionModeArg> for PermissionMode {
 enum ConfigCmd {
     /// Print provider, model, base URL and whether an API key is stored (never the key)
     Show,
+    /// Change a non-secret setting
+    Set {
+        #[command(subcommand)]
+        field: SetCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum SetCmd {
+    /// Set the model id (checked against the provider's live list; warns, never blocks)
+    Model { id: String },
+    /// Set the provider id (resets the saved model and base URL)
+    Provider { id: String },
 }
 
 #[derive(Subcommand)]
@@ -111,6 +126,12 @@ enum Command {
         #[command(subcommand)]
         action: Option<ConfigCmd>,
     },
+    /// List the provider's available models (newest first, `*` = configured)
+    Models {
+        /// Provider id; defaults to the configured provider
+        #[arg(long)]
+        provider: Option<String>,
+    },
     /// Check config, keychain, provider reachability and database location
     Doctor,
     /// Serve the core protocol over stdio for GUI clients
@@ -156,6 +177,30 @@ async fn real_main(cli: Cli) -> i32 {
                 Some(p) => cmds::config_show(&p, &|k| std::env::var(k).ok(), store.as_ref(), &mut std::io::stdout()),
                 None => no_config_dir(),
             }
+        }
+        Some(Command::Config { action: Some(ConfigCmd::Set { field }) }) => {
+            let Some(p) = config::config_path() else { return no_config_dir() };
+            let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+            match field {
+                SetCmd::Provider { id } => cmds::config_set_provider(&p, &id, &mut out, &mut err),
+                SetCmd::Model { id } => {
+                    let store = secrets::default_store();
+                    cmds::config_set_model(&p, &|k| std::env::var(k).ok(), store.as_ref(), &id, &mut out, &mut err).await
+                }
+            }
+        }
+        Some(Command::Models { provider }) => {
+            let store = secrets::default_store();
+            let Some(p) = config::config_path() else { return no_config_dir() };
+            cmds::models(
+                &p,
+                &|k| std::env::var(k).ok(),
+                store.as_ref(),
+                provider.as_deref(),
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+            )
+            .await
         }
         Some(Command::Logout { provider, yes }) => {
             let store = secrets::default_store();

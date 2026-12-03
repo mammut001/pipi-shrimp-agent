@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use super::providers::Style;
 
+pub use super::models::fetch_models;
+
 /// Err(message) never contains the key.
 pub async fn validate_key(style: Style, base_url: &str, api_key: &str) -> Result<(), String> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
