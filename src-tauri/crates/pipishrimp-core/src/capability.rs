@@ -446,12 +446,8 @@ impl ClientCapabilityToolExecutor {
     fn live_link(&self) -> Option<Arc<ClientLink>> {
         self.link.read().unwrap().clone().filter(|l| !l.is_closed())
     }
-}
 
-#[async_trait]
-impl ToolExecutor for ClientCapabilityToolExecutor {
-    fn list_tools(&self) -> Vec<ToolSpec> {
-        let mut tools = self.inner.list_tools();
+    fn with_capability_tools(&self, mut tools: Vec<ToolSpec>) -> Vec<ToolSpec> {
         if let Some(link) = self.live_link() {
             // Only the browser capability provides tools today; add more here as they appear.
             let cap = capability::BROWSER;
@@ -460,6 +456,21 @@ impl ToolExecutor for ClientCapabilityToolExecutor {
             }
         }
         tools
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for ClientCapabilityToolExecutor {
+    fn list_tools(&self) -> Vec<ToolSpec> {
+        self.with_capability_tools(self.inner.list_tools())
+    }
+
+    fn list_tools_for(&self, session_id: &str) -> Vec<ToolSpec> {
+        self.with_capability_tools(self.inner.list_tools_for(session_id))
+    }
+
+    fn take_notices(&self) -> Vec<String> {
+        self.inner.take_notices()
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> anyhow::Result<ToolOutput> {
