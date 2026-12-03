@@ -39,6 +39,12 @@ pub fn summarize_tool(name: &str, args: &str) -> String {
     if let Some(cmd) = str_field(&v, &["command", "cmd", "script"]) {
         return format!("{name}: {}", first_line(cmd));
     }
+    if name == "edit_file" {
+        if let Some(p) = str_field(&v, &["path", "file_path"]) {
+            let n = v.get("edits").and_then(|e| e.as_array()).map_or(1, |a| a.len());
+            return format!("{name} {p} ({n} edit{})", if n == 1 { "" } else { "s" });
+        }
+    }
     if let Some(p) = str_field(&v, &["path", "file_path", "filepath", "file", "filename", "target_file"]) {
         return format!("{name} {p}");
     }
@@ -90,6 +96,11 @@ mod tests {
     #[test]
     fn summaries() {
         assert_eq!(summarize_tool("write_file", r#"{"path":"notes.txt","content":"x"}"#), "write_file notes.txt");
+        assert_eq!(
+            summarize_tool("edit_file", r#"{"path":"a.rs","edits":[{"old_text":"a","new_text":"b"},{"old_text":"c","new_text":"d"}]}"#),
+            "edit_file a.rs (2 edits)"
+        );
+        assert_eq!(summarize_tool("edit_file", r#"{"path":"a.rs","old_text":"a","new_text":"b"}"#), "edit_file a.rs (1 edit)");
         assert_eq!(
             summarize_tool("execute_command", r#"{"command":"ls -la\necho hi"}"#),
             "execute_command: ls -la"

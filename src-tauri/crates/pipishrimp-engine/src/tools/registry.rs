@@ -17,6 +17,7 @@ use jsonschema::{JSONSchema, ValidationError};
 
 mod builtin_bootstrap;
 mod builtin_command;
+mod builtin_edit;
 mod builtin_fs;
 mod builtin_search;
 
@@ -348,6 +349,7 @@ fn register_bootstrap_tool(
 /// Register all built-in tools
 pub fn register_builtin_tools(registry: &mut ToolRegistry) {
     builtin_fs::register_filesystem_tools(registry);
+    builtin_edit::register_edit_tool(registry);
     builtin_search::register_search_files(registry);
     builtin_command::register_command_tools(registry);
     builtin_search::register_glob_and_grep(registry);
