@@ -1,0 +1,179 @@
+//! Locations and persisted state: `<config dir>/plugins.toml`,
+//! `<config dir>/plugins.lock`, packages under `<data dir>/plugins/<name>/<version>/`.
+
+use anyhow::{anyhow, bail, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Paths {
+    pub config_dir: PathBuf,
+    pub data_dir: PathBuf,
+}
+
+impl Paths {
+    /// `PIPISHRIMP_CONFIG_DIR` / `PIPI_SHRIMP_DATA_DIR`, else the platform dirs
+    /// (same conventions as the CLI config and the engine database).
+    pub fn from_env() -> Option<Paths> {
+        let config_dir = match std::env::var("PIPISHRIMP_CONFIG_DIR") {
+            Ok(d) if !d.is_empty() => PathBuf::from(d),
+            _ => dirs::config_dir()?.join("pipishrimp"),
+        };
+        let data_dir = match std::env::var("PIPI_SHRIMP_DATA_DIR") {
+            Ok(d) if !d.is_empty() => PathBuf::from(d),
+            _ => dirs::data_local_dir()?.join("pipi-shrimp-agent"),
+        };
+        Some(Paths { config_dir, data_dir })
+    }
+
+    pub fn state_file(&self) -> PathBuf {
+        self.config_dir.join("plugins.toml")
+    }
+    pub fn lock_file(&self) -> PathBuf {
+        self.config_dir.join("plugins.lock")
+    }
+    pub fn plugins_dir(&self) -> PathBuf {
+        self.data_dir.join("plugins")
+    }
+    pub fn plugin_dir(&self, name: &str) -> PathBuf {
+        self.plugins_dir().join(name)
+    }
+    pub fn version_dir(&self, name: &str, version: &str) -> PathBuf {
+        self.plugin_dir(name).join(version)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PluginState {
+    pub enabled: bool,
+    /// Pinned (active) version: the directory under `<data>/plugins/<name>/`.
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct StateFile {
+    #[serde(default)]
+    pub plugins: BTreeMap<String, PluginState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LockEntry {
+    pub name: String,
+    pub version: String,
+    pub sha256: String,
+    pub source: String,
+    /// Dev install via `--link`: the checksum is recorded but not enforced.
+    #[serde(default)]
+    pub linked: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct LockFile {
+    #[serde(default, rename = "plugin")]
+    pub plugins: Vec<LockEntry>,
+}
+
+impl LockFile {
+    pub fn find(&self, name: &str, version: &str) -> Option<&LockEntry> {
+        self.plugins.iter().find(|e| e.name == name && e.version == version)
+    }
+    fn sort(&mut self) {
+        self.plugins.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
+    }
+}
+
+fn read_toml<T: Default + for<'de> Deserialize<'de>>(path: &Path, what: &str) -> Result<T> {
+    match fs::read_to_string(path) {
+        Ok(s) if s.trim().is_empty() => Ok(T::default()),
+        Ok(s) => toml::from_str(&s).map_err(|e| {
+            anyhow!(
+                "{what} {} is corrupted ({}); fix it by hand or delete it (installed plugins stay on disk)",
+                path.display(),
+                e.message()
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => bail!("cannot read {what} {}: {e}", path.display()),
+    }
+}
+
+pub fn load_state(paths: &Paths) -> Result<StateFile> {
+    read_toml(&paths.state_file(), "plugin state file")
+}
+
+pub fn load_lock(paths: &Paths) -> Result<LockFile> {
+    read_toml(&paths.lock_file(), "plugin lock file")
+}
+
+/// Write via a temp file in the same directory, then rename.
+pub fn atomic_write(path: &Path, content: &str) -> Result<()> {
+    let dir = path.parent().ok_or_else(|| anyhow!("no parent directory for {}", path.display()))?;
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(
+        ".{}.tmp-{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("state"),
+        std::process::id()
+    ));
+    fs::write(&tmp, content)?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        anyhow!("cannot replace {}: {e}", path.display())
+    })
+}
+
+pub fn save_state(paths: &Paths, s: &StateFile) -> Result<()> {
+    let body = format!(
+        "# Managed by `pipishrimp plugin`. Safe to edit `enabled` by hand.\n{}",
+        toml::to_string_pretty(s)?
+    );
+    atomic_write(&paths.state_file(), &body)
+}
+
+pub fn save_lock(paths: &Paths, l: &LockFile) -> Result<()> {
+    let mut l = l.clone();
+    l.sort();
+    let body = format!("# Managed by `pipishrimp plugin`. Do not edit.\n{}", toml::to_string_pretty(&l)?);
+    atomic_write(&paths.lock_file(), &body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths(t: &Path) -> Paths {
+        Paths { config_dir: t.join("cfg"), data_dir: t.join("data") }
+    }
+
+    #[test]
+    fn roundtrip_and_missing() {
+        let t = tempfile::tempdir().unwrap();
+        let p = paths(t.path());
+        assert!(load_state(&p).unwrap().plugins.is_empty());
+        let mut s = StateFile::default();
+        s.plugins.insert("a".into(), PluginState { enabled: true, version: "1.0.0".into() });
+        save_state(&p, &s).unwrap();
+        assert_eq!(load_state(&p).unwrap(), s);
+        let l = LockFile {
+            plugins: vec![LockEntry { name: "a".into(), version: "1.0.0".into(), sha256: "ab".into(), source: "/x".into(), linked: false }],
+        };
+        save_lock(&p, &l).unwrap();
+        assert_eq!(load_lock(&p).unwrap(), l);
+        // no temp files left behind
+        let left: Vec<_> = fs::read_dir(&p.config_dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+    }
+
+    #[test]
+    fn corrupted_state_is_an_error_not_a_panic() {
+        let t = tempfile::tempdir().unwrap();
+        let p = paths(t.path());
+        fs::create_dir_all(&p.config_dir).unwrap();
+        fs::write(p.state_file(), "plugins = [[[ nope").unwrap();
+        let e = load_state(&p).unwrap_err().to_string();
+        assert!(e.contains("corrupted") && e.contains("plugins.toml"), "{e}");
+        fs::write(p.lock_file(), "\u{0}\u{1} garbage = ").unwrap();
+        assert!(load_lock(&p).unwrap_err().to_string().contains("corrupted"));
+    }
+}

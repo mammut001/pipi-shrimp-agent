@@ -1,0 +1,24 @@
+[plugin]
+name        = "docs-skills"
+version     = "1.0.0"
+description = "Documentation writing skill and a /review prompt"
+authors     = ["pipishrimp contributors"]
+license     = "Apache-2.0"
+
+[compat]
+pipishrimp = ">=0.0.1"
+protocol   = 1
+
+[[skills]]
+path = "skills/docs-guide"
+
+[[commands]]
+name = "review"
+file = "commands/review.md"
+
+[permissions]
+fs_read   = ["{workdir}"]
+fs_write  = []
+network   = []
+exec      = false
+env       = []

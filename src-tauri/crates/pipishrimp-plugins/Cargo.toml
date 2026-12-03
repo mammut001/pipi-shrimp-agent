@@ -1,0 +1,17 @@
+[package]
+name = "pipishrimp-plugins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Plugin packages for the pipishrimp CLI: manifest, install/state, registry, skills and slash commands"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+anyhow = "1.0"
+semver = "1"
+sha2 = "0.10"
+dirs = "5.0"
+
+[dev-dependencies]
+tempfile = "3"
