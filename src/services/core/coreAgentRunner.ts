@@ -55,6 +55,8 @@ import {
   shouldUseCliCore,
 } from './cliCoreSeam';
 
+import { autoResearchCoreIneligibleReason } from './autoresearchCoreEligibility';
+
 const DEFAULT_TIMEOUT_MS = 300_000;
 
 type AgentConfig = NonNullable<HeadlessAgentRunnerInput['agentConfig']>;
@@ -100,7 +102,10 @@ async function defaultDeps(): Promise<CoreAgentRunnerDeps> {
  */
 export function coreIneligibleReason(input: HeadlessAgentRunnerInput): string | null {
   const source = input.toolExecutionSource;
-  if (source && source !== 'headless_agent' && source !== 'workflow_agent') {
+  if (source === 'autoresearch_phase') {
+    const reason = autoResearchCoreIneligibleReason(input);
+    if (reason) return reason;
+  } else if (source && source !== 'headless_agent' && source !== 'workflow_agent') {
     return `toolExecutionSource=${source}`;
   }
   if (input.rewriteToolArguments) return 'rewriteToolArguments';
