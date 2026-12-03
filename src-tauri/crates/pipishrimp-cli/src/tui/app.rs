@@ -270,7 +270,9 @@ async fn handle_action(
         Action::Submit(text) => match (client.as_ref(), chat.session_id.clone()) {
             (Some(c), Some(sid)) => {
                 chat.begin_turn(&text);
-                if let Err(e) = c.turn_send(turn_params(&sid, &text, Some(PermissionMode::AllowAll), vec![])).await {
+                let mut params = turn_params(&sid, &text, Some(PermissionMode::AllowAll), vec![]);
+                params.model = chat.model.clone();
+                if let Err(e) = c.turn_send(params).await {
                     chat.busy = false;
                     chat.blocks.push(super::state::Block::Error(e.to_string()));
                 }
@@ -280,6 +282,26 @@ async fn handle_action(
         Action::Command(cmd) => match cmd {
             Command::Help => chat.notice(super::state::HELP_TEXT),
             Command::Provider => *mode = Mode::Onboard(Box::new(OnboardState::from_process_env())),
+            Command::Model(None) => chat.notice(format!(
+                "model: {}  (switch with /model <id>; `pipishrimp models` lists what your key can use)",
+                chat.model.as_deref().unwrap_or("(default)")
+            )),
+            Command::Model(Some(id)) => {
+                chat.model = Some(id.clone());
+                // Non-secret setting only; the API key is never touched here.
+                let saved = match onboarding::config::load() {
+                    Ok(Some(mut cfg)) => {
+                        cfg.model = Some(id.clone());
+                        onboarding::config::save(&cfg).is_ok()
+                    }
+                    _ => false,
+                };
+                chat.notice(if saved {
+                    format!("model set to {id} (saved as your default)")
+                } else {
+                    format!("model set to {id} for this session")
+                });
+            }
             Command::Unknown(t) => chat.notice(format!("unknown command: {t}")),
             Command::Quit => return true,
             other => {

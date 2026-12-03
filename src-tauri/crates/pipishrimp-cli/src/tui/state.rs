@@ -32,6 +32,8 @@ pub enum Command {
     Resume(String),
     New,
     Provider,
+    /// `/model` shows the current model, `/model <id>` switches (and saves) it.
+    Model(Option<String>),
     Help,
     Quit,
     Unknown(String),
@@ -84,7 +86,7 @@ Keys
   Ctrl-C           cancel the turn (again to quit)
   Ctrl-D           quit (when the input is empty)
 Commands
-  /help  /sessions  /resume <id>  /new  /provider  /quit";
+  /help  /sessions  /resume <id>  /new  /provider  /model [id]  /quit";
 
 pub fn parse_command(text: &str) -> Option<Command> {
     let t = text.trim();
@@ -95,6 +97,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
         ("resume", Some(id)) => Command::Resume(id.to_string()),
         ("new", _) => Command::New,
         ("provider", _) => Command::Provider,
+        ("model", id) => Command::Model(id.map(str::to_string)),
         ("help" | "?", _) => Command::Help,
         ("quit" | "exit", _) => Command::Quit,
         _ => Command::Unknown(t.to_string()),
@@ -193,7 +196,14 @@ impl ChatState {
                 }
             }
             Event::Error { error } => {
+                let hint = crate::model_hint::model_error_hint(
+                    &error,
+                    self.model.as_deref().unwrap_or_default(),
+                );
                 self.blocks.push(Block::Error(error));
+                if let Some(h) = hint {
+                    self.blocks.push(Block::Notice(h));
+                }
                 self.busy = false;
                 self.turn_started = None;
                 self.cancel_requested = false;
@@ -506,6 +516,8 @@ mod tests {
         assert_eq!(parse_command("/resume abc"), Some(Command::Resume("abc".into())));
         assert_eq!(parse_command("/new"), Some(Command::New));
         assert_eq!(parse_command("/provider"), Some(Command::Provider));
+        assert_eq!(parse_command("/model"), Some(Command::Model(None)));
+        assert_eq!(parse_command("/model x-1"), Some(Command::Model(Some("x-1".into()))));
         assert_eq!(parse_command("/quit"), Some(Command::Quit));
         assert!(matches!(parse_command("/resume"), Some(Command::Unknown(_))));
         assert_eq!(parse_command("hello"), None);
@@ -617,5 +629,18 @@ mod tests {
         s.on_key(key(KeyCode::Left));
         s.on_paste("b\r\nc");
         assert_eq!(s.input.text(), "ab\ncd");
+    }
+    #[test]
+    fn retired_model_error_gets_a_hint_notice() {
+        let mut s = st();
+        s.model = Some("claude-old".into());
+        s.apply_event(env(Event::Error {
+            error: "model: claude-old was not found. It was retired on 2026-11-30".into(),
+        }));
+        assert!(matches!(s.blocks.last(), Some(Block::Notice(n)) if n.contains("claude-old") && n.contains("config set model")));
+        // An unrelated error gets no hint.
+        let mut s = st();
+        s.apply_event(env(Event::Error { error: "network down".into() }));
+        assert!(matches!(s.blocks.last(), Some(Block::Error(_))));
     }
 }
