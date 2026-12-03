@@ -109,7 +109,11 @@ pub fn scrollback_lines(blocks: &[Block], width: usize, tick: u64, busy: bool) -
                     Some(AgentStatus::Cancelled) => ("⊘", Color::DarkGray),
                     Some(AgentStatus::TimedOut) => ("⏱", Color::Yellow),
                 };
-                push_wrapped_p(&mut lines, &format!("  {mark} "), Style::default().fg(color), text, width, dim);
+                let one = truncate(text.lines().next().unwrap_or(""), width.saturating_sub(5).max(8));
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  {mark} "), Style::default().fg(color)),
+                    Span::styled(one, dim),
+                ]));
             }
             Block::Tool { name, args, result, collapsed, .. } => {
                 let (mark, color): (&str, Color) = match result {
@@ -177,15 +181,16 @@ pub fn status_line(s: &ChatState) -> String {
         s.usage.output_tokens,
         completion_label(s)
     );
-    if let Some(c) = s.agents.cost.as_ref().and_then(cost_label) {
-        out.push_str(&format!(" | {c}"));
-    }
     let running = s.agents.running_count();
     if running > 0 {
         out.push_str(&format!(" | ⟡ {running} running"));
     } else if s.agents.enabled() {
         out.push_str(" | ⟡ orchestrator");
     }
+    if let Some(c) = s.agents.cost.as_ref().and_then(cost_label) {
+        out.push_str(&format!(" | {c}"));
+    }
+
     if let Some(id) = &s.session_id {
         out.push_str(&format!(" | #{}", id.chars().take(8).collect::<String>()));
     }
@@ -494,5 +499,126 @@ mod tests {
         let out = dump(&s, 40, 16);
         assert!(!out.contains("**") && !out.contains("```") && !out.contains("# Head"), "{out}");
         assert!(out.contains("Head") && out.contains("╭─ rs") && out.contains("let x = 1;"));
+    }
+
+    fn with_workers() -> ChatState {
+        use pipishrimp_protocol::{AgentActivityKind, AgentRole, AgentStatus, TokenUsage};
+        let mut s = ChatState { session_id: Some("s1".into()), model: Some("claude-opus-5-5".into()), ..Default::default() };
+        s.agents.started("a1", "w1", AgentRole::Explore, "claude-haiku-5-5", "scan");
+        s.agents.started("a2", "w2", AgentRole::Code, "claude-sonnet-5-5", "写代码");
+        s.agents.activity("a1", AgentActivityKind::Tool, "grep_search login(");
+        let u = TokenUsage { input_tokens: 2100, output_tokens: 300, model: None };
+        s.agents.finished("a2", AgentStatus::Done, "all done", Some(u), Some(0.0042), 9000);
+        s.agents.cost_update(0.42, 0.06, Some(0.31));
+        s
+    }
+
+    #[test]
+    fn panel_sits_above_the_input_and_status_shows_cost_split() {
+        let s = with_workers();
+        for (w, h) in [(80u16, 24u16), (120, 30), (50, 20)] {
+            let out = dump(&s, w, h);
+            let rows: Vec<&str> = out.lines().collect();
+            let hdr = rows.iter().position(|r| r.contains("⟡ orchestrator")).unwrap_or_else(|| panic!("{out}"));
+            let input = rows.iter().position(|r| r.starts_with('┌')).unwrap();
+            assert!(hdr < input && input - hdr >= 3, "{out}");
+            assert!(rows[hdr + 1].contains("├─") && rows[hdr + 1].contains("explore"), "{out}");
+            assert!(rows[hdr + 2].contains("└─") && rows[hdr + 2].contains("✓") && rows[hdr + 2].contains("all done"), "{out}");
+            assert!(rows.iter().all(|r| unicode_width::UnicodeWidthStr::width(*r) <= w as usize));
+        }
+        let out = dump(&s, 120, 30);
+        assert!(out.contains("⟡ 1 running") && out.contains("orch $0.42 · workers $0.06 · saved ≈ $0.31"), "{out}");
+    }
+
+    #[test]
+    fn status_line_hides_zero_cost_and_unknown_saved() {
+        let mut s = ChatState::default();
+        assert!(!status_line(&s).contains("orch"));
+        s.agents.cost_update(0.0, 0.0, Some(0.0));
+        assert!(!status_line(&s).contains("orch"));
+        s.agents.cost_update(0.5, 0.25, None);
+        let l = status_line(&s);
+        assert!(l.contains("orch $0.50 · workers $0.25") && !l.contains("saved"), "{l}");
+    }
+
+    #[test]
+    fn short_terminal_collapses_the_panel_to_one_line() {
+        let s = with_workers();
+        let out = dump(&s, 80, 9);
+        assert!(out.contains("⟡ 2 agents · 1 running"), "{out}");
+        assert!(!out.contains("├─ ") && !out.contains("└─ "), "{out}");
+        // and a tiny one drops it entirely instead of overflowing
+        let out = dump(&s, 80, 6);
+        assert!(!out.contains("⟡ orchestrator"), "{out}");
+    }
+
+    #[test]
+    fn no_panel_without_workers() {
+        let out = dump(&ChatState::default(), 80, 20);
+        assert!(!out.contains("⟡"), "{out}");
+    }
+
+    #[test]
+    fn many_workers_show_plus_n_more() {
+        use pipishrimp_protocol::AgentRole;
+        let mut s = ChatState::default();
+        for i in 1..=10 {
+            s.agents.started(&format!("a{i}"), &format!("w{i}"), AgentRole::General, "m", "t");
+        }
+        let out = dump(&s, 100, 30);
+        assert!(out.contains("+4 more"), "{out}");
+    }
+
+    #[test]
+    fn spawn_and_finish_notices_in_the_transcript() {
+        let mut s = with_workers();
+        s.blocks.clear();
+        s.agents.reset();
+        use pipishrimp_protocol::{AgentRole, AgentStatus, Event, EventEnvelope};
+        let env = |e| EventEnvelope { session_id: "s1".into(), turn_id: None, seq: 1, event: e };
+        s.apply_event(env(Event::AgentStarted {
+            agent_id: "a1".into(),
+            parent_session_id: "s1".into(),
+            agent_session_id: "w1".into(),
+            role: AgentRole::Explore,
+            model: "m".into(),
+            task: "find the auth code\nand more".into(),
+        }));
+        s.apply_event(env(Event::AgentFinished {
+            agent_id: "a1".into(),
+            status: AgentStatus::Done,
+            summary: "found it".into(),
+            usage: None,
+            cost_usd: Some(0.001),
+            elapsed_ms: 4200,
+        }));
+        let out = dump(&s, 80, 20);
+        assert!(out.contains("↳ spawned explore agent a1: find the auth code"), "{out}");
+        assert!(out.contains("✓ a1 finished (4.2s, $0.001): found it"), "{out}");
+        assert!(!out.contains("and more"));
+    }
+
+    #[test]
+    fn worker_transcript_overlay() {
+        use pipishrimp_protocol::{Event, EventEnvelope, ToolCall};
+        let mut s = with_workers();
+        let wenv = |e| EventEnvelope { session_id: "w1".into(), turn_id: None, seq: 1, event: e };
+        s.apply_event(wenv(Event::TextDelta { content: "looking at **auth**".into() }));
+        s.apply_event(wenv(Event::ToolCall {
+            tool: ToolCall { id: "c1".into(), name: "grep_search".into(), arguments: r#"{"pattern":"login"}"#.into() },
+        }));
+        s.apply_event(wenv(Event::ToolResult { id: "c1".into(), content: "src/a.rs:1".into(), is_error: false }));
+        // worker events never leak into the main transcript
+        assert!(s.blocks.is_empty());
+        s.agents.view = Some("a1".into());
+        let out = dump(&s, 70, 14);
+        let first = out.lines().next().unwrap();
+        assert!(first.contains("◆ explore · claude-haiku-5-5 · ") && first.contains("running"), "{out}");
+        assert!(out.contains("looking at") && !out.contains("**") && out.contains("✓ grep_search"), "{out}");
+        assert!(out.contains("Esc back") && !out.contains("message ("), "{out}");
+        // finished worker shows its summary
+        s.agents.view = Some("a2".into());
+        let out = dump(&s, 70, 14);
+        assert!(out.contains("done 9s") && out.contains("── summary ──") && out.replace(" ", "").contains("all done".replace(" ", "").as_str()), "{out}");
     }
 }

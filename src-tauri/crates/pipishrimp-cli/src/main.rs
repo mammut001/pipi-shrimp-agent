@@ -291,8 +291,7 @@ async fn real_main(cli: Cli) -> i32 {
                     accept,
                     permission_mode.into(),
                     Overrides { provider, model, base_url },
-                    quiet,
-                    verbose,
+                    (quiet, verbose),
                     (orchestrate, worker_model),
                 )
                 .await
@@ -335,8 +334,7 @@ async fn run(
     accept: Vec<String>,
     permission_mode: PermissionMode,
     ov: Overrides,
-    quiet: bool,
-    verbose: bool,
+    (quiet, verbose): (bool, bool),
     (orchestrate, worker_model): (bool, Option<String>),
 ) -> i32 {
     let store = secrets::default_store();

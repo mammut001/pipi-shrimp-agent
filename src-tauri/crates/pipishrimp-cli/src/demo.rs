@@ -30,12 +30,15 @@ struct Ctx {
     speed: f64,
 }
 
-pub struct DemoLauncher;
+pub struct DemoLauncher {
+    /// Delay multiplier (1.0 = real time).
+    pub speed: f64,
+}
 
 impl CoreLauncher for DemoLauncher {
     fn launch(&self) -> anyhow::Result<Box<dyn Transport>> {
         let (client_end, server_end) = DuplexTransport::pair();
-        tokio::spawn(serve(server_end));
+        tokio::spawn(serve(server_end, self.speed));
         Ok(Box::new(client_end))
     }
 }
@@ -56,7 +59,15 @@ pub fn prepare_env() -> PathBuf {
 pub async fn run_demo() -> anyhow::Result<()> {
     let store = MemorySecretStore::default();
     store.set(&account_for("openai"), "sk-demo-not-a-real-key")?;
-    crate::tui::run_tui(&DemoLauncher, Arc::new(store)).await
+    let speed = std::env::var("PIPISHRIMP_DEMO_SPEED").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0);
+    let r = crate::tui::run_tui(&DemoLauncher { speed }, Arc::new(store)).await;
+    // Remove the throw-away config dir (history, log, settings) again.
+    if let Some(d) = std::env::var_os("PIPISHRIMP_CONFIG_DIR").map(PathBuf::from) {
+        if d.file_name().is_some_and(|n| n.to_string_lossy().starts_with("pipishrimp-demo-")) {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+    r
 }
 
 async fn write_line(out: &Out, v: &Value) {
@@ -81,9 +92,8 @@ async fn pause(c: &Ctx, ms: u64) {
     tokio::time::sleep(Duration::from_millis((ms as f64 * c.speed) as u64)).await;
 }
 
-async fn serve(io: DuplexStream) {
+async fn serve(io: DuplexStream, speed: f64) {
     let (r, w) = tokio::io::split(io);
-    let speed = std::env::var("PIPISHRIMP_DEMO_SPEED").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0);
     let ctx = Arc::new(Ctx {
         out: Arc::new(Mutex::new(w)),
         seq: Arc::new(AtomicU64::new(0)),
@@ -322,4 +332,61 @@ async fn scenario(c: Arc<Ctx>, base: u64) {
         Event::TurnComplete { token_usage: Some(TokenUsage { input_tokens: 5_200, output_tokens: 610, model: Some("claude-opus-5-5".into()) }) },
     )
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::{turn_params, Client};
+    use crate::tui::state::ChatState;
+    use pipishrimp_protocol::ClientKind;
+
+    #[tokio::test]
+    async fn scripted_scenario_drives_the_ui_state() {
+        let (client, mut events) = Client::connect(DemoLauncher { speed: 0.01 }.launch().unwrap());
+        client.initialize(ClientKind::Tui, vec![]).await.unwrap();
+        let sid = client.session_create(Default::default()).await.unwrap().session_id;
+        client.turn_send(turn_params(&sid, "go", None, vec![])).await.unwrap();
+        let mut chat = ChatState { session_id: Some(sid), ..Default::default() };
+        let mut completes = 0;
+        while let Some(env) = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.unwrap() {
+            if matches!(env.event, Event::TurnComplete { .. }) {
+                completes += 1;
+            }
+            chat.apply_event(env);
+            if completes == 2 {
+                break;
+            }
+        }
+        let a = &chat.agents;
+        assert_eq!(a.workers.len(), 3);
+        let st: Vec<_> = a.workers.iter().map(|w| w.status).collect();
+        assert_eq!(st, [AgentStatus::Done, AgentStatus::Done, AgentStatus::Failed]);
+        assert!(a.workers.iter().all(|w| w.transcript.line_count() > 0), "worker transcripts filled");
+        assert!(a.cost.unwrap().saved_estimate_usd.unwrap() > 0.0);
+        assert_eq!(a.running_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancel_ends_a_running_worker_once() {
+        let (client, mut events) = Client::connect(DemoLauncher { speed: 1.0 }.launch().unwrap());
+        client.initialize(ClientKind::Tui, vec![]).await.unwrap();
+        let sid = client.session_create(Default::default()).await.unwrap().session_id;
+        client.turn_send(turn_params(&sid, "go", None, vec![])).await.unwrap();
+        loop {
+            let env = tokio::time::timeout(Duration::from_secs(10), events.recv()).await.unwrap().unwrap();
+            if matches!(env.event, Event::AgentStarted { ref agent_id, .. } if agent_id == "a3") {
+                break;
+            }
+        }
+        assert!(client.agent_cancel("a1").await.unwrap());
+        assert!(!client.agent_cancel("a1").await.unwrap(), "second cancel finds nothing running");
+        loop {
+            let env = tokio::time::timeout(Duration::from_secs(10), events.recv()).await.unwrap().unwrap();
+            if let Event::AgentFinished { agent_id, status, .. } = env.event {
+                assert_eq!((agent_id.as_str(), status), ("a1", AgentStatus::Cancelled));
+                break;
+            }
+        }
+    }
 }

@@ -185,3 +185,38 @@ async fn retired_model_error_gets_a_hint() {
         "{err}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn run_orchestrate_flag_is_accepted_end_to_end() {
+    let (code, out, err, _) = run_bin_ctx(&["--orchestrate", "--worker-model", "cheap-fake"], &[], None).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("All done."), "{out}");
+    assert!(err.contains("complete"), "{err}");
+    // --worker-model needs --orchestrate
+    let (code, _, err) = run_bin(&["--worker-model", "x"], &[]).await;
+    assert_eq!(code, 2, "{err}");
+}
+
+#[tokio::test]
+async fn demo_command_is_hidden_and_config_set_orchestrator_roundtrips() {
+    let cfg = tempfile::tempdir().unwrap();
+    std::fs::write(cfg.path().join("config.toml"), "provider = \"openai\"\nmodel = \"m\"\n").unwrap();
+    let bin = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pipishrimp"));
+        c.args(args).env("PIPISHRIMP_CONFIG_DIR", cfg.path()).env("OPENAI_API_KEY", "sk-fake").stdin(Stdio::null());
+        c
+    };
+    let help = bin(&["--help"]).output().await.unwrap();
+    assert!(!String::from_utf8_lossy(&help.stdout).contains("__demo-orchestrator"));
+    let o = bin(&["config", "set", "worker-model", "explore", "cheap-1"]).output().await.unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = bin(&["config", "set", "orchestrator", "on"]).output().await.unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let show = bin(&["config", "show"]).output().await.unwrap();
+    let t = String::from_utf8_lossy(&show.stdout).into_owned();
+    assert!(t.contains("orchestrator: on") && t.contains("explore=cheap-1"), "{t}");
+    // the saved file keeps the provider and stays a plain TOML table
+    let file = std::fs::read_to_string(cfg.path().join("config.toml")).unwrap();
+    assert!(file.contains("provider = \"openai\"") && file.contains("[orchestrator]"), "{file}");
+    assert!(!file.to_lowercase().contains("sk-fake"));
+}

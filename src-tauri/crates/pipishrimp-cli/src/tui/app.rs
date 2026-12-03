@@ -443,7 +443,7 @@ async fn orchestrate(arg: Option<bool>, chat: &mut ChatState, client: Option<&Cl
             if r.provider.id == "anthropic" {
                 let fetch = validate::fetch_models(r.provider.style, &r.base_url, &r.api_key);
                 if let Ok(Ok(list)) = tokio::time::timeout(Duration::from_secs(4), fetch).await {
-                    suggested = crate::orchestrator::apply_suggestion(&mut settings, &r.provider.id, &list);
+                    suggested = crate::orchestrator::apply_suggestion(&mut settings, r.provider.id, &list);
                 }
             }
         }

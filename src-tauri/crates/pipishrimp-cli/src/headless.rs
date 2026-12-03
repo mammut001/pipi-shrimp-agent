@@ -622,4 +622,117 @@ more", true),
         assert_eq!(with_commas(1234567), "1,234,567");
         assert_eq!(with_commas(12), "12");
     }
+
+    fn started(id: &str, sid: &str) -> Event {
+        Event::AgentStarted {
+            agent_id: id.into(),
+            parent_session_id: "s1".into(),
+            agent_session_id: sid.into(),
+            role: AgentRole::Explore,
+            model: "m".into(),
+            task: "t".into(),
+        }
+    }
+
+    fn finished(id: &str, status: AgentStatus) -> Event {
+        Event::AgentFinished {
+            agent_id: id.into(),
+            status,
+            summary: "ok".into(),
+            usage: None,
+            cost_usd: Some(0.001),
+            elapsed_ms: 4200,
+        }
+    }
+
+    #[test]
+    fn lifecycle_lines_format() {
+        assert_eq!(worker_started_line("a1", AgentRole::Explore), "  \u{21b3} a1 explore started");
+        assert_eq!(worker_finished_line("a1", AgentStatus::Done, 4200, Some(0.001)), "  \u{2713} a1 done 4.2s $0.001");
+        assert_eq!(worker_finished_line("a2", AgentStatus::Failed, 1000, None), "  \u{2717} a2 failed 1.0s");
+        assert_eq!(worker_finished_line("a3", AgentStatus::Cancelled, 1000, None), "  \u{2298} a3 cancelled 1.0s");
+        assert_eq!(worker_finished_line("a4", AgentStatus::TimedOut, 90_000, None), "  \u{23f1} a4 timed out 1m30s");
+    }
+
+    async fn orchestrated(script: Vec<(Option<String>, Event)>, json: bool) -> (i32, String, String, mock::Received) {
+        let (t, rec) = mock::spawn_sessions(script);
+        let (c, ev) = Client::connect(Box::new(t));
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let opts = RunOptions {
+            json,
+            orchestrator: Some(OrchestratorConfig { enabled: true, ..Default::default() }),
+            orchestrate_grace: Duration::from_millis(300),
+            ..RunOptions::new("go", PermissionMode::AllowAll)
+        };
+        let code = run_headless(c, ev, opts, &mut o, &mut e).await;
+        (code, String::from_utf8(o).unwrap(), String::from_utf8(e).unwrap(), rec)
+    }
+
+    #[tokio::test]
+    async fn orchestrate_prints_worker_lines_waits_for_workers_and_shows_cost_split() {
+        let w = |e| (Some("w1".to_string()), e);
+        let o = |e| (None, e);
+        let (code, out, err, rec) = orchestrated(
+            vec![
+                o(started("a1", "w1")),
+                o(text("spawned\n")),
+                // the orchestrator's turn ends while the worker is still running...
+                o(Event::TurnComplete { token_usage: None }),
+                w(text("WORKER TEXT MUST NOT APPEAR")),
+                o(finished("a1", AgentStatus::Done)),
+                // ...and a continuation turn follows once the worker is done
+                o(Event::CostUpdate { orchestrator_usd: 0.42, workers_usd: 0.06, saved_estimate_usd: Some(0.31) }),
+                o(text("synthesis")),
+                o(Event::TurnComplete { token_usage: None }),
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert_eq!(out, "spawned\nsynthesis\n");
+        assert!(err.contains("  \u{21b3} a1 explore started\n"), "{err}");
+        assert!(err.contains("  \u{2713} a1 done 4.2s $0.001\n"), "{err}");
+        assert!(err.contains("orch $0.42 \u{b7} workers $0.06 \u{b7} saved \u{2248} $0.31"), "{err}");
+        // the per-run override reached the core
+        let sent = rec.lock().unwrap().clone();
+        let turn = sent.iter().find(|(m, _)| m == "turn.send").unwrap();
+        assert_eq!(turn.1["orchestrator"]["enabled"], true);
+    }
+
+    #[tokio::test]
+    async fn orchestrate_without_continuation_ends_after_the_grace_period() {
+        let o = |e| (None, e);
+        let (code, out, err, _) = orchestrated(
+            vec![o(started("a1", "w1")), o(text("hi")), o(finished("a1", AgentStatus::Failed)), o(Event::TurnComplete { token_usage: None })],
+            false,
+        )
+        .await;
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert_eq!(out, "hi\n");
+        assert!(err.contains("\u{2717} a1 failed 4.2s"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn orchestrate_json_prints_events_unchanged() {
+        let o = |e| (None, e);
+        let w = |e| (Some("w1".to_string()), e);
+        let (_, out, err, _) = orchestrated(
+            vec![o(started("a1", "w1")), w(text("inner")), o(finished("a1", AgentStatus::Done)), o(Event::TurnComplete { token_usage: None })],
+            true,
+        )
+        .await;
+        let types: Vec<String> = out
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["type"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(types, ["agent_started", "text_delta", "agent_finished", "turn_complete"]);
+        assert!(!err.contains("explore started"), "no human lifecycle lines in --json mode: {err}");
+    }
+
+    #[tokio::test]
+    async fn plain_runs_are_unaffected_by_worker_events() {
+        // without --orchestrate a turn_complete ends the run at once
+        let (code, out, _, _) = run(vec![text("x"), Event::TurnComplete { token_usage: None }], PermissionMode::AllowAll, vec![], false).await;
+        assert_eq!((code, out.as_str()), (EXIT_OK, "x\n"));
+    }
 }

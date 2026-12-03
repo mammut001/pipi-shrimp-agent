@@ -297,6 +297,9 @@ pub fn panel_lines(s: &ChatState, width: usize, max_rows: usize) -> Vec<Line<'st
     } else {
         (avail - 1, true)
     };
+    if slots < 2 && n >= 2 {
+        return vec![single_line(s, width)];
+    }
     let more = n - slots;
     let start = if focused {
         (a.selected + 1).saturating_sub(slots).min(n - slots)

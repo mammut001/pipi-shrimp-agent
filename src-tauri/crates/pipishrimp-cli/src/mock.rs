@@ -128,4 +128,32 @@ mod tests {
         assert!(client.call("x", json!({})).await.is_err());
         assert!(events.recv().await.is_none());
     }
+
+    #[tokio::test]
+    async fn agent_helpers_roundtrip() {
+        let (t, rec) = spawn(vec![]);
+        let (client, _events) = Client::connect(Box::new(t));
+        assert!(client.agent_list("s1").await.unwrap().is_empty());
+        assert!(client.agent_cancel("a1").await.unwrap());
+        let cfg = pipishrimp_protocol::OrchestratorConfig { enabled: true, ..Default::default() };
+        client.config_set_orchestrator(&cfg).await.unwrap();
+        let got = rec.lock().unwrap().clone();
+        assert!(got.contains(&("agent.list".to_string(), json!({"sessionId":"s1"}))));
+        assert!(got.contains(&("agent.cancel".to_string(), json!({"agentId":"a1"}))));
+        let set = got.iter().find(|(m, _)| m == "config.set").unwrap();
+        assert_eq!(set.1["key"], "orchestrator");
+        assert_eq!(set.1["value"]["enabled"], true);
+        assert_eq!(set.1["value"]["maxConcurrent"], 4);
+    }
+
+    #[test]
+    fn turn_override_is_set_only_when_asked() {
+        let p = crate::client::turn_params("s", "t", None, vec![]);
+        assert!(crate::client::with_orchestrator(p.clone(), None).overrides.orchestrator.is_none());
+        let cfg = pipishrimp_protocol::OrchestratorConfig { enabled: true, ..Default::default() };
+        let q = crate::client::with_orchestrator(p, Some(cfg.clone()));
+        assert_eq!(q.overrides.orchestrator, Some(cfg));
+        let v = serde_json::to_value(&q).unwrap();
+        assert_eq!(v["orchestrator"]["enabled"], true);
+    }
 }

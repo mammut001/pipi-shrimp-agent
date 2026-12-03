@@ -808,4 +808,185 @@ mod tests {
         s.apply_event(env(Event::Error { error: "network down".into() }));
         assert!(matches!(s.blocks.last(), Some(Block::Error(_))));
     }
+
+    // ---- orchestrator mode
+
+    fn started(id: &str, sid: &str, role: pipishrimp_protocol::AgentRole) -> Event {
+        Event::AgentStarted {
+            agent_id: id.into(),
+            parent_session_id: "s1".into(),
+            agent_session_id: sid.into(),
+            role,
+            model: "claude-haiku-5-5".into(),
+            task: format!("task {id}"),
+        }
+    }
+
+    fn two_workers() -> ChatState {
+        use pipishrimp_protocol::AgentRole::*;
+        let mut s = st();
+        s.apply_event(env(started("a1", "w1", Explore)));
+        s.apply_event(env(started("a2", "w2", Code)));
+        s
+    }
+
+    #[test]
+    fn orchestrator_event_sequence_updates_workers_and_cost() {
+        use pipishrimp_protocol::{AgentActivityKind, AgentStatus};
+        let mut s = two_workers();
+        assert_eq!(s.agents.workers.len(), 2);
+        assert!(matches!(&s.blocks[0], Block::Agent { status: None, text } if text == "spawned explore agent a1: task a1"));
+        s.apply_event(env(Event::AgentActivity { agent_id: "a2".into(), kind: AgentActivityKind::Tool, summary: "edit_file x".into() }));
+        assert_eq!(s.agents.find("a2").unwrap().last_activity.as_ref().unwrap().1, "edit_file x");
+        s.apply_event(env(Event::CostUpdate { orchestrator_usd: 0.4, workers_usd: 0.1, saved_estimate_usd: Some(0.2) }));
+        assert_eq!(s.agents.cost.unwrap().workers_usd, 0.1);
+        s.apply_event(env(Event::AgentFinished {
+            agent_id: "a1".into(),
+            status: AgentStatus::Failed,
+            summary: "boom".into(),
+            usage: None,
+            cost_usd: None,
+            elapsed_ms: 1500,
+        }));
+        assert_eq!(s.agents.running_count(), 1);
+        assert!(matches!(s.blocks.last(), Some(Block::Agent { status: Some(AgentStatus::Failed), text }) if text == "a1 failed (1.5s): boom"));
+        // spawn order is kept
+        assert_eq!(s.agents.workers.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), ["a1", "a2"]);
+        // a new session clears the workers but keeps the on/off setting
+        s.agents.cfg.enabled = true;
+        s.reset_session("s2".into());
+        assert!(s.agents.workers.is_empty() && s.agents.cost.is_none() && s.agents.enabled());
+    }
+
+    #[test]
+    fn worker_session_events_go_to_the_worker_only() {
+        let mut s = two_workers();
+        let before = s.blocks.len();
+        let wenv = |sid: &str, e| EventEnvelope { session_id: sid.into(), turn_id: Some("tw".into()), seq: 1, event: e };
+        s.apply_event(wenv("w1", Event::TextDelta { content: "hi".into() }));
+        s.apply_event(wenv("w2", Event::TurnComplete { token_usage: Some(TokenUsage { input_tokens: 99, output_tokens: 9, model: None }) }));
+        assert_eq!(s.blocks.len(), before);
+        assert_eq!(s.usage.input_tokens, 0, "worker usage must not count as the orchestrator's");
+        assert_eq!(s.turn_id, Some("t1".into()));
+        assert_eq!(s.agents.find("a1").unwrap().transcript.blocks, vec![Block::Assistant("hi".into())]);
+    }
+
+    #[test]
+    fn ctrl_g_focus_select_open_close() {
+        let mut s = two_workers();
+        s.on_key(ctrl('g'));
+        assert!(s.agents.focused);
+        // typing is swallowed while the panel has focus
+        s.on_key(key(KeyCode::Char('z')));
+        assert!(s.input.is_empty());
+        s.on_key(key(KeyCode::Down));
+        assert_eq!(s.agents.selected, 1);
+        s.on_key(key(KeyCode::Down));
+        assert_eq!(s.agents.selected, 1, "clamped");
+        s.on_key(key(KeyCode::Up));
+        s.on_key(key(KeyCode::Up));
+        assert_eq!(s.agents.selected, 0);
+        s.on_key(key(KeyCode::Down));
+        assert_eq!(s.on_key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(s.agents.view.as_deref(), Some("a2"));
+        assert!(!s.agents.focused);
+        // read-only overlay: typing goes nowhere, Esc returns
+        s.on_key(key(KeyCode::Char('h')));
+        assert!(s.input.is_empty());
+        s.on_key(key(KeyCode::Esc));
+        assert!(s.agents.view.is_none());
+        // Esc / Tab leave the focus
+        s.on_key(ctrl('g'));
+        s.on_key(key(KeyCode::Esc));
+        assert!(!s.agents.focused);
+        s.on_key(ctrl('g'));
+        s.on_key(key(KeyCode::Tab));
+        assert!(!s.agents.focused);
+        s.on_key(ctrl('g'));
+        s.on_key(ctrl('g'));
+        assert!(!s.agents.focused);
+        // normal typing works again
+        s.on_key(key(KeyCode::Char('z')));
+        assert_eq!(s.input.text(), "z");
+    }
+
+    #[test]
+    fn ctrl_g_without_workers_only_explains() {
+        let mut s = st();
+        assert_eq!(s.on_key(ctrl('g')), Action::None);
+        assert!(!s.agents.focused);
+        assert!(matches!(s.blocks.last(), Some(Block::Notice(n)) if n.contains("no worker agents")));
+    }
+
+    #[test]
+    fn x_cancels_the_selected_running_worker_once() {
+        use pipishrimp_protocol::AgentStatus;
+        let mut s = two_workers();
+        s.on_key(ctrl('g'));
+        s.on_key(key(KeyCode::Down));
+        assert_eq!(s.on_key(key(KeyCode::Char('x'))), Action::CancelAgent("a2".into()));
+        assert!(s.agents.find("a2").unwrap().cancelling);
+        assert_eq!(s.on_key(key(KeyCode::Char('x'))), Action::None, "already cancelling");
+        // finished workers cannot be cancelled
+        s.apply_event(env(Event::AgentFinished {
+            agent_id: "a1".into(),
+            status: AgentStatus::Done,
+            summary: String::new(),
+            usage: None,
+            cost_usd: None,
+            elapsed_ms: 1,
+        }));
+        s.on_key(key(KeyCode::Up));
+        assert_eq!(s.on_key(key(KeyCode::Char('x'))), Action::None);
+        // from inside the transcript view too
+        let mut s = two_workers();
+        s.agents.view = Some("a1".into());
+        assert_eq!(s.on_key(key(KeyCode::Char('x'))), Action::CancelAgent("a1".into()));
+    }
+
+    #[test]
+    fn transcript_view_scroll_and_switch_keys() {
+        let mut s = two_workers();
+        s.agents.view = Some("a1".into());
+        s.agents.view_total.set(100);
+        s.agents.view_h.set(10);
+        s.on_key(key(KeyCode::PageUp));
+        assert_eq!(s.agents.view_scroll.get(), 9);
+        s.on_key(key(KeyCode::Home));
+        assert_eq!(s.agents.view_scroll.get(), 90);
+        s.on_key(key(KeyCode::End));
+        assert_eq!(s.agents.view_scroll.get(), 0);
+        s.on_key(key(KeyCode::Right));
+        assert_eq!(s.agents.view.as_deref(), Some("a2"));
+        s.on_key(key(KeyCode::Right));
+        assert_eq!(s.agents.view.as_deref(), Some("a1"));
+        // Ctrl-C still works from the overlay
+        assert_eq!(s.on_key(ctrl('c')), Action::Quit);
+    }
+
+    #[test]
+    fn orchestrator_commands_parse() {
+        assert_eq!(parse_command("/orchestrate"), Some(Command::Orchestrate(None)));
+        assert_eq!(parse_command("/orchestrate on"), Some(Command::Orchestrate(Some(true))));
+        assert_eq!(parse_command("/orchestrate off"), Some(Command::Orchestrate(Some(false))));
+        assert!(matches!(parse_command("/orchestrate maybe"), Some(Command::Unknown(_))));
+        assert_eq!(parse_command("/agents"), Some(Command::Agents { list: false }));
+        assert_eq!(parse_command("/agents list"), Some(Command::Agents { list: true }));
+        assert!(HELP_TEXT.contains("/orchestrate") && HELP_TEXT.contains("/agents") && HELP_TEXT.contains("Ctrl-G"));
+    }
+
+    #[test]
+    fn space_folds_the_panel_and_a_new_spawn_unhides_it() {
+        let mut s = two_workers();
+        s.on_key(ctrl('g'));
+        s.on_key(key(KeyCode::Char(' ')));
+        assert!(s.agents.collapsed);
+        s.on_key(key(KeyCode::Esc));
+        s.agents.hidden = true;
+        s.apply_event(env(started("a3", "w3", pipishrimp_protocol::AgentRole::Review)));
+        assert!(!s.agents.hidden);
+        // Ctrl-G on a folded panel expands it
+        s.on_key(ctrl('g'));
+        assert!(!s.agents.collapsed && s.agents.focused);
+    }
 }

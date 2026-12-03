@@ -372,7 +372,7 @@ impl Agents {
         self.upsert(id, session_id, role, model, task);
         // Revive the panel if the user had hidden it.
         self.hidden = false;
-        format!("spawned {} agent {id}: {}", role_name(role), truncate(first_line(task), 100))
+        format!("spawned {} agent {id}: {}", role_name(role), truncate(first_line(task), 400))
     }
 
     pub fn activity(&mut self, id: &str, kind: AgentActivityKind, summary: &str) {
@@ -416,7 +416,7 @@ impl Agents {
             meta.push_str(&format!(", {}", fmt_usd(c)));
         }
         let first = first_line(summary);
-        let tail = if first.is_empty() { String::new() } else { format!(": {}", truncate(first, 100)) };
+        let tail = if first.is_empty() { String::new() } else { format!(": {}", truncate(first, 400)) };
         format!("{id} {word} ({meta}){tail}")
     }
 
@@ -504,7 +504,7 @@ impl Agents {
                 st,
                 fmt_elapsed(w.elapsed_ms(), false),
                 short_model(&w.model),
-                truncate(first_line(&w.task), 80)
+                truncate(first_line(&w.task), 48)
             ));
         }
         out.trim_end().to_string()
@@ -646,7 +646,7 @@ mod tests {
             last_activity: Some("running tests".into()),
             summary: None,
         };
-        a.sync(&[s.clone()]);
+        a.sync(std::slice::from_ref(&s));
         assert_eq!(a.workers.len(), 1);
         assert!(a.find("a1").unwrap().elapsed_ms() >= 5000);
         let done = AgentSummary { status: AgentStatus::Done, elapsed_ms: 7000, summary: Some("ok".into()), ..s };
