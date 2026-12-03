@@ -64,3 +64,12 @@ resolver = "2"
 version = "0.0.6"
 edition = "2021"
 license = "Apache-2.0"
+
+# Size-focused profile for the `pipishrimp` CLI only (the Tauri app keeps [profile.release]).
+# Build with: cargo build --profile cli-release -p pipishrimp-cli
+[profile.cli-release]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

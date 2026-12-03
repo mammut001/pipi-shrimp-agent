@@ -8,7 +8,7 @@ description = "Engine-backed implementations of the pipishrimp-core traits (LLM,
 [dependencies]
 pipishrimp-protocol = { path = "../pipishrimp-protocol" }
 pipishrimp-core = { path = "../pipishrimp-core" }
-pipishrimp-engine = { path = "../pipishrimp-engine" }
+pipishrimp-engine = { path = "../pipishrimp-engine", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.0", features = ["full"] }

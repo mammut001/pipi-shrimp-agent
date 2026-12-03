@@ -34,3 +34,10 @@ jobs:
       - name: Test
         working-directory: src-tauri
         run: cargo test -p pipishrimp-protocol -p pipishrimp-core -p pipishrimp-cli
+      - name: CLI must not link desktop-only stacks
+        working-directory: src-tauri
+        run: |
+          if cargo tree -p pipishrimp-cli -e normal | grep -E 'typst|chromiumoxide|wasmi|fontdb'; then
+            echo "desktop-only crates leaked into the CLI dependency tree" >&2
+            exit 1
+          fi
