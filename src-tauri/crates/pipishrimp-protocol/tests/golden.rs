@@ -1,0 +1,371 @@
+//! Golden JSON for every wire message. If one of these fails the protocol
+//! contract changed: bump `PROTOCOL_VERSION` or fix the regression, and update
+//! docs/design/core-protocol.md.
+
+use pipishrimp_protocol::*;
+use serde::{de::DeserializeOwned, Serialize};
+use serde_json::{json, Value};
+
+/// Serialises to exactly `expected` and parses back to an equal value.
+fn pin<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(v: T, expected: Value) {
+    assert_eq!(serde_json::to_value(&v).unwrap(), expected);
+    let back: T = serde_json::from_value(expected).unwrap();
+    assert_eq!(back, v);
+}
+
+fn call() -> ToolCall {
+    ToolCall { id: "c1".into(), name: "bash".into(), arguments: "{\"cmd\":\"ls\"}".into() }
+}
+
+fn env(event: Event) -> EventEnvelope {
+    EventEnvelope { session_id: "s1".into(), turn_id: Some("t1".into()), seq: 3, event }
+}
+
+#[test]
+fn event_text_delta() {
+    pin(
+        env(Event::TextDelta { content: "hi".into() }),
+        json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"text_delta","content":"hi"}),
+    );
+}
+
+#[test]
+fn event_reasoning_delta() {
+    pin(
+        env(Event::ReasoningDelta { content: "hm".into() }),
+        json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"reasoning_delta","content":"hm"}),
+    );
+}
+
+#[test]
+fn event_tool_call() {
+    pin(
+        env(Event::ToolCall { tool: call() }),
+        json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"tool_call",
+               "tool":{"id":"c1","name":"bash","arguments":"{\"cmd\":\"ls\"}"}}),
+    );
+}
+
+#[test]
+fn event_tool_result() {
+    pin(
+        env(Event::ToolResult { id: "c1".into(), content: "ok".into(), is_error: true }),
+        json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"tool_result",
+               "id":"c1","content":"ok","isError":true}),
+    );
+}
+
+#[test]
+fn event_tools_cancelled() {
+    pin(
+        env(Event::ToolsCancelled {
+            tools: vec![ToolRef { id: "c1".into(), name: "bash".into() }],
+            reason: CancelReason::UserCancel,
+        }),
+        json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"tools_cancelled",
+               "tools":[{"id":"c1","name":"bash"}],"reason":"user_cancel"}),
+    );
+}
+
+#[test]
+fn event_status_update() {
+    pin(
+        env(Event::StatusUpdate { message: "working".into() }),
+        json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"status_update","message":"working"}),
+    );
+}
+
+#[test]
+fn event_permission_request() {
+    pin(
+        env(Event::PermissionRequest {
+            request_id: "p1".into(),
+            tool: call(),
+            risk: RiskLevel::High,
+            suggested_scope: Some("bash".into()),
+        }),
+        json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"permission_request",
+               "requestId":"p1","tool":{"id":"c1","name":"bash","arguments":"{\"cmd\":\"ls\"}"},
+               "risk":"high","suggestedScope":"bash"}),
+    );
+}
+
+#[test]
+fn event_completion_update() {
+    pin(
+        env(Event::CompletionUpdate {
+            state: CompletionState::Rejected,
+            detail: Some("tests failed".into()),
+        }),
+        json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"completion_update",
+               "state":"rejected","detail":"tests failed"}),
+    );
+}
+
+#[test]
+fn event_turn_complete() {
+    pin(
+        env(Event::TurnComplete {
+            token_usage: Some(TokenUsage {
+                input_tokens: 10,
+                output_tokens: 5,
+                model: Some("m".into()),
+            }),
+        }),
+        json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"turn_complete",
+               "tokenUsage":{"inputTokens":10,"outputTokens":5,"model":"m"}}),
+    );
+}
+
+#[test]
+fn event_error() {
+    pin(
+        env(Event::Error { error: "boom".into() }),
+        json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"error","error":"boom"}),
+    );
+}
+
+#[test]
+fn event_without_turn_id_serialises_null() {
+    let e = EventEnvelope {
+        session_id: "s1".into(),
+        turn_id: None,
+        seq: 1,
+        event: Event::StatusUpdate { message: "x".into() },
+    };
+    pin(e, json!({"sessionId":"s1","turnId":null,"seq":1,"type":"status_update","message":"x"}));
+}
+
+#[test]
+fn no_snake_case_field_leaks_in_any_event() {
+    let events = vec![
+        Event::ToolResult { id: "i".into(), content: "c".into(), is_error: false },
+        Event::PermissionRequest {
+            request_id: "p".into(),
+            tool: call(),
+            risk: RiskLevel::Low,
+            suggested_scope: None,
+        },
+        Event::TurnComplete { token_usage: Some(TokenUsage::default()) },
+    ];
+    for e in events {
+        let s = serde_json::to_string(&e).unwrap();
+        for bad in ["is_error", "request_id", "suggested_scope", "token_usage", "input_tokens"] {
+            assert!(!s.contains(bad), "{bad} leaked in {s}");
+        }
+    }
+}
+
+// ------------------------------------------------------------ requests/results
+
+#[test]
+fn initialize() {
+    pin(
+        InitializeParams {
+            protocol_version: 1,
+            client: ClientKind::Headless,
+            capabilities: vec!["permission.prompt".into()],
+        },
+        json!({"protocolVersion":1,"client":"headless","capabilities":["permission.prompt"]}),
+    );
+    // the result type only derives (De)Serialize without PartialEq
+    let r = InitializeResult { protocol_version: 1, core_version: "0.1".into(), tools: vec!["bash".into()] };
+    assert_eq!(
+        serde_json::to_value(&r).unwrap(),
+        json!({"protocolVersion":1,"coreVersion":"0.1","tools":["bash"]})
+    );
+}
+
+fn summary() -> SessionSummary {
+    SessionSummary {
+        session_id: "s1".into(),
+        title: Some("t".into()),
+        created_at: 1,
+        updated_at: 2,
+        project_folder: Some("/p".into()),
+        model: None,
+    }
+}
+
+fn summary_json() -> Value {
+    json!({"sessionId":"s1","title":"t","createdAt":1,"updatedAt":2,"projectFolder":"/p","model":null})
+}
+
+#[test]
+fn sessions() {
+    pin(summary(), summary_json());
+    pin(
+        SessionCreateResult { session_id: "s1".into(), session: summary() },
+        json!({"sessionId":"s1","session":summary_json()}),
+    );
+    pin(
+        SessionResumeResult { session_id: "s1".into(), session: summary(), message_count: 4, last_seq: 9 },
+        json!({"sessionId":"s1","session":summary_json(),"messageCount":4,"lastSeq":9}),
+    );
+    pin(
+        SessionListResult { sessions: vec![summary()] },
+        json!({"sessions":[summary_json()]}),
+    );
+    pin(
+        SessionRef { session_id: "s1".into() }.session_id,
+        json!("s1"),
+    );
+}
+
+#[test]
+fn turn_messages() {
+    let p = TurnSendParams {
+        session_id: "s1".into(),
+        text: "go".into(),
+        model: None,
+        execution_mode: None,
+        permission_mode: Some(PermissionMode::AllowReadOnly),
+        accept_commands: vec!["cargo test".into()],
+    };
+    assert_eq!(
+        serde_json::to_value(&p).unwrap(),
+        json!({"sessionId":"s1","text":"go","model":null,"executionMode":null,
+               "permissionMode":"allow-read-only","acceptCommands":["cargo test"]})
+    );
+    assert_eq!(
+        serde_json::to_value(TurnSendResult { turn_id: "t1".into() }).unwrap(),
+        json!({"turnId":"t1"})
+    );
+    assert_eq!(
+        serde_json::to_value(TurnCancelParams { session_id: "s1".into(), turn_id: None }).unwrap(),
+        json!({"sessionId":"s1","turnId":null})
+    );
+    pin(TurnCancelResult { cancelled: true }, json!({"cancelled":true}));
+}
+
+#[test]
+fn permission_modes_and_decisions() {
+    for (m, s) in [
+        (PermissionMode::Ask, "ask"),
+        (PermissionMode::Deny, "deny"),
+        (PermissionMode::AllowReadOnly, "allow-read-only"),
+        (PermissionMode::AllowAll, "allow-all"),
+    ] {
+        pin(m, json!(s));
+    }
+    pin(
+        PermissionRespondParams { request_id: "p1".into(), decision: PermissionDecision::AllowSession },
+        json!({"requestId":"p1","decision":"allow_session"}),
+    );
+}
+
+#[test]
+fn events_replay_and_lagged() {
+    pin(
+        EventsReplayParams { session_id: "s1".into(), after_seq: 5 },
+        json!({"sessionId":"s1","afterSeq":5}),
+    );
+    // afterSeq is optional
+    let p: EventsReplayParams = serde_json::from_value(json!({"sessionId":"s1"})).unwrap();
+    assert_eq!(p.after_seq, 0);
+    pin(
+        EventsReplayResult {
+            events: vec![env(Event::StatusUpdate { message: "x".into() })],
+            truncated: false,
+        },
+        json!({"events":[{"sessionId":"s1","turnId":"t1","seq":3,"type":"status_update","message":"x"}],
+               "truncated":false}),
+    );
+    pin(EventsLaggedParams { skipped: 12 }, json!({"skipped":12}));
+    assert_eq!(method::EVENTS_REPLAY, "events.replay");
+    assert_eq!(method::EVENTS_LAGGED, "events.lagged");
+}
+
+#[test]
+fn config_messages() {
+    pin(ConfigGetParams { key: "provider".into() }, json!({"key":"provider"}));
+    pin(
+        ConfigGetResult { key: "provider".into(), value: Value::Null },
+        json!({"key":"provider","value":null}),
+    );
+    pin(
+        ConfigSetParams { key: "k".into(), value: json!(1) },
+        json!({"key":"k","value":1}),
+    );
+    pin(ConfigSetResult { key: "k".into() }, json!({"key":"k"}));
+    pin(
+        ProviderConfig {
+            id: "anthropic".into(),
+            style: "anthropic".into(),
+            base_url: Some("https://x".into()),
+            model: Some("m".into()),
+            api_key: Some("sk-secret".into()),
+        },
+        json!({"id":"anthropic","style":"anthropic","baseUrl":"https://x","model":"m","apiKey":"sk-secret"}),
+    );
+}
+
+#[test]
+fn provider_config_never_debug_prints_key() {
+    let p = ProviderConfig {
+        id: "a".into(),
+        style: "openai".into(),
+        base_url: None,
+        model: None,
+        api_key: Some("sk-secret".into()),
+    };
+    assert!(!format!("{p:?}").contains("sk-secret"));
+    assert!(!format!("{:#?}", p).contains("sk-secret"));
+    assert_eq!(p.redacted().api_key.as_deref(), Some(REDACTED));
+    let s = ConfigSetParams { key: "provider".into(), value: json!({"apiKey":"sk-secret"}) };
+    assert!(!format!("{s:?}").contains("sk-secret"));
+}
+
+#[test]
+fn run_messages() {
+    let p: RunStartParams = serde_json::from_value(json!({
+        "text":"fix","acceptCommands":["cargo test"],"maxRepairTurns":2,
+        "permissionMode":"allow-read-only","projectFolder":"/p"
+    }))
+    .unwrap();
+    assert_eq!(p.max_repair_turns, Some(2));
+    assert_eq!(p.permission_mode, Some(PermissionMode::AllowReadOnly));
+    let minimal: RunStartParams = serde_json::from_value(json!({"text":"x"})).unwrap();
+    assert!(minimal.accept_commands.is_empty());
+
+    for (st, s) in [
+        (RunState::Accepted, "accepted"),
+        (RunState::Rejected, "rejected"),
+        (RunState::Complete, "complete"),
+        (RunState::Error, "error"),
+    ] {
+        pin(st, json!(s));
+    }
+    pin(
+        RunResult {
+            session_id: "s".into(),
+            turn_id: "t".into(),
+            state: RunState::Rejected,
+            detail: Some("why".into()),
+        },
+        json!({"sessionId":"s","turnId":"t","state":"rejected","detail":"why"}),
+    );
+}
+
+#[test]
+fn jsonrpc_envelopes() {
+    let n = Notification {
+        jsonrpc: "2.0".into(),
+        method: method::EVENT.into(),
+        params: json!({}),
+    };
+    assert_eq!(
+        serde_json::to_value(&n).unwrap(),
+        json!({"jsonrpc":"2.0","method":"event","params":{}})
+    );
+    let r = Response {
+        jsonrpc: "2.0".into(),
+        id: RequestId::Num(1),
+        result: None,
+        error: Some(RpcError { code: error_code::METHOD_NOT_FOUND, message: "m".into(), data: None }),
+    };
+    assert_eq!(
+        serde_json::to_value(&r).unwrap(),
+        json!({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"m"}})
+    );
+}

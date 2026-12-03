@@ -67,24 +67,49 @@ pub mod error_code {
     pub const PERMISSION_DENIED: i32 = -32002;
 }
 
+/// Method names. Each constant documents `params -> result` in a JSON-Schema-ish
+/// shorthand (`?` = optional). Full reference with examples:
+/// docs/design/core-protocol.md.
 pub mod method {
+    /// `{protocolVersion: u32, client: "tui"|"headless"|"desktop", capabilities?: string[]}`
+    /// -> `{protocolVersion: u32, coreVersion: string, tools: string[]}`.
+    /// Must be the first request; a version mismatch is `INVALID_PARAMS`.
     pub const INITIALIZE: &str = "initialize";
+    /// `{title?, projectFolder?, model?}` -> `{sessionId, session: SessionSummary}`.
     pub const SESSION_CREATE: &str = "session.create";
+    /// `{sessionId}` -> `{sessionId, session, messageCount: u64, lastSeq: u64}`.
     pub const SESSION_RESUME: &str = "session.resume";
+    /// `{}` -> `{sessions: SessionSummary[]}`.
     pub const SESSION_LIST: &str = "session.list";
+    /// `{sessionId, text, model?, executionMode?, permissionMode?, acceptCommands?: string[]}`
+    /// -> `{turnId}` immediately; progress arrives as `event` notifications.
+    /// `SESSION_BUSY` if the session already has a running turn.
     pub const TURN_SEND: &str = "turn.send";
+    /// `{sessionId, turnId?}` -> `{cancelled: bool}`.
     pub const TURN_CANCEL: &str = "turn.cancel";
+    /// `{requestId, decision: "allow_once"|"allow_session"|"deny"}` -> `{}`.
     pub const PERMISSION_RESPOND: &str = "permission.respond";
+    /// `{key}` -> `{key, value}`; secrets (provider `apiKey`) come back as `"<redacted>"`.
     pub const CONFIG_GET: &str = "config.get";
+    /// `{key, value}` -> `{key}`. Key `"provider"` takes a `ProviderConfig`.
     pub const CONFIG_SET: &str = "config.set";
+    /// `{text, title?, projectFolder?, model?, executionMode?, permissionMode?,
+    /// acceptCommands?: string[], maxRepairTurns?: u32}`
+    /// -> `{sessionId, turnId, state: "accepted"|"rejected"|"complete"|"error", detail}`.
+    /// Creates a session, sends one turn and replies only after the terminal
+    /// event; other requests (e.g. `permission.respond`) stay serviceable meanwhile.
     pub const RUN_START: &str = "run.start";
+    /// `{sessionId, afterSeq?: u64}` -> `{events: EventEnvelope[], truncated: bool}`.
+    pub const EVENTS_REPLAY: &str = "events.replay";
+    /// Notification `{skipped: u64}` (core -> client). Follow up with `events.replay`.
+    pub const EVENTS_LAGGED: &str = "events.lagged";
     /// Notification method used for all core -> client events.
     pub const EVENT: &str = "event";
 }
 
 // ------------------------------------------------------------ request params
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct InitializeParams {
     pub protocol_version: u32,
@@ -102,7 +127,7 @@ pub enum ClientKind {
     Desktop,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct InitializeResult {
     pub protocol_version: u32,
@@ -119,13 +144,13 @@ pub struct SessionCreateParams {
     pub model: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionRef {
     pub session_id: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnSendParams {
     pub session_id: String,
@@ -138,13 +163,13 @@ pub struct TurnSendParams {
     pub accept_commands: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnSendResult {
     pub turn_id: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnCancelParams {
     pub session_id: String,
@@ -154,15 +179,19 @@ pub struct TurnCancelParams {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionMode {
-    /// Ask the client for every risky tool call.
+    /// Ask the client (`permission_request` event) for every tool call that is
+    /// not read-only with low risk. Headless cores with nobody to ask deny.
     Ask,
-    /// Deny everything that is not read-only.
+    /// Deny EVERY tool call, including read-only ones (even low-risk). The
+    /// model can only answer in text.
     Deny,
+    /// Allow tools whose spec is `read_only`, regardless of risk; deny the rest.
     AllowReadOnly,
+    /// Allow every tool call without asking.
     AllowAll,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PermissionRespondParams {
     pub request_id: String,
@@ -196,6 +225,7 @@ pub struct ToolCall {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -211,7 +241,7 @@ pub enum CancelReason {
 }
 
 /// Event envelope: every event carries routing + ordering info.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct EventEnvelope {
     pub session_id: String,
@@ -222,8 +252,9 @@ pub struct EventEnvelope {
     pub event: Event,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+/// Core -> client event. The `type` tag is snake_case; every field is camelCase.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum Event {
     TextDelta { content: String },
     ReasoningDelta { content: String },
@@ -261,6 +292,219 @@ pub enum CompletionState {
     Verifying,
     Accepted,
     Rejected,
+}
+
+// ------------------------------------------------- sessions / replay / config
+
+/// Session summary as returned by `session.list` / `session.create` /
+/// `session.resume`. Timestamps are unix milliseconds.
+///
+/// ```json
+/// {"sessionId":"s1","title":"t","createdAt":1,"updatedAt":2,"projectFolder":"/p","model":"m"}
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummary {
+    pub session_id: String,
+    pub title: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub project_folder: Option<String>,
+    pub model: Option<String>,
+}
+
+/// Result of `session.create`: `{sessionId, session}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCreateResult {
+    pub session_id: String,
+    pub session: SessionSummary,
+}
+
+/// Result of `session.resume`: `{sessionId, session, messageCount, lastSeq}`.
+/// `lastSeq` is the last event seq of this process (0 if none yet).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionResumeResult {
+    pub session_id: String,
+    pub session: SessionSummary,
+    pub message_count: u64,
+    pub last_seq: u64,
+}
+
+/// Result of `session.list`: `{sessions: [SessionSummary]}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionListResult {
+    pub sessions: Vec<SessionSummary>,
+}
+
+/// Result of `turn.cancel`: `{cancelled}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TurnCancelResult {
+    pub cancelled: bool,
+}
+
+/// Params of `events.replay`: `{sessionId, afterSeq?}` (afterSeq defaults to 0).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EventsReplayParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub after_seq: u64,
+}
+
+/// Result of `events.replay`: `{events, truncated}`. `truncated` means events
+/// between `afterSeq` and the oldest buffered one were dropped; reload the
+/// session from the store instead.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EventsReplayResult {
+    pub events: Vec<EventEnvelope>,
+    pub truncated: bool,
+}
+
+/// Params of the `events.lagged` notification: `{skipped}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EventsLaggedParams {
+    pub skipped: u64,
+}
+
+/// Placeholder returned in place of a stored API key.
+pub const REDACTED: &str = "<redacted>";
+
+/// Config key carrying the active LLM provider ([`ProviderConfig`]).
+pub const CONFIG_KEY_PROVIDER: &str = "provider";
+
+/// Value of config key `"provider"`.
+///
+/// `apiKey` is write-only: `config.get` returns [`REDACTED`] instead, and
+/// `Debug` never prints it.
+///
+/// ```json
+/// {"id":"anthropic","style":"anthropic","baseUrl":"https://api.anthropic.com","model":"m","apiKey":"sk-..."}
+/// ```
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderConfig {
+    pub id: String,
+    /// Wire style, e.g. `anthropic` or `openai`.
+    pub style: String,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+}
+
+impl ProviderConfig {
+    /// Copy with the api key replaced by [`REDACTED`] (if one is set).
+    pub fn redacted(&self) -> Self {
+        let mut c = self.clone();
+        if c.api_key.is_some() {
+            c.api_key = Some(REDACTED.to_string());
+        }
+        c
+    }
+}
+
+impl std::fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderConfig")
+            .field("id", &self.id)
+            .field("style", &self.style)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &self.api_key.as_ref().map(|_| REDACTED))
+            .finish()
+    }
+}
+
+/// Params of `config.get`: `{key}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ConfigGetParams {
+    pub key: String,
+}
+
+/// Result of `config.get`: `{key, value}`; `value` is `null` when unset.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ConfigGetResult {
+    pub key: String,
+    pub value: Value,
+}
+
+/// Params of `config.set`: `{key, value}`. For key `"provider"` the value is a
+/// [`ProviderConfig`].
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct ConfigSetParams {
+    pub key: String,
+    pub value: Value,
+}
+
+impl std::fmt::Debug for ConfigSetParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The value may carry secrets (provider apiKey).
+        f.debug_struct("ConfigSetParams")
+            .field("key", &self.key)
+            .field("value", &REDACTED)
+            .finish()
+    }
+}
+
+/// Result of `config.set`: `{key}` (the value is never echoed).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ConfigSetResult {
+    pub key: String,
+}
+
+// ------------------------------------------------------------------ run.start
+
+/// Final state of a `run.start` call.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    /// A completion contract was given and the acceptance gate passed.
+    Accepted,
+    /// A completion contract was given and the gate failed after the repair budget.
+    Rejected,
+    /// No contract; the turn ended normally.
+    Complete,
+    /// Model/tool/storage failure, or the turn was cancelled.
+    Error,
+}
+
+/// Params of `run.start`: create a session, send one turn, wait for it to end.
+///
+/// ```json
+/// {"text":"fix it","acceptCommands":["cargo test"],"maxRepairTurns":2,"permissionMode":"allow-read-only"}
+/// ```
+///
+/// With empty `acceptCommands` there is no completion contract and the run
+/// resolves as `complete`. `maxRepairTurns` overrides the contract default.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RunStartParams {
+    pub text: String,
+    pub title: Option<String>,
+    pub project_folder: Option<String>,
+    pub model: Option<String>,
+    pub execution_mode: Option<String>,
+    pub permission_mode: Option<PermissionMode>,
+    #[serde(default)]
+    pub accept_commands: Vec<String>,
+    pub max_repair_turns: Option<u32>,
+}
+
+/// Result of `run.start`, sent after the turn's terminal event.
+///
+/// ```json
+/// {"sessionId":"s","turnId":"t","state":"accepted","detail":null}
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunResult {
+    pub session_id: String,
+    pub turn_id: String,
+    pub state: RunState,
+    /// Rejection reasons or the error message.
+    pub detail: Option<String>,
 }
 
 #[cfg(test)]
