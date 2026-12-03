@@ -288,6 +288,12 @@ impl Check<'_> {
     }
 }
 
+/// `pipishrimp context`: list discovered project context files (no model call).
+pub fn context(loader: &crate::session::ContextLoader, out: &mut dyn Write) -> i32 {
+    let _ = writeln!(out, "{}", loader.describe());
+    0
+}
+
 /// `pipishrimp doctor`. Returns 0 when every check passes, 1 otherwise.
 pub async fn doctor(
     cfg_path: &Path,
@@ -437,6 +443,36 @@ mod tests {
         )
         .unwrap();
         (d, p)
+    }
+
+    #[test]
+    fn context_cmd_reports_disabled_empty_and_files() {
+        use pipishrimp_runtime::context_files::{DiscoverOptions, Limits};
+        let mut out = Vec::new();
+        assert_eq!(context(&crate::session::ContextLoader::default(), &mut out), 0);
+        assert!(String::from_utf8(out).unwrap().contains("disabled"));
+
+        let t = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(t.path()).unwrap().join("p");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mk = |cwd: &std::path::Path| {
+            crate::session::ContextLoader::with_options(DiscoverOptions {
+                cwd: cwd.to_path_buf(),
+                home: Some(cwd.to_path_buf()),
+                global_file: None,
+                limits: Limits::default(),
+            })
+        };
+        let mut out = Vec::new();
+        context(&mk(&cwd), &mut out);
+        assert!(String::from_utf8(out).unwrap().contains("no context files"));
+        std::fs::write(cwd.join("AGENTS.md"), "hi").unwrap();
+        let l = mk(&cwd);
+        let mut out = Vec::new();
+        context(&l, &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), "context: ./AGENTS.md (2 B)\n");
+        assert!(l.system_prompt().unwrap().contains("<project-context path=\"./AGENTS.md\">\nhi\n"));
+        assert!(crate::session::ContextLoader::default().system_prompt().is_none());
     }
 
     #[test]

@@ -1,7 +1,94 @@
 //! Shared connect sequence for TUI and headless clients.
 
 use pipishrimp_protocol::{ClientKind, SessionCreateParams};
+use pipishrimp_runtime::context_files::{
+    build_system_prompt, discover, disabled_by_env, notice_lines, DiscoverOptions, Discovery,
+    DISABLE_ENV,
+};
 use serde_json::json;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static CONTEXT_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// `--no-context-files` (set once by `main`).
+pub fn set_context_files_disabled(v: bool) {
+    CONTEXT_DISABLED.store(v, Ordering::Relaxed);
+}
+
+/// Project context (AGENTS.md / CLAUDE.md) for one client: discovered at
+/// start, re-discovered before every turn so edits take effect.
+#[derive(Default)]
+pub struct ContextLoader {
+    opts: Option<DiscoverOptions>,
+    found: Discovery,
+}
+
+impl ContextLoader {
+    /// Process environment; disabled by the flag or `PIPISHRIMP_NO_CONTEXT_FILES`.
+    pub fn from_process() -> Self {
+        let off = CONTEXT_DISABLED.load(Ordering::Relaxed)
+            || disabled_by_env(std::env::var(DISABLE_ENV).ok().as_deref());
+        let cwd = std::env::current_dir().ok();
+        match (off, cwd) {
+            (false, Some(cwd)) => Self::with_options(DiscoverOptions::from_env(cwd)),
+            _ => Self::default(),
+        }
+    }
+
+    pub fn with_options(opts: DiscoverOptions) -> Self {
+        let found = discover(&opts);
+        Self { opts: Some(opts), found }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.opts.is_some()
+    }
+
+    pub fn discovery(&self) -> &Discovery {
+        &self.found
+    }
+
+    /// Re-discover. Returns true when anything changed.
+    pub fn refresh(&mut self) -> bool {
+        let Some(o) = &self.opts else { return false };
+        let now = discover(o);
+        let changed = !now.same_as(&self.found);
+        self.found = now;
+        changed
+    }
+
+    /// One `context: ./AGENTS.md (1.2 KiB)` line per loaded file.
+    pub fn notices(&self) -> Vec<String> {
+        match &self.opts {
+            Some(o) => notice_lines(&self.found, &o.cwd, o.home.as_deref()),
+            None => vec![],
+        }
+    }
+
+    /// Per-turn `systemPrompt` override; `None` when no files are loaded.
+    pub fn system_prompt(&self) -> Option<String> {
+        let o = self.opts.as_ref()?;
+        build_system_prompt(None, &self.found, &o.cwd, o.home.as_deref())
+    }
+
+    /// Multi-line text for `/context`.
+    pub fn describe(&self) -> String {
+        if !self.enabled() {
+            return "context files are disabled (--no-context-files / PIPISHRIMP_NO_CONTEXT_FILES)".into();
+        }
+        let n = self.notices();
+        if n.is_empty() {
+            "no context files found (AGENTS.md / CLAUDE.md)".into()
+        } else {
+            n.join("\n")
+        }
+    }
+
+    pub fn cwd(&self) -> Option<&PathBuf> {
+        self.opts.as_ref().map(|o| &o.cwd)
+    }
+}
 
 use crate::client::{Client, ClientError};
 use crate::onboarding::resolve::Resolved;

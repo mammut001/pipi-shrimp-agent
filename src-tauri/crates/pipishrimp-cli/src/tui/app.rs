@@ -60,6 +60,13 @@ fn try_resolve(store: &dyn SecretStore) -> Result<crate::onboarding::resolve::Re
 
 async fn run(launcher: &dyn CoreLauncher, store: Arc<dyn SecretStore>, login_only: bool) -> anyhow::Result<()> {
     let mut chat = ChatState::default();
+    if !login_only {
+        chat.context = session::ContextLoader::from_process();
+        // Repo-supplied context is untrusted: show what was loaded.
+        for line in chat.context.notices() {
+            chat.notice(line);
+        }
+    }
     let hist_path = input::history_path();
     if let Some(p) = &hist_path {
         chat.history = History::from_entries(input::load_history(p));
@@ -268,9 +275,16 @@ async fn handle_action(
         }
         Action::Submit(text) => match (client.as_ref(), chat.session_id.clone()) {
             (Some(c), Some(sid)) => {
+                if chat.context.refresh() {
+                    chat.notice("context files changed:");
+                    for line in chat.context.notices() {
+                        chat.notice(line);
+                    }
+                }
                 chat.begin_turn(&text);
                 let mut params = turn_params(&sid, &text, Some(PermissionMode::AllowAll), vec![]);
                 params.model = chat.model.clone();
+                params.overrides.system_prompt = chat.context.system_prompt();
                 if let Err(e) = c.turn_send(params).await {
                     chat.busy = false;
                     chat.blocks.push(super::state::Block::Error(e.to_string()));
@@ -280,6 +294,11 @@ async fn handle_action(
         },
         Action::Command(cmd) => match cmd {
             Command::Help => chat.notice(super::state::HELP_TEXT),
+            Command::Context => {
+                chat.context.refresh();
+                let t = chat.context.describe();
+                chat.notice(t);
+            }
             Command::Provider => *mode = Mode::Onboard(Box::new(OnboardState::from_process_env())),
             Command::Retry => {
                 if client.is_some() {

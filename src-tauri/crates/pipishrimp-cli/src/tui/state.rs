@@ -37,6 +37,8 @@ pub enum Command {
     /// `/model` shows the current model, `/model <id>` switches (and saves) it.
     Model(Option<String>),
     Help,
+    /// `/context` lists the loaded AGENTS.md / CLAUDE.md files.
+    Context,
     Quit,
     Unknown(String),
 }
@@ -75,6 +77,7 @@ pub struct ChatState {
     /// Animation frame counter, bumped by the app's timer.
     pub tick: u64,
     pub turn_started: Option<Instant>,
+    pub context: crate::session::ContextLoader,
 }
 
 pub const HELP_TEXT: &str = "\
@@ -88,7 +91,7 @@ Keys
   Ctrl-C           cancel the turn (again to quit)
   Ctrl-D           quit (when the input is empty)
 Commands
-  /help  /sessions  /resume <id>  /new  /provider  /model [id]  /retry  /quit";
+  /help  /sessions  /resume <id>  /new  /provider  /model [id]  /context  /retry  /quit";
 
 pub fn parse_command(text: &str) -> Option<Command> {
     let t = text.trim();
@@ -101,6 +104,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
         ("provider", _) => Command::Provider,
         ("retry", _) => Command::Retry,
         ("model", id) => Command::Model(id.map(str::to_string)),
+        ("context", _) => Command::Context,
         ("help" | "?", _) => Command::Help,
         ("quit" | "exit", _) => Command::Quit,
         _ => Command::Unknown(t.to_string()),
@@ -522,6 +526,7 @@ mod tests {
         assert_eq!(parse_command("/retry"), Some(Command::Retry));
         assert_eq!(parse_command("/model"), Some(Command::Model(None)));
         assert_eq!(parse_command("/model x-1"), Some(Command::Model(Some("x-1".into()))));
+        assert_eq!(parse_command("/context"), Some(Command::Context));
         assert_eq!(parse_command("/quit"), Some(Command::Quit));
         assert!(matches!(parse_command("/resume"), Some(Command::Unknown(_))));
         assert_eq!(parse_command("hello"), None);

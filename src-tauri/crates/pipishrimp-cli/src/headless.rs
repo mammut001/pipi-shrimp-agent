@@ -26,6 +26,8 @@ pub struct RunOptions {
     pub quiet: bool,
     /// Extra notes: status updates and a result preview per tool call.
     pub verbose: bool,
+    /// Project context (AGENTS.md / CLAUDE.md). Default: disabled.
+    pub context: crate::session::ContextLoader,
 }
 
 impl RunOptions {
@@ -38,6 +40,7 @@ impl RunOptions {
             resolved: None,
             quiet: false,
             verbose: false,
+            context: Default::default(),
         }
     }
 }
@@ -152,7 +155,14 @@ pub async fn run_headless<O: Write, E: Write>(
             return EXIT_FAILED;
         }
     };
-    let params = turn_params(&sid, &opts.prompt, Some(opts.permission_mode), opts.accept.clone());
+    // Repo-supplied context is untrusted: say which files are being used.
+    if !opts.quiet {
+        for line in opts.context.notices() {
+            rep.error(&line);
+        }
+    }
+    let mut params = turn_params(&sid, &opts.prompt, Some(opts.permission_mode), opts.accept.clone());
+    params.overrides.system_prompt = opts.context.system_prompt();
     if let Err(e) = client.turn_send(params).await {
         rep.error(&format!("error: {e}"));
         return EXIT_FAILED;

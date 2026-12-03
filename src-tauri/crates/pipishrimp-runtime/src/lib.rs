@@ -4,6 +4,7 @@
 //! * [`SqliteSessionStore`]: `SessionStore` over the engine SQLite database.
 //! * [`EngineLlmClient`]: `LlmClient` over the engine streaming HTTP client.
 
+pub mod context_files;
 pub mod llm;
 pub mod provider;
 pub mod serve;

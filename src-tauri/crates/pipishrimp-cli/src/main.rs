@@ -23,6 +23,7 @@ Examples:
   pipishrimp config show             show provider, model, base URL and whether a key is stored
   pipishrimp models                  list available models (newest first)
   pipishrimp config set model <id>   switch model (e.g. after one is retired)
+  pipishrimp context                 list the AGENTS.md / CLAUDE.md files the agent would load here
   pipishrimp doctor                  check config, keychain, provider reachability and storage
   pipishrimp logout --provider groq  forget a saved key
 
@@ -37,6 +38,9 @@ Set PIPISHRIMP_VERBOSE=1 to see engine diagnostics on stderr.";
     after_help = HELP_EXAMPLES
 )]
 struct Cli {
+    /// Do not load AGENTS.md / CLAUDE.md project context (also PIPISHRIMP_NO_CONTEXT_FILES=1)
+    #[arg(long, global = true)]
+    no_context_files: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -134,6 +138,8 @@ enum Command {
     },
     /// Check config, keychain, provider reachability and database location
     Doctor,
+    /// List the project context files (AGENTS.md / CLAUDE.md) that would be loaded here
+    Context,
     /// Serve the core protocol over stdio for GUI clients
     Serve,
 }
@@ -160,6 +166,7 @@ fn main() -> ExitCode {
 }
 
 async fn real_main(cli: Cli) -> i32 {
+    pipishrimp_cli::session::set_context_files_disabled(cli.no_context_files);
     match cli.command {
         None => {
             let store: Arc<dyn secrets::SecretStore> = Arc::from(secrets::default_store());
@@ -221,6 +228,9 @@ async fn real_main(cli: Cli) -> i32 {
             let Some(p) = config::config_path() else { return no_config_dir() };
             let data = pipishrimp_engine::database::get_data_directory();
             cmds::doctor(&p, &|k| std::env::var(k).ok(), store.as_ref(), &data, &mut std::io::stdout()).await
+        }
+        Some(Command::Context) => {
+            cmds::context(&pipishrimp_cli::session::ContextLoader::from_process(), &mut std::io::stdout())
         }
         Some(Command::Serve) => {
             // stdout carries the protocol; diagnostics go to stderr.
@@ -318,6 +328,7 @@ async fn run(
         resolved: Some(resolved),
         quiet,
         verbose,
+        context: pipishrimp_cli::session::ContextLoader::from_process(),
         ..RunOptions::new(prompt, permission_mode)
     };
     run_headless(client, events, opts, &mut std::io::stdout(), &mut std::io::stderr()).await

@@ -32,6 +32,17 @@ fn final_turn() -> ResponseTemplate {
 }
 
 async fn run_bin(extra: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
+    let (c, o, e, _) = run_bin_ctx(extra, envs, None).await;
+    (c, o, e)
+}
+
+/// Like `run_bin`, optionally with an AGENTS.md in the work dir; also returns
+/// the request bodies the fake provider received.
+async fn run_bin_ctx(
+    extra: &[&str],
+    envs: &[(&str, &str)],
+    agents_md: Option<&str>,
+) -> (i32, String, String, Vec<String>) {
     let server = MockServer::start().await;
     Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(tool_turn()).up_to_n_times(1).mount(&server).await;
     Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(final_turn()).mount(&server).await;
@@ -43,11 +54,17 @@ async fn run_bin(extra: &[&str], envs: &[(&str, &str)]) -> (i32, String, String)
         format!("provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n", server.uri()),
     )
     .unwrap();
+    if let Some(t) = agents_md {
+        std::fs::write(work.path().join("AGENTS.md"), t).unwrap();
+    }
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_pipishrimp"));
     cmd.arg("run")
         .arg("make a file")
         .args(extra)
         .current_dir(work.path())
+        // No real ~/.config/pipishrimp/AGENTS.md leaks into the tests.
+        .env("HOME", data.path())
+        .env_remove("PIPISHRIMP_NO_CONTEXT_FILES")
         .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
         .env("PIPI_SHRIMP_DATA_DIR", data.path())
         .env("OPENAI_API_KEY", "sk-fake")
@@ -58,11 +75,44 @@ async fn run_bin(extra: &[&str], envs: &[(&str, &str)]) -> (i32, String, String)
         cmd.env(k, v);
     }
     let o = cmd.output().await.unwrap();
+    let bodies = server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect();
     (
         o.status.code().unwrap(),
         String::from_utf8_lossy(&o.stdout).into_owned(),
         String::from_utf8_lossy(&o.stderr).into_owned(),
+        bodies,
     )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn context_file_is_announced_and_injected() {
+    let (code, _, err, bodies) = run_bin_ctx(&[], &[], Some("Always say moo.")).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(err.lines().next().unwrap().starts_with("context: ./AGENTS.md (15 B)"), "{err}");
+    assert!(!bodies.is_empty());
+    for b in &bodies {
+        assert!(b.contains("<project-context path=") && b.contains("Always say moo."), "{b}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn context_files_can_be_disabled_by_flag_and_env() {
+    for (extra, envs) in [
+        (vec!["--no-context-files"], vec![]),
+        (vec![], vec![("PIPISHRIMP_NO_CONTEXT_FILES", "1")]),
+    ] {
+        let (code, _, err, bodies) = run_bin_ctx(&extra, &envs, Some("Always say moo.")).await;
+        assert_eq!(code, 0, "{err}");
+        assert!(!err.contains("context:"), "{err}");
+        assert!(!bodies.is_empty());
+        assert!(bodies.iter().all(|b| !b.contains("moo") && !b.contains("project-context")));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
