@@ -4704,6 +4704,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "pipishrimp-runtime"
+version = "0.0.6"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures",
+ "pipishrimp-core",
+ "pipishrimp-engine",
+ "pipishrimp-protocol",
+ "reqwest 0.11.27",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
 name = "pkg-config"
 version = "0.3.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"

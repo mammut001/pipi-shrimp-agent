@@ -647,7 +647,7 @@ fn apply_migration(conn: &Connection, version: i64) -> SqliteResult<()> {
  */
 pub fn init_database() -> SqliteResult<()> {
     let db_path = get_db_path();
-    println!("📂 Database path: {:?}", db_path);
+    eprintln!("📂 Database path: {:?}", db_path);
 
     let conn = Connection::open(&db_path)?;
 
@@ -688,20 +688,20 @@ pub fn init_database() -> SqliteResult<()> {
         })
         .join()
         .map_err(|_| storage_error("Database backup worker panicked"))??;
-        println!("🛟 Database backup created at {:?}", backup_path);
+        eprintln!("🛟 Database backup created at {:?}", backup_path);
     }
 
     let current_version = current_schema_version(&conn);
 
     for v in (current_version + 1)..=(LATEST_SCHEMA_VERSION) {
-        println!("🚀 Applying database migration v{}", v);
+        eprintln!("🚀 Applying database migration v{}", v);
         apply_migration(&conn, v)?;
     }
 
     // Initialize swarm snapshot table (always, regardless of version)
     init_swarm_table(&conn)?;
 
-    println!(
+    eprintln!(
         "✅ Database initialized successfully (schema v{})",
         LATEST_SCHEMA_VERSION
     );

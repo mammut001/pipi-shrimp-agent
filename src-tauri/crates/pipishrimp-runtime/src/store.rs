@@ -1,0 +1,304 @@
+//! `SessionStore` over the engine SQLite database (shared with the desktop
+//! app: same file, same schema, no new migrations).
+//!
+//! Message mapping onto the existing `messages` table:
+//! * user / assistant: role + content (+ `tool_calls` JSON for assistants)
+//! * tool results: role `user`, content `__TOOL_RESULT__:<call id>:<output>`
+//!   (the form the engine's request builder already understands)
+//! * system: role `system`
+
+use anyhow::{anyhow, Result};
+use async_trait::async_trait;
+use pipishrimp_core::{ChatMessage, Role, SessionMeta, SessionStore};
+use pipishrimp_engine::database::{
+    self, DbMessage, DbSession,
+};
+use pipishrimp_protocol::ToolCall;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+
+const TOOL_RESULT_PREFIX: &str = "__TOOL_RESULT__:";
+static INIT: Mutex<bool> = Mutex::new(false);
+static LAST_TS: AtomicI64 = AtomicI64::new(0);
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Strictly increasing millisecond timestamps (messages are ordered by
+/// `created_at`, so ties would scramble a burst of appends).
+fn next_ts() -> i64 {
+    let mut cur = LAST_TS.load(Ordering::SeqCst);
+    loop {
+        let next = now_ms().max(cur + 1);
+        match LAST_TS.compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return next,
+            Err(c) => cur = c,
+        }
+    }
+}
+
+/// Opens the shared database (location: `PIPI_SHRIMP_DATA_DIR` or the
+/// desktop app's data dir). Safe to construct many times per process.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SqliteSessionStore;
+
+impl SqliteSessionStore {
+    pub fn open() -> Result<Self> {
+        let mut inited = INIT.lock().map_err(|_| anyhow!("db init lock poisoned"))?;
+        if !*inited {
+            database::init_database_with_error().map_err(|e| anyhow!(e))?;
+            // Another process (the desktop app) may hold the write lock.
+            database::with_connection(|c| c.busy_timeout(Duration::from_secs(5)))
+                .map_err(|e| anyhow!("failed to set busy timeout: {e}"))?;
+            *inited = true;
+        }
+        Ok(Self)
+    }
+}
+
+fn to_meta(s: DbSession) -> SessionMeta {
+    SessionMeta {
+        id: s.id,
+        title: Some(s.title).filter(|t| !t.is_empty()),
+        project_folder: s.project_dir.or(s.work_dir).or(s.cwd),
+        model: s.model,
+        created_at: s.created_at,
+        updated_at: s.updated_at,
+    }
+}
+
+fn to_db_session(m: SessionMeta) -> DbSession {
+    DbSession {
+        id: m.id,
+        title: m.title.unwrap_or_else(|| "CLI session".to_string()),
+        created_at: m.created_at,
+        updated_at: m.updated_at,
+        cwd: m.project_folder.clone(),
+        project_id: None,
+        model: m.model,
+        work_dir: m.project_folder.clone(),
+        working_files: None,
+        permission_mode: None,
+        project_dir: m.project_folder,
+        pipi_output_dir: None,
+        execution_mode: None,
+    }
+}
+
+pub fn to_db_message(session_id: &str, m: &ChatMessage) -> DbMessage {
+    let (role, content, tool_calls) = match m.role {
+        Role::System => ("system", m.content.clone(), None),
+        Role::User => ("user", m.content.clone(), None),
+        Role::Assistant => (
+            "assistant",
+            m.content.clone(),
+            (!m.tool_calls.is_empty()).then(|| {
+                serde_json::to_string(&m.tool_calls).unwrap_or_else(|_| "[]".to_string())
+            }),
+        ),
+        Role::Tool => (
+            "user",
+            format!(
+                "{TOOL_RESULT_PREFIX}{}:{}",
+                m.tool_call_id.clone().unwrap_or_default(),
+                m.content
+            ),
+            None,
+        ),
+    };
+    DbMessage {
+        id: uuid::Uuid::new_v4().to_string(),
+        session_id: session_id.to_string(),
+        role: role.to_string(),
+        content,
+        reasoning: None,
+        attachments: None,
+        artifacts: None,
+        tool_calls,
+        token_usage: None,
+        created_at: next_ts(),
+    }
+}
+
+pub fn from_db_message(m: DbMessage) -> ChatMessage {
+    match m.role.as_str() {
+        "assistant" => {
+            let calls: Vec<ToolCall> = m
+                .tool_calls
+                .as_deref()
+                .and_then(|j| serde_json::from_str::<Vec<serde_json::Value>>(j).ok())
+                .map(|vals| {
+                    vals.into_iter()
+                        .filter_map(|v| {
+                            // Accepts both our {id,..} and the desktop's {tool_call_id,..}.
+                            Some(ToolCall {
+                                id: v.get("id").or_else(|| v.get("tool_call_id"))?.as_str()?.to_string(),
+                                name: v.get("name")?.as_str()?.to_string(),
+                                arguments: match v.get("arguments")? {
+                                    serde_json::Value::String(s) => s.clone(),
+                                    other => other.to_string(),
+                                },
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ChatMessage::assistant(m.content, calls)
+        }
+        "system" => ChatMessage {
+            role: Role::System,
+            ..ChatMessage::user(m.content)
+        },
+        _ => {
+            if let Some(rest) = m.content.strip_prefix(TOOL_RESULT_PREFIX) {
+                if let Some((id, out)) = rest.split_once(':') {
+                    return ChatMessage::tool_result(id, out, false);
+                }
+            }
+            ChatMessage::user(m.content)
+        }
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| anyhow!("storage task failed: {e}"))?
+}
+
+#[async_trait]
+impl SessionStore for SqliteSessionStore {
+    async fn create_session(&self, meta: SessionMeta) -> Result<()> {
+        blocking(move || {
+            database::save_session(&to_db_session(meta)).map_err(|e| anyhow!("save_session: {e}"))
+        })
+        .await
+    }
+
+    async fn get_session(&self, id: &str) -> Result<Option<SessionMeta>> {
+        let id = id.to_string();
+        blocking(move || {
+            let all = database::get_all_sessions().map_err(|e| anyhow!("get_all_sessions: {e}"))?;
+            Ok(all.into_iter().find(|s| s.id == id).map(to_meta))
+        })
+        .await
+    }
+
+    async fn list_sessions(&self) -> Result<Vec<SessionMeta>> {
+        blocking(|| {
+            Ok(database::get_all_sessions()
+                .map_err(|e| anyhow!("get_all_sessions: {e}"))?
+                .into_iter()
+                .map(to_meta)
+                .collect())
+        })
+        .await
+    }
+
+    async fn append_messages(&self, id: &str, messages: &[ChatMessage]) -> Result<()> {
+        let rows: Vec<DbMessage> = messages.iter().map(|m| to_db_message(id, m)).collect();
+        let id = id.to_string();
+        blocking(move || {
+            database::save_messages(&rows).map_err(|e| anyhow!("save_messages: {e}"))?;
+            // Bump updated_at so the desktop sidebar sorts it correctly.
+            if let Some(mut s) = database::get_all_sessions()
+                .map_err(|e| anyhow!("get_all_sessions: {e}"))?
+                .into_iter()
+                .find(|s| s.id == id)
+            {
+                s.updated_at = now_ms();
+                database::save_session(&s).map_err(|e| anyhow!("save_session: {e}"))?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn load_messages(&self, id: &str) -> Result<Vec<ChatMessage>> {
+        let id = id.to_string();
+        blocking(move || {
+            Ok(database::get_messages_for_session(&id)
+                .map_err(|e| anyhow!("get_messages_for_session: {e}"))?
+                .into_iter()
+                .map(from_db_message)
+                .collect())
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::OnceLock;
+
+    fn store() -> SqliteSessionStore {
+        static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
+        let d = DIR.get_or_init(|| tempfile::tempdir().unwrap());
+        std::env::set_var("PIPI_SHRIMP_DATA_DIR", d.path());
+        SqliteSessionStore::open().unwrap()
+    }
+
+    fn meta(id: &str) -> SessionMeta {
+        SessionMeta {
+            id: id.into(),
+            title: Some("t".into()),
+            project_folder: Some("/tmp/p".into()),
+            model: Some("m".into()),
+            created_at: 10,
+            updated_at: 10,
+        }
+    }
+
+    #[tokio::test]
+    async fn session_roundtrip_and_list() {
+        let s = store();
+        s.create_session(meta("rt-1")).await.unwrap();
+        let got = s.get_session("rt-1").await.unwrap().unwrap();
+        assert_eq!(got.project_folder.as_deref(), Some("/tmp/p"));
+        assert_eq!(got.title.as_deref(), Some("t"));
+        assert!(s.get_session("nope").await.unwrap().is_none());
+        assert!(s.list_sessions().await.unwrap().iter().any(|m| m.id == "rt-1"));
+    }
+
+    #[tokio::test]
+    async fn messages_roundtrip_in_order_with_tools() {
+        let s = store();
+        s.create_session(meta("rt-2")).await.unwrap();
+        let call = ToolCall { id: "c1".into(), name: "read_file".into(), arguments: "{\"path\":\"a\"}".into() };
+        let msgs = vec![
+            ChatMessage::user("hi"),
+            ChatMessage::assistant("", vec![call.clone()]),
+            ChatMessage::tool_result("c1", "a:b: out", false),
+            ChatMessage::assistant("done", vec![]),
+        ];
+        s.append_messages("rt-2", &msgs[..2]).await.unwrap();
+        s.append_messages("rt-2", &msgs[2..]).await.unwrap();
+        let back = s.load_messages("rt-2").await.unwrap();
+        assert_eq!(back, msgs);
+    }
+
+    #[tokio::test]
+    async fn append_does_not_wipe_history_and_bumps_updated_at() {
+        let s = store();
+        s.create_session(meta("rt-3")).await.unwrap();
+        s.append_messages("rt-3", &[ChatMessage::user("one")]).await.unwrap();
+        s.append_messages("rt-3", &[ChatMessage::user("two")]).await.unwrap();
+        assert_eq!(s.load_messages("rt-3").await.unwrap().len(), 2);
+        assert!(s.get_session("rt-3").await.unwrap().unwrap().updated_at > 10);
+    }
+
+    #[test]
+    fn timestamps_strictly_increase() {
+        let a = next_ts();
+        let b = next_ts();
+        assert!(b > a);
+    }
+}
