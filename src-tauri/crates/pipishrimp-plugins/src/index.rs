@@ -6,7 +6,8 @@
 //!     "versions": [ { "version": "1.0.0", "url": "docs-skills-1.0.0.tar.gz", "sha256": "<64 hex>",
 //!       "size": 1234, "compat": { "pipishrimp": ">=0.0.1", "protocol": 1 },
 //!       "provides": { "skills": ["skills/docs-guide"], "commands": ["review"] },
-//!       "permissions": { "fs_read": ["{workdir}"], "fs_write": [], "network": [], "exec": false, "env": [] } } ],
+//!       "permissions": { "fs_read": ["{workdir}"], "fs_write": [], "network": [], "exec": false, "env": [] },
+//!       "signature": "<optional inline .minisig text>", "signatureUrl": "<optional, like url>" } ],
 //!     "suggest": { "commands": ["review"], "keywords": [], "file_globs": [] } } ] }
 //! ```
 //!
@@ -82,6 +83,16 @@ pub struct IndexVersion {
     pub provides: Provides,
     #[serde(default)]
     pub permissions: Permissions,
+    /// Inline minisign `.minisig` text over the `.tar.gz` (at most 4 KiB). Wins over `signature_url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    /// Where the `.minisig` lives: absolute https URL or relative to the index, like `url`.
+    #[serde(
+        default,
+        rename = "signatureUrl",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub signature_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -145,6 +156,28 @@ fn check_url(what: &str, u: &str) -> Result<()> {
     }
     if u.chars().any(|c| c.is_control() || c.is_whitespace()) {
         bail!("{what} contains whitespace or control characters");
+    }
+    Ok(())
+}
+
+/// Inline signature: size and character set only. Whether it is a real signature and whether it
+/// verifies is decided at install time and only when the policy looks at signatures, so a broken
+/// entry cannot lock `off` users out of the whole registry.
+fn check_signature_text(sig: &str) -> Result<()> {
+    if sig.len() > crate::signature::MAX_SIGNATURE_BYTES {
+        bail!(
+            "signature is larger than {} bytes",
+            crate::signature::MAX_SIGNATURE_BYTES
+        );
+    }
+    if sig.trim().is_empty() {
+        bail!("signature is empty");
+    }
+    if sig
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r'))
+    {
+        bail!("signature contains control characters");
     }
     Ok(())
 }
@@ -330,6 +363,12 @@ impl IndexVersion {
     fn validate(&self) -> Result<()> {
         semver::Version::parse(&self.version).map_err(|e| anyhow!("not a semver version: {e}"))?;
         check_url("url", &self.url)?;
+        if let Some(u) = &self.signature_url {
+            check_url("signatureUrl", u)?;
+        }
+        if let Some(sig) = &self.signature {
+            check_signature_text(sig)?;
+        }
         if !valid_sha256(&self.sha256) {
             bail!("sha256 must be 64 lowercase hex characters");
         }

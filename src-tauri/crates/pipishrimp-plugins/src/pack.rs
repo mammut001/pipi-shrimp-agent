@@ -105,6 +105,8 @@ pub fn pack(
             compat,
             provides,
             permissions,
+            signature: None,
+            signature_url: None,
         }],
         suggest: Default::default(),
     };
@@ -134,6 +136,26 @@ fn is_executable(_p: &Path) -> bool {
     false
 }
 
+/// Read a `.minisig` file for `plugin pack --signature`: at most 4 KiB, UTF-8, well-formed
+/// (nothing is verified here; that needs a key). Returns the text with a trailing newline.
+pub fn read_signature_file(path: &Path) -> Result<String> {
+    let bytes = crate::fetch::read_local(path, crate::signature::MAX_SIGNATURE_BYTES as u64)
+        .map_err(|e| anyhow!("{e}"))?;
+    let text =
+        String::from_utf8(bytes).map_err(|_| anyhow!("{} is not a text file", path.display()))?;
+    crate::signature::validate_signature_text(&text)
+        .map_err(|e| anyhow!("{} is not a valid minisign signature: {e}", path.display()))?;
+    Ok(text)
+}
+
+/// Embed `signature` (inline) in the single version of a packed entry.
+pub fn attach_signature(entry: &mut IndexPlugin, signature: &str) {
+    for v in &mut entry.versions {
+        v.signature = Some(signature.to_string());
+        v.signature_url = None;
+    }
+}
+
 /// Merge `entry` into the index file at `path` (created when missing): the version is added or
 /// replaced, `suggest` of an existing plugin is kept, plugins sort by name and versions by
 /// semver. Writes atomically and returns the resulting document.
@@ -154,8 +176,18 @@ pub fn merge_into_index(path: &Path, entry: &IndexPlugin, updated: &str) -> Resu
             p.homepage = entry.homepage.clone();
             p.license = entry.license.clone();
             for v in &entry.versions {
+                let mut v = v.clone();
+                // Same bytes re-packed without a signature: the published signature still
+                // applies, keep it.
+                if let Some(old) = p.versions.iter().find(|o| o.version == v.version) {
+                    if old.sha256 == v.sha256 && v.signature.is_none() && v.signature_url.is_none()
+                    {
+                        v.signature = old.signature.clone();
+                        v.signature_url = old.signature_url.clone();
+                    }
+                }
                 p.versions.retain(|o| o.version != v.version);
-                p.versions.push(v.clone());
+                p.versions.push(v);
             }
         }
         None => idx.plugins.push(entry.clone()),

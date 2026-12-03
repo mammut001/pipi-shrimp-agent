@@ -28,6 +28,10 @@ pub struct InstallExtra {
     pub source_label: Option<String>,
     /// sha256 of the downloaded archive, recorded in the lock file.
     pub archive_sha256: Option<String>,
+    /// `signature: ...` line for the consent summary (registry installs).
+    pub signature_line: Option<String>,
+    /// Key id that verified the archive; recorded in the lock file.
+    pub verified_by: Option<String>,
     /// Do not print the full consent summary (an update whose permissions did not change).
     pub quiet: bool,
 }
@@ -70,6 +74,8 @@ pub struct ConsentView<'a> {
     /// Number of MCP servers (`mcp` has several lines per server).
     pub mcp_count: usize,
     pub permissions: &'a crate::manifest::Permissions,
+    /// Full `signature: ...` line (registry installs); omitted for local installs.
+    pub signature: Option<String>,
 }
 
 fn plural(k: usize, w: &str) -> String {
@@ -101,6 +107,9 @@ pub fn consent_text(v: &ConsentView<'_>) -> String {
         s.push_str(&format!("  {}\n", v.description));
     }
     s.push_str(&format!("  source:     {}\n", v.source));
+    if let Some(sig) = &v.signature {
+        s.push_str(&format!("  {sig}\n"));
+    }
     s.push_str(&format!("  provides:   {}\n", provides.join(", ")));
     if !v.skills.is_empty() {
         s.push_str(&format!("    skills:   {}\n", v.skills.join(", ")));
@@ -152,6 +161,10 @@ pub fn consent_summary(m: &Manifest, source: &Path, link: bool) -> String {
 }
 
 pub fn consent_summary_labeled(m: &Manifest, source: String) -> String {
+    consent_summary_signed(m, source, None)
+}
+
+pub fn consent_summary_signed(m: &Manifest, source: String, signature: Option<String>) -> String {
     consent_text(&ConsentView {
         name: &m.plugin.name,
         version: &m.plugin.version,
@@ -162,6 +175,7 @@ pub fn consent_summary_labeled(m: &Manifest, source: String) -> String {
         mcp: crate::mcp::summary_lines(&m.mcp_servers),
         mcp_count: m.mcp_servers.len(),
         permissions: &m.permissions,
+        signature,
     })
 }
 
@@ -208,9 +222,11 @@ pub fn install(
 
     if !opts.extra.quiet {
         let text = match &opts.extra.source_label {
-            Some(label) => {
-                consent_summary_labeled(&manifest, format!("{label} (downloaded, sha256 verified)"))
-            }
+            Some(label) => consent_summary_signed(
+                &manifest,
+                format!("{label} (downloaded, sha256 verified)"),
+                opts.extra.signature_line.clone(),
+            ),
             None => consent_summary(&manifest, &canon_src, opts.link),
         };
         let _ = write!(out, "{text}");
@@ -273,6 +289,7 @@ pub fn install(
             .unwrap_or_else(|| canon_src.display().to_string()),
         linked: opts.link,
         archive_sha256: opts.extra.archive_sha256.clone(),
+        verified_by: opts.extra.verified_by.clone(),
     });
     let mut state = load_state(paths)?;
     state.plugins.insert(
@@ -362,6 +379,7 @@ mod consent_view_tests {
             ],
             mcp_count: 2,
             permissions: &perms,
+            signature: None,
         });
         assert!(
             text.contains("provides:   1 command, 2 MCP servers"),
@@ -387,6 +405,7 @@ mod consent_view_tests {
             mcp: vec![],
             mcp_count: 0,
             permissions: &perms,
+            signature: None,
         });
         assert!(!text.contains("background process"), "{text}");
         assert!(text.contains("prompt text only"), "{text}");

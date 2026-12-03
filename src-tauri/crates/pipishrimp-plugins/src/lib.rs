@@ -32,8 +32,9 @@ pub use registry::{
     PluginStatus, Problem, ProblemKind, SkillBody,
 };
 pub use signature::{
-    parse_trusted_keys, signature_url_for, verify_detached, verify_file, Decision, SignatureError,
-    SignaturePolicy, TrustStore, TrustedKey, Verified, DEFAULT_POLICY,
+    key_fingerprint, parse_trusted_keys, signature_url_for, validate_signature_text,
+    verify_detached, verify_file, Decision, SignatureConfig, SignatureError, SignaturePolicy,
+    SignatureReport, TrustStore, TrustedKey, Verified, DEFAULT_POLICY,
 };
 pub use state::Paths;
 

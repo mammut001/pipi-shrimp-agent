@@ -21,6 +21,7 @@ struct Env {
     t: tempfile::TempDir,
     paths: Paths,
     reg: PathBuf,
+    sig: SignatureConfig,
 }
 
 fn env() -> Env {
@@ -31,7 +32,12 @@ fn env() -> Env {
     };
     let reg = t.path().join("registry");
     fs::create_dir_all(&reg).unwrap();
-    Env { t, paths, reg }
+    Env {
+        t,
+        paths,
+        reg,
+        sig: SignatureConfig::default(),
+    }
 }
 
 fn cfg() -> FetchConfig {
@@ -96,6 +102,7 @@ fn ctx<'a>(e: &'a Env, fetch: &'a FetchConfig, reserved: &'a [String]) -> Ctx<'a
         reserved_commands: reserved,
         fetch,
         offline: false,
+        signatures: &e.sig,
     }
 }
 

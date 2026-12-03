@@ -347,6 +347,107 @@ pub fn signature_url_for(package_url: &str) -> String {
     format!("{package_url}.minisig")
 }
 
+/// Check that `signature_text` is a well-formed `.minisig` (size and syntax only; nothing is
+/// verified). Used by `plugin pack --signature` and by index validation.
+pub fn validate_signature_text(signature_text: &str) -> Result<(), SignatureError> {
+    parse_signature(signature_text).map(|_| ())
+}
+
+/// Short fingerprint of a trusted key for display: the first 16 hex digits of the sha256 of the
+/// base64 key text. Never the key itself.
+pub fn key_fingerprint(key: &TrustedKey) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(key.public_key_base64.trim().as_bytes())
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Signature settings in effect for one run: the policy plus the keys it checks against.
+#[derive(Debug, Clone)]
+pub struct SignatureConfig {
+    pub policy: SignaturePolicy,
+    pub store: TrustStore,
+}
+
+impl Default for SignatureConfig {
+    fn default() -> Self {
+        Self {
+            policy: DEFAULT_POLICY,
+            store: TrustStore::embedded(),
+        }
+    }
+}
+
+impl SignatureConfig {
+    /// `policy` with the embedded keys plus `extra` user keys.
+    pub fn new(policy: SignaturePolicy, extra: impl IntoIterator<Item = TrustedKey>) -> Self {
+        Self {
+            policy,
+            store: TrustStore::with_extra(extra),
+        }
+    }
+
+    /// Apply the policy to downloaded package bytes.
+    pub fn evaluate(
+        &self,
+        signature: Option<&str>,
+        data: &[u8],
+    ) -> Result<SignatureReport, SignatureError> {
+        Ok(SignatureReport {
+            policy: self.policy,
+            decision: self.policy.evaluate(signature, &self.store, data)?,
+        })
+    }
+}
+
+/// What a signature evaluation concluded, with the policy it was made under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureReport {
+    pub policy: SignaturePolicy,
+    pub decision: Decision,
+}
+
+fn clean_comment(s: &str) -> String {
+    let t: String = s.chars().filter(|c| !c.is_control()).take(120).collect();
+    t.trim().to_string()
+}
+
+impl SignatureReport {
+    /// The consent-summary line.
+    pub fn line(&self) -> String {
+        match (&self.decision, self.policy) {
+            (Decision::Verified(v), _) => {
+                let c = clean_comment(&v.trusted_comment);
+                if c.is_empty() {
+                    format!("signature: verified (key {})", clean_comment(&v.key_id))
+                } else {
+                    format!(
+                        "signature: verified (key {}, {c})",
+                        clean_comment(&v.key_id)
+                    )
+                }
+            }
+            (Decision::Unsigned, _) => "signature: none (this package is not signed)".into(),
+            (Decision::Skipped, SignaturePolicy::Off) => {
+                "signature: not checked (signature checking is off)".into()
+            }
+            (Decision::Skipped, _) => {
+                "signature: present but no trusted key is configured, not verified".into()
+            }
+        }
+    }
+
+    /// Id of the key that verified the package, if any.
+    pub fn verified_by(&self) -> Option<&str> {
+        match &self.decision {
+            Decision::Verified(v) => Some(&v.key_id),
+            _ => None,
+        }
+    }
+}
+
 /// How strictly signatures are enforced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

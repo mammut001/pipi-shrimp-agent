@@ -99,6 +99,10 @@ pub struct LockEntry {
     /// sha256 of the downloaded `.tar.gz` (registry installs only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_sha256: Option<String>,
+    /// Id of the trusted key that verified the downloaded archive at install time (registry
+    /// installs under a signature policy only). Absent: not verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -212,6 +216,7 @@ mod tests {
                 source: "/x".into(),
                 linked: false,
                 archive_sha256: None,
+                verified_by: None,
             }],
         };
         save_lock(&p, &l).unwrap();

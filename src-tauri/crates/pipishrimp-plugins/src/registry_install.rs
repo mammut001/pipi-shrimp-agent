@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::client::{LoadedIndex, ResolvedEntry};
 use crate::extract::extract_tar_gz;
-use crate::fetch::{download_verified, FetchConfig};
+use crate::fetch::{download_verified, fetch_signature, FetchConfig};
 use crate::index::{check_manifest_matches, permissions_equal};
 use crate::install::{
     consent_text, install, remove_version_dir, Consent, ConsentView, InstallExtra, InstallOptions,
@@ -17,6 +17,7 @@ use crate::install::{
 };
 use crate::manifest::{Manifest, Permissions};
 use crate::registry::inspect_all;
+use crate::signature::{SignatureConfig, SignaturePolicy, SignatureReport};
 use crate::state::{atomic_write, load_lock, load_state, save_lock, Paths};
 
 /// Everything the registry operations need besides the entry.
@@ -27,6 +28,8 @@ pub struct Ctx<'a> {
     pub fetch: &'a FetchConfig,
     /// No network: only a local registry's packages can be installed.
     pub offline: bool,
+    /// Signature policy and trusted keys, applied after the sha256 check of every download.
+    pub signatures: &'a SignatureConfig,
 }
 
 /// `registry:<index location>`: the `source` recorded in `plugins.lock`.
@@ -34,8 +37,30 @@ pub fn source_label(entry: &ResolvedEntry) -> String {
     format!("registry:{}", entry.source.label())
 }
 
+/// What can be said about the signature before anything is downloaded (the TUI offer shows this
+/// before its second question; the real check runs after the download).
+pub fn entry_signature_hint(entry: &ResolvedEntry, cfg: &SignatureConfig) -> String {
+    let v = &entry.version;
+    let listed = v.signature.is_some() || v.signature_url.is_some();
+    match (cfg.policy, listed) {
+        (SignaturePolicy::Off, _) => "signature: not checked (signature checking is off)".into(),
+        (SignaturePolicy::Required, false) => {
+            "signature: none listed in the registry entry (signatures are required: the install is refused unless a .minisig is found next to the package)".into()
+        }
+        (SignaturePolicy::IfPresent, false) => {
+            "signature: none listed in the registry entry (a .minisig next to the package is looked up when it is downloaded)".into()
+        }
+        (_, true) if cfg.store.is_empty() => {
+            "signature: listed in the registry entry, but no trusted key is configured to verify it".into()
+        }
+        (_, true) => {
+            "signature: listed in the registry entry; verified against your trusted keys when it is downloaded".into()
+        }
+    }
+}
+
 /// Consent text built from the registry entry alone (before anything is downloaded).
-pub fn entry_consent_text(entry: &ResolvedEntry) -> String {
+pub fn entry_consent_text(entry: &ResolvedEntry, cfg: &SignatureConfig) -> String {
     let v = &entry.version;
     consent_text(&ConsentView {
         name: &entry.name,
@@ -57,6 +82,7 @@ pub fn entry_consent_text(entry: &ResolvedEntry) -> String {
             .collect(),
         mcp_count: v.provides.mcp_servers.len(),
         permissions: &v.permissions,
+        signature: Some(entry_signature_hint(entry, cfg)),
     })
 }
 
@@ -76,6 +102,7 @@ struct Prepared {
     root: PathBuf,
     manifest: Manifest,
     archive_sha256: String,
+    signature: SignatureReport,
 }
 
 /// Download, verify (sha256, size), extract and cross-check. Writes only to a temp dir that is
@@ -84,6 +111,9 @@ async fn prepare(ctx: &Ctx<'_>, entry: &ResolvedEntry) -> Result<Prepared> {
     let bytes = download_verified(&entry.source, &entry.version, ctx.fetch, ctx.offline)
         .await
         .map_err(|e| anyhow!("{e}"))?;
+    // After the sha256 check and before anything is unpacked: the signature, over the very bytes
+    // that were downloaded (never re-packed ones).
+    let signature = check_signature(ctx, entry, &bytes).await?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
@@ -102,13 +132,48 @@ async fn prepare(ctx: &Ctx<'_>, entry: &ResolvedEntry) -> Result<Prepared> {
         _tmp: tmp,
         manifest,
         archive_sha256: entry.version.sha256.clone(),
+        signature,
     })
 }
 
-fn extra(entry: &ResolvedEntry, archive_sha256: &str, quiet: bool) -> InstallExtra {
+/// Obtain the signature (inline, `signatureUrl`, or `<url>.minisig`) and apply the policy.
+async fn check_signature(
+    ctx: &Ctx<'_>,
+    entry: &ResolvedEntry,
+    bytes: &[u8],
+) -> Result<SignatureReport> {
+    let (name, version) = (&entry.name, &entry.version.version);
+    let policy = ctx.signatures.policy;
+    let sig = fetch_signature(
+        &entry.source,
+        &entry.version,
+        ctx.fetch,
+        ctx.offline,
+        policy,
+    )
+    .await
+    .map_err(|e| {
+        anyhow!(
+            "{name} {version}: could not obtain the package signature: {e}; nothing was installed \
+                 (set `[plugins] signatures = \"off\"` to skip signature checks)"
+        )
+    })?;
+    ctx.signatures.evaluate(sig.as_deref(), bytes).map_err(|e| {
+        anyhow!("{name} {version}: signature check failed: {e}; nothing was installed")
+    })
+}
+
+fn extra(
+    entry: &ResolvedEntry,
+    archive_sha256: &str,
+    quiet: bool,
+    sig: &SignatureReport,
+) -> InstallExtra {
     InstallExtra {
         source_label: Some(source_label(entry)),
         archive_sha256: Some(archive_sha256.to_string()),
+        signature_line: Some(sig.line()),
+        verified_by: sig.verified_by().map(String::from),
         quiet,
     }
 }
@@ -152,7 +217,7 @@ fn install_prepared(
             cli_version: ctx.cli_version.to_string(),
             reserved_commands: ctx.reserved_commands.to_vec(),
             consent,
-            extra: extra(entry, &p.archive_sha256, false),
+            extra: extra(entry, &p.archive_sha256, false, &p.signature),
         },
         out,
     )
@@ -174,12 +239,16 @@ pub async fn install_from_registry(
 
 /// TUI path: the user already saw [`entry_consent_text`] and said yes, so no question is asked.
 /// The returned future is `Send` (no borrowed readers or writers cross an await).
-pub async fn install_consented(ctx: &Ctx<'_>, entry: &ResolvedEntry) -> Result<InstallReport> {
+pub async fn install_consented(
+    ctx: &Ctx<'_>,
+    entry: &ResolvedEntry,
+) -> Result<(InstallReport, SignatureReport)> {
     precheck(ctx, entry, false)?;
     let p = prepare(ctx, entry).await?;
     let mut sink = Vec::new();
-    install_prepared(ctx, entry, &p, Consent::Yes, false, &mut sink)?
-        .ok_or_else(|| anyhow!("install was not completed"))
+    let r = install_prepared(ctx, entry, &p, Consent::Yes, false, &mut sink)?
+        .ok_or_else(|| anyhow!("install was not completed"))?;
+    Ok((r, p.signature))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -310,6 +379,9 @@ pub enum UpdateOutcome {
     Declined,
     /// Permissions changed and no way to ask (non-interactive without `--yes`).
     NeedsConfirmation,
+    /// The installed version was signature-verified and this one is not (or by another key). Only
+    /// an interactive "yes" accepts that: `--yes` and non-interactive runs get this refusal.
+    SignatureRefused(String),
 }
 
 fn read_opt(p: &Path) -> Option<String> {
@@ -350,6 +422,45 @@ pub async fn apply_update(
     let old_manifest = Manifest::load(&ctx.paths.version_dir(name, &old.version)).ok();
     let p = prepare(ctx, entry).await?;
 
+    let old_verified = load_lock(ctx.paths).ok().and_then(|l| {
+        l.find(name, &old.version)
+            .and_then(|e| e.verified_by.clone())
+    });
+    let sig_problem = match (&old_verified, p.signature.verified_by()) {
+        (Some(o), Some(n)) if o != n => Some(format!("the signing key changed ({o} -> {n})")),
+        (Some(o), None) if ctx.signatures.policy != SignaturePolicy::Off => Some(format!(
+            "{} was verified with key {o} but {} has no verified signature",
+            old.version, entry.version.version
+        )),
+        _ => None,
+    };
+    let mut consent = consent;
+    if let Some(why) = sig_problem {
+        let _ = writeln!(
+            out,
+            "{name} {} -> {}: WARNING, {why}",
+            old.version, entry.version.version
+        );
+        let _ = writeln!(out, "  {}", p.signature.line());
+        match &mut consent {
+            Consent::Prompt(r) => {
+                let _ = write!(
+                    out,
+                    "Update {name} to {} without its previous signature guarantee? [y/N] ",
+                    entry.version.version
+                );
+                let _ = out.flush();
+                let mut line = String::new();
+                r.read_line(&mut line)
+                    .map_err(|e| anyhow!("cannot read answer: {e}"))?;
+                if !matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                    return Ok(UpdateOutcome::Declined);
+                }
+            }
+            _ => return Ok(UpdateOutcome::SignatureRefused(why)),
+        }
+    }
+
     let old_perms = old_manifest.as_ref().map(|m| &m.permissions);
     let changed = old_perms.is_none_or(|o| !permissions_equal(o, &p.manifest.permissions));
     let from = old.version.clone();
@@ -375,9 +486,10 @@ pub async fn apply_update(
         let _ = write!(
             out,
             "{}",
-            crate::install::consent_summary_labeled(
+            crate::install::consent_summary_signed(
                 &p.manifest,
-                format!("{} (downloaded, sha256 verified)", source_label(entry))
+                format!("{} (downloaded, sha256 verified)", source_label(entry)),
+                Some(p.signature.line())
             )
         );
         match consent {
@@ -403,6 +515,7 @@ pub async fn apply_update(
             }
         }
         let _ = writeln!(out, "{note}");
+        let _ = writeln!(out, "  {}", p.signature.line());
     }
 
     // Activate, with a snapshot to roll back to.
@@ -430,7 +543,7 @@ pub async fn apply_update(
             cli_version: ctx.cli_version.to_string(),
             reserved_commands: ctx.reserved_commands.to_vec(),
             consent: Consent::Yes,
-            extra: extra(entry, &p.archive_sha256, true),
+            extra: extra(entry, &p.archive_sha256, true, &p.signature),
         },
         &mut sink,
     );

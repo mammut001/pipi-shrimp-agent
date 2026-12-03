@@ -377,6 +377,57 @@ pub async fn download_verified(
     Ok(bytes)
 }
 
+/// Obtain the detached signature text for a registry version under `policy`.
+///
+/// `Ok(None)` means "unsigned": policy `off` (nothing is looked at, not even an inline
+/// signature), or no inline `signature`, no `signatureUrl` and no `<url>.minisig` (a 404, or a
+/// missing local file). Any other failure (network, redirect, oversize, bad encoding) is an
+/// error, so that stripping or blocking a signature can never pass for "unsigned". The same
+/// https, redirect, timeout and size rules as for the index apply (cap: 4 KiB).
+pub async fn fetch_signature(
+    base: &RegistrySource,
+    v: &IndexVersion,
+    cfg: &FetchConfig,
+    offline: bool,
+    policy: crate::signature::SignaturePolicy,
+) -> Result<Option<String>, FetchError> {
+    use crate::signature::{signature_url_for, SignaturePolicy, MAX_SIGNATURE_BYTES};
+    if policy == SignaturePolicy::Off {
+        return Ok(None);
+    }
+    if let Some(s) = &v.signature {
+        return Ok(Some(s.clone()));
+    }
+    let wanted = v
+        .signature_url
+        .clone()
+        .unwrap_or_else(|| signature_url_for(&v.url));
+    let cap = MAX_SIGNATURE_BYTES as u64;
+    let bytes = match resolve_location(base, &wanted)? {
+        Location::Remote(u) => {
+            if offline {
+                return Err(FetchError::Offline(format!(
+                    "cannot fetch the signature {u} without network access"
+                )));
+            }
+            match http_get(&u, cap, cfg.index_timeout, cfg).await {
+                Ok(b) => b,
+                Err(FetchError::NotFound(_)) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        Location::File(p) => {
+            if std::fs::symlink_metadata(&p).is_err() {
+                return Ok(None);
+            }
+            read_local(&p, cap)?
+        }
+    };
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| FetchError::Local("the signature file is not valid UTF-8 text".into()))
+}
+
 /// Message for the user when the registry cannot be loaded.
 pub fn describe_registry_error(e: &FetchError, source: &RegistrySource) -> String {
     let how = format!(
