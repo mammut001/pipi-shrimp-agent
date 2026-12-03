@@ -1,12 +1,13 @@
 //! Chat TUI state: events and keys in, state out. No I/O.
 
 use pipishrimp_protocol::{
-    CompletionState, Event, EventEnvelope, PermissionDecision, RiskLevel, TokenUsage, ToolCall,
+    AgentStatus, CompletionState, Event, EventEnvelope, PermissionDecision, RiskLevel, TokenUsage, ToolCall,
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::cell::Cell;
 use std::time::Instant;
 
+use super::agents::Agents;
 use super::input::{History, InputBuffer};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -17,6 +18,8 @@ pub enum Block {
     Tool { id: String, name: String, args: String, result: Option<(String, bool)>, collapsed: bool },
     Notice(String),
     Error(String),
+    /// Orchestrator notice: `None` = a worker was spawned, `Some(status)` = it ended.
+    Agent { status: Option<AgentStatus>, text: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +42,10 @@ pub enum Command {
     /// `/compact [instructions]` summarises older context now.
     Compact(Option<String>),
     Help,
+    /// `/orchestrate [on|off]` (no argument toggles).
+    Orchestrate(Option<bool>),
+    /// `/agents` toggles the panel; `/agents list` prints the workers.
+    Agents { list: bool },
     /// `/context` lists the loaded AGENTS.md / CLAUDE.md files.
     Context,
     Quit,
@@ -54,6 +61,8 @@ pub enum Action {
     Quit,
     Redraw,
     Permission(String, PermissionDecision),
+    /// Cancel one worker (`agent.cancel`).
+    CancelAgent(String),
 }
 
 #[derive(Default)]
@@ -80,6 +89,8 @@ pub struct ChatState {
     pub tick: u64,
     pub turn_started: Option<Instant>,
     pub context: crate::session::ContextLoader,
+    /// Orchestrator mode: workers, cost split, panel focus and transcript view.
+    pub agents: Agents,
 }
 
 pub const HELP_TEXT: &str = "\
@@ -90,10 +101,14 @@ Keys
   Up/Down          move between lines; at the first/last line recall history
   Esc              clear input     Ctrl-L  redraw      Ctrl-T  expand/collapse tool output
   PageUp/PageDown  scroll
+  Ctrl-G           focus the agents panel (orchestrator): Up/Down select, Enter opens the
+                   worker's live transcript (Esc back), x cancels it, Space folds, Esc/Tab leaves
   Ctrl-C           cancel the turn (again to quit)
   Ctrl-D           quit (when the input is empty)
 Commands
-  /help  /sessions  /resume <id>  /new  /provider  /model [id]  /context  /compact [focus]  /retry  /quit";
+  /help  /sessions  /resume <id>  /new  /provider  /model [id]  /context  /compact [focus]  /retry  /quit
+  /orchestrate [on|off]   delegate work to parallel worker agents on cheaper models
+  /agents [list]          show/hide the agents panel, or list the workers";
 
 pub fn parse_command(text: &str) -> Option<Command> {
     let t = text.trim();
@@ -107,6 +122,11 @@ pub fn parse_command(text: &str) -> Option<Command> {
         ("retry", _) => Command::Retry,
         ("model", id) => Command::Model(id.map(str::to_string)),
         ("context", _) => Command::Context,
+        ("orchestrate" | "orchestrator", None) => Command::Orchestrate(None),
+        ("orchestrate" | "orchestrator", Some("on" | "true" | "enable")) => Command::Orchestrate(Some(true)),
+        ("orchestrate" | "orchestrator", Some("off" | "false" | "disable")) => Command::Orchestrate(Some(false)),
+        ("agents", None) => Command::Agents { list: false },
+        ("agents", Some("list" | "ls")) => Command::Agents { list: true },
         ("compact", _) => {
             let focus = rest.trim_start_matches("compact").trim();
             Command::Compact((!focus.is_empty()).then(|| focus.to_string()))
@@ -142,6 +162,7 @@ impl ChatState {
         self.busy = false;
         self.pending = None;
         self.usage = TokenUsage::default();
+        self.agents.reset();
         self.completion = None;
         self.scroll.set(0);
         self.last_total.set(0);
@@ -149,6 +170,10 @@ impl ChatState {
     }
 
     pub fn apply_event(&mut self, env: EventEnvelope) {
+        // A worker's own events flow under its own session id: they only feed its transcript.
+        if self.agents.route_worker_event(&env.session_id, &env.event) {
+            return;
+        }
         if self.session_id.as_deref().is_some_and(|s| s != env.session_id) {
             return;
         }
@@ -224,11 +249,18 @@ impl ChatState {
                 self.turn_started = None;
                 self.cancel_requested = false;
             }
-            // Orchestrator events: rendered by the agents panel (added with the orchestrator UI).
-            Event::AgentStarted { .. }
-            | Event::AgentActivity { .. }
-            | Event::AgentFinished { .. }
-            | Event::CostUpdate { .. } => {}
+            Event::AgentStarted { agent_id, agent_session_id, role, model, task, .. } => {
+                let text = self.agents.started(&agent_id, &agent_session_id, role, &model, &task);
+                self.blocks.push(Block::Agent { status: None, text });
+            }
+            Event::AgentActivity { agent_id, kind, summary } => self.agents.activity(&agent_id, kind, &summary),
+            Event::AgentFinished { agent_id, status, summary, usage, cost_usd, elapsed_ms } => {
+                let text = self.agents.finished(&agent_id, status, &summary, usage, cost_usd, elapsed_ms);
+                self.blocks.push(Block::Agent { status: Some(status), text });
+            }
+            Event::CostUpdate { orchestrator_usd, workers_usd, saved_estimate_usd } => {
+                self.agents.cost_update(orchestrator_usd, workers_usd, saved_estimate_usd)
+            }
         }
     }
 
@@ -249,6 +281,100 @@ impl ChatState {
             self.history.stop_browsing();
             self.input.insert_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
         }
+    }
+
+    /// Ctrl-G: move the keyboard into / out of the agents panel.
+    fn toggle_focus(&mut self) -> Action {
+        if self.agents.focused {
+            self.agents.focused = false;
+        } else if self.agents.workers.is_empty() {
+            self.notice("no worker agents yet (/orchestrate on, then ask for something parallel)");
+        } else {
+            self.agents.focused = true;
+            self.agents.hidden = false;
+            self.agents.collapsed = false;
+            self.agents.clamp_selection();
+        }
+        Action::None
+    }
+
+    /// Keys while the panel is focused. `None` = not ours, handle as usual.
+    fn focus_key(&mut self, key: KeyEvent) -> Option<Action> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') if !ctrl => self.agents.select_prev(),
+            KeyCode::Down | KeyCode::Char('j') if !ctrl => self.agents.select_next(),
+            KeyCode::Esc | KeyCode::Tab => self.agents.focused = false,
+            KeyCode::Char(' ') => self.agents.collapsed = !self.agents.collapsed,
+            KeyCode::Enter => {
+                if let Some(w) = self.agents.selected_worker() {
+                    self.agents.view = Some(w.id.clone());
+                    self.agents.view_scroll.set(0);
+                    self.agents.focused = false;
+                }
+            }
+            KeyCode::Char('x') if !ctrl => return Some(self.cancel_agent(None)),
+            // Typing must not leak into the input behind the panel.
+            KeyCode::Char(_) if !ctrl => {}
+            _ => return None,
+        }
+        Some(Action::None)
+    }
+
+    fn cancel_agent(&mut self, id: Option<String>) -> Action {
+        let id = id.or_else(|| self.agents.selected_worker().map(|w| w.id.clone()));
+        let Some(id) = id else { return Action::None };
+        match self.agents.find_mut(&id) {
+            Some(w) if w.running() && !w.cancelling => {
+                w.cancelling = true;
+                w.last_activity = Some((pipishrimp_protocol::AgentActivityKind::Status, "cancelling…".into()));
+                Action::CancelAgent(id)
+            }
+            _ => Action::None,
+        }
+    }
+
+    /// Keys in the full-screen worker transcript (read-only).
+    fn view_key(&mut self, key: KeyEvent) -> Action {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let a = &mut self.agents;
+        let page = a.view_h.get().saturating_sub(1).max(1);
+        let max = a.view_total.get().saturating_sub(a.view_h.get());
+        let up = |a: &Agents, n: usize| a.view_scroll.set((a.view_scroll.get() + n).min(max));
+        let down = |a: &Agents, n: usize| a.view_scroll.set(a.view_scroll.get().saturating_sub(n));
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => a.view = None,
+            KeyCode::Char('g') if ctrl => a.view = None,
+            KeyCode::Up | KeyCode::Char('k') => up(a, 1),
+            KeyCode::Down | KeyCode::Char('j') => down(a, 1),
+            KeyCode::PageUp => up(a, page),
+            KeyCode::PageDown => down(a, page),
+            KeyCode::Home | KeyCode::Char('g') => up(a, usize::MAX / 2),
+            KeyCode::End | KeyCode::Char('G') => a.view_scroll.set(0),
+            KeyCode::Char('t') => {
+                if let Some(id) = a.view.clone() {
+                    if let Some(w) = a.find_mut(&id) {
+                        w.transcript.toggle_tools();
+                    }
+                }
+            }
+            KeyCode::Left | KeyCode::Right => {
+                let cur = a.view.as_deref().and_then(|id| a.workers.iter().position(|w| w.id == id));
+                if let Some(i) = cur {
+                    let n = a.workers.len();
+                    let j = if key.code == KeyCode::Left { (i + n - 1) % n } else { (i + 1) % n };
+                    a.view = Some(a.workers[j].id.clone());
+                    a.selected = j;
+                    a.view_scroll.set(0);
+                }
+            }
+            KeyCode::Char('x') => {
+                let id = a.view.clone();
+                return self.cancel_agent(id);
+            }
+            _ => {}
+        }
+        Action::None
     }
 
     fn page(&self) -> usize {
@@ -283,6 +409,17 @@ impl ChatState {
                 }
                 None => Action::None,
             };
+        }
+        if self.agents.view.is_some() {
+            return self.view_key(key);
+        }
+        if ctrl && key.code == KeyCode::Char('g') {
+            return self.toggle_focus();
+        }
+        if self.agents.focused {
+            if let Some(a) = self.focus_key(key) {
+                return a;
+            }
         }
         // Any edit leaves history browsing (Up/Down re-enter it).
         if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
@@ -670,5 +807,186 @@ mod tests {
         let mut s = st();
         s.apply_event(env(Event::Error { error: "network down".into() }));
         assert!(matches!(s.blocks.last(), Some(Block::Error(_))));
+    }
+
+    // ---- orchestrator mode
+
+    fn started(id: &str, sid: &str, role: pipishrimp_protocol::AgentRole) -> Event {
+        Event::AgentStarted {
+            agent_id: id.into(),
+            parent_session_id: "s1".into(),
+            agent_session_id: sid.into(),
+            role,
+            model: "claude-haiku-5-5".into(),
+            task: format!("task {id}"),
+        }
+    }
+
+    fn two_workers() -> ChatState {
+        use pipishrimp_protocol::AgentRole::*;
+        let mut s = st();
+        s.apply_event(env(started("a1", "w1", Explore)));
+        s.apply_event(env(started("a2", "w2", Code)));
+        s
+    }
+
+    #[test]
+    fn orchestrator_event_sequence_updates_workers_and_cost() {
+        use pipishrimp_protocol::{AgentActivityKind, AgentStatus};
+        let mut s = two_workers();
+        assert_eq!(s.agents.workers.len(), 2);
+        assert!(matches!(&s.blocks[0], Block::Agent { status: None, text } if text == "spawned explore agent a1: task a1"));
+        s.apply_event(env(Event::AgentActivity { agent_id: "a2".into(), kind: AgentActivityKind::Tool, summary: "edit_file x".into() }));
+        assert_eq!(s.agents.find("a2").unwrap().last_activity.as_ref().unwrap().1, "edit_file x");
+        s.apply_event(env(Event::CostUpdate { orchestrator_usd: 0.4, workers_usd: 0.1, saved_estimate_usd: Some(0.2) }));
+        assert_eq!(s.agents.cost.unwrap().workers_usd, 0.1);
+        s.apply_event(env(Event::AgentFinished {
+            agent_id: "a1".into(),
+            status: AgentStatus::Failed,
+            summary: "boom".into(),
+            usage: None,
+            cost_usd: None,
+            elapsed_ms: 1500,
+        }));
+        assert_eq!(s.agents.running_count(), 1);
+        assert!(matches!(s.blocks.last(), Some(Block::Agent { status: Some(AgentStatus::Failed), text }) if text == "a1 failed (1.5s): boom"));
+        // spawn order is kept
+        assert_eq!(s.agents.workers.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), ["a1", "a2"]);
+        // a new session clears the workers but keeps the on/off setting
+        s.agents.cfg.enabled = true;
+        s.reset_session("s2".into());
+        assert!(s.agents.workers.is_empty() && s.agents.cost.is_none() && s.agents.enabled());
+    }
+
+    #[test]
+    fn worker_session_events_go_to_the_worker_only() {
+        let mut s = two_workers();
+        let before = s.blocks.len();
+        let wenv = |sid: &str, e| EventEnvelope { session_id: sid.into(), turn_id: Some("tw".into()), seq: 1, event: e };
+        s.apply_event(wenv("w1", Event::TextDelta { content: "hi".into() }));
+        s.apply_event(wenv("w2", Event::TurnComplete { token_usage: Some(TokenUsage { input_tokens: 99, output_tokens: 9, model: None }) }));
+        assert_eq!(s.blocks.len(), before);
+        assert_eq!(s.usage.input_tokens, 0, "worker usage must not count as the orchestrator's");
+        assert_eq!(s.turn_id, Some("t1".into()));
+        assert_eq!(s.agents.find("a1").unwrap().transcript.blocks, vec![Block::Assistant("hi".into())]);
+    }
+
+    #[test]
+    fn ctrl_g_focus_select_open_close() {
+        let mut s = two_workers();
+        s.on_key(ctrl('g'));
+        assert!(s.agents.focused);
+        // typing is swallowed while the panel has focus
+        s.on_key(key(KeyCode::Char('z')));
+        assert!(s.input.is_empty());
+        s.on_key(key(KeyCode::Down));
+        assert_eq!(s.agents.selected, 1);
+        s.on_key(key(KeyCode::Down));
+        assert_eq!(s.agents.selected, 1, "clamped");
+        s.on_key(key(KeyCode::Up));
+        s.on_key(key(KeyCode::Up));
+        assert_eq!(s.agents.selected, 0);
+        s.on_key(key(KeyCode::Down));
+        assert_eq!(s.on_key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(s.agents.view.as_deref(), Some("a2"));
+        assert!(!s.agents.focused);
+        // read-only overlay: typing goes nowhere, Esc returns
+        s.on_key(key(KeyCode::Char('h')));
+        assert!(s.input.is_empty());
+        s.on_key(key(KeyCode::Esc));
+        assert!(s.agents.view.is_none());
+        // Esc / Tab leave the focus
+        s.on_key(ctrl('g'));
+        s.on_key(key(KeyCode::Esc));
+        assert!(!s.agents.focused);
+        s.on_key(ctrl('g'));
+        s.on_key(key(KeyCode::Tab));
+        assert!(!s.agents.focused);
+        s.on_key(ctrl('g'));
+        s.on_key(ctrl('g'));
+        assert!(!s.agents.focused);
+        // normal typing works again
+        s.on_key(key(KeyCode::Char('z')));
+        assert_eq!(s.input.text(), "z");
+    }
+
+    #[test]
+    fn ctrl_g_without_workers_only_explains() {
+        let mut s = st();
+        assert_eq!(s.on_key(ctrl('g')), Action::None);
+        assert!(!s.agents.focused);
+        assert!(matches!(s.blocks.last(), Some(Block::Notice(n)) if n.contains("no worker agents")));
+    }
+
+    #[test]
+    fn x_cancels_the_selected_running_worker_once() {
+        use pipishrimp_protocol::AgentStatus;
+        let mut s = two_workers();
+        s.on_key(ctrl('g'));
+        s.on_key(key(KeyCode::Down));
+        assert_eq!(s.on_key(key(KeyCode::Char('x'))), Action::CancelAgent("a2".into()));
+        assert!(s.agents.find("a2").unwrap().cancelling);
+        assert_eq!(s.on_key(key(KeyCode::Char('x'))), Action::None, "already cancelling");
+        // finished workers cannot be cancelled
+        s.apply_event(env(Event::AgentFinished {
+            agent_id: "a1".into(),
+            status: AgentStatus::Done,
+            summary: String::new(),
+            usage: None,
+            cost_usd: None,
+            elapsed_ms: 1,
+        }));
+        s.on_key(key(KeyCode::Up));
+        assert_eq!(s.on_key(key(KeyCode::Char('x'))), Action::None);
+        // from inside the transcript view too
+        let mut s = two_workers();
+        s.agents.view = Some("a1".into());
+        assert_eq!(s.on_key(key(KeyCode::Char('x'))), Action::CancelAgent("a1".into()));
+    }
+
+    #[test]
+    fn transcript_view_scroll_and_switch_keys() {
+        let mut s = two_workers();
+        s.agents.view = Some("a1".into());
+        s.agents.view_total.set(100);
+        s.agents.view_h.set(10);
+        s.on_key(key(KeyCode::PageUp));
+        assert_eq!(s.agents.view_scroll.get(), 9);
+        s.on_key(key(KeyCode::Home));
+        assert_eq!(s.agents.view_scroll.get(), 90);
+        s.on_key(key(KeyCode::End));
+        assert_eq!(s.agents.view_scroll.get(), 0);
+        s.on_key(key(KeyCode::Right));
+        assert_eq!(s.agents.view.as_deref(), Some("a2"));
+        s.on_key(key(KeyCode::Right));
+        assert_eq!(s.agents.view.as_deref(), Some("a1"));
+        // Ctrl-C still works from the overlay
+        assert_eq!(s.on_key(ctrl('c')), Action::Quit);
+    }
+
+    #[test]
+    fn orchestrator_commands_parse() {
+        assert_eq!(parse_command("/orchestrate"), Some(Command::Orchestrate(None)));
+        assert_eq!(parse_command("/orchestrate on"), Some(Command::Orchestrate(Some(true))));
+        assert_eq!(parse_command("/orchestrate off"), Some(Command::Orchestrate(Some(false))));
+        assert!(matches!(parse_command("/orchestrate maybe"), Some(Command::Unknown(_))));
+        assert_eq!(parse_command("/agents"), Some(Command::Agents { list: false }));
+        assert_eq!(parse_command("/agents list"), Some(Command::Agents { list: true }));
+        assert!(HELP_TEXT.contains("/orchestrate") && HELP_TEXT.contains("/agents") && HELP_TEXT.contains("Ctrl-G"));
+    }
+
+    #[test]
+    fn space_folds_the_panel_and_a_new_spawn_unhides_it() {
+        let mut s = two_workers();
+        s.on_key(ctrl('g'));
+        s.on_key(key(KeyCode::Char(' ')));
+        assert!(s.agents.collapsed);
+        s.on_key(key(KeyCode::Esc));
+        s.agents.hidden = true;
+        s.apply_event(env(started("a3", "w3", pipishrimp_protocol::AgentRole::Review)));
+        assert!(!s.agents.hidden);
+        // Ctrl-G on a folded panel expands it
+        s.on_key(ctrl('g'));
+        assert!(!s.agents.collapsed && s.agents.focused);
     }
 }

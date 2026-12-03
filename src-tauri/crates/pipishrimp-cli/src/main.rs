@@ -23,6 +23,10 @@ Examples:
   pipishrimp config show             show provider, model, base URL and whether a key is stored
   pipishrimp models                  list available models (newest first)
   pipishrimp config set model <id>   switch model (e.g. after one is retired)
+  pipishrimp run \"audit the repo\" --orchestrate --worker-model <cheap-model>
+                                     delegate to parallel worker agents on a cheaper model
+  pipishrimp config set orchestrator on     persist orchestrator mode (also /orchestrate in the chat)
+  pipishrimp config set worker-model explore <id>   worker model per role (or `default`)
   pipishrimp context                 list the AGENTS.md / CLAUDE.md files the agent would load here
   pipishrimp doctor                  check config, keychain, provider reachability and storage
   pipishrimp logout --provider groq  forget a saved key
@@ -75,8 +79,21 @@ enum ConfigCmd {
     },
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum OnOff {
+    On,
+    Off,
+}
+
 #[derive(Subcommand)]
 enum SetCmd {
+    /// Turn orchestrator mode (parallel worker agents on cheaper models) on or off
+    Orchestrator {
+        #[arg(value_enum)]
+        state: OnOff,
+    },
+    /// Model for worker agents: `<explore|code|review|general|default> <model>` (`none` clears it)
+    WorkerModel { role: String, model: String },
     /// Set the model id (checked against the provider's live list; warns, never blocks)
     Model { id: String },
     /// Set the provider id (resets the saved model and base URL)
@@ -109,6 +126,13 @@ enum Command {
         /// Also show status updates, tool results and engine diagnostics on stderr
         #[arg(short, long)]
         verbose: bool,
+        /// Orchestrator mode: the model delegates to parallel worker agents (also on when
+        /// `config set orchestrator on` was run)
+        #[arg(long)]
+        orchestrate: bool,
+        /// Model for the worker agents of this run (needs --orchestrate)
+        #[arg(long, value_name = "MODEL", requires = "orchestrate")]
+        worker_model: Option<String>,
     },
     /// Choose a provider and store its API key
     Login {
@@ -142,6 +166,9 @@ enum Command {
     Context,
     /// Serve the core protocol over stdio for GUI clients
     Serve,
+    /// Hidden: the chat UI against a scripted fake orchestrator core (no model, no network)
+    #[command(name = "__demo-orchestrator", hide = true)]
+    DemoOrchestrator,
 }
 
 fn main() -> ExitCode {
@@ -150,6 +177,9 @@ fn main() -> ExitCode {
     // and pollute `run` output. Set this before the runtime spawns any threads.
     let verbose = std::env::var("PIPISHRIMP_VERBOSE").map(|v| v == "1").unwrap_or(false)
         || matches!(cli.command, Some(Command::Run { verbose: true, .. }));
+    if matches!(cli.command, Some(Command::DemoOrchestrator)) {
+        pipishrimp_cli::demo::prepare_env();
+    }
     if verbose {
         std::env::set_var("PIPISHRIMP_VERBOSE", "1");
     } else {
@@ -189,6 +219,12 @@ async fn real_main(cli: Cli) -> i32 {
             let Some(p) = config::config_path() else { return no_config_dir() };
             let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
             match field {
+                SetCmd::Orchestrator { state } => {
+                    let store = secrets::default_store();
+                    let on = matches!(state, OnOff::On);
+                    cmds::config_set_orchestrator(&p, &|k| std::env::var(k).ok(), store.as_ref(), on, &mut out, &mut err).await
+                }
+                SetCmd::WorkerModel { role, model } => cmds::config_set_worker_model(&p, &role, &model, &mut out, &mut err),
                 SetCmd::Provider { id } => cmds::config_set_provider(&p, &id, &mut out, &mut err),
                 SetCmd::Model { id } => {
                     let store = secrets::default_store();
@@ -241,7 +277,10 @@ async fn real_main(cli: Cli) -> i32 {
             })
             .await
         }
-        Some(Command::Run { prompt, json, accept, permission_mode, provider, model, base_url, quiet, verbose }) => {
+        Some(Command::DemoOrchestrator) => report(pipishrimp_cli::demo::run_demo()).await,
+        Some(Command::Run {
+            prompt, json, accept, permission_mode, provider, model, base_url, quiet, verbose, orchestrate, worker_model,
+        }) => {
             if prompt.trim().is_empty() {
                 eprintln!("error: prompt must not be empty");
                 EXIT_USAGE
@@ -252,8 +291,8 @@ async fn real_main(cli: Cli) -> i32 {
                     accept,
                     permission_mode.into(),
                     Overrides { provider, model, base_url },
-                    quiet,
-                    verbose,
+                    (quiet, verbose),
+                    (orchestrate, worker_model),
                 )
                 .await
             }
@@ -295,8 +334,8 @@ async fn run(
     accept: Vec<String>,
     permission_mode: PermissionMode,
     ov: Overrides,
-    quiet: bool,
-    verbose: bool,
+    (quiet, verbose): (bool, bool),
+    (orchestrate, worker_model): (bool, Option<String>),
 ) -> i32 {
     let store = secrets::default_store();
     let cfg = config::load().ok().flatten();
@@ -329,6 +368,11 @@ async fn run(
         quiet,
         verbose,
         context: pipishrimp_cli::session::ContextLoader::from_process(),
+        orchestrator: pipishrimp_cli::orchestrator::run_config(
+            cfg.as_ref().and_then(|c| c.orchestrator.as_ref()),
+            orchestrate,
+            worker_model.as_deref(),
+        ),
         ..RunOptions::new(prompt, permission_mode)
     };
     run_headless(client, events, opts, &mut std::io::stdout(), &mut std::io::stderr()).await

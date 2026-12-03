@@ -226,6 +226,7 @@ impl OnboardState {
                 provider: Some(provider.id.into()),
                 base_url: (self.base_url != default_url).then(|| self.base_url.clone()),
                 model: Some(self.model.clone()),
+                orchestrator: None,
             },
             api_key: self.api_key.clone(),
             provider,

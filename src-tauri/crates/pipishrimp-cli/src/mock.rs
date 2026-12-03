@@ -14,6 +14,11 @@ pub type Received = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
 /// Spawns a mock core. Events in `script` are streamed after `turn.send`;
 /// a `PermissionRequest` pauses the stream until `permission.respond`.
 pub fn spawn(script: Vec<Event>) -> (DuplexTransport, Received) {
+    spawn_sessions(script.into_iter().map(|e| (None, e)).collect())
+}
+
+/// Like [`spawn`], but an event may carry its own session id (a worker's events).
+pub fn spawn_sessions(script: Vec<(Option<String>, Event)>) -> (DuplexTransport, Received) {
     let (client_end, server_end) = DuplexTransport::pair();
     let received: Received = Arc::default();
     let rec = received.clone();
@@ -36,6 +41,8 @@ pub fn spawn(script: Vec<Event>) -> (DuplexTransport, Received) {
                     {"sessionId":"s1","title":"First"},{"sessionId":"s2"}]}),
                 "turn.send" => json!({"turnId":"t1"}),
                 "turn.cancel" | "config.set" => json!({}),
+                "agent.list" => json!({"agents": []}),
+                "agent.cancel" => json!({"cancelled": true}),
                 "permission.respond" => {
                     perm.notify_one();
                     json!({})
@@ -52,10 +59,10 @@ pub fn spawn(script: Vec<Event>) -> (DuplexTransport, Received) {
                 let (w, perm, script) = (w.clone(), perm.clone(), script.clone());
                 let sid = params["sessionId"].as_str().unwrap_or("s1").to_string();
                 tokio::spawn(async move {
-                    for (i, ev) in script.into_iter().enumerate() {
+                    for (i, (own_sid, ev)) in script.into_iter().enumerate() {
                         let pause = matches!(ev, Event::PermissionRequest { .. });
                         let env = EventEnvelope {
-                            session_id: sid.clone(),
+                            session_id: own_sid.unwrap_or_else(|| sid.clone()),
                             turn_id: Some("t1".into()),
                             seq: i as u64 + 1,
                             event: ev,
@@ -120,5 +127,33 @@ mod tests {
         drop(server);
         assert!(client.call("x", json!({})).await.is_err());
         assert!(events.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn agent_helpers_roundtrip() {
+        let (t, rec) = spawn(vec![]);
+        let (client, _events) = Client::connect(Box::new(t));
+        assert!(client.agent_list("s1").await.unwrap().is_empty());
+        assert!(client.agent_cancel("a1").await.unwrap());
+        let cfg = pipishrimp_protocol::OrchestratorConfig { enabled: true, ..Default::default() };
+        client.config_set_orchestrator(&cfg).await.unwrap();
+        let got = rec.lock().unwrap().clone();
+        assert!(got.contains(&("agent.list".to_string(), json!({"sessionId":"s1"}))));
+        assert!(got.contains(&("agent.cancel".to_string(), json!({"agentId":"a1"}))));
+        let set = got.iter().find(|(m, _)| m == "config.set").unwrap();
+        assert_eq!(set.1["key"], "orchestrator");
+        assert_eq!(set.1["value"]["enabled"], true);
+        assert_eq!(set.1["value"]["maxConcurrent"], 4);
+    }
+
+    #[test]
+    fn turn_override_is_set_only_when_asked() {
+        let p = crate::client::turn_params("s", "t", None, vec![]);
+        assert!(crate::client::with_orchestrator(p.clone(), None).overrides.orchestrator.is_none());
+        let cfg = pipishrimp_protocol::OrchestratorConfig { enabled: true, ..Default::default() };
+        let q = crate::client::with_orchestrator(p, Some(cfg.clone()));
+        assert_eq!(q.overrides.orchestrator, Some(cfg));
+        let v = serde_json::to_value(&q).unwrap();
+        assert_eq!(v["orchestrator"]["enabled"], true);
     }
 }

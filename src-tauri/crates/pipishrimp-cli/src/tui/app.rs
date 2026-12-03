@@ -14,7 +14,8 @@ use super::input::{self, History};
 use super::render;
 use super::term;
 use super::state::{Action, ChatState, Command};
-use crate::client::{turn_params, Client, EventRx};
+use crate::client::ClientError;
+use crate::client::{turn_params, with_orchestrator, Client, EventRx};
 use crate::launcher::CoreLauncher;
 use crate::onboarding::resolve::{resolve, Overrides, ResolveError};
 use crate::onboarding::secrets::SecretStore;
@@ -60,6 +61,7 @@ fn try_resolve(store: &dyn SecretStore) -> Result<crate::onboarding::resolve::Re
 
 async fn run(launcher: &dyn CoreLauncher, store: Arc<dyn SecretStore>, login_only: bool) -> anyhow::Result<()> {
     let mut chat = ChatState::default();
+    chat.agents.cfg = config::load_orchestrator();
     if !login_only {
         chat.context = session::ContextLoader::from_process();
         // Repo-supplied context is untrusted: show what was loaded.
@@ -235,6 +237,16 @@ async fn connect(
         let sid = session::start(c, ClientKind::Tui, vec!["permission.prompt".into()], resolved).await?;
         chat.model = resolved.map(|r| r.model.clone());
         chat.reset_session(sid);
+        // A saved `[orchestrator] enabled = true` applies to every new session.
+        if chat.agents.enabled() {
+            match c.config_set_orchestrator(&chat.agents.cfg).await {
+                Ok(()) => {}
+                Err(ClientError::Rpc(e)) if e.code == pipishrimp_protocol::error_code::METHOD_NOT_FOUND => {
+                    chat.notice("this core does not support orchestrator mode");
+                }
+                Err(e) => chat.notice(format!("could not enable orchestrator mode: {e}")),
+            }
+        }
         Ok(())
     }
     .await;
@@ -266,6 +278,13 @@ async fn handle_action(
                 });
             }
         }
+        Action::CancelAgent(id) => {
+            if let Some(c) = client.clone() {
+                tokio::spawn(async move {
+                    let _ = c.agent_cancel(&id).await;
+                });
+            }
+        }
         Action::Permission(id, d) => {
             if let Some(c) = client.clone() {
                 tokio::spawn(async move {
@@ -285,6 +304,7 @@ async fn handle_action(
                 let mut params = turn_params(&sid, &text, Some(PermissionMode::AllowAll), vec![]);
                 params.model = chat.model.clone();
                 params.overrides.system_prompt = chat.context.system_prompt();
+                let params = with_orchestrator(params, chat.agents.enabled().then(|| chat.agents.cfg.clone()));
                 if let Err(e) = c.turn_send(params).await {
                     chat.busy = false;
                     chat.blocks.push(super::state::Block::Error(e.to_string()));
@@ -298,6 +318,31 @@ async fn handle_action(
                 chat.context.refresh();
                 let t = chat.context.describe();
                 chat.notice(t);
+            }
+            Command::Orchestrate(arg) => orchestrate(arg, chat, client.as_ref(), store).await,
+            Command::Agents { list } => {
+                if let (Some(c), Some(sid)) = (client.as_ref(), chat.session_id.clone()) {
+                    if let Ok(l) = c.agent_list(&sid).await {
+                        chat.agents.sync(&l);
+                    }
+                }
+                if chat.agents.workers.is_empty() {
+                    chat.notice(if chat.agents.enabled() {
+                        "no worker agents yet; ask for something that can run in parallel"
+                    } else {
+                        "no worker agents in this session (turn orchestrator mode on with /orchestrate on)"
+                    });
+                } else if list {
+                    let t = chat.agents.describe();
+                    chat.notice(t);
+                } else {
+                    chat.agents.hidden = !chat.agents.hidden;
+                    chat.agents.collapsed = false;
+                    if chat.agents.hidden {
+                        chat.agents.focused = false;
+                        chat.notice("agents panel hidden (/agents shows it again)");
+                    }
+                }
             }
             Command::Provider => *mode = Mode::Onboard(Box::new(OnboardState::from_process_env())),
             Command::Retry => {
@@ -384,4 +429,47 @@ async fn handle_action(
     }
     let _ = store;
     false
+}
+
+/// `/orchestrate [on|off]`: switch the mode for this and future sessions.
+async fn orchestrate(arg: Option<bool>, chat: &mut ChatState, client: Option<&Client>, store: &dyn SecretStore) {
+    let on = arg.unwrap_or(!chat.agents.enabled());
+    // Keep whatever else the user saved under [orchestrator].
+    let mut settings = config::load().ok().flatten().and_then(|c| c.orchestrator).unwrap_or_default();
+    settings.enabled = on;
+    let mut suggested = None;
+    if on && settings.default_worker_model.is_none() {
+        if let Ok(r) = try_resolve(store) {
+            if r.provider.id == "anthropic" {
+                let fetch = validate::fetch_models(r.provider.style, &r.base_url, &r.api_key);
+                if let Ok(Ok(list)) = tokio::time::timeout(Duration::from_secs(4), fetch).await {
+                    suggested = crate::orchestrator::apply_suggestion(&mut settings, r.provider.id, &list);
+                }
+            }
+        }
+    }
+    chat.agents.cfg = settings.to_protocol();
+    if let Some(c) = client {
+        match c.config_set_orchestrator(&chat.agents.cfg).await {
+            Ok(()) => {}
+            Err(ClientError::Rpc(e)) if e.code == pipishrimp_protocol::error_code::METHOD_NOT_FOUND => {
+                chat.notice("this core does not support orchestrator mode yet");
+            }
+            Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
+        }
+    }
+    let saved = config::save_orchestrator(settings.clone());
+    let workers = match (&suggested, &settings.default_worker_model) {
+        (Some(m), _) => format!("workers on {m} (suggested, the cheapest-looking model your key lists)"),
+        (None, Some(m)) => format!("workers on {m}"),
+        (None, None) => "workers use the same model (set one with `config set worker-model default <id>`)".into(),
+    };
+    chat.notice(if on {
+        format!(
+            "orchestrator mode on: the model delegates work to parallel agents; {workers}{}",
+            if saved { "" } else { " (this session only)" }
+        )
+    } else {
+        format!("orchestrator mode off{}", if saved { "" } else { " (this session only)" })
+    });
 }
