@@ -3,6 +3,7 @@ import type { ResolvedAgentConfig } from '@/services/agentConfig';
 import { useChatStore, useSettingsStore } from '@/store';
 import { getSessionHandle } from './runtime/SessionRuntime';
 import type { RunChatTurnOptions } from './runtime/queryLoop';
+import { shouldUseCliCore, runChatTurnViaCliCore } from '@/services/core/cliCoreSeam';
 
 export { buildExhaustedMalformedToolCallError } from './runtime/queryLoop';
 export type { RunChatTurnOptions } from './runtime/queryLoop';
@@ -27,6 +28,9 @@ export function runChatTurn(
   options?: RunChatTurnOptions,
   pipiOutputDir?: string,
 ): AsyncGenerator<EngineEvent, void, unknown> {
+  if (shouldUseCliCore()) {
+    return runChatTurnViaCliCore({ sessionId, messages: initialMessages, projectRoot, options });
+  }
   const settings = useSettingsStore.getState().agentSettings;
   const resolvedPipiOutputDir = pipiOutputDir
     ?? useChatStore.getState().sessions.find((session) => session.id === sessionId)?.pipiOutputDir;

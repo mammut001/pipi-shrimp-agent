@@ -1,0 +1,131 @@
+/**
+ * Feature flag + app wiring for routing desktop chat turns through the CLI core.
+ *
+ * Flag `useCliCore` (default OFF). Resolution order:
+ *   1. env `VITE_USE_CLI_CORE` / `PIPISHRIMP_USE_CLI_CORE` ('1'|'true' on, '0'|'false' off) when `process.env` exists
+ *   2. localStorage key `pipishrimp.useCliCore` ('1'/'0') - runtime override for the Tauri webview
+ *   3. settings store `agentSettings.useCliCore`
+ *
+ * Seam (src/core/QueryEngine.ts, runChatTurn, first statement):
+ *   if (shouldUseCliCore()) {
+ *     return runChatTurnViaCliCore({ sessionId, messages: initialMessages, projectRoot, options });
+ *   }
+ */
+import type { EngineEvent } from '../../core/types';
+import { useSettingsStore } from '../../store/settingsStore';
+import { useUIStore } from '../../store/uiStore';
+import { CoreClient } from './CoreClient';
+import {
+  cancelCoreChatTurn,
+  runCoreChatTurn,
+  type CoreChatDeps,
+} from './coreChatRuntime';
+import type { CorePermissionRequest } from './coreEventAdapter';
+import type { PermissionDecision, PermissionMode, ProviderConfig } from './protocol';
+
+export const CLI_CORE_LOCAL_STORAGE_KEY = 'pipishrimp.useCliCore';
+
+function parseFlag(v: string | null | undefined): boolean | undefined {
+  if (v == null) return undefined;
+  const s = v.trim().toLowerCase();
+  if (s === '1' || s === 'true' || s === 'on') return true;
+  if (s === '0' || s === 'false' || s === 'off') return false;
+  return undefined;
+}
+
+export function shouldUseCliCore(): boolean {
+  if (typeof process !== 'undefined' && process.env) {
+    const fromEnv =
+      parseFlag(process.env.VITE_USE_CLI_CORE) ?? parseFlag(process.env.PIPISHRIMP_USE_CLI_CORE);
+    if (fromEnv !== undefined) return fromEnv;
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const fromLs = parseFlag(localStorage.getItem(CLI_CORE_LOCAL_STORAGE_KEY));
+      if (fromLs !== undefined) return fromLs;
+    }
+  } catch {
+    // storage unavailable
+  }
+  return useSettingsStore.getState().agentSettings?.useCliCore === true;
+}
+
+let sharedClient: CoreClient | null = null;
+
+export async function getSharedCoreClient(): Promise<CoreClient> {
+  if (!sharedClient) {
+    const { TauriCoreTransport } = await import('./tauriTransport');
+    sharedClient = new CoreClient(new TauriCoreTransport(), { client: 'desktop' });
+  }
+  return sharedClient;
+}
+
+/** Active provider from the settings store (key stays in memory, never logged). */
+export function readActiveProviderConfig(): ProviderConfig | null {
+  const cfg = useSettingsStore.getState().getActiveConfig();
+  if (!cfg) return null;
+  const style = cfg.apiFormat || (cfg.provider.startsWith('anthropic') ? 'anthropic' : 'openai');
+  return {
+    id: cfg.provider,
+    style,
+    ...(cfg.baseUrl ? { baseUrl: cfg.baseUrl } : {}),
+    ...(cfg.model ? { model: cfg.model } : {}),
+    ...(cfg.apiKey ? { apiKey: cfg.apiKey } : {}),
+  };
+}
+
+async function requestPermissionViaModal(req: CorePermissionRequest): Promise<PermissionDecision> {
+  let commandPreview: string | null = null;
+  try {
+    const parsed = JSON.parse(req.tool.arguments) as Record<string, unknown>;
+    if (typeof parsed.command === 'string') commandPreview = parsed.command;
+  } catch {
+    // arguments not JSON
+  }
+  const approved = await useUIStore.getState().waitForPermission({
+    id: req.requestId,
+    name: req.tool.name,
+    arguments: req.tool.arguments,
+    description: `Approve execution for ${req.tool.name}? (risk: ${req.risk})`,
+    source: 'assistant_tool_call',
+    commandPreview,
+    riskReason: `risk: ${req.risk}`,
+    sessionId: req.sessionId,
+  });
+  return approved ? 'allow_once' : 'deny';
+}
+
+export interface ChatTurnViaCoreArgs {
+  sessionId: string;
+  messages: Array<{ role: string; content: unknown }>;
+  projectRoot?: string;
+  options?: { signal?: AbortSignal; allowedTools?: string[] };
+}
+
+export async function* runChatTurnViaCliCore(
+  args: ChatTurnViaCoreArgs,
+): AsyncGenerator<EngineEvent, void, unknown> {
+  const client = await getSharedCoreClient();
+  const deps: CoreChatDeps = {
+    client,
+    getProvider: readActiveProviderConfig,
+    requestPermission: requestPermissionViaModal,
+  };
+  // Plan/ask mode passes an allowedTools allowlist: restrict to read-only tools.
+  const permissionMode: PermissionMode | undefined = args.options?.allowedTools?.length
+    ? 'allow-read-only'
+    : undefined;
+  yield* runCoreChatTurn(deps, {
+    sessionId: args.sessionId,
+    messages: args.messages,
+    projectRoot: args.projectRoot,
+    signal: args.options?.signal,
+    permissionMode,
+  });
+}
+
+/** For stop-generation paths that want to cancel the core turn directly. */
+export async function cancelChatTurnViaCliCore(sessionId: string): Promise<void> {
+  if (!sharedClient) return;
+  await cancelCoreChatTurn(sharedClient, sessionId);
+}

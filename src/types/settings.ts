@@ -65,6 +65,8 @@ export interface BudgetSettings {
 /** Agent behavior settings */
 export interface AgentSettings {
   maxToolRounds: number;  // Maximum tool loop rounds (default: 17)
+  /** Route desktop chat turns through the pipishrimp CLI core (default off). */
+  useCliCore?: boolean;
 }
 
 export type WindowsShellProfile = 'auto' | 'powershell' | 'wsl';

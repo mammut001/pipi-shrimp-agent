@@ -1,0 +1,218 @@
+/**
+ * Hand-written TS mirror of the `pipishrimp-protocol` Rust crate
+ * (docs/design/core-protocol.md). All wire fields are camelCase.
+ * Drift is caught by __tests__/protocolGolden.test.ts.
+ */
+
+export const PROTOCOL_VERSION = 1;
+
+export type ClientKind = 'tui' | 'headless' | 'desktop';
+export type PermissionMode = 'ask' | 'deny' | 'allow-read-only' | 'allow-all';
+export type PermissionDecision = 'allow_once' | 'allow_session' | 'deny';
+export type RiskLevel = 'low' | 'medium' | 'high';
+export type CompletionState = 'running' | 'stalled' | 'verifying' | 'accepted' | 'rejected';
+export type ToolsCancelReason = 'user_cancel' | 'ownership_lost' | 'aborted';
+export type RunState = 'accepted' | 'rejected' | 'complete' | 'error';
+
+export const ERROR_CODES = {
+  PARSE_ERROR: -32700,
+  INVALID_REQUEST: -32600,
+  METHOD_NOT_FOUND: -32601,
+  INVALID_PARAMS: -32602,
+  INTERNAL_ERROR: -32603,
+  SESSION_BUSY: -32001,
+  PERMISSION_DENIED: -32002,
+} as const;
+
+export interface RpcErrorBody {
+  code: number;
+  message: string;
+  data?: unknown;
+}
+
+export interface SessionSummary {
+  sessionId: string;
+  title: string | null;
+  createdAt: number;
+  updatedAt: number;
+  projectFolder: string | null;
+  model: string | null;
+}
+
+export interface ProviderConfig {
+  id: string;
+  style: string;
+  baseUrl?: string;
+  model?: string;
+  apiKey?: string;
+}
+
+export interface ToolCallInfo {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+export interface TokenUsageWire {
+  inputTokens: number;
+  outputTokens: number;
+  model?: string | null;
+}
+
+// ---- Requests / results ----
+
+export interface InitializeParams {
+  protocolVersion: number;
+  client: ClientKind;
+  capabilities?: string[];
+}
+export interface InitializeResult {
+  protocolVersion: number;
+  coreVersion: string;
+  tools: string[];
+}
+
+export interface SessionCreateParams {
+  title?: string;
+  projectFolder?: string;
+  model?: string;
+}
+export interface SessionCreateResult {
+  sessionId: string;
+  session: SessionSummary;
+}
+export interface SessionResumeParams {
+  sessionId: string;
+}
+export interface SessionResumeResult {
+  sessionId: string;
+  session: SessionSummary;
+  messageCount: number;
+  lastSeq: number;
+}
+export interface SessionListResult {
+  sessions: SessionSummary[];
+}
+
+export interface TurnSendParams {
+  sessionId: string;
+  text: string;
+  model?: string;
+  executionMode?: string;
+  permissionMode?: PermissionMode;
+  acceptCommands?: string[];
+}
+export interface TurnSendResult {
+  turnId: string;
+}
+export interface TurnCancelParams {
+  sessionId: string;
+  turnId?: string;
+}
+export interface TurnCancelResult {
+  cancelled: boolean;
+}
+
+export interface PermissionRespondParams {
+  requestId: string;
+  decision: PermissionDecision;
+}
+
+export interface ConfigSetParams {
+  key: string;
+  value: unknown;
+}
+export interface ConfigGetResult {
+  key: string;
+  value: unknown;
+}
+
+export interface RunStartParams {
+  text: string;
+  title?: string;
+  projectFolder?: string;
+  model?: string;
+  executionMode?: string;
+  permissionMode?: PermissionMode;
+  acceptCommands?: string[];
+  maxRepairTurns?: number;
+}
+export interface RunStartResult {
+  sessionId: string;
+  turnId: string;
+  state: RunState;
+  detail: string | null;
+}
+
+export interface EventsReplayParams {
+  sessionId: string;
+  afterSeq?: number;
+}
+export interface EventsReplayResult {
+  events: CoreEvent[];
+  truncated: boolean;
+}
+
+export interface MethodMap {
+  initialize: [InitializeParams, InitializeResult];
+  'session.create': [SessionCreateParams | undefined, SessionCreateResult];
+  'session.resume': [SessionResumeParams, SessionResumeResult];
+  'session.list': [Record<string, never> | undefined, SessionListResult];
+  'turn.send': [TurnSendParams, TurnSendResult];
+  'turn.cancel': [TurnCancelParams, TurnCancelResult];
+  'permission.respond': [PermissionRespondParams, Record<string, never>];
+  'config.set': [ConfigSetParams, { key: string }];
+  'config.get': [{ key: string }, ConfigGetResult];
+  'run.start': [RunStartParams, RunStartResult];
+  'events.replay': [EventsReplayParams, EventsReplayResult];
+}
+export type CoreMethod = keyof MethodMap;
+
+// ---- Events ----
+
+export interface EventBase {
+  sessionId: string;
+  turnId: string | null;
+  seq: number;
+}
+
+export type CoreEventBody =
+  | { type: 'text_delta'; content: string }
+  | { type: 'reasoning_delta'; content: string }
+  | { type: 'tool_call'; tool: ToolCallInfo }
+  | { type: 'tool_result'; id: string; content: string; isError: boolean }
+  | {
+      type: 'tools_cancelled';
+      tools: Array<{ id: string; name: string }>;
+      reason: ToolsCancelReason;
+    }
+  | { type: 'status_update'; message: string }
+  | {
+      type: 'permission_request';
+      requestId: string;
+      tool: ToolCallInfo;
+      risk: RiskLevel;
+      suggestedScope?: string | null;
+    }
+  | { type: 'completion_update'; state: CompletionState; detail?: string | null }
+  | { type: 'turn_complete'; tokenUsage?: TokenUsageWire | null }
+  | { type: 'error'; error: string };
+
+export type CoreEvent = EventBase & CoreEventBody;
+export type CoreEventType = CoreEventBody['type'];
+
+/** Synthetic notification from the bridge when the live stream overflowed. */
+export interface EventsLagged {
+  type: 'events_lagged';
+  skipped?: number;
+}
+export type CoreWireEvent = CoreEvent | EventsLagged;
+
+export interface CoreExitInfo {
+  code: number | null;
+  reason?: string;
+}
+
+export function isTerminalEvent(e: { type: string }): boolean {
+  return e.type === 'turn_complete' || e.type === 'error';
+}
