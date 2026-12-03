@@ -4,7 +4,7 @@ class Pipishrimp < Formula
   desc "Terminal coding agent powered by the pipi-shrimp-agent core"
   homepage "https://github.com/mammut001/pipi-shrimp-agent"
   version "@VERSION@"
-  license "MIT"
+  license "Apache-2.0"
 
   on_macos do
     on_arm do
