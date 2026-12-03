@@ -57,14 +57,30 @@ pub fn summarize_tool(name: &str, args: &str) -> String {
     format!("{name} {compact}")
 }
 
-/// First non-empty line of a tool result, for the collapsed preview.
+/// First non-empty line of a tool result, for the collapsed preview. Paths under the current
+/// working directory are shown relative, and extra output lines are counted (`(+N lines)`).
 pub fn result_preview(content: &str, max: usize) -> String {
-    let l = first_line(content);
-    if l.is_empty() {
-        "(no output)".to_string()
-    } else {
-        truncate(l, max)
+    let cwd = std::env::current_dir().ok();
+    result_preview_in(content, max, cwd.as_deref().and_then(|p| p.to_str()))
+}
+
+pub fn result_preview_in(content: &str, max: usize, cwd: Option<&str>) -> String {
+    let mut lines = content.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(first) = lines.next() else {
+        return "(no output)".to_string();
+    };
+    let more = lines.count();
+    let mut first = first.to_string();
+    if let Some(dir) = cwd.map(|d| d.trim_end_matches('/')).filter(|d| !d.is_empty()) {
+        first = first.replace(&format!("{dir}/"), "").replace(dir, ".");
     }
+    let suffix = match more {
+        0 => String::new(),
+        1 => "  (+1 line)".to_string(),
+        n => format!("  (+{n} lines)"),
+    };
+    let room = max.saturating_sub(suffix.chars().count()).max(8);
+    format!("{}{}", truncate(&first, room), suffix)
 }
 
 #[cfg(test)]
@@ -86,8 +102,14 @@ mod tests {
 
     #[test]
     fn previews_and_truncate() {
-        assert_eq!(result_preview("\n\n  first\nsecond", 40), "first");
-        assert_eq!(result_preview("", 40), "(no output)");
+        assert_eq!(result_preview_in("\n\n  first\nsecond", 40, None), "first  (+1 line)");
+        assert_eq!(result_preview_in("a\nb\nc", 40, None), "a  (+2 lines)");
+        assert_eq!(result_preview_in("", 40, None), "(no output)");
+        assert_eq!(
+            result_preview_in("Successfully wrote 6 bytes to /work/proj/notes.txt", 80, Some("/work/proj")),
+            "Successfully wrote 6 bytes to notes.txt"
+        );
+        assert_eq!(result_preview_in("cwd is /work/proj", 80, Some("/work/proj/")), "cwd is .");
         assert_eq!(truncate("abcdef", 4), "abc…");
         assert_eq!(truncate("abcd", 4), "abcd");
         assert_eq!(truncate("你好世界", 5), "你好…");
