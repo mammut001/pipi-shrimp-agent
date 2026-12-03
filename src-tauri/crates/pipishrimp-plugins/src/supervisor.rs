@@ -773,6 +773,10 @@ impl ProcessGuard<'_> {
 
 #[cfg(test)]
 mod tests {
+    // `shutdown_all()` kills every plugin process group of the process, so tests that start
+    // processes must not overlap with the one that calls it (tests run in parallel threads).
+    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     use super::*;
 
     fn spec(dir: &Path, script: &str) -> PluginProcessSpec {
@@ -851,6 +855,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn child_really_gets_an_empty_environment() {
+        let _serial = SERIAL.lock().await;
         let t = tempfile::tempdir().unwrap();
         let out = t.path().join("env.txt");
         let mut s = spec(t.path(), &format!("env > {}", out.display()));
@@ -991,6 +996,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_kills_the_whole_process_group() {
+        let _serial = SERIAL.lock().await;
         let t = tempfile::tempdir().unwrap();
         let pidfile = t.path().join("child.pid");
         let script = format!("sleep 300 & echo $! > {}; wait", pidfile.display());
@@ -1023,6 +1029,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn drop_and_shutdown_all_kill_the_group() {
+        let _serial = SERIAL.lock().await;
         let t = tempfile::tempdir().unwrap();
         let pidfile = t.path().join("c.pid");
         let script = format!("sleep 300 & echo $! > {}; wait", pidfile.display());
@@ -1044,6 +1051,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn restart_budget_then_failed_then_reset() {
+        let _serial = SERIAL.lock().await;
         let t = tempfile::tempdir().unwrap();
         let sup = Supervisor::new(
             spec(t.path(), "echo boom >&2; exit 3"),
@@ -1094,6 +1102,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn spawn_failure_and_pre_spawn_veto_mark_failed() {
+        let _serial = SERIAL.lock().await;
         let t = tempfile::tempdir().unwrap();
         let mut s = spec(t.path(), "true");
         s.command = t.path().join("does-not-exist");
@@ -1117,6 +1126,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn line_io_and_fail_restarts() {
+        let _serial = SERIAL.lock().await;
         let t = tempfile::tempdir().unwrap();
         let sup = Supervisor::new(
             spec(t.path(), "while read l; do echo \"echo:$l\"; done"),
