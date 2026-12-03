@@ -728,6 +728,63 @@ pub fn apply_allowed_tools_to_body(body: &mut Value, allowed_tools: Option<&[Str
     body["tools"] = Value::Array(filter_tools_by_allowed_names(existing_tools, allowed_tools));
 }
 
+tokio::task_local! {
+    /// Extra tool definitions (Anthropic shape: `{name, description, input_schema}`) to offer the
+    /// model for the CURRENT request, on top of the built-in catalog above. Set with
+    /// `EXTRA_TOOLS.scope(..)` around a send; it is request-scoped (per task), so concurrent
+    /// requests never see each other's tools and callers that never set it are unaffected.
+    /// The CLI core uses it for tools it defines itself (edit_file, spawn_agent, ...), which are not
+    /// part of the catalog.
+    pub static EXTRA_TOOLS: Vec<Value>;
+}
+
+/// Append `extras` (Anthropic shape) to `body["tools"]` in the provider's wire format. Tools whose
+/// name is already present (the catalog wins) are skipped, as are malformed entries. Returns how
+/// many tools were added. Creates `body["tools"]` if absent.
+pub fn append_extra_tools(body: &mut Value, extras: &[Value], openai_format: bool) -> usize {
+    let existing: HashSet<String> = body
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    t.get("name")
+                        .or_else(|| t.get("function").and_then(|f| f.get("name")))
+                        .and_then(|n| n.as_str())
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut seen = existing;
+    let fresh: Vec<Value> = extras
+        .iter()
+        .filter(|t| {
+            t.get("name")
+                .and_then(|n| n.as_str())
+                .map(|n| !n.is_empty() && seen.insert(n.to_string()))
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    if fresh.is_empty() {
+        return 0;
+    }
+    let converted = if openai_format {
+        convert_tools_to_openai_format(&fresh, false)
+    } else {
+        fresh.clone()
+    };
+    let added = converted.len();
+    match body.get_mut("tools").and_then(|v| v.as_array_mut()) {
+        Some(arr) => arr.extend(converted),
+        None => {
+            body["tools"] = Value::Array(converted);
+        }
+    }
+    added
+}
+
 pub fn convert_tools_to_openai_format(tools: &[Value], strict: bool) -> Vec<Value> {
     tools
         .iter()
@@ -748,6 +805,54 @@ pub fn convert_tools_to_openai_format(tools: &[Value], strict: bool) -> Vec<Valu
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod extra_tools_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn extra(name: &str) -> Value {
+        json!({"name": name, "description": "d", "input_schema": {"type":"object","properties":{"x":{"type":"string"}}}})
+    }
+
+    #[test]
+    fn appends_to_anthropic_body_without_duplicating_catalog_tools() {
+        let mut body = json!({"tools": [{"name": "read_file", "description": "r", "input_schema": {}}]});
+        let n = append_extra_tools(&mut body, &[extra("read_file"), extra("edit_file"), extra("edit_file")], false);
+        assert_eq!(n, 1, "catalog wins and duplicates are dropped");
+        let names: Vec<_> = body["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+        assert_eq!(names, ["read_file", "edit_file"]);
+        assert_eq!(body["tools"][1]["input_schema"]["properties"]["x"]["type"], "string");
+    }
+
+    #[test]
+    fn converts_to_openai_function_shape() {
+        let mut body = json!({"tools": []});
+        assert_eq!(append_extra_tools(&mut body, &[extra("spawn_agent")], true), 1);
+        assert_eq!(body["tools"][0]["type"], "function");
+        assert_eq!(body["tools"][0]["function"]["name"], "spawn_agent");
+        assert_eq!(body["tools"][0]["function"]["parameters"]["type"], "object");
+    }
+
+    #[test]
+    fn creates_tools_when_absent_and_skips_malformed() {
+        let mut body = json!({"model": "m"});
+        let n = append_extra_tools(&mut body, &[json!({"description": "no name"}), json!({"name": ""}), extra("a")], false);
+        assert_eq!(n, 1);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        let mut none = json!({});
+        assert_eq!(append_extra_tools(&mut none, &[], false), 0);
+        assert!(none.get("tools").is_none());
+    }
+
+    #[tokio::test]
+    async fn task_local_is_request_scoped() {
+        assert!(EXTRA_TOOLS.try_with(|e| e.len()).is_err(), "unset outside a scope");
+        let seen = EXTRA_TOOLS.scope(vec![extra("a")], async { EXTRA_TOOLS.try_with(|e| e.len()).unwrap() }).await;
+        assert_eq!(seen, 1);
+        assert!(EXTRA_TOOLS.try_with(|e| e.len()).is_err(), "gone after the scope");
+    }
 }
 
 #[cfg(test)]

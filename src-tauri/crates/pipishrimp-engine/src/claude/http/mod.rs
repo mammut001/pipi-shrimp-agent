@@ -38,7 +38,9 @@ pub use stream::{
 #[allow(unused_imports)]
 pub use telemetry::{sanitize_endpoint, ClaudeHttpTelemetry, ClaudeHttpTelemetryOutcome};
 #[allow(unused_imports)]
-pub use tool_catalog::{apply_allowed_tools_to_body, filter_tools_by_allowed_names};
+pub use tool_catalog::{
+    append_extra_tools, apply_allowed_tools_to_body, filter_tools_by_allowed_names, EXTRA_TOOLS,
+};
 #[allow(unused_imports)]
 pub use tool_catalog::{convert_tools_to_openai_format, get_tools, merge_system_prompt};
 

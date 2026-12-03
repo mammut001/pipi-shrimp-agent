@@ -13,6 +13,7 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use pipishrimp_core::{ChatRequest, LlmChunk, LlmClient, LlmStream, Role};
 use pipishrimp_engine::claude::http::executor::{build_http_client, send_streaming_request};
+use pipishrimp_engine::claude::http::EXTRA_TOOLS;
 use pipishrimp_engine::claude::message::{Message, ToolCall as EngineToolCall};
 use pipishrimp_engine::events::EventSink;
 use pipishrimp_protocol::{TokenUsage, ToolCall};
@@ -176,6 +177,20 @@ impl LlmClient for EngineLlmClient {
         let (messages, system) = convert_messages(&request);
         let allowed: Vec<String> = request.tools.iter().map(|t| t.name.clone()).collect();
         let no_tools = allowed.is_empty();
+        // The engine only knows its built-in tool catalog and filters it by name. Tools the core
+        // defines itself (edit_file, spawn_agent, ...) must be handed over with their full spec,
+        // otherwise the model never sees them. Catalog tools of the same name keep winning.
+        let extra_tools: Vec<serde_json::Value> = request
+            .tools
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": t.input_schema,
+                })
+            })
+            .collect();
 
         let request_id = format!("cli-llm-{}", uuid::Uuid::new_v4());
         let (tx, rx) = unbounded_channel::<Item>();
@@ -185,7 +200,7 @@ impl LlmClient for EngineLlmClient {
         });
         let http = self.http.clone();
 
-        let handle = tokio::spawn(async move {
+        let handle = tokio::spawn(EXTRA_TOOLS.scope(extra_tools, async move {
             let res = send_streaming_request(
                 &http,
                 &messages,
@@ -228,7 +243,7 @@ impl LlmClient for EngineLlmClient {
                     let _ = tx.send(Err(anyhow!("{e}")));
                 }
             }
-        });
+        }));
 
         let guard = AbortOnDrop(handle);
         Ok(Box::pin(futures::stream::unfold(
@@ -302,6 +317,82 @@ mod tests {
             .iter()
             .filter_map(|c| if let LlmChunk::ToolCall(t) = c { Some(t.clone()) } else { None })
             .collect()
+    }
+
+    /// Regression: tools the core defines itself (edit_file, spawn_agent, ...) are not in the
+    /// engine's built-in catalog. They must still reach the model with their full spec.
+    fn core_defined_request() -> ChatRequest {
+        let mut spawn = ToolSpec::new("spawn_agent", true, RiskLevel::Low);
+        spawn.description = "Spawn a worker".into();
+        spawn.input_schema = serde_json::json!({
+            "type": "object",
+            "properties": {"task": {"type": "string"}},
+            "required": ["task"]
+        });
+        ChatRequest {
+            model: None,
+            system: None,
+            messages: vec![ChatMessage::user("hi")],
+            tools: vec![ToolSpec::new("read_file", true, RiskLevel::Low), spawn],
+            provider: None,
+        }
+    }
+
+    async fn sent_tools(server: &MockServer) -> Vec<serde_json::Value> {
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        body["tools"].as_array().cloned().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn anthropic_request_includes_core_defined_tools() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse(&[
+                r#"data: {"type":"message_start","message":{"id":"m","model":"test-model","usage":{"input_tokens":1,"output_tokens":0}}}"#,
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
+                r#"data: {"type":"message_stop"}"#,
+            ]))
+            .mount(&server)
+            .await;
+        let c = client(ProviderStyle::Anthropic, "anthropic", format!("{}/v1", server.uri()));
+        let mut s = c.stream_chat(core_defined_request()).await.unwrap();
+        while s.next().await.is_some() {}
+        let tools = sent_tools(&server).await;
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(names.contains(&"read_file") && names.contains(&"spawn_agent"), "{names:?}");
+        let spawn = tools.iter().find(|t| t["name"] == "spawn_agent").unwrap();
+        assert_eq!(spawn["input_schema"]["required"][0], "task");
+        assert_eq!(names.iter().filter(|n| **n == "read_file").count(), 1, "no duplicates");
+        assert!(!names.contains(&"write_file"), "catalog tools not allowed stay filtered out: {names:?}");
+    }
+
+    #[tokio::test]
+    async fn openai_request_includes_core_defined_tools() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(&[
+                r#"data: {"id":"1","model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+                "data: [DONE]",
+            ]))
+            .mount(&server)
+            .await;
+        let c = client(ProviderStyle::OpenAi, "openai", format!("{}/v1", server.uri()));
+        let mut s = c.stream_chat(core_defined_request()).await.unwrap();
+        while s.next().await.is_some() {}
+        let tools = sent_tools(&server).await;
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(names.contains(&"read_file") && names.contains(&"spawn_agent"), "{names:?}");
+        let spawn = tools.iter().find(|t| t["function"]["name"] == "spawn_agent").unwrap();
+        assert_eq!(spawn["type"], "function");
+        assert_eq!(spawn["function"]["parameters"]["required"][0], "task");
+        assert!(!names.contains(&"write_file"), "{names:?}");
     }
 
     #[tokio::test]

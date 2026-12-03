@@ -157,6 +157,24 @@ pub async fn send_request_impl(
             }
         }
     }
+    // Request-scoped extra tool definitions (tools defined by the caller, not in the catalog).
+    if !no_tools
+        && config.capabilities.supports_tool_calls
+        && !(config.api_format == super::ApiFormat::OpenAI
+            && !config.capabilities.supports_tool_openai)
+    {
+        if let Ok(extras) = super::tool_catalog::EXTRA_TOOLS.try_with(|e| e.clone()) {
+            if !extras.is_empty() {
+                let openai = config.api_format == super::ApiFormat::OpenAI;
+                if super::tool_catalog::append_extra_tools(&mut body, &extras, openai) > 0
+                    && openai
+                    && body.get("tool_choice").is_none()
+                {
+                    body["tool_choice"] = serde_json::json!("auto");
+                }
+            }
+        }
+    }
     if config.api_format == super::ApiFormat::OpenAI && config.capabilities.accepts_response_format
     {
         if let Some(response_format) = response_format {
