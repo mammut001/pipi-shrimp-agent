@@ -1,5 +1,7 @@
 //! Onboarding state machine (pure: keys in, state out).
 
+use std::sync::{Arc, Mutex, OnceLock};
+
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::config::Config;
@@ -38,11 +40,26 @@ pub enum Action {
 }
 
 pub type EnvFn = Box<dyn Fn(&str) -> Option<String> + Send>;
+/// Looks up an already-saved API key by provider id (OS keychain in production).
+pub type SavedKeyFn = Box<dyn Fn(&str) -> Option<String> + Send>;
 
 pub struct Outcome {
     pub config: Config,
     pub api_key: String,
     pub provider: &'static ProviderInfo,
+    /// The key is the one already in the secret store; no need to write it again.
+    pub key_unchanged: bool,
+}
+
+/// Result slot shared with the background model fetch.
+type ModelSlot = Arc<Mutex<Option<Result<Vec<String>, String>>>>;
+
+/// Provider to jump to on the next `OnboardState::from_process_env()`
+/// (`pipishrimp login --provider <id>`).
+static START_PROVIDER: OnceLock<String> = OnceLock::new();
+
+pub fn set_start_provider(id: &str) {
+    let _ = START_PROVIDER.set(id.to_string());
 }
 
 pub struct OnboardState {
@@ -52,12 +69,24 @@ pub struct OnboardState {
     pub provider: Option<&'static ProviderInfo>,
     pub api_key: String,
     pub key_from_env: bool,
+    /// A key for the chosen provider is already stored (never exposed in full).
+    pub saved_key: Option<String>,
+    /// `api_key` currently holds the stored key.
+    pub key_from_saved: bool,
+    /// Provider id currently in config.toml (marked with a check).
+    pub configured: Option<String>,
     pub base_url: String,
     pub model: String,
     pub validation: Validation,
     pub error: Option<String>,
     pub saved_note: Option<String>,
+    /// Set while/after the live `/models` request for the chosen provider.
+    pub models_loading: bool,
+    models_slot: ModelSlot,
+    live_models: Option<Vec<String>>,
+    fetch_sig: Option<(String, String)>,
     env: EnvFn,
+    saved: SavedKeyFn,
 }
 
 impl OnboardState {
@@ -69,21 +98,121 @@ impl OnboardState {
             provider: None,
             api_key: String::new(),
             key_from_env: false,
+            saved_key: None,
+            key_from_saved: false,
+            configured: None,
             base_url: String::new(),
             model: String::new(),
             validation: Validation::Idle,
             error: None,
             saved_note: None,
+            models_loading: false,
+            models_slot: Arc::default(),
+            live_models: None,
+            fetch_sig: None,
             env,
+            saved: Box::new(|_| None),
         }
     }
 
+    pub fn with_saved_keys(mut self, f: SavedKeyFn) -> Self {
+        self.saved = f;
+        self
+    }
+
+    pub fn with_configured(mut self, id: Option<String>) -> Self {
+        self.configured = id;
+        self
+    }
+
+    /// Skip welcome/provider screens and land on the key step for `id`.
+    pub fn start_at_provider(&mut self, id: &str) -> bool {
+        match providers::find(id) {
+            Some(p) => {
+                self.choose_provider(p);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Production wiring: env vars, the OS keychain (read only, looked up
+    /// lazily per chosen provider) and the saved config.
     pub fn from_process_env() -> Self {
-        Self::new(Box::new(|k| std::env::var(k).ok()))
+        let mut s = Self::new(Box::new(|k| std::env::var(k).ok()))
+            .with_saved_keys(Box::new(|id| {
+                super::secrets::default_store()
+                    .get(&super::secrets::account_for(id))
+                    .ok()
+                    .flatten()
+                    .filter(|k| !k.is_empty())
+            }))
+            .with_configured(super::config::load().ok().flatten().and_then(|c| c.provider));
+        if let Some(id) = START_PROVIDER.get() {
+            s.start_at_provider(id);
+        }
+        s
     }
 
     pub fn visible_providers(&self) -> Vec<&'static ProviderInfo> {
         providers::filter(&self.filter)
+    }
+
+    /// Pull in a finished background `/models` request, if any.
+    pub fn poll_models(&mut self) {
+        let done = self.models_slot.lock().ok().and_then(|mut g| g.take());
+        if let Some(r) = done {
+            self.models_loading = false;
+            if let Ok(list) = r {
+                self.live_models = Some(list);
+            }
+        }
+    }
+
+    /// Install a live model list directly (also used by the background fetch).
+    pub fn set_live_models(&mut self, list: Vec<String>) {
+        self.models_loading = false;
+        self.live_models = (!list.is_empty()).then_some(list);
+    }
+
+    /// Stable list for the model screen: the live (sorted) list when the fetch
+    /// succeeded, else the built-in catalog. A model the user already picked
+    /// is always kept, at the front, so the list never loses the selection.
+    pub fn model_options(&self) -> Vec<String> {
+        let base: Vec<String> = match &self.live_models {
+            Some(l) => l.clone(),
+            None => self.provider.map(|p| p.models.iter().map(|m| m.to_string()).collect()).unwrap_or_default(),
+        };
+        let mut out = base;
+        if self.live_models.is_some() && !self.model.is_empty() && !out.contains(&self.model) {
+            out.insert(0, self.model.clone());
+        }
+        out
+    }
+
+    fn start_model_fetch(&mut self) {
+        let Some(p) = self.provider else { return };
+        if self.api_key.trim().is_empty() || self.base_url.is_empty() {
+            return;
+        }
+        let sig = (self.base_url.clone(), self.api_key.clone());
+        if self.fetch_sig.as_ref() == Some(&sig) {
+            return; // same endpoint + key: keep the list (and selection) as is
+        }
+        self.fetch_sig = Some(sig);
+        self.live_models = None;
+        self.models_loading = false;
+        let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+        self.models_loading = true;
+        let slot: ModelSlot = Arc::default();
+        self.models_slot = slot.clone();
+        let (style, url, key) = (p.style, self.base_url.clone(), self.api_key.clone());
+        handle.spawn(async move {
+            let r = super::models::fetch_models(style, &url, &key).await;
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(r);
+            }
+        });
     }
 
     pub fn outcome(&self) -> Option<Outcome> {
@@ -97,6 +226,7 @@ impl OnboardState {
             },
             api_key: self.api_key.clone(),
             provider,
+            key_unchanged: self.key_from_saved && self.saved_key.as_deref() == Some(self.api_key.as_str()),
         })
     }
 
@@ -121,10 +251,7 @@ impl OnboardState {
         let clean: String = text.chars().filter(|c| !c.is_control()).collect();
         match self.step {
             Step::ApiKey => {
-                if self.key_from_env {
-                    self.api_key.clear();
-                    self.key_from_env = false;
-                }
+                self.replace_prefilled_key();
                 self.api_key.push_str(clean.trim());
             }
             Step::BaseUrl => self.base_url.push_str(clean.trim()),
@@ -137,7 +264,17 @@ impl OnboardState {
         }
     }
 
+    /// Typing over a prefilled (env / saved) key replaces it.
+    fn replace_prefilled_key(&mut self) {
+        if self.key_from_env || self.key_from_saved {
+            self.api_key.clear();
+            self.key_from_env = false;
+            self.key_from_saved = false;
+        }
+    }
+
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
+        self.poll_models();
         self.error = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match self.step {
@@ -161,18 +298,14 @@ impl OnboardState {
                         }
                     }
                     KeyCode::Backspace => {
-                        if self.key_from_env {
-                            self.api_key.clear();
-                            self.key_from_env = false;
+                        if self.key_from_env || self.key_from_saved {
+                            self.replace_prefilled_key();
                         } else {
                             self.api_key.pop();
                         }
                     }
                     KeyCode::Char(c) if !ctrl => {
-                        if self.key_from_env {
-                            self.api_key.clear();
-                            self.key_from_env = false;
-                        }
+                        self.replace_prefilled_key();
                         self.api_key.push(c);
                     }
                     _ => {}
@@ -189,6 +322,7 @@ impl OnboardState {
                         } else {
                             self.base_url = u.trim_end_matches('/').to_string();
                             self.step = Step::Model;
+                            self.start_model_fetch();
                         }
                     }
                     KeyCode::Backspace => {
@@ -200,7 +334,7 @@ impl OnboardState {
                 Action::None
             }
             Step::Model => {
-                let models = self.provider.map(|p| p.models).unwrap_or(&[]);
+                let models = self.model_options();
                 match key.code {
                     KeyCode::Esc => self.step = Step::BaseUrl,
                     KeyCode::Enter => {
@@ -221,7 +355,7 @@ impl OnboardState {
                             (KeyCode::Down, None) => 0,
                             _ => n - 1,
                         };
-                        self.model = models[next].to_string();
+                        self.model = models[next].clone();
                     }
                     KeyCode::Backspace => {
                         self.model.pop();
@@ -294,9 +428,17 @@ impl OnboardState {
             self.model = p.models.first().map(|m| m.to_string()).unwrap_or_default();
             self.api_key.clear();
             self.key_from_env = false;
+            self.key_from_saved = false;
+            self.live_models = None;
+            self.fetch_sig = None;
+            self.models_loading = false;
+            self.saved_key = (self.saved)(p.id);
             if let Some(k) = (self.env)(p.env_var).filter(|k| !k.is_empty()) {
                 self.api_key = k;
                 self.key_from_env = true;
+            } else if let Some(k) = self.saved_key.clone() {
+                self.api_key = k;
+                self.key_from_saved = true;
             }
         }
         self.step = Step::ApiKey;
@@ -306,6 +448,7 @@ impl OnboardState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::onboarding::secrets::SecretStore;
 
     fn k(c: KeyCode) -> KeyEvent {
         KeyEvent::new(c, KeyModifiers::NONE)
@@ -412,5 +555,116 @@ mod tests {
         let o = s.outcome().unwrap();
         assert_eq!(o.config.base_url.as_deref(), Some("https://llm.example.com/v1"));
         assert_eq!(o.config.model.as_deref(), Some("my-model"));
+    }
+
+    fn with_saved(provider: &'static str, key: &'static str) -> OnboardState {
+        OnboardState::new(Box::new(|_| None))
+            .with_saved_keys(Box::new(move |id| (id == provider).then(|| key.to_string())))
+    }
+
+    #[test]
+    fn saved_key_is_offered_and_not_rewritten() {
+        let mut s = with_saved("anthropic", "sk-ant-SAVED-1234");
+        s.on_key(k(KeyCode::Enter));
+        s.on_key(k(KeyCode::Enter)); // anthropic
+        assert_eq!(s.step, Step::ApiKey);
+        assert!(s.key_from_saved && !s.key_from_env);
+        s.on_key(k(KeyCode::Enter));
+        assert_eq!(s.step, Step::BaseUrl, "Enter uses the saved key");
+        let o = s.outcome().unwrap();
+        assert!(o.key_unchanged);
+        assert_eq!(o.api_key, "sk-ant-SAVED-1234");
+        let store = crate::onboarding::secrets::MemorySecretStore::default();
+        crate::onboarding::persist(&o, &store).unwrap();
+        assert_eq!(store.get("provider-api-key:anthropic").unwrap(), None, "unchanged key is not rewritten");
+    }
+
+    #[test]
+    fn typing_replaces_saved_key() {
+        let mut s = with_saved("anthropic", "sk-ant-SAVED-1234");
+        s.on_key(k(KeyCode::Enter));
+        s.on_key(k(KeyCode::Enter));
+        s.on_key(k(KeyCode::Char('n')));
+        assert_eq!(s.api_key, "n");
+        assert!(!s.key_from_saved);
+        s.on_key(k(KeyCode::Enter));
+        let o = s.outcome().unwrap();
+        assert!(!o.key_unchanged);
+        let store = crate::onboarding::secrets::MemorySecretStore::default();
+        crate::onboarding::persist(&o, &store).unwrap();
+        assert_eq!(store.get("provider-api-key:anthropic").unwrap().as_deref(), Some("n"));
+    }
+
+    #[test]
+    fn env_key_beats_saved_key() {
+        let mut s = OnboardState::new(Box::new(|k| (k == "ANTHROPIC_API_KEY").then(|| "env".to_string())))
+            .with_saved_keys(Box::new(|_| Some("saved".into())));
+        s.on_key(k(KeyCode::Enter));
+        s.on_key(k(KeyCode::Enter));
+        assert!(s.key_from_env && !s.key_from_saved);
+        assert_eq!(s.api_key, "env");
+    }
+
+    #[test]
+    fn start_at_provider_jumps_to_key_step() {
+        let mut s = state();
+        assert!(s.start_at_provider("groq"));
+        assert_eq!(s.step, Step::ApiKey);
+        assert_eq!(s.provider.unwrap().id, "groq");
+        assert!(!s.start_at_provider("nope"));
+    }
+
+    #[test]
+    fn model_list_is_stable_and_keeps_selection() {
+        let mut s = state();
+        s.on_key(k(KeyCode::Enter));
+        s.on_key(k(KeyCode::Enter)); // anthropic
+        assert_eq!(s.model_options()[0], "claude-sonnet-4-5");
+        s.set_live_models(vec!["claude-a".into(), "claude-b".into()]);
+        // Catalog default is not in the live list but stays selected, at the front.
+        assert_eq!(s.model_options(), ["claude-sonnet-4-5", "claude-a", "claude-b"]);
+        s.model = "claude-b".into();
+        assert_eq!(s.model_options(), ["claude-a", "claude-b"]);
+        assert_eq!(s.model_options(), s.model_options(), "deterministic");
+        s.set_live_models(vec![]);
+        assert_eq!(s.model_options()[0], "claude-sonnet-4-5", "falls back to the catalog");
+    }
+
+    #[tokio::test]
+    async fn live_models_arrive_without_disturbing_selection() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data":[{"id":"zz"},{"id":"aa"}]})))
+            .mount(&srv)
+            .await;
+        let mut s = state();
+        s.on_key(k(KeyCode::Enter));
+        type_str(&mut s, "openai-compat");
+        s.on_key(k(KeyCode::Enter));
+        s.on_paste("key");
+        s.on_key(k(KeyCode::Enter));
+        s.on_paste(&format!("{}/v1", srv.uri()));
+        s.on_key(k(KeyCode::Enter));
+        assert_eq!(s.step, Step::Model);
+        assert!(s.models_loading);
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            s.poll_models();
+            if !s.models_loading {
+                break;
+            }
+        }
+        assert_eq!(s.model_options(), ["aa", "zz"]);
+        s.on_key(k(KeyCode::Down));
+        assert_eq!(s.model, "aa");
+        // Going back and forth with the same endpoint + key does not refetch or reshuffle.
+        s.on_key(k(KeyCode::Esc));
+        s.on_key(k(KeyCode::Enter));
+        assert!(!s.models_loading);
+        assert_eq!(s.model_options(), ["aa", "zz"]);
+        assert_eq!(s.model, "aa");
     }
 }

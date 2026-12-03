@@ -1,6 +1,8 @@
 //! `pipishrimp run`: headless client.
 
+use std::collections::HashMap;
 use std::io::Write;
+use std::time::Instant;
 
 use pipishrimp_protocol::{
     ClientKind, CompletionState, Event, PermissionDecision, PermissionMode, RiskLevel,
@@ -20,6 +22,24 @@ pub struct RunOptions {
     pub accept: Vec<String>,
     pub permission_mode: PermissionMode,
     pub resolved: Option<Resolved>,
+    /// No progress notes on stderr (errors are still printed).
+    pub quiet: bool,
+    /// Extra notes: status updates and a result preview per tool call.
+    pub verbose: bool,
+}
+
+impl RunOptions {
+    pub fn new(prompt: impl Into<String>, permission_mode: PermissionMode) -> Self {
+        Self {
+            prompt: prompt.into(),
+            json: false,
+            accept: vec![],
+            permission_mode,
+            resolved: None,
+            quiet: false,
+            verbose: false,
+        }
+    }
 }
 
 /// Decide a permission request without a human.
@@ -31,6 +51,83 @@ pub fn auto_decision(mode: PermissionMode, risk: RiskLevel) -> PermissionDecisio
     }
 }
 
+/// One-line, human-readable summary of a tool call's JSON arguments.
+pub fn summarize_args(arguments: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return clip(arguments);
+    };
+    let Some(obj) = v.as_object() else { return String::new() };
+    const KEYS: [&str; 10] =
+        ["path", "file_path", "filePath", "command", "cmd", "url", "pattern", "query", "name", "target"];
+    let pick = KEYS
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(|x| x.as_str()))
+        .or_else(|| obj.values().find_map(|x| x.as_str()));
+    pick.map(clip).unwrap_or_default()
+}
+
+fn clip(s: &str) -> String {
+    let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() > 60 {
+        format!("{}...", one.chars().take(57).collect::<String>())
+    } else {
+        one
+    }
+}
+
+fn first_line(s: &str) -> String {
+    clip(s.lines().find(|l| !l.trim().is_empty()).unwrap_or(""))
+}
+
+fn with_commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Writes stdout text and stderr notes while keeping them from running together.
+struct Reporter<'a, O: Write, E: Write> {
+    out: &'a mut O,
+    err: &'a mut E,
+    notes: bool,
+    /// Text written to stdout that has not been terminated by a newline yet.
+    open_line: bool,
+}
+
+impl<O: Write, E: Write> Reporter<'_, O, E> {
+    fn text(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        let _ = write!(self.out, "{s}");
+        let _ = self.out.flush();
+        self.open_line = !s.ends_with('\n');
+    }
+    fn close_line(&mut self) {
+        if self.open_line {
+            let _ = writeln!(self.out);
+            self.open_line = false;
+        }
+    }
+    fn note(&mut self, line: &str) {
+        if self.notes {
+            self.close_line();
+            let _ = writeln!(self.err, "{line}");
+        }
+    }
+    /// Errors are always printed, even with --quiet.
+    fn error(&mut self, line: &str) {
+        self.close_line();
+        let _ = writeln!(self.err, "{line}");
+    }
+}
+
 pub async fn run_headless<O: Write, E: Write>(
     client: Client,
     mut events: EventRx,
@@ -38,6 +135,9 @@ pub async fn run_headless<O: Write, E: Write>(
     out: &mut O,
     err: &mut E,
 ) -> i32 {
+    let started = Instant::now();
+    let human = !opts.json;
+    let mut rep = Reporter { out, err, notes: human && !opts.quiet, open_line: false };
     let sid = match session::start(
         &client,
         ClientKind::Headless,
@@ -48,65 +148,103 @@ pub async fn run_headless<O: Write, E: Write>(
     {
         Ok(s) => s,
         Err(e) => {
-            let _ = writeln!(err, "error: {e}");
+            rep.error(&format!("error: {e}"));
             return EXIT_FAILED;
         }
     };
     let params = turn_params(&sid, &opts.prompt, Some(opts.permission_mode), opts.accept.clone());
     if let Err(e) = client.turn_send(params).await {
-        let _ = writeln!(err, "error: {e}");
+        rep.error(&format!("error: {e}"));
         return EXIT_FAILED;
     }
 
     let mut state: Option<CompletionState> = None;
     let mut failed = false;
     let mut finished = false;
+    let mut usage: Option<(u64, u64)> = None;
+    let mut pending: HashMap<String, (String, String)> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
     while let Some(env) = events.recv().await {
         if opts.json {
             if let Ok(line) = serde_json::to_string(&env) {
-                let _ = writeln!(out, "{line}");
+                let _ = writeln!(rep.out, "{line}");
             }
         }
         match env.event {
             Event::TextDelta { content } => {
-                if !opts.json {
-                    let _ = write!(out, "{content}");
-                    let _ = out.flush();
+                if human {
+                    rep.text(&content);
                 }
             }
-            Event::ToolCall { tool } if !opts.json => {
-                let _ = writeln!(err, "[tool] {}", tool.name);
+            Event::ToolCall { tool } => {
+                order.push(tool.id.clone());
+                pending.insert(tool.id, (tool.name, summarize_args(&tool.arguments)));
             }
-            Event::StatusUpdate { message } if !opts.json => {
-                let _ = writeln!(err, "[status] {message}");
+            Event::ToolResult { id, content, is_error } => {
+                let (name, summary) =
+                    pending.remove(&id).unwrap_or_else(|| ("tool".into(), String::new()));
+                order.retain(|x| x != &id);
+                let mark = if is_error { "\u{2717}" } else { "\u{2713}" };
+                let mut line = format!("  {mark} {name}");
+                if !summary.is_empty() {
+                    line.push_str(&format!(" {summary}"));
+                }
+                if is_error {
+                    let msg = first_line(&content);
+                    if !msg.is_empty() {
+                        line.push_str(&format!("  ({msg})"));
+                    }
+                } else if opts.verbose {
+                    let msg = first_line(&content);
+                    if !msg.is_empty() {
+                        line.push_str(&format!("  -> {msg}"));
+                    }
+                }
+                rep.note(&line);
+            }
+            Event::StatusUpdate { message } if opts.verbose => {
+                rep.note(&format!("  . {message}"));
             }
             Event::PermissionRequest { request_id, risk, tool, .. } => {
                 let d = auto_decision(opts.permission_mode, risk);
-                if !opts.json {
-                    let _ = writeln!(err, "[permission] {} -> {:?}", tool.name, d);
+                if d == PermissionDecision::Deny {
+                    rep.note(&format!(
+                        "  ! denied {} (permission mode {:?})",
+                        tool.name, opts.permission_mode
+                    ));
                 }
                 if let Err(e) = client.permission_respond(&request_id, d).await {
-                    let _ = writeln!(err, "error: {e}");
+                    rep.error(&format!("error: {e}"));
                     failed = true;
                     break;
                 }
             }
             Event::CompletionUpdate { state: s, detail } => {
-                if !opts.json {
-                    let _ = writeln!(err, "[completion] {:?} {}", s, detail.unwrap_or_default());
+                match s {
+                    CompletionState::Verifying => rep.note("  . verifying acceptance commands..."),
+                    CompletionState::Stalled => rep.note("  . run looks stalled"),
+                    CompletionState::Rejected => {
+                        if let Some(d) = detail.as_deref().filter(|d| !d.trim().is_empty()) {
+                            rep.note(&format!("  \u{2717} acceptance failed: {}", first_line(d)));
+                        }
+                    }
+                    _ => {}
                 }
                 state = Some(s);
             }
             Event::Error { error } => {
-                if !opts.json {
-                    let _ = writeln!(err, "error: {error}");
+                if human {
+                    rep.error(&format!("error: {error}"));
                 }
                 failed = true;
                 finished = true;
                 break;
             }
-            Event::TurnComplete { .. } => {
+            Event::TurnComplete { token_usage } => {
                 finished = true;
+                if let Some(u) = token_usage {
+                    usage = Some((u.input_tokens, u.output_tokens));
+                }
                 // Verification may still report after turn_complete; stop here only
                 // when no acceptance gate was requested or it already settled.
                 if opts.accept.is_empty()
@@ -121,24 +259,37 @@ pub async fn run_headless<O: Write, E: Write>(
             break;
         }
     }
-    if !opts.json && !failed {
-        let _ = writeln!(out);
+    if human {
+        rep.close_line();
+    }
+    // Calls that never reported a result (e.g. cancelled).
+    for id in std::mem::take(&mut order) {
+        if let Some((name, summary)) = pending.remove(&id) {
+            rep.note(&format!("  - {name} {summary} (no result)"));
+        }
     }
     if failed || !finished {
         if !finished && !failed {
-            let _ = writeln!(err, "error: core closed before the turn completed");
+            rep.error("error: core closed before the turn completed");
         }
         return EXIT_FAILED;
     }
-    match state {
-        Some(CompletionState::Rejected) => EXIT_FAILED,
-        Some(CompletionState::Accepted) => EXIT_OK,
+    let (code, label) = match state {
+        Some(CompletionState::Rejected) => (EXIT_FAILED, "rejected"),
+        Some(CompletionState::Accepted) => (EXIT_OK, "accepted"),
         _ if !opts.accept.is_empty() => {
-            let _ = writeln!(err, "error: acceptance was not confirmed");
-            EXIT_FAILED
+            rep.error("error: acceptance was not confirmed");
+            return EXIT_FAILED;
         }
-        _ => EXIT_OK,
+        _ => (EXIT_OK, "complete"),
+    };
+    let mut summary = format!("{} {label}", if code == EXIT_OK { "\u{2713}" } else { "\u{2717}" });
+    if let Some((i, o)) = usage {
+        summary.push_str(&format!(" \u{b7} {} in / {} out tokens", with_commas(i), with_commas(o)));
     }
+    summary.push_str(&format!(" \u{b7} {:.1}s", started.elapsed().as_secs_f64()));
+    rep.note(&summary);
+    code
 }
 
 #[cfg(test)]
@@ -156,7 +307,7 @@ mod tests {
         let code = run_headless(
             c,
             ev,
-            RunOptions { prompt: "go".into(), json, accept, permission_mode: mode, resolved: None },
+            RunOptions { json, accept, ..RunOptions::new("go", mode) },
             &mut o,
             &mut e,
         )
@@ -253,5 +404,122 @@ mod tests {
         assert_eq!(auto_decision(AllowAll, RiskLevel::High), PermissionDecision::AllowOnce);
         assert_eq!(auto_decision(AllowReadOnly, RiskLevel::Medium), PermissionDecision::Deny);
         assert_eq!(auto_decision(Ask, RiskLevel::Low), PermissionDecision::Deny);
+    }
+
+    fn call(id: &str, name: &str, args: &str) -> Event {
+        Event::ToolCall { tool: ToolCall { id: id.into(), name: name.into(), arguments: args.into() } }
+    }
+    fn result(id: &str, content: &str, is_error: bool) -> Event {
+        Event::ToolResult { id: id.into(), content: content.into(), is_error }
+    }
+    fn usage(i: u64, o: u64) -> Event {
+        Event::TurnComplete {
+            token_usage: Some(pipishrimp_protocol::TokenUsage { input_tokens: i, output_tokens: o, model: None }),
+        }
+    }
+
+    #[tokio::test]
+    async fn notes_never_glue_to_text_and_tools_get_one_line() {
+        let (code, out, err, _) = run(
+            vec![
+                text("Writing the file"),
+                call("t1", "write_file", r#"{"path":"src/a.rs","content":"x"}"#),
+                result("t1", "ok", false),
+                call("t2", "execute_command", r#"{"command":"cargo   test\n--all"}"#),
+                result("t2", "error: boom
+more", true),
+                text("Done."),
+                usage(1234, 56),
+            ],
+            PermissionMode::AllowAll,
+            vec![],
+            false,
+        )
+        .await;
+        assert_eq!(code, 0);
+        assert_eq!(out, "Writing the file\nDone.\n");
+        let lines: Vec<&str> = err.lines().collect();
+        assert_eq!(lines[0], "  \u{2713} write_file src/a.rs");
+        assert_eq!(lines[1], "  \u{2717} execute_command cargo test --all  (error: boom)");
+        assert!(lines[2].starts_with("\u{2713} complete \u{b7} 1,234 in / 56 out tokens \u{b7} "), "{}", lines[2]);
+        assert!(lines[2].ends_with('s'));
+        assert!(!err.contains("[tool]") && !err.contains("[completion]"));
+    }
+
+    #[tokio::test]
+    async fn summary_reflects_acceptance() {
+        let acc = |s| Event::CompletionUpdate { state: s, detail: Some("tests failed\nx".into()) };
+        let (c, _, err, _) = run(
+            vec![Event::TurnComplete { token_usage: None }, acc(CompletionState::Verifying), acc(CompletionState::Rejected)],
+            PermissionMode::Deny,
+            vec!["false".into()],
+            false,
+        )
+        .await;
+        assert_eq!(c, 1);
+        assert!(err.contains("verifying acceptance"));
+        assert!(err.contains("\u{2717} acceptance failed: tests failed"));
+        assert!(err.contains("\u{2717} rejected"));
+        let (c, _, err, _) = run(
+            vec![Event::TurnComplete { token_usage: None }, acc(CompletionState::Accepted)],
+            PermissionMode::Deny,
+            vec!["true".into()],
+            false,
+        )
+        .await;
+        assert_eq!(c, 0);
+        assert!(err.contains("\u{2713} accepted"));
+    }
+
+    #[tokio::test]
+    async fn quiet_and_json_suppress_notes() {
+        let script = || vec![call("t", "read_file", r#"{"path":"a"}"#), result("t", "x", false), text("hi"), usage(1, 1)];
+        let (t, _) = mock::spawn(script());
+        let (c, ev) = Client::connect(Box::new(t));
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let opts = RunOptions { quiet: true, ..RunOptions::new("go", PermissionMode::AllowAll) };
+        assert_eq!(run_headless(c, ev, opts, &mut o, &mut e).await, 0);
+        assert_eq!(String::from_utf8(o).unwrap(), "hi\n");
+        assert!(e.is_empty(), "{}", String::from_utf8_lossy(&e));
+        let (_, _, err, _) = run(script(), PermissionMode::AllowAll, vec![], true).await;
+        assert!(err.is_empty());
+    }
+
+    #[tokio::test]
+    async fn json_shape_is_one_envelope_per_line() {
+        let (_, out, _, _) = run(
+            vec![call("t", "read_file", "{}"), result("t", "x", false), text("hi"), usage(1, 2)],
+            PermissionMode::AllowAll,
+            vec![],
+            true,
+        )
+        .await;
+        let types: Vec<String> = out
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["type"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(types, ["tool_call", "tool_result", "text_delta", "turn_complete"]);
+    }
+
+    #[tokio::test]
+    async fn verbose_adds_result_preview() {
+        let (t, _) = mock::spawn(vec![call("t", "read_file", r#"{"path":"a"}"#), result("t", "line one\nline two", false), usage(1, 1)]);
+        let (c, ev) = Client::connect(Box::new(t));
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let opts = RunOptions { verbose: true, ..RunOptions::new("go", PermissionMode::AllowAll) };
+        run_headless(c, ev, opts, &mut o, &mut e).await;
+        assert!(String::from_utf8(e).unwrap().contains("read_file a  -> line one\n"));
+    }
+
+    #[test]
+    fn arg_summaries() {
+        assert_eq!(summarize_args(r#"{"path":"a/b.txt","content":"zzz"}"#), "a/b.txt");
+        assert_eq!(summarize_args(r#"{"foo":1,"bar":"baz"}"#), "baz");
+        assert_eq!(summarize_args("not json"), "not json");
+        assert_eq!(summarize_args("{}"), "");
+        let long = format!(r#"{{"command":"{}"}}"#, "x".repeat(200));
+        assert_eq!(summarize_args(&long).chars().count(), 60);
+        assert_eq!(with_commas(1234567), "1,234,567");
+        assert_eq!(with_commas(12), "12");
     }
 }

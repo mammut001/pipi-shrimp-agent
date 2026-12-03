@@ -4627,6 +4627,7 @@ dependencies = [
  "dirs 5.0.1",
  "keyring",
  "pipishrimp-core",
+ "pipishrimp-engine",
  "pipishrimp-protocol",
  "pipishrimp-runtime",
  "ratatui",

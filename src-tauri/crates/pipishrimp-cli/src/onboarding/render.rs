@@ -22,6 +22,17 @@ pub fn mask_key(key: &str) -> String {
     format!("{}{}", "•".repeat(n - 4), tail)
 }
 
+/// Fixed-width mask that only ever reveals the last 4 characters (and only
+/// for keys longer than 8), used for keys that are already stored.
+pub fn mask_tail(key: &str) -> String {
+    let n = key.chars().count();
+    if n <= 8 {
+        return "\u{2022}".repeat(8);
+    }
+    let tail: String = key.chars().skip(n - 4).collect();
+    format!("{}{}", "\u{2022}".repeat(8), tail)
+}
+
 fn dim() -> Style {
     Style::default().add_modifier(Modifier::DIM)
 }
@@ -59,10 +70,14 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
                 } else {
                     Style::default()
                 };
-                lines.push(Line::from(vec![
-                    Span::styled(format!("{} {}", if sel { ">" } else { " " }, p.name), st),
-                    Span::styled(format!("  ({})", p.id), dim()),
-                ]));
+                let mut spans = vec![Span::styled(format!("{} {}", if sel { ">" } else { " " }, p.name), st)];
+                if !p.note.is_empty() {
+                    spans.push(Span::styled(format!("  {}", p.note), dim()));
+                }
+                if s.configured.as_deref() == Some(p.id) {
+                    spans.push(Span::styled(" \u{2713}", Style::default().fg(Color::Green)));
+                }
+                lines.push(Line::from(spans));
             }
             hint = "Up/Down: select   type: filter   Enter: choose   Esc: back";
         }
@@ -73,6 +88,11 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
             lines.push(Line::from(""));
             let shown = if s.key_from_env {
                 format!("(from ${})", p.env_var)
+            } else if s.key_from_saved {
+                format!(
+                    "{} (saved in keychain; Enter to use it, or type/paste a new key)",
+                    mask_tail(&s.api_key)
+                )
             } else {
                 format!("{}_", mask_key(&s.api_key))
             };
@@ -92,12 +112,25 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
             hint = "Enter: continue   Esc: back";
         }
         Step::Model => {
-            let p = s.provider.expect("provider chosen");
             lines.push(Line::from("Model"));
             lines.push(Line::from(""));
-            for m in p.models {
+            let opts = s.model_options();
+            // Window of at most 8 rows that follows the selection, so long live lists stay readable.
+            const ROWS: usize = 8;
+            let cur = opts.iter().position(|m| *m == s.model).unwrap_or(0);
+            let start = cur.saturating_sub(ROWS - 1).min(opts.len().saturating_sub(ROWS));
+            if start > 0 {
+                lines.push(Line::from(Span::styled(format!("  ... {} more above", start), dim())));
+            }
+            for m in opts.iter().skip(start).take(ROWS) {
                 let sel = *m == s.model;
                 lines.push(Line::from(format!("{} {}", if sel { ">" } else { " " }, m)));
+            }
+            if opts.len() > start + ROWS {
+                lines.push(Line::from(Span::styled(format!("  ... {} more below", opts.len() - start - ROWS), dim())));
+            }
+            if s.models_loading {
+                lines.push(Line::from(Span::styled("  fetching available models...", dim())));
             }
             lines.push(Line::from(""));
             lines.push(Line::from(format!("Selected: {}_", s.model)));
@@ -198,5 +231,45 @@ mod tests {
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let out = dump(&s);
         assert!(out.contains("$ANTHROPIC_API_KEY") && !out.contains("ENVSECRET"));
+    }
+
+    #[test]
+    fn provider_list_is_clean() {
+        let mut s = OnboardState::new(Box::new(|_| None)).with_configured(Some("groq".into()));
+        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let out = dump(&s);
+        assert!(!out.contains("(groq)") && !out.contains("(zhipu)") && !out.contains("(anthropic)"), "{out}");
+        assert!(out.contains("Zhipu GLM"));
+        assert!(out.contains("Anthropic-compatible  custom base URL"), "{out}");
+        let groq = out.lines().find(|l| l.contains("Groq")).unwrap();
+        assert!(groq.contains('\u{2713}'), "{groq}");
+        assert_eq!(out.matches('\u{2713}').count(), 1);
+        let first = out.lines().find(|l| l.contains("Anthropic")).unwrap();
+        assert!(first.contains("> Anthropic"), "Anthropic stays first/selected: {first}");
+    }
+
+    #[test]
+    fn saved_key_screen_masks() {
+        let mut s = OnboardState::new(Box::new(|_| None))
+            .with_saved_keys(Box::new(|_| Some("sk-ant-SECRETSECRET-wxyz".into())));
+        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let out = dump(&s);
+        assert!(out.contains("wxyz") && out.contains("saved in keychain"), "{out}");
+        assert!(!out.contains("SECRET"));
+    }
+
+    #[test]
+    fn model_screen_windows_long_lists() {
+        let mut s = OnboardState::new(Box::new(|_| None));
+        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        s.on_paste("k");
+        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        s.set_live_models((0..40).map(|i| format!("model-{i:02}")).collect());
+        s.model = "model-30".into();
+        let out = dump(&s);
+        assert!(out.contains("> model-30") && out.contains("more above") && out.contains("more below"), "{out}");
     }
 }

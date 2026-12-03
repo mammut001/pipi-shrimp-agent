@@ -21,6 +21,8 @@ impl Style {
 pub struct ProviderInfo {
     pub id: &'static str,
     pub name: &'static str,
+    /// Short secondary label shown dim next to the name (empty = none).
+    pub note: &'static str,
     pub style: Style,
     /// Empty = the user must supply a base URL.
     pub base_url: &'static str,
@@ -39,6 +41,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
     ProviderInfo {
         id: "anthropic",
         name: "Anthropic",
+        note: "",
         style: Style::Anthropic,
         base_url: "https://api.anthropic.com/v1",
         env_var: "ANTHROPIC_API_KEY",
@@ -54,6 +57,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
     ProviderInfo {
         id: "openai",
         name: "OpenAI",
+        note: "",
         style: Style::OpenAi,
         base_url: "https://api.openai.com/v1",
         env_var: "OPENAI_API_KEY",
@@ -63,6 +67,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
     ProviderInfo {
         id: "deepseek",
         name: "DeepSeek",
+        note: "",
         style: Style::OpenAi,
         base_url: "https://api.deepseek.com/v1",
         env_var: "DEEPSEEK_API_KEY",
@@ -72,6 +77,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
     ProviderInfo {
         id: "minimax",
         name: "MiniMax",
+        note: "",
         style: Style::OpenAi,
         base_url: "https://api.minimaxi.com/v1",
         env_var: "MINIMAX_API_KEY",
@@ -81,6 +87,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
     ProviderInfo {
         id: "openrouter",
         name: "OpenRouter",
+        note: "",
         style: Style::OpenAi,
         base_url: "https://openrouter.ai/api/v1",
         env_var: "OPENROUTER_API_KEY",
@@ -95,6 +102,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
     ProviderInfo {
         id: "gemini",
         name: "Google Gemini",
+        note: "",
         style: Style::OpenAi,
         base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
         env_var: "GEMINI_API_KEY",
@@ -104,6 +112,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
     ProviderInfo {
         id: "moonshot",
         name: "Moonshot / Kimi",
+        note: "",
         style: Style::OpenAi,
         base_url: "https://api.moonshot.cn/v1",
         env_var: "MOONSHOT_API_KEY",
@@ -112,7 +121,8 @@ pub const PROVIDERS: &[ProviderInfo] = &[
     },
     ProviderInfo {
         id: "zhipu",
-        name: "Zhipu (GLM)",
+        name: "Zhipu GLM",
+        note: "",
         style: Style::OpenAi,
         base_url: "https://open.bigmodel.cn/api/paas/v4",
         env_var: "ZHIPU_API_KEY",
@@ -122,6 +132,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
     ProviderInfo {
         id: "groq",
         name: "Groq",
+        note: "",
         style: Style::OpenAi,
         base_url: "https://api.groq.com/openai/v1",
         env_var: "GROQ_API_KEY",
@@ -130,7 +141,8 @@ pub const PROVIDERS: &[ProviderInfo] = &[
     },
     ProviderInfo {
         id: "anthropic-compatible",
-        name: "Anthropic-compatible (custom base URL)",
+        name: "Anthropic-compatible",
+        note: "custom base URL",
         style: Style::Anthropic,
         base_url: "",
         env_var: "ANTHROPIC_API_KEY",
@@ -139,7 +151,8 @@ pub const PROVIDERS: &[ProviderInfo] = &[
     },
     ProviderInfo {
         id: "openai-compatible",
-        name: "OpenAI-compatible (custom base URL)",
+        name: "OpenAI-compatible",
+        note: "custom base URL",
         style: Style::OpenAi,
         base_url: "",
         env_var: "OPENAI_API_KEY",
@@ -157,7 +170,9 @@ pub fn filter(query: &str) -> Vec<&'static ProviderInfo> {
     let q = query.to_lowercase();
     PROVIDERS
         .iter()
-        .filter(|p| q.is_empty() || p.id.contains(&q) || p.name.to_lowercase().contains(&q))
+        .filter(|p| q.is_empty() || p.id.contains(&q)
+                    || p.name.to_lowercase().contains(&q)
+                    || p.note.to_lowercase().contains(&q))
         .collect()
 }
 
@@ -188,5 +203,17 @@ mod tests {
         assert_eq!(filter("kimi").len(), 1);
         assert_eq!(filter("").len(), PROVIDERS.len());
         assert!(filter("zzz").is_empty());
+        assert_eq!(filter("custom").len(), 2);
+        assert_eq!(filter("glm")[0].id, "zhipu");
+        assert_eq!(filter("zhipu")[0].id, "zhipu");
+        assert_eq!(PROVIDERS[0].id, "anthropic");
+    }
+
+    #[test]
+    fn names_are_clean() {
+        for p in PROVIDERS {
+            assert!(!p.name.contains('('), "{}", p.name);
+            assert!(!p.name.contains(p.id) || p.name.eq_ignore_ascii_case(p.id), "{}", p.name);
+        }
     }
 }
