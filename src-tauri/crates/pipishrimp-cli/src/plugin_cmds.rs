@@ -76,6 +76,35 @@ pub fn tui_command_entries(reg: &PluginRegistry) -> Vec<crate::tui::commands::Co
         .collect()
 }
 
+/// What the suggestion matcher needs from disk: installed and dismissed plugins, and the
+/// built-in command names (which are never "unknown").
+pub fn suggest_ctx(paths: &Paths) -> pipishrimp_plugins::suggest::SuggestCtx {
+    let mut c = pipishrimp_plugins::suggest::SuggestCtx::from_state(paths);
+    c.builtin = BUILTIN_SLASH_COMMANDS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    c
+}
+
+/// Stderr hint for headless `run "/review x"` when `/review` is an unknown command that an
+/// uninstalled plugin is known to provide. `None` when plugins are disabled, nothing matches or
+/// the plugin is already installed.
+pub fn headless_hint(prompt: &str) -> Option<String> {
+    if pipishrimp_plugins::truthy(std::env::var(pipishrimp_plugins::DISABLE_ENV).ok().as_deref()) {
+        return None;
+    }
+    let paths = Paths::from_env()?;
+    let ctx = suggest_ctx(&paths);
+    let h = pipishrimp_plugins::suggest::match_command(
+        prompt,
+        pipishrimp_plugins::suggest::embedded(),
+        &ctx,
+    )?;
+    let word = pipishrimp_plugins::suggest::command_word(prompt)?;
+    Some(pipishrimp_plugins::suggest::headless_hint(&word, &h.name))
+}
+
 fn no_dirs(err: &mut dyn Write) -> i32 {
     let _ = writeln!(err, "error: no config/data directory available (set PIPISHRIMP_CONFIG_DIR and PIPI_SHRIMP_DATA_DIR)");
     1

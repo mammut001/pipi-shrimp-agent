@@ -22,5 +22,9 @@ pub fn persist(out: &Outcome, store: &dyn SecretStore) -> anyhow::Result<()> {
     if cfg.orchestrator.is_none() {
         cfg.orchestrator = config::load().ok().flatten().and_then(|c| c.orchestrator);
     }
+    // Neither does it own the plugin settings (registry location).
+    if cfg.plugins.is_none() {
+        cfg.plugins = config::load().ok().flatten().and_then(|c| c.plugins);
+    }
     config::save(&cfg)
 }

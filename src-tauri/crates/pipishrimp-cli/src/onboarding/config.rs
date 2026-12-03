@@ -19,6 +19,31 @@ pub struct Config {
     /// Orchestrator-mode settings (`[orchestrator]` table). Absent in older files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchestrator: Option<OrchestratorSettings>,
+    /// Plugin settings (`[plugins]` table). Absent in older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugins: Option<PluginSettings>,
+}
+
+/// Non-secret plugin settings persisted under `[plugins]`:
+///
+/// ```toml
+/// [plugins]
+/// registry = "https://example.org/index.json"   # or a file path / file:// URL
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct PluginSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<String>,
+}
+
+/// The `[plugins] registry` value from config.toml, if any (unreadable config counts as unset).
+pub fn load_plugin_registry() -> Option<String> {
+    load()
+        .ok()
+        .flatten()
+        .and_then(|c| c.plugins)
+        .and_then(|p| p.registry)
+        .filter(|r| !r.trim().is_empty())
 }
 
 /// Non-secret orchestrator settings persisted under `[orchestrator]`:
@@ -142,6 +167,7 @@ mod tests {
             base_url: None,
             model: Some("gpt-4.1".into()),
             orchestrator: None,
+            plugins: None,
         };
         save_to(&path, &cfg).unwrap();
         assert_eq!(load_from(&path).unwrap(), Some(cfg));

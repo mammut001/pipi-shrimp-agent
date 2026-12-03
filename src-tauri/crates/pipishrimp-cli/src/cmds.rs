@@ -218,6 +218,7 @@ pub fn logout(
             cfg_path,
             &Config {
                 orchestrator: cfg.as_ref().and_then(|c| c.orchestrator.clone()),
+                plugins: cfg.as_ref().and_then(|c| c.plugins.clone()),
                 ..Default::default()
             },
         ) {
@@ -727,6 +728,7 @@ mod tests {
                 base_url: url.map(String::from),
                 model: Some("m1".into()),
                 orchestrator: None,
+                plugins: None,
             },
         )
         .unwrap();

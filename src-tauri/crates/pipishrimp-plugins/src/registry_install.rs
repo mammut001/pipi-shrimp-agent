@@ -104,15 +104,7 @@ fn extra(entry: &ResolvedEntry, archive_sha256: &str, quiet: bool) -> InstallExt
     }
 }
 
-/// `plugin install <name>[@version]` from the registry: shows the consent summary (from the
-/// verified package) and asks, as for a local install.
-pub async fn install_from_registry(
-    ctx: &Ctx<'_>,
-    entry: &ResolvedEntry,
-    consent: Consent<'_>,
-    force: bool,
-    out: &mut dyn Write,
-) -> Result<Option<InstallReport>> {
+fn precheck(ctx: &Ctx<'_>, entry: &ResolvedEntry, force: bool) -> Result<()> {
     if let Some(st) = load_state(ctx.paths)?.plugins.get(&entry.name) {
         if !force {
             if st.version == entry.version.version {
@@ -131,7 +123,17 @@ pub async fn install_from_registry(
             );
         }
     }
-    let p = prepare(ctx, entry).await?;
+    Ok(())
+}
+
+fn install_prepared(
+    ctx: &Ctx<'_>,
+    entry: &ResolvedEntry,
+    p: &Prepared,
+    consent: Consent<'_>,
+    force: bool,
+    out: &mut dyn Write,
+) -> Result<Option<InstallReport>> {
     install(
         ctx.paths,
         &p.root,
@@ -147,16 +149,28 @@ pub async fn install_from_registry(
     )
 }
 
-/// TUI path: the user already saw [`entry_consent_text`] and said yes, so no question is asked.
-pub async fn install_consented(
+/// `plugin install <name>[@version]` from the registry: shows the consent summary (from the
+/// verified package) and asks, as for a local install.
+pub async fn install_from_registry(
     ctx: &Ctx<'_>,
     entry: &ResolvedEntry,
+    consent: Consent<'_>,
+    force: bool,
     out: &mut dyn Write,
-) -> Result<InstallReport> {
+) -> Result<Option<InstallReport>> {
+    precheck(ctx, entry, force)?;
+    let p = prepare(ctx, entry).await?;
+    install_prepared(ctx, entry, &p, consent, force, out)
+}
+
+/// TUI path: the user already saw [`entry_consent_text`] and said yes, so no question is asked.
+/// The returned future is `Send` (no borrowed readers or writers cross an await).
+pub async fn install_consented(ctx: &Ctx<'_>, entry: &ResolvedEntry) -> Result<InstallReport> {
+    precheck(ctx, entry, false)?;
+    let p = prepare(ctx, entry).await?;
     let mut sink = Vec::new();
-    let _ = out; // the summary was already shown by the caller
-    let r = install_from_registry(ctx, entry, Consent::Yes, false, &mut sink).await?;
-    r.ok_or_else(|| anyhow!("install was not completed"))
+    install_prepared(ctx, entry, &p, Consent::Yes, false, &mut sink)?
+        .ok_or_else(|| anyhow!("install was not completed"))
 }
 
 #[derive(Debug, Clone, PartialEq)]
