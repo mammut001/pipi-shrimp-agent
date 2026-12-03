@@ -45,12 +45,17 @@ pub fn estimate_cost_usd(
     output_per_million: Option<f64>,
 ) -> Option<f64> {
     let (i, o) = (input_per_million?, output_per_million?);
-    Some(round6(input_tokens as f64 / 1e6 * i + output_tokens as f64 / 1e6 * o))
+    Some(round6(
+        input_tokens as f64 / 1e6 * i + output_tokens as f64 / 1e6 * o,
+    ))
 }
 
 /// Append an entry (keeping the last 200) and recompute totals. A single
 /// entry with unknown cost makes the total unknown, like the TS version.
-pub fn append_completion_ledger_entry(mut ledger: CompletionLedger, entry: CompletionLedgerEntry) -> CompletionLedger {
+pub fn append_completion_ledger_entry(
+    mut ledger: CompletionLedger,
+    entry: CompletionLedgerEntry,
+) -> CompletionLedger {
     ledger.entries.push(entry);
     if ledger.entries.len() > MAX_LEDGER_ENTRIES {
         let drop = ledger.entries.len() - MAX_LEDGER_ENTRIES;
@@ -96,7 +101,11 @@ pub fn render_completion_ledger_markdown(ledger: &CompletionLedger) -> String {
         lines.push(format!("## {when} · {} · repairs={}", e.status, e.repairs));
         lines.push(format!(
             "- models: {}",
-            if e.model_trail.is_empty() { "(unknown)".to_string() } else { e.model_trail.join(" -> ") }
+            if e.model_trail.is_empty() {
+                "(unknown)".to_string()
+            } else {
+                e.model_trail.join(" -> ")
+            }
         ));
         lines.push(format!(
             "- tokens: {} in / {} out · cost_usd={}",
@@ -106,7 +115,11 @@ pub fn render_completion_ledger_markdown(ledger: &CompletionLedger) -> String {
         ));
         lines.push(format!(
             "- acceptance: {}",
-            if e.acceptance_commands.is_empty() { "(none)".to_string() } else { e.acceptance_commands.join(" | ") }
+            if e.acceptance_commands.is_empty() {
+                "(none)".to_string()
+            } else {
+                e.acceptance_commands.join(" | ")
+            }
         ));
         lines.push(if e.reasons.is_empty() {
             "- reasons: (none)".to_string()
@@ -126,7 +139,11 @@ mod tests {
         CompletionLedgerEntry {
             status: status.into(),
             repairs,
-            reasons: if status == "failed" { vec!["acceptance_failed: x".into()] } else { vec![] },
+            reasons: if status == "failed" {
+                vec!["acceptance_failed: x".into()]
+            } else {
+                vec![]
+            },
             model_trail: vec!["m1".into(), "m2".into()],
             input_tokens: 100,
             output_tokens: 50,
@@ -138,7 +155,10 @@ mod tests {
 
     #[test]
     fn totals_and_unknown_cost() {
-        let l = append_completion_ledger_entry(CompletionLedger::default(), entry("pass", 0, Some(0.5)));
+        let l = append_completion_ledger_entry(
+            CompletionLedger::default(),
+            entry("pass", 0, Some(0.5)),
+        );
         let l = append_completion_ledger_entry(l, entry("failed", 1, Some(0.25)));
         assert_eq!(l.totals.turns, 2);
         assert_eq!(l.totals.repairs, 1);
@@ -159,7 +179,8 @@ mod tests {
 
     #[test]
     fn markdown_render() {
-        let l = append_completion_ledger_entry(CompletionLedger::default(), entry("failed", 1, None));
+        let l =
+            append_completion_ledger_entry(CompletionLedger::default(), entry("failed", 1, None));
         let md = render_completion_ledger_markdown(&l);
         assert!(md.starts_with("# Completion Ledger"));
         assert!(md.contains("- estimated_cost_usd: unknown"));
@@ -167,7 +188,10 @@ mod tests {
         assert!(md.contains("- models: m1 -> m2"));
         assert!(md.contains("- acceptance: a | b"));
         assert!(md.contains("- reasons: acceptance_failed: x"));
-        assert_eq!(estimate_cost_usd(1_000_000, 500_000, Some(3.0), Some(15.0)), Some(10.5));
+        assert_eq!(
+            estimate_cost_usd(1_000_000, 500_000, Some(3.0), Some(15.0)),
+            Some(10.5)
+        );
         assert_eq!(estimate_cost_usd(1, 1, None, Some(1.0)), None);
     }
 }

@@ -54,7 +54,10 @@ impl PermissionGate for InteractiveGate {
             return d;
         }
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(q.request_id.clone(), tx);
+        self.pending
+            .lock()
+            .unwrap()
+            .insert(q.request_id.clone(), tx);
         (q.announce)();
         let decision = tokio::select! {
             d = rx => d.unwrap_or(PermissionDecision::Deny),

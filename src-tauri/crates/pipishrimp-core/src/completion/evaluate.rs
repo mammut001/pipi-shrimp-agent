@@ -1,4 +1,6 @@
-use super::acceptance::{format_acceptance_output_for_repair, AcceptanceCommandResult, AcceptanceRunStatus};
+use super::acceptance::{
+    format_acceptance_output_for_repair, AcceptanceCommandResult, AcceptanceRunStatus,
+};
 use super::contract::CompletionContract;
 use super::delivery::{parse_delivery_report, DELIVERY_EXAMPLE};
 
@@ -24,7 +26,10 @@ fn truncate(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_string();
     }
-    format!("{}\n... [已截断]", text.chars().take(max_chars).collect::<String>())
+    format!(
+        "{}\n... [已截断]",
+        text.chars().take(max_chars).collect::<String>()
+    )
 }
 
 pub fn evaluate_completion(
@@ -55,13 +60,22 @@ pub fn evaluate_completion(
             AcceptanceRunStatus::Pass => {}
             AcceptanceRunStatus::Blocked => {
                 let why = r.detail.as_deref().unwrap_or("被拦截");
-                reasons.push(format!("acceptance_blocked: 命令「{}」未能执行：{why}", r.command));
+                reasons.push(format!(
+                    "acceptance_blocked: 命令「{}」未能执行：{why}",
+                    r.command
+                ));
                 kinds.push(CompletionFailureReason::AcceptanceBlocked);
                 details.push(format!("验收命令「{}」未能执行：{why}。", r.command));
             }
             AcceptanceRunStatus::Failed => {
-                let code = r.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "未知".into());
-                reasons.push(format!("acceptance_failed: 命令「{}」退出码为 {code}。", r.command));
+                let code = r
+                    .exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "未知".into());
+                reasons.push(format!(
+                    "acceptance_failed: 命令「{}」退出码为 {code}。",
+                    r.command
+                ));
                 kinds.push(CompletionFailureReason::AcceptanceFailed);
                 details.push(format!(
                     "验收命令「{}」失败（退出码 {code}）：\n{}",
@@ -72,7 +86,12 @@ pub fn evaluate_completion(
         }
     }
 
-    CompletionEvaluation { pass: reasons.is_empty(), reasons, failure_kinds: kinds, detail: details.join("\n") }
+    CompletionEvaluation {
+        pass: reasons.is_empty(),
+        reasons,
+        failure_kinds: kinds,
+        detail: details.join("\n"),
+    }
 }
 
 pub fn build_completion_repair_message(
@@ -81,7 +100,8 @@ pub fn build_completion_repair_message(
     max_attempts: u32,
 ) -> String {
     let mut lines = vec![
-        "上一轮输出没有通过完成检查，请在同一会话里继续补齐后再结束，不要自行判断已经完成。".to_string(),
+        "上一轮输出没有通过完成检查，请在同一会话里继续补齐后再结束，不要自行判断已经完成。"
+            .to_string(),
         String::new(),
         "失败原因：".to_string(),
     ];
@@ -101,9 +121,21 @@ pub fn build_completion_repair_message(
     lines.join("\n")
 }
 
-pub fn build_repair_user_message(assistant_text: &str, tool_summary: &str, repair_message: &str) -> String {
+pub fn build_repair_user_message(
+    assistant_text: &str,
+    tool_summary: &str,
+    repair_message: &str,
+) -> String {
     let at = assistant_text.trim();
-    let mut parts = vec!["[上一轮助手输出]".to_string(), if at.is_empty() { "(空输出)".into() } else { at.to_string() }, String::new()];
+    let mut parts = vec![
+        "[上一轮助手输出]".to_string(),
+        if at.is_empty() {
+            "(空输出)".into()
+        } else {
+            at.to_string()
+        },
+        String::new(),
+    ];
     if !tool_summary.trim().is_empty() {
         parts.push("[上一轮工具调用摘要]".into());
         parts.push(tool_summary.trim().to_string());
@@ -135,7 +167,13 @@ mod tests {
     fn empty_and_missing_delivery() {
         let e = evaluate_completion(&default_completion_contract(), "  ", &[]);
         assert!(!e.pass);
-        assert_eq!(e.failure_kinds, vec![CompletionFailureReason::EmptyOutput, CompletionFailureReason::DeliveryInvalid]);
+        assert_eq!(
+            e.failure_kinds,
+            vec![
+                CompletionFailureReason::EmptyOutput,
+                CompletionFailureReason::DeliveryInvalid
+            ]
+        );
     }
 
     #[test]
@@ -145,10 +183,16 @@ mod tests {
         let e = evaluate_completion(
             &c,
             "ok",
-            &[res(AcceptanceRunStatus::Pass, Some(0)), res(AcceptanceRunStatus::Failed, Some(2)), res(AcceptanceRunStatus::Blocked, None)],
+            &[
+                res(AcceptanceRunStatus::Pass, Some(0)),
+                res(AcceptanceRunStatus::Failed, Some(2)),
+                res(AcceptanceRunStatus::Blocked, None),
+            ],
         );
         assert!(!e.pass);
-        assert!(e.reasons[0].starts_with("acceptance_failed") && e.reasons[0].contains("退出码为 2"));
+        assert!(
+            e.reasons[0].starts_with("acceptance_failed") && e.reasons[0].contains("退出码为 2")
+        );
         assert!(e.reasons[1].starts_with("acceptance_blocked"));
         assert!(e.detail.contains("stderr:"));
         let ok = evaluate_completion(&c, "ok", &[res(AcceptanceRunStatus::Pass, Some(0))]);

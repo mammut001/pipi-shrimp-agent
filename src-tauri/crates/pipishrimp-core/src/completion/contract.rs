@@ -11,7 +11,10 @@ pub struct AcceptanceCommand {
 
 impl AcceptanceCommand {
     pub fn new(command: impl Into<String>) -> Self {
-        Self { command: command.into(), timeout_ms: None }
+        Self {
+            command: command.into(),
+            timeout_ms: None,
+        }
     }
 }
 
@@ -62,7 +65,9 @@ impl CompletionContract {
 /// Accepts an array of strings and/or `{command, timeoutMs}` objects; anything
 /// else is dropped (port of `normalizeAcceptanceCommands`).
 pub fn normalize_acceptance_commands(raw: &Value) -> Vec<AcceptanceCommand> {
-    let Some(items) = raw.as_array() else { return vec![] };
+    let Some(items) = raw.as_array() else {
+        return vec![];
+    };
     let mut out = Vec::new();
     for item in items {
         match item {
@@ -73,13 +78,21 @@ pub fn normalize_acceptance_commands(raw: &Value) -> Vec<AcceptanceCommand> {
                 }
             }
             Value::Object(o) => {
-                if let Some(c) = o.get("command").and_then(Value::as_str).map(str::trim).filter(|c| !c.is_empty()) {
+                if let Some(c) = o
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                {
                     let timeout_ms = o
                         .get("timeoutMs")
                         .and_then(Value::as_f64)
                         .filter(|t| t.is_finite() && *t > 0.0)
                         .map(|t| t.floor() as u64);
-                    out.push(AcceptanceCommand { command: c.to_string(), timeout_ms });
+                    out.push(AcceptanceCommand {
+                        command: c.to_string(),
+                        timeout_ms,
+                    });
                 }
             }
             _ => {}
@@ -89,7 +102,11 @@ pub fn normalize_acceptance_commands(raw: &Value) -> Vec<AcceptanceCommand> {
 }
 
 pub fn parse_acceptance_commands_text(text: &str) -> Vec<AcceptanceCommand> {
-    text.lines().map(str::trim).filter(|l| !l.is_empty()).map(AcceptanceCommand::new).collect()
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(AcceptanceCommand::new)
+        .collect()
 }
 
 #[cfg(test)]
@@ -105,7 +122,10 @@ mod tests {
             got,
             vec![
                 AcceptanceCommand::new("cargo test"),
-                AcceptanceCommand { command: "ls".into(), timeout_ms: Some(1500) },
+                AcceptanceCommand {
+                    command: "ls".into(),
+                    timeout_ms: Some(1500)
+                },
                 AcceptanceCommand::new("x"),
             ]
         );

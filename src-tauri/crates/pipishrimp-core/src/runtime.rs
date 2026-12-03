@@ -6,17 +6,18 @@
 //! end, or cancelled) or `error` (model failure, tool-round budget exceeded,
 //! completion rejected).
 
-use crate::completion::{
-    append_completion_ledger_entry, build_completion_repair_message, build_stall_nudge, detect_stall,
-    estimate_cost_usd, evaluate_completion, parse_delivery_report, run_acceptance_commands, CompletionContract,
-    CompletionLedger, CompletionLedgerEntry, StallSignalInput,
-};
 use crate::completion::acceptance::AcceptanceRunDeps;
+use crate::completion::{
+    append_completion_ledger_entry, build_completion_repair_message, build_stall_nudge,
+    detect_stall, estimate_cost_usd, evaluate_completion, parse_delivery_report,
+    run_acceptance_commands, CompletionContract, CompletionLedger, CompletionLedgerEntry,
+    StallSignalInput,
+};
 use crate::traits::*;
 use futures::StreamExt;
 use pipishrimp_protocol::{
-    CancelReason, CompletionState, Event, EventEnvelope, PermissionDecision, PermissionMode, RiskLevel,
-    SessionCreateParams, TokenUsage, ToolCall, ToolRef,
+    CancelReason, CompletionState, Event, EventEnvelope, PermissionDecision, PermissionMode,
+    RiskLevel, SessionCreateParams, TokenUsage, ToolCall, ToolRef,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -167,7 +168,12 @@ impl SessionRuntime {
     pub fn new(deps: RuntimeDeps, config: RuntimeConfig) -> Self {
         let (tx, _) = broadcast::channel(config.broadcast_capacity.max(16));
         Self {
-            inner: Arc::new(Inner { deps, config, sessions: Mutex::new(HashMap::new()), tx }),
+            inner: Arc::new(Inner {
+                deps,
+                config,
+                sessions: Mutex::new(HashMap::new()),
+                tx,
+            }),
         }
     }
 
@@ -188,7 +194,11 @@ impl SessionRuntime {
         Arc::new(SessionState {
             id: meta.id.clone(),
             meta: Mutex::new(meta),
-            log: Mutex::new(EventLog { next_seq: 1, buf: VecDeque::new(), cap: self.inner.config.replay_capacity.max(1) }),
+            log: Mutex::new(EventLog {
+                next_seq: 1,
+                buf: VecDeque::new(),
+                cap: self.inner.config.replay_capacity.max(1),
+            }),
             active: Mutex::new(None),
             grants: Mutex::new(HashSet::new()),
             ledger: Mutex::new(CompletionLedger::default()),
@@ -207,12 +217,18 @@ impl SessionRuntime {
             .await?
             .ok_or_else(|| RuntimeError::SessionNotFound(id.to_string()))?;
         let mut map = self.inner.sessions.lock().unwrap();
-        Ok(map.entry(id.to_string()).or_insert_with(|| self.new_state(meta)).clone())
+        Ok(map
+            .entry(id.to_string())
+            .or_insert_with(|| self.new_state(meta))
+            .clone())
     }
 
     // ------------------------------------------------------------ sessions
 
-    pub async fn create_session(&self, params: SessionCreateParams) -> Result<SessionMeta, RuntimeError> {
+    pub async fn create_session(
+        &self,
+        params: SessionCreateParams,
+    ) -> Result<SessionMeta, RuntimeError> {
         let now = now_ms();
         let meta = SessionMeta {
             id: uuid::Uuid::new_v4().to_string(),
@@ -223,13 +239,20 @@ impl SessionRuntime {
             updated_at: now,
         };
         self.inner.deps.store.create_session(meta.clone()).await?;
-        self.inner.sessions.lock().unwrap().insert(meta.id.clone(), self.new_state(meta.clone()));
+        self.inner
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(meta.id.clone(), self.new_state(meta.clone()));
         Ok(meta)
     }
 
     /// Returns the session meta, its stored message count and the last event
     /// seq (0 when nothing was emitted since this process started).
-    pub async fn resume_session(&self, id: &str) -> Result<(SessionMeta, usize, u64), RuntimeError> {
+    pub async fn resume_session(
+        &self,
+        id: &str,
+    ) -> Result<(SessionMeta, usize, u64), RuntimeError> {
         let state = self.ensure_state(id).await?;
         let count = self.inner.deps.store.load_messages(id).await?.len();
         let last_seq = state.log.lock().unwrap().next_seq - 1;
@@ -264,7 +287,12 @@ impl SessionRuntime {
             .cloned()
             .ok_or_else(|| RuntimeError::SessionNotFound(session_id.to_string()))?;
         let log = state.log.lock().unwrap();
-        let events: Vec<_> = log.buf.iter().filter(|e| e.seq > after_seq).cloned().collect();
+        let events: Vec<_> = log
+            .buf
+            .iter()
+            .filter(|e| e.seq > after_seq)
+            .cloned()
+            .collect();
         let truncated = match log.buf.front() {
             Some(first) => first.seq > after_seq + 1,
             None => false,
@@ -273,7 +301,13 @@ impl SessionRuntime {
     }
 
     pub fn completion_ledger(&self, session_id: &str) -> Option<CompletionLedger> {
-        let state = self.inner.sessions.lock().unwrap().get(session_id).cloned()?;
+        let state = self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned()?;
         let l = state.ledger.lock().unwrap().clone();
         Some(l)
     }
@@ -283,7 +317,12 @@ impl SessionRuntime {
     /// Start a turn. Fails with `SessionBusy` if the session already has one
     /// (single owner per session). Returns the new turn id immediately; follow
     /// progress via [`subscribe`](Self::subscribe).
-    pub async fn send_turn(&self, session_id: &str, text: &str, options: TurnOptions) -> Result<String, RuntimeError> {
+    pub async fn send_turn(
+        &self,
+        session_id: &str,
+        text: &str,
+        options: TurnOptions,
+    ) -> Result<String, RuntimeError> {
         let state = self.ensure_state(session_id).await?;
         let turn_id = uuid::Uuid::new_v4().to_string();
         let cancel = CancellationToken::new();
@@ -292,7 +331,10 @@ impl SessionRuntime {
             if active.is_some() {
                 return Err(RuntimeError::SessionBusy(session_id.to_string()));
             }
-            *active = Some(ActiveTurn { turn_id: turn_id.clone(), cancel: cancel.clone() });
+            *active = Some(ActiveTurn {
+                turn_id: turn_id.clone(),
+                cancel: cancel.clone(),
+            });
         }
         let guard = ActiveGuard(state.clone());
         let runtime = self.clone();
@@ -322,7 +364,14 @@ impl SessionRuntime {
     }
 
     pub fn cancel_all(&self) {
-        let states: Vec<_> = self.inner.sessions.lock().unwrap().values().cloned().collect();
+        let states: Vec<_> = self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
         for s in states {
             if let Some(t) = s.active.lock().unwrap().as_ref() {
                 t.cancel.cancel();
@@ -342,7 +391,11 @@ impl SessionRuntime {
         options: TurnOptions,
         cancel: CancellationToken,
     ) {
-        let emitter = Emitter { state: state.clone(), tx: self.inner.tx.clone(), turn_id: Some(turn_id) };
+        let emitter = Emitter {
+            state: state.clone(),
+            tx: self.inner.tx.clone(),
+            turn_id: Some(turn_id),
+        };
         let mut ctx = TurnCtx {
             rt: self.clone(),
             state,
@@ -363,11 +416,17 @@ impl SessionRuntime {
         };
         match outcome {
             Outcome::Done => {
-                emitter.emit(Event::TurnComplete { token_usage: Some(usage) });
+                emitter.emit(Event::TurnComplete {
+                    token_usage: Some(usage),
+                });
             }
             Outcome::Cancelled => {
-                emitter.emit(Event::StatusUpdate { message: "turn cancelled".into() });
-                emitter.emit(Event::TurnComplete { token_usage: Some(usage) });
+                emitter.emit(Event::StatusUpdate {
+                    message: "turn cancelled".into(),
+                });
+                emitter.emit(Event::TurnComplete {
+                    token_usage: Some(usage),
+                });
             }
             Outcome::Failed(error) => {
                 emitter.emit(Event::Error { error });
@@ -438,11 +497,17 @@ impl TurnCtx {
                 return Outcome::Done;
             };
 
-            self.emitter.emit(Event::CompletionUpdate { state: CompletionState::Verifying, detail: None });
+            self.emitter.emit(Event::CompletionUpdate {
+                state: CompletionState::Verifying,
+                detail: None,
+            });
             let work_dir = self.state.meta.lock().unwrap().project_folder.clone();
             let acceptance = run_acceptance_commands(
                 &contract.acceptance_commands,
-                &AcceptanceRunDeps { work_dir, cancel: Some(self.cancel.clone()) },
+                &AcceptanceRunDeps {
+                    work_dir,
+                    cancel: Some(self.cancel.clone()),
+                },
             )
             .await;
             if self.cancel.is_cancelled() {
@@ -451,11 +516,16 @@ impl TurnCtx {
             let eval = evaluate_completion(&contract, &final_text, &acceptance);
             if eval.pass {
                 self.record_ledger("pass", repairs, vec![], &contract);
-                self.emitter.emit(Event::CompletionUpdate { state: CompletionState::Accepted, detail: None });
+                self.emitter.emit(Event::CompletionUpdate {
+                    state: CompletionState::Accepted,
+                    detail: None,
+                });
                 return Outcome::Done;
             }
 
-            let files_changed = parse_delivery_report(&final_text).map(|r| r.files_changed).unwrap_or_default();
+            let files_changed = parse_delivery_report(&final_text)
+                .map(|r| r.files_changed)
+                .unwrap_or_default();
             let stall = detect_stall(&StallSignalInput {
                 tool_names: self.tool_names.clone(),
                 files_changed,
@@ -475,12 +545,20 @@ impl TurnCtx {
                 repairs += 1;
                 let mut shown = eval.clone();
                 if stall.stalled {
-                    shown.detail = format!("{}\n{}", shown.detail, build_stall_nudge(&stall.reasons)).trim().to_string();
+                    shown.detail =
+                        format!("{}\n{}", shown.detail, build_stall_nudge(&stall.reasons))
+                            .trim()
+                            .to_string();
                 }
-                let msg = build_completion_repair_message(&shown, repairs, contract.max_repair_turns);
+                let msg =
+                    build_completion_repair_message(&shown, repairs, contract.max_repair_turns);
                 self.emitter.emit(Event::CompletionUpdate {
                     state: CompletionState::Running,
-                    detail: Some(format!("repair {repairs}/{}: {}", contract.max_repair_turns, eval.reasons.join("; "))),
+                    detail: Some(format!(
+                        "repair {repairs}/{}: {}",
+                        contract.max_repair_turns,
+                        eval.reasons.join("; ")
+                    )),
                 });
                 if let Err(e) = self.persist(ChatMessage::user(msg)).await {
                     return Outcome::Failed(e);
@@ -502,7 +580,13 @@ impl TurnCtx {
         }
     }
 
-    fn record_ledger(&self, status: &str, repairs: u32, reasons: Vec<String>, contract: &CompletionContract) {
+    fn record_ledger(
+        &self,
+        status: &str,
+        repairs: u32,
+        reasons: Vec<String>,
+        contract: &CompletionContract,
+    ) {
         let cfg = &self.rt.inner.config;
         let entry = CompletionLedgerEntry {
             status: status.into(),
@@ -517,7 +601,11 @@ impl TurnCtx {
                 cfg.input_per_million,
                 cfg.output_per_million,
             ),
-            acceptance_commands: contract.acceptance_commands.iter().map(|c| c.command.clone()).collect(),
+            acceptance_commands: contract
+                .acceptance_commands
+                .iter()
+                .map(|c| c.command.clone())
+                .collect(),
             timestamp: now_ms(),
         };
         let mut ledger = self.state.ledger.lock().unwrap();
@@ -546,6 +634,7 @@ impl TurnCtx {
             };
             let llm = self.deps().llm.clone();
             let stream = tokio::select! {
+                biased;
                 _ = self.cancel.cancelled() => return LoopEnd::Cancelled,
                 r = llm.stream_chat(request) => match r {
                     Ok(s) => s,
@@ -559,6 +648,7 @@ impl TurnCtx {
             let mut cancelled = false;
             loop {
                 let item = tokio::select! {
+                    biased;
                     _ = self.cancel.cancelled() => { cancelled = true; break; }
                     item = stream.next() => item,
                 };
@@ -591,7 +681,13 @@ impl TurnCtx {
                 // Keep the partial text for context; announced-but-unrun calls are dropped.
                 if !calls.is_empty() {
                     self.emitter.emit(Event::ToolsCancelled {
-                        tools: calls.iter().map(|c| ToolRef { id: c.id.clone(), name: c.name.clone() }).collect(),
+                        tools: calls
+                            .iter()
+                            .map(|c| ToolRef {
+                                id: c.id.clone(),
+                                name: c.name.clone(),
+                            })
+                            .collect(),
                         reason: CancelReason::UserCancel,
                     });
                 }
@@ -601,7 +697,10 @@ impl TurnCtx {
                 return LoopEnd::Cancelled;
             }
 
-            if let Err(e) = self.persist(ChatMessage::assistant(text.clone(), calls.clone())).await {
+            if let Err(e) = self
+                .persist(ChatMessage::assistant(text.clone(), calls.clone()))
+                .await
+            {
                 return LoopEnd::Failed(e);
             }
             if calls.is_empty() {
@@ -616,6 +715,10 @@ impl TurnCtx {
                     return self.cancel_remaining(&calls[i..]).await;
                 }
                 let (content, is_error) = match self.authorize(call).await {
+                    // A gate that returned because of cancellation is not a denial.
+                    Err(_) if self.cancel.is_cancelled() => {
+                        return self.cancel_remaining(&calls[i..]).await
+                    }
                     Err(msg) => (msg, true),
                     Ok(()) => {
                         if self.cancel.is_cancelled() {
@@ -628,6 +731,7 @@ impl TurnCtx {
                         };
                         let tools = self.deps().tools.clone();
                         let out = tokio::select! {
+                            biased;
                             _ = self.cancel.cancelled() => None,
                             r = tools.execute(call, &tctx) => Some(r),
                         };
@@ -638,8 +742,15 @@ impl TurnCtx {
                         }
                     }
                 };
-                self.emitter.emit(Event::ToolResult { id: call.id.clone(), content: content.clone(), is_error });
-                if let Err(e) = self.persist(ChatMessage::tool_result(&call.id, content, is_error)).await {
+                self.emitter.emit(Event::ToolResult {
+                    id: call.id.clone(),
+                    content: content.clone(),
+                    is_error,
+                });
+                if let Err(e) = self
+                    .persist(ChatMessage::tool_result(&call.id, content, is_error))
+                    .await
+                {
                     return LoopEnd::Failed(e);
                 }
             }
@@ -650,11 +761,19 @@ impl TurnCtx {
     /// history stays valid (every tool call answered).
     async fn cancel_remaining(&mut self, remaining: &[ToolCall]) -> LoopEnd {
         self.emitter.emit(Event::ToolsCancelled {
-            tools: remaining.iter().map(|c| ToolRef { id: c.id.clone(), name: c.name.clone() }).collect(),
+            tools: remaining
+                .iter()
+                .map(|c| ToolRef {
+                    id: c.id.clone(),
+                    name: c.name.clone(),
+                })
+                .collect(),
             reason: CancelReason::UserCancel,
         });
         for c in remaining {
-            let _ = self.persist(ChatMessage::tool_result(&c.id, "Cancelled by user.", true)).await;
+            let _ = self
+                .persist(ChatMessage::tool_result(&c.id, "Cancelled by user.", true))
+                .await;
         }
         LoopEnd::Cancelled
     }
@@ -691,7 +810,10 @@ impl TurnCtx {
             tool: call.clone(),
             read_only,
             risk,
-            mode: self.options.permission_mode.unwrap_or(self.rt.inner.config.default_permission_mode),
+            mode: self
+                .options
+                .permission_mode
+                .unwrap_or(self.rt.inner.config.default_permission_mode),
             announce,
         };
         let gate = self.deps().permissions.clone();
@@ -701,7 +823,10 @@ impl TurnCtx {
                 self.state.grants.lock().unwrap().insert(call.name.clone());
                 Ok(())
             }
-            PermissionDecision::Deny => Err(format!("Permission denied: the user or policy refused to run tool '{}'.", call.name)),
+            PermissionDecision::Deny => Err(format!(
+                "Permission denied: the user or policy refused to run tool '{}'.",
+                call.name
+            )),
         }
     }
 }

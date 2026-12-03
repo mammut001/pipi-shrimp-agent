@@ -10,20 +10,24 @@ pub mod ledger;
 pub mod stall;
 
 pub use acceptance::{
-    format_acceptance_output_for_repair, run_acceptance_commands, AcceptanceCommandResult, AcceptanceRunStatus,
+    format_acceptance_output_for_repair, run_acceptance_commands, AcceptanceCommandResult,
+    AcceptanceRunStatus,
 };
 pub use contract::{
-    default_completion_contract, normalize_acceptance_commands, AcceptanceCommand, CompletionContract,
-    CompletionRecord, COMPLETION_MAX_REPAIR_TURNS, DEFAULT_ACCEPTANCE_TIMEOUT_MS,
+    default_completion_contract, normalize_acceptance_commands, AcceptanceCommand,
+    CompletionContract, CompletionRecord, COMPLETION_MAX_REPAIR_TURNS,
+    DEFAULT_ACCEPTANCE_TIMEOUT_MS,
 };
-pub use delivery::{parse_delivery_report, DeliveryParseFailureKind, DeliveryReport, DELIVERY_EXAMPLE};
+pub use delivery::{
+    parse_delivery_report, DeliveryParseFailureKind, DeliveryReport, DELIVERY_EXAMPLE,
+};
 pub use evaluate::{
-    build_completion_repair_message, build_repair_user_message, evaluate_completion, CompletionEvaluation,
-    CompletionFailureReason,
+    build_completion_repair_message, build_repair_user_message, evaluate_completion,
+    CompletionEvaluation, CompletionFailureReason,
 };
 pub use ledger::{
-    append_completion_ledger_entry, estimate_cost_usd, render_completion_ledger_markdown, CompletionLedger,
-    CompletionLedgerEntry, LedgerTotals,
+    append_completion_ledger_entry, estimate_cost_usd, render_completion_ledger_markdown,
+    CompletionLedger, CompletionLedgerEntry, LedgerTotals,
 };
 pub use stall::{build_stall_nudge, detect_stall, StallSignal, StallSignalInput};
 

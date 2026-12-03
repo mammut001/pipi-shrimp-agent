@@ -31,7 +31,11 @@ impl MockStep {
 }
 
 pub fn call(id: &str, name: &str, args: &str) -> ToolCall {
-    ToolCall { id: id.into(), name: name.into(), arguments: args.into() }
+    ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: args.into(),
+    }
 }
 
 /// Scripted LLM: each `stream_chat` pops the next step; when the script runs
@@ -45,7 +49,10 @@ pub struct MockLlm {
 
 impl MockLlm {
     pub fn new(steps: Vec<MockStep>) -> Self {
-        Self { script: Mutex::new(steps.into()), ..Default::default() }
+        Self {
+            script: Mutex::new(steps.into()),
+            ..Default::default()
+        }
     }
     pub fn with_chunk_delay(self, d: Duration) -> Self {
         *self.chunk_delay.lock().unwrap() = Some(d);
@@ -63,7 +70,12 @@ impl MockLlm {
 impl LlmClient for MockLlm {
     async fn stream_chat(&self, request: ChatRequest) -> anyhow::Result<LlmStream> {
         self.requests.lock().unwrap().push(request);
-        let step = self.script.lock().unwrap().pop_front().unwrap_or_else(|| MockStep::text("done"));
+        let step = self
+            .script
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| MockStep::text("done"));
         let delay = *self.chunk_delay.lock().unwrap();
         let (chunks, hang) = match step {
             MockStep::Fail(msg) => anyhow::bail!(msg),
@@ -109,12 +121,21 @@ impl MockTools {
         risk: RiskLevel,
         handler: impl Fn(&ToolCall) -> ToolOutput + Send + Sync + 'static,
     ) -> Self {
-        self.specs.lock().unwrap().push(ToolSpec::new(name, read_only, risk));
-        self.handlers.lock().unwrap().insert(name.into(), Box::new(handler));
+        self.specs
+            .lock()
+            .unwrap()
+            .push(ToolSpec::new(name, read_only, risk));
+        self.handlers
+            .lock()
+            .unwrap()
+            .insert(name.into(), Box::new(handler));
         self
     }
     pub fn hanging(self, name: &str, read_only: bool, risk: RiskLevel) -> Self {
-        self.specs.lock().unwrap().push(ToolSpec::new(name, read_only, risk));
+        self.specs
+            .lock()
+            .unwrap()
+            .push(ToolSpec::new(name, read_only, risk));
         self.hanging.lock().unwrap().insert(name.into());
         self
     }
@@ -161,26 +182,53 @@ impl MemoryStore {
 #[async_trait]
 impl SessionStore for MemoryStore {
     async fn create_session(&self, meta: SessionMeta) -> anyhow::Result<()> {
-        self.messages.lock().unwrap().entry(meta.id.clone()).or_default();
+        self.messages
+            .lock()
+            .unwrap()
+            .entry(meta.id.clone())
+            .or_default();
         self.sessions.lock().unwrap().push(meta);
         Ok(())
     }
     async fn get_session(&self, id: &str) -> anyhow::Result<Option<SessionMeta>> {
-        Ok(self.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned())
+        Ok(self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| s.id == id)
+            .cloned())
     }
     async fn list_sessions(&self) -> anyhow::Result<Vec<SessionMeta>> {
         let mut v = self.sessions.lock().unwrap().clone();
-        v.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        v.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
         Ok(v)
     }
     async fn append_messages(&self, id: &str, messages: &[ChatMessage]) -> anyhow::Result<()> {
-        self.messages.lock().unwrap().entry(id.to_string()).or_default().extend_from_slice(messages);
-        if let Some(s) = self.sessions.lock().unwrap().iter_mut().find(|s| s.id == id) {
+        self.messages
+            .lock()
+            .unwrap()
+            .entry(id.to_string())
+            .or_default()
+            .extend_from_slice(messages);
+        if let Some(s) = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|s| s.id == id)
+        {
             s.updated_at = chrono::Utc::now().timestamp_millis();
         }
         Ok(())
     }
     async fn load_messages(&self, id: &str) -> anyhow::Result<Vec<ChatMessage>> {
-        Ok(self.messages.lock().unwrap().get(id).cloned().unwrap_or_default())
+        Ok(self
+            .messages
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .unwrap_or_default())
     }
 }

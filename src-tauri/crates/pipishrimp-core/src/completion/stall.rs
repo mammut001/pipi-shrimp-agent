@@ -32,7 +32,10 @@ pub fn detect_stall(input: &StallSignalInput) -> StallSignal {
     if input.tool_rounds_max > 0 && input.tool_rounds_used + 1 >= input.tool_rounds_max && n > 0 {
         reasons.push("stalled_tools: 工具轮数将用尽，仍未收口。".into());
     }
-    StallSignal { stalled: !reasons.is_empty(), reasons }
+    StallSignal {
+        stalled: !reasons.is_empty(),
+        reasons,
+    }
 }
 
 pub fn build_stall_nudge(reasons: &[String]) -> String {

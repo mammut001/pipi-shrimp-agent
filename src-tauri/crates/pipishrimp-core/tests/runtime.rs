@@ -1,0 +1,818 @@
+mod common;
+
+use common::*;
+use pipishrimp_core::mock::{call, MockStep, MockTools};
+use pipishrimp_core::*;
+use pipishrimp_protocol::{
+    CancelReason, CompletionState, Event, PermissionDecision, PermissionMode, RiskLevel, TokenUsage,
+};
+use std::sync::Arc;
+
+fn echo_tools() -> MockTools {
+    MockTools::new()
+        .tool("echo", true, RiskLevel::Low, |c| {
+            ToolOutput::ok(format!("echoed {}", c.arguments))
+        })
+        .tool("write", false, RiskLevel::High, |_| {
+            ToolOutput::ok("written")
+        })
+}
+
+#[tokio::test]
+async fn tool_loop_runs_until_no_tool_calls() {
+    let r = rig(
+        vec![
+            MockStep::tool("c1", "echo", "{\"x\":1}"),
+            MockStep::text("all done"),
+        ],
+        echo_tools(),
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "hi", TurnOptions::default())
+        .await
+        .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+
+    assert_eq!(
+        kinds(&ev),
+        vec!["tool_call", "tool_result", "text", "turn_complete"]
+    );
+    match &ev[1].event {
+        Event::ToolResult {
+            id,
+            content,
+            is_error,
+        } => {
+            assert_eq!(id, "c1");
+            assert_eq!(content, "echoed {\"x\":1}");
+            assert!(!is_error);
+        }
+        e => panic!("{e:?}"),
+    }
+    // Second model request carried the tool result.
+    let reqs = r.llm.requests();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[1]
+        .messages
+        .iter()
+        .any(|m| m.tool_call_id.as_deref() == Some("c1")));
+    assert_eq!(reqs[0].tools.len(), 2);
+    // Stored history: user, assistant(tool call), tool, assistant.
+    let stored = r.store.load_messages(&r.session).await.unwrap();
+    let roles: Vec<_> = stored.iter().map(|m| m.role).collect();
+    assert_eq!(
+        roles,
+        vec![Role::User, Role::Assistant, Role::Tool, Role::Assistant]
+    );
+    assert_eq!(stored[3].content, "all done");
+}
+
+#[tokio::test]
+async fn usage_is_accumulated_in_turn_complete() {
+    let u = |i, o| {
+        LlmChunk::Usage(TokenUsage {
+            input_tokens: i,
+            output_tokens: o,
+            model: Some("m".into()),
+        })
+    };
+    let steps = vec![
+        MockStep::Chunks(vec![LlmChunk::ToolCall(call("c1", "echo", "{}")), u(10, 5)]),
+        MockStep::Chunks(vec![LlmChunk::Text("ok".into()), u(20, 7)]),
+    ];
+    let r = rig(steps, echo_tools()).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "hi", TurnOptions::default())
+        .await
+        .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    match &ev.last().unwrap().event {
+        Event::TurnComplete {
+            token_usage: Some(u),
+        } => {
+            assert_eq!((u.input_tokens, u.output_tokens), (30, 12));
+            assert_eq!(u.model.as_deref(), Some("m"));
+        }
+        e => panic!("{e:?}"),
+    }
+}
+
+#[tokio::test]
+async fn reasoning_deltas_are_forwarded() {
+    let r = rig(
+        vec![MockStep::Chunks(vec![
+            LlmChunk::Reasoning("think".into()),
+            LlmChunk::Text("a".into()),
+        ])],
+        echo_tools(),
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "hi", TurnOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        kinds(&collect_turn(&mut rx, &r.session).await),
+        vec!["reasoning", "text", "turn_complete"]
+    );
+}
+
+#[tokio::test]
+async fn deny_policy_blocks_write_but_allows_read_only() {
+    let steps = vec![
+        MockStep::Chunks(vec![
+            LlmChunk::ToolCall(call("c1", "write", "{}")),
+            LlmChunk::ToolCall(call("c2", "echo", "{}")),
+        ]),
+        MockStep::text("finished"),
+    ];
+    let r = rig(steps, echo_tools()).await;
+    let mut rx = r.rt.subscribe();
+    let opts = TurnOptions {
+        permission_mode: Some(PermissionMode::Deny),
+        ..Default::default()
+    };
+    r.rt.send_turn(&r.session, "go", opts).await.unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+
+    let results: Vec<_> = ev
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::ToolResult {
+                id,
+                content,
+                is_error,
+            } => Some((id.clone(), content.clone(), *is_error)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert!(results[0].2 && results[0].1.contains("Permission denied"));
+    assert!(!results[1].2);
+    let executed: Vec<_> = r.tools.executed().iter().map(|c| c.name.clone()).collect();
+    assert_eq!(executed, vec!["echo"]);
+    assert!(matches!(
+        ev.last().unwrap().event,
+        Event::TurnComplete { .. }
+    ));
+}
+
+#[tokio::test]
+async fn ask_with_headless_gate_is_denied_and_allow_all_runs() {
+    let r = rig(
+        vec![MockStep::tool("c1", "write", "{}"), MockStep::text("x")],
+        echo_tools(),
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(
+        &r.session,
+        "go",
+        TurnOptions {
+            permission_mode: Some(PermissionMode::Ask),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    assert!(!kinds(&ev).contains(&"permission_request"));
+    assert!(r.tools.executed().is_empty());
+
+    r.llm.push(MockStep::tool("c2", "write", "{}"));
+    r.llm.push(MockStep::text("y"));
+    r.rt.send_turn(&r.session, "again", allow_all())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    assert_eq!(r.tools.executed().len(), 1);
+}
+
+#[tokio::test]
+async fn interactive_permission_allow_once_session_and_deny() {
+    let steps = vec![
+        // turn 1: allow once
+        MockStep::tool("c1", "write", "{}"),
+        MockStep::text("t1"),
+        // turn 2: allow session, then same tool again with no new request
+        MockStep::tool("c2", "write", "{}"),
+        MockStep::tool("c3", "write", "{}"),
+        MockStep::text("t2"),
+        // turn 3: grant persists across turns
+        MockStep::tool("c4", "write", "{}"),
+        MockStep::text("t3"),
+    ];
+    let gate = Arc::new(InteractiveGate::new());
+    let r = rig_with(steps, echo_tools(), gate, RuntimeConfig::default(), None).await;
+    let mut rx = r.rt.subscribe();
+
+    // Turn 1: deny first.
+    r.rt.send_turn(&r.session, "one", TurnOptions::default())
+        .await
+        .unwrap();
+    let seen = wait_for(&mut rx, &r.session, |e| {
+        matches!(e, Event::PermissionRequest { .. })
+    })
+    .await;
+    let (req_id, risk) = match &seen.last().unwrap().event {
+        Event::PermissionRequest {
+            request_id,
+            tool,
+            risk,
+            suggested_scope,
+        } => {
+            assert_eq!(tool.name, "write");
+            assert_eq!(suggested_scope.as_deref(), Some("write"));
+            (request_id.clone(), *risk)
+        }
+        _ => unreachable!(),
+    };
+    assert_eq!(risk, RiskLevel::High);
+    assert!(r.rt.respond_permission(&req_id, PermissionDecision::Deny));
+    assert!(
+        !r.rt.respond_permission(&req_id, PermissionDecision::Deny),
+        "request is consumed"
+    );
+    let ev = collect_turn(&mut rx, &r.session).await;
+    assert!(ev
+        .iter()
+        .any(|e| matches!(&e.event, Event::ToolResult { is_error: true, .. })));
+    assert!(r.tools.executed().is_empty());
+    wait_idle(&r.rt, &r.session).await;
+
+    // Turn 2: allow session -> second call runs without asking. (script was consumed by turn 1: c1 + t1)
+    r.rt.send_turn(&r.session, "two", TurnOptions::default())
+        .await
+        .unwrap();
+    let seen = wait_for(&mut rx, &r.session, |e| {
+        matches!(e, Event::PermissionRequest { .. })
+    })
+    .await;
+    let req_id = match &seen.last().unwrap().event {
+        Event::PermissionRequest { request_id, .. } => request_id.clone(),
+        _ => unreachable!(),
+    };
+    assert!(r
+        .rt
+        .respond_permission(&req_id, PermissionDecision::AllowSession));
+    let ev = collect_turn(&mut rx, &r.session).await;
+    assert!(
+        !kinds(&ev).contains(&"permission_request"),
+        "c3 must not prompt again"
+    );
+    assert_eq!(r.tools.executed().len(), 2);
+    wait_idle(&r.rt, &r.session).await;
+
+    // Turn 3: grant persists for the session.
+    r.rt.send_turn(&r.session, "three", TurnOptions::default())
+        .await
+        .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    assert!(!kinds(&ev).contains(&"permission_request"));
+    assert_eq!(r.tools.executed().len(), 3);
+}
+
+#[tokio::test]
+async fn cancel_during_tool_execution() {
+    let tools = MockTools::new().hanging("slow", false, RiskLevel::Low);
+    let steps = vec![MockStep::Chunks(vec![
+        LlmChunk::ToolCall(call("c1", "slow", "{}")),
+        LlmChunk::ToolCall(call("c2", "slow", "{}")),
+    ])];
+    let r = rig(steps, tools).await;
+    let mut rx = r.rt.subscribe();
+    let turn_id = r.rt.send_turn(&r.session, "go", allow_all()).await.unwrap();
+
+    for _ in 0..200 {
+        if !r.tools.executed().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!r.rt.cancel_turn(&r.session, Some("not-the-turn")));
+    assert!(r.rt.cancel_turn(&r.session, Some(&turn_id)));
+    let ev = collect_turn(&mut rx, &r.session).await;
+
+    let cancelled = ev.iter().find_map(|e| match &e.event {
+        Event::ToolsCancelled { tools, reason } => Some((tools.clone(), *reason)),
+        _ => None,
+    });
+    let (tools, reason) = cancelled.expect("tools_cancelled");
+    assert_eq!(tools.len(), 2);
+    assert_eq!(reason, CancelReason::UserCancel);
+    assert!(matches!(
+        ev.last().unwrap().event,
+        Event::TurnComplete { .. }
+    ));
+    // No second model round.
+    assert_eq!(r.llm.requests().len(), 1);
+    // History stays valid: both calls answered.
+    let stored = r.store.load_messages(&r.session).await.unwrap();
+    assert_eq!(stored.iter().filter(|m| m.role == Role::Tool).count(), 2);
+    wait_idle(&r.rt, &r.session).await;
+}
+
+#[tokio::test]
+async fn cancel_during_model_stream_keeps_partial_text() {
+    let r = rig(
+        vec![MockStep::HangAfter(vec![LlmChunk::Text("partial".into())])],
+        echo_tools(),
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "go", TurnOptions::default())
+        .await
+        .unwrap();
+    wait_for(&mut rx, &r.session, |e| {
+        matches!(e, Event::TextDelta { .. })
+    })
+    .await;
+    assert!(r.rt.cancel_turn(&r.session, None));
+    let ev = collect_turn(&mut rx, &r.session).await;
+    assert_eq!(kinds(&ev), vec!["status", "turn_complete"]);
+    let stored = r.store.load_messages(&r.session).await.unwrap();
+    assert_eq!(stored.last().unwrap().content, "partial");
+    wait_idle(&r.rt, &r.session).await;
+    assert!(
+        !r.rt.cancel_turn(&r.session, None),
+        "nothing left to cancel"
+    );
+}
+
+#[tokio::test]
+async fn cancel_while_waiting_for_permission() {
+    let gate = Arc::new(InteractiveGate::new());
+    let r = rig_with(
+        vec![MockStep::tool("c1", "write", "{}")],
+        echo_tools(),
+        gate,
+        RuntimeConfig::default(),
+        None,
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "go", TurnOptions::default())
+        .await
+        .unwrap();
+    wait_for(&mut rx, &r.session, |e| {
+        matches!(e, Event::PermissionRequest { .. })
+    })
+    .await;
+    r.rt.cancel_turn(&r.session, None);
+    let ev = collect_turn(&mut rx, &r.session).await;
+    assert!(kinds(&ev).contains(&"tools_cancelled"));
+    assert!(r.tools.executed().is_empty());
+}
+
+#[tokio::test]
+async fn single_owner_lock() {
+    let r = rig(vec![MockStep::HangAfter(vec![])], echo_tools()).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "one", TurnOptions::default())
+        .await
+        .unwrap();
+    assert!(r.rt.is_busy(&r.session));
+    let err =
+        r.rt.send_turn(&r.session, "two", TurnOptions::default())
+            .await
+            .unwrap_err();
+    assert!(matches!(err, RuntimeError::SessionBusy(_)));
+
+    // A different session is independent.
+    let other =
+        r.rt.create_session(pipishrimp_protocol::SessionCreateParams::default())
+            .await
+            .unwrap();
+    r.rt.send_turn(&other.id, "parallel", TurnOptions::default())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &other.id).await;
+
+    r.rt.cancel_turn(&r.session, None);
+    collect_turn(&mut rx, &r.session).await;
+    wait_idle(&r.rt, &r.session).await;
+    r.rt.send_turn(&r.session, "three", TurnOptions::default())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+}
+
+#[tokio::test]
+async fn unknown_session_is_an_error() {
+    let r = rig(vec![], echo_tools()).await;
+    let err =
+        r.rt.send_turn("nope", "x", TurnOptions::default())
+            .await
+            .unwrap_err();
+    assert!(matches!(err, RuntimeError::SessionNotFound(_)));
+    assert!(r.rt.resume_session("nope").await.is_err());
+}
+
+#[tokio::test]
+async fn seq_is_monotonic_per_session_and_replay_works() {
+    let r = rig(
+        vec![MockStep::tool("c1", "echo", "{}"), MockStep::text("done")],
+        echo_tools(),
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "hi", TurnOptions::default())
+        .await
+        .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    let seqs: Vec<u64> = ev.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, (1..=ev.len() as u64).collect::<Vec<_>>());
+    assert!(ev.iter().all(|e| e.turn_id.is_some()));
+
+    let all = r.rt.replay(&r.session, 0).unwrap();
+    assert_eq!(all.events.len(), ev.len());
+    assert!(!all.truncated);
+    let tail = r.rt.replay(&r.session, 2).unwrap();
+    assert_eq!(tail.events.first().unwrap().seq, 3);
+    assert!(r.rt.replay(&r.session, 999).unwrap().events.is_empty());
+
+    // Second turn continues the numbering.
+    wait_idle(&r.rt, &r.session).await;
+    r.rt.send_turn(&r.session, "again", TurnOptions::default())
+        .await
+        .unwrap();
+    let ev2 = collect_turn(&mut rx, &r.session).await;
+    assert_eq!(ev2[0].seq, ev.len() as u64 + 1);
+    let (_, count, last_seq) = r.rt.resume_session(&r.session).await.unwrap();
+    assert_eq!(last_seq, ev.len() as u64 + ev2.len() as u64);
+    assert_eq!(count, 6);
+}
+
+#[tokio::test]
+async fn replay_buffer_is_bounded() {
+    let cfg = RuntimeConfig {
+        replay_capacity: 3,
+        ..Default::default()
+    };
+    let r = rig_with(
+        vec![MockStep::tool("c1", "echo", "{}"), MockStep::text("done")],
+        echo_tools(),
+        Arc::new(PolicyGate),
+        cfg,
+        None,
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "hi", TurnOptions::default())
+        .await
+        .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    assert_eq!(ev.len(), 4);
+    let rep = r.rt.replay(&r.session, 0).unwrap();
+    assert_eq!(rep.events.len(), 3);
+    assert_eq!(rep.events[0].seq, 2);
+    assert!(rep.truncated);
+    assert!(!r.rt.replay(&r.session, 1).unwrap().truncated);
+}
+
+#[tokio::test]
+async fn max_tool_rounds_ends_with_error() {
+    let steps: Vec<_> = (0..10)
+        .map(|i| MockStep::tool(&format!("c{i}"), "echo", "{}"))
+        .collect();
+    let cfg = RuntimeConfig {
+        max_tool_rounds: 2,
+        ..Default::default()
+    };
+    let r = rig_with(steps, echo_tools(), Arc::new(PolicyGate), cfg, None).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "loop", TurnOptions::default())
+        .await
+        .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    match &ev.last().unwrap().event {
+        Event::Error { error } => assert!(error.contains("max tool rounds")),
+        e => panic!("{e:?}"),
+    }
+    assert_eq!(r.llm.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn llm_failure_and_tool_error_paths() {
+    let r = rig(vec![MockStep::Fail("boom".into())], echo_tools()).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "x", TurnOptions::default())
+        .await
+        .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    assert!(matches!(&ev.last().unwrap().event, Event::Error { error } if error.contains("boom")));
+    wait_idle(&r.rt, &r.session).await;
+
+    // Unknown tool: executor error becomes an error tool result, loop continues.
+    r.llm.push(MockStep::tool("c1", "nonexistent", "{}"));
+    r.llm.push(MockStep::text("recovered"));
+    r.rt.send_turn(&r.session, "y", allow_all()).await.unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    assert!(ev
+        .iter()
+        .any(|e| matches!(&e.event, Event::ToolResult { is_error: true, .. })));
+    assert!(matches!(
+        ev.last().unwrap().event,
+        Event::TurnComplete { .. }
+    ));
+}
+
+#[tokio::test]
+async fn history_is_loaded_across_turns_and_system_prompt_applied() {
+    let cfg = RuntimeConfig {
+        system_prompt: Some("be brief".into()),
+        ..Default::default()
+    };
+    let r = rig_with(
+        vec![MockStep::text("a1"), MockStep::text("a2")],
+        echo_tools(),
+        Arc::new(PolicyGate),
+        cfg,
+        None,
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "q1", TurnOptions::default())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    wait_idle(&r.rt, &r.session).await;
+    r.rt.send_turn(
+        &r.session,
+        "q2",
+        TurnOptions {
+            model: Some("big".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    let reqs = r.llm.requests();
+    assert_eq!(reqs[1].messages.len(), 3);
+    assert_eq!(reqs[1].system.as_deref(), Some("be brief"));
+    assert_eq!(reqs[1].model.as_deref(), Some("big"));
+}
+
+// ------------------------------------------------------------- completion
+
+#[cfg(unix)]
+mod completion {
+    use super::*;
+    use pipishrimp_core::completion::{AcceptanceCommand, CompletionContract};
+
+    fn contract(cmd: &str) -> CompletionContract {
+        CompletionContract {
+            require_non_empty: true,
+            require_delivery_report: false,
+            acceptance_commands: vec![AcceptanceCommand::new(cmd)],
+            max_repair_turns: 1,
+        }
+    }
+
+    fn opts(c: CompletionContract) -> TurnOptions {
+        TurnOptions {
+            completion: Some(c),
+            permission_mode: Some(PermissionMode::AllowAll),
+            ..Default::default()
+        }
+    }
+
+    fn completion_states(ev: &[pipishrimp_protocol::EventEnvelope]) -> Vec<CompletionState> {
+        ev.iter()
+            .filter_map(|e| match &e.event {
+                Event::CompletionUpdate { state, .. } => Some(*state),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn dir_rig(steps: Vec<MockStep>, tools: MockTools, dir: &std::path::Path) -> Rig {
+        rig_with(
+            steps,
+            tools,
+            Arc::new(PolicyGate),
+            RuntimeConfig::default(),
+            Some(dir.to_string_lossy().into()),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn acceptance_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir_rig(vec![MockStep::text("work done")], echo_tools(), dir.path()).await;
+        let mut rx = r.rt.subscribe();
+        r.rt.send_turn(&r.session, "go", opts(contract("true")))
+            .await
+            .unwrap();
+        let ev = collect_turn(&mut rx, &r.session).await;
+        assert_eq!(
+            completion_states(&ev),
+            vec![CompletionState::Verifying, CompletionState::Accepted]
+        );
+        assert!(matches!(
+            ev.last().unwrap().event,
+            Event::TurnComplete { .. }
+        ));
+        let ledger = r.rt.completion_ledger(&r.session).unwrap();
+        assert_eq!(ledger.entries.len(), 1);
+        assert_eq!(ledger.entries[0].status, "pass");
+        assert_eq!(ledger.entries[0].repairs, 0);
+        let md = pipishrimp_core::completion::render_completion_ledger_markdown(&ledger);
+        assert!(md.contains("acceptance: true"));
+    }
+
+    #[tokio::test]
+    async fn acceptance_fail_then_repair_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ok.txt");
+        let m2 = marker.clone();
+        let tools = MockTools::new().tool("make_file", false, RiskLevel::Low, move |_| {
+            std::fs::write(&m2, "x").unwrap();
+            ToolOutput::ok("made")
+        });
+        let steps = vec![
+            MockStep::text("first attempt"),
+            MockStep::tool("c1", "make_file", "{}"),
+            MockStep::text("fixed it"),
+        ];
+        let r = dir_rig(steps, tools, dir.path()).await;
+        let mut rx = r.rt.subscribe();
+        r.rt.send_turn(&r.session, "go", opts(contract("test -f ok.txt")))
+            .await
+            .unwrap();
+        let ev = collect_turn(&mut rx, &r.session).await;
+        assert_eq!(
+            completion_states(&ev),
+            vec![
+                CompletionState::Verifying,
+                CompletionState::Running,
+                CompletionState::Verifying,
+                CompletionState::Accepted
+            ]
+        );
+        assert!(matches!(
+            ev.last().unwrap().event,
+            Event::TurnComplete { .. }
+        ));
+        // The repair message reached the model in the same session history.
+        let reqs = r.llm.requests();
+        let last_user = reqs[1]
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User)
+            .unwrap();
+        assert!(last_user.content.contains("没有通过完成检查"));
+        assert!(last_user.content.contains("acceptance_failed"));
+        let ledger = r.rt.completion_ledger(&r.session).unwrap();
+        assert_eq!(
+            (ledger.entries[0].status.as_str(), ledger.entries[0].repairs),
+            ("pass", 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn acceptance_fail_after_repairs_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir_rig(
+            vec![MockStep::text("a"), MockStep::text("b")],
+            echo_tools(),
+            dir.path(),
+        )
+        .await;
+        let mut rx = r.rt.subscribe();
+        r.rt.send_turn(&r.session, "go", opts(contract("exit 7")))
+            .await
+            .unwrap();
+        let ev = collect_turn(&mut rx, &r.session).await;
+        assert_eq!(
+            *completion_states(&ev).last().unwrap(),
+            CompletionState::Rejected
+        );
+        match &ev.last().unwrap().event {
+            Event::Error { error } => {
+                assert!(error.starts_with("Completion rejected"));
+                assert!(error.contains("acceptance_failed") && error.contains('7'));
+            }
+            e => panic!("{e:?}"),
+        }
+        let ledger = r.rt.completion_ledger(&r.session).unwrap();
+        assert_eq!(
+            (ledger.entries[0].status.as_str(), ledger.entries[0].repairs),
+            ("failed", 1)
+        );
+        assert!(ledger.entries[0].reasons[0].contains("acceptance_failed"));
+        wait_idle(&r.rt, &r.session).await;
+    }
+
+    #[tokio::test]
+    async fn zero_repair_budget_rejects_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir_rig(vec![MockStep::text("a")], echo_tools(), dir.path()).await;
+        let mut rx = r.rt.subscribe();
+        let mut c = contract("false");
+        c.max_repair_turns = 0;
+        r.rt.send_turn(&r.session, "go", opts(c)).await.unwrap();
+        let ev = collect_turn(&mut rx, &r.session).await;
+        assert_eq!(
+            completion_states(&ev),
+            vec![CompletionState::Verifying, CompletionState::Rejected]
+        );
+        assert_eq!(r.llm.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn empty_output_is_rejected_and_stall_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        // Same tool 3 rounds in a row, then an empty answer; acceptance fails.
+        let steps = vec![
+            MockStep::tool("c1", "echo", "{}"),
+            MockStep::tool("c2", "echo", "{}"),
+            MockStep::tool("c3", "echo", "{}"),
+            MockStep::text("looped, nothing changed"),
+            MockStep::text("still nothing"),
+        ];
+        let r = dir_rig(steps, echo_tools(), dir.path()).await;
+        let mut rx = r.rt.subscribe();
+        let mut c = contract("false");
+        c.require_delivery_report = true;
+        r.rt.send_turn(&r.session, "go", opts(c)).await.unwrap();
+        let ev = collect_turn(&mut rx, &r.session).await;
+        let states = completion_states(&ev);
+        assert!(states.contains(&CompletionState::Stalled), "{states:?}");
+        let stalled_detail = ev.iter().find_map(|e| match &e.event {
+            Event::CompletionUpdate {
+                state: CompletionState::Stalled,
+                detail,
+            } => detail.clone(),
+            _ => None,
+        });
+        assert!(stalled_detail.unwrap().contains("stalled_tools"));
+        assert_eq!(*states.last().unwrap(), CompletionState::Rejected);
+        // The repair prompt included the stall nudge and the delivery requirement.
+        let reqs = r.llm.requests();
+        let repair = reqs
+            .last()
+            .unwrap()
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User)
+            .unwrap();
+        assert!(repair.content.contains("检测到任务可能卡住"));
+        assert!(repair.content.contains("delivery_invalid"));
+        match &ev.last().unwrap().event {
+            Event::Error { error } => assert!(error.contains("stalled_tools")),
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_work_dir_blocks_acceptance() {
+        let r = rig(vec![MockStep::text("a"), MockStep::text("b")], echo_tools()).await;
+        let mut rx = r.rt.subscribe();
+        r.rt.send_turn(&r.session, "go", opts(contract("true")))
+            .await
+            .unwrap();
+        let ev = collect_turn(&mut rx, &r.session).await;
+        match &ev.last().unwrap().event {
+            Event::Error { error } => assert!(error.contains("acceptance_blocked")),
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_during_acceptance() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir_rig(vec![MockStep::text("a")], echo_tools(), dir.path()).await;
+        let mut rx = r.rt.subscribe();
+        r.rt.send_turn(&r.session, "go", opts(contract("sleep 30")))
+            .await
+            .unwrap();
+        wait_for(&mut rx, &r.session, |e| {
+            matches!(
+                e,
+                Event::CompletionUpdate {
+                    state: CompletionState::Verifying,
+                    ..
+                }
+            )
+        })
+        .await;
+        r.rt.cancel_turn(&r.session, None);
+        let ev = collect_turn(&mut rx, &r.session).await;
+        assert!(matches!(
+            ev.last().unwrap().event,
+            Event::TurnComplete { .. }
+        ));
+        assert!(r
+            .rt
+            .completion_ledger(&r.session)
+            .unwrap()
+            .entries
+            .is_empty());
+    }
+}

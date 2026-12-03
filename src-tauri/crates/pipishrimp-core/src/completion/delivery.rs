@@ -52,41 +52,73 @@ pub fn parse_delivery_report(text: &str) -> Result<DeliveryReport, ParseError> {
     let Some(payload) = payload else {
         return Err((K::Missing, "缺少 [[DELIVERY]] 交付块。".into()));
     };
-    let parsed: Value = serde_json::from_str(&payload)
-        .map_err(|_| (K::InvalidJson, "[[DELIVERY]] 块内不是合法 JSON。".to_string()))?;
+    let parsed: Value = serde_json::from_str(&payload).map_err(|_| {
+        (
+            K::InvalidJson,
+            "[[DELIVERY]] 块内不是合法 JSON。".to_string(),
+        )
+    })?;
     let Some(obj) = parsed.as_object() else {
         return Err((K::NotObject, "[[DELIVERY]] 块必须是 JSON 对象。".into()));
     };
-    let summary = obj.get("summary").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let summary = obj
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let Some(summary) = summary else {
         return Err((K::MissingSummary, "[[DELIVERY]] 缺少非空 summary。".into()));
     };
-    let bad_files: ParseError = (K::InvalidFilesChanged, "[[DELIVERY]] 的 files_changed 必须是字符串数组。".to_string());
+    let bad_files: ParseError = (
+        K::InvalidFilesChanged,
+        "[[DELIVERY]] 的 files_changed 必须是字符串数组。".to_string(),
+    );
     let files: Vec<String> = obj
         .get("files_changed")
         .and_then(Value::as_array)
         .ok_or_else(|| bad_files.clone())?
         .iter()
-        .map(|v| v.as_str().map(String::from).ok_or_else(|| bad_files.clone()))
+        .map(|v| {
+            v.as_str()
+                .map(String::from)
+                .ok_or_else(|| bad_files.clone())
+        })
         .collect::<Result<_, _>>()?;
     let Some(cmds) = obj.get("commands_run").and_then(Value::as_array) else {
-        return Err((K::InvalidCommandsRun, "[[DELIVERY]] 的 commands_run 必须是数组。".into()));
+        return Err((
+            K::InvalidCommandsRun,
+            "[[DELIVERY]] 的 commands_run 必须是数组。".into(),
+        ));
     };
     let mut commands_run = Vec::new();
     for e in cmds {
-        let command = e.get("command").and_then(Value::as_str).filter(|c| !c.trim().is_empty());
-        let exit = e.get("exit_code").and_then(Value::as_f64).filter(|x| x.is_finite());
+        let command = e
+            .get("command")
+            .and_then(Value::as_str)
+            .filter(|c| !c.trim().is_empty());
+        let exit = e
+            .get("exit_code")
+            .and_then(Value::as_f64)
+            .filter(|x| x.is_finite());
         match (command, exit) {
-            (Some(c), Some(x)) => commands_run.push(DeliveryCommandRun { command: c.into(), exit_code: x as i64 }),
+            (Some(c), Some(x)) => commands_run.push(DeliveryCommandRun {
+                command: c.into(),
+                exit_code: x as i64,
+            }),
             _ => {
                 return Err((
                     K::InvalidCommandsRun,
-                    "[[DELIVERY]] 的 commands_run 元素必须包含 command 字符串和数字 exit_code。".into(),
+                    "[[DELIVERY]] 的 commands_run 元素必须包含 command 字符串和数字 exit_code。"
+                        .into(),
                 ))
             }
         }
     }
-    Ok(DeliveryReport { summary: summary.to_string(), files_changed: files, commands_run })
+    Ok(DeliveryReport {
+        summary: summary.to_string(),
+        files_changed: files,
+        commands_run,
+    })
 }
 
 #[cfg(test)]
@@ -103,13 +135,26 @@ mod tests {
     #[test]
     fn ignores_fenced_blocks_and_reports_kinds() {
         let fenced = format!("```\n{DELIVERY_EXAMPLE}\n```");
-        assert_eq!(parse_delivery_report(&fenced).unwrap_err().0, DeliveryParseFailureKind::Missing);
-        let bad = |s: &str| parse_delivery_report(&format!("[[DELIVERY]]{s}[[/DELIVERY]]")).unwrap_err().0;
+        assert_eq!(
+            parse_delivery_report(&fenced).unwrap_err().0,
+            DeliveryParseFailureKind::Missing
+        );
+        let bad = |s: &str| {
+            parse_delivery_report(&format!("[[DELIVERY]]{s}[[/DELIVERY]]"))
+                .unwrap_err()
+                .0
+        };
         assert_eq!(bad("nope"), DeliveryParseFailureKind::InvalidJson);
         assert_eq!(bad("[1]"), DeliveryParseFailureKind::NotObject);
         assert_eq!(bad("{}"), DeliveryParseFailureKind::MissingSummary);
-        assert_eq!(bad(r#"{"summary":"x","files_changed":[1]}"#), DeliveryParseFailureKind::InvalidFilesChanged);
-        assert_eq!(bad(r#"{"summary":"x","files_changed":[]}"#), DeliveryParseFailureKind::InvalidCommandsRun);
+        assert_eq!(
+            bad(r#"{"summary":"x","files_changed":[1]}"#),
+            DeliveryParseFailureKind::InvalidFilesChanged
+        );
+        assert_eq!(
+            bad(r#"{"summary":"x","files_changed":[]}"#),
+            DeliveryParseFailureKind::InvalidCommandsRun
+        );
         assert_eq!(
             bad(r#"{"summary":"x","files_changed":[],"commands_run":[{"command":"a"}]}"#),
             DeliveryParseFailureKind::InvalidCommandsRun

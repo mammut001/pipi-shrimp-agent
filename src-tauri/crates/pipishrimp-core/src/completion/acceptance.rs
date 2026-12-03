@@ -49,7 +49,10 @@ fn truncate_chars(text: &str, max: usize) -> String {
     format!("{head}\n... [已截断]")
 }
 
-pub fn format_acceptance_output_for_repair(result: &AcceptanceCommandResult, max_chars: usize) -> String {
+pub fn format_acceptance_output_for_repair(
+    result: &AcceptanceCommandResult,
+    max_chars: usize,
+) -> String {
     let mut parts = Vec::new();
     if !result.stdout.is_empty() {
         parts.push(format!("stdout:\n{}", result.stdout));
@@ -61,7 +64,14 @@ pub fn format_acceptance_output_for_repair(result: &AcceptanceCommandResult, max
         parts.push(format!("detail: {d}"));
     }
     let combined = parts.join("\n");
-    truncate_chars(if combined.is_empty() { "(无输出)" } else { &combined }, max_chars)
+    truncate_chars(
+        if combined.is_empty() {
+            "(无输出)"
+        } else {
+            &combined
+        },
+        max_chars,
+    )
 }
 
 fn blocked(command: &str, detail: String) -> AcceptanceCommandResult {
@@ -93,7 +103,11 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-async fn run_one(item: &AcceptanceCommand, work_dir: &str, cancel: Option<&CancellationToken>) -> AcceptanceCommandResult {
+async fn run_one(
+    item: &AcceptanceCommand,
+    work_dir: &str,
+    cancel: Option<&CancellationToken>,
+) -> AcceptanceCommandResult {
     let started = Instant::now();
     let timeout = Duration::from_millis(item.timeout_ms.unwrap_or(DEFAULT_ACCEPTANCE_TIMEOUT_MS));
     let mut cmd = if cfg!(windows) {
@@ -138,14 +152,38 @@ async fn run_one(item: &AcceptanceCommand, work_dir: &str, cancel: Option<&Cance
     let (status, exit_code, detail) = match end {
         End::Exited(Ok(s)) => match s.code() {
             Some(0) => (AcceptanceRunStatus::Pass, Some(0), None),
-            Some(c) => (AcceptanceRunStatus::Failed, Some(c), Some(format!("命令退出码为 {c}。"))),
-            None => (AcceptanceRunStatus::Failed, None, Some("命令被信号终止。".to_string())),
+            Some(c) => (
+                AcceptanceRunStatus::Failed,
+                Some(c),
+                Some(format!("命令退出码为 {c}。")),
+            ),
+            None => (
+                AcceptanceRunStatus::Failed,
+                None,
+                Some("命令被信号终止。".to_string()),
+            ),
         },
         End::Exited(Err(e)) => (AcceptanceRunStatus::Failed, None, Some(e.to_string())),
-        End::TimedOut => (AcceptanceRunStatus::Failed, None, Some(format!("命令超时（{} ms）。", timeout.as_millis()))),
-        End::Cancelled => (AcceptanceRunStatus::Failed, None, Some("命令被取消。".to_string())),
+        End::TimedOut => (
+            AcceptanceRunStatus::Failed,
+            None,
+            Some(format!("命令超时（{} ms）。", timeout.as_millis())),
+        ),
+        End::Cancelled => (
+            AcceptanceRunStatus::Failed,
+            None,
+            Some("命令被取消。".to_string()),
+        ),
     };
-    AcceptanceCommandResult { command: item.command.clone(), status, exit_code, stdout, stderr, detail, duration_ms }
+    AcceptanceCommandResult {
+        command: item.command.clone(),
+        status,
+        exit_code,
+        stdout,
+        stderr,
+        detail,
+        duration_ms,
+    }
 }
 
 /// Run commands sequentially (all of them, even after a failure, like TS).
@@ -157,7 +195,12 @@ pub async fn run_acceptance_commands(
     let Some(dir) = deps.work_dir.as_deref() else {
         return commands
             .iter()
-            .map(|c| blocked(&c.command, "验收命令需要项目目录，但当前没有 workDir。".into()))
+            .map(|c| {
+                blocked(
+                    &c.command,
+                    "验收命令需要项目目录，但当前没有 workDir。".into(),
+                )
+            })
             .collect();
     };
     let mut out = Vec::with_capacity(commands.len());
@@ -172,7 +215,10 @@ mod tests {
     use super::*;
 
     fn deps(dir: &std::path::Path) -> AcceptanceRunDeps {
-        AcceptanceRunDeps { work_dir: Some(dir.to_string_lossy().into()), cancel: None }
+        AcceptanceRunDeps {
+            work_dir: Some(dir.to_string_lossy().into()),
+            cancel: None,
+        }
     }
 
     #[tokio::test]
@@ -195,16 +241,27 @@ mod tests {
     async fn runs_in_work_dir_and_blocks_without_one() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("marker.txt"), "x").unwrap();
-        let r = run_acceptance_commands(&[AcceptanceCommand::new("test -f marker.txt")], &deps(dir.path())).await;
+        let r = run_acceptance_commands(
+            &[AcceptanceCommand::new("test -f marker.txt")],
+            &deps(dir.path()),
+        )
+        .await;
         assert_eq!(r[0].status, AcceptanceRunStatus::Pass);
-        let r = run_acceptance_commands(&[AcceptanceCommand::new("true")], &AcceptanceRunDeps::default()).await;
+        let r = run_acceptance_commands(
+            &[AcceptanceCommand::new("true")],
+            &AcceptanceRunDeps::default(),
+        )
+        .await;
         assert_eq!(r[0].status, AcceptanceRunStatus::Blocked);
     }
 
     #[tokio::test]
     async fn timeout_kills_command() {
         let dir = tempfile::tempdir().unwrap();
-        let cmd = AcceptanceCommand { command: "sleep 30".into(), timeout_ms: Some(100) };
+        let cmd = AcceptanceCommand {
+            command: "sleep 30".into(),
+            timeout_ms: Some(100),
+        };
         let r = run_acceptance_commands(&[cmd], &deps(dir.path())).await;
         assert_eq!(r[0].status, AcceptanceRunStatus::Failed);
         assert!(r[0].detail.as_deref().unwrap().contains("超时"));

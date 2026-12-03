@@ -40,10 +40,22 @@ fn is_false(b: &bool) -> bool {
 
 impl ChatMessage {
     pub fn user(text: impl Into<String>) -> Self {
-        Self { role: Role::User, content: text.into(), tool_calls: vec![], tool_call_id: None, is_error: false }
+        Self {
+            role: Role::User,
+            content: text.into(),
+            tool_calls: vec![],
+            tool_call_id: None,
+            is_error: false,
+        }
     }
     pub fn assistant(text: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
-        Self { role: Role::Assistant, content: text.into(), tool_calls, tool_call_id: None, is_error: false }
+        Self {
+            role: Role::Assistant,
+            content: text.into(),
+            tool_calls,
+            tool_call_id: None,
+            is_error: false,
+        }
     }
     pub fn tool_result(id: impl Into<String>, content: impl Into<String>, is_error: bool) -> Self {
         Self {
@@ -124,10 +136,16 @@ pub struct ToolOutput {
 
 impl ToolOutput {
     pub fn ok(content: impl Into<String>) -> Self {
-        Self { content: content.into(), is_error: false }
+        Self {
+            content: content.into(),
+            is_error: false,
+        }
     }
     pub fn error(content: impl Into<String>) -> Self {
-        Self { content: content.into(), is_error: true }
+        Self {
+            content: content.into(),
+            is_error: true,
+        }
     }
 }
 
@@ -179,7 +197,11 @@ pub struct PermissionQuery {
 pub trait PermissionGate: Send + Sync {
     /// Decide whether a tool call may run. Must return promptly (as `Deny`)
     /// when `cancel` fires.
-    async fn decide(&self, query: &PermissionQuery, cancel: &CancellationToken) -> PermissionDecision;
+    async fn decide(
+        &self,
+        query: &PermissionQuery,
+        cancel: &CancellationToken,
+    ) -> PermissionDecision;
 
     /// Deliver a client's answer to an outstanding request. Returns false when
     /// the request is unknown (always, for headless gates).

@@ -8,10 +8,11 @@
 //! live events (follow up with `events.replay`).
 
 use crate::completion::CompletionContract;
-use crate::runtime::{RuntimeDeps, RuntimeConfig, RuntimeError, SessionRuntime, TurnOptions};
+use crate::runtime::{RuntimeConfig, RuntimeDeps, RuntimeError, SessionRuntime, TurnOptions};
 use pipishrimp_protocol::{
-    error_code, method, InitializeParams, InitializeResult, Notification, PermissionRespondParams, Request,
-    RequestId, SessionCreateParams, SessionRef, TurnCancelParams, TurnSendParams, TurnSendResult, PROTOCOL_VERSION,
+    error_code, method, InitializeParams, InitializeResult, Notification, PermissionRespondParams,
+    Request, RequestId, SessionCreateParams, SessionRef, TurnCancelParams, TurnSendParams,
+    TurnSendResult, PROTOCOL_VERSION,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -27,12 +28,21 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    serve_with_runtime(reader, writer, SessionRuntime::new(deps, RuntimeConfig::default())).await
+    serve_with_runtime(
+        reader,
+        writer,
+        SessionRuntime::new(deps, RuntimeConfig::default()),
+    )
+    .await
 }
 
 /// Serve one client connection on an existing runtime. Returns when the
 /// reader hits EOF; running turns are cancelled at that point.
-pub async fn serve_with_runtime<R, W>(reader: R, mut writer: W, runtime: SessionRuntime) -> std::io::Result<()>
+pub async fn serve_with_runtime<R, W>(
+    reader: R,
+    mut writer: W,
+    runtime: SessionRuntime,
+) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -120,22 +130,43 @@ impl From<RuntimeError> for RpcFail {
 }
 
 fn params<T: DeserializeOwned>(v: Value) -> Result<T, RpcFail> {
-    serde_json::from_value(v).map_err(|e| RpcFail(error_code::INVALID_PARAMS, format!("invalid params: {e}")))
+    serde_json::from_value(v)
+        .map_err(|e| RpcFail(error_code::INVALID_PARAMS, format!("invalid params: {e}")))
 }
 
-async fn handle_line(runtime: &SessionRuntime, line: &str, initialized: &mut bool) -> Option<Value> {
+async fn handle_line(
+    runtime: &SessionRuntime,
+    line: &str,
+    initialized: &mut bool,
+) -> Option<Value> {
     let value: Value = match serde_json::from_str(line) {
         Ok(v) => v,
-        Err(e) => return Some(err_response(None, error_code::PARSE_ERROR, format!("parse error: {e}"))),
+        Err(e) => {
+            return Some(err_response(
+                None,
+                error_code::PARSE_ERROR,
+                format!("parse error: {e}"),
+            ))
+        }
     };
     // Notifications from the client (no id) get no reply.
     value.get("id")?;
     let req: Request = match serde_json::from_value(value) {
         Ok(r) => r,
-        Err(e) => return Some(err_response(None, error_code::INVALID_REQUEST, format!("invalid request: {e}"))),
+        Err(e) => {
+            return Some(err_response(
+                None,
+                error_code::INVALID_REQUEST,
+                format!("invalid request: {e}"),
+            ))
+        }
     };
     if req.method != method::INITIALIZE && !*initialized {
-        return Some(err_response(Some(&req.id), error_code::INVALID_REQUEST, "not initialized: call `initialize` first"));
+        return Some(err_response(
+            Some(&req.id),
+            error_code::INVALID_REQUEST,
+            "not initialized: call `initialize` first",
+        ));
     }
     match dispatch(runtime, &req, initialized).await {
         Ok(result) => Some(ok_response(&req.id, result)),
@@ -143,7 +174,11 @@ async fn handle_line(runtime: &SessionRuntime, line: &str, initialized: &mut boo
     }
 }
 
-async fn dispatch(runtime: &SessionRuntime, req: &Request, initialized: &mut bool) -> Result<Value, RpcFail> {
+async fn dispatch(
+    runtime: &SessionRuntime,
+    req: &Request,
+    initialized: &mut bool,
+) -> Result<Value, RpcFail> {
     let p = req.params.clone();
     match req.method.as_str() {
         method::INITIALIZE => {
@@ -151,11 +186,20 @@ async fn dispatch(runtime: &SessionRuntime, req: &Request, initialized: &mut boo
             if ip.protocol_version != PROTOCOL_VERSION {
                 return Err(RpcFail(
                     error_code::INVALID_PARAMS,
-                    format!("unsupported protocol version {} (core speaks {PROTOCOL_VERSION})", ip.protocol_version),
+                    format!(
+                        "unsupported protocol version {} (core speaks {PROTOCOL_VERSION})",
+                        ip.protocol_version
+                    ),
                 ));
             }
             *initialized = true;
-            let tools = runtime.deps().tools.list_tools().into_iter().map(|t| t.name).collect();
+            let tools = runtime
+                .deps()
+                .tools
+                .list_tools()
+                .into_iter()
+                .map(|t| t.name)
+                .collect();
             Ok(serde_json::to_value(InitializeResult {
                 protocol_version: PROTOCOL_VERSION,
                 core_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -164,14 +208,20 @@ async fn dispatch(runtime: &SessionRuntime, req: &Request, initialized: &mut boo
             .unwrap())
         }
         method::SESSION_CREATE => {
-            let cp: SessionCreateParams = if p.is_null() { Default::default() } else { params(p)? };
+            let cp: SessionCreateParams = if p.is_null() {
+                Default::default()
+            } else {
+                params(p)?
+            };
             let meta = runtime.create_session(cp).await?;
             Ok(json!({ "sessionId": meta.id, "session": meta }))
         }
         method::SESSION_RESUME => {
             let r: SessionRef = params(p)?;
             let (meta, count, last_seq) = runtime.resume_session(&r.session_id).await?;
-            Ok(json!({ "sessionId": meta.id, "session": meta, "messageCount": count, "lastSeq": last_seq }))
+            Ok(
+                json!({ "sessionId": meta.id, "session": meta, "messageCount": count, "lastSeq": last_seq }),
+            )
         }
         method::SESSION_LIST => {
             let sessions = runtime.list_sessions().await?;
@@ -179,12 +229,17 @@ async fn dispatch(runtime: &SessionRuntime, req: &Request, initialized: &mut boo
         }
         method::TURN_SEND => {
             let t: TurnSendParams = params(p)?;
-            let completion = (!t.accept_commands.is_empty()).then(|| CompletionContract::from_accept_commands(&t.accept_commands));
+            let completion = (!t.accept_commands.is_empty())
+                .then(|| CompletionContract::from_accept_commands(&t.accept_commands));
             let turn_id = runtime
                 .send_turn(
                     &t.session_id,
                     &t.text,
-                    TurnOptions { model: t.model, permission_mode: t.permission_mode, completion },
+                    TurnOptions {
+                        model: t.model,
+                        permission_mode: t.permission_mode,
+                        completion,
+                    },
                 )
                 .await?;
             Ok(serde_json::to_value(TurnSendResult { turn_id }).unwrap())
@@ -199,7 +254,10 @@ async fn dispatch(runtime: &SessionRuntime, req: &Request, initialized: &mut boo
             if runtime.respond_permission(&r.request_id, r.decision) {
                 Ok(json!({}))
             } else {
-                Err(RpcFail(error_code::INVALID_PARAMS, format!("unknown permission request {}", r.request_id)))
+                Err(RpcFail(
+                    error_code::INVALID_PARAMS,
+                    format!("unknown permission request {}", r.request_id),
+                ))
             }
         }
         EVENTS_REPLAY => {
@@ -214,6 +272,9 @@ async fn dispatch(runtime: &SessionRuntime, req: &Request, initialized: &mut boo
             let replay = runtime.replay(&r.session_id, r.after_seq)?;
             Ok(json!({ "events": replay.events, "truncated": replay.truncated }))
         }
-        other => Err(RpcFail(error_code::METHOD_NOT_FOUND, format!("method not found: {other}"))),
+        other => Err(RpcFail(
+            error_code::METHOD_NOT_FOUND,
+            format!("method not found: {other}"),
+        )),
     }
 }
