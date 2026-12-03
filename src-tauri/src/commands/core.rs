@@ -27,6 +27,23 @@ pub async fn core_request(
     bridge.request(&method, params).await
 }
 
+/// Answer a core -> client request delivered via the `core-request` event.
+/// Exactly one of `result` / `error` (`{code, message, data?}`) is used; with
+/// neither, the result is `null`.
+#[tauri::command]
+pub async fn core_respond(
+    bridge: State<'_, CoreBridge>,
+    id: Value,
+    result: Option<Value>,
+    error: Option<Value>,
+) -> Result<(), String> {
+    let outcome = match error {
+        Some(e) => Err(e),
+        None => Ok(result.unwrap_or(Value::Null)),
+    };
+    bridge.respond(id, outcome).await
+}
+
 #[tauri::command]
 pub async fn core_stop(bridge: State<'_, CoreBridge>) -> Result<(), String> {
     bridge.stop().await

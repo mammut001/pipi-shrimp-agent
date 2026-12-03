@@ -19,6 +19,10 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 pub const EVENT_CORE: &str = "core-event";
 pub const EVENT_EXIT: &str = "core-exit";
+/// Core -> client JSON-RPC requests (`capability.invoke`) and their companion
+/// notifications (`capability.cancel`). Payload: `{id?, method, params}`; answer
+/// requests (those with an `id`) through [`CoreBridge::respond`] / `core_respond`.
+pub const EVENT_REQUEST: &str = "core-request";
 
 /// Sink for events destined to the frontend (same style as the engine `EventSink`).
 pub trait CoreEmitter: Send + Sync + 'static {
@@ -186,6 +190,42 @@ impl CoreBridge {
         }
     }
 
+    /// Answer a core -> client request received via [`EVENT_REQUEST`].
+    /// `id` must be the id from the payload (string or number). `Err` carries
+    /// the JSON-RPC error object (`{code, message, data?}`).
+    pub async fn respond(&self, id: Value, outcome: Result<Value, Value>) -> Result<(), String> {
+        if !(id.is_string() || id.is_number()) {
+            return Err(local_error("respond: id must be a string or number"));
+        }
+        let msg = match outcome {
+            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            Err(err) => {
+                let well_formed = err.get("code").is_some_and(Value::is_i64)
+                    && err.get("message").is_some_and(Value::is_string);
+                let err = if well_formed {
+                    err
+                } else {
+                    let message = err.as_str().map(str::to_string).unwrap_or_else(|| err.to_string());
+                    json!({ "code": -32603, "message": message })
+                };
+                json!({ "jsonrpc": "2.0", "id": id, "error": err })
+            }
+        };
+        let stdin = {
+            let g = self.0.running.lock().await;
+            g.as_ref().ok_or_else(|| local_error("core not started"))?.stdin.clone()
+        };
+        let line = serde_json::to_string(&msg).map_err(|e| local_error(e.to_string()))?;
+        let mut w = stdin.lock().await;
+        async {
+            w.write_all(line.as_bytes()).await?;
+            w.write_all(b"\n").await?;
+            w.flush().await
+        }
+        .await
+        .map_err(|e| local_error(format!("failed to write to core: {e}")))
+    }
+
     /// Kill the child (if any) and wait for it to be reaped.
     pub async fn stop(&self) -> Result<(), String> {
         let taken = self.0.running.lock().await.take();
@@ -241,6 +281,16 @@ fn dispatch_line(line: &str, pending: &Pending, emitter: &dyn CoreEmitter) {
         tracing::warn!("core emitted non-JSON line on stdout: {line}");
         return;
     };
+    // A line with both `id` and `method` is a request FROM the core (e.g.
+    // `capability.invoke`), not a response to ours: hand it to the frontend.
+    if v.get("id").is_some() && v.get("method").and_then(Value::as_str).is_some() {
+        let mut payload = serde_json::Map::new();
+        payload.insert("id".into(), v["id"].take());
+        payload.insert("method".into(), v["method"].take());
+        payload.insert("params".into(), v.get_mut("params").map(Value::take).unwrap_or(Value::Null));
+        emitter.emit(EVENT_REQUEST, Value::Object(payload));
+        return;
+    }
     if let Some(id) = v.get("id").and_then(Value::as_u64) {
         let r = match v.get_mut("error").map(Value::take) {
             Some(err) if !err.is_null() => Err(err.to_string()),
@@ -262,6 +312,12 @@ fn dispatch_line(line: &str, pending: &Pending, emitter: &dyn CoreEmitter) {
             };
             payload.insert("type".into(), json!("events_lagged"));
             emitter.emit(EVENT_CORE, Value::Object(payload));
+        }
+        // Core -> client notification companion of a request (`capability.cancel`).
+        Some(m) if m.starts_with("capability.") => {
+            let method = m.to_string();
+            let params = v.get_mut("params").map(Value::take).unwrap_or(Value::Null);
+            emitter.emit(EVENT_REQUEST, json!({ "method": method, "params": params }));
         }
         _ => {}
     }
