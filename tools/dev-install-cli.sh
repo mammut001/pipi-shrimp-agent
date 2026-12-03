@@ -16,6 +16,10 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 bin="$root/src-tauri/target/cli-release/pipishrimp"
 identifier="com.pipishrimp.cli"
 
+# Local dev builds use thin LTO (rebuilds in seconds, ~2 MB bigger). CI/release builds keep the
+# profile default (fat LTO). Override with PIPISHRIMP_LTO=fat|thin|off.
+export CARGO_PROFILE_CLI_RELEASE_LTO="${PIPISHRIMP_LTO:-thin}"
+
 (cd "$root/src-tauri" && cargo build --profile cli-release -p pipishrimp-cli)
 
 if [ "$(uname)" = "Darwin" ]; then
