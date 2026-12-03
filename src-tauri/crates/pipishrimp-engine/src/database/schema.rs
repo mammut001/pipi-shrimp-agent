@@ -146,7 +146,7 @@ pub(super) fn reconcile_schema(conn: &Connection) -> SqliteResult<bool> {
 
             for actual in columns {
                 if !expected.contains(&actual.as_str()) {
-                    eprintln!(
+                    crate::engine_log!(
                         "🧹 [db] Dropping unrecognised column {}.{} (added by a newer build or manual DDL)",
                         table, actual
                     );
@@ -159,7 +159,7 @@ pub(super) fn reconcile_schema(conn: &Connection) -> SqliteResult<bool> {
             }
         }
     } else {
-        eprintln!(
+        crate::engine_log!(
             "⚠️  [db] SQLite {} < {}; unrecognised columns will not be dropped automatically. \
              Re-init on a newer runtime to clean up.",
             sqlite_version, SQLITE_MIN_DROP_COLUMN_VERSION
@@ -178,7 +178,7 @@ pub(super) fn reconcile_schema(conn: &Connection) -> SqliteResult<bool> {
         )
         .unwrap_or(0);
     if ahead > 0 {
-        eprintln!(
+        crate::engine_log!(
             "🧹 [db] Discarding {} schema_version row(s) > v{} (build is behind the DB)",
             ahead, latest_known
         );
@@ -647,7 +647,7 @@ fn apply_migration(conn: &Connection, version: i64) -> SqliteResult<()> {
  */
 pub fn init_database() -> SqliteResult<()> {
     let db_path = get_db_path();
-    eprintln!("📂 Database path: {:?}", db_path);
+    crate::engine_log!("📂 Database path: {:?}", db_path);
 
     let conn = Connection::open(&db_path)?;
 
@@ -688,20 +688,20 @@ pub fn init_database() -> SqliteResult<()> {
         })
         .join()
         .map_err(|_| storage_error("Database backup worker panicked"))??;
-        eprintln!("🛟 Database backup created at {:?}", backup_path);
+        crate::engine_log!("🛟 Database backup created at {:?}", backup_path);
     }
 
     let current_version = current_schema_version(&conn);
 
     for v in (current_version + 1)..=(LATEST_SCHEMA_VERSION) {
-        eprintln!("🚀 Applying database migration v{}", v);
+        crate::engine_log!("🚀 Applying database migration v{}", v);
         apply_migration(&conn, v)?;
     }
 
     // Initialize swarm snapshot table (always, regardless of version)
     init_swarm_table(&conn)?;
 
-    eprintln!(
+    crate::engine_log!(
         "✅ Database initialized successfully (schema v{})",
         LATEST_SCHEMA_VERSION
     );

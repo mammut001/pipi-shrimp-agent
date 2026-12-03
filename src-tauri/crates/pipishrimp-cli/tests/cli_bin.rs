@@ -1,0 +1,137 @@
+//! Drives the real `pipishrimp` binary against a wiremock model server:
+//! human-readable `run` output and silent engine startup.
+
+use std::process::Stdio;
+
+use tokio::process::Command;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn sse(lines: &[&str]) -> ResponseTemplate {
+    let body: String = lines.iter().map(|l| format!("{l}\n\n")).collect();
+    ResponseTemplate::new(200)
+        .insert_header("content-type", "text/event-stream")
+        .set_body_string(body)
+}
+
+fn tool_turn() -> ResponseTemplate {
+    sse(&[
+        r#"data: {"id":"1","model":"fake","choices":[{"index":0,"delta":{"role":"assistant","content":"Creating the file."}}]}"#,
+        r#"data: {"id":"1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"execute_command","arguments":"{\"command\":\"echo hi > out.txt\"}"}}]}}]}"#,
+        r#"data: {"id":"1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1200,"completion_tokens":5}}"#,
+        "data: [DONE]",
+    ])
+}
+
+fn final_turn() -> ResponseTemplate {
+    sse(&[
+        r#"data: {"id":"2","model":"fake","choices":[{"index":0,"delta":{"role":"assistant","content":"All done."}}]}"#,
+        r#"data: {"id":"2","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3}}"#,
+        "data: [DONE]",
+    ])
+}
+
+async fn run_bin(extra: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(tool_turn()).up_to_n_times(1).mount(&server).await;
+    Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(final_turn()).mount(&server).await;
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!("provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n", server.uri()),
+    )
+    .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pipishrimp"));
+    cmd.arg("run")
+        .arg("make a file")
+        .args(extra)
+        .current_dir(work.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .env_remove("PIPISHRIMP_VERBOSE")
+        .env_remove("PIPISHRIMP_QUIET")
+        .stdin(Stdio::null());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let o = cmd.output().await.unwrap();
+    (
+        o.status.code().unwrap(),
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn human_output_is_clean_and_engine_is_quiet() {
+    let (code, out, err) = run_bin(&[], &[]).await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert_eq!(out, "Creating the file.\nAll done.\n", "stdout carries only assistant text");
+    assert!(!err.contains("Database") && !err.contains("migration"), "engine chatter leaked: {err}");
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(lines[0], "  \u{2713} execute_command echo hi > out.txt", "{err}");
+    assert!(lines[1].starts_with("\u{2713} complete \u{b7} 1,220 in / 8 out tokens \u{b7} "), "{err}");
+    assert_eq!(lines.len(), 2, "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quiet_prints_nothing_on_stderr() {
+    let (code, out, err) = run_bin(&["--quiet"], &[]).await;
+    assert_eq!(code, 0);
+    assert!(out.contains("All done."));
+    assert!(err.is_empty(), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verbose_env_restores_engine_messages() {
+    let (code, _, err) = run_bin(&[], &[("PIPISHRIMP_VERBOSE", "1")]).await;
+    assert_eq!(code, 0);
+    assert!(err.contains("Database"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn json_mode_keeps_stdout_pure_and_stderr_empty() {
+    let (code, out, err) = run_bin(&["--json"], &[]).await;
+    assert_eq!(code, 0);
+    assert!(err.is_empty(), "{err}");
+    for l in out.lines() {
+        let v: serde_json::Value = serde_json::from_str(l).unwrap();
+        assert!(v["type"].is_string() && v["seq"].is_number());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retired_model_error_gets_a_hint() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(404).set_body_string(
+            r#"{"error":{"message":"The model `fake-model` does not exist or was retired"}}"#,
+        ))
+        .mount(&server)
+        .await;
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!("provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n", server.uri()),
+    )
+    .unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args(["run", "hi"])
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("hint: your configured model \"fake-model\" is unavailable. Run `pipishrimp models`"),
+        "{err}"
+    );
+}

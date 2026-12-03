@@ -5,7 +5,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub const KEYCHAIN_SERVICE: &str = "com.pipishrimp.agent";
 
@@ -143,15 +144,124 @@ pub fn default_store() -> Box<dyn SecretStore> {
     let path = super::config::config_dir()
         .map(|d| d.join("secrets.toml"))
         .unwrap_or_else(|| PathBuf::from("pipishrimp-secrets.toml"));
-    Box::new(FallbackStore {
-        primary: Box::new(KeyringStore),
-        fallback: Box::new(FileSecretStore { path }),
-    })
+    Box::new(TimeoutStore::new(
+        Arc::new(FallbackStore {
+            primary: Box::new(KeyringStore),
+            fallback: Box::new(FileSecretStore { path }),
+        }),
+        KEYCHAIN_TIMEOUT,
+    ))
+}
+
+/// How long a keychain call may take before we assume the OS is waiting on a
+/// permission dialog.
+pub const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Marker error: the secret store did not answer in time.
+#[derive(Debug)]
+pub struct KeychainTimeout;
+
+pub const KEYCHAIN_TIMEOUT_MSG: &str = "macOS is waiting for permission to read the saved key from the keychain; approve the dialog, or set <PROVIDER>_API_KEY";
+
+impl std::fmt::Display for KeychainTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(KEYCHAIN_TIMEOUT_MSG)
+    }
+}
+
+impl std::error::Error for KeychainTimeout {}
+
+/// True when `e` came from [`TimeoutStore`] timing out.
+pub fn is_keychain_timeout(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<KeychainTimeout>().is_some()
+}
+
+/// Runs every call of `inner` on a worker thread and gives up after `timeout`,
+/// so a blocked keychain prompt can never hang the CLI with no output. The
+/// stuck worker thread is abandoned (the process exits anyway).
+pub struct TimeoutStore {
+    inner: Arc<dyn SecretStore>,
+    timeout: Duration,
+}
+
+impl TimeoutStore {
+    pub fn new(inner: Arc<dyn SecretStore>, timeout: Duration) -> Self {
+        Self { inner, timeout }
+    }
+
+    fn call<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&dyn SecretStore) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let inner = self.inner.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(f(inner.as_ref()));
+        });
+        match rx.recv_timeout(self.timeout) {
+            Ok(r) => r,
+            Err(_) => Err(KeychainTimeout.into()),
+        }
+    }
+}
+
+impl SecretStore for TimeoutStore {
+    fn get(&self, a: &str) -> anyhow::Result<Option<String>> {
+        let a = a.to_string();
+        self.call(move |s| s.get(&a))
+    }
+    fn set(&self, a: &str, v: &str) -> anyhow::Result<()> {
+        let (a, v) = (a.to_string(), v.to_string());
+        self.call(move |s| s.set(&a, &v))
+    }
+    fn delete(&self, a: &str) -> anyhow::Result<()> {
+        let a = a.to_string();
+        self.call(move |s| s.delete(&a))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Blocking(Mutex<std::sync::mpsc::Receiver<()>>);
+    impl SecretStore for Blocking {
+        fn get(&self, _: &str) -> anyhow::Result<Option<String>> {
+            let _ = self.0.lock().unwrap().recv(); // blocks until the test drops the sender
+            Ok(None)
+        }
+        fn set(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            let _ = self.0.lock().unwrap().recv();
+            Ok(())
+        }
+        fn delete(&self, _: &str) -> anyhow::Result<()> {
+            let _ = self.0.lock().unwrap().recv();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn timeout_store_gives_up_on_blocked_backend() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let s = TimeoutStore::new(Arc::new(Blocking(Mutex::new(rx))), Duration::from_millis(100));
+        let t = std::time::Instant::now();
+        let e = s.get("a").unwrap_err();
+        assert!(is_keychain_timeout(&e), "{e}");
+        assert!(e.to_string().contains("macOS is waiting for permission"));
+        assert!(t.elapsed() < Duration::from_secs(3));
+        assert!(is_keychain_timeout(&s.set("a", "b").unwrap_err()));
+        assert!(is_keychain_timeout(&s.delete("a").unwrap_err()));
+        drop(tx);
+    }
+
+    #[test]
+    fn timeout_store_passes_through_fast_backends() {
+        let s = TimeoutStore::new(Arc::new(MemorySecretStore::default()), Duration::from_secs(5));
+        s.set("a", "v").unwrap();
+        assert_eq!(s.get("a").unwrap().as_deref(), Some("v"));
+        s.delete("a").unwrap();
+        assert_eq!(s.get("a").unwrap(), None);
+    }
 
     #[test]
     fn memory_roundtrip() {

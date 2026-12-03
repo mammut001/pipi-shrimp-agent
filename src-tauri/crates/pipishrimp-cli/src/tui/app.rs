@@ -29,7 +29,6 @@ enum Mode {
 
 enum Internal {
     Validation(Result<(), String>),
-    Models(Result<Vec<String>, String>),
 }
 
 pub async fn run_tui(launcher: &dyn CoreLauncher, store: Arc<dyn SecretStore>) -> anyhow::Result<()> {
@@ -136,20 +135,6 @@ async fn run(launcher: &dyn CoreLauncher, store: Arc<dyn SecretStore>, login_onl
                                         });
                                     }
                                 }
-                                OAction::FetchModels => {
-                                    if let Some(out) = o.outcome() {
-                                        let tx = int_tx.clone();
-                                        let url = if o.base_url.is_empty() {
-                                            out.provider.base_url.to_string()
-                                        } else {
-                                            o.base_url.clone()
-                                        };
-                                        tokio::spawn(async move {
-                                            let r = validate::fetch_models(out.provider.style, &url, &out.api_key).await;
-                                            let _ = tx.send(Internal::Models(r));
-                                        });
-                                    }
-                                }
                                 OAction::Save => {
                                     if let Some(out) = o.outcome() {
                                         let r = onboarding::persist(&out, store.as_ref())
@@ -191,12 +176,15 @@ async fn run(launcher: &dyn CoreLauncher, store: Arc<dyn SecretStore>, login_onl
                 }
                 _ = ticker.tick() => {
                     chat.tick = chat.tick.wrapping_add(1);
+                    // Pick up the live model list fetched in the background (no keypress needed).
+                    if let Mode::Onboard(o) = &mut mode {
+                        o.poll_models();
+                    }
                 }
                 Some(i) = int_rx.recv() => {
                     if let Mode::Onboard(o) = &mut mode {
                         match i {
                             Internal::Validation(r) => o.set_validation(r),
-                            Internal::Models(r) => o.set_models(r),
                         }
                     }
                 }

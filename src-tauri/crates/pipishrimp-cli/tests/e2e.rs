@@ -90,11 +90,10 @@ async fn run(provider_id: &str, base_url: String, accept: Vec<String>, mode: Per
         client,
         events,
         RunOptions {
-            prompt: "make a file".into(),
             json: true,
             accept,
-            permission_mode: mode,
             resolved: Some(resolved),
+            ..RunOptions::new("make a file", mode)
         },
         &mut out,
         &mut err,

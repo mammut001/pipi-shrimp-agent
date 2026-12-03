@@ -4628,6 +4628,7 @@ dependencies = [
  "keyring",
  "libc",
  "pipishrimp-core",
+ "pipishrimp-engine",
  "pipishrimp-protocol",
  "pipishrimp-runtime",
  "ratatui",

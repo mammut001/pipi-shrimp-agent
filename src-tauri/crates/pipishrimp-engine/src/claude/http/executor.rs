@@ -99,13 +99,13 @@ pub async fn send_request_impl(
     #[cfg(debug_assertions)]
     {
         let sanitized_url = sanitize_url_for_log(&url);
-        eprintln!(
+        crate::engine_log!(
             "[claude-http] provider={:?} format={:?} url={} api_key_len={} provider_hint={:?} format_hint={:?}",
             config.provider_id, config.api_format, sanitized_url, config.api_key.len(), provider_hint, api_format_hint
         );
         for (name, _value) in headers.iter() {
             if name == "authorization" || name == "x-api-key" {
-                eprintln!("[claude-http]   header {} set (value redacted)", name);
+                crate::engine_log!("[claude-http]   header {} set (value redacted)", name);
             }
         }
     }
@@ -182,7 +182,7 @@ pub async fn send_request_impl(
             })
             .unwrap_or_default();
 
-        eprintln!(
+        crate::engine_log!(
             "[claude-http] request_summary={}",
             serde_json::json!({
                 "provider": provider_label(config.provider_id),
@@ -242,7 +242,7 @@ pub async fn send_request_impl(
         Ok(response) => response,
         Err(error) => {
             #[cfg(debug_assertions)]
-            eprintln!("[claude-http] {:?}", telemetry.finish_error(&error));
+            crate::engine_log!("[claude-http] {:?}", telemetry.finish_error(&error));
             return Err(error);
         }
     };
@@ -266,8 +266,8 @@ pub async fn send_request_impl(
 
     #[cfg(debug_assertions)]
     match &result {
-        Ok(_) => eprintln!("[claude-http] {:?}", telemetry.finish_success()),
-        Err(error) => eprintln!("[claude-http] {:?}", telemetry.finish_error(error)),
+        Ok(_) => crate::engine_log!("[claude-http] {:?}", telemetry.finish_success()),
+        Err(error) => crate::engine_log!("[claude-http] {:?}", telemetry.finish_error(error)),
     }
 
     result
@@ -398,7 +398,7 @@ pub fn validate_messages(messages: Vec<Message>, surface: &str) -> AppResult<Vec
     }
 
     if !validation.warnings.is_empty() {
-        eprintln!(
+        crate::engine_log!(
             "[{}] Validation warnings: {:?}",
             surface, validation.warnings
         );
