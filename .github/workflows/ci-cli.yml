@@ -1,0 +1,36 @@
+name: CI CLI
+
+on:
+  pull_request:
+    paths:
+      - 'src-tauri/crates/**'
+      - 'src-tauri/Cargo.toml'
+      - 'src-tauri/Cargo.lock'
+      - '.github/workflows/ci-cli.yml'
+
+concurrency:
+  group: ci-cli-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cli-crates:
+    name: CLI crates (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+          key: cli-crates
+      - name: Format
+        working-directory: src-tauri
+        run: cargo fmt -p pipishrimp-protocol -p pipishrimp-core -p pipishrimp-cli -- --check
+      - name: Clippy
+        working-directory: src-tauri
+        run: cargo clippy -p pipishrimp-protocol -p pipishrimp-core -p pipishrimp-cli --all-targets -- -D warnings
+      - name: Test
+        working-directory: src-tauri
+        run: cargo test -p pipishrimp-protocol -p pipishrimp-core -p pipishrimp-cli

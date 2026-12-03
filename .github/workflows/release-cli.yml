@@ -1,0 +1,123 @@
+name: Release CLI
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'CLI version without the cli-v prefix (e.g. 0.1.0). Dispatch runs only build artifacts; they are not attached to a release.'
+        required: true
+  push:
+    tags:
+      - 'cli-v*'
+
+concurrency:
+  group: release-cli-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+          # Build Linux on the oldest supported runner for broader glibc compatibility.
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            v="${{ github.event.inputs.version }}"
+          else
+            v="${GITHUB_REF_NAME#cli-v}"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+          key: cli-${{ matrix.target }}
+
+      - name: Build
+        working-directory: src-tauri
+        run: cargo build --release --locked -p pipishrimp-cli --target ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        run: |
+          v="${{ steps.ver.outputs.version }}"
+          name="pipishrimp-$v-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp "src-tauri/target/${{ matrix.target }}/release/pipishrimp" "dist/$name/"
+          # Tarball has the binary at its root so Homebrew's bin.install finds it.
+          tar -C "dist/$name" -czf "dist/$name.tar.gz" pipishrimp
+          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+          cat "dist/$name.tar.gz.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pipishrimp-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish release and formula
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pipishrimp-*
+          path: tarballs
+          merge-multiple: true
+
+      - name: Render Homebrew formula
+        run: |
+          v="${{ needs.build.outputs.version }}"
+          base="https://github.com/${{ github.repository }}/releases/download/cli-v$v"
+          mkdir -p out
+          packaging/scripts/render-formula.sh "$v" tarballs "$base" out/pipishrimp.rb
+          cat out/pipishrimp.rb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pipishrimp-formula
+          path: out/pipishrimp.rb
+
+      - name: Upload to GitHub release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --title "pipishrimp CLI ${tag#cli-v}" \
+              --notes "Install with Homebrew: \`brew install mammut001/tap/pipishrimp\`. See docs/cli-install.md."
+          fi
+          gh release upload "$tag" tarballs/*.tar.gz tarballs/*.sha256 out/pipishrimp.rb --clobber
