@@ -30,10 +30,22 @@ enum Mode {
 
 enum Internal {
     Validation(Result<(), String>),
+    Models(Result<Vec<String>, String>),
+    Sessions(Vec<(String, String)>),
 }
 
 pub async fn run_tui(launcher: &dyn CoreLauncher, store: Arc<dyn SecretStore>) -> anyhow::Result<()> {
-    run(launcher, store, false).await
+    run(launcher, store, false, vec![]).await
+}
+
+/// Like [`run_tui`], with extra slash commands (e.g. from plugins) added to the
+/// autocomplete catalog. They never shadow built-ins.
+pub async fn run_tui_with_commands(
+    launcher: &dyn CoreLauncher,
+    store: Arc<dyn SecretStore>,
+    extra: Vec<super::commands::CommandEntry>,
+) -> anyhow::Result<()> {
+    run(launcher, store, false, extra).await
 }
 
 /// `pipishrimp login` / `config`: onboarding only, then exit.
@@ -44,7 +56,7 @@ pub async fn run_login(store: Arc<dyn SecretStore>) -> anyhow::Result<()> {
             anyhow::bail!("login does not start a core")
         }
     }
-    run(&NoCore, store, true).await
+    run(&NoCore, store, true, vec![]).await
 }
 
 async fn next_event(rx: &mut Option<EventRx>) -> Option<pipishrimp_protocol::EventEnvelope> {
@@ -59,8 +71,14 @@ fn try_resolve(store: &dyn SecretStore) -> Result<crate::onboarding::resolve::Re
     resolve(&Overrides::default(), cfg.as_ref(), &|k| std::env::var(k).ok(), store)
 }
 
-async fn run(launcher: &dyn CoreLauncher, store: Arc<dyn SecretStore>, login_only: bool) -> anyhow::Result<()> {
+async fn run(
+    launcher: &dyn CoreLauncher,
+    store: Arc<dyn SecretStore>,
+    login_only: bool,
+    extra_commands: Vec<super::commands::CommandEntry>,
+) -> anyhow::Result<()> {
     let mut chat = ChatState::default();
+    chat.catalog.extend(extra_commands);
     chat.agents.cfg = config::load_orchestrator();
     if !login_only {
         chat.context = session::ContextLoader::from_process();
@@ -167,9 +185,13 @@ async fn run(launcher: &dyn CoreLauncher, store: Arc<dyn SecretStore>, login_onl
                             }
                         }
                         (Mode::Onboard(o), TermEvent::Paste(t)) => o.on_paste(&t),
-                        (Mode::Chat, TermEvent::Paste(t)) => chat.on_paste(&t),
+                        (Mode::Chat, TermEvent::Paste(t)) => {
+                            chat.on_paste(&t);
+                            request_arg_data(&mut chat, client.as_ref(), &int_tx);
+                        }
                         (Mode::Chat, TermEvent::Key(k)) if k.kind != KeyEventKind::Release => {
                             let action = chat.on_key(k);
+                            request_arg_data(&mut chat, client.as_ref(), &int_tx);
                             if let (Action::Submit(text), Some(p)) = (&action, &hist_path) {
                                 input::append_history(p, text);
                             }
@@ -191,9 +213,13 @@ async fn run(launcher: &dyn CoreLauncher, store: Arc<dyn SecretStore>, login_onl
                     }
                 }
                 Some(i) = int_rx.recv() => {
-                    if let Mode::Onboard(o) = &mut mode {
-                        match i {
-                            Internal::Validation(r) => o.set_validation(r),
+                    match i {
+                        Internal::Models(r) => chat.set_models(r),
+                        Internal::Sessions(l) => chat.set_sessions(l),
+                        Internal::Validation(r) => {
+                            if let Mode::Onboard(o) = &mut mode {
+                                o.set_validation(r);
+                            }
                         }
                     }
                 }
@@ -236,6 +262,15 @@ async fn connect(
         let c = client.as_ref().unwrap();
         let sid = session::start(c, ClientKind::Tui, vec!["permission.prompt".into()], resolved).await?;
         chat.model = resolved.map(|r| r.model.clone());
+        // Remembered in memory for the lazy `/model <prefix>` list (never printed or logged).
+        chat.model_source = resolved.map(|r| super::menu::ModelSource {
+            style: r.provider.style,
+            base_url: r.base_url.clone(),
+            api_key: r.api_key.clone(),
+        });
+        chat.models_fetch = super::menu::Fetch::Idle;
+        chat.arg_data.models.clear();
+        chat.arg_data.model_fallback = resolved.map(|r| r.provider.models.iter().map(|m| m.to_string()).collect()).unwrap_or_default();
         chat.reset_session(sid);
         // A saved `[orchestrator] enabled = true` applies to every new session.
         if chat.agents.enabled() {
@@ -254,6 +289,31 @@ async fn connect(
         *client = None;
         *events = None;
         chat.blocks.push(super::state::Block::Error(format!("could not start core: {e}")));
+    }
+}
+
+/// Start the lazy background fetches the completion menu asked for; never blocks.
+fn request_arg_data(chat: &mut ChatState, client: Option<&Client>, tx: &mpsc::UnboundedSender<Internal>) {
+    if let Some(src) = chat.take_models_request() {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let r = onboarding::models::fetch_models(src.style, &src.base_url, &src.api_key).await;
+            let _ = tx.send(Internal::Models(r));
+        });
+    }
+    if chat.take_sessions_request() {
+        match client.cloned() {
+            Some(c) => {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(list) = c.session_list().await {
+                        let rows = list.into_iter().map(|s| (s.session_id, s.title.unwrap_or_default())).collect();
+                        let _ = tx.send(Internal::Sessions(rows));
+                    }
+                });
+            }
+            None => chat.set_sessions(vec![]),
+        }
     }
 }
 
@@ -313,7 +373,10 @@ async fn handle_action(
             _ => chat.notice("not connected to a core"),
         },
         Action::Command(cmd) => match cmd {
-            Command::Help => chat.notice(super::state::HELP_TEXT),
+            Command::Help => {
+                let t = super::state::help_text(&chat.catalog);
+                chat.notice(t);
+            }
             Command::Context => {
                 chat.context.refresh();
                 let t = chat.context.describe();
@@ -375,7 +438,10 @@ async fn handle_action(
                     format!("model set to {id} for this session")
                 });
             }
-            Command::Unknown(t) => chat.notice(format!("unknown command: {t}")),
+            Command::Unknown(t) => {
+                let m = chat.catalog.unknown_message(&t);
+                chat.notice(m);
+            }
             Command::Quit => return true,
             other => {
                 let Some(c) = client.clone() else {
@@ -386,6 +452,9 @@ async fn handle_action(
                     Command::Sessions => match c.session_list().await {
                         Ok(list) if list.is_empty() => chat.notice("no sessions"),
                         Ok(list) => {
+                            chat.set_sessions(
+                                list.iter().map(|s| (s.session_id.clone(), s.title.clone().unwrap_or_default())).collect(),
+                            );
                             for s in list {
                                 chat.notice(format!("{}  {}", s.session_id, s.title.unwrap_or_default()));
                             }

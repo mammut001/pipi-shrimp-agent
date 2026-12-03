@@ -93,9 +93,18 @@ pub struct ChatState {
     pub context: crate::session::ContextLoader,
     /// Orchestrator mode: workers, cost split, panel focus and transcript view.
     pub agents: Agents,
+    /// Slash commands (built-ins plus whatever plugins add through `catalog.extend`).
+    pub catalog: super::commands::CommandCatalog,
+    pub menu_ui: super::menu::MenuUi,
+    /// Data for argument completion (model ids, session ids).
+    pub arg_data: super::commands::ArgData,
+    pub models_fetch: super::menu::Fetch,
+    pub sessions_fetch: super::menu::Fetch,
+    /// Where to fetch the model list; set on connect, never printed.
+    pub model_source: Option<super::menu::ModelSource>,
 }
 
-pub const HELP_TEXT: &str = "\
+const KEYS_TEXT: &str = "\
 Keys
   Enter            send            Shift-Enter / Ctrl-J / \\+Enter   newline
   Left/Right       move cursor     Home/End, Ctrl-A/Ctrl-E            line start/end
@@ -107,16 +116,23 @@ Keys
                    worker's live transcript (Esc back), x cancels it, Space folds, Esc/Tab leaves
   Ctrl-C           cancel the turn (again to quit)
   Ctrl-D           quit (when the input is empty)
-Commands
-  /help  /sessions  /resume <id>  /new  /provider  /model [id]  /context  /compact [focus]  /retry  /quit
-  /orchestrate [on|off]   delegate work to parallel worker agents on cheaper models
-  /agents [list]          show/hide the agents panel, or list the workers";
+Command menu (type /)
+  Tab              complete (common prefix first)      Up/Down, Ctrl-P/Ctrl-N   select
+  Enter            run the selection (or fill in its argument)      Esc   close the menu
+Commands";
+
+/// `/help` text: the key list plus the command list generated from the catalog.
+pub fn help_text(catalog: &super::commands::CommandCatalog) -> String {
+    format!("{KEYS_TEXT}\n{}", catalog.help_lines())
+}
 
 pub fn parse_command(text: &str) -> Option<Command> {
     let t = text.trim();
     let rest = t.strip_prefix('/')?;
     let mut it = rest.split_whitespace();
-    Some(match (it.next()?, it.next()) {
+    let word = it.next()?;
+    let name = super::commands::canonical_builtin(word).unwrap_or("");
+    Some(match (name, it.next()) {
         ("sessions", _) => Command::Sessions,
         ("resume", Some(id)) => Command::Resume(id.to_string()),
         ("new", _) => Command::New,
@@ -124,17 +140,17 @@ pub fn parse_command(text: &str) -> Option<Command> {
         ("retry", _) => Command::Retry,
         ("model", id) => Command::Model(id.map(str::to_string)),
         ("context", _) => Command::Context,
-        ("orchestrate" | "orchestrator", None) => Command::Orchestrate(None),
-        ("orchestrate" | "orchestrator", Some("on" | "true" | "enable")) => Command::Orchestrate(Some(true)),
-        ("orchestrate" | "orchestrator", Some("off" | "false" | "disable")) => Command::Orchestrate(Some(false)),
+        ("orchestrate", None) => Command::Orchestrate(None),
+        ("orchestrate", Some("on" | "true" | "enable")) => Command::Orchestrate(Some(true)),
+        ("orchestrate", Some("off" | "false" | "disable")) => Command::Orchestrate(Some(false)),
         ("agents", None) => Command::Agents { list: false },
         ("agents", Some("list" | "ls")) => Command::Agents { list: true },
         ("compact", _) => {
-            let focus = rest.trim_start_matches("compact").trim();
+            let focus = rest.trim_start().strip_prefix(word).unwrap_or("").trim();
             Command::Compact((!focus.is_empty()).then(|| focus.to_string()))
         }
-        ("help" | "?", _) => Command::Help,
-        ("quit" | "exit", _) => Command::Quit,
+        ("help", _) => Command::Help,
+        ("quit", _) => Command::Quit,
         _ => Command::Unknown(t.to_string()),
     })
 }
@@ -169,6 +185,7 @@ impl ChatState {
         self.scroll.set(0);
         self.last_total.set(0);
         self.turn_started = None;
+        self.sessions_fetch = super::menu::Fetch::Idle;
     }
 
     pub fn apply_event(&mut self, env: EventEnvelope) {
@@ -291,6 +308,7 @@ impl ChatState {
         if self.pending.is_none() {
             self.history.stop_browsing();
             self.input.insert_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
+            self.sync_menu();
         }
     }
 
@@ -393,6 +411,12 @@ impl ChatState {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
+        let a = self.on_key_inner(key);
+        self.sync_menu();
+        a
+    }
+
+    fn on_key_inner(&mut self, key: KeyEvent) -> Action {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if ctrl && key.code == KeyCode::Char('c') {
@@ -431,6 +455,9 @@ impl ChatState {
             if let Some(a) = self.focus_key(key) {
                 return a;
             }
+        }
+        if let Some(a) = self.menu_key(key) {
+            return a;
         }
         // Any edit leaves history browsing (Up/Down re-enter it).
         if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
@@ -499,7 +526,8 @@ impl ChatState {
                 if let Some(cmd) = parse_command(&text) {
                     self.input.clear();
                     if cmd == Command::Help {
-                        self.notice(HELP_TEXT);
+                        let t = help_text(&self.catalog);
+                        self.notice(t);
                         return Action::None;
                     }
                     return Action::Command(cmd);
@@ -587,6 +615,7 @@ impl ChatState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::commands::CommandCatalog;
 
     fn env(e: Event) -> EventEnvelope {
         EventEnvelope { session_id: "s1".into(), turn_id: Some("t1".into()), seq: 1, event: e }
@@ -998,7 +1027,8 @@ mod tests {
         assert!(matches!(parse_command("/orchestrate maybe"), Some(Command::Unknown(_))));
         assert_eq!(parse_command("/agents"), Some(Command::Agents { list: false }));
         assert_eq!(parse_command("/agents list"), Some(Command::Agents { list: true }));
-        assert!(HELP_TEXT.contains("/orchestrate") && HELP_TEXT.contains("/agents") && HELP_TEXT.contains("Ctrl-G"));
+        let h = help_text(&CommandCatalog::builtin());
+        assert!(h.contains("/orchestrate") && h.contains("/agents") && h.contains("Ctrl-G"));
     }
 
     #[test]

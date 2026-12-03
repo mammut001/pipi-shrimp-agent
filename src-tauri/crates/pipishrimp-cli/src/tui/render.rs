@@ -299,6 +299,7 @@ pub fn draw(f: &mut Frame, s: &ChatState) {
         );
     }
 
+    let menu = s.menu_view();
     let title = if s.busy { " message (Ctrl-C cancels) " } else { " message (/help for commands) " };
     let top = crow.saturating_sub(visible - 1).min(rows.len().saturating_sub(visible));
     let shown_rows: Vec<Line> = if s.input.is_empty() {
@@ -309,6 +310,15 @@ pub fn draw(f: &mut Frame, s: &ChatState) {
     } else {
         rows[top..(top + visible).min(rows.len())].iter().map(|r| Line::raw(r.clone())).collect()
     };
+    let mut shown_rows = shown_rows;
+    if let (Some(g), false) = (menu.as_ref().and_then(|m| m.ghost.as_deref()), s.input.is_empty()) {
+        if crow + 1 == rows.len() && crow >= top && crow - top < shown_rows.len() {
+            let used = unicode_width::UnicodeWidthStr::width(rows[crow].as_str());
+            if let Some(sp) = super::menu::ghost_span(g, used, inner_w) {
+                shown_rows[crow - top].spans.push(sp);
+            }
+        }
+    }
     f.render_widget(
         Paragraph::new(shown_rows).block(UiBlock::default().borders(Borders::ALL).title(title)),
         input_area,
@@ -318,6 +328,9 @@ pub fn draw(f: &mut Frame, s: &ChatState) {
             input_area.x + 1 + ccol as u16,
             input_area.y + 1 + (crow - top) as u16,
         ));
+    }
+    if let Some(m) = &menu {
+        super::menu::draw_popup(f, area, input_area, m);
     }
     f.render_widget(
         Paragraph::new(status_line(s)).style(Style::default().add_modifier(Modifier::REVERSED)),

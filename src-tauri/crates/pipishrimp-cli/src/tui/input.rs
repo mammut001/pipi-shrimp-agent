@@ -32,6 +32,15 @@ impl InputBuffer {
         self.text = s.to_string();
         self.cursor = self.text.len();
     }
+    /// Replace the text and place the cursor (clamped to a char boundary).
+    pub fn set_with_cursor(&mut self, s: &str, cursor: usize) {
+        self.text = s.to_string();
+        let mut c = cursor.min(self.text.len());
+        while !self.text.is_char_boundary(c) {
+            c -= 1;
+        }
+        self.cursor = c;
+    }
     pub fn insert_char(&mut self, c: char) {
         self.text.insert(self.cursor, c);
         self.cursor += c.len_utf8();
