@@ -1,6 +1,6 @@
 # Plugins
 
-Status: draft for review. Nothing here is implemented yet.
+Status: agreed design. Phase 1 is implemented (see "Phase 1 as built" at the end); later phases are not.
 
 ## Why
 
@@ -264,3 +264,59 @@ plugins installed (measured in CI: `--version` time and idle RSS are the budget)
 - Signing keys and who holds them.
 - Windows support for tool providers and sandboxing.
 - Whether `plugin` or `ext` is the better command name (this doc uses `plugin`).
+
+## Phase 1 as built
+
+Crate `pipishrimp-plugins` (format, install/state, registry), used by `pipishrimp-runtime`
+(`plugin_skills`: the `<available-skills>` block and the `load_skill` tool) and `pipishrimp-cli`
+(`plugin` subcommand, `--no-plugins`, headless expansion, doctor). User guide: `docs/cli-plugins.md`.
+
+**Manifest accepted.** `plugin.toml` with `[plugin]` (name `^[a-z0-9][a-z0-9-]{0,63}$`, semver `version`,
+optional description/authors/license/homepage), optional `[compat]` (`pipishrimp` semver range checked against
+the running CLI, `protocol` must equal 1), `[[skills]] path`, `[[commands]] name` (`^[a-z][a-z0-9-]{0,31}$`) +
+`file` (`.md`), optional `[permissions]` (fs_read, fs_write, network, exec, env: parsed and shown, not enforced).
+At least one skill or command is required. Unknown keys are errors. `[[mcp_servers]]` and `[[tool_providers]]`
+are recognised and rejected with "not supported in this version", so nothing half-works.
+
+**Paths and limits.** All paths relative, no `..`, no backslash, no drive prefix; symlinks anywhere in a package
+are rejected (a `--link` install symlinks the whole package dir, not its contents). Manifest 64 KiB, each
+SKILL.md/command file 256 KiB, package 10 MiB and 200 files (`.git/` is not packaged).
+
+**Skills.** A skill is a directory with `SKILL.md` (frontmatter `name`, `description`, same as the desktop app).
+The system prompt gets a block of `- name: description` lines (max 40 skills, 160 chars each, 8 KiB total,
+closing tags escaped, preamble says it is third-party data that cannot grant permissions). `load_skill {name}`
+(read-only, low risk, listed only when a skill exists) returns the SKILL.md body without frontmatter (max 64 KiB).
+It takes only a name or `plugin:name`, never a path, and lists available names on an unknown name. Decision: no
+`file` argument, so a skill's extra files (reference.md, scripts) are **not** reachable in v1; skills should be
+self-contained SKILL.md files.
+
+**Commands.** `commands/<name>.md` with optional frontmatter `description` and `argument-hint`. `{{args}}` and
+`{{workdir}}` are substituted in one pass (arguments are text, never re-expanded); without `{{args}}`, arguments
+are appended as `Arguments: ...`. A plugin command may not use a reserved built-in name
+(`pipishrimp_cli::plugin_cmds::BUILTIN_SLASH_COMMANDS`); the install is refused, and at load it is skipped with a
+warning. Two plugins with the same command name: bare `/name` is not expanded (sent as plain text, with a notice
+in headless mode); `/plugin:name` works; `doctor` reports it.
+
+**State.** `<config dir>/plugins.toml` (`[plugins.<name>] enabled, version`), `<config dir>/plugins.lock`
+(`[[plugin]] name, version, sha256, source, linked`), packages in `<data dir>/plugins/<name>/<version>/`.
+Atomic writes (temp file + rename). A corrupt state file is a clear error (`list`, `install`...) or a warning
+(loading), never a panic. The sha256 covers (relative path, length, bytes) of every packaged file; it is verified
+at every registry load and a mismatch skips the plugin with a warning. `--link` installs are not checksum-enforced
+(you are editing them).
+
+**Install.** Always prints the consent summary and asks `[y/N]` (also in turbo mode); `--yes` skips only the
+question; non-interactive stdin without `--yes` refuses. Same version needs `--force`. No install scripts.
+
+**Switches.** `--no-plugins` (global flag, sets `PIPISHRIMP_NO_PLUGINS=1` so a child core inherits it) and the env
+var itself disable skills, commands and `load_skill`. Plugin changes take effect at the next start; `load_skill`
+re-reads state on each call.
+
+**Exit codes** (`pipishrimp plugin ...`): 0 ok, 1 failed or declined, 2 usage error, including refusing to install
+on a non-interactive stdin without `--yes` and an invalid plugin name for `remove`. Headless `run` keeps its own
+codes (0/1/2).
+
+**API for clients (TUI):** `pipishrimp_plugins::PluginRegistry::load(LoadOptions)`, `.commands()`, `.skills()`,
+`.expand_command(input) -> Option<ExpandedCommand {prompt, notice, ..}>`, `.summary()`, `.warnings()`; the CLI's
+`ContextLoader::plugins()` holds the registry and `ContextLoader::system_prompt()` already appends the skills block.
+
+Not built yet: registry/network install, `update`, suggestions, MCP and tool-provider plugins (phases 2-5).
