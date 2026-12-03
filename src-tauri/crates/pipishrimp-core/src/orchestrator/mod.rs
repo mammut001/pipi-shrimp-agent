@@ -710,6 +710,15 @@ impl Orchestrator {
         let usage = rt.last_turn_usage(&w.session_id);
         self.set_usage(&w, usage);
         let partial = fold.final_text();
+        // A cancelled turn still ends with `turn_complete`. When the cancel reached the turn before
+        // the worker's own cancel branch was polled (both are ready at the same time and `select!`
+        // picks randomly), the cancel announcement in the stream is the reliable signal.
+        let forced = match (forced, &outcome) {
+            (None, Some(Terminal::Done)) if fold.saw_cancelled || w.cancel.is_cancelled() => {
+                Some(AgentStatus::Cancelled)
+            }
+            (f, _) => f,
+        };
         match (forced, outcome) {
             (Some(AgentStatus::TimedOut), _) => (
                 AgentStatus::TimedOut,
@@ -947,6 +956,8 @@ enum Terminal {
 struct Fold {
     buf: String,
     terminal: Option<Terminal>,
+    /// The turn announced it was cancelled (the status precedes its `turn_complete`).
+    saw_cancelled: bool,
 }
 
 impl Fold {
@@ -970,6 +981,12 @@ impl Fold {
             }
             Event::ToolResult { .. } => {
                 self.buf.clear();
+                None
+            }
+            Event::StatusUpdate { message } => {
+                if message == crate::runtime::TURN_CANCELLED_MESSAGE {
+                    self.saw_cancelled = true;
+                }
                 None
             }
             Event::TurnComplete { .. } => {
