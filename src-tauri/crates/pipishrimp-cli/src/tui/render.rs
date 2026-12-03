@@ -1,16 +1,21 @@
 //! Pure rendering: `ChatState` -> frame.
 
 use pipishrimp_protocol::CompletionState;
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as UiBlock, Borders, Paragraph};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthChar;
 
+use super::input::layout_input;
+use super::markdown;
 use super::state::{Block, ChatState};
+use super::tools::{result_preview, summarize_tool, truncate};
 
-const TOOL_BODY_MAX_LINES: usize = 20;
+const TOOL_BODY_MAX_LINES: usize = 200;
+const INPUT_MAX_ROWS: usize = 6;
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// Hard-wrap `s` to `width` display columns, honouring newlines.
 pub fn wrap_text(s: &str, width: usize) -> Vec<String> {
@@ -34,54 +39,94 @@ pub fn wrap_text(s: &str, width: usize) -> Vec<String> {
 }
 
 fn push_wrapped(lines: &mut Vec<Line<'static>>, prefix: &str, text: &str, width: usize, style: Style) {
+    push_wrapped_p(lines, prefix, style, text, width, style);
+}
+
+fn push_wrapped_p(
+    lines: &mut Vec<Line<'static>>,
+    prefix: &str,
+    prefix_style: Style,
+    text: &str,
+    width: usize,
+    style: Style,
+) {
     let pw = prefix.chars().count();
     for (i, l) in wrap_text(text, width.saturating_sub(pw).max(1)).into_iter().enumerate() {
         let p = if i == 0 { prefix.to_string() } else { " ".repeat(pw) };
-        lines.push(Line::from(Span::styled(format!("{p}{l}"), style)));
+        lines.push(Line::from(vec![Span::styled(p, prefix_style), Span::styled(l, style)]));
     }
 }
 
-fn summarize(args: &str) -> String {
-    let one: String = args.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one.chars().count() > 60 {
-        format!("{}…", one.chars().take(60).collect::<String>())
-    } else {
-        one
-    }
+pub fn spinner(tick: u64) -> &'static str {
+    SPINNER[(tick as usize) % SPINNER.len()]
 }
 
-pub fn scrollback_lines(blocks: &[Block], width: usize) -> Vec<Line<'static>> {
+/// Transcript as styled lines. `tick`/`busy` only drive the running spinner.
+pub fn scrollback_lines(blocks: &[Block], width: usize, tick: u64, busy: bool) -> Vec<Line<'static>> {
     let dim = Style::default().add_modifier(Modifier::DIM);
-    let mut lines = Vec::new();
-    for b in blocks {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (i, b) in blocks.iter().enumerate() {
+        let prev = i.checked_sub(1).map(|j| &blocks[j]);
         match b {
-            Block::User(t) => push_wrapped(&mut lines, "> ", t, width, Style::default().fg(Color::Cyan)),
-            Block::Assistant(t) => push_wrapped(&mut lines, "", t, width, Style::default()),
-            Block::Reasoning(t) => push_wrapped(
-                &mut lines,
-                "· ",
-                t,
-                width,
-                dim.add_modifier(Modifier::ITALIC),
-            ),
+            Block::User(t) => {
+                if i > 0 {
+                    lines.push(Line::default());
+                }
+                push_wrapped_p(
+                    &mut lines,
+                    "❯ ",
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                    t,
+                    width,
+                    Style::default().add_modifier(Modifier::BOLD),
+                );
+                lines.push(Line::default());
+            }
+            Block::Assistant(t) => {
+                if matches!(prev, Some(Block::User(_))) {
+                    lines.push(Line::from(Span::styled(
+                        "◆ assistant",
+                        Style::default().fg(Color::Magenta).add_modifier(Modifier::DIM),
+                    )));
+                }
+                for mut l in markdown::render(t, width.saturating_sub(2)) {
+                    l.spans.insert(0, Span::raw("  "));
+                    lines.push(l);
+                }
+            }
+            Block::Reasoning(t) => push_wrapped(&mut lines, "· ", t, width, dim.add_modifier(Modifier::ITALIC)),
             Block::Notice(t) => push_wrapped(&mut lines, "• ", t, width, dim),
             Block::Error(t) => push_wrapped(&mut lines, "error: ", t, width, Style::default().fg(Color::Red)),
             Block::Tool { name, args, result, collapsed, .. } => {
-                let (mark, color) = match result {
+                let (mark, color): (&str, Color) = match result {
+                    None if busy => (spinner(tick), Color::Yellow),
                     None => ("…", Color::Yellow),
                     Some((_, false)) => ("✓", Color::Green),
                     Some((_, true)) => ("✗", Color::Red),
                 };
-                let arrow = if *collapsed { "▸" } else { "▾" };
-                let head = format!("{arrow} {mark} {name} {}", summarize(args));
-                push_wrapped(&mut lines, "", &head, width, Style::default().fg(color));
+                let summary = truncate(&summarize_tool(name, args), width.saturating_sub(4).max(8));
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  {mark} "), Style::default().fg(color)),
+                    Span::styled(summary, Style::default().add_modifier(Modifier::BOLD)),
+                ]));
+                let is_err = matches!(result, Some((_, true)));
+                if let Some((content, _)) = result {
+                    if *collapsed {
+                        let st = if is_err { Style::default().fg(Color::Red) } else { dim };
+                        lines.push(Line::from(Span::styled(
+                            format!("    ↳ {}", result_preview(content, width.saturating_sub(6).max(8))),
+                            st,
+                        )));
+                    }
+                }
                 if !*collapsed {
                     push_wrapped(&mut lines, "    args: ", args, width, dim);
                     if let Some((content, _)) = result {
+                        let st = if is_err { Style::default().fg(Color::Red) } else { dim };
                         let all = wrap_text(content, width.saturating_sub(4).max(1));
                         let extra = all.len().saturating_sub(TOOL_BODY_MAX_LINES);
                         for l in all.into_iter().take(TOOL_BODY_MAX_LINES) {
-                            lines.push(Line::from(Span::styled(format!("    {l}"), dim)));
+                            lines.push(Line::from(Span::styled(format!("    {l}"), st)));
                         }
                         if extra > 0 {
                             lines.push(Line::from(Span::styled(format!("    … {extra} more lines"), dim)));
@@ -94,58 +139,114 @@ pub fn scrollback_lines(blocks: &[Block], width: usize) -> Vec<Line<'static>> {
     lines
 }
 
+fn completion_label(s: &ChatState) -> String {
+    if s.cancel_requested {
+        return "cancelling".into();
+    }
+    match s.completion {
+        Some(CompletionState::Running) => "running",
+        Some(CompletionState::Stalled) => "stalled",
+        Some(CompletionState::Verifying) => "verifying",
+        Some(CompletionState::Accepted) => "accepted",
+        Some(CompletionState::Rejected) => "rejected",
+        None if s.busy => "working",
+        None => "idle",
+    }
+    .to_string()
+}
+
 pub fn status_line(s: &ChatState) -> String {
-    let state = if s.cancel_requested {
-        "cancelling".to_string()
-    } else if let Some(c) = s.completion {
-        match c {
-            CompletionState::Running => "running",
-            CompletionState::Stalled => "stalled",
-            CompletionState::Verifying => "verifying",
-            CompletionState::Accepted => "accepted",
-            CompletionState::Rejected => "rejected",
-        }
-        .to_string()
-    } else if s.busy {
-        "working".into()
-    } else {
-        "idle".into()
-    };
     let model = s.usage.model.clone().or(s.model.clone()).unwrap_or_else(|| "-".into());
     let mut out = format!(
-        " {model} | in {} out {} | {state}",
-        s.usage.input_tokens, s.usage.output_tokens
+        " {model} | in {} out {} | {}",
+        s.usage.input_tokens,
+        s.usage.output_tokens,
+        completion_label(s)
     );
+    if let Some(id) = &s.session_id {
+        out.push_str(&format!(" | #{}", id.chars().take(8).collect::<String>()));
+    }
     if let Some(m) = &s.status {
-        out.push_str(&format!(" | {m}"));
+        out.push_str(&format!(" | {}", m.lines().next().unwrap_or("")));
     }
     out
 }
 
+fn indicator_line(s: &ChatState, hidden_below: usize) -> Option<Line<'static>> {
+    if hidden_below > 0 {
+        let mut spans = vec![Span::styled(
+            format!(" ↓ {hidden_below} newer lines (PageDown to follow)"),
+            Style::default().fg(Color::Cyan),
+        )];
+        if s.busy {
+            spans.push(Span::styled(
+                format!("   {} working {}s", spinner(s.tick), s.elapsed_secs()),
+                Style::default().fg(Color::Yellow),
+            ));
+        }
+        return Some(Line::from(spans));
+    }
+    s.busy.then(|| {
+        Line::from(Span::styled(
+            format!(
+                " {} {}… {}s  (Ctrl-C to cancel)",
+                spinner(s.tick),
+                completion_label(s),
+                s.elapsed_secs()
+            ),
+            Style::default().fg(Color::Yellow),
+        ))
+    })
+}
+
 pub fn draw(f: &mut Frame, s: &ChatState) {
     let area = f.area();
-    let input_lines = s.input.split('\n').count().clamp(1, 6) as u16;
+    let inner_w = (area.width as usize).saturating_sub(2).max(2);
+    let (rows, (crow, ccol)) = layout_input(s.input.text(), s.input.cursor(), inner_w);
+    let visible = rows.len().clamp(1, INPUT_MAX_ROWS);
     let perm_h = if s.pending.is_some() { 3 } else { 0 };
-    let [scroll_area, perm_area, input_area, status_area] = Layout::vertical([
+
+    // Transcript first: the indicator row depends on whether we are scrolled up.
+    let top_h = area.height.saturating_sub(perm_h + visible as u16 + 2 + 1 + 1).max(1) as usize;
+    let lines = scrollback_lines(&s.blocks, area.width as usize, s.tick, s.busy);
+    let total = lines.len();
+    let mut scroll = s.scroll.get();
+    let prev_total = s.last_total.get();
+    if scroll > 0 && prev_total > 0 && total > prev_total {
+        scroll += total - prev_total; // keep the user's place while output grows
+    }
+    scroll = scroll.min(total.saturating_sub(top_h));
+    s.scroll.set(scroll);
+    s.last_total.set(total);
+
+    let ind = indicator_line(s, scroll);
+    let ind_h = ind.is_some() as u16;
+    let [scroll_area, ind_area, perm_area, input_area, status_area] = Layout::vertical([
         Constraint::Min(1),
+        Constraint::Length(ind_h),
         Constraint::Length(perm_h),
-        Constraint::Length(input_lines + 2),
+        Constraint::Length(visible as u16 + 2),
         Constraint::Length(1),
     ])
-    .areas::<4>(area);
+    .areas::<5>(area);
 
-    let width = scroll_area.width as usize;
-    let lines = scrollback_lines(&s.blocks, width);
     let h = scroll_area.height as usize;
-    let max_scroll = lines.len().saturating_sub(h);
-    let scroll = s.scroll.min(max_scroll);
-    let end = lines.len() - scroll;
+    s.view_h.set(h);
+    let end = total - scroll.min(total);
     let start = end.saturating_sub(h);
-    f.render_widget(Paragraph::new(lines[start..end].to_vec()), scroll_area);
+    let shown = lines[start..end].to_vec();
+    // Anchor to the bottom so the newest content sits right above the input.
+    let n = shown.len() as u16;
+    let body = Rect::new(scroll_area.x, scroll_area.y + scroll_area.height.saturating_sub(n), scroll_area.width, n.min(scroll_area.height));
+    f.render_widget(Paragraph::new(shown), body);
+
+    if let Some(l) = ind {
+        f.render_widget(Paragraph::new(l), ind_area);
+    }
 
     if let Some(p) = &s.pending {
         let text = vec![
-            Line::from(format!("Allow {} ({:?} risk)?  {}", p.tool.name, p.risk, summarize(&p.tool.arguments))),
+            Line::from(format!("Allow {} ({:?} risk)?", truncate(&summarize_tool(&p.tool.name, &p.tool.arguments), (area.width as usize).saturating_sub(24).max(8)), p.risk)),
             Line::from(Span::styled(
                 "y: allow once   a: allow for session   n: deny",
                 Style::default().fg(Color::Yellow),
@@ -157,12 +258,26 @@ pub fn draw(f: &mut Frame, s: &ChatState) {
         );
     }
 
-    let title = if s.busy { " input (Ctrl-C cancels) " } else { " input (/sessions /resume /new /provider /quit) " };
+    let title = if s.busy { " message (Ctrl-C cancels) " } else { " message (/help for commands) " };
+    let top = crow.saturating_sub(visible - 1).min(rows.len().saturating_sub(visible));
+    let shown_rows: Vec<Line> = if s.input.is_empty() {
+        vec![Line::from(Span::styled(
+            "Type a message. Enter sends, Shift-Enter adds a newline.",
+            Style::default().add_modifier(Modifier::DIM),
+        ))]
+    } else {
+        rows[top..(top + visible).min(rows.len())].iter().map(|r| Line::raw(r.clone())).collect()
+    };
     f.render_widget(
-        Paragraph::new(format!("{}_", s.input))
-            .block(UiBlock::default().borders(Borders::ALL).title(title)),
+        Paragraph::new(shown_rows).block(UiBlock::default().borders(Borders::ALL).title(title)),
         input_area,
     );
+    if s.pending.is_none() {
+        f.set_cursor_position((
+            input_area.x + 1 + ccol as u16,
+            input_area.y + 1 + (crow - top) as u16,
+        ));
+    }
     f.render_widget(
         Paragraph::new(status_line(s)).style(Style::default().add_modifier(Modifier::REVERSED)),
         status_area,
@@ -176,14 +291,29 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
-    fn dump(s: &ChatState, w: u16, h: u16) -> String {
+    fn term(s: &ChatState, w: u16, h: u16) -> Terminal<TestBackend> {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         t.draw(|f| draw(f, s)).unwrap();
+        t
+    }
+
+    fn dump(s: &ChatState, w: u16, h: u16) -> String {
+        let t = term(s, w, h);
         let buf = t.backend().buffer().clone();
         (0..buf.area.height)
             .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    fn tool(name: &str, args: &str, result: Option<(&str, bool)>) -> Block {
+        Block::Tool {
+            id: "1".into(),
+            name: name.into(),
+            args: args.into(),
+            result: result.map(|(c, e)| (c.to_string(), e)),
+            collapsed: true,
+        }
     }
 
     #[test]
@@ -198,24 +328,36 @@ mod tests {
         s.blocks.push(Block::User("hello".into()));
         s.blocks.push(Block::Assistant("world".into()));
         s.blocks.push(Block::Reasoning("thinking".into()));
-        s.blocks.push(Block::Tool {
-            id: "1".into(),
-            name: "bash".into(),
-            args: "{\"cmd\":\"ls\"}".into(),
-            result: Some(("file.txt".into(), false)),
-            collapsed: true,
-        });
+        s.blocks.push(tool("write_file", r#"{"path":"notes.txt"}"#, Some(("wrote 3 bytes\nmore", false))));
         s.usage.input_tokens = 12;
         s.usage.model = Some("gpt-x".into());
-        let out = dump(&s, 60, 14);
-        assert!(out.contains("> hello") && out.contains("world") && out.contains("thinking"));
-        assert!(out.contains("▸ ✓ bash"));
-        assert!(!out.contains("file.txt"), "collapsed hides result");
-        assert!(out.contains("gpt-x") && out.contains("in 12") && out.contains("idle"));
+        s.session_id = Some("abcdef0123456789".into());
+        let out = dump(&s, 70, 18);
+        assert!(out.contains("❯ hello") && out.contains("world") && out.contains("thinking"));
+        assert!(out.contains("◆ assistant"));
+        assert!(out.contains("✓ write_file notes.txt"));
+        assert!(out.contains("↳ wrote 3 bytes") && !out.contains("more\n"), "{out}");
+        assert!(out.contains("gpt-x") && out.contains("in 12") && out.contains("idle") && out.contains("#abcdef01"));
         if let Block::Tool { collapsed, .. } = &mut s.blocks[3] {
             *collapsed = false;
         }
-        assert!(dump(&s, 60, 14).contains("file.txt"));
+        assert!(dump(&s, 70, 18).contains("more"));
+    }
+
+    #[test]
+    fn errors_always_show_first_line() {
+        let mut s = ChatState::default();
+        s.blocks.push(tool("execute_command", r#"{"command":"false"}"#, Some(("boom: failed\ntrace", true))));
+        let out = dump(&s, 60, 10);
+        assert!(out.contains("✗ execute_command: false") && out.contains("↳ boom: failed"), "{out}");
+    }
+
+    #[test]
+    fn running_tool_and_working_indicator() {
+        let mut s = ChatState { busy: true, ..Default::default() };
+        s.blocks.push(tool("bash", "{}", None));
+        let out = dump(&s, 60, 10);
+        assert!(out.contains(SPINNER[0]) && out.contains("working") && out.contains("0s"), "{out}");
     }
 
     #[test]
@@ -234,14 +376,87 @@ mod tests {
     }
 
     #[test]
-    fn scrolls_to_bottom_by_default() {
+    fn content_sits_above_input_not_top_anchored() {
+        let mut s = ChatState::default();
+        s.blocks.push(Block::Notice("hi".into()));
+        let out = dump(&s, 40, 12);
+        let rows: Vec<&str> = out.lines().collect();
+        let hi = rows.iter().position(|r| r.contains("• hi")).unwrap();
+        let input = rows.iter().position(|r| r.contains("message")).unwrap();
+        assert_eq!(input - hi, 1, "{out}");
+    }
+
+    #[test]
+    fn follows_bottom_and_scrolls_back() {
         let mut s = ChatState::default();
         for i in 0..50 {
-            s.blocks.push(Block::Assistant(format!("line{i}")));
+            s.blocks.push(Block::Notice(format!("line{i}")));
         }
         let out = dump(&s, 40, 10);
         assert!(out.contains("line49") && !out.contains("line0\n"));
-        s.scroll = 1000;
-        assert!(dump(&s, 40, 10).contains("line0"));
+        s.scroll.set(1000);
+        let out = dump(&s, 40, 10);
+        assert!(out.contains("line0") && !out.contains("line49"));
+        assert!(out.contains("newer lines"), "{out}");
+    }
+
+    #[test]
+    fn scrolled_view_stays_put_while_output_grows() {
+        let mut s = ChatState::default();
+        for i in 0..50 {
+            s.blocks.push(Block::Notice(format!("line{i}")));
+        }
+        dump(&s, 40, 10);
+        s.scroll.set(5);
+        let before = dump(&s, 40, 10);
+        for i in 50..60 {
+            s.blocks.push(Block::Notice(format!("line{i}")));
+        }
+        let after = dump(&s, 40, 10);
+        assert_eq!(before.lines().take(3).collect::<Vec<_>>(), after.lines().take(3).collect::<Vec<_>>());
+        // scrolled back to 0 follows again
+        s.scroll.set(0);
+        assert!(dump(&s, 40, 10).contains("line59"));
+    }
+
+    #[test]
+    fn page_keys_scroll_and_clamp() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut s = ChatState::default();
+        for i in 0..30 {
+            s.blocks.push(Block::Notice(format!("line{i}")));
+        }
+        dump(&s, 40, 10);
+        for _ in 0..20 {
+            s.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        }
+        assert_eq!(s.scroll.get(), s.last_total.get() - s.view_h.get());
+        s.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert!(s.scroll.get() < s.last_total.get() - s.view_h.get());
+    }
+
+    #[test]
+    fn cursor_follows_input_including_cjk_and_multiline() {
+        let mut s = ChatState::default();
+        s.input.insert_str("你好\nab");
+        let mut t = term(&s, 30, 12);
+        let pos = t.get_cursor_position().unwrap();
+        // input box: last row region; second row, after "ab" -> col 1+2
+        assert_eq!(pos.x, 3);
+        s.input.up();
+        s.input.end();
+        t = term(&s, 30, 12);
+        assert_eq!(t.get_cursor_position().unwrap().x, 1 + 4);
+        assert_eq!(dump(&s, 30, 12).matches('你').count(), 1);
+    }
+
+    #[test]
+    fn assistant_markdown_is_rendered() {
+        let mut s = ChatState::default();
+        s.blocks.push(Block::User("q".into()));
+        s.blocks.push(Block::Assistant("# Head\n**bold** text\n```rs\nlet x = 1;\n```".into()));
+        let out = dump(&s, 40, 16);
+        assert!(!out.contains("**") && !out.contains("```") && !out.contains("# Head"), "{out}");
+        assert!(out.contains("Head") && out.contains("╭─ rs") && out.contains("let x = 1;"));
     }
 }
