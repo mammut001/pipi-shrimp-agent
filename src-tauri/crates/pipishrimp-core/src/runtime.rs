@@ -24,6 +24,9 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
+/// `status_update` message emitted just before `turn_complete` for a cancelled turn.
+pub const TURN_CANCELLED_MESSAGE: &str = "turn cancelled";
+
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
     #[error("session not found: {0}")]
@@ -422,7 +425,7 @@ impl SessionRuntime {
             }
             Outcome::Cancelled => {
                 emitter.emit(Event::StatusUpdate {
-                    message: "turn cancelled".into(),
+                    message: TURN_CANCELLED_MESSAGE.into(),
                 });
                 emitter.emit(Event::TurnComplete {
                     token_usage: Some(usage),
@@ -786,6 +789,17 @@ impl TurnCtx {
             .find(|s| s.name == call.name)
             .map(|s| (s.read_only, s.risk))
             .unwrap_or((false, RiskLevel::High));
+        let mode = self
+            .options
+            .permission_mode
+            .unwrap_or(self.rt.inner.config.default_permission_mode);
+        // `deny` refuses every call: no read-only shortcut, no session grants.
+        if mode == PermissionMode::Deny {
+            return Err(format!(
+                "Permission denied: the user or policy refused to run tool '{}'.",
+                call.name
+            ));
+        }
         if self.state.grants.lock().unwrap().contains(&call.name) {
             return Ok(());
         }
@@ -810,10 +824,7 @@ impl TurnCtx {
             tool: call.clone(),
             read_only,
             risk,
-            mode: self
-                .options
-                .permission_mode
-                .unwrap_or(self.rt.inner.config.default_permission_mode),
+            mode,
             announce,
         };
         let gate = self.deps().permissions.clone();

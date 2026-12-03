@@ -168,6 +168,19 @@ pub struct SessionMeta {
     pub updated_at: i64,
 }
 
+impl From<SessionMeta> for pipishrimp_protocol::SessionSummary {
+    fn from(m: SessionMeta) -> Self {
+        Self {
+            session_id: m.id,
+            title: m.title,
+            created_at: m.created_at,
+            updated_at: m.updated_at,
+            project_folder: m.project_folder,
+            model: m.model,
+        }
+    }
+}
+
 #[async_trait]
 pub trait SessionStore: Send + Sync {
     async fn create_session(&self, meta: SessionMeta) -> anyhow::Result<()>;

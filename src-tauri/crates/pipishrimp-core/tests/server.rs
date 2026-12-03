@@ -25,6 +25,15 @@ impl Client {
         tools: MockTools,
         gate: Arc<dyn PermissionGate>,
     ) -> (Self, Arc<MockLlm>, Arc<MockTools>) {
+        Self::start_with(steps, tools, gate, ServeOptions::default())
+    }
+
+    fn start_with(
+        steps: Vec<MockStep>,
+        tools: MockTools,
+        gate: Arc<dyn PermissionGate>,
+        options: ServeOptions,
+    ) -> (Self, Arc<MockLlm>, Arc<MockTools>) {
         let llm = Arc::new(MockLlm::new(steps));
         let tools = Arc::new(tools);
         let deps = RuntimeDeps {
@@ -35,7 +44,7 @@ impl Client {
         };
         let (client_io, server_io) = duplex(64 * 1024);
         let (sr, sw) = tokio::io::split(server_io);
-        let server = tokio::spawn(serve(sr, sw, deps));
+        let server = tokio::spawn(serve_with_options(sr, sw, deps, options));
         let (cr, cw) = tokio::io::split(client_io);
         (
             Self {
@@ -263,7 +272,7 @@ async fn permission_respond_roundtrip() {
     let req = seen.last().unwrap();
     assert_eq!(req["tool"]["name"], "write");
     assert_eq!(req["risk"], "high");
-    let rid = req["request_id"].as_str().unwrap().to_string();
+    let rid = req["requestId"].as_str().unwrap().to_string();
 
     let bad = c
         .call_full(
@@ -281,7 +290,7 @@ async fn permission_respond_roundtrip() {
     let rest = c.events_until_terminal().await;
     assert!(rest
         .iter()
-        .any(|e| e["type"] == "tool_result" && e["is_error"] == false));
+        .any(|e| e["type"] == "tool_result" && e["isError"] == false));
     assert_eq!(tools.executed().len(), 1);
 }
 
@@ -417,4 +426,155 @@ async fn eof_shuts_the_server_down_and_cancels_turns() {
         .expect("server did not exit")
         .unwrap();
     assert!(res.is_ok());
+}
+
+// ------------------------------------------------------------- new surface
+
+#[tokio::test]
+async fn wire_uses_camel_case_everywhere() {
+    let steps = vec![MockStep::tool("c1", "echo", "{}"), MockStep::text("hi")];
+    let (mut c, _, _) = Client::start(steps, tools(), Arc::new(PolicyGate));
+    c.init().await;
+    let created = c.call("session.create", json!({"title":"t"})).await;
+    let sid = created["sessionId"].as_str().unwrap().to_string();
+    for k in ["sessionId", "title", "createdAt", "updatedAt", "projectFolder", "model"] {
+        assert!(created["session"].get(k).is_some(), "missing {k}");
+    }
+    c.call("turn.send", json!({"sessionId": sid, "text": "x"})).await;
+    let ev = c.events_until_terminal().await;
+    let all = serde_json::to_string(&ev).unwrap();
+    for bad in ["is_error", "request_id", "token_usage", "input_tokens", "session_id"] {
+        assert!(!all.contains(bad), "{bad} in {all}");
+    }
+    assert!(ev.iter().any(|e| e["type"] == "tool_result" && e["isError"] == false));
+    let done = ev.last().unwrap();
+    assert!(done["tokenUsage"]["inputTokens"].is_u64());
+    let listed = c.call("session.list", json!({})).await;
+    assert_eq!(listed["sessions"][0]["sessionId"], sid.as_str());
+}
+
+#[tokio::test]
+async fn config_provider_is_redacted_and_notifies_listener() {
+    use std::sync::Mutex;
+    let seen: Arc<Mutex<Vec<pipishrimp_protocol::ProviderConfig>>> = Default::default();
+    let seen2 = seen.clone();
+    let options = ServeOptions::default().with_provider_listener(Arc::new(
+        move |p: &pipishrimp_protocol::ProviderConfig| seen2.lock().unwrap().push(p.clone()),
+    ));
+    let (mut c, _, _) = Client::start_with(vec![], tools(), Arc::new(PolicyGate), options);
+    c.init().await;
+
+    let none = c.call("config.get", json!({"key":"provider"})).await;
+    assert_eq!(none, json!({"key":"provider","value":null}));
+
+    let set = c
+        .call(
+            "config.set",
+            json!({"key":"provider","value":{
+                "id":"anthropic","style":"anthropic","baseUrl":"https://x","model":"m","apiKey":"sk-secret"}}),
+        )
+        .await;
+    assert_eq!(set, json!({"key":"provider"}));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_eq!(seen.lock().unwrap()[0].api_key.as_deref(), Some("sk-secret"));
+
+    let got = c.call("config.get", json!({"key":"provider"})).await;
+    assert!(!got.to_string().contains("sk-secret"));
+    assert_eq!(got["value"]["apiKey"], "<redacted>");
+    assert_eq!(got["value"]["baseUrl"], "https://x");
+
+    // invalid provider: error must not echo the secret, listener not called
+    let bad = c
+        .call_full(
+            "config.set",
+            json!({"key":"provider","value":{"id":5,"style":"x","apiKey":"sk-leak"}}),
+        )
+        .await;
+    assert_eq!(bad["error"]["code"], -32602);
+    assert!(!bad.to_string().contains("sk-leak"));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+
+    // generic keys round-trip; secret-looking fields are still masked
+    c.call("config.set", json!({"key":"theme","value":"dark"})).await;
+    assert_eq!(c.call("config.get", json!({"key":"theme"})).await["value"], "dark");
+    c.call("config.set", json!({"key":"x","value":{"token":"tok-1","a":1}})).await;
+    let x = c.call("config.get", json!({"key":"x"})).await;
+    assert!(!x.to_string().contains("tok-1"));
+}
+
+#[tokio::test]
+async fn run_start_resolves_complete_without_contract() {
+    let (mut c, _, _) = Client::start(vec![MockStep::text("done")], tools(), Arc::new(PolicyGate));
+    c.init().await;
+    let r = c.call("run.start", json!({"text":"hi"})).await;
+    assert_eq!(r["state"], "complete");
+    assert!(r["turnId"].is_string() && r["sessionId"].is_string());
+    let listed = c.call("session.list", json!({})).await;
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn run_start_accepted_and_rejected_with_repair_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().to_string_lossy().to_string();
+
+    let (mut c, _, _) = Client::start(vec![MockStep::text("ok")], tools(), Arc::new(PolicyGate));
+    c.init().await;
+    let r = c
+        .call("run.start", json!({"text":"x","projectFolder":folder,"acceptCommands":["exit 0"]}))
+        .await;
+    assert_eq!(r["state"], "accepted");
+
+    // exit 1 with 1 repair: model is called twice, then rejected
+    let (mut c, llm, _) = Client::start(
+        vec![MockStep::text("a"), MockStep::text("b")],
+        tools(),
+        Arc::new(PolicyGate),
+    );
+    c.init().await;
+    let r = c
+        .call(
+            "run.start",
+            json!({"text":"x","projectFolder":folder,"acceptCommands":["exit 1"],"maxRepairTurns":1}),
+        )
+        .await;
+    assert_eq!(r["state"], "rejected");
+    assert!(r["detail"].is_string());
+    assert_eq!(llm.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn run_start_error_state_and_invalid_params() {
+    let (mut c, _, _) = Client::start(vec![MockStep::Fail("boom".into())], tools(), Arc::new(PolicyGate));
+    c.init().await;
+    let r = c.call("run.start", json!({"text":"x"})).await;
+    assert_eq!(r["state"], "error");
+    assert!(r["detail"].is_string());
+    let bad = c.call_full("run.start", json!({})).await;
+    assert_eq!(bad["error"]["code"], -32602);
+}
+
+#[tokio::test]
+async fn run_start_keeps_serving_permission_respond_while_running() {
+    let steps = vec![MockStep::tool("c1", "write", "{}"), MockStep::text("done")];
+    let (mut c, _, tools) = Client::start(steps, tools(), Arc::new(InteractiveGate::new()));
+    c.init().await;
+    // send run.start without waiting for its response
+    c.send_raw(
+        &json!({"jsonrpc":"2.0","id":100,"method":"run.start",
+                "params":{"text":"x","permissionMode":"ask"}})
+        .to_string(),
+    )
+    .await;
+    let seen = c.events_until("permission_request").await;
+    let rid = seen.last().unwrap()["requestId"].as_str().unwrap().to_string();
+    c.call("permission.respond", json!({"requestId": rid, "decision":"allow_once"})).await;
+    loop {
+        let m = c.read_msg().await;
+        if m.get("id") == Some(&json!(100)) {
+            assert_eq!(m["result"]["state"], "complete");
+            break;
+        }
+    }
+    assert_eq!(tools.executed().len(), 1);
 }

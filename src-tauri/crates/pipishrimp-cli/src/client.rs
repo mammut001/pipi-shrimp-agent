@@ -128,7 +128,7 @@ pub struct SessionSummary {
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
-    pub updated_at: Option<String>,
+    pub updated_at: Option<i64>,
 }
 
 struct Inner {

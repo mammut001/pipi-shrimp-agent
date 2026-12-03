@@ -2,25 +2,28 @@
 //! pair (stdio, Unix socket, `tokio::io::duplex` in tests).
 //!
 //! Core -> client events are notifications `{"method":"event","params":<EventEnvelope>}`.
-//! Extension beyond the protocol constants: `events.replay`
-//! `{sessionId, afterSeq}` -> `{events, truncated}` for reconnecting clients,
-//! and the `events.lagged` notification `{skipped}` when a slow client missed
-//! live events (follow up with `events.replay`).
+//! `events.replay` serves reconnecting clients; `events.lagged` tells a slow
+//! client it missed live events. Method reference: docs/design/core-protocol.md.
 
 use crate::completion::CompletionContract;
+use crate::config::{redact_value, ServeOptions};
 use crate::runtime::{RuntimeConfig, RuntimeDeps, RuntimeError, SessionRuntime, TurnOptions};
 use pipishrimp_protocol::{
-    error_code, method, InitializeParams, InitializeResult, Notification, PermissionRespondParams,
-    Request, RequestId, SessionCreateParams, SessionRef, TurnCancelParams, TurnSendParams,
-    TurnSendResult, PROTOCOL_VERSION,
+    error_code, method, ConfigGetParams, ConfigGetResult, ConfigSetParams, ConfigSetResult,
+    EventsLaggedParams, EventsReplayParams, EventsReplayResult, InitializeParams,
+    InitializeResult, Notification, PermissionRespondParams, ProviderConfig, Request, RequestId,
+    RunStartParams, SessionCreateParams, SessionCreateResult, SessionListResult, SessionRef,
+    SessionResumeResult, SessionSummary, TurnCancelParams, TurnCancelResult, TurnSendParams,
+    TurnSendResult, CONFIG_KEY_PROVIDER, PROTOCOL_VERSION,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc};
 
-pub const EVENTS_REPLAY: &str = "events.replay";
-pub const EVENTS_LAGGED: &str = "events.lagged";
+pub const EVENTS_REPLAY: &str = method::EVENTS_REPLAY;
+pub const EVENTS_LAGGED: &str = method::EVENTS_LAGGED;
 
 /// Serve one client connection with a fresh runtime built from `deps`.
 pub async fn serve<R, W>(reader: R, writer: W, deps: RuntimeDeps) -> std::io::Result<()>
@@ -36,17 +39,52 @@ where
     .await
 }
 
+/// Like [`serve`], with explicit [`ServeOptions`] (config store, provider hook).
+pub async fn serve_with_options<R, W>(
+    reader: R,
+    writer: W,
+    deps: RuntimeDeps,
+    options: ServeOptions,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    serve_runtime_with_options(
+        reader,
+        writer,
+        SessionRuntime::new(deps, RuntimeConfig::default()),
+        options,
+    )
+    .await
+}
+
 /// Serve one client connection on an existing runtime. Returns when the
 /// reader hits EOF; running turns are cancelled at that point.
 pub async fn serve_with_runtime<R, W>(
     reader: R,
-    mut writer: W,
+    writer: W,
     runtime: SessionRuntime,
 ) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    serve_runtime_with_options(reader, writer, runtime, ServeOptions::default()).await
+}
+
+/// [`serve_with_runtime`] with explicit [`ServeOptions`].
+pub async fn serve_runtime_with_options<R, W>(
+    reader: R,
+    mut writer: W,
+    runtime: SessionRuntime,
+    options: ServeOptions,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let options = Arc::new(options);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
 
     let writer_task = tokio::spawn(async move {
@@ -73,7 +111,8 @@ where
                 Err(broadcast::error::RecvError::Lagged(n)) => Notification {
                     jsonrpc: "2.0".into(),
                     method: EVENTS_LAGGED.into(),
-                    params: json!({ "skipped": n }),
+                    params: serde_json::to_value(EventsLaggedParams { skipped: n })
+                        .unwrap_or(Value::Null),
                 },
                 Err(broadcast::error::RecvError::Closed) => break,
             };
@@ -89,7 +128,7 @@ where
         if line.trim().is_empty() {
             continue;
         }
-        let reply = handle_line(&runtime, &line, &mut initialized).await;
+        let reply = handle_line(&runtime, &options, &out_tx, &line, &mut initialized).await;
         if let Some(r) = reply {
             if out_tx.send(r.to_string()).is_err() {
                 break;
@@ -136,6 +175,8 @@ fn params<T: DeserializeOwned>(v: Value) -> Result<T, RpcFail> {
 
 async fn handle_line(
     runtime: &SessionRuntime,
+    options: &Arc<ServeOptions>,
+    out_tx: &mpsc::UnboundedSender<String>,
     line: &str,
     initialized: &mut bool,
 ) -> Option<Value> {
@@ -168,14 +209,49 @@ async fn handle_line(
             "not initialized: call `initialize` first",
         ));
     }
-    match dispatch(runtime, &req, initialized).await {
+    // `run.start` can take minutes: answer it from a task so the read loop keeps
+    // serving `permission.respond` / `turn.cancel` meanwhile.
+    if req.method == method::RUN_START {
+        let rp: RunStartParams = match params(req.params.clone()) {
+            Ok(p) => p,
+            Err(RpcFail(code, msg)) => return Some(err_response(Some(&req.id), code, msg)),
+        };
+        let runtime = runtime.clone();
+        let out = out_tx.clone();
+        let id = req.id.clone();
+        tokio::spawn(async move {
+            let reply = match crate::run::run_start(&runtime, rp).await {
+                Ok(r) => ok_response(&id, serde_json::to_value(r).unwrap()),
+                Err(e) => {
+                    let RpcFail(code, msg) = e.into();
+                    err_response(Some(&id), code, msg)
+                }
+            };
+            let _ = out.send(reply.to_string());
+        });
+        return None;
+    }
+    match dispatch(runtime, options, &req, initialized).await {
         Ok(result) => Some(ok_response(&req.id, result)),
         Err(RpcFail(code, msg)) => Some(err_response(Some(&req.id), code, msg)),
     }
 }
 
+fn internal(e: impl std::fmt::Display) -> RpcFail {
+    RpcFail(error_code::INTERNAL_ERROR, e.to_string())
+}
+
+fn to_json<T: serde::Serialize>(v: T) -> Result<Value, RpcFail> {
+    serde_json::to_value(v).map_err(internal)
+}
+
+fn summary(meta: crate::traits::SessionMeta) -> SessionSummary {
+    meta.into()
+}
+
 async fn dispatch(
     runtime: &SessionRuntime,
+    options: &ServeOptions,
     req: &Request,
     initialized: &mut bool,
 ) -> Result<Value, RpcFail> {
@@ -213,19 +289,25 @@ async fn dispatch(
             } else {
                 params(p)?
             };
-            let meta = runtime.create_session(cp).await?;
-            Ok(json!({ "sessionId": meta.id, "session": meta }))
+            let meta = summary(runtime.create_session(cp).await?);
+            to_json(SessionCreateResult { session_id: meta.session_id.clone(), session: meta })
         }
         method::SESSION_RESUME => {
             let r: SessionRef = params(p)?;
             let (meta, count, last_seq) = runtime.resume_session(&r.session_id).await?;
-            Ok(
-                json!({ "sessionId": meta.id, "session": meta, "messageCount": count, "lastSeq": last_seq }),
-            )
+            let meta = summary(meta);
+            to_json(SessionResumeResult {
+                session_id: meta.session_id.clone(),
+                session: meta,
+                message_count: count as u64,
+                last_seq,
+            })
         }
         method::SESSION_LIST => {
             let sessions = runtime.list_sessions().await?;
-            Ok(json!({ "sessions": sessions }))
+            to_json(SessionListResult {
+                sessions: sessions.into_iter().map(summary).collect(),
+            })
         }
         method::TURN_SEND => {
             let t: TurnSendParams = params(p)?;
@@ -247,7 +329,7 @@ async fn dispatch(
         method::TURN_CANCEL => {
             let c: TurnCancelParams = params(p)?;
             let cancelled = runtime.cancel_turn(&c.session_id, c.turn_id.as_deref());
-            Ok(json!({ "cancelled": cancelled }))
+            to_json(TurnCancelResult { cancelled })
         }
         method::PERMISSION_RESPOND => {
             let r: PermissionRespondParams = params(p)?;
@@ -260,17 +342,56 @@ async fn dispatch(
                 ))
             }
         }
-        EVENTS_REPLAY => {
-            #[derive(serde::Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct P {
-                session_id: String,
-                #[serde(default)]
-                after_seq: u64,
-            }
-            let r: P = params(p)?;
+        method::EVENTS_REPLAY => {
+            let r: EventsReplayParams = params(p)?;
             let replay = runtime.replay(&r.session_id, r.after_seq)?;
-            Ok(json!({ "events": replay.events, "truncated": replay.truncated }))
+            to_json(EventsReplayResult {
+                events: replay.events,
+                truncated: replay.truncated,
+            })
+        }
+        method::CONFIG_GET => {
+            let g: ConfigGetParams = params(p)?;
+            let value = match options.config.get(&g.key).map_err(internal)? {
+                None => Value::Null,
+                Some(v) if g.key == CONFIG_KEY_PROVIDER => {
+                    match serde_json::from_value::<ProviderConfig>(v.clone()) {
+                        Ok(pc) => to_json(pc.redacted())?,
+                        Err(_) => redact_value(&v),
+                    }
+                }
+                Some(v) => redact_value(&v),
+            };
+            to_json(ConfigGetResult { key: g.key, value })
+        }
+        method::CONFIG_SET => {
+            let s: ConfigSetParams = params(p)?;
+            if s.key == CONFIG_KEY_PROVIDER {
+                // Deliberately generic error: serde's message could echo the apiKey.
+                let pc: ProviderConfig = serde_json::from_value(s.value.clone()).map_err(|_| {
+                    RpcFail(
+                        error_code::INVALID_PARAMS,
+                        "invalid provider config: expected {id, style, baseUrl?, model?, apiKey?}"
+                            .into(),
+                    )
+                })?;
+                if pc.id.trim().is_empty() || pc.style.trim().is_empty() {
+                    return Err(RpcFail(
+                        error_code::INVALID_PARAMS,
+                        "invalid provider config: id and style must be non-empty".into(),
+                    ));
+                }
+                options
+                    .config
+                    .set(&s.key, to_json(&pc)?)
+                    .map_err(internal)?;
+                if let Some(l) = &options.provider_listener {
+                    l.provider_changed(&pc);
+                }
+            } else {
+                options.config.set(&s.key, s.value).map_err(internal)?;
+            }
+            to_json(ConfigSetResult { key: s.key })
         }
         other => Err(RpcFail(
             error_code::METHOD_NOT_FOUND,
