@@ -320,3 +320,53 @@ codes (0/1/2).
 `ContextLoader::plugins()` holds the registry and `ContextLoader::system_prompt()` already appends the skills block.
 
 Not built yet: registry/network install, `update`, suggestions, MCP and tool-provider plugins (phases 2-5).
+
+## Signatures (building block)
+
+Module: `pipishrimp_plugins::signature` (standalone; not yet wired into the download path). It verifies a detached
+[minisign](https://jedisct1.github.io/minisign/) signature over the package bytes with the pure-Rust
+`minisign-verify` crate, fully offline. No sandboxing is involved; signatures only answer "did a key I trust
+publish exactly these bytes".
+
+**Trust.** `TrustStore::embedded()` reads `crates/pipishrimp-plugins/data/trusted-keys.json` (compiled in). It ships
+with an empty `keys` list and a documented placeholder for the project's future release key; only public keys are
+ever committed. Users add keys with `TrustStore::with_extra(parse_trusted_keys(..)?)`; the CLI config shape is:
+
+```toml
+[plugins]
+signatures = "if_present"      # off | if_present (default) | required
+trusted_keys = [
+  { id = "my-team", public_key = "RWQ...base64 from minisign.pub...", comment = "optional" },
+]
+```
+
+**Policy** (`SignaturePolicy::evaluate` / `evaluate_file`): `off` ignores signatures (never parsed); `if_present`
+(default) requires a present signature to verify (invalid = error) and allows a missing one with a notice
+(`Decision::Unsigned`); with no trusted keys configured a present signature cannot be checked and the result is
+`Decision::Skipped`; `required` makes a missing or invalid signature a hard error.
+
+**Proposed additive index fields** (per version entry; both optional, ignored by older clients):
+
+```json
+{ "url": "https://.../mytool-1.2.0.tar.gz", "sha256": "...",
+  "signature": "untrusted comment: ...\nRUQ...\ntrusted comment: ...\n...",
+  "signatureUrl": "https://.../mytool-1.2.0.tar.gz.minisig" }
+```
+
+`signature` (inline `.minisig` text, at most 4 KiB) wins over `signatureUrl`; when neither is present the default
+location is `signature_url_for(url)` (`<url>.minisig`), fetched only when the policy is not `off` and no inline
+signature exists (a 404 means "unsigned").
+
+**Maintainer workflow.**
+
+```sh
+minisign -G -p minisign.pub -s minisign.key     # once; keep minisign.key private and offline
+minisign -S -s minisign.key -m mytool-1.2.0.tar.gz -t "mytool 1.2.0"
+# publishes mytool-1.2.0.tar.gz.minisig next to the package; add it (or its text) to the index entry
+```
+
+Publish the public key (second line of `minisign.pub`) so users can add it to `trusted_keys`.
+
+**Wiring (phase 2).** After download and the sha256 check, before consent/unpack:
+`signature_policy.evaluate_file(entry_signature, &store, &downloaded_path)?` and show the `Decision`
+(`Verified` -> "signed by <key_id>"; `Unsigned` -> notice). Update flows repeat it for the new version.

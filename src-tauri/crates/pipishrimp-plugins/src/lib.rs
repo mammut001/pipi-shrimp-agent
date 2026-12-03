@@ -8,6 +8,7 @@ pub mod install;
 pub mod manifest;
 pub mod package;
 pub mod registry;
+pub mod signature;
 pub mod state;
 pub mod template;
 
@@ -16,6 +17,10 @@ pub use manifest::{Manifest, PROTOCOL_VERSION};
 pub use registry::{
     inspect_all, ExpandedCommand, LoadOptions, PluginCommand, PluginRegistry, PluginSkill,
     PluginStatus, Problem, ProblemKind, SkillBody,
+};
+pub use signature::{
+    parse_trusted_keys, signature_url_for, verify_detached, verify_file, Decision, SignatureError,
+    SignaturePolicy, TrustStore, TrustedKey, Verified, DEFAULT_POLICY,
 };
 pub use state::Paths;
 
