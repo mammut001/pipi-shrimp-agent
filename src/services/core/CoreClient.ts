@@ -1,10 +1,12 @@
 import {
+  ERROR_CODES,
   PROTOCOL_VERSION,
   isTerminalEvent,
   type ClientKind,
   type ConfigGetResult,
   type CoreEvent,
   type CoreExitInfo,
+  type CoreRequest,
   type CoreMethod,
   type CoreWireEvent,
   type EventsReplayResult,
@@ -22,10 +24,17 @@ import {
   type TurnSendParams,
 } from './protocol';
 import { toRpcError, type CoreTransport } from './Transport';
+import { CapabilityError, isInvokeParams, type CapabilityRegistry } from './capabilities/registry';
 
 export interface CoreClientOptions {
   client?: ClientKind;
   capabilities?: string[];
+  /**
+   * Capabilities this client provides to the core (e.g. `browser`). Their
+   * names are advertised in `initialize`; `capability.invoke` requests from
+   * the core are dispatched here.
+   */
+  capabilityRegistry?: CapabilityRegistry;
   /** Reconnect attempts after core-exit before giving up (default 3). */
   maxReconnectAttempts?: number;
   /** Delay between reconnect attempts in ms (default 250). */
@@ -90,7 +99,8 @@ interface Collector {
 
 export class CoreClient {
   private readonly clientKind: ClientKind;
-  private readonly capabilities: string[];
+  private readonly baseCapabilities: string[];
+  private readonly capabilityRegistry: CapabilityRegistry | null;
   private readonly maxReconnectAttempts: number;
   private readonly reconnectDelayMs: number;
 
@@ -109,13 +119,17 @@ export class CoreClient {
     options: CoreClientOptions = {},
   ) {
     this.clientKind = options.client ?? 'desktop';
-    this.capabilities = options.capabilities ?? ['permission.prompt'];
+    this.baseCapabilities = options.capabilities ?? ['permission.prompt'];
+    this.capabilityRegistry = options.capabilityRegistry ?? null;
     this.maxReconnectAttempts = options.maxReconnectAttempts ?? 3;
     this.reconnectDelayMs = options.reconnectDelayMs ?? 250;
     this.unsubs.push(
       transport.onEvent((e) => this.handleWireEvent(e)),
       transport.onExit((info) => this.handleExit(info)),
     );
+    if (transport.onRequest) {
+      this.unsubs.push(transport.onRequest((req) => void this.handleCoreRequest(req)));
+    }
   }
 
   // ---- lifecycle ----
@@ -136,6 +150,7 @@ export class CoreClient {
     this.stopping = true;
     this.ready = null;
     for (const c of [...this.collectors]) this.failCollector(c, 'core client stopped');
+    this.capabilityRegistry?.cancelAll();
     await this.transport.stop();
   }
 
@@ -157,11 +172,56 @@ export class CoreClient {
     const result = (await this.rawRequest('initialize', {
       protocolVersion: PROTOCOL_VERSION,
       client: this.clientKind,
-      capabilities: this.capabilities,
+      capabilities: this.advertisedCapabilities(),
     })) as InitializeResult;
     this.initResult = result;
     this.generationCount += 1;
     return result;
+  }
+
+  /** Base capabilities plus everything the registry provides (de-duplicated). */
+  private advertisedCapabilities(): string[] {
+    return [...new Set([...this.baseCapabilities, ...(this.capabilityRegistry?.capabilities() ?? [])])];
+  }
+
+  // ---- core -> client requests ----
+
+  private async handleCoreRequest(req: CoreRequest): Promise<void> {
+    const registry = this.capabilityRegistry;
+    if (req.method === 'capability.cancel') {
+      const requestId = (req.params as { requestId?: unknown } | undefined)?.requestId;
+      if (registry && typeof requestId === 'string') registry.cancel(requestId);
+      return;
+    }
+    if (req.id === undefined || req.id === null) return; // unknown notification
+    const reply = async (outcome: Parameters<NonNullable<CoreTransport['respond']>>[1]) => {
+      try {
+        await this.transport.respond?.(req.id as string | number, outcome);
+      } catch {
+        // core gone; nothing to answer
+      }
+    };
+    if (req.method !== 'capability.invoke') {
+      await reply({ error: { code: ERROR_CODES.METHOD_NOT_FOUND, message: `method not found: ${req.method}` } });
+      return;
+    }
+    if (!registry || !isInvokeParams(req.params)) {
+      await reply({
+        error: registry
+          ? { code: ERROR_CODES.INVALID_PARAMS, message: 'invalid capability.invoke params' }
+          : { code: ERROR_CODES.CAPABILITY_UNAVAILABLE, message: 'this client provides no capabilities' },
+      });
+      return;
+    }
+    try {
+      await reply({ result: await registry.invoke(req.params) });
+    } catch (err) {
+      const error =
+        err instanceof CapabilityError
+          ? err.toRpcError()
+          : { code: ERROR_CODES.INTERNAL_ERROR, message: err instanceof Error ? err.message : String(err) };
+      await reply({ error });
+    }
   }
 
   // ---- requests ----
@@ -335,6 +395,8 @@ export class CoreClient {
   // ---- reconnect ----
 
   private handleExit(info: CoreExitInfo): void {
+    // The core that sent in-flight capability calls is gone: stop waiting on the browser.
+    this.capabilityRegistry?.cancelAll();
     if (this.stopping) return;
     this.ready = null;
     if (this.reconnecting) return;

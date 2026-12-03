@@ -1,4 +1,4 @@
-import type { CoreEvent, CoreExitInfo, CoreWireEvent } from '../protocol';
+import type { CoreEvent, CoreExitInfo, CoreRequest, CoreWireEvent, RpcErrorBody } from '../protocol';
 import type { CoreTransport } from '../Transport';
 
 type Handler = (params: any) => unknown | Promise<unknown>;
@@ -12,6 +12,9 @@ export class FakeTransport implements CoreTransport {
   failStarts = 0;
   private eventCbs = new Set<(e: CoreWireEvent) => void>();
   private exitCbs = new Set<(i: CoreExitInfo) => void>();
+  private requestCbs = new Set<(r: CoreRequest) => void>();
+  /** Responses the client wrote back for core requests. */
+  responses: Array<{ id: string | number; outcome: { result: unknown } | { error: RpcErrorBody } }> = [];
 
   constructor() {
     this.handlers.initialize = () => ({ protocolVersion: 1, coreVersion: 'test', tools: ['bash'] });
@@ -49,6 +52,18 @@ export class FakeTransport implements CoreTransport {
   onExit(cb: (i: CoreExitInfo) => void): () => void {
     this.exitCbs.add(cb);
     return () => this.exitCbs.delete(cb);
+  }
+
+  onRequest(cb: (r: CoreRequest) => void): () => void {
+    this.requestCbs.add(cb);
+    return () => this.requestCbs.delete(cb);
+  }
+  async respond(id: string | number, outcome: { result: unknown } | { error: RpcErrorBody }): Promise<void> {
+    this.responses.push({ id, outcome });
+  }
+  /** Simulate a core -> client request / notification. */
+  coreRequest(r: CoreRequest): void {
+    for (const cb of [...this.requestCbs]) cb(r);
   }
 
   emit(e: CoreWireEvent): void {
