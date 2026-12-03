@@ -1,6 +1,6 @@
 //! Plugin process supervisor (phase 3), reusable by the tool-provider phase.
 //!
-//! One [`Supervisor`] manages one plugin process (an MCP server today):
+//! One [`Supervisor`] manages one plugin process (an MCP server or a tool provider):
 //!
 //! * **Never a shell**: the executable is exec'd directly with an argument vector.
 //! * **Scrubbed environment**: the child starts from an *empty* environment and gets only
@@ -129,6 +129,8 @@ pub struct ProcessStatus {
 /// Why `acquire` produced no process.
 #[derive(Debug, Clone)]
 pub struct SupervisorError {
+    /// What the process is called in messages (`MCP server`, `tool provider`).
+    pub kind: &'static str,
     pub plugin: String,
     pub name: String,
     pub message: String,
@@ -139,7 +141,8 @@ impl std::fmt::Display for SupervisorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "MCP server '{}/{}' is not available: {} (log: {})",
+            "{} '{}/{}' is not available: {} (log: {})",
+            self.kind,
             self.plugin,
             self.name,
             self.message,
@@ -532,6 +535,7 @@ struct StatusInner {
 }
 
 pub struct Supervisor {
+    kind: &'static str,
     spec: PluginProcessSpec,
     opts: SupervisorOptions,
     inner: tokio::sync::Mutex<Inner>,
@@ -551,7 +555,17 @@ pub struct ProcessGuard<'a> {
 impl Supervisor {
     /// Nothing is started here.
     pub fn new(spec: PluginProcessSpec, opts: SupervisorOptions) -> Arc<Supervisor> {
+        Self::new_with_kind(spec, opts, "MCP server")
+    }
+
+    /// Like [`new`](Self::new); `kind` names the process in error and notice texts.
+    pub fn new_with_kind(
+        spec: PluginProcessSpec,
+        opts: SupervisorOptions,
+        kind: &'static str,
+    ) -> Arc<Supervisor> {
         let sup = Arc::new(Supervisor {
+            kind,
             spec,
             opts,
             inner: tokio::sync::Mutex::new(Inner {
@@ -594,7 +608,8 @@ impl Supervisor {
         if s.state == ProcessState::Failed && s.failure_notice_pending {
             s.failure_notice_pending = false;
             return Some(format!(
-                "MCP server '{}/{}' failed and will not be restarted this session: {} (log: {})",
+                "{} '{}/{}' failed and will not be restarted this session: {} (log: {})",
+                self.kind,
                 self.spec.plugin,
                 self.spec.name,
                 s.last_error.clone().unwrap_or_default(),
@@ -606,6 +621,7 @@ impl Supervisor {
 
     fn err(&self, message: String) -> SupervisorError {
         SupervisorError {
+            kind: self.kind,
             plugin: self.spec.plugin.clone(),
             name: self.spec.name.clone(),
             message,

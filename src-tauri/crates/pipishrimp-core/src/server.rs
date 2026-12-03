@@ -922,7 +922,7 @@ fn plugin_initialize(
                     link.clone(),
                     &d.tools,
                     ProviderOptions {
-                        session_scoped: d.session_scoped_tools,
+                        session_scoped: d.session_scoped_tools || scope.force_session_scoped_tools,
                         owner: Some(scope.name.clone()),
                     },
                 )

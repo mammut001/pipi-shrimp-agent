@@ -21,6 +21,7 @@ pub mod state;
 pub mod suggest;
 pub mod supervisor;
 pub mod template;
+pub mod tool_provider;
 
 pub use install::{
     install, remove, set_enabled, Consent, InstallExtra, InstallOptions, InstallReport,
@@ -36,6 +37,7 @@ pub use signature::{
     SignaturePolicy, TrustStore, TrustedKey, Verified, DEFAULT_POLICY,
 };
 pub use state::Paths;
+pub use tool_provider::{ToolProviderDecl, ToolProviderEntry};
 
 /// Env var that disables all plugins for a run (`1`, `true`, `yes`, `on`).
 pub const DISABLE_ENV: &str = "PIPISHRIMP_NO_PLUGINS";

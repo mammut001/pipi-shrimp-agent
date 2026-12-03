@@ -143,6 +143,10 @@ impl ToolExecutor for OrchestratorToolExecutor {
         self.inner.attach_client(link);
     }
 
+    fn bind_runtime(&self, runtime: crate::runtime::WeakRuntime) {
+        self.inner.bind_runtime(runtime);
+    }
+
     fn provider_registry(&self) -> Option<Arc<crate::capability::ProviderRegistry>> {
         self.inner.provider_registry()
     }

@@ -455,6 +455,11 @@ pub fn check_manifest_matches(name: &str, v: &IndexVersion, m: &Manifest) -> Res
             m.plugin.version
         );
     }
+    if !m.tool_providers.is_empty() {
+        bail!(
+            "package declares tool providers (a plugin that starts a process and talks to the core), which is not supported from a registry yet; install it from a local directory or package file instead"
+        );
+    }
     let (compat, provides, perms) = IndexVersion::describe_manifest(m);
     if compat != v.compat {
         bail!(

@@ -177,6 +177,12 @@ pub trait ToolExecutor: Send + Sync {
     /// back to the client (see [`crate::capability`]) keep it; others ignore it.
     fn attach_client(&self, _link: Option<Arc<crate::capability::ClientLink>>) {}
 
+    /// Called once by `SessionRuntime::new` with a non-owning handle to the runtime these
+    /// tools belong to. Executors that serve plugin connections on that runtime (tool-provider
+    /// plugins) keep it; the handle is weak so the executor never keeps the runtime alive.
+    /// Wrappers must delegate to their inner executor.
+    fn bind_runtime(&self, _runtime: crate::runtime::WeakRuntime) {}
+
     /// The registry for additional named tool providers (plugins), when this
     /// executor supports them (see [`crate::capability::ClientCapabilityToolExecutor`]).
     fn provider_registry(&self) -> Option<Arc<crate::capability::ProviderRegistry>> {
