@@ -12,8 +12,15 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MANIFEST_FILE: &str = "plugin.toml";
 
 /// Tables reserved for later phases: parsed leniently, then rejected.
-const UNSUPPORTED_TABLES: &[&str] = &["mcp_servers", "tool_providers"];
-const KNOWN_TABLES: &[&str] = &["plugin", "compat", "skills", "commands", "permissions"];
+const UNSUPPORTED_TABLES: &[&str] = &["tool_providers"];
+const KNOWN_TABLES: &[&str] = &[
+    "plugin",
+    "compat",
+    "skills",
+    "commands",
+    "mcp_servers",
+    "permissions",
+];
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -75,6 +82,8 @@ pub struct Manifest {
     pub skills: Vec<SkillDecl>,
     #[serde(default)]
     pub commands: Vec<CommandDecl>,
+    #[serde(default)]
+    pub mcp_servers: Vec<crate::mcp::McpServerDecl>,
     #[serde(default)]
     pub permissions: Permissions,
 }
@@ -144,7 +153,7 @@ impl Manifest {
             if table.contains_key(*key) {
                 bail!(
                     "`{key}` is not supported in this version of pipishrimp \
-                     (plugins can provide skills and commands only); remove it or upgrade pipishrimp"
+                     (plugins can provide skills, commands and MCP servers); remove it or upgrade pipishrimp"
                 );
             }
         }
@@ -171,9 +180,10 @@ impl Manifest {
             semver::VersionReq::parse(range)
                 .map_err(|e| anyhow!("invalid [compat] pipishrimp range '{range}': {e}"))?;
         }
-        if self.skills.is_empty() && self.commands.is_empty() {
-            bail!("plugin provides nothing: declare at least one [[skills]] or [[commands]] entry");
+        if self.skills.is_empty() && self.commands.is_empty() && self.mcp_servers.is_empty() {
+            bail!("plugin provides nothing: declare at least one [[skills]], [[commands]] or [[mcp_servers]] entry");
         }
+        crate::mcp::validate_decls(&self.mcp_servers)?;
         let mut seen_paths = Vec::new();
         for s in &self.skills {
             validate_rel_path(&s.path).with_context(|| "in [[skills]]".to_string())?;
@@ -265,6 +275,7 @@ impl Manifest {
             }
             check_prompt_file(&f, &c.file)?;
         }
+        crate::mcp::check_files(&self.mcp_servers, root)?;
         Ok(())
     }
 
@@ -277,6 +288,9 @@ impl Manifest {
         }
         if !self.commands.is_empty() {
             parts.push(n(self.commands.len(), "command"));
+        }
+        if !self.mcp_servers.is_empty() {
+            parts.push(n(self.mcp_servers.len(), "MCP server"));
         }
         parts.join(", ")
     }
@@ -402,14 +416,12 @@ fs_read = ["{workdir}"]
 
     #[test]
     fn unsupported_and_unknown_tables() {
-        let t = format!("{GOOD}\n[[mcp_servers]]\nname = \"x\"\ncommand = \"npx\"\n");
+        let t = format!("{GOOD}\n[[tool_providers]]\nname = \"x\"\n");
         let e = err(&t);
         assert!(
-            e.contains("mcp_servers") && e.contains("not supported in this version"),
+            e.contains("tool_providers") && e.contains("not supported in this version"),
             "{e}"
         );
-        let t = format!("{GOOD}\n[[tool_providers]]\nname = \"x\"\n");
-        assert!(err(&t).contains("tool_providers"));
         let t = format!("{GOOD}\n[hooks]\nx = 1\n");
         assert!(err(&t).contains("unknown key `hooks`"));
         let t = GOOD.replace("[compat]", "[compat]\nfoo = 1");

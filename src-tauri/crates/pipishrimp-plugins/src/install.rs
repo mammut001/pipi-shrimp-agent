@@ -76,6 +76,7 @@ pub fn consent_summary(m: &Manifest, source: &Path, link: bool) -> String {
     if !cmds.is_empty() {
         s.push_str(&format!("    commands: {}\n", cmds.join(", ")));
     }
+    s.push_str(&crate::mcp::consent_block(&m.mcp_servers));
     s.push_str("  declared permissions (shown, not enforced in this version):\n");
     s.push_str(&format!("    read files:  {}\n", list(&p.fs_read)));
     s.push_str(&format!("    write files: {}\n", list(&p.fs_write)));
@@ -85,11 +86,20 @@ pub fn consent_summary(m: &Manifest, source: &Path, link: bool) -> String {
         if p.exec { "yes" } else { "no" }
     ));
     s.push_str(&format!("    environment: {}\n", list(&p.env)));
-    s.push_str(
-        "  In this version skills and commands are prompt text only: nothing in the package is executed,\n\
-         \x20 and no install script runs. Plugin text is added to the model's instructions, so install\n\
-         \x20 only plugins you trust. Plugins run with your user permissions; permissions above are not sandboxed.\n",
-    );
+    if m.mcp_servers.is_empty() {
+        s.push_str(
+            "  Skills and commands are prompt text only: nothing in the package is executed,\n\
+             \x20 and no install script runs. Plugin text is added to the model's instructions, so install\n\
+             \x20 only plugins you trust. Plugins run with your user permissions; permissions above are not sandboxed.\n",
+        );
+    } else {
+        s.push_str(
+            "  No install script runs; the MCP servers above start only when a session first needs them.\n\
+             \x20 They run with your user permissions and are NOT sandboxed: the permissions above are\n\
+             \x20 declarations, not limits. Tool calls still go through the permission prompt. Plugin text is\n\
+             \x20 added to the model's instructions, so install only plugins you trust.\n",
+        );
+    }
     s
 }
 

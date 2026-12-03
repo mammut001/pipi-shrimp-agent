@@ -12,6 +12,10 @@ anyhow = "1.0"
 semver = "1"
 sha2 = "0.10"
 dirs = "5.0"
+tokio = { version = "1.0", features = ["process", "io-util", "time", "sync", "rt", "macros"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

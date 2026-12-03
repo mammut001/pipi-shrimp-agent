@@ -1,0 +1,27 @@
+[plugin]
+name = "echo-mcp"
+version = "1.0.0"
+description = "A tiny MCP server (one python3 script) used as an example and as a test fixture"
+license = "Apache-2.0"
+
+[compat]
+pipishrimp = ">=0.0.1"
+protocol = 1
+
+[[mcp_servers]]
+name = "tools"
+command = "./bin/server.py"
+args = ["--workdir", "{workdir}", "--plugin-dir", "{plugin_dir}"]
+env = { ECHO_GREETING = "hello from the manifest" }
+timeout_secs = 5
+tools = [
+  { name = "echo", read_only = true, risk = "low" },
+  { name = "read_env", read_only = true, risk = "low" },
+  { name = "sleep", read_only = true, risk = "low" },
+  { name = "write_note", risk = "low" },
+  { name = "crash", risk = "medium" },
+]
+
+[permissions]
+fs_read = ["{workdir}"]
+env = ["ECHO_PASSTHROUGH"]
