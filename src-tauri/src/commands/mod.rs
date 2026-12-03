@@ -23,9 +23,7 @@ pub mod file;
 pub mod legacy_execute_tool;
 pub mod mcp; // MCP (Model Context Protocol) server management
 pub mod models;
-pub mod path_security; // Path validation - defense in depth
-#[cfg(test)]
-mod path_security_test; // Tests for path_security
+pub use pipishrimp_engine::path_security; // moved to the engine crate
 pub mod pricing; // Model pricing table (OpenRouter)
 pub mod project_file; // Project-relative file helpers
 pub mod search;

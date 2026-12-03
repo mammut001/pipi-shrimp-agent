@@ -4455,6 +4455,7 @@ dependencies = [
  "libc",
  "once_cell",
  "open",
+ "pipishrimp-engine",
  "portable-pty",
  "regex",
  "reqwest 0.11.27",
@@ -4503,6 +4504,44 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
+]
+
+[[package]]
+name = "pipishrimp-engine"
+version = "0.0.6"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "chromiumoxide",
+ "chrono",
+ "comemo",
+ "dirs 5.0.1",
+ "fontdb 0.14.1",
+ "futures",
+ "glob",
+ "image 0.25.10",
+ "jsonschema",
+ "keyring",
+ "libc",
+ "once_cell",
+ "open",
+ "portable-pty",
+ "regex",
+ "reqwest 0.11.27",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "typst",
+ "typst-pdf",
+ "typst-svg",
+ "urlencoding",
+ "uuid",
+ "wiremock",
 ]
 
 [[package]]

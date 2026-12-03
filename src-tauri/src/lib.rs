@@ -4,8 +4,6 @@
     dead_code,
 )]
 
-pub mod browser;
-mod claude;
 /**
  * Tauri AI Agent - Main entry point
  *
@@ -13,15 +11,12 @@ mod claude;
  * The actual binary entry point is in main.rs which calls run().
  */
 mod commands;
-mod database;
-mod errors;
-mod mcp;
-mod models;
-mod pricing;
-mod providers;
-mod services;
-mod tools;
-mod utils;
+pub mod event_sink;
+
+pub use pipishrimp_engine::{
+    browser, claude, code_exec, database, errors, events, file_ops, mcp, models, pricing, providers,
+    services, tools, utils,
+};
 
 use std::sync::Arc;
 use tauri::Manager;
