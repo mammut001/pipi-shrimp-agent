@@ -42,8 +42,9 @@ impl Net {
             .filter(|v| !v.trim().is_empty())
             .or_else(crate::onboarding::config::load_plugin_registry)
             .unwrap_or_else(|| DEFAULT_REGISTRY.to_string());
-        let source = RegistrySource::parse(&raw)
-            .map_err(|e| format!("{e} (check {ENV_INDEX} or `[plugins] registry` in config.toml)"))?;
+        let source = RegistrySource::parse(&raw).map_err(|e| {
+            format!("{e} (check {ENV_INDEX} or `[plugins] registry` in config.toml)")
+        })?;
         Ok(Net {
             offline: offline_from_env(),
             fetch: FetchConfig::from_env(CLI_VERSION),
@@ -135,7 +136,10 @@ fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_string()
     } else {
-        format!("{}...", s.chars().take(n.saturating_sub(3)).collect::<String>())
+        format!(
+            "{}...",
+            s.chars().take(n.saturating_sub(3)).collect::<String>()
+        )
     }
 }
 
@@ -181,7 +185,10 @@ pub async fn search_cmd(
         rows.push(vec![
             p.name.clone(),
             latest,
-            installed.get(&p.name).cloned().unwrap_or_else(|| "-".into()),
+            installed
+                .get(&p.name)
+                .cloned()
+                .unwrap_or_else(|| "-".into()),
             truncate(&p.description, 60),
         ]);
     }
@@ -282,7 +289,11 @@ pub async fn info_registry_cmd(
             let _ = writeln!(
                 out,
                 "  latest{}: {}",
-                if compat.is_empty() { " (not compatible)" } else { "" },
+                if compat.is_empty() {
+                    " (not compatible)"
+                } else {
+                    ""
+                },
                 v.version
             );
             let _ = writeln!(
@@ -297,8 +308,15 @@ pub async fn info_registry_cmd(
             for c in &v.provides.commands {
                 let _ = writeln!(out, "    command: /{c}");
             }
-            let _ = writeln!(out, "  declared permissions (not enforced in this version):");
-            let _ = writeln!(out, "    {}", pipishrimp_plugins::index::permissions_line(&v.permissions));
+            let _ = writeln!(
+                out,
+                "  declared permissions (not enforced in this version):"
+            );
+            let _ = writeln!(
+                out,
+                "    {}",
+                pipishrimp_plugins::index::permissions_line(&v.permissions)
+            );
         }
         None => {
             let _ = writeln!(out, "  no installable versions");
@@ -345,9 +363,18 @@ pub async fn install_registry_cmd(
     let reserved = reserved_commands();
     match install_from_registry(&net.ctx(paths, &reserved), &entry, consent, force, out).await {
         Ok(Some(r)) => {
-            let _ = writeln!(out, "installed {} {} -> {}", r.name, r.version, r.dir.display());
+            let _ = writeln!(
+                out,
+                "installed {} {} -> {}",
+                r.name,
+                r.version,
+                r.dir.display()
+            );
             let _ = writeln!(out, "sha256 {}", r.sha256);
-            let _ = writeln!(out, "enabled; changes apply the next time pipishrimp starts");
+            let _ = writeln!(
+                out,
+                "enabled; changes apply the next time pipishrimp starts"
+            );
             0
         }
         Ok(None) => {
@@ -356,7 +383,10 @@ pub async fn install_registry_cmd(
         }
         Err(e) => {
             let _ = writeln!(err, "error: {e:#}");
-            if refused && e.to_string().starts_with("refusing to install without confirmation") {
+            if refused
+                && e.to_string()
+                    .starts_with("refusing to install without confirmation")
+            {
                 2
             } else {
                 1
@@ -440,13 +470,21 @@ pub async fn update_cmd(
                 pending.push((**entry).clone());
             }
             UpdateStatus::NotInRegistry => {
-                let _ = writeln!(out, "{} {}: not listed in the registry", it.name, it.installed);
+                let _ = writeln!(
+                    out,
+                    "{} {}: not listed in the registry",
+                    it.name, it.installed
+                );
             }
             UpdateStatus::Skipped(why) => {
                 let _ = writeln!(out, "{} {}: skipped, {why}", it.name, it.installed);
             }
             UpdateStatus::NoCompatible(why) => {
-                let _ = writeln!(out, "{} {}: no compatible update ({why})", it.name, it.installed);
+                let _ = writeln!(
+                    out,
+                    "{} {}: no compatible update ({why})",
+                    it.name, it.installed
+                );
             }
             UpdateStatus::Broken(why) => {
                 let _ = writeln!(
@@ -481,7 +519,11 @@ pub async fn update_cmd(
                 );
             }
             Ok(UpdateOutcome::Declined) => {
-                let _ = writeln!(out, "{}: update declined; {} stays installed", entry.name, entry.name);
+                let _ = writeln!(
+                    out,
+                    "{}: update declined; {} stays installed",
+                    entry.name, entry.name
+                );
                 code = code.max(1);
             }
             Ok(UpdateOutcome::NeedsConfirmation) => {
@@ -527,7 +569,10 @@ pub fn pack_cmd(
         p.size
     );
     let _ = writeln!(out, "sha256 {}", p.sha256);
-    let _ = writeln!(out, "registry entry (merge into the index `plugins` array):");
+    let _ = writeln!(
+        out,
+        "registry entry (merge into the index `plugins` array):"
+    );
     match serde_json::to_string_pretty(&p.entry) {
         Ok(j) => {
             let _ = writeln!(out, "{j}");

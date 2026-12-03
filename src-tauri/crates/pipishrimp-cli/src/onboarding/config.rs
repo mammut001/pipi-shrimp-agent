@@ -211,4 +211,40 @@ mod tests {
         );
         assert_eq!(wire.worker_max_tool_rounds, 25);
     }
+
+    #[test]
+    fn plugins_table_is_additive_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "provider = \"anthropic\"\nmodel = \"m\"\n").unwrap();
+        let old = load_from(&path).unwrap().unwrap();
+        assert_eq!(old.plugins, None);
+        let mut cfg = old;
+        cfg.plugins = Some(PluginSettings {
+            registry: Some("file:///tmp/r/index.json".into()),
+        });
+        save_to(&path, &cfg).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("[plugins]") && text.contains("registry = \"file:///tmp/r/index.json\""),
+            "{text}"
+        );
+        assert_eq!(load_from(&path).unwrap().unwrap(), cfg);
+        // unknown future keys inside [plugins] do not break older readers of this table
+        std::fs::write(
+            &path,
+            "[plugins]\nregistry = \"/x/index.json\"\nfuture = 1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            load_from(&path)
+                .unwrap()
+                .unwrap()
+                .plugins
+                .unwrap()
+                .registry
+                .as_deref(),
+            Some("/x/index.json")
+        );
+    }
 }

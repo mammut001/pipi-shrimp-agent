@@ -892,6 +892,33 @@ mod tests {
     }
 
     #[test]
+    fn logout_keeps_the_plugin_registry_setting() {
+        let (_d, p) = setup("openai", None);
+        let mut cfg = config::load_from(&p).unwrap().unwrap();
+        cfg.plugins = Some(config::PluginSettings {
+            registry: Some("https://example.org/index.json".into()),
+        });
+        config::save_to(&p, &cfg).unwrap();
+        let store = MemorySecretStore::default();
+        store.set(&account_for("openai"), "sk-x").unwrap();
+        let code = logout(
+            &store,
+            &p,
+            None,
+            true,
+            &mut std::io::empty(),
+            &mut Vec::new(),
+        );
+        assert_eq!(code, 0);
+        let after = config::load_from(&p).unwrap().unwrap();
+        assert_eq!(after.provider, None);
+        assert_eq!(
+            after.plugins.unwrap().registry.as_deref(),
+            Some("https://example.org/index.json")
+        );
+    }
+
+    #[test]
     fn logout_other_provider_keeps_config() {
         let (_d, p) = setup("openai", None);
         let store = MemorySecretStore::default();

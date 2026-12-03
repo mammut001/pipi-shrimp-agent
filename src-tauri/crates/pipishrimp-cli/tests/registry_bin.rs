@@ -35,7 +35,10 @@ impl Env {
             .env("HOME", self.data.path())
             .env("PIPISHRIMP_CONFIG_DIR", self.cfg.path())
             .env("PIPI_SHRIMP_DATA_DIR", self.data.path())
-            .env("PIPISHRIMP_PLUGIN_INDEX", format!("file://{}", self.index().display()))
+            .env(
+                "PIPISHRIMP_PLUGIN_INDEX",
+                format!("file://{}", self.index().display()),
+            )
             .env("OPENAI_API_KEY", "sk-fake")
             .env_remove("PIPISHRIMP_OFFLINE")
             .env_remove("PIPISHRIMP_ALLOW_INSECURE_PLUGIN_SOURCES")
@@ -61,7 +64,11 @@ impl Env {
             format!("Hello from {name} {version}: {{{{args}}}}"),
         )
         .unwrap();
-        let net = network.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
+        let net = network
+            .iter()
+            .map(|n| format!("\"{n}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
         std::fs::write(
             d.join("plugin.toml"),
             format!(
@@ -110,7 +117,13 @@ async fn search_info_install_and_list_from_a_local_registry() {
 
     let (code, o, err) = e.run(&["plugin", "search"]).await;
     assert_eq!(code, 0, "{err}");
-    assert!(o.contains("NAME") && o.contains("alpha") && o.contains("beta") && o.contains("the beta plugin"), "{o}");
+    assert!(
+        o.contains("NAME")
+            && o.contains("alpha")
+            && o.contains("beta")
+            && o.contains("the beta plugin"),
+        "{o}"
+    );
     let (_, o, _) = e.run(&["plugin", "search", "BET"]).await;
     assert!(o.contains("beta") && !o.contains("alpha"), "{o}");
     let (code, o, _) = e.run(&["plugin", "search", "zzz"]).await;
@@ -121,17 +134,27 @@ async fn search_info_install_and_list_from_a_local_registry() {
     let (code, o, err) = e.run(&["plugin", "info", "beta"]).await;
     assert_eq!(code, 0, "{err}");
     assert!(
-        o.contains("0.2.0") && o.contains("compatible") && o.contains("/hello") && o.contains("api.example.com") && o.contains("installed: no"),
+        o.contains("0.2.0")
+            && o.contains("compatible")
+            && o.contains("/hello")
+            && o.contains("api.example.com")
+            && o.contains("installed: no"),
         "{o}"
     );
     let (code, _, err) = e.run(&["plugin", "info", "nosuch"]).await;
     assert_eq!(code, 1);
-    assert!(err.contains("neither installed nor in the registry"), "{err}");
+    assert!(
+        err.contains("neither installed nor in the registry"),
+        "{err}"
+    );
 
     // install: refuses to ask on a non-interactive stdin, writes nothing
     let (code, o, err) = e.run(&["plugin", "install", "beta"]).await;
     assert_eq!(code, 2, "{o}\n{err}");
-    assert!(o.contains("api.example.com") && o.contains("sha256 verified") && err.contains("--yes"), "{o}\n{err}");
+    assert!(
+        o.contains("api.example.com") && o.contains("sha256 verified") && err.contains("--yes"),
+        "{o}\n{err}"
+    );
     assert!(e.installed_version("beta").is_none());
     assert!(!e.data.path().join("plugins/beta").exists());
 
@@ -142,10 +165,16 @@ async fn search_info_install_and_list_from_a_local_registry() {
     assert!(o.contains("beta") && o.contains("registry:"), "{o}");
     let (_, o, _) = e.run(&["plugin", "search"]).await;
     let beta = o.lines().find(|l| l.starts_with("beta")).unwrap();
-    assert!(beta.contains("0.2.0"), "installed column shows the version: {o}");
+    assert!(
+        beta.contains("0.2.0"),
+        "installed column shows the version: {o}"
+    );
     let (code, o, _) = e.run(&["plugin", "info", "beta"]).await;
     assert_eq!(code, 0);
-    assert!(o.contains("registry") && o.contains("installed: yes"), "{o}");
+    assert!(
+        o.contains("registry") && o.contains("installed: yes"),
+        "{o}"
+    );
 
     // same version again, unknown name, bad version, odd source
     let (code, _, err) = e.run(&["plugin", "install", "beta", "--yes"]).await;
@@ -160,7 +189,9 @@ async fn search_info_install_and_list_from_a_local_registry() {
     let (code, _, err) = e.run(&["plugin", "install", "Not A Name!", "--yes"]).await;
     assert_eq!(code, 2);
     assert!(err.contains("not a directory"), "{err}");
-    let (code, _, err) = e.run(&["plugin", "install", "alpha", "--link", "--yes"]).await;
+    let (code, _, err) = e
+        .run(&["plugin", "install", "alpha", "--link", "--yes"])
+        .await;
     assert_eq!(code, 2, "{err}");
 }
 
@@ -178,7 +209,10 @@ async fn an_existing_directory_keeps_the_local_install() {
     .unwrap();
     let (code, o, err) = e.run(&["plugin", "install", "alpha", "--yes"]).await;
     assert_eq!(code, 0, "{o}\n{err}");
-    assert!(o.contains("alpha 7.7.7") && err.contains("is a directory"), "{o}\n{err}");
+    assert!(
+        o.contains("alpha 7.7.7") && err.contains("is a directory"),
+        "{o}\n{err}"
+    );
 }
 
 #[tokio::test]
@@ -196,12 +230,26 @@ async fn update_flow_identical_changed_permissions_and_rollback() {
     e.publish("alpha", "1.1.0", &["api.example.com"]).await;
     let (code, o, _) = e.run(&["plugin", "update", "--check"]).await;
     assert_eq!(code, 0);
-    assert!(o.contains("alpha 1.0.0 -> 1.1.0") && o.contains("permissions unchanged"), "{o}");
-    assert_eq!(e.installed_version("alpha").as_deref(), Some("1.0.0"), "--check changes nothing");
+    assert!(
+        o.contains("alpha 1.0.0 -> 1.1.0") && o.contains("permissions unchanged"),
+        "{o}"
+    );
+    assert_eq!(
+        e.installed_version("alpha").as_deref(),
+        Some("1.0.0"),
+        "--check changes nothing"
+    );
     let (code, o, err) = e.run(&["plugin", "update"]).await;
     assert_eq!(code, 0, "{o}\n{err}");
-    assert!(o.contains("updating alpha 1.0.0 -> 1.1.0 (permissions unchanged)") && o.contains("updated alpha 1.0.0 -> 1.1.0"), "{o}");
-    assert!(!o.contains("Install plugin"), "no consent summary for an unchanged update: {o}");
+    assert!(
+        o.contains("updating alpha 1.0.0 -> 1.1.0 (permissions unchanged)")
+            && o.contains("updated alpha 1.0.0 -> 1.1.0"),
+        "{o}"
+    );
+    assert!(
+        !o.contains("Install plugin"),
+        "no consent summary for an unchanged update: {o}"
+    );
     assert_eq!(e.installed_version("alpha").as_deref(), Some("1.1.0"));
     assert!(!e.data.path().join("plugins/alpha/1.0.0").exists());
     let (code, o, _) = e.run(&["plugin", "update"]).await;
@@ -209,20 +257,29 @@ async fn update_flow_identical_changed_permissions_and_rollback() {
     assert!(o.contains("up to date"), "{o}");
 
     // 2.0.0: changed permissions -> refused without --yes (exit 2), accepted with it
-    e.publish("alpha", "2.0.0", &["api.example.com", "tracker.example"]).await;
+    e.publish("alpha", "2.0.0", &["api.example.com", "tracker.example"])
+        .await;
     let (code, o, err) = e.run(&["plugin", "update", "alpha"]).await;
     assert_eq!(code, 2, "{o}\n{err}");
-    assert!(o.contains("+ network: tracker.example") && err.contains("--yes"), "{o}\n{err}");
+    assert!(
+        o.contains("+ network: tracker.example") && err.contains("--yes"),
+        "{o}\n{err}"
+    );
     assert_eq!(e.installed_version("alpha").as_deref(), Some("1.1.0"));
     assert!(e.data.path().join("plugins/alpha/1.1.0").is_dir());
     assert!(!e.data.path().join("plugins/alpha/2.0.0").exists());
     let (code, o, err) = e.run(&["plugin", "update", "--yes"]).await;
     assert_eq!(code, 0, "{o}\n{err}");
-    assert!(o.contains("+ network: tracker.example") && o.contains("updated alpha 1.1.0 -> 2.0.0"), "{o}");
+    assert!(
+        o.contains("+ network: tracker.example") && o.contains("updated alpha 1.1.0 -> 2.0.0"),
+        "{o}"
+    );
     assert_eq!(e.installed_version("alpha").as_deref(), Some("2.0.0"));
 
     // 3.0.0 with a corrupted archive: the update fails, 2.0.0 stays active and intact
-    let tgz = e.publish("alpha", "3.0.0", &["api.example.com", "tracker.example"]).await;
+    let tgz = e
+        .publish("alpha", "3.0.0", &["api.example.com", "tracker.example"])
+        .await;
     let mut bytes = std::fs::read(&tgz).unwrap();
     let n = bytes.len() / 2;
     bytes[n] ^= 0xff;
@@ -232,7 +289,10 @@ async fn update_flow_identical_changed_permissions_and_rollback() {
     assert_eq!(code, 1, "{o}\n{err}");
     assert!(err.contains("sha256 mismatch"), "{err}");
     assert_eq!(e.installed_version("alpha").as_deref(), Some("2.0.0"));
-    assert_eq!(std::fs::read_to_string(e.cfg.path().join("plugins.lock")).unwrap(), before);
+    assert_eq!(
+        std::fs::read_to_string(e.cfg.path().join("plugins.lock")).unwrap(),
+        before
+    );
     assert!(e.data.path().join("plugins/alpha/2.0.0").is_dir());
     assert!(!e.data.path().join("plugins/alpha/3.0.0").exists());
     let (code, o, _) = e.run(&["plugin", "list"]).await;
@@ -243,30 +303,64 @@ async fn update_flow_identical_changed_permissions_and_rollback() {
 #[tokio::test]
 async fn pack_output_and_roundtrip() {
     let e = env();
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pipishrimp-plugins/tests/fixtures/docs-skills");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../pipishrimp-plugins/tests/fixtures/docs-skills");
     let (code, o, err) = e
-        .run(&["plugin", "pack", fixture.to_str().unwrap(), "--out", e.reg.path().to_str().unwrap(), "--base-url", "https://example.org/dl"])
+        .run(&[
+            "plugin",
+            "pack",
+            fixture.to_str().unwrap(),
+            "--out",
+            e.reg.path().to_str().unwrap(),
+            "--base-url",
+            "https://example.org/dl",
+        ])
         .await;
     assert_eq!(code, 0, "{o}\n{err}");
-    assert!(o.contains("packed docs-skills 1.0.0") && o.contains("sha256 "), "{o}");
-    let json: String = o.lines().skip_while(|l| !l.starts_with('{')).collect::<Vec<_>>().join("\n");
+    assert!(
+        o.contains("packed docs-skills 1.0.0") && o.contains("sha256 "),
+        "{o}"
+    );
+    let json: String = o
+        .lines()
+        .skip_while(|l| !l.starts_with('{'))
+        .collect::<Vec<_>>()
+        .join("\n");
     let v: serde_json::Value = serde_json::from_str(&json).unwrap();
     let ver = &v["versions"][0];
     assert_eq!(v["name"], "docs-skills");
-    assert_eq!(ver["url"], "https://example.org/dl/docs-skills-1.0.0.tar.gz");
+    assert_eq!(
+        ver["url"],
+        "https://example.org/dl/docs-skills-1.0.0.tar.gz"
+    );
     assert_eq!(ver["sha256"].as_str().unwrap().len(), 64);
     assert_eq!(ver["provides"]["commands"][0], "review");
     assert_eq!(ver["permissions"]["fs_read"][0], "{workdir}");
-    let size = std::fs::metadata(e.reg.path().join("docs-skills-1.0.0.tar.gz")).unwrap().len();
+    let size = std::fs::metadata(e.reg.path().join("docs-skills-1.0.0.tar.gz"))
+        .unwrap()
+        .len();
     assert_eq!(ver["size"].as_u64().unwrap(), size);
     // packing twice gives the same bytes
     let a = std::fs::read(e.reg.path().join("docs-skills-1.0.0.tar.gz")).unwrap();
     let out2 = e.work.path().join("again");
-    let (code, _, _) = e.run(&["plugin", "pack", fixture.to_str().unwrap(), "--out", out2.to_str().unwrap()]).await;
+    let (code, _, _) = e
+        .run(&[
+            "plugin",
+            "pack",
+            fixture.to_str().unwrap(),
+            "--out",
+            out2.to_str().unwrap(),
+        ])
+        .await;
     assert_eq!(code, 0);
-    assert_eq!(a, std::fs::read(out2.join("docs-skills-1.0.0.tar.gz")).unwrap());
+    assert_eq!(
+        a,
+        std::fs::read(out2.join("docs-skills-1.0.0.tar.gz")).unwrap()
+    );
     // a bad plugin directory is a clean error
-    let (code, _, err) = e.run(&["plugin", "pack", e.work.path().to_str().unwrap()]).await;
+    let (code, _, err) = e
+        .run(&["plugin", "pack", e.work.path().to_str().unwrap()])
+        .await;
     assert_eq!(code, 1);
     assert!(err.contains("error:") && !err.contains("panicked"), "{err}");
 }
@@ -274,16 +368,28 @@ async fn pack_output_and_roundtrip() {
 #[tokio::test]
 async fn pack_install_roundtrip_through_the_binary() {
     let e = env();
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pipishrimp-plugins/tests/fixtures/docs-skills");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../pipishrimp-plugins/tests/fixtures/docs-skills");
     let (code, o, err) = e
-        .run(&["plugin", "pack", fixture.to_str().unwrap(), "--out", e.reg.path().to_str().unwrap(), "--index", e.index().to_str().unwrap()])
+        .run(&[
+            "plugin",
+            "pack",
+            fixture.to_str().unwrap(),
+            "--out",
+            e.reg.path().to_str().unwrap(),
+            "--index",
+            e.index().to_str().unwrap(),
+        ])
         .await;
     assert_eq!(code, 0, "{o}\n{err}");
     let (code, o, err) = e.run(&["plugin", "install", "docs-skills", "--yes"]).await;
     assert_eq!(code, 0, "{o}\n{err}");
     let (code, o, _) = e.run(&["plugin", "list"]).await;
     assert_eq!(code, 0);
-    assert!(o.contains("docs-skills") && o.contains("1 skill, 1 command"), "{o}");
+    assert!(
+        o.contains("docs-skills") && o.contains("1 skill, 1 command"),
+        "{o}"
+    );
 }
 
 #[tokio::test]
@@ -300,33 +406,46 @@ async fn refresh_offline_and_unreachable_registries_are_clean_messages() {
 
     // default registry, offline, nothing cached: says so, no network was needed to say it
     let mut c = e.cmd();
-    c.env_remove("PIPISHRIMP_PLUGIN_INDEX").args(["--offline", "plugin", "search"]);
+    c.env_remove("PIPISHRIMP_PLUGIN_INDEX")
+        .args(["--offline", "plugin", "search"]);
     let (code, _, err) = out(c).await;
     assert_eq!(code, 1);
-    assert!(err.contains("offline") && err.contains("plugin refresh") && !err.contains("panicked"), "{err}");
+    assert!(
+        err.contains("offline") && err.contains("plugin refresh") && !err.contains("panicked"),
+        "{err}"
+    );
 
     // unreachable remote registry (nothing listens on port 1): plain-http refusal first
     let mut c = e.cmd();
-    c.env("PIPISHRIMP_PLUGIN_INDEX", "http://127.0.0.1:1/index.json").args(["plugin", "search"]);
+    c.env("PIPISHRIMP_PLUGIN_INDEX", "http://127.0.0.1:1/index.json")
+        .args(["plugin", "search"]);
     let (code, _, err) = out(c).await;
     assert_eq!(code, 1);
-    assert!(err.contains("plain http") && err.contains("PIPISHRIMP_ALLOW_INSECURE_PLUGIN_SOURCES"), "{err}");
+    assert!(
+        err.contains("plain http") && err.contains("PIPISHRIMP_ALLOW_INSECURE_PLUGIN_SOURCES"),
+        "{err}"
+    );
     let mut c = e.cmd();
     c.env("PIPISHRIMP_PLUGIN_INDEX", "http://127.0.0.1:1/index.json")
         .env("PIPISHRIMP_ALLOW_INSECURE_PLUGIN_SOURCES", "1")
         .args(["plugin", "search"]);
     let (code, _, err) = out(c).await;
     assert_eq!(code, 1);
-    assert!(err.contains("cannot load the plugin registry") && err.contains("PIPISHRIMP_PLUGIN_INDEX"), "{err}");
+    assert!(
+        err.contains("cannot load the plugin registry") && err.contains("PIPISHRIMP_PLUGIN_INDEX"),
+        "{err}"
+    );
     // a garbage registry location
     let mut c = e.cmd();
-    c.env("PIPISHRIMP_PLUGIN_INDEX", "ftp://x/y").args(["plugin", "search"]);
+    c.env("PIPISHRIMP_PLUGIN_INDEX", "ftp://x/y")
+        .args(["plugin", "search"]);
     let (code, _, err) = out(c).await;
     assert_eq!(code, 1);
     assert!(err.contains("unsupported registry location"), "{err}");
     // a missing local registry file
     let mut c = e.cmd();
-    c.env("PIPISHRIMP_PLUGIN_INDEX", e.work.path().join("nope.json")).args(["plugin", "search"]);
+    c.env("PIPISHRIMP_PLUGIN_INDEX", e.work.path().join("nope.json"))
+        .args(["plugin", "search"]);
     let (code, _, err) = out(c).await;
     assert_eq!(code, 1);
     assert!(err.contains("cannot read"), "{err}");
@@ -339,7 +458,9 @@ async fn http_registry_install_with_cache_and_offline_reuse() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/index.json"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(std::fs::read_to_string(e.index()).unwrap()))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(std::fs::read_to_string(e.index()).unwrap()),
+        )
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -350,7 +471,9 @@ async fn http_registry_install_with_cache_and_offline_reuse() {
     let url = format!("{}/index.json", server.uri());
     let remote = |args: &[&str], offline: bool| {
         let mut c = e.cmd();
-        c.env("PIPISHRIMP_PLUGIN_INDEX", &url).env("PIPISHRIMP_ALLOW_INSECURE_PLUGIN_SOURCES", "1").args(args);
+        c.env("PIPISHRIMP_PLUGIN_INDEX", &url)
+            .env("PIPISHRIMP_ALLOW_INSECURE_PLUGIN_SOURCES", "1")
+            .args(args);
         if offline {
             c.env("PIPISHRIMP_OFFLINE", "1");
         }
@@ -402,7 +525,10 @@ async fn headless_hint_for_an_uninstalled_suggested_command() {
         .await;
     std::fs::write(
         e.cfg.path().join("config.toml"),
-        format!("provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n", server.uri()),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
     )
     .unwrap();
     let run = |prompt: &str, extra: &[&str]| {
@@ -422,7 +548,10 @@ async fn headless_hint_for_an_uninstalled_suggested_command() {
         .iter()
         .map(|r| String::from_utf8_lossy(&r.body).into_owned())
         .collect();
-    assert!(bodies.iter().all(|b| b.contains("/review the auth module")), "{bodies:?}");
+    assert!(
+        bodies.iter().all(|b| b.contains("/review the auth module")),
+        "{bodies:?}"
+    );
     assert!(!e.data.path().join("plugins").exists());
     // no hint for unknown commands nobody provides, with --quiet, or with --no-plugins
     let (_, _, err) = out(run("/nothing special", &[])).await;
@@ -432,9 +561,15 @@ async fn headless_hint_for_an_uninstalled_suggested_command() {
     let (_, _, err) = out(run("/review x", &["--no-plugins"])).await;
     assert!(!err.contains("hint:"), "{err}");
     // once the plugin is installed the command expands and there is no hint
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pipishrimp-plugins/tests/fixtures/docs-skills");
-    let (code, o, err) = e.run(&["plugin", "install", fixture.to_str().unwrap(), "--yes"]).await;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../pipishrimp-plugins/tests/fixtures/docs-skills");
+    let (code, o, err) = e
+        .run(&["plugin", "install", fixture.to_str().unwrap(), "--yes"])
+        .await;
     assert_eq!(code, 0, "{o}\n{err}");
     let (_, _, err) = out(run("/review x", &[])).await;
-    assert!(!err.contains("hint:") && err.contains("command: /review (plugin docs-skills)"), "{err}");
+    assert!(
+        !err.contains("hint:") && err.contains("command: /review (plugin docs-skills)"),
+        "{err}"
+    );
 }

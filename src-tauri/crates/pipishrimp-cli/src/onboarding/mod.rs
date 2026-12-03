@@ -28,3 +28,47 @@ pub fn persist(out: &Outcome, store: &dyn SecretStore) -> anyhow::Result<()> {
     }
     config::save(&cfg)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persist_carries_over_orchestrator_and_plugin_tables() {
+        use secrets::MemorySecretStore;
+        let dir = tempfile::tempdir().unwrap();
+        // Only this test sets the config dir for the library test process.
+        std::env::set_var("PIPISHRIMP_CONFIG_DIR", dir.path());
+        let existing = config::Config {
+            provider: Some("openai".into()),
+            orchestrator: Some(config::OrchestratorSettings {
+                enabled: true,
+                ..Default::default()
+            }),
+            plugins: Some(config::PluginSettings {
+                registry: Some("/r/index.json".into()),
+            }),
+            ..Default::default()
+        };
+        config::save(&existing).unwrap();
+        let out = Outcome {
+            config: config::Config {
+                provider: Some("groq".into()),
+                model: Some("m".into()),
+                ..Default::default()
+            },
+            api_key: String::new(),
+            provider: providers::find("groq").unwrap(),
+            key_unchanged: true,
+        };
+        persist(&out, &MemorySecretStore::default()).unwrap();
+        let after = config::load().unwrap().unwrap();
+        std::env::remove_var("PIPISHRIMP_CONFIG_DIR");
+        assert_eq!(after.provider.as_deref(), Some("groq"));
+        assert!(after.orchestrator.unwrap().enabled);
+        assert_eq!(
+            after.plugins.unwrap().registry.as_deref(),
+            Some("/r/index.json")
+        );
+    }
+}
