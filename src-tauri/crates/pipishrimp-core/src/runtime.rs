@@ -844,6 +844,7 @@ impl SessionRuntime {
             tool_names: Vec::new(),
             tool_rounds: 0,
         };
+        ctx.flush_notices();
         let outcome = ctx.drive(text).await;
         let usage = TokenUsage {
             input_tokens: ctx.usage.input_tokens,
@@ -1428,6 +1429,7 @@ impl TurnCtx {
                             _ = self.cancel.cancelled() => None,
                             r = tools.execute(&exec_call, &tctx) => Some(r),
                         };
+                        self.flush_notices();
                         match out {
                             None => return self.cancel_remaining(&calls[i..]).await,
                             Some(Ok(o)) => (o.content, o.is_error),
@@ -1447,6 +1449,14 @@ impl TurnCtx {
                     return LoopEnd::Failed(e);
                 }
             }
+        }
+    }
+
+    /// Surface the executor's one-line notices (a failed plugin process, ...) as
+    /// `status_update` events.
+    fn flush_notices(&self) {
+        for message in self.deps().tools.take_notices() {
+            self.emitter.emit(Event::StatusUpdate { message });
         }
     }
 

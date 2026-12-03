@@ -165,6 +165,13 @@ pub trait ToolExecutor: Send + Sync {
     }
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> anyhow::Result<ToolOutput>;
 
+    /// One-line notices the executor wants the user to see (e.g. a plugin process that
+    /// failed). Drained by the runtime after listing tools and after each tool call and
+    /// emitted as `status_update` events. Wrappers must delegate to their inner executor.
+    fn take_notices(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Called by the protocol server with the current client connection after
     /// `initialize` (and with `None` when it ends). Executors that route calls
     /// back to the client (see [`crate::capability`]) keep it; others ignore it.

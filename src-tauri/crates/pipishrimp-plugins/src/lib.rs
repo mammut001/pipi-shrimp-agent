@@ -6,14 +6,17 @@
 pub mod frontmatter;
 pub mod install;
 pub mod manifest;
+pub mod mcp;
 pub mod package;
 pub mod registry;
 pub mod signature;
 pub mod state;
+pub mod supervisor;
 pub mod template;
 
 pub use install::{install, remove, set_enabled, Consent, InstallOptions, InstallReport};
 pub use manifest::{Manifest, PROTOCOL_VERSION};
+pub use mcp::{McpServerDecl, McpServerEntry};
 pub use registry::{
     inspect_all, ExpandedCommand, LoadOptions, PluginCommand, PluginRegistry, PluginSkill,
     PluginStatus, Problem, ProblemKind, SkillBody,
@@ -40,3 +43,7 @@ pub fn truthy(value: Option<&str>) -> bool {
         Some("1" | "true" | "yes" | "on")
     )
 }
+
+/// Prefix of the one-line notices the runtime emits about plugin processes (a failed
+/// MCP server). Front ends may show these even when they hide other status text.
+pub const NOTICE_PREFIX: &str = "plugin: ";

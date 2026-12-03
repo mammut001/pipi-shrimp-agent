@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::frontmatter;
 use crate::manifest::{valid_skill_name, Manifest};
+use crate::mcp::McpServerEntry;
 use crate::package::sha256_tree;
 use crate::state::{load_lock, load_state, Paths};
 use crate::template::expand_template;
@@ -203,6 +204,7 @@ pub struct PluginRegistry {
     plugins: Vec<LoadedPlugin>,
     commands: Vec<PluginCommand>,
     skills: Vec<PluginSkill>,
+    mcp_servers: Vec<McpServerEntry>,
     warnings: Vec<String>,
     disabled: bool,
     workdir: String,
@@ -381,6 +383,17 @@ impl PluginRegistry {
         if n_cmds > 0 {
             parts.push(n(n_cmds, "command"));
         }
+        if !m.mcp_servers.is_empty() {
+            parts.push(n(m.mcp_servers.len(), "MCP server"));
+            self.mcp_servers
+                .extend(m.mcp_servers.iter().map(|d| McpServerEntry {
+                    plugin: plugin.clone(),
+                    version: st.version.clone(),
+                    root: st.dir.clone(),
+                    decl: d.clone(),
+                    permissions_env: m.permissions.env.clone(),
+                }));
+        }
         self.plugins.push(LoadedPlugin {
             name: plugin,
             version: st.version.clone(),
@@ -413,6 +426,10 @@ impl PluginRegistry {
     }
     pub fn warnings(&self) -> &[String] {
         &self.warnings
+    }
+    /// MCP servers of enabled plugins that passed the checksum and manifest checks.
+    pub fn mcp_servers(&self) -> &[McpServerEntry] {
+        &self.mcp_servers
     }
 
     /// Command names defined by more than one plugin, with the qualified forms.

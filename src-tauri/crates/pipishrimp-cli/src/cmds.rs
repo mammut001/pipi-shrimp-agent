@@ -492,6 +492,7 @@ fn doctor_plugins(c: &mut Check<'_>, paths: &pipishrimp_plugins::Paths) {
             fix,
         );
     }
+    doctor_mcp(c, &list);
     let mut o = LoadOptions::new(CLI_VERSION, reserved_commands());
     o.paths = Some(paths.clone());
     let reg = PluginRegistry::load(o);
@@ -511,6 +512,19 @@ fn doctor_plugins(c: &mut Check<'_>, paths: &pipishrimp_plugins::Paths) {
             w,
             "the plugin's command was skipped; ask the author to rename it",
         );
+    }
+}
+
+/// MCP servers of installed plugins: command resolvable, package file present and executable.
+fn doctor_mcp(c: &mut Check<'_>, list: &[pipishrimp_plugins::PluginStatus]) {
+    use crate::plugin_mcp_cmds::{check_servers, Level};
+    let path = std::env::var_os("PATH");
+    for f in check_servers(list, path.as_deref()) {
+        match f.level {
+            Level::Pass => c.pass(&f.label, &f.detail),
+            Level::Warn => c.warn(&f.label, &f.detail, &f.fix),
+            Level::Fail => c.fail(&f.label, &f.detail, &f.fix),
+        }
     }
 }
 

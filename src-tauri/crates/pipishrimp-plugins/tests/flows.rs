@@ -257,7 +257,7 @@ fn install_rejects_bad_packages() {
     let m = fs::read_to_string(p.join("plugin.toml")).unwrap();
     fs::write(
         p.join("plugin.toml"),
-        format!("{m}[[mcp_servers]]\nname = \"a\"\ncommand = \"b\"\n"),
+        format!("{m}[[tool_providers]]\nname = \"a\"\ncommand = \"b\"\n"),
     )
     .unwrap();
     let err = install(&e.paths, &p, opts(Consent::Yes), &mut out)
