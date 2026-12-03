@@ -870,8 +870,19 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let env = std::fs::read_to_string(&out).unwrap();
-        assert!(env.contains("FROM_MANIFEST=1") && env.contains("HOME=/home/x"), "{env}");
-        for bad in ["ANTHROPIC", "OPENAI", "GITHUB_TOKEN", "MY_SECRET", "DB_PASSWORD", "AWS_", "SOME_OTHER_VAR"] {
+        assert!(
+            env.contains("FROM_MANIFEST=1") && env.contains("HOME=/home/x"),
+            "{env}"
+        );
+        for bad in [
+            "ANTHROPIC",
+            "OPENAI",
+            "GITHUB_TOKEN",
+            "MY_SECRET",
+            "DB_PASSWORD",
+            "AWS_",
+            "SOME_OTHER_VAR",
+        ] {
             assert!(!env.contains(bad), "{bad} reached the child: {env}");
         }
     }
@@ -894,7 +905,14 @@ mod tests {
             assert!(is_secret_name(n), "{n}");
         }
         for n in [
-            "PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR", "LOG_LEVEL", "EDITOR",
+            "PATH",
+            "HOME",
+            "LANG",
+            "LC_ALL",
+            "TERM",
+            "TMPDIR",
+            "LOG_LEVEL",
+            "EDITOR",
         ] {
             assert!(!is_secret_name(n), "{n}");
         }

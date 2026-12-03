@@ -65,12 +65,7 @@ async fn install_fixture(d: &Dirs) -> String {
 fn sse(lines: &[&str]) -> ResponseTemplate {
     ResponseTemplate::new(200)
         .insert_header("content-type", "text/event-stream")
-        .set_body_string(
-            lines
-                .iter()
-                .map(|l| format!("{l}\n\n"))
-                .collect::<String>(),
-        )
+        .set_body_string(lines.iter().map(|l| format!("{l}\n\n")).collect::<String>())
 }
 
 fn tool_turn(name: &str, args_json_escaped: &str) -> ResponseTemplate {
@@ -131,7 +126,10 @@ async fn bodies(server: &MockServer) -> Vec<String> {
 async fn install_consent_info_and_doctor_never_start_the_server() {
     let d = dirs();
     let shown = install_fixture(&d).await;
-    assert!(shown.contains("starts a background process on your machine"), "{shown}");
+    assert!(
+        shown.contains("starts a background process on your machine"),
+        "{shown}"
+    );
     assert!(shown.contains("./bin/server.py"), "{shown}");
 
     let mut c = cmd(&d);
@@ -148,7 +146,10 @@ async fn install_consent_info_and_doctor_never_start_the_server() {
     c.arg("doctor");
     let (_, o, _) = out(c).await;
     assert!(o.contains("mcp servers") && o.contains("1 declared"), "{o}");
-    assert!(o.contains("mcp echo-mcp/tools") && o.contains("command resolves to"), "{o}");
+    assert!(
+        o.contains("mcp echo-mcp/tools") && o.contains("command resolves to"),
+        "{o}"
+    );
 
     // neither command started anything: no log file exists
     assert!(!d.data.path().join("plugins/echo-mcp/logs").exists());
@@ -174,7 +175,11 @@ async fn doctor_flags_an_unresolvable_server_command() {
 async fn headless_run_calls_a_plugin_tool_and_stops_the_server() {
     let d = dirs();
     install_fixture(&d).await;
-    let server = provider(&d, tool_turn("echo-mcp__tools__echo", r#"{\"text\":\"ping\"}"#)).await;
+    let server = provider(
+        &d,
+        tool_turn("echo-mcp__tools__echo", r#"{\"text\":\"ping\"}"#),
+    )
+    .await;
     let mut c = cmd(&d);
     c.args(["run", "use the echo tool"]);
     let (code, _, err) = out(c).await;
@@ -185,12 +190,14 @@ async fn headless_run_calls_a_plugin_tool_and_stops_the_server() {
     assert!(b[0].contains("echo-mcp__tools__echo"), "{}", b[0]);
     // ... and the (wrapped, untrusted) result came back
     assert!(
-        b[1].contains("hello from the manifest: ping") && b[1].contains("untrusted third-party data"),
+        b[1].contains("hello from the manifest: ping")
+            && b[1].contains("untrusted third-party data"),
         "{}",
         b[1]
     );
     // the server logged its start and no process is left behind
-    let log = std::fs::read_to_string(d.data.path().join("plugins/echo-mcp/logs/tools.log")).unwrap();
+    let log =
+        std::fs::read_to_string(d.data.path().join("plugins/echo-mcp/logs/tools.log")).unwrap();
     assert!(log.contains("echo-mcp server started"), "{log}");
 }
 

@@ -156,7 +156,9 @@ pub fn validate_decls(servers: &[McpServerDecl]) -> Result<()> {
         }
         for a in &s.args {
             if a.chars().count() > MAX_ARG_LEN {
-                return Err(ctx(format!("an arg is longer than {MAX_ARG_LEN} characters")));
+                return Err(ctx(format!(
+                    "an arg is longer than {MAX_ARG_LEN} characters"
+                )));
             }
             if a.contains('\0') {
                 return Err(ctx("args must not contain NUL".into()));
@@ -170,7 +172,9 @@ pub fn validate_decls(servers: &[McpServerDecl]) -> Result<()> {
                 return Err(ctx(format!("invalid env variable name '{k}'")));
             }
             if v.chars().count() > MAX_ENV_VALUE_LEN || v.contains('\0') {
-                return Err(ctx(format!("env value of '{k}' is too long or contains NUL")));
+                return Err(ctx(format!(
+                    "env value of '{k}' is too long or contains NUL"
+                )));
             }
         }
         if let Some(t) = s.timeout_secs {
@@ -292,8 +296,7 @@ pub fn resolve_command(
 pub fn check_files(servers: &[McpServerDecl], root: &Path) -> Result<()> {
     for s in servers {
         if let CommandRef::Package(_) = s.command_ref() {
-            resolve_command(s, root, None)
-                .map_err(|e| anyhow!("MCP server '{}': {e}", s.name))?;
+            resolve_command(s, root, None).map_err(|e| anyhow!("MCP server '{}': {e}", s.name))?;
         }
     }
     Ok(())
@@ -335,10 +338,29 @@ pub fn summary_lines(servers: &[McpServerDecl]) -> Vec<String> {
 pub fn is_secret_name(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
     const PREFIXES: &[&str] = &[
-        "AWS_", "ANTHROPIC_", "OPENAI_", "AZURE_", "GOOGLE_", "GCP_", "GEMINI_", "MISTRAL_",
-        "DEEPSEEK_", "GITHUB_", "GH_", "NPM_", "SSH_",
+        "AWS_",
+        "ANTHROPIC_",
+        "OPENAI_",
+        "AZURE_",
+        "GOOGLE_",
+        "GCP_",
+        "GEMINI_",
+        "MISTRAL_",
+        "DEEPSEEK_",
+        "GITHUB_",
+        "GH_",
+        "NPM_",
+        "SSH_",
     ];
-    const SUFFIXES: &[&str] = &["_API_KEY", "_APIKEY", "_KEY", "_TOKEN", "_SECRET", "_PASSWD", "_CREDENTIALS"];
+    const SUFFIXES: &[&str] = &[
+        "_API_KEY",
+        "_APIKEY",
+        "_KEY",
+        "_TOKEN",
+        "_SECRET",
+        "_PASSWD",
+        "_CREDENTIALS",
+    ];
     const CONTAINS: &[&str] = &["PASSWORD", "SECRET", "TOKEN", "API_KEY", "PRIVATE_KEY"];
     PREFIXES.iter().any(|p| n.starts_with(p))
         || SUFFIXES.iter().any(|s| n.ends_with(s))
@@ -350,7 +372,8 @@ pub fn consent_block(servers: &[McpServerDecl]) -> String {
     if servers.is_empty() {
         return String::new();
     }
-    let mut s = String::from("    mcp servers (each starts a background process on your machine):\n");
+    let mut s =
+        String::from("    mcp servers (each starts a background process on your machine):\n");
     for line in summary_lines(servers) {
         s.push_str(&format!("      {line}\n"));
     }
@@ -417,21 +440,48 @@ env = ["HOME_OVERRIDE"]
         parse(ok).unwrap();
         let cases: &[(&str, &str)] = &[
             ("name = \"A\"\ncommand = \"npx\"", "invalid MCP server name"),
-            ("name = \"a_b\"\ncommand = \"npx\"", "invalid MCP server name"),
+            (
+                "name = \"a_b\"\ncommand = \"npx\"",
+                "invalid MCP server name",
+            ),
             ("name = \"a\"\ncommand = \"../x\"", "'..'"),
             ("name = \"a\"\ncommand = \"/bin/sh\"", "absolute"),
             ("name = \"a\"\ncommand = \"bin/../../x\"", "'..'"),
-            ("name = \"a\"\ncommand = \"-rf\"", "neither a plain executable"),
-            ("name = \"a\"\ncommand = \"a b\"", "neither a plain executable"),
+            (
+                "name = \"a\"\ncommand = \"-rf\"",
+                "neither a plain executable",
+            ),
+            (
+                "name = \"a\"\ncommand = \"a b\"",
+                "neither a plain executable",
+            ),
             ("name = \"a\"\ncommand = \"\"", "neither a plain executable"),
             ("name = \"a\"\ncommand = \"bin/\"", "command"),
-            ("name = \"a\"\ncommand = \"npx\"\ntimeout_secs = 0", "timeout_secs"),
-            ("name = \"a\"\ncommand = \"npx\"\ntimeout_secs = 301", "timeout_secs"),
-            ("name = \"a\"\ncommand = \"npx\"\nenv = { \"BAD KEY\" = \"x\" }", "invalid env variable name"),
+            (
+                "name = \"a\"\ncommand = \"npx\"\ntimeout_secs = 0",
+                "timeout_secs",
+            ),
+            (
+                "name = \"a\"\ncommand = \"npx\"\ntimeout_secs = 301",
+                "timeout_secs",
+            ),
+            (
+                "name = \"a\"\ncommand = \"npx\"\nenv = { \"BAD KEY\" = \"x\" }",
+                "invalid env variable name",
+            ),
             ("name = \"a\"\ncommand = \"npx\"\nwat = 1", "wat"),
-            ("name = \"a\"\ncommand = \"npx\"\ntools = [{ name = \"t\", risk = \"extreme\" }]", "extreme"),
-            ("name = \"a\"\ncommand = \"npx\"\ntools = [{ name = \"t\" }, { name = \"t\" }]", "declared twice"),
-            ("name = \"a\"\ncommand = \"npx\"\ntools = [{ name = \"t\", color = 1 }]", "color"),
+            (
+                "name = \"a\"\ncommand = \"npx\"\ntools = [{ name = \"t\", risk = \"extreme\" }]",
+                "extreme",
+            ),
+            (
+                "name = \"a\"\ncommand = \"npx\"\ntools = [{ name = \"t\" }, { name = \"t\" }]",
+                "declared twice",
+            ),
+            (
+                "name = \"a\"\ncommand = \"npx\"\ntools = [{ name = \"t\", color = 1 }]",
+                "color",
+            ),
         ];
         for (body, want) in cases {
             let e = err(&format!("[[mcp_servers]]\n{body}\n"));

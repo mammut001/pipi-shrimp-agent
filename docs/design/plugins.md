@@ -28,7 +28,8 @@ removing it makes one workflow unavailable.
 ## Existing pieces we build on
 
 - **MCP client**: `pipishrimp-engine/src/mcp` already has a client, stdio/HTTP transports and a
-  persistent server list (`mcp-servers.json`). A plugin that ships an MCP server reuses all of it.
+  persistent server list (`mcp-servers.json`). Plugin MCP servers (phase 3) reuse its JSON-RPC types but run on the
+  plugin supervisor instead, because the client's built-in spawner cannot scrub the environment (see "Phase 3 as built").
 - **Skills**: the desktop app already ships real `SKILL.md` packages (`src-tauri/skills/`: docx,
   pdf, xlsx, resume, skill-creator, autoresearch) discovered by `commands/skill.rs`. The plugin
   format reuses the same `SKILL.md` layout so one package works in the CLI and the desktop app.

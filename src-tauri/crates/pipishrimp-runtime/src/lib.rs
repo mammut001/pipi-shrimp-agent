@@ -16,9 +16,9 @@ pub mod store;
 pub mod tools;
 
 pub use llm::EngineLlmClient;
+pub use plugin_mcp::PluginMcpToolExecutor;
 pub use pricing::EnginePricing;
 pub use provider::{ProviderConfig, ProviderStyle, SharedProvider};
 pub use serve::{engine_deps, serve_engine, serve_with_deps};
 pub use store::SqliteSessionStore;
-pub use plugin_mcp::PluginMcpToolExecutor;
 pub use tools::EngineToolExecutor;

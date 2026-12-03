@@ -385,13 +385,14 @@ impl PluginRegistry {
         }
         if !m.mcp_servers.is_empty() {
             parts.push(n(m.mcp_servers.len(), "MCP server"));
-            self.mcp_servers.extend(m.mcp_servers.iter().map(|d| McpServerEntry {
-                plugin: plugin.clone(),
-                version: st.version.clone(),
-                root: st.dir.clone(),
-                decl: d.clone(),
-                permissions_env: m.permissions.env.clone(),
-            }));
+            self.mcp_servers
+                .extend(m.mcp_servers.iter().map(|d| McpServerEntry {
+                    plugin: plugin.clone(),
+                    version: st.version.clone(),
+                    root: st.dir.clone(),
+                    decl: d.clone(),
+                    permissions_env: m.permissions.env.clone(),
+                }));
         }
         self.plugins.push(LoadedPlugin {
             name: plugin,

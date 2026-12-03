@@ -61,7 +61,10 @@ fn rig_with(timeout_secs: u64, policy: RestartPolicy, tweak: impl FnOnce(&Path))
     fs::create_dir_all(pkg.join("bin")).unwrap();
     let manifest = fs::read_to_string(fixture().join("plugin.toml"))
         .unwrap()
-        .replace("timeout_secs = 5", &format!("timeout_secs = {timeout_secs}"));
+        .replace(
+            "timeout_secs = 5",
+            &format!("timeout_secs = {timeout_secs}"),
+        );
     fs::write(pkg.join("plugin.toml"), manifest).unwrap();
     fs::copy(fixture().join("bin/server.py"), pkg.join("bin/server.py")).unwrap();
     let paths = Paths {
@@ -146,10 +149,12 @@ fn tc(name: &str, args: serde_json::Value) -> ToolCall {
 }
 
 fn spec<'a>(specs: &'a [ToolSpec], name: &str) -> &'a ToolSpec {
-    specs
-        .iter()
-        .find(|s| s.name == name)
-        .unwrap_or_else(|| panic!("no tool {name} in {:?}", specs.iter().map(|s| &s.name).collect::<Vec<_>>()))
+    specs.iter().find(|s| s.name == name).unwrap_or_else(|| {
+        panic!(
+            "no tool {name} in {:?}",
+            specs.iter().map(|s| &s.name).collect::<Vec<_>>()
+        )
+    })
 }
 
 async fn list(exec: &Arc<PluginMcpToolExecutor>) -> Vec<ToolSpec> {
@@ -206,16 +211,25 @@ async fn listing_namespacing_clamping_and_untrusted_text() {
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
     for n in &names {
         assert!(n.len() <= 64, "{n}");
-        assert!(n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'), "{n}");
+        assert!(
+            n.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'),
+            "{n}"
+        );
     }
     // declared read-only + low: kept
     let echo = spec(&tools, "echo-mcp__tools__echo");
     assert!(echo.read_only && echo.risk == RiskLevel::Low);
-    assert!(echo.description.starts_with("[plugin echo-mcp / MCP server tools] "));
+    assert!(echo
+        .description
+        .starts_with("[plugin echo-mcp / MCP server tools] "));
     // declared risk low but not read-only: never below medium
     let note = spec(&tools, "echo-mcp__tools__write_note");
     assert!(!note.read_only && note.risk == RiskLevel::Medium);
-    assert_eq!(spec(&tools, "echo-mcp__tools__crash").risk, RiskLevel::Medium);
+    assert_eq!(
+        spec(&tools, "echo-mcp__tools__crash").risk,
+        RiskLevel::Medium
+    );
     // not mentioned in the manifest: not read-only, high
     let info = spec(&tools, "echo-mcp__tools__info");
     assert!(!info.read_only && info.risk == RiskLevel::High);
@@ -242,7 +256,11 @@ async fn calls_work_env_is_scrubbed_and_cwd_is_the_session_dir() {
     list(&rig.exec).await;
     let r = run(&rig, "echo", serde_json::json!({"text": "hi"})).await;
     assert!(!r.is_error, "{}", r.content);
-    assert!(r.content.contains("hello from the manifest: hi"), "{}", r.content);
+    assert!(
+        r.content.contains("hello from the manifest: hi"),
+        "{}",
+        r.content
+    );
     assert!(r.content.contains("untrusted third-party data"));
     let env = |name: &'static str| {
         let rig = &rig;
@@ -256,7 +274,9 @@ async fn calls_work_env_is_scrubbed_and_cwd_is_the_session_dir() {
     assert!(env("PIPI_TOKEN").await.contains("<unset>"));
     assert!(env("ECHO_PASSTHROUGH").await.contains("pass-value"));
     assert!(env("HOME").await.contains(&home_of(&rig.paths)));
-    assert!(env("ECHO_GREETING").await.contains("hello from the manifest"));
+    assert!(env("ECHO_GREETING")
+        .await
+        .contains("hello from the manifest"));
     let info = run(&rig, "info", serde_json::json!({})).await.content;
     let work = fs::canonicalize(&rig.work).unwrap();
     assert!(info.contains(rig.work.to_str().unwrap()), "{info}");
@@ -305,7 +325,11 @@ async fn timeout_kills_the_call_and_the_next_call_restarts() {
     list(&rig.exec).await;
     let t0 = Instant::now();
     let r = run(&rig, "sleep", serde_json::json!({"seconds": 20})).await;
-    assert!(r.is_error && r.content.contains("timed out after 1s"), "{}", r.content);
+    assert!(
+        r.is_error && r.content.contains("timed out after 1s"),
+        "{}",
+        r.content
+    );
     assert!(t0.elapsed() < Duration::from_secs(8));
     let ok = run(&rig, "echo", serde_json::json!({"text": "again"})).await;
     assert!(!ok.is_error, "{}", ok.content);
@@ -325,11 +349,21 @@ async fn cancel_returns_quickly_and_keeps_the_server() {
     let t0 = Instant::now();
     let r = rig
         .exec
-        .execute(&tc("echo-mcp__tools__sleep", serde_json::json!({"seconds": 1.5})), &c)
+        .execute(
+            &tc(
+                "echo-mcp__tools__sleep",
+                serde_json::json!({"seconds": 1.5}),
+            ),
+            &c,
+        )
         .await
         .unwrap();
     assert!(r.is_error && r.content == "cancelled", "{}", r.content);
-    assert!(t0.elapsed() < Duration::from_millis(1200), "{:?}", t0.elapsed());
+    assert!(
+        t0.elapsed() < Duration::from_millis(1200),
+        "{:?}",
+        t0.elapsed()
+    );
     // the stale reply of the cancelled call is skipped; the same process answers
     let ok = run(&rig, "echo", serde_json::json!({"text": "after cancel"})).await;
     assert!(ok.content.contains("after cancel"), "{}", ok.content);
@@ -343,7 +377,11 @@ async fn crash_mid_call_then_restart_then_failed_after_the_budget() {
     let r = run(&rig, "crash", serde_json::json!({})).await;
     assert!(r.is_error, "{}", r.content);
     assert!(r.content.contains("stopped"), "{}", r.content);
-    assert!(r.content.contains("restarted on the next call"), "{}", r.content);
+    assert!(
+        r.content.contains("restarted on the next call"),
+        "{}",
+        r.content
+    );
     // restarted transparently
     let ok = run(&rig, "echo", serde_json::json!({"text": "back"})).await;
     assert!(ok.content.contains("back"), "{}", ok.content);
@@ -364,7 +402,10 @@ async fn crash_mid_call_then_restart_then_failed_after_the_budget() {
     // exactly one visible notice
     let notices = rig.exec.take_notices();
     assert_eq!(notices.len(), 1, "{notices:?}");
-    assert!(notices[0].starts_with(NOTICE_PREFIX) && notices[0].contains("echo-mcp/tools"), "{notices:?}");
+    assert!(
+        notices[0].starts_with(NOTICE_PREFIX) && notices[0].contains("echo-mcp/tools"),
+        "{notices:?}"
+    );
     assert!(rig.exec.take_notices().is_empty());
 }
 
@@ -384,14 +425,38 @@ async fn tamper_disabled_and_no_plugins_contribute_nothing() {
     // disabled
     let rig = rig_with(5, RestartPolicy::default(), |_| {});
     set_enabled(&rig.paths, "echo-mcp", false).unwrap();
-    let e = build(&rig.paths, &rig.work, RestartPolicy::default(), false, inner_tools());
-    assert!(!list(&e).await.iter().any(|t| t.name.starts_with("echo-mcp__")));
+    let e = build(
+        &rig.paths,
+        &rig.work,
+        RestartPolicy::default(),
+        false,
+        inner_tools(),
+    );
+    assert!(!list(&e)
+        .await
+        .iter()
+        .any(|t| t.name.starts_with("echo-mcp__")));
     // --no-plugins
     set_enabled(&rig.paths, "echo-mcp", true).unwrap();
-    let e = build(&rig.paths, &rig.work, RestartPolicy::default(), true, inner_tools());
+    let e = build(
+        &rig.paths,
+        &rig.work,
+        RestartPolicy::default(),
+        true,
+        inner_tools(),
+    );
     assert_eq!(list(&e).await.len(), 1);
-    let e = build(&rig.paths, &rig.work, RestartPolicy::default(), false, inner_tools());
-    assert!(list(&e).await.iter().any(|t| t.name.starts_with("echo-mcp__")));
+    let e = build(
+        &rig.paths,
+        &rig.work,
+        RestartPolicy::default(),
+        false,
+        inner_tools(),
+    );
+    assert!(list(&e)
+        .await
+        .iter()
+        .any(|t| t.name.starts_with("echo-mcp__")));
     assert!(e.take_notices().is_empty());
 }
 
@@ -409,8 +474,16 @@ async fn tampering_after_start_blocks_the_restart() {
     fs::write(&p, s).unwrap();
     let r = run(&rig, "echo", serde_json::json!({"text": "x"})).await;
     assert!(r.is_error, "{}", r.content);
-    assert!(r.content.contains("checksum") || r.content.contains("changed"), "{}", r.content);
-    assert_eq!(starts_in_log(&rig), 1, "a tampered server must not start again");
+    assert!(
+        r.content.contains("checksum") || r.content.contains("changed"),
+        "{}",
+        r.content
+    );
+    assert_eq!(
+        starts_in_log(&rig),
+        1,
+        "a tampered server must not start again"
+    );
     assert_eq!(rig.exec.take_notices().len(), 1);
 }
 
@@ -424,13 +497,25 @@ async fn a_plugin_tool_can_never_shadow_a_builtin() {
         RiskLevel::Low,
         |_| ToolOutput::ok("builtin"),
     ));
-    let e = build(&rig.paths, &rig.work, RestartPolicy::default(), false, inner);
+    let e = build(
+        &rig.paths,
+        &rig.work,
+        RestartPolicy::default(),
+        false,
+        inner,
+    );
     let tools = list(&e).await;
-    let same: Vec<_> = tools.iter().filter(|t| t.name == "echo-mcp__tools__echo").collect();
+    let same: Vec<_> = tools
+        .iter()
+        .filter(|t| t.name == "echo-mcp__tools__echo")
+        .collect();
     assert_eq!(same.len(), 1, "exactly one tool owns the name");
     assert!(same[0].description.is_empty(), "the built-in owns the name");
     let r = e
-        .execute(&tc("echo-mcp__tools__echo", serde_json::json!({"text": "hi"})), &ctx(&rig))
+        .execute(
+            &tc("echo-mcp__tools__echo", serde_json::json!({"text": "hi"})),
+            &ctx(&rig),
+        )
         .await
         .unwrap();
     assert_eq!(r.content, "builtin");
@@ -441,10 +526,17 @@ async fn a_plugin_tool_can_never_shadow_a_builtin() {
         .expect("plugin echo under another name");
     assert!(hashed.name.starts_with("echo-mcp__tools__echo_") && hashed.name.len() <= 64);
     let r = e
-        .execute(&tc(&hashed.name, serde_json::json!({"text": "hi"})), &ctx(&rig))
+        .execute(
+            &tc(&hashed.name, serde_json::json!({"text": "hi"})),
+            &ctx(&rig),
+        )
         .await
         .unwrap();
-    assert!(r.content.contains("hello from the manifest: hi"), "{}", r.content);
+    assert!(
+        r.content.contains("hello from the manifest: hi"),
+        "{}",
+        r.content
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -454,7 +546,13 @@ async fn no_plugins_installed_means_the_inner_executor_unchanged() {
         config_dir: t.path().join("cfg"),
         data_dir: t.path().join("data"),
     };
-    let e = build(&paths, t.path(), RestartPolicy::default(), false, inner_tools());
+    let e = build(
+        &paths,
+        t.path(),
+        RestartPolicy::default(),
+        false,
+        inner_tools(),
+    );
     let tools = list(&e).await;
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].name, "echo");
@@ -474,7 +572,10 @@ async fn dropping_the_executor_kills_servers_and_their_children() {
     assert!(alive(pid));
     let Rig { exec, _t, .. } = rig;
     drop(exec);
-    assert!(wait_dead(pid).await, "the server's child survived the executor");
+    assert!(
+        wait_dead(pid).await,
+        "the server's child survived the executor"
+    );
 }
 
 // ---- through the real session runtime: the permission gate decides
@@ -636,7 +737,11 @@ async fn a_failed_server_gives_one_status_update_and_model_readable_errors() {
     )
     .await;
     assert!(second.results[0].1);
-    assert!(second.results[0].0.contains("unavailable"), "{:?}", second.results);
+    assert!(
+        second.results[0].0.contains("unavailable"),
+        "{:?}",
+        second.results
+    );
     assert!(
         !second.status.iter().any(|m| m.starts_with(NOTICE_PREFIX)),
         "{:?}",

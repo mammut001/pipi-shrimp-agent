@@ -32,9 +32,7 @@ use pipishrimp_plugins::supervisor::{
     log_path, PluginProcess, PluginProcessSpec, ProcessGuard, ProcessState, Supervisor,
     SupervisorOptions, MAX_LINE_BYTES,
 };
-use pipishrimp_plugins::{
-    inspect_all, LoadOptions, Paths, PluginRegistry, NOTICE_PREFIX,
-};
+use pipishrimp_plugins::{inspect_all, LoadOptions, Paths, PluginRegistry, NOTICE_PREFIX};
 use pipishrimp_protocol::{RiskLevel, ToolCall};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -77,7 +75,10 @@ fn hash8(plugin: &str, server: &str, tool: &str) -> String {
         h.update(part.as_bytes());
         h.update([0u8]);
     }
-    h.finalize()[..4].iter().map(|b| format!("{b:02x}")).collect()
+    h.finalize()[..4]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Stable names `<plugin>__<server>__<tool>` for `(plugin, server, tool)` triples, limited to
@@ -186,9 +187,13 @@ pub fn validate_schema(v: Option<&Value>) -> Result<Value, String> {
         }
     }
     if depth(&v) > MAX_SCHEMA_DEPTH {
-        return Err(format!("input schema is nested deeper than {MAX_SCHEMA_DEPTH}"));
+        return Err(format!(
+            "input schema is nested deeper than {MAX_SCHEMA_DEPTH}"
+        ));
     }
-    let size = serde_json::to_string(&v).map(|s| s.len()).unwrap_or(usize::MAX);
+    let size = serde_json::to_string(&v)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX);
     if size > MAX_SCHEMA_BYTES {
         return Err(format!(
             "input schema is {size} bytes (limit {MAX_SCHEMA_BYTES})"
@@ -238,7 +243,9 @@ pub fn format_result(result: &Value, plugin: &str, server: &str, tool: &str) -> 
                     .to_string(),
                 "image" | "audio" => format!(
                     "[{ty} content omitted: {}, {} bytes of base64]",
-                    b.get("mimeType").and_then(Value::as_str).unwrap_or("unknown type"),
+                    b.get("mimeType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown type"),
                     b.get("data").and_then(Value::as_str).map_or(0, str::len)
                 ),
                 "resource" => {
@@ -335,7 +342,11 @@ async fn wait_response(proc: &mut PluginProcess, id: u64) -> Result<Value, WireE
                     "the server closed its output (it exited)".into(),
                 ))
             }
-            Err(e) => return Err(WireError::Transport(format!("cannot read from the server: {e}"))),
+            Err(e) => {
+                return Err(WireError::Transport(format!(
+                    "cannot read from the server: {e}"
+                )))
+            }
         };
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             junk += 1;
@@ -412,7 +423,12 @@ async fn handshake(proc: &mut PluginProcess) -> Result<Vec<RawTool>, WireError> 
     for _ in 0..MAX_LIST_PAGES {
         let params = cursor.as_ref().map(|c| json!({"cursor": c}));
         let r = request(proc, "tools/list", params).await?;
-        for t in r.get("tools").and_then(Value::as_array).into_iter().flatten() {
+        for t in r
+            .get("tools")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
             let Some(name) = t
                 .get("name")
                 .and_then(Value::as_str)
@@ -575,7 +591,10 @@ impl ServerHandle {
     }
 
     /// The live process (started and handshaken when needed).
-    async fn acquire_ready(&self, cancel: &CancellationToken) -> Result<ProcessGuard<'_>, CallError> {
+    async fn acquire_ready(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<ProcessGuard<'_>, CallError> {
         let sup = match &self.sup {
             Ok(s) => s,
             Err(e) => {
@@ -764,9 +783,10 @@ impl Shared {
 
     fn state(&self) -> &State {
         self.state.get_or_init(|| {
-            let opts = self.plugin_opts.clone().unwrap_or_else(|| {
-                LoadOptions::new(env!("CARGO_PKG_VERSION"), Vec::new())
-            });
+            let opts = self
+                .plugin_opts
+                .clone()
+                .unwrap_or_else(|| LoadOptions::new(env!("CARGO_PKG_VERSION"), Vec::new()));
             let paths = opts.paths.clone().or_else(Paths::from_env);
             let reg = PluginRegistry::load(opts);
             let workdir = self.workdir();
@@ -1047,7 +1067,14 @@ impl ToolExecutor for PluginMcpToolExecutor {
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolOutput> {
-        let route = self.shared.table.read().unwrap().routes.get(&call.name).cloned();
+        let route = self
+            .shared
+            .table
+            .read()
+            .unwrap()
+            .routes
+            .get(&call.name)
+            .cloned();
         let Some(route) = route else {
             return self.inner.execute(call, ctx).await;
         };
@@ -1082,7 +1109,10 @@ impl ToolExecutor for PluginMcpToolExecutor {
         let cancel = ctx.cancel.clone();
         let tool = route.tool.clone();
         let task = self.shared.rt().spawn(async move {
-            handle.call_tool(&tool, args, &cancel).await.map(|v| (v, tool))
+            handle
+                .call_tool(&tool, args, &cancel)
+                .await
+                .map(|v| (v, tool))
         });
         let joined = tokio::select! {
             biased;
@@ -1114,13 +1144,20 @@ mod tests {
     #[test]
     fn plain_names_and_sanitising() {
         let names = assign_names(
-            &[t("docs", "files", "read"), t("docs", "files", "weird.name/1")],
+            &[
+                t("docs", "files", "read"),
+                t("docs", "files", "weird.name/1"),
+            ],
             &HashSet::new(),
         );
         assert_eq!(names[0], "docs__files__read");
         assert_eq!(names[1], "docs__files__weird_name_1");
         for n in &names {
-            assert!(n.len() <= 64 && n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'));
+            assert!(
+                n.len() <= 64
+                    && n.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            );
         }
     }
 
@@ -1134,7 +1171,10 @@ mod tests {
         assert!(names[0].starts_with("p__s__a_b_") && names[1].starts_with("p__s__a_b_"));
         assert_eq!(names[2].len(), 64);
         // order independent, and a third unrelated tool does not change them
-        let rev = assign_names(&[long.clone(), b.clone(), a.clone(), t("p", "s", "other")], &HashSet::new());
+        let rev = assign_names(
+            &[long.clone(), b.clone(), a.clone(), t("p", "s", "other")],
+            &HashSet::new(),
+        );
         assert_eq!(rev[0], names[2]);
         assert_eq!(rev[1], names[1]);
         assert_eq!(rev[2], names[0]);
@@ -1195,9 +1235,11 @@ mod tests {
         for _ in 0..40 {
             deep = json!({ "a": deep });
         }
-        assert!(validate_schema(Some(&json!({"type": "object", "properties": deep})))
-            .unwrap_err()
-            .contains("nested"));
+        assert!(
+            validate_schema(Some(&json!({"type": "object", "properties": deep})))
+                .unwrap_err()
+                .contains("nested")
+        );
     }
 
     #[test]
@@ -1222,6 +1264,8 @@ mod tests {
         assert!(e);
         assert!(s.len() < MAX_RESULT_BYTES + 600, "{}", s.len());
         assert!(s.contains("output truncated"));
-        assert!(format_result(&json!({}), "p", "s", "t").0.contains("no content"));
+        assert!(format_result(&json!({}), "p", "s", "t")
+            .0
+            .contains("no content"));
     }
 }

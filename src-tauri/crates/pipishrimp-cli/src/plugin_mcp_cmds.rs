@@ -22,7 +22,9 @@ pub fn info_lines(paths: &Paths, s: &PluginStatus, out: &mut dyn Write) {
                 ProcessState::Running => format!("running (pid {})", l.pid.unwrap_or(0)),
                 ProcessState::Failed => format!(
                     "failed: {}",
-                    l.last_error.clone().unwrap_or_else(|| "unknown error".into())
+                    l.last_error
+                        .clone()
+                        .unwrap_or_else(|| "unknown error".into())
                 ),
                 ProcessState::NotStarted => "not started".to_string(),
             })
