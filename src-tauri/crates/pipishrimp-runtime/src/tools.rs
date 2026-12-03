@@ -33,7 +33,12 @@ pub const EXPOSED_TOOLS: &[(&str, RiskLevel)] = &[
     ("create_directory", RiskLevel::Medium),
     ("execute_command", RiskLevel::High),
     (WORKSPACE_TOOL, RiskLevel::Low),
+    (LOAD_SKILL_TOOL, RiskLevel::Low),
 ];
+
+/// Answered by the executor itself: the SKILL.md body of an enabled plugin skill.
+/// Takes only a skill `name`, never a path. Listed only when a plugin provides skills.
+pub const LOAD_SKILL_TOOL: &str = "load_skill";
 
 /// Answered by the executor itself (no registry handler): the session's work dir.
 pub const WORKSPACE_TOOL: &str = "get_current_workspace";
@@ -49,6 +54,8 @@ pub fn risk_for(name: &str) -> RiskLevel {
 
 pub struct EngineToolExecutor {
     registry: Arc<ToolRegistry>,
+    /// How plugins are located; `None` = process environment (`PIPISHRIMP_NO_PLUGINS` etc.).
+    plugin_opts: Option<pipishrimp_plugins::LoadOptions>,
     /// Used when a session has no project folder.
     default_work_dir: Option<String>,
 }
@@ -59,6 +66,7 @@ impl EngineToolExecutor {
         register_builtin_tools(&mut registry);
         Self {
             registry: Arc::new(registry),
+            plugin_opts: None,
             default_work_dir: std::env::current_dir()
                 .ok()
                 .map(|p| p.to_string_lossy().into_owned()),
@@ -68,6 +76,21 @@ impl EngineToolExecutor {
     pub fn with_default_work_dir(mut self, dir: Option<String>) -> Self {
         self.default_work_dir = dir;
         self
+    }
+
+    /// Inject plugin locations (tests); default is the process environment.
+    pub fn with_plugin_options(mut self, opts: pipishrimp_plugins::LoadOptions) -> Self {
+        self.plugin_opts = Some(opts);
+        self
+    }
+
+    /// Loaded fresh on each use: with nothing installed this is one `stat`, and it
+    /// re-verifies the package checksum so a tampered skill is never served.
+    fn plugins(&self) -> pipishrimp_plugins::PluginRegistry {
+        let opts = self.plugin_opts.clone().unwrap_or_else(|| {
+            pipishrimp_plugins::LoadOptions::new(env!("CARGO_PKG_VERSION"), Vec::new())
+        });
+        pipishrimp_plugins::PluginRegistry::load(opts)
     }
 
     fn exposed_names() -> Vec<String> {
@@ -81,13 +104,69 @@ impl Default for EngineToolExecutor {
     }
 }
 
+impl EngineToolExecutor {
+    fn load_skill(&self, arguments: &str) -> ToolOutput {
+        let args: Value = match serde_json::from_str(arguments) {
+            Ok(v) => v,
+            Err(e) => return ToolOutput::error(format!("Invalid JSON arguments for tool 'load_skill': {e}")),
+        };
+        let Some(obj) = args.as_object() else {
+            return ToolOutput::error("load_skill expects an object with a `name` string");
+        };
+        if let Some(k) = obj.keys().find(|k| k.as_str() != "name") {
+            return ToolOutput::error(format!(
+                "load_skill takes only `name` (got `{k}`); it cannot read files or paths"
+            ));
+        }
+        let Some(name) = obj.get("name").and_then(Value::as_str) else {
+            return ToolOutput::error("load_skill expects `name` to be a string");
+        };
+        let reg = self.plugins();
+        match reg.read_skill(name) {
+            Ok(b) => ToolOutput::ok(crate::plugin_skills::wrap_skill_body(
+                &reg.skills()
+                    .iter()
+                    .find(|s| s.plugin == b.plugin && s.name == b.name)
+                    .map(|s| reg.skill_display_name(s))
+                    .unwrap_or(b.name.clone()),
+                &b.plugin,
+                &b.body,
+                b.truncated,
+            )),
+            Err(e) => ToolOutput::error(e),
+        }
+    }
+}
+
 #[async_trait]
 impl ToolExecutor for EngineToolExecutor {
     fn list_tools(&self) -> Vec<ToolSpec> {
         let schemas = self.registry.get_anthropic_tools_schema();
+        let has_skills = !self.plugins().skills().is_empty();
         EXPOSED_TOOLS
             .iter()
             .filter_map(|(name, risk)| {
+                if *name == LOAD_SKILL_TOOL {
+                    if !has_skills {
+                        return None;
+                    }
+                    return Some(ToolSpec {
+                        name: LOAD_SKILL_TOOL.to_string(),
+                        description: "Load the full instructions of a plugin-provided skill listed in <available-skills>. \
+                            Pass only the skill name (or plugin:skill). Returns the skill's SKILL.md text."
+                            .into(),
+                        input_schema: serde_json::json!({
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string", "description": "Skill name, or plugin:skill when the name is ambiguous"}
+                            },
+                            "required": ["name"],
+                            "additionalProperties": false
+                        }),
+                        read_only: true,
+                        risk: *risk,
+                    });
+                }
                 if *name == WORKSPACE_TOOL {
                     return Some(ToolSpec {
                         name: WORKSPACE_TOOL.to_string(),
@@ -132,6 +211,9 @@ impl ToolExecutor for EngineToolExecutor {
                         .to_string(),
                 ),
             });
+        }
+        if call.name == LOAD_SKILL_TOOL {
+            return Ok(self.load_skill(&call.arguments));
         }
         let mut args: Value = match serde_json::from_str(&call.arguments) {
             Ok(v) => v,
@@ -229,15 +311,24 @@ mod tests {
         }
     }
 
+    fn no_plugins(dir: &std::path::Path) -> pipishrimp_plugins::LoadOptions {
+        let mut o = pipishrimp_plugins::LoadOptions::new("0.0.6", vec![]);
+        o.paths = Some(pipishrimp_plugins::Paths { config_dir: dir.join("cfg"), data_dir: dir.join("data") });
+        o
+    }
+
     fn call(name: &str, args: Value) -> ToolCall {
         ToolCall { id: format!("c-{name}"), name: name.into(), arguments: args.to_string() }
     }
 
     #[test]
     fn metadata_table() {
-        let ex = EngineToolExecutor::new();
+        let empty = tempfile::tempdir().unwrap();
+        let ex = EngineToolExecutor::new().with_plugin_options(no_plugins(empty.path()));
         let specs = ex.list_tools();
-        assert_eq!(specs.len(), EXPOSED_TOOLS.len());
+        // load_skill is only listed when a plugin provides skills
+        assert_eq!(specs.len(), EXPOSED_TOOLS.len() - 1);
+        assert!(specs.iter().all(|s| s.name != LOAD_SKILL_TOOL));
         let get = |n: &str| specs.iter().find(|s| s.name == n).unwrap().clone();
         for n in ["read_file", "list_files", "path_exists", "search_files", "glob_search", "grep_files"] {
             let s = get(n);
@@ -287,7 +378,8 @@ mod tests {
 
     #[test]
     fn edit_file_is_a_medium_risk_write_tool() {
-        let ex = EngineToolExecutor::new();
+        let empty = tempfile::tempdir().unwrap();
+        let ex = EngineToolExecutor::new().with_plugin_options(no_plugins(empty.path()));
         let specs = ex.list_tools();
         let s = specs.iter().find(|s| s.name == "edit_file").expect("edit_file exposed");
         assert!(!s.read_only);

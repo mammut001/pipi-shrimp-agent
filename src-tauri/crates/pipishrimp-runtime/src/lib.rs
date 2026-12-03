@@ -6,6 +6,7 @@
 
 pub mod context_files;
 pub mod llm;
+pub mod plugin_skills;
 pub mod pricing;
 pub mod provider;
 pub mod serve;
