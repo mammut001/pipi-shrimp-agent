@@ -494,6 +494,7 @@ fn doctor_plugins(c: &mut Check<'_>, paths: &pipishrimp_plugins::Paths) {
         );
     }
     doctor_mcp(c, &list);
+    doctor_providers(c, &list);
     let mut o = LoadOptions::new(CLI_VERSION, reserved_commands());
     o.paths = Some(paths.clone());
     let reg = PluginRegistry::load(o);
@@ -521,6 +522,19 @@ fn doctor_mcp(c: &mut Check<'_>, list: &[pipishrimp_plugins::PluginStatus]) {
     use crate::plugin_mcp_cmds::{check_servers, Level};
     let path = std::env::var_os("PATH");
     for f in check_servers(list, path.as_deref()) {
+        match f.level {
+            Level::Pass => c.pass(&f.label, &f.detail),
+            Level::Warn => c.warn(&f.label, &f.detail, &f.fix),
+            Level::Fail => c.fail(&f.label, &f.detail, &f.fix),
+        }
+    }
+}
+
+/// Tool providers of installed plugins: command resolvable for this platform, never started.
+fn doctor_providers(c: &mut Check<'_>, list: &[pipishrimp_plugins::PluginStatus]) {
+    use crate::plugin_mcp_cmds::{check_providers, Level};
+    let path = std::env::var_os("PATH");
+    for f in check_providers(list, path.as_deref()) {
         match f.level {
             Level::Pass => c.pass(&f.label, &f.detail),
             Level::Warn => c.warn(&f.label, &f.detail, &f.fix),

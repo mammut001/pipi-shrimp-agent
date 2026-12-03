@@ -1,10 +1,11 @@
 # pipishrimp plugins
 
 Plugins add **skills** (instructions the model can load on demand), **slash commands** (prompt
-templates) and **MCP servers** (background processes whose tools the model can call) to the CLI.
-There are no install scripts: installing only copies files. Skills and commands are prompt text only;
-an MCP server is the one thing a plugin can run, and only when a session first needs it (see
-"MCP server plugins" below). Plugins can be installed from a local directory or from a **registry**
+templates), **MCP servers** (background processes whose tools the model can call) and **tool
+providers** (a program that talks to pipishrimp over its stdio, offers tools and can drive sessions) to
+the CLI. There are no install scripts: installing only copies files. Skills and commands are prompt text
+only; MCP servers and tool providers are the things a plugin can run, and only when a session first needs
+them (see "MCP server plugins" and "Tool provider plugins" below). Plugins can be installed from a local directory or from a **registry**
 (a static `index.json` plus packages). Design: `docs/design/plugins.md`.
 
 ## Quick start
@@ -220,6 +221,153 @@ pipishrimp plugin install ./echo-mcp     # lists the server and says it starts a
 pipishrimp plugin info echo-mcp
 pipishrimp run "use the echo tool to say hi" --permission-mode allow-read-only
 ```
+
+## Tool provider plugins
+
+A plugin can ship a **program that pipishrimp starts and talks to** over that program's stdin/stdout. The program
+offers tools to the model and, if the manifest allows it, can drive model sessions of its own (an "agent
+extension"). The protocol is the core protocol (`docs/design/core-protocol.md`, sections 5, 9) in its restricted
+**Plugin role**: nothing is exposed on a socket and no token exists; the pipe itself is the credential, and only
+pipishrimp holds it. Plugins are **not sandboxed**: the program runs with your user permissions (the manifest
+only limits what it can do through the protocol).
+
+```toml
+[[tool_providers]]
+name    = "main"                          # ^[a-z0-9][a-z0-9-]{0,31}$ (labels the process, logs and `plugin info`)
+command = "./bin/provider.py"             # package-relative file, or a bare name on PATH; may contain {platform}
+args    = ["--workdir", "{workdir}"]      # same caps and placeholders as [[mcp_servers]]
+env     = { ECHO_GREETING = "hi" }
+timeout_secs        = 10                  # per tool call, 1..=300; absent = the core's default (120 s)
+may_create_sessions = true                # may start model sessions on your behalf (default false)
+max_permission_mode = "ask"               # ceiling for those sessions: deny | allow-read-only | ask | allow-all (default ask)
+session_scoped      = false               # true: its tools are visible only in sessions it starts (needs may_create_sessions)
+tools = [                                 # what you claim about each tool (see below)
+  { name = "echo", read_only = true, risk = "low" },
+  { name = "ask_model" },
+]
+```
+
+- **Same rules as MCP servers.** Name, `args`, `env`, `timeout_secs` limits, the `{workdir}` / `{plugin_dir}`
+  placeholders, command resolution (a packaged file must exist, be executable and stay inside the package: no `..`,
+  no absolute path, no symlinks; a bare name is looked up on `PATH`, never through a shell) and the scrubbed
+  environment (`PATH HOME LANG LC_ALL TERM TMPDIR`, the manifest `env`, and `permissions.env`) are the ones of
+  "MCP server plugins" above; the implementation is shared.
+- **One provider per plugin.** The plugin's **name is the tool namespace**: the model sees `<plugin>__<tool>`. So a
+  plugin with a provider needs a name of at most 32 characters (`^[a-z0-9][a-z0-9-]{0,31}$`) that is not one of
+  `browser mcp core builtin system tool tools agent`, and a provider cannot share its `name` with an MCP server of
+  the same plugin.
+- **`{platform}`** in `command` is replaced by `<os>-<arch>` of the running binary (`macos-aarch64`, `macos-x86_64`,
+  `linux-x86_64`, `linux-aarch64`, `windows-x86_64`), so one package can ship `bin/provider-macos-aarch64` and
+  `bin/provider-linux-x86_64`. The command must then be a path inside the package; installing on a platform without a
+  matching executable fails with `no usable build for this platform (<platform>)`.
+- **What you consent to.** The install summary lists the provider (command and args, env keys, declared tools) under
+  "each starts a background process on your machine" and, when `may_create_sessions` is set, the line `can start
+  model sessions on your behalf (their tool calls still go through the permission gate; max permission mode: X)`.
+- **When it runs.** Installing, `plugin info` and `doctor` never start anything. The first model turn of a run starts
+  every enabled, checksum-verified provider and waits (at most `timeout_secs`, never more than 30 s) until it has
+  finished its `initialize`. `--no-plugins`, a disabled, removed or tampered plugin start nothing; the checksum is
+  verified again before every restart. Providers stop when the CLI exits (graceful, then the whole process group).
+- **What the core enforces, from the manifest only** (nothing the program sends can widen it): it may create
+  sessions only with `may_create_sessions`; the permission mode of its sessions is lowered to `max_permission_mode`
+  (a request for `allow-all` becomes `ask`, so the call still prompts you; with `allow-read-only` a write is refused
+  without a prompt); it sees and controls only sessions it created (any other session id answers `SCOPE_DENIED`
+  with the same message as a non-existent one); it can **never** call `permission.respond`, `config.get`,
+  `config.set` or `run.start`, nor pass a model provider override or acceptance commands. Limits per connection:
+  8 sessions, 4 concurrent turns, 1 MiB request lines, 30 requests/s. `session_scoped = true` is forced by the core
+  even if the program says nothing.
+- **Tools and the permission gate.** The program declares its tools in `initialize`; the model sees
+  `<plugin>__<tool>`. The program's own `readOnly` / `risk` claims are **replaced** by the manifest's `tools` table
+  before the core sees them: a tool that is not listed is not read-only and high risk; listed `read_only = true`
+  tools keep their `risk` (a read-only tool without one is medium); a tool that is not read-only is at least medium.
+  Every call goes through the normal permission gate (`ask` prompts, `allow-read-only` runs only read-only tools).
+- **Failures.** If the program exits (a crash in the middle of a call included) the call fails with a message naming
+  the provider, its connection closes (its tools disappear, the turns of its sessions are cancelled) and it is
+  started again with a short backoff and connected again (the tools return). After more than 3 restarts within 5
+  minutes it stays `failed` and one notice is printed (`plugin: tool provider '<plugin>/<name>' failed ...`; stderr
+  in `run`, the status line in the TUI). A program that never completes `initialize` or is refused by the core is
+  reported once, too. `timeout_secs` makes pipishrimp answer an overdue call itself with an error and send the
+  program `capability.cancel`, without restarting it. Output lines of up to 4 MiB are accepted from the program.
+- **Logs.** The program's stderr goes to `<data dir>/plugins/<plugin>/logs/<name>.log` (1 MiB, 2 old files).
+- **Not from a registry yet.** `plugin install <name>` from a registry refuses a package that declares
+  `[[tool_providers]]` ("not supported from a registry yet"); install such a plugin from a local directory or
+  package file. `plugin pack` still builds the package.
+
+### Writing a provider (the protocol)
+
+Messages are JSON-RPC 2.0, one per line, on stdin (from pipishrimp) and stdout (to pipishrimp). **Write logs to
+stderr only.** The reference implementation (also the test fixture) is
+`src-tauri/crates/pipishrimp-plugins/tests/fixtures/echo-provider/`: `plugin.toml` plus `bin/provider.py` (python3,
+standard library only); copy it as the template of your plugin. The handshake, exactly:
+
+1. You send `initialize` first (a request, `id` of your choice) with the tools you offer. `plugin.name` must equal
+   the plugin's name. `inputSchema` must be an object schema (at most 16 KiB); at most 64 tools; descriptions up to
+   2 KiB. `readOnly` / `risk` may be sent but the manifest's `tools` table decides.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"plugin":{"name":"echo-provider","version":"1.0.0","tools":[{"name":"echo","description":"Echo the text back.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}},{"name":"slow","description":"Sleep for N seconds.","inputSchema":{"type":"object"}}]}}}
+```
+
+2. pipishrimp answers (`tools` lists the global tool names, yours included under their namespaced names):
+
+```json
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"coreVersion":"0.0.6","tools":["read_file","list_files","echo-provider__echo","echo-provider__slow"]}}
+```
+
+   A refused `initialize` (invalid tool name or schema, wrong `plugin.name`) answers with an error
+   (`-32602`) and the connection stays uninitialized; a retry is allowed, otherwise exit.
+
+3. From then on, each tool call arrives as a request. `capability` is your plugin name, `tool` is **your own** tool
+   name (without the namespace), `requestId` equals the JSON-RPC `id`:
+
+```json
+{"jsonrpc":"2.0","id":"cap-1","method":"capability.invoke","params":{"capability":"echo-provider","tool":"echo","arguments":{"text":"hi"},"sessionId":"s1","turnId":"t1","requestId":"cap-1"}}
+```
+
+   You answer with the same `id`. `content` is the tool result text (cut at 64 KiB and shown to the model as
+   untrusted data); `isError: true` makes it an error result. A JSON-RPC `error` answer also becomes an error result.
+   Several calls can be in flight at once; answer them in any order (use threads or an event loop).
+
+```json
+{"jsonrpc":"2.0","id":"cap-1","result":{"content":"hello from the manifest: hi","isError":false}}
+{"jsonrpc":"2.0","id":"cap-2","error":{"code":-32601,"message":"unknown tool"}}
+```
+
+4. When the turn is cancelled (or the manifest's `timeout_secs` passes) you receive a notification and should stop
+   working; any later answer for that `id` is ignored:
+
+```json
+{"jsonrpc":"2.0","method":"capability.cancel","params":{"requestId":"cap-1","sessionId":"s1","turnId":"t1"}}
+```
+
+5. If the plugin has `may_create_sessions`, you can also send ordinary core requests (the connection is limited to
+   the Plugin role described above) and you receive `event` notifications for your own sessions only:
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"session.create","params":{"title":"my plugin"}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"..."}}
+{"jsonrpc":"2.0","id":3,"method":"turn.send","params":{"sessionId":"...","text":"summarise the repo","permissionMode":"allow-all"}}
+{"jsonrpc":"2.0","method":"event","params":{"sessionId":"...","seq":3,"type":"text_delta","content":"..."}}
+{"jsonrpc":"2.0","method":"event","params":{"sessionId":"...","seq":9,"type":"turn_complete","tokenUsage":null}}
+```
+
+   `permissionMode` above is lowered to the manifest's `max_permission_mode`; `permission_request` events of your
+   sessions go to the user (you see them, but `permission.respond` is refused). The fixture's `ask_model` tool is
+   this flow end to end: create a session, send a turn, wait for `turn_complete`, return the text.
+
+6. When pipishrimp exits it closes your stdin: exit promptly (the whole process group is killed shortly after).
+
+Try the template:
+
+```
+pipishrimp plugin install ./echo-provider    # lists the provider, says it starts a background process
+pipishrimp plugin info echo-provider
+pipishrimp run "use the echo tool to say hi"
+```
+
+`pipishrimp plugin info <name>` shows each provider, its state (not started / running / failed), the log path,
+whether it can start sessions (and the ceiling), the namespace and the timeout; `pipishrimp doctor` checks that each
+command resolves for this platform (packaged file present and executable, or found on `PATH`). Neither starts a
+process. `plugin list` counts providers in the PROVIDES column.
 
 ## Publishing a plugin to a registry
 

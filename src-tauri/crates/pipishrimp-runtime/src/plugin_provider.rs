@@ -224,17 +224,21 @@ impl ProviderCtx {
     }
 }
 
+/// What every provider controller shares with the host (and nothing more: the controllers
+/// must not hold the host itself, or it could never be dropped).
+struct HostLinks {
+    notices: Arc<Mutex<Vec<String>>>,
+    runtime: Arc<RwLock<Option<WeakRuntime>>>,
+    cancel: CancellationToken,
+    backoff: Duration,
+}
+
 fn build_ctx(
     entry: ToolProviderEntry,
     workdir: &str,
     paths: Option<&Paths>,
     sup_opts: &SupervisorOptions,
-    shared: (
-        &Arc<Mutex<Vec<String>>>,
-        &Arc<RwLock<Option<WeakRuntime>>>,
-        &CancellationToken,
-        Duration,
-    ),
+    links: &HostLinks,
 ) -> Arc<ProviderCtx> {
     let plugin_dir = entry.root.to_string_lossy().into_owned();
     let sup = entry
@@ -271,16 +275,15 @@ fn build_ctx(
             Supervisor::new_with_kind(spec, opts, "tool provider")
         })
         .map_err(|e| format!("{e:#}"));
-    let (notices, runtime, cancel, backoff) = shared;
     let ctx = Arc::new(ProviderCtx {
         entry,
         sup,
         phase: watch::channel(Phase::Starting).0,
         notified: AtomicBool::new(false),
-        notices: notices.clone(),
-        runtime: runtime.clone(),
-        cancel: cancel.clone(),
-        backoff,
+        notices: links.notices.clone(),
+        runtime: links.runtime.clone(),
+        cancel: links.cancel.clone(),
+        backoff: links.backoff,
     });
     if let Err(e) = &ctx.sup {
         ctx.down(format!("tool provider '{}' cannot start: {e}", ctx.label()));
@@ -594,7 +597,12 @@ impl Shared {
                     &workdir,
                     paths.as_ref(),
                     &self.sup_opts,
-                    (&self.notices, &self.runtime, &self.cancel, self.backoff),
+                    &HostLinks {
+                        notices: self.notices.clone(),
+                        runtime: self.runtime.clone(),
+                        cancel: self.cancel.clone(),
+                        backoff: self.backoff,
+                    },
                 ));
             }
             let mut tasks = Vec::new();
