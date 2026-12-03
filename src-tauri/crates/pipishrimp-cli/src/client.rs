@@ -1,0 +1,309 @@
+//! NDJSON JSON-RPC client for the pipishrimp core protocol.
+
+use std::any::Any;
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use pipishrimp_protocol::{
+    method, ClientKind, EventEnvelope, InitializeParams, InitializeResult, PermissionDecision,
+    PermissionMode, PermissionRespondParams, RequestId, RpcError, SessionCreateParams, SessionRef,
+    TurnCancelParams, TurnSendParams, TurnSendResult, PROTOCOL_VERSION,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, oneshot, Mutex};
+
+pub type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
+pub type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
+
+/// A bidirectional NDJSON byte channel to a core. `guard` keeps any owned
+/// resource (e.g. a child process) alive for as long as the client lives.
+pub struct TransportIo {
+    pub reader: BoxRead,
+    pub writer: BoxWrite,
+    pub guard: Option<Box<dyn Any + Send>>,
+}
+
+pub trait Transport: Send {
+    fn into_io(self: Box<Self>) -> TransportIo;
+}
+
+/// Core running as a child process, speaking NDJSON over its stdio.
+pub struct ChildTransport {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::process::ChildStdout,
+}
+
+impl ChildTransport {
+    pub fn spawn(program: &str, args: &[String]) -> std::io::Result<Self> {
+        let mut child = tokio::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        Ok(Self { child, stdin, stdout })
+    }
+}
+
+impl Transport for ChildTransport {
+    fn into_io(self: Box<Self>) -> TransportIo {
+        let Self { child, stdin, stdout } = *self;
+        TransportIo {
+            reader: Box::new(stdout),
+            writer: Box::new(stdin),
+            guard: Some(Box::new(child)),
+        }
+    }
+}
+
+/// In-memory transport (tests, in-process cores).
+pub struct DuplexTransport {
+    io: tokio::io::DuplexStream,
+}
+
+impl DuplexTransport {
+    /// Returns (client end, server end).
+    pub fn pair() -> (Self, tokio::io::DuplexStream) {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        (Self { io: a }, b)
+    }
+    pub fn from_stream(io: tokio::io::DuplexStream) -> Self {
+        Self { io }
+    }
+}
+
+impl Transport for DuplexTransport {
+    fn into_io(self: Box<Self>) -> TransportIo {
+        let (r, w) = tokio::io::split(self.io);
+        TransportIo { reader: Box::new(r), writer: Box::new(w), guard: None }
+    }
+}
+
+#[derive(Debug)]
+pub enum ClientError {
+    /// The core closed the connection.
+    Closed,
+    Rpc(RpcError),
+    Io(std::io::Error),
+    Json(serde_json::Error),
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Closed => write!(f, "connection to core closed"),
+            Self::Rpc(e) => write!(f, "rpc error {}: {}", e.code, e.message),
+            Self::Io(e) => write!(f, "io error: {e}"),
+            Self::Json(e) => write!(f, "invalid json: {e}"),
+        }
+    }
+}
+impl std::error::Error for ClientError {}
+impl From<std::io::Error> for ClientError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+impl From<serde_json::Error> for ClientError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::Json(e)
+    }
+}
+
+type Pending = Arc<StdMutex<HashMap<i64, oneshot::Sender<Result<Value, ClientError>>>>>;
+
+/// One entry of `session.list`.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummary {
+    pub session_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+struct Inner {
+    writer: Mutex<BoxWrite>,
+    pending: Pending,
+    next_id: AtomicI64,
+    _guard: StdMutex<Option<Box<dyn Any + Send>>>,
+}
+
+/// Cheaply cloneable JSON-RPC client. Events arrive on the receiver returned
+/// by [`Client::connect`].
+#[derive(Clone)]
+pub struct Client {
+    inner: Arc<Inner>,
+}
+
+pub type EventRx = mpsc::UnboundedReceiver<EventEnvelope>;
+
+impl Client {
+    pub fn connect(transport: Box<dyn Transport>) -> (Client, EventRx) {
+        let io = transport.into_io();
+        let pending: Pending = Arc::new(StdMutex::new(HashMap::new()));
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(read_loop(io.reader, pending.clone(), tx));
+        let inner = Inner {
+            writer: Mutex::new(io.writer),
+            pending,
+            next_id: AtomicI64::new(1),
+            _guard: StdMutex::new(io.guard),
+        };
+        (Client { inner: Arc::new(inner) }, rx)
+    }
+
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value, ClientError> {
+        let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        self.inner.pending.lock().unwrap().insert(id, tx);
+        let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let mut line = serde_json::to_string(&msg)?;
+        line.push('\n');
+        {
+            let mut w = self.inner.writer.lock().await;
+            let res = async {
+                w.write_all(line.as_bytes()).await?;
+                w.flush().await
+            }
+            .await;
+            if let Err(e) = res {
+                self.inner.pending.lock().unwrap().remove(&id);
+                return Err(e.into());
+            }
+        }
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    async fn call_typed<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<T, ClientError> {
+        Ok(serde_json::from_value(self.call(method, params).await?)?)
+    }
+
+    pub async fn initialize(
+        &self,
+        client: ClientKind,
+        capabilities: Vec<String>,
+    ) -> Result<InitializeResult, ClientError> {
+        let p = InitializeParams { protocol_version: PROTOCOL_VERSION, client, capabilities };
+        self.call_typed(method::INITIALIZE, serde_json::to_value(p)?).await
+    }
+
+    pub async fn session_create(
+        &self,
+        params: SessionCreateParams,
+    ) -> Result<SessionRef, ClientError> {
+        self.call_typed(method::SESSION_CREATE, serde_json::to_value(params)?).await
+    }
+
+    pub async fn session_resume(&self, session_id: &str) -> Result<SessionRef, ClientError> {
+        self.call_typed(method::SESSION_RESUME, json!({"sessionId": session_id})).await
+    }
+
+    /// Accepts either a bare array or `{ "sessions": [...] }`.
+    pub async fn session_list(&self) -> Result<Vec<SessionSummary>, ClientError> {
+        let v = self.call(method::SESSION_LIST, json!({})).await?;
+        let arr = match v {
+            Value::Array(_) => v,
+            Value::Object(mut m) => m.remove("sessions").unwrap_or(Value::Array(vec![])),
+            _ => Value::Array(vec![]),
+        };
+        Ok(serde_json::from_value(arr)?)
+    }
+
+    /// `config.set` { key, value }. Cores that do not implement it answer
+    /// method-not-found; callers may ignore that.
+    pub async fn config_set(&self, key: &str, value: Value) -> Result<(), ClientError> {
+        self.call(method::CONFIG_SET, json!({"key": key, "value": value})).await.map(|_| ())
+    }
+
+    pub async fn turn_send(&self, params: TurnSendParams) -> Result<TurnSendResult, ClientError> {
+        self.call_typed(method::TURN_SEND, serde_json::to_value(params)?).await
+    }
+
+    pub async fn turn_cancel(
+        &self,
+        session_id: &str,
+        turn_id: Option<String>,
+    ) -> Result<(), ClientError> {
+        let p = TurnCancelParams { session_id: session_id.to_string(), turn_id };
+        self.call(method::TURN_CANCEL, serde_json::to_value(p)?).await.map(|_| ())
+    }
+
+    pub async fn permission_respond(
+        &self,
+        request_id: &str,
+        decision: PermissionDecision,
+    ) -> Result<(), ClientError> {
+        let p = PermissionRespondParams { request_id: request_id.to_string(), decision };
+        self.call(method::PERMISSION_RESPOND, serde_json::to_value(p)?).await.map(|_| ())
+    }
+}
+
+/// Convenience for building turn params.
+pub fn turn_params(
+    session_id: &str,
+    text: &str,
+    permission_mode: Option<PermissionMode>,
+    accept: Vec<String>,
+) -> TurnSendParams {
+    TurnSendParams {
+        session_id: session_id.to_string(),
+        text: text.to_string(),
+        model: None,
+        execution_mode: None,
+        permission_mode,
+        accept_commands: accept,
+    }
+}
+
+async fn read_loop(reader: BoxRead, pending: Pending, events: mpsc::UnboundedSender<EventEnvelope>) {
+    let mut lines = BufReader::new(reader).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        if v.get("method").and_then(Value::as_str) == Some(method::EVENT) {
+            if let Some(p) = v.get("params") {
+                if let Ok(env) = serde_json::from_value::<EventEnvelope>(p.clone()) {
+                    let _ = events.send(env);
+                }
+            }
+            continue;
+        }
+        let Some(id) = v.get("id").and_then(|i| serde_json::from_value::<RequestId>(i.clone()).ok())
+        else {
+            continue;
+        };
+        let RequestId::Num(id) = id else { continue };
+        let tx = pending.lock().unwrap().remove(&id);
+        if let Some(tx) = tx {
+            let res = match v.get("error") {
+                Some(e) if !e.is_null() => match serde_json::from_value::<RpcError>(e.clone()) {
+                    Ok(e) => Err(ClientError::Rpc(e)),
+                    Err(e) => Err(e.into()),
+                },
+                _ => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
+            };
+            let _ = tx.send(res);
+        }
+    }
+    // EOF: fail everything still waiting; dropping `events` closes the stream.
+    let drained: Vec<_> = pending.lock().unwrap().drain().collect();
+    for (_, tx) in drained {
+        let _ = tx.send(Err(ClientError::Closed));
+    }
+}
