@@ -1,7 +1,8 @@
 /**
  * Feature flag + app wiring for routing desktop chat turns through the CLI core.
  *
- * Flag `useCliCore` (default OFF). Resolution order:
+ * Flag `useCliCore` (default ON inside the Tauri desktop app, OFF elsewhere
+ * e.g. jest / plain browser where no sidecar exists). Resolution order:
  *   1. env `VITE_USE_CLI_CORE` / `PIPISHRIMP_USE_CLI_CORE` ('1'|'true' on, '0'|'false' off) when `process.env` exists
  *   2. localStorage key `pipishrimp.useCliCore` ('1'/'0') - runtime override for the Tauri webview
  *   3. settings store `agentSettings.useCliCore`
@@ -47,7 +48,17 @@ export function shouldUseCliCore(): boolean {
   } catch {
     // storage unavailable
   }
-  return useSettingsStore.getState().agentSettings?.useCliCore === true;
+  const fromSettings = useSettingsStore.getState().agentSettings?.useCliCore;
+  if (typeof fromSettings === 'boolean') return fromSettings;
+  return isTauriRuntime();
+}
+
+/** The desktop app is CLI-driven by default; only the Tauri webview has the sidecar bridge. */
+function isTauriRuntime(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ !== 'undefined'
+  );
 }
 
 let sharedClient: CoreClient | null = null;
