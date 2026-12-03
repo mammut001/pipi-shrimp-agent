@@ -12,6 +12,9 @@ anyhow = "1.0"
 semver = "1"
 sha2 = "0.10"
 dirs = "5.0"
+serde_json = "1"
+minisign-verify = "0.3"
 
 [dev-dependencies]
 tempfile = "3"
+minisign = "0.10"
