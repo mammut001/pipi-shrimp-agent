@@ -1,0 +1,291 @@
+//! TUI event loop (the only impure part): terminal, core connection, tasks.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use pipishrimp_protocol::{ClientKind, PermissionMode, SessionCreateParams};
+use ratatui::crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, Event as TermEvent, KeyEventKind,
+};
+use ratatui::crossterm::execute;
+use tokio::sync::mpsc;
+
+use super::render;
+use super::state::{Action, ChatState, Command};
+use crate::client::{turn_params, Client, EventRx};
+use crate::launcher::CoreLauncher;
+use crate::onboarding::resolve::{resolve, Overrides, ResolveError};
+use crate::onboarding::secrets::SecretStore;
+use crate::onboarding::state::{Action as OAction, OnboardState};
+use crate::onboarding::{self, config, validate};
+use crate::session;
+
+enum Mode {
+    Chat,
+    Onboard(Box<OnboardState>),
+}
+
+enum Internal {
+    Validation(Result<(), String>),
+}
+
+pub async fn run_tui(launcher: &dyn CoreLauncher, store: Arc<dyn SecretStore>) -> anyhow::Result<()> {
+    run(launcher, store, false).await
+}
+
+/// `pipishrimp login` / `config`: onboarding only, then exit.
+pub async fn run_login(store: Arc<dyn SecretStore>) -> anyhow::Result<()> {
+    struct NoCore;
+    impl CoreLauncher for NoCore {
+        fn launch(&self) -> anyhow::Result<Box<dyn crate::client::Transport>> {
+            anyhow::bail!("login does not start a core")
+        }
+    }
+    run(&NoCore, store, true).await
+}
+
+async fn next_event(rx: &mut Option<EventRx>) -> Option<pipishrimp_protocol::EventEnvelope> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn try_resolve(store: &dyn SecretStore) -> Result<crate::onboarding::resolve::Resolved, ResolveError> {
+    let cfg = config::load().ok().flatten();
+    resolve(&Overrides::default(), cfg.as_ref(), &|k| std::env::var(k).ok(), store)
+}
+
+async fn run(launcher: &dyn CoreLauncher, store: Arc<dyn SecretStore>, login_only: bool) -> anyhow::Result<()> {
+    let mut chat = ChatState::default();
+    let mut client: Option<Client> = None;
+    let mut events: Option<EventRx> = None;
+    let mut mode = Mode::Chat;
+
+    let first = try_resolve(store.as_ref());
+    match &first {
+        _ if login_only => mode = Mode::Onboard(Box::new(OnboardState::from_process_env())),
+        Err(ResolveError::NotConfigured(_)) => mode = Mode::Onboard(Box::new(OnboardState::from_process_env())),
+        Err(e) => chat.notice(format!("provider config problem: {e} (use /provider)")),
+        Ok(_) => {}
+    }
+    if let (Mode::Chat, Ok(r)) = (&mode, &first) {
+        connect(launcher, &mut chat, &mut client, &mut events, Some(r)).await;
+    }
+
+    let (key_tx, mut key_rx) = mpsc::unbounded_channel::<TermEvent>();
+    std::thread::spawn(move || loop {
+        use ratatui::crossterm::event;
+        if key_tx.is_closed() {
+            break;
+        }
+        if event::poll(Duration::from_millis(100)).unwrap_or(false) {
+            match event::read() {
+                Ok(e) => {
+                    if key_tx.send(e).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let (int_tx, mut int_rx) = mpsc::unbounded_channel::<Internal>();
+
+    let mut terminal = ratatui::init();
+    let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+    let result = async {
+        loop {
+            terminal.draw(|f| match &mode {
+                Mode::Chat => render::draw(f, &chat),
+                Mode::Onboard(o) => onboarding::render::draw(f, o),
+            })?;
+            tokio::select! {
+                Some(te) = key_rx.recv() => {
+                    match (&mut mode, te) {
+                        (Mode::Onboard(o), TermEvent::Key(k)) if k.kind != KeyEventKind::Release => {
+                            match o.on_key(k) {
+                                OAction::None => {}
+                                OAction::Cancel => {
+                                    if login_only { break; }
+                                    mode = Mode::Chat;
+                                }
+                                OAction::StartValidation => {
+                                    if let Some(out) = o.outcome() {
+                                        let tx = int_tx.clone();
+                                        tokio::spawn(async move {
+                                            let r = validate::validate_key(
+                                                out.provider.style, &out.config.base_url.clone()
+                                                    .unwrap_or_else(|| out.provider.base_url.to_string()),
+                                                &out.api_key).await;
+                                            let _ = tx.send(Internal::Validation(r));
+                                        });
+                                    }
+                                }
+                                OAction::Save => {
+                                    if let Some(out) = o.outcome() {
+                                        let r = onboarding::persist(&out, store.as_ref())
+                                            .map_err(|e| e.to_string());
+                                        o.saved_note = Some(format!(
+                                            "{} / {}", out.provider.name,
+                                            out.config.model.clone().unwrap_or_default()));
+                                        o.set_saved(r);
+                                    }
+                                }
+                                OAction::Finished => {
+                                    if login_only { break; }
+                                    mode = Mode::Chat;
+                                    match try_resolve(store.as_ref()) {
+                                        Ok(r) => {
+                                            connect(launcher, &mut chat, &mut client, &mut events, Some(&r)).await;
+                                        }
+                                        Err(e) => chat.notice(format!("{e}")),
+                                    }
+                                }
+                            }
+                        }
+                        (Mode::Onboard(o), TermEvent::Paste(t)) => o.on_paste(&t),
+                        (Mode::Chat, TermEvent::Paste(t)) => chat.on_paste(&t),
+                        (Mode::Chat, TermEvent::Key(k)) if k.kind != KeyEventKind::Release => {
+                            let action = chat.on_key(k);
+                            if handle_action(action, &mut chat, &mut client, &mut events, &mut mode, launcher, store.as_ref()).await {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Some(i) = int_rx.recv() => {
+                    if let (Internal::Validation(r), Mode::Onboard(o)) = (i, &mut mode) {
+                        o.set_validation(r);
+                    }
+                }
+                ev = next_event(&mut events) => {
+                    match ev {
+                        Some(env) => chat.apply_event(env),
+                        None => {
+                            events = None;
+                            client = None;
+                            chat.busy = false;
+                            chat.notice("core connection closed");
+                        }
+                    }
+                }
+                else => break,
+            }
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+    ratatui::restore();
+    result
+}
+
+async fn connect(
+    launcher: &dyn CoreLauncher,
+    chat: &mut ChatState,
+    client: &mut Option<Client>,
+    events: &mut Option<EventRx>,
+    resolved: Option<&crate::onboarding::resolve::Resolved>,
+) {
+    let res: anyhow::Result<()> = async {
+        if client.is_none() {
+            let (c, e) = Client::connect(launcher.launch()?);
+            *client = Some(c);
+            *events = Some(e);
+        }
+        let c = client.as_ref().unwrap();
+        let sid = session::start(c, ClientKind::Tui, vec!["permission.prompt".into()], resolved).await?;
+        chat.model = resolved.map(|r| r.model.clone());
+        chat.reset_session(sid);
+        Ok(())
+    }
+    .await;
+    if let Err(e) = res {
+        *client = None;
+        *events = None;
+        chat.blocks.push(super::state::Block::Error(format!("could not start core: {e}")));
+    }
+}
+
+/// Returns true to quit.
+async fn handle_action(
+    action: Action,
+    chat: &mut ChatState,
+    client: &mut Option<Client>,
+    events: &mut Option<EventRx>,
+    mode: &mut Mode,
+    launcher: &dyn CoreLauncher,
+    store: &dyn SecretStore,
+) -> bool {
+    let _ = (events, launcher);
+    match action {
+        Action::None => {}
+        Action::Quit | Action::Command(Command::Quit) => return true,
+        Action::Cancel => {
+            if let (Some(c), Some(sid)) = (client.clone(), chat.session_id.clone()) {
+                let tid = chat.turn_id.clone();
+                tokio::spawn(async move {
+                    let _ = c.turn_cancel(&sid, tid).await;
+                });
+            }
+        }
+        Action::Permission(id, d) => {
+            if let Some(c) = client.clone() {
+                tokio::spawn(async move {
+                    let _ = c.permission_respond(&id, d).await;
+                });
+            }
+        }
+        Action::Submit(text) => match (client.as_ref(), chat.session_id.clone()) {
+            (Some(c), Some(sid)) => {
+                chat.begin_turn(&text);
+                if let Err(e) = c.turn_send(turn_params(&sid, &text, Some(PermissionMode::Ask), vec![])).await {
+                    chat.busy = false;
+                    chat.blocks.push(super::state::Block::Error(e.to_string()));
+                }
+            }
+            _ => chat.notice("not connected to a core"),
+        },
+        Action::Command(cmd) => match cmd {
+            Command::Provider => *mode = Mode::Onboard(Box::new(OnboardState::from_process_env())),
+            Command::Unknown(t) => chat.notice(format!("unknown command: {t}")),
+            Command::Quit => return true,
+            other => {
+                let Some(c) = client.clone() else {
+                    chat.notice("not connected to a core");
+                    return false;
+                };
+                match other {
+                    Command::Sessions => match c.session_list().await {
+                        Ok(list) if list.is_empty() => chat.notice("no sessions"),
+                        Ok(list) => {
+                            for s in list {
+                                chat.notice(format!("{}  {}", s.session_id, s.title.unwrap_or_default()));
+                            }
+                        }
+                        Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
+                    },
+                    Command::Resume(id) => match c.session_resume(&id).await {
+                        Ok(r) => {
+                            chat.reset_session(r.session_id.clone());
+                            chat.notice(format!("resumed {}", r.session_id));
+                        }
+                        Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
+                    },
+                    Command::New => {
+                        let params = SessionCreateParams { model: chat.model.clone(), ..Default::default() };
+                        match c.session_create(params).await {
+                            Ok(r) => chat.reset_session(r.session_id),
+                            Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        },
+    }
+    let _ = store;
+    false
+}
