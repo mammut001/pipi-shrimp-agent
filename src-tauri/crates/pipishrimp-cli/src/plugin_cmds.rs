@@ -104,6 +104,7 @@ pub fn install_cmd(
         cli_version: CLI_VERSION.into(),
         reserved_commands: reserved_commands(),
         consent,
+        extra: Default::default(),
     };
     match install(paths, src, opts, out) {
         Ok(Some(r)) => {

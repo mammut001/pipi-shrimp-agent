@@ -43,6 +43,7 @@ fn add_plugin(p: &Paths, root: &Path, name: &str, skills: &[(&str, &str, &str)])
         cli_version: "0.0.6".into(),
         reserved_commands: vec![],
         consent: Consent::Yes,
+        extra: Default::default(),
     };
     install(p, &d, o, &mut out).unwrap().unwrap();
 }

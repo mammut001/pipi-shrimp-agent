@@ -40,6 +40,17 @@ impl Paths {
     pub fn plugins_dir(&self) -> PathBuf {
         self.data_dir.join("plugins")
     }
+    /// `<data dir>/plugins/.cache` (registry index cache; never a valid plugin name).
+    pub fn cache_dir(&self) -> PathBuf {
+        self.plugins_dir().join(".cache")
+    }
+    pub fn index_cache_file(&self) -> PathBuf {
+        self.cache_dir().join("index.json")
+    }
+    /// Scratch space for downloads/extraction, on the same filesystem as the plugins.
+    pub fn tmp_dir(&self) -> PathBuf {
+        self.plugins_dir().join(".tmp")
+    }
     pub fn plugin_dir(&self, name: &str) -> PathBuf {
         self.plugins_dir().join(name)
     }
@@ -59,6 +70,21 @@ pub struct PluginState {
 pub struct StateFile {
     #[serde(default)]
     pub plugins: BTreeMap<String, PluginState>,
+    /// `[suggestions] dismissed = [...]`: plugins the user said no to when offered.
+    #[serde(default, skip_serializing_if = "SuggestionsState::is_empty")]
+    pub suggestions: SuggestionsState,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SuggestionsState {
+    #[serde(default)]
+    pub dismissed: Vec<String>,
+}
+
+impl SuggestionsState {
+    pub fn is_empty(&self) -> bool {
+        self.dismissed.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -70,6 +96,9 @@ pub struct LockEntry {
     /// Dev install via `--link`: the checksum is recorded but not enforced.
     #[serde(default)]
     pub linked: bool,
+    /// sha256 of the downloaded `.tar.gz` (registry installs only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -182,6 +211,7 @@ mod tests {
                 sha256: "ab".into(),
                 source: "/x".into(),
                 linked: false,
+                archive_sha256: None,
             }],
         };
         save_lock(&p, &l).unwrap();

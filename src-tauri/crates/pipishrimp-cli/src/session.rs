@@ -181,6 +181,7 @@ mod tests {
             cli_version: "0.0.6".into(),
             reserved_commands: vec![],
             consent: Consent::Yes,
+            extra: Default::default(),
         };
         install(&paths, &fixture, o, &mut Vec::new())
             .unwrap()

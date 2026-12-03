@@ -771,6 +771,7 @@ mod tests {
                 cli_version: crate::plugin_cmds::CLI_VERSION.into(),
                 reserved_commands: vec![],
                 consent: Consent::Yes,
+                extra: Default::default(),
             };
             install(&paths, &d, o, &mut Vec::new()).unwrap().unwrap();
         };

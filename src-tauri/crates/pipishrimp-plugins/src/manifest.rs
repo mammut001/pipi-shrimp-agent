@@ -1,7 +1,7 @@
 //! `plugin.toml`: strict parsing and validation.
 
 use anyhow::{anyhow, bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -50,7 +50,7 @@ pub struct CommandDecl {
 }
 
 /// Declared, shown at install time, not enforced in v1.
-#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Permissions {
     #[serde(default)]
@@ -218,25 +218,11 @@ impl Manifest {
 
     /// Check `[compat]` against the running CLI version and core protocol.
     pub fn check_compat(&self, cli_version: &str) -> Result<()> {
-        if let Some(p) = self.compat.protocol {
-            if p != PROTOCOL_VERSION {
-                bail!(
-                    "needs core protocol {p}, this pipishrimp speaks protocol {PROTOCOL_VERSION}"
-                );
-            }
-        }
-        if let Some(range) = &self.compat.pipishrimp {
-            let req = semver::VersionReq::parse(range)
-                .map_err(|e| anyhow!("invalid [compat] pipishrimp range '{range}': {e}"))?;
-            let v = semver::Version::parse(cli_version)
-                .map_err(|e| anyhow!("cannot parse running version '{cli_version}': {e}"))?;
-            // A pre-release build of a matching version (0.3.0-rc.1 vs >=0.3) still counts.
-            let release = semver::Version::new(v.major, v.minor, v.patch);
-            if !req.matches(&v) && !req.matches(&release) {
-                bail!("needs pipishrimp {range}, this is {cli_version}");
-            }
-        }
-        Ok(())
+        check_compat_parts(
+            self.compat.pipishrimp.as_deref(),
+            self.compat.protocol,
+            cli_version,
+        )
     }
 
     /// Verify that every declared file exists inside `root` with sane type and size.
@@ -292,6 +278,32 @@ fn check_prompt_file(path: &Path, shown: &str) -> Result<()> {
             "{shown} is larger than {} KiB",
             MAX_PROMPT_FILE_BYTES / 1024
         );
+    }
+    Ok(())
+}
+
+/// Compatibility of a `(pipishrimp range, protocol)` pair with the running CLI. Shared by
+/// manifests and registry index entries.
+pub fn check_compat_parts(
+    range: Option<&str>,
+    protocol: Option<u32>,
+    cli_version: &str,
+) -> Result<()> {
+    if let Some(p) = protocol {
+        if p != PROTOCOL_VERSION {
+            bail!("needs core protocol {p}, this pipishrimp speaks protocol {PROTOCOL_VERSION}");
+        }
+    }
+    if let Some(range) = range {
+        let req = semver::VersionReq::parse(range)
+            .map_err(|e| anyhow!("invalid [compat] pipishrimp range '{range}': {e}"))?;
+        let v = semver::Version::parse(cli_version)
+            .map_err(|e| anyhow!("cannot parse running version '{cli_version}': {e}"))?;
+        // A pre-release build of a matching version (0.3.0-rc.1 vs >=0.3) still counts.
+        let release = semver::Version::new(v.major, v.minor, v.patch);
+        if !req.matches(&v) && !req.matches(&release) {
+            bail!("needs pipishrimp {range}, this is {cli_version}");
+        }
     }
     Ok(())
 }
