@@ -21,6 +21,7 @@ import type {
 } from './types';
 import * as repo from './repository';
 import { recordTranscript } from './transcript';
+import { cancelMemberRun } from './memberRuns';
 import { initTeamMemory, initAgentMemory, getSwarmBaseDir } from './memory/index';
 
 // =============================================================================
@@ -161,6 +162,9 @@ export function disbandTeam(teamId: string): boolean {
       });
     }
   }
+
+  // Cancel any core-routed member runs still streaming for this team.
+  for (const agent of teamAgents) cancelMemberRun(agent.id);
 
   // AUDIT-FIX [fix-4#1] — Stop the inbox poller for every agent that was
   // registered when the team was active. Without this the 2-second polling
