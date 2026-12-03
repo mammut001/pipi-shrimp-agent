@@ -7,6 +7,7 @@
 //! * [`server`]: NDJSON JSON-RPC protocol server over any async reader/writer.
 //! * [`mock`]: scripted implementations for tests and dry runs.
 
+pub mod capability;
 pub mod completion;
 pub mod config;
 pub mod mock;
@@ -16,6 +17,9 @@ pub mod runtime;
 pub mod server;
 pub mod traits;
 
+pub use capability::{
+    browser_specs, capability_for_tool, CapabilityError, ClientCapabilityToolExecutor, ClientLink,
+};
 pub use config::{
     redact_value, ConfigStore, InMemoryConfigStore, ProviderConfigListener, ServeOptions,
 };

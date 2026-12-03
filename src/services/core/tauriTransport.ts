@@ -1,9 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import type { CoreExitInfo, CoreWireEvent } from './protocol';
+import type { CoreExitInfo, CoreRequest, CoreWireEvent, RpcErrorBody } from './protocol';
 import { toRpcError, type CoreTransport } from './Transport';
 
-/** Tauri bridge: commands core_start/core_request/core_stop, events core-event/core-exit. */
+/** Tauri bridge: commands core_start/core_request/core_stop, events core-event/core-exit/core-request (answered via core_respond). */
 export class TauriCoreTransport implements CoreTransport {
   async start(): Promise<void> {
     await invoke('core_start');
@@ -27,6 +27,21 @@ export class TauriCoreTransport implements CoreTransport {
 
   onExit(cb: (info: CoreExitInfo) => void): () => void {
     return this.subscribe<CoreExitInfo>('core-exit', cb);
+  }
+
+  onRequest(cb: (req: CoreRequest) => void): () => void {
+    return this.subscribe<CoreRequest>('core-request', cb);
+  }
+
+  async respond(
+    id: string | number,
+    outcome: { result: unknown } | { error: RpcErrorBody },
+  ): Promise<void> {
+    await invoke('core_respond', {
+      id,
+      result: 'result' in outcome ? outcome.result : null,
+      error: 'error' in outcome ? outcome.error : null,
+    });
   }
 
   private subscribe<T>(name: string, cb: (payload: T) => void): () => void {

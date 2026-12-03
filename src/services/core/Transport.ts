@@ -1,4 +1,4 @@
-import type { CoreExitInfo, CoreWireEvent, RpcErrorBody } from './protocol';
+import type { CoreExitInfo, CoreRequest, CoreWireEvent, RpcErrorBody } from './protocol';
 
 /**
  * Pure transport to the CLI core. The Tauri implementation lives in
@@ -11,6 +11,10 @@ export interface CoreTransport {
   stop(): Promise<void>;
   onEvent(cb: (event: CoreWireEvent) => void): () => void;
   onExit(cb: (info: CoreExitInfo) => void): () => void;
+  /** Requests/notifications FROM the core (capability.invoke / capability.cancel). Optional. */
+  onRequest?(cb: (req: CoreRequest) => void): () => void;
+  /** Answer a core request received via onRequest (exactly one of result / error). */
+  respond?(id: string | number, outcome: { result: unknown } | { error: RpcErrorBody }): Promise<void>;
 }
 
 export class CoreRpcError extends Error {

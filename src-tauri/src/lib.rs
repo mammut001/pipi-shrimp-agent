@@ -401,6 +401,7 @@ pub fn run() {
             // pipishrimp core sidecar
             commands::core::core_start,
             commands::core::core_request,
+            commands::core::core_respond,
             commands::core::core_stop,
             // Startup health
             get_startup_health,

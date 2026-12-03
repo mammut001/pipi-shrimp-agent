@@ -33,6 +33,7 @@ JSON-RPC 2.0, one JSON object per line (NDJSON), over stdio or a local socket.
 | -32603 | INTERNAL_ERROR | store / config backend failure |
 | -32001 | SESSION_BUSY | the session already has a running turn |
 | -32002 | PERMISSION_DENIED | reserved |
+| -32003 | CAPABILITY_UNAVAILABLE | client -> core error response to `capability.invoke` (section 5) |
 
 Error response: `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"..."}}`.
 
@@ -209,8 +210,62 @@ Follow up with `events.replay` using the last `seq` you processed.
 A refused call is fed back to the model as an error tool result
 (`Permission denied: ...`), so the model can adapt.
 
-## 5. Host-side extension points (Rust)
+## 5. Client capabilities (core -> client requests)
 
+Additive, no protocol version bump: a client that advertises nothing never sees
+these messages. A client lists what it can do in `initialize.capabilities`; the
+only capability that carries tools today is `browser`.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"client":"desktop","capabilities":["permission.prompt","browser"]}}
+```
+
+When `browser` is advertised the core adds the ten `browser_*` tools
+(`browser_navigate`, `browser_get_page`, `browser_click`, `browser_type`,
+`browser_scroll`, `browser_get_text`, `browser_screenshot`,
+`browser_extract_content`, `browser_press_key`, `browser_wait`) to its tool list
+(and to `initialize.result.tools`). Without it they are not advertised and a
+call to one is an error tool result. Metadata (mirrors the desktop policy):
+`get_page` / `get_text` / `screenshot` / `extract_content` are `readOnly`, risk
+`medium`; `scroll` / `wait` are `medium`; `navigate` / `click` / `type` /
+`press_key` are `high`. Nothing is `low`, so even reads go through the normal
+permission gate (section 4): `ask` prompts, `allow-read-only` allows only the
+read-only ones, `deny` refuses all.
+
+The core then runs an allowed call by sending the client a JSON-RPC **request**
+(the client answers with a response carrying the same `id`):
+
+```json
+{"jsonrpc":"2.0","id":"cap-1","method":"capability.invoke","params":{"capability":"browser","tool":"browser_navigate","arguments":{"url":"https://example.com"},"sessionId":"s1","turnId":"t1","requestId":"cap-1"}}
+{"jsonrpc":"2.0","id":"cap-1","result":{"content":"navigated","isError":false}}
+{"jsonrpc":"2.0","id":"cap-1","error":{"code":-32003,"message":"browser not connected"}}
+```
+
+`result.content` / `isError` become the tool result; a JSON-RPC `error` is
+turned into an error tool result containing its message. `-32003`
+(`CAPABILITY_UNAVAILABLE`) means "this client cannot do that". `requestId`
+equals the JSON-RPC `id` (string, `cap-N`).
+
+The call never hangs. The core abandons it, sends the notification below, and
+ignores any late response, when: the turn is cancelled, the 120 s timeout
+elapses, or the tool future is dropped. If the connection closes mid-call the
+call fails with `the client disconnected during the call`.
+
+```json
+{"jsonrpc":"2.0","method":"capability.cancel","params":{"requestId":"cap-1","sessionId":"s1","turnId":"t1"}}
+```
+
+Wire note for clients: core -> client lines now include requests (`id` +
+`method`), so a client must distinguish them from responses (`id`, no
+`method`). The Tauri bridge forwards them as the `core-request` event
+(`{id?, method, params}`) and accepts answers through the `core_respond(id,
+result?, error?)` command.
+
+## 6. Host-side extension points (Rust)
+
+* `ClientCapabilityToolExecutor` (section 5) wraps the engine `ToolExecutor`;
+  the server hands it the client connection via `ToolExecutor::attach_client`.
+  `pipishrimp-runtime` wires it by default.
 * `ConfigStore` (`get`/`set` on raw JSON) - pluggable; `InMemoryConfigStore`
   included. Pass via `ServeOptions::with_config`.
 * `ProviderConfigListener` (`provider_changed(&ProviderConfig)`, also

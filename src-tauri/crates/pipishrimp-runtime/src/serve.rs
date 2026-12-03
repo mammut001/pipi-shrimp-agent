@@ -8,7 +8,7 @@
 
 use crate::provider::{new_shared, ProviderConfig, SharedProvider};
 use crate::{EngineLlmClient, EngineToolExecutor, SqliteSessionStore};
-use pipishrimp_core::{serve, InteractiveGate, RuntimeDeps};
+use pipishrimp_core::{serve, ClientCapabilityToolExecutor, InteractiveGate, RuntimeDeps};
 use pipishrimp_protocol::{error_code, method};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -22,7 +22,7 @@ pub fn engine_deps(provider: SharedProvider) -> anyhow::Result<(RuntimeDeps, Arc
     let gate = Arc::new(InteractiveGate::new());
     let deps = RuntimeDeps {
         llm: Arc::new(EngineLlmClient::new(provider)),
-        tools: Arc::new(EngineToolExecutor::new()),
+        tools: Arc::new(ClientCapabilityToolExecutor::new(Arc::new(EngineToolExecutor::new()))),
         store: Arc::new(SqliteSessionStore::open()?),
         permissions: gate.clone(),
     };
@@ -151,5 +151,57 @@ mod tests {
         let bad = r#"{"jsonrpc":"2.0","id":6,"method":"config.set","params":{"key":"provider","value":{"id":"x"}}}"#;
         let r = intercept_config_set(bad, &p).unwrap();
         assert_eq!(r["error"]["code"], error_code::INVALID_PARAMS);
+    }
+
+    /// The proxy must carry `capability.invoke` up to the client and the
+    /// client's response back down to the core.
+    #[tokio::test]
+    async fn proxy_relays_capability_invoke_and_response() {
+        use pipishrimp_core::mock::{MemoryStore, MockLlm, MockStep, MockTools};
+        use pipishrimp_core::PolicyGate;
+        let deps = RuntimeDeps {
+            llm: Arc::new(MockLlm::new(vec![
+                MockStep::tool("c1", "browser_get_page", "{}"),
+                MockStep::text("done"),
+            ])),
+            tools: Arc::new(ClientCapabilityToolExecutor::new(Arc::new(MockTools::new()))),
+            store: Arc::new(MemoryStore::new()),
+            permissions: Arc::new(PolicyGate),
+        };
+        let (client_io, server_io) = duplex(1 << 16);
+        let (sr, sw) = tokio::io::split(server_io);
+        tokio::spawn(serve_with_deps(sr, sw, deps, new_shared()));
+        let (cr, mut cw) = tokio::io::split(client_io);
+        let mut lines = BufReader::new(cr).lines();
+        async fn send(w: &mut (impl AsyncWriteExt + Unpin), v: Value) {
+            w.write_all(format!("{v}\n").as_bytes()).await.unwrap();
+        }
+        async fn next(l: &mut tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>) -> Value {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), l.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+        send(&mut cw, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"client":"desktop","capabilities":["browser"]}})).await;
+        let init = next(&mut lines).await;
+        assert!(init["result"]["tools"].as_array().unwrap().iter().any(|t| t == "browser_get_page"));
+        send(&mut cw, json!({"jsonrpc":"2.0","id":2,"method":"session.create","params":{}})).await;
+        let sid = next(&mut lines).await["result"]["sessionId"].as_str().unwrap().to_string();
+        send(&mut cw, json!({"jsonrpc":"2.0","id":3,"method":"turn.send","params":{"sessionId":sid,"text":"go","permissionMode":"allow-all"}})).await;
+        let mut result_content = None;
+        loop {
+            let m = next(&mut lines).await;
+            if m["method"] == "capability.invoke" {
+                assert_eq!(m["params"]["tool"], "browser_get_page");
+                send(&mut cw, json!({"jsonrpc":"2.0","id":m["id"],"result":{"content":"PAGE","isError":false}})).await;
+            } else if m["method"] == "event" && m["params"]["type"] == "tool_result" {
+                result_content = Some(m["params"]["content"].clone());
+            } else if m["method"] == "event" && m["params"]["type"] == "turn_complete" {
+                break;
+            }
+        }
+        assert_eq!(result_content, Some(json!("PAGE")));
     }
 }

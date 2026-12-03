@@ -127,6 +127,8 @@ impl ToolSpec {
 #[derive(Debug, Clone)]
 pub struct ToolContext {
     pub session_id: String,
+    /// Id of the running turn (empty outside a turn).
+    pub turn_id: String,
     pub work_dir: Option<String>,
     /// Cancelled when the turn is cancelled; long-running tools should abort.
     pub cancel: CancellationToken,
@@ -157,6 +159,11 @@ impl ToolOutput {
 pub trait ToolExecutor: Send + Sync {
     fn list_tools(&self) -> Vec<ToolSpec>;
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> anyhow::Result<ToolOutput>;
+
+    /// Called by the protocol server with the current client connection after
+    /// `initialize` (and with `None` when it ends). Executors that route calls
+    /// back to the client (see [`crate::capability`]) keep it; others ignore it.
+    fn attach_client(&self, _link: Option<Arc<crate::capability::ClientLink>>) {}
 }
 
 // ------------------------------------------------------------------- storage

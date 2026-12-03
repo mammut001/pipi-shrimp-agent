@@ -5,6 +5,7 @@
 //! `events.replay` serves reconnecting clients; `events.lagged` tells a slow
 //! client it missed live events. Method reference: docs/design/core-protocol.md.
 
+use crate::capability::ClientLink;
 use crate::completion::CompletionContract;
 use crate::config::{redact_value, ServeOptions};
 use crate::runtime::{RuntimeConfig, RuntimeDeps, RuntimeError, SessionRuntime, TurnOptions};
@@ -122,13 +123,23 @@ where
         }
     });
 
+    let link = ClientLink::new(out_tx.clone());
     let mut lines = BufReader::new(reader).lines();
     let mut initialized = false;
-    while let Some(line) = lines.next_line().await? {
+    let mut read_err = None;
+    loop {
+        let line = match lines.next_line().await {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(e) => {
+                read_err = Some(e);
+                break;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
-        let reply = handle_line(&runtime, &options, &out_tx, &line, &mut initialized).await;
+        let reply = handle_line(&runtime, &options, &out_tx, &link, &line, &mut initialized).await;
         if let Some(r) = reply {
             if out_tx.send(r.to_string()).is_err() {
                 break;
@@ -136,11 +147,15 @@ where
         }
     }
 
+    // Fail in-flight capability calls first so turns unblock with a clear error.
+    link.close();
+    runtime.deps().tools.attach_client(None);
     runtime.cancel_all();
     event_task.abort();
+    drop(link);
     drop(out_tx);
     let _ = writer_task.await;
-    Ok(())
+    read_err.map_or(Ok(()), Err)
 }
 
 fn err_response(id: Option<&RequestId>, code: i32, message: impl Into<String>) -> Value {
@@ -177,6 +192,7 @@ async fn handle_line(
     runtime: &SessionRuntime,
     options: &Arc<ServeOptions>,
     out_tx: &mpsc::UnboundedSender<String>,
+    link: &Arc<ClientLink>,
     line: &str,
     initialized: &mut bool,
 ) -> Option<Value> {
@@ -190,6 +206,15 @@ async fn handle_line(
             ))
         }
     };
+    // Responses to our own core -> client requests (`capability.invoke`):
+    // an id plus result/error and no method.
+    if value.get("method").is_none()
+        && value.get("id").is_some()
+        && (value.get("result").is_some() || value.get("error").is_some())
+    {
+        link.handle_response(&value);
+        return None;
+    }
     // Notifications from the client (no id) get no reply.
     value.get("id")?;
     let req: Request = match serde_json::from_value(value) {
@@ -231,7 +256,7 @@ async fn handle_line(
         });
         return None;
     }
-    match dispatch(runtime, options, &req, initialized).await {
+    match dispatch(runtime, options, link, &req, initialized).await {
         Ok(result) => Some(ok_response(&req.id, result)),
         Err(RpcFail(code, msg)) => Some(err_response(Some(&req.id), code, msg)),
     }
@@ -252,6 +277,7 @@ fn summary(meta: crate::traits::SessionMeta) -> SessionSummary {
 async fn dispatch(
     runtime: &SessionRuntime,
     options: &ServeOptions,
+    link: &Arc<ClientLink>,
     req: &Request,
     initialized: &mut bool,
 ) -> Result<Value, RpcFail> {
@@ -269,6 +295,10 @@ async fn dispatch(
                 ));
             }
             *initialized = true;
+            // Capability negotiation: tools backed by what the client advertised
+            // show up in `list_tools` from now on.
+            link.set_capabilities(ip.capabilities.clone());
+            runtime.deps().tools.attach_client(Some(link.clone()));
             let tools = runtime
                 .deps()
                 .tools

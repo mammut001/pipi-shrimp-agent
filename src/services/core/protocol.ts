@@ -22,6 +22,8 @@ export const ERROR_CODES = {
   INTERNAL_ERROR: -32603,
   SESSION_BUSY: -32001,
   PERMISSION_DENIED: -32002,
+  /** Client -> core error for capability.invoke: capability/tool unavailable. */
+  CAPABILITY_UNAVAILABLE: -32003,
 } as const;
 
 export interface RpcErrorBody {
@@ -227,6 +229,42 @@ export interface EventsLagged {
   skipped?: number;
 }
 export type CoreWireEvent = CoreEvent | EventsLagged;
+
+// ---- Core -> client requests (capabilities) ----
+
+/** Capability names a client may advertise in `initialize.capabilities`. */
+export const CAPABILITY_BROWSER = 'browser';
+
+/** `capability.invoke` params (core -> client request). */
+export interface CapabilityInvokeParams {
+  capability: string;
+  tool: string;
+  arguments: Record<string, unknown>;
+  sessionId: string;
+  turnId: string;
+  /** Same as the JSON-RPC id; also keys `capability.cancel`. */
+  requestId: string;
+}
+export interface CapabilityInvokeResult {
+  content: string;
+  isError: boolean;
+}
+/** `capability.cancel` params (core -> client notification). */
+export interface CapabilityCancelParams {
+  requestId: string;
+  sessionId: string;
+  turnId: string;
+}
+
+/**
+ * A message the core sent TO the client: a request when `id` is present
+ * (answer via the transport's `respond`), otherwise a notification.
+ */
+export interface CoreRequest {
+  id?: string | number;
+  method: string;
+  params?: unknown;
+}
 
 export interface CoreExitInfo {
   code: number | null;

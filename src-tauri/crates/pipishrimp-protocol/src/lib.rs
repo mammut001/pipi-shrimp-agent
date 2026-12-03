@@ -65,6 +65,9 @@ pub mod error_code {
     pub const INTERNAL_ERROR: i32 = -32603;
     pub const SESSION_BUSY: i32 = -32001;
     pub const PERMISSION_DENIED: i32 = -32002;
+    /// Client -> core error response to `capability.invoke`: the client does
+    /// not provide the capability / tool, or it is not usable right now.
+    pub const CAPABILITY_UNAVAILABLE: i32 = -32003;
 }
 
 /// Method names. Each constant documents `params -> result` in a JSON-Schema-ish
@@ -107,6 +110,20 @@ pub mod method {
     pub const EVENTS_LAGGED: &str = "events.lagged";
     /// Notification method used for all core -> client events.
     pub const EVENT: &str = "event";
+    /// **Core -> client request.** `{capability, tool, arguments, sessionId, turnId, requestId}`
+    /// -> `{content: string, isError: bool}` (or a JSON-RPC error). Only sent for a
+    /// capability the client advertised in `initialize`.
+    pub const CAPABILITY_INVOKE: &str = "capability.invoke";
+    /// **Core -> client notification.** `{requestId, sessionId, turnId}`: abandon the
+    /// in-flight `capability.invoke` with that `requestId` (turn cancelled or timed out).
+    /// The client should stop work; any late response is ignored by the core.
+    pub const CAPABILITY_CANCEL: &str = "capability.cancel";
+}
+
+/// Capability names a client may advertise in `initialize.capabilities`.
+pub mod capability {
+    /// The client can drive a browser (`browser_*` tools).
+    pub const BROWSER: &str = "browser";
 }
 
 // ------------------------------------------------------------ request params
@@ -568,6 +585,55 @@ pub struct RunResult {
     pub state: RunState,
     /// Rejection reasons or the error message.
     pub detail: Option<String>,
+}
+
+// ------------------------------------------------------------- capabilities
+
+/// Params of the core -> client request `capability.invoke`.
+///
+/// ```json
+/// {"capability":"browser","tool":"browser_navigate","arguments":{"url":"https://example.com"},
+///  "sessionId":"s1","turnId":"t1","requestId":"cap-1"}
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilityInvokeParams {
+    pub capability: String,
+    pub tool: String,
+    /// Parsed tool arguments (a JSON object).
+    pub arguments: Value,
+    pub session_id: String,
+    pub turn_id: String,
+    /// Same value as the JSON-RPC id; used by `capability.cancel`.
+    pub request_id: String,
+}
+
+/// Result of `capability.invoke`. A tool-level failure is `isError: true`
+/// (fed to the model); a JSON-RPC error response is also turned into an error
+/// tool result by the core.
+///
+/// ```json
+/// {"content":"navigated","isError":false}
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilityInvokeResult {
+    pub content: String,
+    #[serde(default)]
+    pub is_error: bool,
+}
+
+/// Params of the core -> client notification `capability.cancel`.
+///
+/// ```json
+/// {"requestId":"cap-1","sessionId":"s1","turnId":"t1"}
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilityCancelParams {
+    pub request_id: String,
+    pub session_id: String,
+    pub turn_id: String,
 }
 
 #[cfg(test)]

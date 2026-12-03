@@ -416,3 +416,33 @@ fn jsonrpc_envelopes() {
         json!({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"m"}})
     );
 }
+
+#[test]
+fn capability_messages() {
+    pin(
+        CapabilityInvokeParams {
+            capability: capability::BROWSER.into(),
+            tool: "browser_navigate".into(),
+            arguments: json!({"url":"https://example.com"}),
+            session_id: "s1".into(),
+            turn_id: "t1".into(),
+            request_id: "cap-1".into(),
+        },
+        json!({"capability":"browser","tool":"browser_navigate","arguments":{"url":"https://example.com"},
+               "sessionId":"s1","turnId":"t1","requestId":"cap-1"}),
+    );
+    pin(
+        CapabilityInvokeResult { content: "navigated".into(), is_error: false },
+        json!({"content":"navigated","isError":false}),
+    );
+    // `isError` defaults to false when a client omits it.
+    let r: CapabilityInvokeResult = serde_json::from_value(json!({"content":"x"})).unwrap();
+    assert!(!r.is_error);
+    pin(
+        CapabilityCancelParams { request_id: "cap-1".into(), session_id: "s1".into(), turn_id: "t1".into() },
+        json!({"requestId":"cap-1","sessionId":"s1","turnId":"t1"}),
+    );
+    assert_eq!(method::CAPABILITY_INVOKE, "capability.invoke");
+    assert_eq!(method::CAPABILITY_CANCEL, "capability.cancel");
+    assert_eq!(error_code::CAPABILITY_UNAVAILABLE, -32003);
+}

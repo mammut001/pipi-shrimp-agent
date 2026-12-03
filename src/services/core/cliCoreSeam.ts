@@ -16,6 +16,7 @@ import type { EngineEvent } from '../../core/types';
 import { useSettingsStore } from '../../store/settingsStore';
 import { useUIStore } from '../../store/uiStore';
 import { CoreClient } from './CoreClient';
+import { createDesktopCapabilityRegistry } from './capabilities';
 import {
   cancelCoreChatTurn,
   runCoreChatTurn,
@@ -66,7 +67,9 @@ let sharedClient: CoreClient | null = null;
 export async function getSharedCoreClient(): Promise<CoreClient> {
   if (!sharedClient) {
     const { TauriCoreTransport } = await import('./tauriTransport');
-    sharedClient = new CoreClient(new TauriCoreTransport(), { client: 'desktop' });
+    // Offer the browser tools to the core only where they exist (the Tauri webview).
+    const capabilityRegistry = isTauriRuntime() ? createDesktopCapabilityRegistry() : undefined;
+    sharedClient = new CoreClient(new TauriCoreTransport(), { client: 'desktop', capabilityRegistry });
   }
   return sharedClient;
 }
