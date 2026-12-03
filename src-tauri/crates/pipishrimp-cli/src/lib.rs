@@ -2,10 +2,12 @@
 
 pub mod client;
 pub mod cmds;
+pub mod demo;
 pub mod headless;
 pub mod launcher;
 pub mod model_hint;
 pub mod onboarding;
+pub mod orchestrator;
 pub mod session;
 #[cfg(test)]
 pub mod mock;

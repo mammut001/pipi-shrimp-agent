@@ -33,6 +33,8 @@ pub fn config_show(cfg_path: &Path, env: EnvLookup, store: &dyn SecretStore, out
     }
     let Some(cfg) = cfg.filter(|c| c.provider.is_some()) else {
         let _ = writeln!(out, "no provider configured; run `pipishrimp login`");
+        let orch = config::load_from(cfg_path).ok().flatten().and_then(|c| c.orchestrator);
+        crate::orchestrator::write_block(orch.as_ref(), out);
         return 0;
     };
     let id = cfg.provider.clone().unwrap_or_default();
@@ -60,6 +62,79 @@ pub fn config_show(cfg_path: &Path, env: EnvLookup, store: &dyn SecretStore, out
         .and_then(|p| env(p.env_var).filter(|k| !k.is_empty()).map(|_| format!("; ${} is set and takes precedence", p.env_var)))
         .unwrap_or_default();
     let _ = writeln!(out, "api key:     {key}{env_note}");
+    crate::orchestrator::write_block(cfg.orchestrator.as_ref(), out);
+    0
+}
+
+/// `pipishrimp config set orchestrator on|off`. Switching on with the `anthropic` provider and no
+/// default worker model asks the live model list for a cheap one (see `suggest_worker_model`).
+pub async fn config_set_orchestrator(
+    cfg_path: &Path,
+    env: EnvLookup<'_>,
+    store: &dyn SecretStore,
+    on: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let (cfg, perr) = load_cfg(cfg_path);
+    if let Some(e) = perr {
+        let _ = writeln!(err, "error: cannot read {}: {e}", cfg_path.display());
+        return 1;
+    }
+    let mut cfg = cfg.unwrap_or_default();
+    let mut o = cfg.orchestrator.clone().unwrap_or_default();
+    let was = o.enabled;
+    o.enabled = on;
+    let mut suggested = None;
+    if on && o.default_worker_model.is_none() {
+        if let Some(info) = cfg.provider.as_deref().and_then(providers::find).filter(|p| p.id == "anthropic") {
+            let url = effective_url(Some(&cfg), info);
+            match live_models(info, &url, env, store).await {
+                Ok(list) => suggested = crate::orchestrator::apply_suggestion(&mut o, info.id, &list),
+                Err(why) => {
+                    let _ = writeln!(err, "note: could not fetch the live model list ({why}); workers will use the orchestrator model");
+                }
+            }
+        }
+    }
+    cfg.orchestrator = Some(o);
+    if let Err(e) = config::save_to(cfg_path, &cfg) {
+        let _ = writeln!(err, "error: could not save config: {e}");
+        return 1;
+    }
+    let state = |b: bool| if b { "on" } else { "off" };
+    let _ = writeln!(out, "orchestrator: {} -> {}", state(was), state(on));
+    if let Some(m) = suggested {
+        let _ = writeln!(out, "default worker model: {m} (suggested; change with `config set worker-model default <id>`)");
+    }
+    0
+}
+
+/// `pipishrimp config set worker-model <role|default> <model>`.
+pub fn config_set_worker_model(
+    cfg_path: &Path,
+    role: &str,
+    model: &str,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let (cfg, perr) = load_cfg(cfg_path);
+    if let Some(e) = perr {
+        let _ = writeln!(err, "error: cannot read {}: {e}", cfg_path.display());
+        return 1;
+    }
+    let mut cfg = cfg.unwrap_or_default();
+    let mut o = cfg.orchestrator.clone().unwrap_or_default();
+    if let Err(e) = crate::orchestrator::set_worker_model(&mut o, role, model) {
+        let _ = writeln!(err, "error: {e}");
+        return 2;
+    }
+    cfg.orchestrator = Some(o);
+    if let Err(e) = config::save_to(cfg_path, &cfg) {
+        let _ = writeln!(err, "error: could not save config: {e}");
+        return 1;
+    }
+    let _ = writeln!(out, "worker model for {}: {}", role.trim().to_lowercase(), model.trim());
     0
 }
 
@@ -97,7 +172,7 @@ pub fn logout(
     }
     let _ = writeln!(out, "{OK} removed the saved API key for {}", info.name);
     if cfg.as_ref().and_then(|c| c.provider.as_deref()) == Some(info.id) {
-        match config::save_to(cfg_path, &Config::default()) {
+        match config::save_to(cfg_path, &Config { orchestrator: cfg.as_ref().and_then(|c| c.orchestrator.clone()), ..Default::default() }) {
             Ok(()) => {
                 let _ = writeln!(out, "{OK} cleared the config entry ({})", cfg_path.display());
             }
@@ -255,7 +330,7 @@ pub fn config_set_provider(cfg_path: &Path, id: &str, out: &mut dyn Write, err: 
     let new_cfg = if cfg.provider.as_deref() == Some(info.id) {
         cfg
     } else {
-        Config { provider: Some(info.id.into()), base_url: None, model: None }
+        Config { provider: Some(info.id.into()), orchestrator: cfg.orchestrator.clone(), ..Default::default() }
     };
     if let Err(e) = config::save_to(cfg_path, &new_cfg) {
         let _ = writeln!(err, "error: could not save config: {e}");
@@ -439,7 +514,7 @@ mod tests {
         let p = d.path().join("config.toml");
         config::save_to(
             &p,
-            &Config { provider: Some(provider.into()), base_url: url.map(String::from), model: Some("m1".into()) },
+            &Config { provider: Some(provider.into()), base_url: url.map(String::from), model: Some("m1".into()), orchestrator: None },
         )
         .unwrap();
         (d, p)
@@ -698,5 +773,58 @@ mod tests {
         let t = String::from_utf8(out).unwrap();
         assert_eq!(code, 1);
         assert!(t.contains("not found") && t.contains("skipped"), "{t}");
+    }
+
+    #[tokio::test]
+    async fn config_set_orchestrator_suggests_a_haiku_and_keeps_other_settings() {
+        let s = models_server(&["claude-opus-9", "claude-haiku-9", "claude-sonnet-9"]).await;
+        let (_d, p) = setup("anthropic", Some(&format!("{}/v1", s.uri())));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = config_set_orchestrator(&p, &no_env, &keyed_store("anthropic"), true, &mut out, &mut err).await;
+        let (o, e) = (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap());
+        assert_eq!(code, 0, "{e}");
+        assert!(o.contains("orchestrator: off -> on") && o.contains("claude-haiku-9"), "{o}");
+        let cfg = config::load_from(&p).unwrap().unwrap();
+        assert_eq!(cfg.model.as_deref(), Some("m1"));
+        let orch = cfg.orchestrator.unwrap();
+        assert!(orch.enabled);
+        assert_eq!(orch.default_worker_model.as_deref(), Some("claude-haiku-9"));
+        // switching off keeps the worker model; switching on again does not re-suggest over it
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(config_set_orchestrator(&p, &no_env, &keyed_store("anthropic"), false, &mut out, &mut err).await, 0);
+        let o = config::load_from(&p).unwrap().unwrap().orchestrator.unwrap();
+        assert!(!o.enabled && o.default_worker_model.as_deref() == Some("claude-haiku-9"));
+    }
+
+    #[tokio::test]
+    async fn config_set_orchestrator_for_other_providers_does_not_guess() {
+        let (_d, p) = setup("openai", Some("http://127.0.0.1:1/v1"));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(config_set_orchestrator(&p, &no_env, &MemorySecretStore::default(), true, &mut out, &mut err).await, 0);
+        let o = config::load_from(&p).unwrap().unwrap().orchestrator.unwrap();
+        assert!(o.enabled && o.default_worker_model.is_none());
+    }
+
+    #[test]
+    fn worker_model_and_show_block() {
+        let (_d, p) = setup("openai", None);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(config_set_worker_model(&p, "explore", "cheap-1", &mut out, &mut err), 0);
+        assert_eq!(config_set_worker_model(&p, "default", "cheap-2", &mut out, &mut err), 0);
+        assert_eq!(config_set_worker_model(&p, "boss", "x", &mut out, &mut err), 2);
+        assert!(String::from_utf8_lossy(&err).contains("unknown role"));
+        let mut out = Vec::new();
+        assert_eq!(config_show(&p, &no_env, &MemorySecretStore::default(), &mut out), 0);
+        let t = String::from_utf8(out).unwrap();
+        assert!(t.contains("orchestrator: off") && t.contains("explore=cheap-1") && t.contains("cheap-2"), "{t}");
+        assert!(t.contains("model:       m1"));
+    }
+
+    #[test]
+    fn show_without_orchestrator_section_says_off() {
+        let (_d, p) = setup("openai", None);
+        let mut out = Vec::new();
+        config_show(&p, &no_env, &MemorySecretStore::default(), &mut out);
+        assert!(String::from_utf8(out).unwrap().contains("orchestrator: off"));
     }
 }

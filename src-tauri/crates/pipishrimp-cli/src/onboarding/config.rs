@@ -16,6 +16,74 @@ pub struct Config {
     pub provider: Option<String>,
     pub base_url: Option<String>,
     pub model: Option<String>,
+    /// Orchestrator-mode settings (`[orchestrator]` table). Absent in older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator: Option<OrchestratorSettings>,
+}
+
+/// Non-secret orchestrator settings persisted under `[orchestrator]`:
+///
+/// ```toml
+/// [orchestrator]
+/// enabled = true
+/// orchestratorModel = "..."      # optional
+/// defaultWorkerModel = "..."     # optional
+/// maxConcurrent = 4              # optional
+/// [orchestrator.workerModels]    # optional, per role: explore/code/review/general
+/// explore = "..."
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestratorSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_worker_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub worker_models: std::collections::BTreeMap<String, String>,
+}
+
+impl OrchestratorSettings {
+    /// Wire config: protocol defaults for everything not set here.
+    pub fn to_protocol(&self) -> pipishrimp_protocol::OrchestratorConfig {
+        let mut c = pipishrimp_protocol::OrchestratorConfig {
+            enabled: self.enabled,
+            orchestrator_model: self.orchestrator_model.clone(),
+            default_worker_model: self.default_worker_model.clone(),
+            worker_models: self.worker_models.clone(),
+            ..Default::default()
+        };
+        if let Some(n) = self.max_concurrent {
+            c.max_concurrent = n;
+        }
+        c
+    }
+}
+
+/// Persisted orchestrator settings as a wire config (disabled defaults when none are saved).
+pub fn load_orchestrator() -> pipishrimp_protocol::OrchestratorConfig {
+    load()
+        .ok()
+        .flatten()
+        .and_then(|c| c.orchestrator)
+        .map(|o| o.to_protocol())
+        .unwrap_or_default()
+}
+
+/// Save the orchestrator settings, keeping the rest of an existing config.
+/// Returns false when there is nothing to attach them to or the write failed.
+pub fn save_orchestrator(o: OrchestratorSettings) -> bool {
+    match load() {
+        Ok(Some(mut c)) => {
+            c.orchestrator = Some(o);
+            save(&c).is_ok()
+        }
+        _ => false,
+    }
 }
 
 /// `PIPISHRIMP_CONFIG_DIR` overrides the platform config dir.
@@ -73,11 +141,42 @@ mod tests {
             provider: Some("openai".into()),
             base_url: None,
             model: Some("gpt-4.1".into()),
+            orchestrator: None,
         };
         save_to(&path, &cfg).unwrap();
         assert_eq!(load_from(&path).unwrap(), Some(cfg));
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("provider = \"openai\""));
         assert!(!text.to_lowercase().contains("key"));
+        assert!(!text.contains("orchestrator"));
+    }
+
+    #[test]
+    fn orchestrator_table_roundtrips_and_old_files_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "provider = \"anthropic\"\nmodel = \"m\"\n").unwrap();
+        let old = load_from(&path).unwrap().unwrap();
+        assert_eq!(old.orchestrator, None);
+
+        let mut cfg = old;
+        cfg.orchestrator = Some(OrchestratorSettings {
+            enabled: true,
+            default_worker_model: Some("w".into()),
+            max_concurrent: Some(3),
+            worker_models: [("explore".to_string(), "e".to_string())].into(),
+            ..Default::default()
+        });
+        save_to(&path, &cfg).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[orchestrator]") && text.contains("defaultWorkerModel = \"w\""), "{text}");
+        assert!(text.contains("[orchestrator.workerModels]"), "{text}");
+        let back = load_from(&path).unwrap().unwrap();
+        assert_eq!(back, cfg);
+        let wire = back.orchestrator.unwrap().to_protocol();
+        assert!(wire.enabled && wire.max_concurrent == 3);
+        assert_eq!(wire.default_worker_model.as_deref(), Some("w"));
+        assert_eq!(wire.worker_models.get("explore").map(String::as_str), Some("e"));
+        assert_eq!(wire.worker_max_tool_rounds, 25);
     }
 }

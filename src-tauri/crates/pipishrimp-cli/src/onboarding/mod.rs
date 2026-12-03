@@ -17,5 +17,10 @@ pub fn persist(out: &Outcome, store: &dyn SecretStore) -> anyhow::Result<()> {
     if !out.api_key.is_empty() && !out.key_unchanged {
         store.set(&account_for(out.provider.id), &out.api_key)?;
     }
-    config::save(&out.config)
+    // Onboarding does not own the orchestrator table: carry it over.
+    let mut cfg = out.config.clone();
+    if cfg.orchestrator.is_none() {
+        cfg.orchestrator = config::load().ok().flatten().and_then(|c| c.orchestrator);
+    }
+    config::save(&cfg)
 }

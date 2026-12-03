@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use pipishrimp_protocol::{
-    method, ClientKind, EventEnvelope, InitializeParams, InitializeResult, PermissionDecision,
+    method, AgentCancelParams, AgentCancelResult, AgentListParams, AgentListResult, AgentSummary,
+    ClientKind, EventEnvelope, OrchestratorConfig, InitializeParams, InitializeResult, PermissionDecision,
     PermissionMode, PermissionRespondParams, RequestId, RpcError, SessionCreateParams, SessionRef,
     TurnCancelParams, TurnSendParams, TurnSendResult, PROTOCOL_VERSION,
 };
@@ -255,6 +256,25 @@ impl Client {
         self.call(method::TURN_CANCEL, serde_json::to_value(p)?).await.map(|_| ())
     }
 
+    /// `agent.list`: the workers spawned by an orchestrator session.
+    pub async fn agent_list(&self, session_id: &str) -> Result<Vec<AgentSummary>, ClientError> {
+        let p = AgentListParams { session_id: session_id.to_string() };
+        let r: AgentListResult = self.call_typed(method::AGENT_LIST, serde_json::to_value(p)?).await?;
+        Ok(r.agents)
+    }
+
+    /// `agent.cancel`: true when a running worker was cancelled.
+    pub async fn agent_cancel(&self, agent_id: &str) -> Result<bool, ClientError> {
+        let p = AgentCancelParams { agent_id: agent_id.to_string() };
+        let r: AgentCancelResult = self.call_typed(method::AGENT_CANCEL, serde_json::to_value(p)?).await?;
+        Ok(r.cancelled)
+    }
+
+    /// `config.set "orchestrator"`.
+    pub async fn config_set_orchestrator(&self, cfg: &OrchestratorConfig) -> Result<(), ClientError> {
+        self.config_set("orchestrator", serde_json::to_value(cfg)?).await
+    }
+
     pub async fn permission_respond(
         &self,
         request_id: &str,
@@ -282,6 +302,14 @@ pub fn turn_params(
         max_repair_turns: None,
         overrides: Default::default(),
     }
+}
+
+/// Per-turn orchestrator override (`TurnOverrides.orchestrator`); `None` leaves the params alone.
+pub fn with_orchestrator(mut p: TurnSendParams, cfg: Option<OrchestratorConfig>) -> TurnSendParams {
+    if cfg.is_some() {
+        p.overrides.orchestrator = cfg;
+    }
+    p
 }
 
 async fn read_loop(reader: BoxRead, pending: Pending, events: mpsc::UnboundedSender<EventEnvelope>) {

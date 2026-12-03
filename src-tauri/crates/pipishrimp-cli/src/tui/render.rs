@@ -1,6 +1,6 @@
 //! Pure rendering: `ChatState` -> frame.
 
-use pipishrimp_protocol::CompletionState;
+use pipishrimp_protocol::{AgentStatus, CompletionState};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -9,12 +9,16 @@ use ratatui::Frame;
 use unicode_width::UnicodeWidthChar;
 
 use super::input::layout_input;
+use super::agents::cost_label;
 use super::markdown;
+use super::panel;
 use super::state::{Block, ChatState};
 use super::tools::{result_preview, summarize_tool, truncate};
 
 const TOOL_BODY_MAX_LINES: usize = 200;
 const INPUT_MAX_ROWS: usize = 6;
+/// Rows the transcript keeps no matter what (the agents panel yields first).
+const MIN_TRANSCRIPT: u16 = 4;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// Hard-wrap `s` to `width` display columns, honouring newlines.
@@ -97,6 +101,16 @@ pub fn scrollback_lines(blocks: &[Block], width: usize, tick: u64, busy: bool) -
             Block::Reasoning(t) => push_wrapped(&mut lines, "· ", t, width, dim.add_modifier(Modifier::ITALIC)),
             Block::Notice(t) => push_wrapped(&mut lines, "• ", t, width, dim),
             Block::Error(t) => push_wrapped(&mut lines, "error: ", t, width, Style::default().fg(Color::Red)),
+            Block::Agent { status, text } => {
+                let (mark, color) = match status {
+                    None | Some(AgentStatus::Running) => ("↳", Color::Cyan),
+                    Some(AgentStatus::Done) => ("✓", Color::Green),
+                    Some(AgentStatus::Failed) => ("✗", Color::Red),
+                    Some(AgentStatus::Cancelled) => ("⊘", Color::DarkGray),
+                    Some(AgentStatus::TimedOut) => ("⏱", Color::Yellow),
+                };
+                push_wrapped_p(&mut lines, &format!("  {mark} "), Style::default().fg(color), text, width, dim);
+            }
             Block::Tool { name, args, result, collapsed, .. } => {
                 let (mark, color): (&str, Color) = match result {
                     None if busy => (spinner(tick), Color::Yellow),
@@ -163,6 +177,15 @@ pub fn status_line(s: &ChatState) -> String {
         s.usage.output_tokens,
         completion_label(s)
     );
+    if let Some(c) = s.agents.cost.as_ref().and_then(cost_label) {
+        out.push_str(&format!(" | {c}"));
+    }
+    let running = s.agents.running_count();
+    if running > 0 {
+        out.push_str(&format!(" | ⟡ {running} running"));
+    } else if s.agents.enabled() {
+        out.push_str(" | ⟡ orchestrator");
+    }
     if let Some(id) = &s.session_id {
         out.push_str(&format!(" | #{}", id.chars().take(8).collect::<String>()));
     }
@@ -200,6 +223,9 @@ fn indicator_line(s: &ChatState, hidden_below: usize) -> Option<Line<'static>> {
 }
 
 pub fn draw(f: &mut Frame, s: &ChatState) {
+    if s.agents.view.is_some() && s.agents.viewed().is_some() {
+        return panel::draw_worker_view(f, s);
+    }
     let area = f.area();
     let inner_w = (area.width as usize).saturating_sub(2).max(2);
     let (rows, (crow, ccol)) = layout_input(s.input.text(), s.input.cursor(), inner_w);
@@ -207,7 +233,12 @@ pub fn draw(f: &mut Frame, s: &ChatState) {
     let perm_h = if s.pending.is_some() { 3 } else { 0 };
 
     // Transcript first: the indicator row depends on whether we are scrolled up.
-    let top_h = area.height.saturating_sub(perm_h + visible as u16 + 2 + 1 + 1).max(1) as usize;
+    let fixed_h = perm_h + visible as u16 + 2 + 1;
+    // The agents panel gets what is left after the transcript's minimum.
+    let spare = area.height.saturating_sub(fixed_h + MIN_TRANSCRIPT) as usize;
+    let panel_lines = panel::panel_rows_for(s, area.width as usize, spare);
+    let panel_h = panel_lines.len() as u16;
+    let top_h = area.height.saturating_sub(fixed_h + panel_h + 1).max(1) as usize;
     let lines = scrollback_lines(&s.blocks, area.width as usize, s.tick, s.busy);
     let total = lines.len();
     let mut scroll = s.scroll.get();
@@ -221,14 +252,15 @@ pub fn draw(f: &mut Frame, s: &ChatState) {
 
     let ind = indicator_line(s, scroll);
     let ind_h = ind.is_some() as u16;
-    let [scroll_area, ind_area, perm_area, input_area, status_area] = Layout::vertical([
+    let [scroll_area, ind_area, panel_area, perm_area, input_area, status_area] = Layout::vertical([
         Constraint::Min(1),
         Constraint::Length(ind_h),
+        Constraint::Length(panel_h),
         Constraint::Length(perm_h),
         Constraint::Length(visible as u16 + 2),
         Constraint::Length(1),
     ])
-    .areas::<5>(area);
+    .areas::<6>(area);
 
     let h = scroll_area.height as usize;
     s.view_h.set(h);
@@ -242,6 +274,10 @@ pub fn draw(f: &mut Frame, s: &ChatState) {
 
     if let Some(l) = ind {
         f.render_widget(Paragraph::new(l), ind_area);
+    }
+
+    if panel_h > 0 {
+        f.render_widget(Paragraph::new(panel_lines), panel_area);
     }
 
     if let Some(p) = &s.pending {

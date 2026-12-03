@@ -2,15 +2,17 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use pipishrimp_protocol::{
-    ClientKind, CompletionState, Event, PermissionDecision, PermissionMode, RiskLevel,
+    AgentRole, AgentStatus, ClientKind, CompletionState, Event, OrchestratorConfig, PermissionDecision,
+    PermissionMode, RiskLevel,
 };
 
 use crate::client::{turn_params, Client, EventRx};
 use crate::onboarding::resolve::Resolved;
 use crate::session;
+use crate::tui::agents::{cost_label, fmt_elapsed, fmt_usd, role_name, CostSplit};
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_FAILED: i32 = 1;
@@ -28,6 +30,11 @@ pub struct RunOptions {
     pub verbose: bool,
     /// Project context (AGENTS.md / CLAUDE.md). Default: disabled.
     pub context: crate::session::ContextLoader,
+    /// Orchestrator mode for this run (`--orchestrate`): sent as `TurnOverrides.orchestrator`.
+    pub orchestrator: Option<OrchestratorConfig>,
+    /// After the turn ends in orchestrator mode, how long to wait for a continuation turn
+    /// (the core re-engages the orchestrator when workers finish).
+    pub orchestrate_grace: Duration,
 }
 
 impl RunOptions {
@@ -41,6 +48,8 @@ impl RunOptions {
             quiet: false,
             verbose: false,
             context: Default::default(),
+            orchestrator: None,
+            orchestrate_grace: Duration::from_secs(3),
         }
     }
 }
@@ -80,6 +89,38 @@ fn clip(s: &str) -> String {
 
 fn first_line(s: &str) -> String {
     clip(s.lines().find(|l| !l.trim().is_empty()).unwrap_or(""))
+}
+
+/// `  ↳ a1 explore started` (stderr lifecycle line).
+pub fn worker_started_line(id: &str, role: AgentRole) -> String {
+    format!("  \u{21b3} {id} {} started", role_name(role))
+}
+
+/// `  ✓ a1 done 4.2s $0.001` (stderr lifecycle line).
+pub fn worker_finished_line(id: &str, status: AgentStatus, elapsed_ms: u64, cost: Option<f64>) -> String {
+    let (mark, word) = match status {
+        AgentStatus::Done | AgentStatus::Running => ("\u{2713}", "done"),
+        AgentStatus::Failed => ("\u{2717}", "failed"),
+        AgentStatus::Cancelled => ("\u{2298}", "cancelled"),
+        AgentStatus::TimedOut => ("\u{23f1}", "timed out"),
+    };
+    let mut l = format!("  {mark} {id} {word} {}", fmt_elapsed(elapsed_ms, true));
+    if let Some(c) = cost {
+        l.push_str(&format!(" {}", fmt_usd(c)));
+    }
+    l
+}
+
+/// What to do once the orchestrator's turn is over and acceptance has settled:
+/// true = stop now; false = keep reading (workers still running, or `grace` armed).
+fn settle(orch: bool, running: usize, spawned: usize, grace: &mut bool) -> bool {
+    if !orch || spawned == 0 {
+        return true;
+    }
+    if running == 0 {
+        *grace = true; // the core may start a continuation turn for the finished workers
+    }
+    false
 }
 
 fn with_commas(n: u64) -> String {
@@ -163,6 +204,8 @@ pub async fn run_headless<O: Write, E: Write>(
     }
     let mut params = turn_params(&sid, &opts.prompt, Some(opts.permission_mode), opts.accept.clone());
     params.overrides.system_prompt = opts.context.system_prompt();
+    let orch = opts.orchestrator.as_ref().is_some_and(|c| c.enabled);
+    let params = crate::client::with_orchestrator(params, opts.orchestrator.clone());
     if let Err(e) = client.turn_send(params).await {
         rep.error(&format!("error: {e}"));
         return EXIT_FAILED;
@@ -174,13 +217,49 @@ pub async fn run_headless<O: Write, E: Write>(
     let mut usage: Option<(u64, u64)> = None;
     let mut pending: HashMap<String, (String, String)> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
-    while let Some(env) = events.recv().await {
+    let (mut spawned, mut running) = (0usize, 0usize);
+    let mut grace = false;
+    let mut cost: Option<CostSplit> = None;
+    loop {
+        let next = if grace {
+            match tokio::time::timeout(opts.orchestrate_grace, events.recv()).await {
+                Ok(e) => e,
+                Err(_) => break, // no continuation turn came
+            }
+        } else {
+            events.recv().await
+        };
+        let Some(env) = next else { break };
         if opts.json {
             if let Ok(line) = serde_json::to_string(&env) {
                 let _ = writeln!(rep.out, "{line}");
             }
         }
+        // A worker's own events flow under its own session id: not part of this run's output.
+        if env.session_id != sid {
+            continue;
+        }
+        if matches!(env.event, Event::TextDelta { .. } | Event::ToolCall { .. } | Event::ReasoningDelta { .. }) {
+            // A continuation turn started after the first one ended.
+            grace = false;
+            finished = false;
+        }
         match env.event {
+            Event::AgentStarted { agent_id, role, .. } => {
+                spawned += 1;
+                running += 1;
+                rep.note(&worker_started_line(&agent_id, role));
+            }
+            Event::AgentFinished { agent_id, status, elapsed_ms, cost_usd, .. } => {
+                running = running.saturating_sub(1);
+                rep.note(&worker_finished_line(&agent_id, status, elapsed_ms, cost_usd));
+                if running == 0 && finished && orch {
+                    grace = true;
+                }
+            }
+            Event::CostUpdate { orchestrator_usd, workers_usd, saved_estimate_usd } => {
+                cost = Some(CostSplit { orchestrator_usd, workers_usd, saved_estimate_usd });
+            }
             Event::TextDelta { content } => {
                 if human {
                     rep.text(&content);
@@ -261,15 +340,19 @@ pub async fn run_headless<O: Write, E: Write>(
                 }
                 // Verification may still report after turn_complete; stop here only
                 // when no acceptance gate was requested or it already settled.
-                if opts.accept.is_empty()
-                    || matches!(state, Some(CompletionState::Accepted | CompletionState::Rejected))
+                if (opts.accept.is_empty()
+                    || matches!(state, Some(CompletionState::Accepted | CompletionState::Rejected)))
+                    && settle(orch, running, spawned, &mut grace)
                 {
                     break;
                 }
             }
             _ => {}
         }
-        if matches!(state, Some(CompletionState::Accepted | CompletionState::Rejected)) && finished {
+        if matches!(state, Some(CompletionState::Accepted | CompletionState::Rejected))
+            && finished
+            && settle(orch, running, spawned, &mut grace)
+        {
             break;
         }
     }
@@ -300,6 +383,9 @@ pub async fn run_headless<O: Write, E: Write>(
     let mut summary = format!("{} {label}", if code == EXIT_OK { "\u{2713}" } else { "\u{2717}" });
     if let Some((i, o)) = usage {
         summary.push_str(&format!(" \u{b7} {} in / {} out tokens", with_commas(i), with_commas(o)));
+    }
+    if let Some(c) = cost.as_ref().and_then(cost_label) {
+        summary.push_str(&format!(" \u{b7} {c}"));
     }
     summary.push_str(&format!(" \u{b7} {:.1}s", started.elapsed().as_secs_f64()));
     rep.note(&summary);

@@ -14,6 +14,11 @@ pub type Received = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
 /// Spawns a mock core. Events in `script` are streamed after `turn.send`;
 /// a `PermissionRequest` pauses the stream until `permission.respond`.
 pub fn spawn(script: Vec<Event>) -> (DuplexTransport, Received) {
+    spawn_sessions(script.into_iter().map(|e| (None, e)).collect())
+}
+
+/// Like [`spawn`], but an event may carry its own session id (a worker's events).
+pub fn spawn_sessions(script: Vec<(Option<String>, Event)>) -> (DuplexTransport, Received) {
     let (client_end, server_end) = DuplexTransport::pair();
     let received: Received = Arc::default();
     let rec = received.clone();
@@ -36,6 +41,8 @@ pub fn spawn(script: Vec<Event>) -> (DuplexTransport, Received) {
                     {"sessionId":"s1","title":"First"},{"sessionId":"s2"}]}),
                 "turn.send" => json!({"turnId":"t1"}),
                 "turn.cancel" | "config.set" => json!({}),
+                "agent.list" => json!({"agents": []}),
+                "agent.cancel" => json!({"cancelled": true}),
                 "permission.respond" => {
                     perm.notify_one();
                     json!({})
@@ -52,10 +59,10 @@ pub fn spawn(script: Vec<Event>) -> (DuplexTransport, Received) {
                 let (w, perm, script) = (w.clone(), perm.clone(), script.clone());
                 let sid = params["sessionId"].as_str().unwrap_or("s1").to_string();
                 tokio::spawn(async move {
-                    for (i, ev) in script.into_iter().enumerate() {
+                    for (i, (own_sid, ev)) in script.into_iter().enumerate() {
                         let pause = matches!(ev, Event::PermissionRequest { .. });
                         let env = EventEnvelope {
-                            session_id: sid.clone(),
+                            session_id: own_sid.unwrap_or_else(|| sid.clone()),
                             turn_id: Some("t1".into()),
                             seq: i as u64 + 1,
                             event: ev,
