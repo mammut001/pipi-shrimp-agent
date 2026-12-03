@@ -29,11 +29,29 @@ pub struct Config {
 /// ```toml
 /// [plugins]
 /// registry = "https://example.org/index.json"   # or a file path / file:// URL
+/// signatures = "if_present"                      # off | if_present (default) | required
+/// trusted_keys = [{ id = "my-team", public_key = "RWQ...", comment = "optional" }]
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct PluginSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
+    /// Signature policy for registry installs; absent = the default (`if_present`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signatures: Option<String>,
+    /// Minisign public keys the user trusts (in addition to the embedded ones).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_keys: Vec<TrustedKeyEntry>,
+}
+
+/// One `[plugins] trusted_keys` entry. Only public keys are ever stored.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TrustedKeyEntry {
+    pub id: String,
+    /// Base64 key: the second line of a minisign `.pub` file.
+    pub public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
 }
 
 /// The `[plugins] registry` value from config.toml, if any (unreadable config counts as unset).
@@ -222,6 +240,7 @@ mod tests {
         let mut cfg = old;
         cfg.plugins = Some(PluginSettings {
             registry: Some("file:///tmp/r/index.json".into()),
+            ..Default::default()
         });
         save_to(&path, &cfg).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();

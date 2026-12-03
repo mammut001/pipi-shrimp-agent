@@ -47,6 +47,12 @@ mod tests {
             }),
             plugins: Some(config::PluginSettings {
                 registry: Some("/r/index.json".into()),
+                signatures: Some("required".into()),
+                trusted_keys: vec![config::TrustedKeyEntry {
+                    id: "k".into(),
+                    public_key: "RWQfake".into(),
+                    comment: None,
+                }],
             }),
             ..Default::default()
         };
@@ -66,9 +72,9 @@ mod tests {
         std::env::remove_var("PIPISHRIMP_CONFIG_DIR");
         assert_eq!(after.provider.as_deref(), Some("groq"));
         assert!(after.orchestrator.unwrap().enabled);
-        assert_eq!(
-            after.plugins.unwrap().registry.as_deref(),
-            Some("/r/index.json")
-        );
+        let plugins = after.plugins.unwrap();
+        assert_eq!(plugins.registry.as_deref(), Some("/r/index.json"));
+        assert_eq!(plugins.signatures.as_deref(), Some("required"));
+        assert_eq!(plugins.trusted_keys.len(), 1);
     }
 }

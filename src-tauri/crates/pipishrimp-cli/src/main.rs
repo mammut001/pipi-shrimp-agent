@@ -167,7 +167,31 @@ enum PluginCmd {
         /// Also merge the entry into this index.json (created when missing)
         #[arg(long)]
         index: Option<std::path::PathBuf>,
+        /// Embed an existing minisign signature (`<archive>.minisig`) in the index entry
+        #[arg(long)]
+        signature: Option<std::path::PathBuf>,
     },
+    /// Manage the minisign public keys whose signatures you trust
+    Trust {
+        #[command(subcommand)]
+        action: TrustCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum TrustCmd {
+    /// Trust a public key: `<id> <base64-key | path of a minisign .pub file>`
+    Add {
+        id: String,
+        key: String,
+        /// Free-form note shown in `trust list`
+        #[arg(long)]
+        comment: Option<String>,
+    },
+    /// List trusted keys (ids, fingerprints and comments only)
+    List,
+    /// Stop trusting a key from config.toml
+    Remove { id: String },
 }
 
 #[derive(Subcommand)]
@@ -549,14 +573,29 @@ async fn plugin(action: PluginCmd) -> i32 {
             out: out_dir,
             base_url,
             index,
+            signature,
         } => pn::pack_cmd(
             &dir,
             out_dir.as_deref().unwrap_or(std::path::Path::new(".")),
             base_url.as_deref(),
             index.as_deref(),
+            signature.as_deref(),
             &mut out,
             &mut err,
         ),
+        PluginCmd::Trust { action } => {
+            use pipishrimp_cli::plugin_trust as pt;
+            let Some(cfg_path) = config::config_path() else {
+                return no_config_dir();
+            };
+            match action {
+                TrustCmd::Add { id, key, comment } => {
+                    pt::trust_add(&cfg_path, &id, &key, comment.as_deref(), &mut out, &mut err)
+                }
+                TrustCmd::List => pt::trust_list(&cfg_path, &mut out, &mut err),
+                TrustCmd::Remove { id } => pt::trust_remove(&cfg_path, &id, &mut out, &mut err),
+            }
+        }
     }
 }
 

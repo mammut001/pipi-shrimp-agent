@@ -17,12 +17,16 @@ use pipishrimp_plugins::fetch::{
     offline_from_env, FetchConfig, RegistrySource, DEFAULT_REGISTRY, ENV_INDEX,
 };
 use pipishrimp_plugins::manifest::valid_plugin_name;
-use pipishrimp_plugins::pack::{merge_into_index, pack, utc_date};
+use pipishrimp_plugins::pack::{
+    attach_signature, merge_into_index, pack, read_signature_file, utc_date,
+};
 use pipishrimp_plugins::registry_install::{
     apply_update, entry_consent_text, install_consented, install_from_registry, plan_updates, Ctx,
     UpdateOutcome, UpdateStatus,
 };
-use pipishrimp_plugins::{inspect_all, Consent, Paths};
+use pipishrimp_plugins::{
+    inspect_all, verify_file, Consent, Paths, SignatureConfig, SignatureError,
+};
 
 use crate::plugin_cmds::{reserved_commands, CLI_VERSION};
 
@@ -32,15 +36,33 @@ pub struct Net {
     pub offline: bool,
     pub fetch: FetchConfig,
     pub source: RegistrySource,
+    /// Signature policy and trusted keys (built once from config.toml and the environment).
+    pub signatures: SignatureConfig,
 }
 
 impl Net {
     /// `PIPISHRIMP_PLUGIN_INDEX`, else `[plugins] registry` in config.toml, else the default.
+    /// Signature settings come from `[plugins] signatures` / `trusted_keys` and
+    /// `PIPISHRIMP_PLUGIN_SIGNATURES`; an unreadable config or an invalid value is an error.
     pub fn from_process() -> Result<Net, String> {
+        let cfg = crate::onboarding::config::load()
+            .map_err(|e| format!("cannot read config.toml: {e}"))?;
+        let settings = cfg.and_then(|c| c.plugins);
+        let signatures = crate::plugin_trust::resolve(
+            settings.as_ref(),
+            std::env::var(crate::plugin_trust::ENV_SIGNATURES)
+                .ok()
+                .as_deref(),
+        )?;
         let raw = std::env::var(ENV_INDEX)
             .ok()
             .filter(|v| !v.trim().is_empty())
-            .or_else(crate::onboarding::config::load_plugin_registry)
+            .or_else(|| {
+                settings
+                    .as_ref()
+                    .and_then(|p| p.registry.clone())
+                    .filter(|r| !r.trim().is_empty())
+            })
             .unwrap_or_else(|| DEFAULT_REGISTRY.to_string());
         let source = RegistrySource::parse(&raw).map_err(|e| {
             format!("{e} (check {ENV_INDEX} or `[plugins] registry` in config.toml)")
@@ -49,6 +71,7 @@ impl Net {
             offline: offline_from_env(),
             fetch: FetchConfig::from_env(CLI_VERSION),
             source,
+            signatures,
         })
     }
 
@@ -59,6 +82,7 @@ impl Net {
             reserved_commands: reserved,
             fetch: &self.fetch,
             offline: self.offline,
+            signatures: &self.signatures,
         }
     }
 
@@ -274,14 +298,19 @@ pub async fn info_registry_cmd(
         };
         let _ = writeln!(
             out,
-            "    {}  ({} bytes; needs pipishrimp {} protocol {}; {c})",
+            "    {}  ({} bytes; needs pipishrimp {} protocol {}; {c}; signature: {})",
             v.version,
             v.size,
             v.compat.pipishrimp.as_deref().unwrap_or("any"),
             v.compat
                 .protocol
                 .map(|p| p.to_string())
-                .unwrap_or_else(|| "any".into())
+                .unwrap_or_else(|| "any".into()),
+            match (&v.signature, &v.signature_url) {
+                (Some(_), _) => "listed (inline)",
+                (None, Some(_)) => "listed (signatureUrl)",
+                (None, None) => "none listed (<url>.minisig is looked up at install)",
+            }
         );
     }
     match compat.first().copied().or(p.newest()) {
@@ -322,6 +351,12 @@ pub async fn info_registry_cmd(
             let _ = writeln!(out, "  no installable versions");
         }
     }
+    let _ = writeln!(
+        out,
+        "  signature policy: {} ({} trusted key(s)); checked when a version is downloaded",
+        crate::plugin_trust::policy_label(net.signatures.policy),
+        net.signatures.store.keys().len()
+    );
     let _ = writeln!(out, "  installed: {}", if installed { "yes" } else { "no" });
     0
 }
@@ -526,6 +561,14 @@ pub async fn update_cmd(
                 );
                 code = code.max(1);
             }
+            Ok(UpdateOutcome::SignatureRefused(why)) => {
+                let _ = writeln!(
+                    err,
+                    "error: refusing to update {}: {why}. Run `pipishrimp plugin update {}` in a terminal to confirm, or remove and reinstall it",
+                    entry.name, entry.name
+                );
+                code = 2;
+            }
             Ok(UpdateOutcome::NeedsConfirmation) => {
                 let _ = writeln!(
                     err,
@@ -543,22 +586,59 @@ pub async fn update_cmd(
     code
 }
 
-/// `plugin pack <dir> [--out <dir>] [--base-url <url>] [--index <file>]`
+/// `plugin pack <dir> [--out <dir>] [--base-url <url>] [--index <file>] [--signature <file>]`
 pub fn pack_cmd(
     dir: &Path,
     out_dir: &Path,
     base_url: Option<&str>,
     index: Option<&Path>,
+    signature: Option<&Path>,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    let p = match pack(dir, out_dir, base_url, &reserved_commands()) {
+    let mut p = match pack(dir, out_dir, base_url, &reserved_commands()) {
         Ok(p) => p,
         Err(e) => {
             let _ = writeln!(err, "error: {e:#}");
             return 1;
         }
     };
+    let mut sig_note = None;
+    if let Some(sigfile) = signature {
+        let text = match read_signature_file(sigfile) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = writeln!(err, "error: {e:#}");
+                return 1;
+            }
+        };
+        // Check it against the archive when a trusted key for it is configured; a signature that
+        // belongs to other bytes (an old one after the plugin changed) is never embedded.
+        sig_note = Some(match crate::plugin_trust::from_process() {
+            Ok(cfg) => match verify_file(&p.file, &text, &cfg.store) {
+                Ok(v) => format!("signature verified with trusted key '{}'", v.key_id),
+                Err(SignatureError::BadSignature) => {
+                    let _ = writeln!(
+                        err,
+                        "error: {} does not match {} (the archive changed after it was signed?); sign the new archive with `minisign -S -m {}`",
+                        sigfile.display(),
+                        p.file.display(),
+                        p.file.display()
+                    );
+                    return 1;
+                }
+                Err(SignatureError::NoTrustedKeys | SignatureError::NoMatchingKey) => {
+                    "signature is well-formed but was not checked against the archive: none of your trusted keys made it (`pipishrimp plugin trust add` your public key to check it here)".to_string()
+                }
+                Err(e) => {
+                    let _ = writeln!(err, "error: {e}");
+                    return 1;
+                }
+            },
+            Err(e) => format!("signature is well-formed but was not checked: {e}"),
+        });
+        attach_signature(&mut p.entry, &text);
+    }
     let v = &p.entry.versions[0];
     let _ = writeln!(
         out,
@@ -569,6 +649,19 @@ pub fn pack_cmd(
         p.size
     );
     let _ = writeln!(out, "sha256 {}", p.sha256);
+    match &sig_note {
+        Some(n) => {
+            let _ = writeln!(out, "{n}; embedded in the entry as `signature`");
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "unsigned. To sign: minisign -S -m {}  then pack again with --signature {}.minisig",
+                p.file.display(),
+                p.file.display()
+            );
+        }
+    }
     let _ = writeln!(
         out,
         "registry entry (merge into the index `plugins` array):"
@@ -653,7 +746,7 @@ impl PluginInstaller for RegistryInstaller {
             Ok(OfferPlan {
                 plugin: entry.name.clone(),
                 version: entry.version.version.clone(),
-                summary: entry_consent_text(&entry),
+                summary: entry_consent_text(&entry, &net.signatures),
                 entry: Some(Box::new(entry)),
             })
         })
@@ -664,10 +757,15 @@ impl PluginInstaller for RegistryInstaller {
         Box::pin(async move {
             let entry = plan.entry.ok_or("nothing to install")?;
             let reserved = reserved_commands();
-            let r = install_consented(&net.ctx(&paths, &reserved), &entry)
+            let (r, sig) = install_consented(&net.ctx(&paths, &reserved), &entry)
                 .await
                 .map_err(|e| format!("{e:#}"))?;
-            Ok(format!("installed {} {}", r.name, r.version))
+            Ok(format!(
+                "installed {} {} ({})",
+                r.name,
+                r.version,
+                sig.line()
+            ))
         })
     }
 }

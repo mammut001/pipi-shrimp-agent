@@ -413,6 +413,7 @@ pub fn config_set_provider(
         Config {
             provider: Some(info.id.into()),
             orchestrator: cfg.orchestrator.clone(),
+            plugins: cfg.plugins.clone(),
             ..Default::default()
         }
     };
@@ -512,6 +513,71 @@ fn doctor_plugins(c: &mut Check<'_>, paths: &pipishrimp_plugins::Paths) {
             "reserved command",
             w,
             "the plugin's command was skipped; ask the author to rename it",
+        );
+    }
+}
+
+/// Signature policy, trusted keys and installed registry plugins without a verified signature.
+/// A warning, except that under `required` such a plugin is a failure.
+fn doctor_signatures(
+    c: &mut Check<'_>,
+    paths: &pipishrimp_plugins::Paths,
+    cfg: Option<&Config>,
+    env: EnvLookup<'_>,
+) {
+    use crate::plugin_cmds::CLI_VERSION;
+    use pipishrimp_plugins::{inspect_all, SignaturePolicy};
+    let env_v = env(crate::plugin_trust::ENV_SIGNATURES);
+    let sc = match crate::plugin_trust::resolve(
+        cfg.and_then(|c| c.plugins.as_ref()),
+        env_v.as_deref(),
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            c.fail(
+                "plugin signatures",
+                &e,
+                "fix `[plugins]` in config.toml or PIPISHRIMP_PLUGIN_SIGNATURES",
+            );
+            return;
+        }
+    };
+    let n_keys = sc.store.keys().len();
+    let head = format!(
+        "policy {}, {n_keys} trusted key(s)",
+        crate::plugin_trust::policy_label(sc.policy)
+    );
+    let list = inspect_all(paths, CLI_VERSION).unwrap_or_default();
+    let lock = pipishrimp_plugins::state::load_lock(paths).unwrap_or_default();
+    let unverified: Vec<String> = list
+        .iter()
+        .filter(|s| !s.linked && s.source.starts_with("registry:"))
+        .filter(|s| {
+            lock.find(&s.name, &s.version)
+                .and_then(|e| e.verified_by.as_ref())
+                .is_none()
+        })
+        .map(|s| format!("{} {}", s.name, s.version))
+        .collect();
+    if unverified.is_empty() {
+        c.pass("plugin signatures", &head);
+        return;
+    }
+    let detail = format!(
+        "{head}; installed without a verified signature: {}",
+        unverified.join(", ")
+    );
+    if sc.policy == SignaturePolicy::Required {
+        c.fail(
+            "plugin signatures",
+            &detail,
+            "remove and reinstall them from a signed package, or relax `[plugins] signatures`",
+        );
+    } else {
+        c.warn(
+            "plugin signatures",
+            &detail,
+            "trust the publisher's key with `pipishrimp plugin trust add`, then reinstall; or accept the risk",
         );
     }
 }
@@ -696,13 +762,12 @@ pub async fn doctor(
     }
 
     // 6. plugins
-    doctor_plugins(
-        &mut c,
-        &pipishrimp_plugins::Paths {
-            config_dir: cfg_path.parent().map(Path::to_path_buf).unwrap_or_default(),
-            data_dir: data_dir.to_path_buf(),
-        },
-    );
+    let plugin_paths = pipishrimp_plugins::Paths {
+        config_dir: cfg_path.parent().map(Path::to_path_buf).unwrap_or_default(),
+        data_dir: data_dir.to_path_buf(),
+    };
+    doctor_plugins(&mut c, &plugin_paths);
+    doctor_signatures(&mut c, &plugin_paths, cfg.as_ref(), env);
 
     let failed = c.failed;
     let _ = writeln!(
@@ -911,6 +976,12 @@ mod tests {
         let mut cfg = config::load_from(&p).unwrap().unwrap();
         cfg.plugins = Some(config::PluginSettings {
             registry: Some("https://example.org/index.json".into()),
+            signatures: Some("required".into()),
+            trusted_keys: vec![config::TrustedKeyEntry {
+                id: "k".into(),
+                public_key: "RWQfake".into(),
+                comment: None,
+            }],
         });
         config::save_to(&p, &cfg).unwrap();
         let store = MemorySecretStore::default();
@@ -926,10 +997,13 @@ mod tests {
         assert_eq!(code, 0);
         let after = config::load_from(&p).unwrap().unwrap();
         assert_eq!(after.provider, None);
+        let plugins = after.plugins.unwrap();
         assert_eq!(
-            after.plugins.unwrap().registry.as_deref(),
+            plugins.registry.as_deref(),
             Some("https://example.org/index.json")
         );
+        assert_eq!(plugins.signatures.as_deref(), Some("required"));
+        assert_eq!(plugins.trusted_keys[0].id, "k");
     }
 
     #[test]
@@ -1222,6 +1296,106 @@ mod tests {
             config_set_provider(&p, "nope", &mut Vec::new(), &mut err),
             2
         );
+    }
+
+    #[test]
+    fn set_provider_keeps_the_plugin_settings() {
+        let (_d, p) = setup("openai", None);
+        let mut cfg = config::load_from(&p).unwrap().unwrap();
+        cfg.plugins = Some(config::PluginSettings {
+            signatures: Some("required".into()),
+            trusted_keys: vec![config::TrustedKeyEntry {
+                id: "k".into(),
+                public_key: "RWQfake".into(),
+                comment: None,
+            }],
+            ..Default::default()
+        });
+        config::save_to(&p, &cfg).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(config_set_provider(&p, "groq", &mut out, &mut err), 0);
+        let after = config::load_from(&p).unwrap().unwrap();
+        assert_eq!(after.provider.as_deref(), Some("groq"));
+        let pl = after.plugins.unwrap();
+        assert_eq!(pl.signatures.as_deref(), Some("required"));
+        assert_eq!(pl.trusted_keys.len(), 1);
+    }
+
+    #[test]
+    fn doctor_signatures_reports_policy_keys_and_unverified_plugins() {
+        use pipishrimp_plugins::{install, Consent, InstallExtra, InstallOptions, Paths};
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: t.path().join("cfg"),
+            data_dir: t.path().join("data"),
+        };
+        let run = |cfg: Option<&Config>, env: Option<&'static str>| {
+            let mut out = Vec::new();
+            let failed = {
+                let mut c = Check {
+                    out: &mut out,
+                    failed: false,
+                };
+                doctor_signatures(&mut c, &paths, cfg, &move |_| env.map(String::from));
+                c.failed
+            };
+            (failed, String::from_utf8(out).unwrap())
+        };
+        let (failed, s) = run(None, None);
+        assert!(
+            !failed && s.contains("policy if_present, 0 trusted key(s)"),
+            "{s}"
+        );
+        let (failed, s) = run(None, Some("bogus"));
+        assert!(failed && s.contains("PIPISHRIMP_PLUGIN_SIGNATURES"), "{s}");
+
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pipishrimp-plugins/tests/fixtures/docs-skills");
+        let mk = |verified_by: Option<&str>| {
+            install(
+                &paths,
+                &fixture,
+                InstallOptions {
+                    link: false,
+                    force: true,
+                    cli_version: crate::plugin_cmds::CLI_VERSION.into(),
+                    reserved_commands: vec![],
+                    consent: Consent::Yes,
+                    extra: InstallExtra {
+                        source_label: Some("registry:/r/index.json".into()),
+                        verified_by: verified_by.map(String::from),
+                        ..Default::default()
+                    },
+                },
+                &mut Vec::new(),
+            )
+            .unwrap()
+            .unwrap();
+        };
+        // unverified registry plugin: a warning, not a failure
+        mk(None);
+        let (failed, s) = run(None, None);
+        assert!(
+            !failed
+                && s.contains("! plugin signatures")
+                && s.contains("docs-skills 1.0.0")
+                && s.contains("without a verified signature"),
+            "{s}"
+        );
+        // under `required` it fails
+        let required = Config {
+            plugins: Some(config::PluginSettings {
+                signatures: Some("required".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (failed, s) = run(Some(&required), None);
+        assert!(failed && s.contains("policy required"), "{s}");
+        // verified: passes
+        mk(Some("team"));
+        let (failed, s) = run(Some(&required), None);
+        assert!(!failed && !s.contains("without a verified"), "{s}");
     }
 
     #[tokio::test]

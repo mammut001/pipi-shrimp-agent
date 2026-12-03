@@ -780,4 +780,54 @@ mod tests {
             assert!(matches!(err, SignatureError::Malformed(_)), "{text}: {err}");
         }
     }
+
+    #[test]
+    fn report_lines_fingerprint_and_text_validation() {
+        let s = signer();
+        let sig = s.sign(b"x");
+        validate_signature_text(&sig).unwrap();
+        assert!(validate_signature_text("junk").is_err());
+        assert!(validate_signature_text(&"a".repeat(5000)).is_err());
+        let key = s.trusted("team");
+        let fp = key_fingerprint(&key);
+        assert_eq!(fp.len(), 16);
+        assert!(!key.public_key_base64.contains(&fp));
+        let cfg = SignatureConfig::new(SignaturePolicy::Required, [key]);
+        let r = cfg.evaluate(Some(&sig), b"x").unwrap();
+        assert_eq!(r.verified_by(), Some("team"));
+        assert_eq!(
+            r.line(),
+            "signature: verified (key team, timestamp:1 file:pkg.tar.gz)"
+        );
+        let unsigned = SignatureReport {
+            policy: SignaturePolicy::IfPresent,
+            decision: Decision::Unsigned,
+        };
+        assert_eq!(
+            unsigned.line(),
+            "signature: none (this package is not signed)"
+        );
+        let skipped = SignatureReport {
+            policy: SignaturePolicy::IfPresent,
+            decision: Decision::Skipped,
+        };
+        assert_eq!(
+            skipped.line(),
+            "signature: present but no trusted key is configured, not verified"
+        );
+        let off = SignatureReport {
+            policy: SignaturePolicy::Off,
+            decision: Decision::Skipped,
+        };
+        assert!(off.line().starts_with("signature: not checked"));
+        // hostile trusted comments cannot inject control characters
+        let v = SignatureReport {
+            policy: SignaturePolicy::IfPresent,
+            decision: Decision::Verified(Verified {
+                key_id: "k".into(),
+                trusted_comment: "a\u{1b}[31mred\nline".into(),
+            }),
+        };
+        assert!(!v.line().chars().any(char::is_control), "{:?}", v.line());
+    }
 }

@@ -315,7 +315,7 @@ mod tests {
                 }
                 Ok(OfferPlan {
                     summary: format!(
-                        "Install plugin \"{plugin}\" 1.0.0\n  provides:   1 command\n    commands: /review\n  declared permissions: none\n  Plugins run with your user permissions\n"
+                        "Install plugin \"{plugin}\" 1.0.0\n  provides:   1 command\n    commands: /review\n  signature: none listed in the registry entry\n  declared permissions: none\n  Plugins run with your user permissions\n"
                     ),
                     plugin,
                     version: "1.0.0".into(),
@@ -410,6 +410,7 @@ mod tests {
             last.contains("provides:")
                 && last.contains("/review")
                 && last.contains("user permissions")
+                && last.contains("signature: none listed")
                 && last.contains("1.0.0")
                 && last.trim_end().ends_with("[y/N]"),
             "{last}"
@@ -565,6 +566,7 @@ mod tests {
                 offline: false,
                 fetch: FetchConfig::new(CLI_VERSION),
                 source: RegistrySource::File(reg_dir.join("index.json")),
+                signatures: pipishrimp_plugins::SignatureConfig::default(),
             },
         });
 
@@ -586,7 +588,8 @@ mod tests {
                 && summary.contains("registry:")
                 && summary.contains("/review")
                 && summary.contains("{workdir}")
-                && summary.contains("Plugins run with your user permissions"),
+                && summary.contains("Plugins run with your user permissions")
+                && summary.contains("signature: none listed in the registry entry"),
             "{summary}"
         );
         assert!(
@@ -644,5 +647,86 @@ mod tests {
             c.after_install(PluginRegistry::load(lo), "/review"),
             AfterInstall::Busy(_)
         ));
+    }
+    /// The second consent text carries the signature line, and the final notice reports the
+    /// verification that happened after the download.
+    #[tokio::test]
+    async fn signed_package_shows_the_signature_line_and_reports_the_key() {
+        use crate::plugin_cmds::{reserved_commands, CLI_VERSION};
+        use crate::plugin_net::{Net, RegistryInstaller};
+        use pipishrimp_plugins::fetch::{FetchConfig, RegistrySource};
+        use pipishrimp_plugins::pack::{attach_signature, merge_into_index, pack};
+        use pipishrimp_plugins::{Paths, SignatureConfig, SignaturePolicy, TrustedKey};
+
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: t.path().join("cfg"),
+            data_dir: t.path().join("data"),
+        };
+        let reg_dir = t.path().join("reg");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pipishrimp-plugins/tests/fixtures/docs-skills");
+        let mut p = pack(&fixture, &reg_dir, None, &reserved_commands()).unwrap();
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let sig = minisign::sign(
+            Some(&kp.pk),
+            &kp.sk,
+            std::io::Cursor::new(std::fs::read(&p.file).unwrap()),
+            Some("docs-skills 1.0.0"),
+            None,
+        )
+        .unwrap()
+        .to_string();
+        attach_signature(&mut p.entry, &sig);
+        merge_into_index(&reg_dir.join("index.json"), &p.entry, "2026-01-01").unwrap();
+        let inst: Arc<dyn PluginInstaller> = Arc::new(RegistryInstaller {
+            paths: paths.clone(),
+            net: Net {
+                offline: false,
+                fetch: FetchConfig::new(CLI_VERSION),
+                source: RegistrySource::File(reg_dir.join("index.json")),
+                signatures: SignatureConfig::new(
+                    SignaturePolicy::Required,
+                    [TrustedKey {
+                        id: "team".into(),
+                        public_key_base64: kp.pk.to_base64(),
+                        comment: None,
+                    }],
+                ),
+            },
+        });
+        let mut c = ChatState::default();
+        assert!(c.offer_for_unknown("/review x", &ctx()));
+        assert_eq!(
+            effect(&mut c, KeyCode::Char('y'), &inst).await,
+            Some(OfferEffect::None)
+        );
+        let summary = notices(&c).last().unwrap().clone();
+        assert!(
+            summary.contains(
+                "signature: listed in the registry entry; verified against your trusted keys"
+            ) && summary.trim_end().ends_with("[y/N]"),
+            "{summary}"
+        );
+        assert!(!paths.plugins_dir().exists(), "nothing downloaded yet");
+        let e = effect(&mut c, KeyCode::Char('y'), &inst).await;
+        assert!(
+            matches!(e, Some(OfferEffect::Installed { .. })),
+            "{:?}",
+            notices(&c)
+        );
+        let done = notices(&c).last().unwrap().clone();
+        assert!(
+            done.contains("signature: verified (key team, docs-skills 1.0.0)"),
+            "{done}"
+        );
+        assert_eq!(
+            pipishrimp_plugins::state::load_lock(&paths)
+                .unwrap()
+                .plugins[0]
+                .verified_by
+                .as_deref(),
+            Some("team")
+        );
     }
 }

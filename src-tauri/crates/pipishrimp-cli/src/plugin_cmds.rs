@@ -336,6 +336,7 @@ pub fn info_cmd(paths: &Paths, name: &str, out: &mut dyn Write, err: &mut dyn Wr
         s.source,
         if s.linked { " (linked)" } else { "" }
     );
+    let _ = writeln!(out, "  signature: {}", signature_status(paths, s));
     match &s.problem {
         Some(p) => {
             let _ = writeln!(
@@ -387,6 +388,23 @@ pub fn info_cmd(paths: &Paths, name: &str, out: &mut dyn Write, err: &mut dyn Wr
         );
     }
     0
+}
+
+/// Signature status of an installed version, from the lock file (what was verified at install).
+pub fn signature_status(paths: &Paths, s: &PluginStatus) -> String {
+    if s.linked || !s.source.starts_with("registry:") {
+        return "n/a (not installed from a registry)".into();
+    }
+    let by = pipishrimp_plugins::state::load_lock(paths)
+        .ok()
+        .and_then(|l| {
+            l.find(&s.name, &s.version)
+                .and_then(|e| e.verified_by.clone())
+        });
+    match by {
+        Some(k) => format!("verified by trusted key '{k}' when it was installed"),
+        None => "not verified (installed without a verified signature)".into(),
+    }
 }
 
 fn kind_name(k: ProblemKind) -> &'static str {

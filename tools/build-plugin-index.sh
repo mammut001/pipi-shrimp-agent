@@ -12,6 +12,12 @@
 # A version that was already published must keep its bytes: if repacking a plugin gives different
 # contents for an existing packages/<name>-<version>.tar.gz the script stops; bump the version in
 # plugin.toml instead. `suggest` hints in index.json are edited by hand and survive rebuilds.
+#
+# Signatures: if packages/<name>-<version>.tar.gz.minisig exists (made by the maintainer with
+# `minisign -S -m packages/<name>-<version>.tar.gz`, outside this script; no key is ever handled
+# here) it is embedded in the index entry as `signature`. Signing therefore happens after the
+# first run of this script has written the archive, followed by a second run. If the archive
+# bytes change, the old signature no longer matches and is refused when its key is trusted.
 # POSIX sh (also runs under dash).
 set -eu
 
@@ -42,7 +48,14 @@ for dir in "$REG"/plugins/*/; do
             exit 1
         fi
     done
-    "$BIN" plugin pack "$dir" --out "$REG/packages" --base-url packages --index "$REG/index.json" >"$TMP/log" 2>&1 || {
+    set --
+    for built in "$TMP"/out/*.tar.gz; do
+        sig="$REG/packages/$(basename "$built").minisig"
+        if [ -f "$sig" ]; then
+            set -- --signature "$sig"
+        fi
+    done
+    "$BIN" plugin pack "$dir" --out "$REG/packages" --base-url packages --index "$REG/index.json" "$@" >"$TMP/log" 2>&1 || {
         cat "$TMP/log" >&2
         exit 1
     }

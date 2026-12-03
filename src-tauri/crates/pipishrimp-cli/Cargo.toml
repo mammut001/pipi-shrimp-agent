@@ -32,3 +32,5 @@ keyring = { version = "3.6.3", default-features = false, features = ["apple-nati
 [dev-dependencies]
 tempfile = "3"
 wiremock = "0.6"
+minisign = "0.10"
+sha2 = "0.10"
