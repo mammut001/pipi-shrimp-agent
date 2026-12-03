@@ -31,6 +31,8 @@ pub enum Action {
     Cancel,
     /// Caller should run `validate_key` and call `set_validation`.
     StartValidation,
+    /// Caller should run `fetch_models` and call `set_models`.
+    FetchModels,
     /// Caller should persist `outcome()`.
     Save,
     /// Done screen dismissed.
@@ -54,6 +56,10 @@ pub struct OnboardState {
     pub key_from_env: bool,
     pub base_url: String,
     pub model: String,
+    /// Live model list from the provider (None until fetched or when the fetch failed).
+    pub live_models: Option<Vec<String>>,
+    pub models_loading: bool,
+    pub models_note: Option<String>,
     pub validation: Validation,
     pub error: Option<String>,
     pub saved_note: Option<String>,
@@ -71,6 +77,9 @@ impl OnboardState {
             key_from_env: false,
             base_url: String::new(),
             model: String::new(),
+            live_models: None,
+            models_loading: false,
+            models_note: None,
             validation: Validation::Idle,
             error: None,
             saved_note: None,
@@ -98,6 +107,39 @@ impl OnboardState {
             api_key: self.api_key.clone(),
             provider,
         })
+    }
+
+    /// Models offered in the picker: the live list when we have it, else the built-in suggestions.
+    pub fn model_choices(&self) -> Vec<String> {
+        match &self.live_models {
+            Some(m) if !m.is_empty() => m.clone(),
+            _ => self
+                .provider
+                .map(|p| p.models.iter().map(|m| m.to_string()).collect())
+                .unwrap_or_default(),
+        }
+    }
+
+    pub fn set_models(&mut self, r: Result<Vec<String>, String>) {
+        self.models_loading = false;
+        match r {
+            Ok(list) if !list.is_empty() => {
+                let static_models: Vec<&str> =
+                    self.provider.map(|p| p.models.to_vec()).unwrap_or_default();
+                // Replace the untouched built-in default with the newest live model.
+                if self.model.is_empty() || static_models.contains(&self.model.as_str()) {
+                    self.model = list[0].clone();
+                }
+                self.live_models = Some(list);
+                self.models_note = None;
+            }
+            Ok(_) | Err(_) => {
+                self.live_models = None;
+                self.models_note = Some(
+                    "Could not fetch the live model list; showing built-in suggestions.".into(),
+                );
+            }
+        }
     }
 
     pub fn set_validation(&mut self, r: Result<(), String>) {
@@ -180,6 +222,7 @@ impl OnboardState {
                 Action::None
             }
             Step::BaseUrl => {
+                let mut action = Action::None;
                 match key.code {
                     KeyCode::Esc => self.step = Step::ApiKey,
                     KeyCode::Enter => {
@@ -189,6 +232,10 @@ impl OnboardState {
                         } else {
                             self.base_url = u.trim_end_matches('/').to_string();
                             self.step = Step::Model;
+                            self.live_models = None;
+                            self.models_note = None;
+                            self.models_loading = true;
+                            action = Action::FetchModels;
                         }
                     }
                     KeyCode::Backspace => {
@@ -197,10 +244,10 @@ impl OnboardState {
                     KeyCode::Char(c) if !ctrl => self.base_url.push(c),
                     _ => {}
                 }
-                Action::None
+                action
             }
             Step::Model => {
-                let models = self.provider.map(|p| p.models).unwrap_or(&[]);
+                let models = self.model_choices();
                 match key.code {
                     KeyCode::Esc => self.step = Step::BaseUrl,
                     KeyCode::Enter => {
@@ -221,7 +268,7 @@ impl OnboardState {
                             (KeyCode::Down, None) => 0,
                             _ => n - 1,
                         };
-                        self.model = models[next].to_string();
+                        self.model = models[next].clone();
                     }
                     KeyCode::Backspace => {
                         self.model.pop();

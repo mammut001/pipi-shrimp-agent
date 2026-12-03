@@ -92,12 +92,29 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
             hint = "Enter: continue   Esc: back";
         }
         Step::Model => {
-            let p = s.provider.expect("provider chosen");
+            let _ = s.provider.expect("provider chosen");
             lines.push(Line::from("Model"));
             lines.push(Line::from(""));
-            for m in p.models {
+            if s.models_loading {
+                lines.push(Line::from(Span::styled("Fetching the latest models...", dim())));
+            }
+            let choices = s.model_choices();
+            let shown = super::validate::MAX_LIVE_MODELS;
+            // Keep the selected model visible even when it sits beyond the cap.
+            let sel_idx = choices.iter().position(|m| *m == s.model).unwrap_or(0);
+            let start = if sel_idx >= shown { sel_idx + 1 - shown } else { 0 };
+            for m in choices.iter().skip(start).take(shown) {
                 let sel = *m == s.model;
                 lines.push(Line::from(format!("{} {}", if sel { ">" } else { " " }, m)));
+            }
+            if choices.len() > shown {
+                lines.push(Line::from(Span::styled(
+                    format!("  ({} models; Up/Down scrolls, or type any model name)", choices.len()),
+                    dim(),
+                )));
+            }
+            if let Some(note) = &s.models_note {
+                lines.push(Line::from(Span::styled(note.clone(), dim())));
             }
             lines.push(Line::from(""));
             lines.push(Line::from(format!("Selected: {}_", s.model)));

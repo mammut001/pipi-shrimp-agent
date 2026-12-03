@@ -107,7 +107,7 @@ mod tests {
         let env = |k: &str| (k == "OPENAI_API_KEY").then(|| "sk-env".to_string());
         let r = resolve(&ov, None, &env, &MemorySecretStore::default()).unwrap();
         assert_eq!(r.api_key, "sk-env");
-        assert_eq!(r.model, "gpt-4.1");
+        assert_eq!(r.model, super::providers::find("openai").unwrap().models[0]);
         assert_eq!(r.base_url, "https://api.openai.com/v1");
     }
 
@@ -125,7 +125,10 @@ mod tests {
         // Overriding the provider ignores saved model.
         let ov = Overrides { provider: Some("openai".into()), ..Default::default() };
         let env = |k: &str| (k == "OPENAI_API_KEY").then(|| "x".to_string());
-        assert_eq!(resolve(&ov, Some(&cfg), &env, &store).unwrap().model, "gpt-4.1");
+        assert_eq!(
+            resolve(&ov, Some(&cfg), &env, &store).unwrap().model,
+            super::providers::find("openai").unwrap().models[0]
+        );
     }
 
     #[test]
