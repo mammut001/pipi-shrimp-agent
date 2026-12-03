@@ -4629,6 +4629,7 @@ dependencies = [
  "libc",
  "pipishrimp-core",
  "pipishrimp-engine",
+ "pipishrimp-plugins",
  "pipishrimp-protocol",
  "pipishrimp-runtime",
  "ratatui",
@@ -4699,6 +4700,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pipishrimp-plugins"
+version = "0.0.6"
+dependencies = [
+ "anyhow",
+ "dirs 5.0.1",
+ "semver",
+ "serde",
+ "sha2",
+ "tempfile",
+ "toml 0.8.2",
+]
+
+[[package]]
 name = "pipishrimp-protocol"
 version = "0.0.6"
 dependencies = [
@@ -4715,6 +4729,7 @@ dependencies = [
  "futures",
  "pipishrimp-core",
  "pipishrimp-engine",
+ "pipishrimp-plugins",
  "pipishrimp-protocol",
  "reqwest 0.11.27",
  "serde",

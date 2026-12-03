@@ -202,7 +202,30 @@ pub async fn run_headless<O: Write, E: Write>(
             rep.error(&line);
         }
     }
-    let mut params = turn_params(&sid, &opts.prompt, Some(opts.permission_mode), opts.accept.clone());
+    // Plugins: say what was loaded wrong, expand `/command args` (unknown slash input stays plain text).
+    let plugins = opts.context.plugins();
+    if !opts.quiet {
+        for w in plugins.warnings() {
+            rep.error(&format!("plugin: {w}"));
+        }
+    }
+    let mut prompt = opts.prompt.clone();
+    if let Some(x) = plugins.expand_command(&prompt) {
+        if !opts.quiet {
+            rep.error(&x.notice);
+        }
+        prompt = x.prompt;
+    } else if !opts.quiet {
+        if let Some(tok) = prompt.trim_start().strip_prefix('/').and_then(|r| r.split_whitespace().next()) {
+            if let Some((_, forms)) = plugins.ambiguous_commands().into_iter().find(|(n, _)| n == tok) {
+                rep.error(&format!(
+                    "command: /{tok} is defined by several plugins; use {} (sent as plain text)",
+                    forms.join(" or ")
+                ));
+            }
+        }
+    }
+    let mut params = turn_params(&sid, &prompt, Some(opts.permission_mode), opts.accept.clone());
     params.overrides.system_prompt = opts.context.system_prompt();
     let orch = opts.orchestrator.as_ref().is_some_and(|c| c.enabled);
     let params = crate::client::with_orchestrator(params, opts.orchestrator.clone());

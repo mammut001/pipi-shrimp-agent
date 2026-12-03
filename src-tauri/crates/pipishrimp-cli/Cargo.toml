@@ -13,6 +13,7 @@ path = "src/main.rs"
 pipishrimp-protocol = { path = "../pipishrimp-protocol" }
 pipishrimp-core = { path = "../pipishrimp-core" }
 pipishrimp-runtime = { path = "../pipishrimp-runtime" }
+pipishrimp-plugins = { path = "../pipishrimp-plugins" }
 pipishrimp-engine = { path = "../pipishrimp-engine", default-features = false }
 clap = { version = "4", features = ["derive"] }
 tokio = { version = "1.0", features = ["full"] }

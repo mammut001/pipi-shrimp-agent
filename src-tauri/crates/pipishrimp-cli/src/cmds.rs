@@ -358,8 +358,54 @@ impl Check<'_> {
         let _ = writeln!(self.out, "  {BAD} {what:<20} {detail}");
         let _ = writeln!(self.out, "      fix: {fix}");
     }
+    /// Reported, but does not fail the run.
+    fn warn(&mut self, what: &str, detail: &str, fix: &str) {
+        let _ = writeln!(self.out, "  ! {what:<20} {detail}");
+        let _ = writeln!(self.out, "      fix: {fix}");
+    }
     fn skip(&mut self, what: &str, why: &str) {
         let _ = writeln!(self.out, "  - {what:<20} skipped ({why})");
+    }
+}
+
+fn doctor_plugins(c: &mut Check<'_>, paths: &pipishrimp_plugins::Paths) {
+    use crate::plugin_cmds::{reserved_commands, CLI_VERSION};
+    use pipishrimp_plugins::{inspect_all, LoadOptions, PluginRegistry, ProblemKind};
+    let list = match inspect_all(paths, CLI_VERSION) {
+        Ok(l) => l,
+        Err(e) => {
+            c.fail("plugins", &format!("{e:#}"), "fix or delete the plugins state file; installed plugins stay on disk");
+            return;
+        }
+    };
+    if list.is_empty() {
+        c.skip("plugins", "none installed");
+        return;
+    }
+    let enabled = list.iter().filter(|s| s.enabled).count();
+    c.pass("plugins", &format!("{} installed, {enabled} enabled", list.len()));
+    for s in &list {
+        let Some(p) = &s.problem else { continue };
+        let (label, fix) = match p.kind {
+            ProblemKind::Invalid => ("manifest invalid", "fix plugin.toml and reinstall with --force, or `pipishrimp plugin remove`"),
+            ProblemKind::Checksum => ("checksum mismatch", "files changed after install: reinstall with --force, or `pipishrimp plugin remove`"),
+            ProblemKind::Compat => ("not compatible", "upgrade pipishrimp or install a compatible plugin version"),
+            ProblemKind::Missing => ("package missing", "reinstall the plugin or `pipishrimp plugin remove`"),
+        };
+        c.fail(label, &format!("{} {}: {}", s.name, s.version, p.message), fix);
+    }
+    let mut o = LoadOptions::new(CLI_VERSION, reserved_commands());
+    o.paths = Some(paths.clone());
+    let reg = PluginRegistry::load(o);
+    for (name, forms) in reg.ambiguous_commands() {
+        c.warn(
+            "ambiguous command",
+            &format!("/{name} is defined by {}", forms.join(" and ")),
+            &format!("use the qualified form ({}) or disable one plugin", forms.join(" / ")),
+        );
+    }
+    for w in reg.warnings().iter().filter(|w| w.contains("shadow")) {
+        c.fail("reserved command", w, "the plugin's command was skipped; ask the author to rename it");
     }
 }
 
@@ -489,6 +535,15 @@ pub async fn doctor(
         ),
     }
 
+    // 6. plugins
+    doctor_plugins(
+        &mut c,
+        &pipishrimp_plugins::Paths {
+            config_dir: cfg_path.parent().map(Path::to_path_buf).unwrap_or_default(),
+            data_dir: data_dir.to_path_buf(),
+        },
+    );
+
     let failed = c.failed;
     let _ = writeln!(c.out, "{}", if failed { "some checks failed" } else { "all checks passed" });
     if failed {
@@ -518,6 +573,52 @@ mod tests {
         )
         .unwrap();
         (d, p)
+    }
+
+    #[test]
+    fn doctor_plugins_reports_counts_tamper_and_ambiguity() {
+        use pipishrimp_plugins::{install, Consent, InstallOptions, Paths};
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths { config_dir: t.path().join("cfg"), data_dir: t.path().join("data") };
+        let run = |paths: &Paths| {
+            let mut out = Vec::new();
+            let failed = {
+                let mut c = Check { out: &mut out, failed: false };
+                doctor_plugins(&mut c, paths);
+                c.failed
+            };
+            (failed, String::from_utf8(out).unwrap())
+        };
+        let (failed, s) = run(&paths);
+        assert!(!failed && s.contains("none installed"), "{s}");
+
+        let mk = |name: &str| {
+            let d = t.path().join(format!("src-{name}"));
+            std::fs::create_dir_all(d.join("commands")).unwrap();
+            std::fs::write(d.join("commands/dup.md"), "x").unwrap();
+            std::fs::write(
+                d.join("plugin.toml"),
+                format!("[plugin]\nname = \"{name}\"\nversion = \"1.0.0\"\n[[commands]]\nname = \"dup\"\nfile = \"commands/dup.md\"\n"),
+            )
+            .unwrap();
+            let o = InstallOptions {
+                link: false,
+                force: false,
+                cli_version: crate::plugin_cmds::CLI_VERSION.into(),
+                reserved_commands: vec![],
+                consent: Consent::Yes,
+            };
+            install(&paths, &d, o, &mut Vec::new()).unwrap().unwrap();
+        };
+        mk("aaa");
+        mk("bbb");
+        let (failed, s) = run(&paths);
+        assert!(!failed, "ambiguity only warns: {s}");
+        assert!(s.contains("2 installed, 2 enabled") && s.contains("ambiguous command") && s.contains("aaa:dup"), "{s}");
+
+        std::fs::write(paths.version_dir("bbb", "1.0.0").join("commands/dup.md"), "tampered").unwrap();
+        let (failed, s) = run(&paths);
+        assert!(failed && s.contains("checksum mismatch"), "{s}");
     }
 
     #[test]
