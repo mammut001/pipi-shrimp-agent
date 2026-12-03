@@ -16,7 +16,7 @@ use crate::traits::{ToolContext, ToolExecutor, ToolOutput, ToolSpec};
 use async_trait::async_trait;
 use pipishrimp_protocol::{
     capability, method, CapabilityCancelParams, CapabilityInvokeParams, CapabilityInvokeResult,
-    RiskLevel, RpcError, ToolCall,
+    RiskLevel, RpcError, ToolCall, ToolGateParams, ToolGateResult,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -28,7 +28,7 @@ use tokio::sync::{mpsc, oneshot};
 /// Default time a client gets to answer one `capability.invoke`.
 pub const DEFAULT_CAPABILITY_TIMEOUT: Duration = Duration::from_secs(120);
 
-type Reply = Result<CapabilityInvokeResult, RpcError>;
+type Reply = Result<Value, RpcError>;
 
 /// Why a capability call did not produce a client result.
 #[derive(Debug, Clone)]
@@ -112,11 +112,7 @@ impl ClientLink {
                 message: "malformed error from client".into(),
                 data: None,
             })),
-            _ => Ok(serde_json::from_value(response.get("result").cloned().unwrap_or(Value::Null))
-                .unwrap_or_else(|e| CapabilityInvokeResult {
-                    content: format!("invalid result from client: {e}"),
-                    is_error: true,
-                })),
+            _ => Ok(response.get("result").cloned().unwrap_or(Value::Null)),
         };
         tx.send(reply).is_ok()
     }
@@ -140,14 +136,7 @@ impl ClientLink {
         ctx: &ToolContext,
         timeout: Duration,
     ) -> Result<CapabilityInvokeResult, CapabilityError> {
-        let request_id = format!("cap-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
-        let (tx, rx) = oneshot::channel();
-        match self.pending.lock().unwrap().as_mut() {
-            Some(m) => {
-                m.insert(request_id.clone(), tx);
-            }
-            None => return Err(CapabilityError::Disconnected),
-        }
+        let request_id = self.new_request_id("cap");
         let params = CapabilityInvokeParams {
             capability: capability.to_string(),
             tool: call.name.clone(),
@@ -156,10 +145,65 @@ impl ClientLink {
             turn_id: ctx.turn_id.clone(),
             request_id: request_id.clone(),
         };
+        let value = self
+            .request(request_id, method::CAPABILITY_INVOKE, json!(params), ctx, timeout)
+            .await?;
+        Ok(serde_json::from_value(value).unwrap_or_else(|e| CapabilityInvokeResult {
+            content: format!("invalid result from client: {e}"),
+            is_error: true,
+        }))
+    }
+
+    /// Issue one `tool.gate` and wait for the answer. Every failure is an
+    /// `Err`: callers must treat it as a denial (fail closed).
+    pub async fn tool_gate(
+        &self,
+        call: &ToolCall,
+        arguments: Value,
+        ctx: &ToolContext,
+        timeout: Duration,
+    ) -> Result<ToolGateResult, CapabilityError> {
+        let request_id = self.new_request_id("gate");
+        let params = ToolGateParams {
+            session_id: ctx.session_id.clone(),
+            turn_id: ctx.turn_id.clone(),
+            tool_call_id: call.id.clone(),
+            tool: call.name.clone(),
+            arguments,
+            request_id: request_id.clone(),
+        };
+        let value = self
+            .request(request_id, method::TOOL_GATE, json!(params), ctx, timeout)
+            .await?;
+        serde_json::from_value(value).map_err(|e| CapabilityError::BadResult(e.to_string()))
+    }
+
+    fn new_request_id(&self, prefix: &str) -> String {
+        format!("{prefix}-{}", self.next_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Send one core -> client request and wait for its answer, the turn's
+    /// cancellation or the timeout. Whenever this ends without an answer the
+    /// client is told (`capability.cancel`) and a late response is ignored.
+    async fn request(
+        &self,
+        request_id: String,
+        rpc_method: &str,
+        params: Value,
+        ctx: &ToolContext,
+        timeout: Duration,
+    ) -> Result<Value, CapabilityError> {
+        let (tx, rx) = oneshot::channel();
+        match self.pending.lock().unwrap().as_mut() {
+            Some(m) => {
+                m.insert(request_id.clone(), tx);
+            }
+            None => return Err(CapabilityError::Disconnected),
+        }
         let line = json!({
             "jsonrpc": "2.0",
             "id": request_id,
-            "method": method::CAPABILITY_INVOKE,
+            "method": rpc_method,
             "params": params,
         });
         if !self.send(&line) {
