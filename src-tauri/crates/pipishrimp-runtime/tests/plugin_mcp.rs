@@ -83,6 +83,7 @@ fn rig_with(timeout_secs: u64, policy: RestartPolicy, tweak: impl FnOnce(&Path))
             cli_version: "0.0.6".into(),
             reserved_commands: vec![],
             consent: Consent::Yes,
+            extra: Default::default(),
         },
         &mut out,
     )

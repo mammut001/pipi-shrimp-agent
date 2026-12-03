@@ -300,7 +300,16 @@ pub fn draw(f: &mut Frame, s: &ChatState) {
     let inner_w = (area.width as usize).saturating_sub(2).max(2);
     let (rows, (crow, ccol)) = layout_input(s.input.text(), s.input.cursor(), inner_w);
     let visible = rows.len().clamp(1, INPUT_MAX_ROWS);
-    let perm_h = if s.pending.is_some() { 3 } else { 0 };
+    let offer_bar = if s.pending.is_none() {
+        s.offer_bar()
+    } else {
+        None
+    };
+    let perm_h = if s.pending.is_some() || offer_bar.is_some() {
+        3
+    } else {
+        0
+    };
 
     // Transcript first: the indicator row depends on whether we are scrolled up.
     let fixed_h = perm_h + visible as u16 + 2 + 1;
@@ -381,6 +390,17 @@ pub fn draw(f: &mut Frame, s: &ChatState) {
         );
     }
 
+    if let Some((q, keys)) = &offer_bar {
+        let text = vec![
+            Line::from(truncate(q, (area.width as usize).saturating_sub(2).max(8))),
+            Line::from(Span::styled(*keys, Style::default().fg(Color::Yellow))),
+        ];
+        f.render_widget(
+            Paragraph::new(text).block(UiBlock::default().borders(Borders::TOP).title(" plugin ")),
+            perm_area,
+        );
+    }
+
     let menu = s.menu_view();
     let title = if s.busy {
         " message (Ctrl-C cancels) "
@@ -417,7 +437,7 @@ pub fn draw(f: &mut Frame, s: &ChatState) {
         Paragraph::new(shown_rows).block(UiBlock::default().borders(Borders::ALL).title(title)),
         input_area,
     );
-    if s.pending.is_none() {
+    if s.pending.is_none() && offer_bar.is_none() {
         f.set_cursor_position((
             input_area.x + 1 + ccol as u16,
             input_area.y + 1 + (crow - top) as u16,
@@ -854,5 +874,33 @@ mod tests {
                     .contains("all done".replace(" ", "").as_str()),
             "{out}"
         );
+    }
+
+    #[test]
+    fn offer_bar_replaces_the_input_cursor_and_shows_the_keys() {
+        use super::super::offer::{Offer, OfferPhase};
+        let mut s = ChatState {
+            offer: Some(Offer {
+                plugin: "docs-skills".into(),
+                command: "review".into(),
+                input: "/review x".into(),
+                phase: OfferPhase::Ask,
+            }),
+            ..Default::default()
+        };
+        let d = dump(&s, 90, 14);
+        assert!(
+            d.contains("plugin")
+                && d.contains("Install the \"docs-skills\" plugin to get /review?"),
+            "{d}"
+        );
+        assert!(
+            d.contains("y: fetch details") && d.contains("n / Esc / Enter"),
+            "{d}"
+        );
+        // while fetching there is no bar
+        s.offer.as_mut().unwrap().phase = OfferPhase::Fetching;
+        let d = dump(&s, 90, 14);
+        assert!(!d.contains("y: fetch details"), "{d}");
     }
 }

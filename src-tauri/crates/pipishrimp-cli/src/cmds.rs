@@ -218,6 +218,7 @@ pub fn logout(
             cfg_path,
             &Config {
                 orchestrator: cfg.as_ref().and_then(|c| c.orchestrator.clone()),
+                plugins: cfg.as_ref().and_then(|c| c.plugins.clone()),
                 ..Default::default()
             },
         ) {
@@ -741,6 +742,7 @@ mod tests {
                 base_url: url.map(String::from),
                 model: Some("m1".into()),
                 orchestrator: None,
+                plugins: None,
             },
         )
         .unwrap();
@@ -785,6 +787,7 @@ mod tests {
                 cli_version: crate::plugin_cmds::CLI_VERSION.into(),
                 reserved_commands: vec![],
                 consent: Consent::Yes,
+                extra: Default::default(),
             };
             install(&paths, &d, o, &mut Vec::new()).unwrap().unwrap();
         };
@@ -900,6 +903,33 @@ mod tests {
             "other keys untouched"
         );
         assert_eq!(config::load_from(&p).unwrap().unwrap(), Config::default());
+    }
+
+    #[test]
+    fn logout_keeps_the_plugin_registry_setting() {
+        let (_d, p) = setup("openai", None);
+        let mut cfg = config::load_from(&p).unwrap().unwrap();
+        cfg.plugins = Some(config::PluginSettings {
+            registry: Some("https://example.org/index.json".into()),
+        });
+        config::save_to(&p, &cfg).unwrap();
+        let store = MemorySecretStore::default();
+        store.set(&account_for("openai"), "sk-x").unwrap();
+        let code = logout(
+            &store,
+            &p,
+            None,
+            true,
+            &mut std::io::empty(),
+            &mut Vec::new(),
+        );
+        assert_eq!(code, 0);
+        let after = config::load_from(&p).unwrap().unwrap();
+        assert_eq!(after.provider, None);
+        assert_eq!(
+            after.plugins.unwrap().registry.as_deref(),
+            Some("https://example.org/index.json")
+        );
     }
 
     #[test]

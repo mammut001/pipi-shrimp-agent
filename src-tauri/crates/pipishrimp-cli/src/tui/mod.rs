@@ -6,6 +6,7 @@ pub mod commands;
 pub mod input;
 pub mod markdown;
 pub mod menu;
+pub mod offer;
 pub mod panel;
 pub mod render;
 pub mod state;

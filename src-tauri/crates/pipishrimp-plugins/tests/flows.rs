@@ -35,6 +35,7 @@ fn opts<'a>(consent: Consent<'a>) -> InstallOptions<'a> {
         cli_version: VER.into(),
         reserved_commands: vec!["help".into(), "model".into()],
         consent,
+        extra: Default::default(),
     }
 }
 

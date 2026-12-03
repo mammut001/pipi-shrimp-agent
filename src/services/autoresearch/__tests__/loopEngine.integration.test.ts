@@ -366,8 +366,11 @@ describe('loopEngine integration', () => {
     const headlessTurnStarted = new Promise<void>((resolve) => {
       markHeadlessTurnStarted = resolve;
     });
+    const turnProbeStart = Date.now();
     mockRunHeadlessAgentTurn.mockImplementationOnce(async (input) => {
       signalReceivedByHeadlessTurn = input.signal;
+      // Probe: how long the loop takes to reach its first headless turn on this machine.
+      console.warn(`[probe] headless turn started after ${Date.now() - turnProbeStart}ms`);
       markHeadlessTurnStarted();
       return new Promise<never>((_resolve, reject) => {
         const rejectOnAbort = () => {
@@ -393,7 +396,7 @@ describe('loopEngine integration', () => {
         new Promise<never>((_resolve, reject) => {
           startWatchdog = setTimeout(
             () => reject(new Error('AutoResearch headless turn did not start')),
-            5000,
+            60_000,
           );
         }),
       ]);

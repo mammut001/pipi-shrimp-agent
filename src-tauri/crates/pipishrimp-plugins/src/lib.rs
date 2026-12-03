@@ -1,20 +1,30 @@
-//! Plugin system, phase 1: package format, install/state, registry, skills and
-//! slash-command prompt templates. See `docs/design/plugins.md`.
+//! Plugin system: package format, install/state, loader of installed plugins, skills and
+//! slash-command prompt templates (phase 1); registry index client, download, safe extraction,
+//! updates, packing and suggestions (phase 2). See `docs/design/plugins.md`.
 //!
 //! Nothing here executes plugin code: skills and commands are prompt text only.
 
+pub mod client;
+pub mod extract;
+pub mod fetch;
 pub mod frontmatter;
+pub mod index;
 pub mod install;
 pub mod manifest;
 pub mod mcp;
+pub mod pack;
 pub mod package;
 pub mod registry;
+pub mod registry_install;
 pub mod signature;
 pub mod state;
+pub mod suggest;
 pub mod supervisor;
 pub mod template;
 
-pub use install::{install, remove, set_enabled, Consent, InstallOptions, InstallReport};
+pub use install::{
+    install, remove, set_enabled, Consent, InstallExtra, InstallOptions, InstallReport,
+};
 pub use manifest::{Manifest, PROTOCOL_VERSION};
 pub use mcp::{McpServerDecl, McpServerEntry};
 pub use registry::{

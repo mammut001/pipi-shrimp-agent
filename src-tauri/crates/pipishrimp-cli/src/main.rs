@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -28,8 +29,10 @@ Examples:
   pipishrimp config set orchestrator on     persist orchestrator mode (also /orchestrate in the chat)
   pipishrimp config set worker-model explore <id>   worker model per role (or `default`)
   pipishrimp context                 list the AGENTS.md / CLAUDE.md files the agent would load here
-  pipishrimp plugin install ./my-plugin   install a local plugin (asks first; --yes to skip)
-  pipishrimp plugin list             installed plugins; also: info|enable|disable|remove <name>
+  pipishrimp plugin search [term]    browse the plugin registry (fetched only by plugin commands)
+  pipishrimp plugin install docs-skills   install from the registry (or ./my-plugin from a directory); asks first, --yes skips
+  pipishrimp plugin update --check   show which installed plugins have a newer version
+  pipishrimp plugin list             installed plugins; also: info|enable|disable|remove|update|refresh|pack
   pipishrimp run \"/review the auth module\"   run a plugin slash command headless (--no-plugins disables)
   pipishrimp doctor                  check config, keychain, provider reachability and storage
   pipishrimp logout --provider groq  forget a saved key
@@ -51,6 +54,9 @@ struct Cli {
     /// Do not load plugins (skills, slash commands) for this run (also PIPISHRIMP_NO_PLUGINS=1)
     #[arg(long, global = true)]
     no_plugins: bool,
+    /// Never use the network for plugins: registry index from the cache only (also PIPISHRIMP_OFFLINE=1)
+    #[arg(long, global = true)]
+    offline: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -108,10 +114,11 @@ enum SetCmd {
 
 #[derive(Subcommand)]
 enum PluginCmd {
-    /// Install a plugin from a local directory (always shows what it provides and asks first)
+    /// Install a plugin: `<name>[@version]` from the registry, or a local directory (always
+    /// shows what it provides and asks first)
     Install {
-        /// Directory containing plugin.toml
-        dir: std::path::PathBuf,
+        /// Registry name (`docs-skills`, `docs-skills@1.0.0`) or a directory containing plugin.toml
+        source: String,
         /// Symlink the directory instead of copying it (development only)
         #[arg(long)]
         link: bool,
@@ -132,6 +139,35 @@ enum PluginCmd {
     Disable { name: String },
     /// Delete a plugin's files and state entry
     Remove { name: String },
+    /// Search the registry (name, description, keywords)
+    Search { term: Option<String> },
+    /// Update installed registry plugins (asks only when the declared permissions changed)
+    Update {
+        /// Only this plugin
+        name: Option<String>,
+        /// Only print what would be updated
+        #[arg(long)]
+        check: bool,
+        /// Skip the permission-change question (the diff is still printed)
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Fetch the registry index now and update the local cache
+    Refresh,
+    /// Validate a plugin directory and write a deterministic .tar.gz plus its registry entry
+    Pack {
+        /// Directory containing plugin.toml
+        dir: std::path::PathBuf,
+        /// Output directory (default: current directory)
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+        /// Prefix for the entry's url (default: the bare file name)
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Also merge the entry into this index.json (created when missing)
+        #[arg(long)]
+        index: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -220,6 +256,9 @@ fn main() -> ExitCode {
         || matches!(cli.command, Some(Command::Run { verbose: true, .. }));
     if matches!(cli.command, Some(Command::DemoOrchestrator)) {
         pipishrimp_cli::demo::prepare_env();
+    }
+    if cli.offline {
+        std::env::set_var(pipishrimp_plugins::fetch::ENV_OFFLINE, "1");
     }
     if cli.no_plugins {
         // Also reaches a child core (`PIPISHRIMP_CORE_CMD` / `serve`) through the environment.
@@ -362,7 +401,7 @@ async fn real_main(cli: Cli) -> i32 {
             &pipishrimp_cli::session::ContextLoader::from_process(),
             &mut std::io::stdout(),
         ),
-        Some(Command::Plugin { action }) => plugin(action),
+        Some(Command::Plugin { action }) => plugin(action).await,
         Some(Command::Serve) => {
             // stdout carries the protocol; diagnostics go to stderr.
             report(async {
@@ -409,34 +448,115 @@ async fn real_main(cli: Cli) -> i32 {
     }
 }
 
-fn plugin(action: PluginCmd) -> i32 {
+async fn plugin(action: PluginCmd) -> i32 {
     use pipishrimp_cli::plugin_cmds as pc;
+    use pipishrimp_cli::plugin_net as pn;
     use std::io::IsTerminal;
     let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
     let paths = match pc::paths_or_err(&mut err) {
         Ok(p) => p,
         Err(code) => return code,
     };
+    let tty = std::io::stdin().is_terminal();
     match action {
         PluginCmd::Install {
-            dir,
+            source,
             link,
             yes,
             force,
-        } => pc::install_cmd(
-            &paths,
-            &dir,
-            (link, force, yes),
-            std::io::stdin().is_terminal(),
-            &mut std::io::stdin().lock(),
-            &mut out,
-            &mut err,
-        ),
+        } => {
+            // An existing directory is a local install (phase 1); a bare name is the registry.
+            let path = std::path::Path::new(&source);
+            if path.is_dir() {
+                if pn::is_registry_spec(&source) && !source.contains('/') {
+                    let _ = writeln!(
+                        err,
+                        "note: ./{source} is a directory, installing it (not the registry plugin of the same name)"
+                    );
+                }
+                pc::install_cmd(
+                    &paths,
+                    path,
+                    (link, force, yes),
+                    tty,
+                    &mut std::io::stdin().lock(),
+                    &mut out,
+                    &mut err,
+                )
+            } else if pn::is_registry_spec(&source) {
+                if link {
+                    let _ = writeln!(err, "error: --link needs a local directory");
+                    return 2;
+                }
+                pn::install_registry_cmd(
+                    &paths,
+                    &source,
+                    (force, yes),
+                    tty,
+                    &mut std::io::stdin().lock(),
+                    &mut out,
+                    &mut err,
+                )
+                .await
+            } else {
+                let _ = writeln!(
+                    err,
+                    "error: '{source}' is not a directory and not a registry plugin name (use a name like `docs-skills[@version]` or a directory with plugin.toml)"
+                );
+                2
+            }
+        }
         PluginCmd::List => pc::list_cmd(&paths, &mut out, &mut err),
-        PluginCmd::Info { name } => pc::info_cmd(&paths, &name, &mut out, &mut err),
+        PluginCmd::Info { name } => {
+            // Installed plugins are described from disk; the registry is consulted only for
+            // plugins that came from it (or are not installed at all).
+            let installed = pipishrimp_plugins::inspect_all(&paths, pc::CLI_VERSION)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|s| s.name == name);
+            match installed {
+                Some(s) => {
+                    let code = pc::info_cmd(&paths, &name, &mut out, &mut err);
+                    if s.source.starts_with("registry:") {
+                        pn::info_registry_cmd(&paths, &name, true, &mut out, &mut err).await;
+                    }
+                    code
+                }
+                None => pn::info_registry_cmd(&paths, &name, false, &mut out, &mut err).await,
+            }
+        }
         PluginCmd::Enable { name } => pc::enable_cmd(&paths, &name, true, &mut out, &mut err),
         PluginCmd::Disable { name } => pc::enable_cmd(&paths, &name, false, &mut out, &mut err),
         PluginCmd::Remove { name } => pc::remove_cmd(&paths, &name, &mut out, &mut err),
+        PluginCmd::Search { term } => {
+            pn::search_cmd(&paths, term.as_deref(), &mut out, &mut err).await
+        }
+        PluginCmd::Update { name, check, yes } => {
+            pn::update_cmd(
+                &paths,
+                name.as_deref(),
+                (check, yes),
+                tty,
+                &mut std::io::stdin().lock(),
+                &mut out,
+                &mut err,
+            )
+            .await
+        }
+        PluginCmd::Refresh => pn::refresh_cmd(&paths, &mut out, &mut err).await,
+        PluginCmd::Pack {
+            dir,
+            out: out_dir,
+            base_url,
+            index,
+        } => pn::pack_cmd(
+            &dir,
+            out_dir.as_deref().unwrap_or(std::path::Path::new(".")),
+            base_url.as_deref(),
+            index.as_deref(),
+            &mut out,
+            &mut err,
+        ),
     }
 }
 

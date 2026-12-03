@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "_comment": "Hints only: plugins the project plans to publish. Used to offer an install when an unknown slash command matches; installing still goes through the registry index. Keep this list short.",
+  "plugins": [
+    {
+      "name": "docs-skills",
+      "description": "Documentation writing skill and a /review prompt",
+      "suggest": { "commands": ["review"], "keywords": ["docx", "pdf", "xlsx"], "file_globs": ["*.docx", "*.pdf", "*.xlsx"] }
+    },
+    {
+      "name": "orchestrator",
+      "description": "Parallel worker agents (spawn_agent) as a plugin",
+      "suggest": { "commands": ["orchestrate", "agents"], "keywords": ["spawn agents", "parallel agents"], "file_globs": [] }
+    },
+    {
+      "name": "browser",
+      "description": "Browser automation tools",
+      "suggest": { "commands": ["browse", "browser"], "keywords": ["open the page", "screenshot the site"], "file_globs": [] }
+    },
+    {
+      "name": "mcp-tools",
+      "description": "MCP server integration",
+      "suggest": { "commands": ["mcp"], "keywords": ["mcp server"], "file_globs": [] }
+    }
+  ]
+}

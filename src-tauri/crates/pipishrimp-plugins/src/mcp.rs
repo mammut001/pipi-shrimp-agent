@@ -369,12 +369,18 @@ pub fn is_secret_name(name: &str) -> bool {
 
 /// The MCP part of the install consent text (empty without servers).
 pub fn consent_block(servers: &[McpServerDecl]) -> String {
-    if servers.is_empty() {
+    consent_block_lines(&summary_lines(servers))
+}
+
+/// Same block from already formatted server lines (a registry entry only knows the names before
+/// the package is downloaded).
+pub fn consent_block_lines(lines: &[String]) -> String {
+    if lines.is_empty() {
         return String::new();
     }
     let mut s =
         String::from("    mcp servers (each starts a background process on your machine):\n");
-    for line in summary_lines(servers) {
+    for line in lines {
         s.push_str(&format!("      {line}\n"));
     }
     s

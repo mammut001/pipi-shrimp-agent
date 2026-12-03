@@ -11,6 +11,7 @@ use ratatui::crossterm::execute;
 use tokio::sync::mpsc;
 
 use super::input::{self, History};
+use super::offer::{spawn_effect, AfterInstall, OfferEffect, OfferEvent};
 use super::render;
 use super::state::{Action, ChatState, Command};
 use super::term;
@@ -21,11 +22,32 @@ use crate::onboarding::resolve::{resolve, Overrides, ResolveError};
 use crate::onboarding::secrets::SecretStore;
 use crate::onboarding::state::{Action as OAction, OnboardState};
 use crate::onboarding::{self, config, validate};
+use crate::plugin_net::{BoxFut, OfferPlan, PluginInstaller, RegistryInstaller};
 use crate::session;
 
 enum Mode {
     Chat,
     Onboard(Box<OnboardState>),
+}
+
+/// What `handle_action` needs for plugin offers.
+struct Services {
+    installer: Arc<dyn PluginInstaller>,
+    offer_tx: mpsc::UnboundedSender<OfferEvent>,
+}
+
+/// Installer used when there is no config/data directory (offers then explain why).
+struct NoInstaller;
+
+impl PluginInstaller for NoInstaller {
+    fn prepare(&self, _plugin: &str) -> BoxFut<Result<OfferPlan, String>> {
+        Box::pin(async {
+            Err("no config/data directory available (set PIPISHRIMP_CONFIG_DIR and PIPI_SHRIMP_DATA_DIR)".to_string())
+        })
+    }
+    fn install(&self, _plan: OfferPlan) -> BoxFut<Result<String, String>> {
+        Box::pin(async { Err("nothing to install".to_string()) })
+    }
 }
 
 enum Internal {
@@ -38,17 +60,32 @@ pub async fn run_tui(
     launcher: &dyn CoreLauncher,
     store: Arc<dyn SecretStore>,
 ) -> anyhow::Result<()> {
-    run(launcher, store, false, vec![]).await
+    run_tui_with_commands(launcher, store, vec![]).await
 }
 
 /// Like [`run_tui`], with extra slash commands (e.g. from plugins) added to the
-/// autocomplete catalog. They never shadow built-ins.
+/// autocomplete catalog. They never shadow built-ins. Accepted plugin offers install from the
+/// registry configured for this process.
 pub async fn run_tui_with_commands(
     launcher: &dyn CoreLauncher,
     store: Arc<dyn SecretStore>,
     extra: Vec<super::commands::CommandEntry>,
 ) -> anyhow::Result<()> {
-    run(launcher, store, false, extra).await
+    let installer: Arc<dyn PluginInstaller> = match RegistryInstaller::from_process() {
+        Some(i) => Arc::new(i),
+        None => Arc::new(NoInstaller),
+    };
+    run(launcher, store, false, extra, installer).await
+}
+
+/// Like [`run_tui_with_commands`] with an explicit installer (tests, demos).
+pub async fn run_tui_with_installer(
+    launcher: &dyn CoreLauncher,
+    store: Arc<dyn SecretStore>,
+    extra: Vec<super::commands::CommandEntry>,
+    installer: Arc<dyn PluginInstaller>,
+) -> anyhow::Result<()> {
+    run(launcher, store, false, extra, installer).await
 }
 
 /// `pipishrimp login` / `config`: onboarding only, then exit.
@@ -59,7 +96,7 @@ pub async fn run_login(store: Arc<dyn SecretStore>) -> anyhow::Result<()> {
             anyhow::bail!("login does not start a core")
         }
     }
-    run(&NoCore, store, true, vec![]).await
+    run(&NoCore, store, true, vec![], Arc::new(NoInstaller)).await
 }
 
 async fn next_event(rx: &mut Option<EventRx>) -> Option<pipishrimp_protocol::EventEnvelope> {
@@ -86,6 +123,7 @@ async fn run(
     store: Arc<dyn SecretStore>,
     login_only: bool,
     extra_commands: Vec<super::commands::CommandEntry>,
+    installer: Arc<dyn PluginInstaller>,
 ) -> anyhow::Result<()> {
     let mut chat = ChatState::default();
     chat.catalog.extend(extra_commands);
@@ -134,6 +172,11 @@ async fn run(
         }
     });
     let (int_tx, mut int_rx) = mpsc::unbounded_channel::<Internal>();
+    let (offer_tx, mut offer_rx) = mpsc::unbounded_channel::<OfferEvent>();
+    let svc = Services {
+        installer,
+        offer_tx,
+    };
 
     let mut terminal = ratatui::init();
     term::chain_panic_hook();
@@ -208,7 +251,7 @@ async fn run(
                             if action == Action::Redraw {
                                 let _ = terminal.clear();
                             }
-                            if handle_action(action, &mut chat, &mut client, &mut events, &mut mode, launcher, store.as_ref()).await {
+                            if handle_action(action, &mut chat, &mut client, &mut events, &mut mode, launcher, store.as_ref(), &svc).await {
                                 break;
                             }
                         }
@@ -232,6 +275,10 @@ async fn run(
                             }
                         }
                     }
+                }
+                Some(ev) = offer_rx.recv() => {
+                    let effect = chat.offer_event(ev);
+                    handle_offer_effect(effect, &mut chat, &client, &svc).await;
                 }
                 ev = next_event(&mut events) => {
                     match ev {
@@ -379,6 +426,7 @@ async fn send_user_turn(
 }
 
 /// Returns true to quit.
+#[allow(clippy::too_many_arguments)]
 async fn handle_action(
     action: Action,
     chat: &mut ChatState,
@@ -387,6 +435,7 @@ async fn handle_action(
     mode: &mut Mode,
     launcher: &dyn CoreLauncher,
     store: &dyn SecretStore,
+    svc: &Services,
 ) -> bool {
     match action {
         Action::None | Action::Redraw => {}
@@ -413,6 +462,7 @@ async fn handle_action(
                 });
             }
         }
+        Action::Offer(effect) => handle_offer_effect(effect, chat, client, svc).await,
         Action::Submit(text) => send_user_turn(chat, client, &text, &text).await,
         Action::Command(cmd) => match cmd {
             Command::Help => {
@@ -422,6 +472,10 @@ async fn handle_action(
             Command::Context => {
                 chat.context.refresh();
                 let t = chat.context.describe();
+                chat.notice(t);
+            }
+            Command::Plugins => {
+                let t = crate::plugin_cmds::plugins_summary();
                 chat.notice(t);
             }
             Command::Orchestrate(arg) => orchestrate(arg, chat, client.as_ref(), store).await,
@@ -491,8 +545,16 @@ async fn handle_action(
                         send_user_turn(chat, client, &t, &exp.prompt).await;
                     }
                 } else {
-                    let m = chat.catalog.unknown_message(&t);
-                    chat.notice(m);
+                    // An unknown command an uninstalled plugin is known to provide: offer it (once
+                    // per plugin and session, never when dismissed). Nothing is fetched yet.
+                    let offered = match crate::plugin_cmds::process_suggest_ctx() {
+                        Some(ctx) => chat.offer_for_unknown(&t, &ctx),
+                        None => false,
+                    };
+                    if !offered {
+                        let m = chat.catalog.unknown_message(&t);
+                        chat.notice(m);
+                    }
                 }
             }
             Command::Quit => return true,
@@ -551,6 +613,46 @@ async fn handle_action(
     }
     let _ = store;
     false
+}
+
+/// Carry out what the offer state machine asked for.
+async fn handle_offer_effect(
+    effect: OfferEffect,
+    chat: &mut ChatState,
+    client: &Option<Client>,
+    svc: &Services,
+) {
+    match &effect {
+        OfferEffect::None => {}
+        OfferEffect::Fetch { .. } | OfferEffect::Install(_) => {
+            spawn_effect(&effect, &svc.installer, &svc.offer_tx)
+        }
+        OfferEffect::Dismiss { plugin } => {
+            if let Some(paths) = pipishrimp_plugins::Paths::from_env() {
+                if let Err(e) = pipishrimp_plugins::suggest::dismiss(&paths, plugin) {
+                    chat.notice(format!("could not remember that choice: {e}"));
+                }
+            }
+        }
+        OfferEffect::Installed { input } => {
+            // New commands and skills work now, without a restart: reload the registry, extend the
+            // autocomplete catalog (the next turn's system prompt picks up the skills block), and
+            // run what the user originally typed.
+            let reg = crate::plugin_cmds::load_registry();
+            match chat.after_install(reg, input) {
+                AfterInstall::Run { notice, prompt } => {
+                    chat.notice(notice);
+                    send_user_turn(chat, client, input, &prompt).await;
+                }
+                AfterInstall::Busy(cmd) => chat.notice(format!(
+                    "plugin installed; a turn is in progress, run {cmd} again when it finishes"
+                )),
+                AfterInstall::Missing(cmd) => chat.notice(format!(
+                    "plugin installed, but {cmd} did not become available (see /plugins)"
+                )),
+            }
+        }
+    }
 }
 
 /// `/orchestrate [on|off]`: switch the mode for this and future sessions.

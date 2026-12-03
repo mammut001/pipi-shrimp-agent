@@ -20,6 +20,18 @@ pub enum Consent<'a> {
     NonInteractive,
 }
 
+/// Extra information for installs that do not come from a plain local directory.
+#[derive(Debug, Clone, Default)]
+pub struct InstallExtra {
+    /// Recorded as the lock `source` and shown in the summary instead of the directory
+    /// (`registry:<url>`).
+    pub source_label: Option<String>,
+    /// sha256 of the downloaded archive, recorded in the lock file.
+    pub archive_sha256: Option<String>,
+    /// Do not print the full consent summary (an update whose permissions did not change).
+    pub quiet: bool,
+}
+
 pub struct InstallOptions<'a> {
     /// Symlink instead of copying (development only).
     pub link: bool,
@@ -28,6 +40,7 @@ pub struct InstallOptions<'a> {
     pub cli_version: String,
     pub reserved_commands: Vec<String>,
     pub consent: Consent<'a>,
+    pub extra: InstallExtra,
 }
 
 #[derive(Debug, Clone)]
@@ -41,8 +54,29 @@ pub struct InstallReport {
 /// `Ok(None)`: the user answered no.
 pub type InstallResult = Result<Option<InstallReport>>;
 
-/// The text shown before every install.
-pub fn consent_summary(m: &Manifest, source: &Path, link: bool) -> String {
+/// What the consent text is about; built from a manifest (after download) or from a registry
+/// entry (before download, e.g. the TUI offer).
+pub struct ConsentView<'a> {
+    pub name: &'a str,
+    pub version: &'a str,
+    pub description: &'a str,
+    pub source: String,
+    pub skills: Vec<String>,
+    /// Command names without the slash.
+    pub commands: Vec<String>,
+    /// One line per MCP server (each starts a background process). From a manifest this is
+    /// command + args; from a registry entry only the names are known before the download.
+    pub mcp: Vec<String>,
+    /// Number of MCP servers (`mcp` has several lines per server).
+    pub mcp_count: usize,
+    pub permissions: &'a crate::manifest::Permissions,
+}
+
+fn plural(k: usize, w: &str) -> String {
+    format!("{k} {w}{}", if k == 1 { "" } else { "s" })
+}
+
+pub fn consent_text(v: &ConsentView<'_>) -> String {
     let list = |v: &[String]| {
         if v.is_empty() {
             "none".to_string()
@@ -50,33 +84,31 @@ pub fn consent_summary(m: &Manifest, source: &Path, link: bool) -> String {
             v.join(", ")
         }
     };
-    let skills: Vec<String> = m.skills.iter().map(|s| s.path.clone()).collect();
-    let cmds: Vec<String> = m.commands.iter().map(|c| format!("/{}", c.name)).collect();
-    let p = &m.permissions;
-    let mut s = format!(
-        "Install plugin \"{}\" {}\n",
-        m.plugin.name, m.plugin.version
-    );
-    if !m.plugin.description.is_empty() {
-        s.push_str(&format!("  {}\n", m.plugin.description));
+    let cmds: Vec<String> = v.commands.iter().map(|c| format!("/{c}")).collect();
+    let p = v.permissions;
+    let mut provides = Vec::new();
+    if !v.skills.is_empty() {
+        provides.push(plural(v.skills.len(), "skill"));
     }
-    s.push_str(&format!(
-        "  source:     {} ({})\n",
-        source.display(),
-        if link {
-            "linked, development only"
-        } else {
-            "copied"
-        }
-    ));
-    s.push_str(&format!("  provides:   {}\n", m.provides()));
-    if !skills.is_empty() {
-        s.push_str(&format!("    skills:   {}\n", skills.join(", ")));
+    if !v.commands.is_empty() {
+        provides.push(plural(v.commands.len(), "command"));
+    }
+    if v.mcp_count > 0 {
+        provides.push(plural(v.mcp_count, "MCP server"));
+    }
+    let mut s = format!("Install plugin \"{}\" {}\n", v.name, v.version);
+    if !v.description.is_empty() {
+        s.push_str(&format!("  {}\n", v.description));
+    }
+    s.push_str(&format!("  source:     {}\n", v.source));
+    s.push_str(&format!("  provides:   {}\n", provides.join(", ")));
+    if !v.skills.is_empty() {
+        s.push_str(&format!("    skills:   {}\n", v.skills.join(", ")));
     }
     if !cmds.is_empty() {
         s.push_str(&format!("    commands: {}\n", cmds.join(", ")));
     }
-    s.push_str(&crate::mcp::consent_block(&m.mcp_servers));
+    s.push_str(&crate::mcp::consent_block_lines(&v.mcp));
     s.push_str("  declared permissions (shown, not enforced in this version):\n");
     s.push_str(&format!("    read files:  {}\n", list(&p.fs_read)));
     s.push_str(&format!("    write files: {}\n", list(&p.fs_write)));
@@ -86,7 +118,7 @@ pub fn consent_summary(m: &Manifest, source: &Path, link: bool) -> String {
         if p.exec { "yes" } else { "no" }
     ));
     s.push_str(&format!("    environment: {}\n", list(&p.env)));
-    if m.mcp_servers.is_empty() {
+    if v.mcp.is_empty() {
         s.push_str(
             "  Skills and commands are prompt text only: nothing in the package is executed,\n\
              \x20 and no install script runs. Plugin text is added to the model's instructions, so install\n\
@@ -101,6 +133,36 @@ pub fn consent_summary(m: &Manifest, source: &Path, link: bool) -> String {
         );
     }
     s
+}
+
+/// The text shown before every install.
+pub fn consent_summary(m: &Manifest, source: &Path, link: bool) -> String {
+    consent_summary_labeled(
+        m,
+        format!(
+            "{} ({})",
+            source.display(),
+            if link {
+                "linked, development only"
+            } else {
+                "copied"
+            }
+        ),
+    )
+}
+
+pub fn consent_summary_labeled(m: &Manifest, source: String) -> String {
+    consent_text(&ConsentView {
+        name: &m.plugin.name,
+        version: &m.plugin.version,
+        description: &m.plugin.description,
+        source,
+        skills: m.skills.iter().map(|s| s.path.clone()).collect(),
+        commands: m.commands.iter().map(|c| c.name.clone()).collect(),
+        mcp: crate::mcp::summary_lines(&m.mcp_servers),
+        mcp_count: m.mcp_servers.len(),
+        permissions: &m.permissions,
+    })
 }
 
 pub fn install(
@@ -144,7 +206,15 @@ pub fn install(
         );
     }
 
-    let _ = write!(out, "{}", consent_summary(&manifest, &canon_src, opts.link));
+    if !opts.extra.quiet {
+        let text = match &opts.extra.source_label {
+            Some(label) => {
+                consent_summary_labeled(&manifest, format!("{label} (downloaded, sha256 verified)"))
+            }
+            None => consent_summary(&manifest, &canon_src, opts.link),
+        };
+        let _ = write!(out, "{text}");
+    }
     let yes = match opts.consent {
         Consent::Yes => true,
         Consent::NonInteractive => {
@@ -196,8 +266,13 @@ pub fn install(
         name: name.clone(),
         version: version.clone(),
         sha256: sha.clone(),
-        source: canon_src.display().to_string(),
+        source: opts
+            .extra
+            .source_label
+            .clone()
+            .unwrap_or_else(|| canon_src.display().to_string()),
         linked: opts.link,
+        archive_sha256: opts.extra.archive_sha256.clone(),
     });
     let mut state = load_state(paths)?;
     state.plugins.insert(
@@ -217,7 +292,7 @@ pub fn install(
     }))
 }
 
-fn remove_version_dir(p: &Path) -> Result<()> {
+pub(crate) fn remove_version_dir(p: &Path) -> Result<()> {
     let m = fs::symlink_metadata(p)?;
     if m.file_type().is_symlink() {
         fs::remove_file(p)?; // never touches the linked source
@@ -263,4 +338,57 @@ pub fn remove(paths: &Paths, name: &str) -> Result<()> {
         let _ = fs::remove_dir(&dir);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod consent_view_tests {
+    use super::*;
+
+    /// Before a registry download only the server names are known: the summary must still say that
+    /// the package starts background processes and count the servers (not the summary lines).
+    #[test]
+    fn registry_view_with_mcp_servers_warns_about_background_processes() {
+        let perms = crate::manifest::Permissions::default();
+        let text = consent_text(&ConsentView {
+            name: "p",
+            version: "1.0.0",
+            description: "",
+            source: "registry:x (will be downloaded)".into(),
+            skills: vec![],
+            commands: vec!["rev".into()],
+            mcp: vec![
+                "a (command and arguments are shown once the package is downloaded)".into(),
+                "b (command and arguments are shown once the package is downloaded)".into(),
+            ],
+            mcp_count: 2,
+            permissions: &perms,
+        });
+        assert!(
+            text.contains("provides:   1 command, 2 MCP servers"),
+            "{text}"
+        );
+        assert!(
+            text.contains("starts a background process on your machine"),
+            "{text}"
+        );
+        assert!(text.contains("NOT sandboxed"), "{text}");
+    }
+
+    #[test]
+    fn view_without_mcp_servers_keeps_the_prompt_text_only_wording() {
+        let perms = crate::manifest::Permissions::default();
+        let text = consent_text(&ConsentView {
+            name: "p",
+            version: "1.0.0",
+            description: "",
+            source: "dir".into(),
+            skills: vec!["skills/a".into()],
+            commands: vec![],
+            mcp: vec![],
+            mcp_count: 0,
+            permissions: &perms,
+        });
+        assert!(!text.contains("background process"), "{text}");
+        assert!(text.contains("prompt text only"), "{text}");
+    }
 }

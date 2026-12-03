@@ -1,6 +1,6 @@
 # Plugins
 
-Status: agreed design. Phases 1 and 3 are implemented (see "Phase 1 as built" and "Phase 3 as built" at the end).
+Status: agreed design. Phases 1, 2 and 3 are implemented (see "Phase 1 as built", "Phase 2 as built" and "Phase 3 as built" at the end); later phases are not.
 
 ## Why
 
@@ -331,6 +331,108 @@ codes (0/1/2).
 **API for clients (TUI):** `pipishrimp_plugins::PluginRegistry::load(LoadOptions)`, `.commands()`, `.skills()`,
 `.expand_command(input) -> Option<ExpandedCommand {prompt, notice, ..}>`, `.summary()`, `.warnings()`; the CLI's
 `ContextLoader::plugins()` holds the registry and `ContextLoader::system_prompt()` already appends the skills block.
+
+Phase 1 did not include registry/network install, `update` or suggestions (now phase 2, below); MCP and tool-provider plugins are phases 3-5.
+
+## Phase 2 as built
+
+Registry install, consent, updates and suggestions. Code: `pipishrimp-plugins` (`index`, `fetch`, `client`,
+`extract`, `pack`, `registry_install`, `suggest`) and `pipishrimp-cli` (`plugin_net`, `plugin_cmds`, `tui/offer`).
+User guide and publishing: `docs/cli-plugins.md`; starter registry: `packaging/plugin-registry/`.
+
+**Index format** (JSON, `schema: 1`, at most 1 MiB):
+`{schema, updated?, plugins: [{name, description?, homepage?, license?, versions: [{version, url, sha256, size,
+compat: {pipishrimp?, protocol?}, provides: {skills: [paths], commands: [names]}, permissions: {fs_read, fs_write,
+network, exec, env}}], suggest: {commands, keywords, file_globs}}]}`. Required: `schema` (must be 1), `plugins`,
+per plugin `name` and non-empty `versions`, per version `version` (semver), `url`, `sha256` (64 lowercase hex),
+`size` (1 byte to 10 MiB) and a non-empty `provides`. Unknown fields are ignored (forward compatibility), except
+inside `permissions`, where an unknown permission kind is an error so that nothing the user should be told about is
+silently dropped. Caps: 500 plugins, 100 versions per plugin, 500 chars of description, 2048 of url, 50 entries of
+200 chars per permission list, 20 entries of 100 chars per suggest list. Duplicate plugin names and duplicate
+versions are errors. Decisions: `updated` is optional; `provides` lists skill directories and command names (not just
+counts) so consent can name them; `compat` fields are optional (absent = any), as in the manifest. `url` may be an
+absolute https URL or relative to the index location; a `file://` package URL is accepted only when the index itself
+is local (a remote index can never make the CLI read local files).
+
+**Registry location.** env `PIPISHRIMP_PLUGIN_INDEX` > `config.toml` `[plugins] registry` (additive; older files load,
+the table survives onboarding persist and logout like `[orchestrator]`) > the default constant
+`https://raw.githubusercontent.com/mammut001/pipishrimp-plugins/main/index.json` (not published yet: a 404 or network
+failure on the default says so and how to use another registry). Values: https URL, file path or `file://` URL.
+
+**Client and cache.** Fetching happens only inside `plugin search|install|update|refresh` and after an accepted offer;
+never at startup, never in the background. Cache: `<data dir>/plugins/.cache/index.json` (`{source, fetched_at, body}`),
+TTL 24 h, keyed by source (another registry's cache is ignored); a fresh cache is used without a request; an expired
+one triggers a fetch, and if that fails the stale copy is used with a notice (`using the cached registry index from 3d
+ago (registry unreachable: ...)`). `--offline` / `PIPISHRIMP_OFFLINE=1`: cache only (stale with a notice, none = a clear
+error), and package downloads are refused unless the registry is local. Local registries are read directly and not
+cached (also offline). Transport: https required (plain http only with `PIPISHRIMP_ALLOW_INSECURE_PLUGIN_SOURCES=1`),
+redirects at most 5 and https only, index 1 MiB and package 10 MiB caps enforced while streaming (a package is also
+capped at the `size` the index advertised), connect timeout 10 s, total 20 s (index) / 60 s (package),
+`User-Agent: pipishrimp/<version>`, no cookies or auth headers. reqwest with rustls (the CLI already used it); new
+dependencies are `tar` and `flate2` (pure-Rust backend) plus `serde_json`/`semver`/`tokio` features; the CLI tree still
+has none of the desktop stacks.
+
+**Download and extraction.** The archive is read into memory (at most 10 MiB), its size and sha256 are checked against
+the index (mismatch: nothing is written anywhere), then extracted into a fresh directory under `<data dir>/plugins/.tmp/`
+(removed afterwards). Refused: absolute paths, `..`, backslashes, drive prefixes, NUL, non-UTF-8 names, symlinks, hardlinks,
+devices and fifos, duplicate entries (also differing only in case), a path that is both file and directory, more than 200
+files, more than 10 MiB expanded (the decompressed stream is itself capped, so a gzip bomb stops early). Modes are
+normalised to 0644, or 0755 when the owner-execute bit was set; setuid/setgid/sticky never survive. A single top-level
+directory is stripped. Then the phase-1 pipeline runs unchanged (manifest validation, compat, reserved names, file scan,
+checksum, consent, state, lock) and the package's `plugin.toml` must equal the index entry in name, version, compat,
+provides and permissions (order-insensitive); any difference refuses the install and prints both permission sets. The lock
+entry gets `source = "registry:<index location>"` and `archive_sha256`.
+
+**Versions.** `select` takes the highest semver version whose `compat` matches this CLI and protocol 1; pre-release
+versions are never picked automatically and need `name@1.2.0-rc.1`. When nothing matches, the error names the newest
+version and why it does not fit. A pre-release CLI (`0.3.0-rc.1`) satisfies a range written for `0.3`.
+
+**Commands.** `plugin search [term]`, `info <name>` (installed: from disk, plus registry versions when it came from the
+registry; not installed: the registry entry), `install <name>[@version] [--yes] [--force]` (an existing directory with that
+name stays a phase-1 local install and a note says so; installing a plugin that is already installed is refused and points
+to `update`, or `--force`), `update [name] [--check] [--yes]`, `refresh`, `pack <dir> [--out] [--base-url] [--index]`.
+Exit codes as in phase 1 (0 ok, 1 failed/declined/unreachable, 2 usage or refusing to ask without a terminal). Consent for a
+registry install is asked after download and verification, from the package's own manifest (same text as a local install,
+with `source: registry:... (downloaded, sha256 verified)`), also in turbo mode.
+
+**Update semantics.** Candidates are plugins whose lock source is `registry:<the configured registry>` (local-path, linked
+and other-registry installs are skipped with the reason). The new package is downloaded, verified and extracted first;
+then its permissions are compared with the installed manifest. Identical: a one-line notice
+(`updating alpha 1.0.0 -> 1.1.0 (permissions unchanged)`), no question, also without a terminal. Changed: a `+`/`-`
+permission diff plus the full summary, then a question (`--yes` skips only the question; no terminal and no `--yes` =
+refuse, exit 2; applies in turbo mode too). Activation keeps the old version directory, writes the new one, lock and state
+(the existing pipeline), re-checks the plugin with the same inspection every start performs, and only then deletes the old
+version and its lock entry. Any failure restores the previous `plugins.toml` and `plugins.lock` byte for byte and removes the
+new directory. A disabled plugin stays disabled. Deviation from the original text of this doc: "update re-asks only when
+permissions or provided executables changed" - there are no executables yet, so only permissions matter; changed
+skills/commands are mentioned in the notice but need no question.
+
+**Packing.** `plugin pack` validates like an install (manifest, files, reserved command names), writes
+`<name>-<version>.tar.gz` deterministically (entries sorted by path, mtime 0, uid/gid 0, no names, modes 0644/0755, gzip header
+without name or time) and prints sha256, size and the index entry; `--base-url` prefixes the entry's `url`; `--index` merges the
+entry into an `index.json` (versions added or replaced, an existing plugin's `suggest` kept, plugins and versions sorted,
+`updated` set to today, written atomically, an invalid existing index is never overwritten).
+
+**Suggestions.** `crates/pipishrimp-plugins/data/suggestions.json` (embedded with `include_str!`) holds hints for
+`docs-skills` (`review`), `orchestrator` (`orchestrate`, `agents`), `browser` (`browse`, `browser`) and `mcp-tools` (`mcp`),
+clearly marked as hints; suggesting needs no network. Only `commands` trigger an offer in this version (`keywords` and
+`file_globs` are carried but unused). A command that is a built-in is never "unknown", so the orchestrator hints stay dormant
+until it leaves the core. Offer flow in the TUI (`tui/offer.rs`, a pure state machine tested with a fake installer):
+unknown `/cmd` matching an uninstalled plugin that is not in `plugins.toml` `[suggestions] dismissed` and was not offered this
+session -> one-line offer `[y/N]` -> `y`: background fetch of that index entry with a visible "fetching" notice -> consent
+summary (version, source, provides, permissions, "runs with your user permissions") and a second y/N -> `y`: background
+download + install -> plugin registry reloaded (`ContextLoader::reload_plugins`), catalog extended, skills block present in
+the next turn's system prompt, and the original input runs as the now-known command. `n`/Esc/Enter at the first question
+writes the dismissal; at the second it only cancels (decision: not remembered). Never auto-installs; nothing is fetched before
+the first `y`; one offer at a time; all failures (offline, unreachable, bad index, install error) become one notice line.
+Headless `run "/review x"` prints a one-line stderr hint (not with `--quiet`, `--no-plugins` or when installed) and sends the
+text unchanged. `/plugins` lists installed plugins with state.
+
+**Not done yet.** Signatures (index and packages are checked by sha256 only, from a location the user configured, and the index
+itself is unauthenticated: whoever controls it controls what is offered); sandboxing of the declared permissions; MCP-server and
+tool-provider plugin kinds (phases 3-5); keyword and file-glob suggestions; `/plugins search` and in-chat update/remove;
+`plugin.*` protocol methods and the desktop UI; installs from a repository or tarball URL outside a registry; the real registry
+repository (`mammut001/pipishrimp-plugins` does not exist yet).
 
 Not built yet: registry/network install, `update`, suggestions, MCP and tool-provider plugins (phases 2-5).
 

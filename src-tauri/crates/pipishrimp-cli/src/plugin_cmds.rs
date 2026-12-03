@@ -76,6 +76,107 @@ pub fn tui_command_entries(reg: &PluginRegistry) -> Vec<crate::tui::commands::Co
         .collect()
 }
 
+/// What the suggestion matcher needs from disk: installed and dismissed plugins, and the
+/// built-in command names (which are never "unknown").
+pub fn suggest_ctx(paths: &Paths) -> pipishrimp_plugins::suggest::SuggestCtx {
+    let mut c = pipishrimp_plugins::suggest::SuggestCtx::from_state(paths);
+    c.builtin = BUILTIN_SLASH_COMMANDS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    c
+}
+
+/// Stderr hint for headless `run "/review x"` when `/review` is an unknown command that an
+/// uninstalled plugin is known to provide. `None` when plugins are disabled, nothing matches or
+/// the plugin is already installed.
+pub fn headless_hint(prompt: &str) -> Option<String> {
+    if pipishrimp_plugins::truthy(
+        std::env::var(pipishrimp_plugins::DISABLE_ENV)
+            .ok()
+            .as_deref(),
+    ) {
+        return None;
+    }
+    let paths = Paths::from_env()?;
+    let ctx = suggest_ctx(&paths);
+    let h = pipishrimp_plugins::suggest::match_command(
+        prompt,
+        pipishrimp_plugins::suggest::embedded(),
+        &ctx,
+    )?;
+    let word = pipishrimp_plugins::suggest::command_word(prompt)?;
+    Some(pipishrimp_plugins::suggest::headless_hint(&word, &h.name))
+}
+
+/// [`suggest_ctx`] for this process; `None` when plugins are disabled (`--no-plugins`).
+pub fn process_suggest_ctx() -> Option<pipishrimp_plugins::suggest::SuggestCtx> {
+    if pipishrimp_plugins::truthy(
+        std::env::var(pipishrimp_plugins::DISABLE_ENV)
+            .ok()
+            .as_deref(),
+    ) {
+        return None;
+    }
+    Some(match Paths::from_env() {
+        Some(p) => suggest_ctx(&p),
+        None => pipishrimp_plugins::suggest::SuggestCtx {
+            builtin: BUILTIN_SLASH_COMMANDS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            ..Default::default()
+        },
+    })
+}
+
+/// Text for the TUI `/plugins` command: installed plugins with their state.
+pub fn plugins_summary() -> String {
+    let Some(paths) = Paths::from_env() else {
+        return "no config/data directory available".into();
+    };
+    plugins_summary_for(&paths)
+}
+
+pub fn plugins_summary_for(paths: &Paths) -> String {
+    let list = match inspect_all(paths, CLI_VERSION) {
+        Ok(l) => l,
+        Err(e) => return format!("{e:#}"),
+    };
+    if list.is_empty() {
+        return "no plugins installed. Browse the registry with `pipishrimp plugin search`, install with `pipishrimp plugin install <name>`".into();
+    }
+    let mut lines = vec![format!("{} plugin(s) installed:", list.len())];
+    for s in &list {
+        let state = match (&s.problem, s.enabled) {
+            (Some(p), _) => format!("problem: {}", p.message),
+            (None, true) => "enabled".into(),
+            (None, false) => "disabled".into(),
+        };
+        let provides = s
+            .manifest
+            .as_ref()
+            .map(|m| m.provides())
+            .unwrap_or_default();
+        let origin = if s.linked {
+            "linked".to_string()
+        } else if s.source.starts_with("registry:") {
+            "registry".into()
+        } else {
+            "local".into()
+        };
+        lines.push(format!(
+            "  {} {}  {state}  {provides}  ({origin})",
+            s.name, s.version
+        ));
+    }
+    lines.push(
+        "manage with `pipishrimp plugin ...` (search, install, update, enable, disable, remove)"
+            .into(),
+    );
+    lines.join("\n")
+}
+
 fn no_dirs(err: &mut dyn Write) -> i32 {
     let _ = writeln!(err, "error: no config/data directory available (set PIPISHRIMP_CONFIG_DIR and PIPI_SHRIMP_DATA_DIR)");
     1
@@ -104,6 +205,7 @@ pub fn install_cmd(
         cli_version: CLI_VERSION.into(),
         reserved_commands: reserved_commands(),
         consent,
+        extra: Default::default(),
     };
     match install(paths, src, opts, out) {
         Ok(Some(r)) => {
@@ -339,4 +441,50 @@ pub fn remove_cmd(paths: &Paths, name: &str, out: &mut dyn Write, err: &mut dyn 
 /// Resolve default paths or print an error.
 pub fn paths_or_err(err: &mut dyn Write) -> Result<Paths, i32> {
     Paths::from_env().ok_or_else(|| no_dirs(err))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugins_summary_lists_state() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: t.path().join("cfg"),
+            data_dir: t.path().join("data"),
+        };
+        let s = plugins_summary_for(&paths);
+        assert!(
+            s.contains("no plugins installed") && s.contains("plugin search"),
+            "{s}"
+        );
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pipishrimp-plugins/tests/fixtures/docs-skills");
+        let r = install(
+            &paths,
+            &fixture,
+            InstallOptions {
+                link: false,
+                force: false,
+                cli_version: CLI_VERSION.into(),
+                reserved_commands: reserved_commands(),
+                consent: Consent::Yes,
+                extra: Default::default(),
+            },
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(r.is_some());
+        let s = plugins_summary_for(&paths);
+        assert!(
+            s.contains("docs-skills 1.0.0")
+                && s.contains("enabled")
+                && s.contains("1 skill, 1 command")
+                && s.contains("(local)"),
+            "{s}"
+        );
+        set_enabled(&paths, "docs-skills", false).unwrap();
+        assert!(plugins_summary_for(&paths).contains("disabled"));
+    }
 }

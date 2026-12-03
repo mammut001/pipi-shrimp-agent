@@ -183,6 +183,7 @@ mod tests {
             base_url: None,
             model: Some("deepseek-reasoner".into()),
             orchestrator: None,
+            plugins: None,
         };
         let r = resolve(&Overrides::default(), Some(&cfg), &no_env, &store).unwrap();
         assert_eq!(

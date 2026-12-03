@@ -46,6 +46,13 @@ impl ContextLoader {
         &self.plugins
     }
 
+    /// Re-read the installed plugins from disk (after an install made from inside the TUI), so new
+    /// commands and skills work without a restart. The next `system_prompt()` includes the new
+    /// skills block.
+    pub fn reload_plugins(&mut self) {
+        self.plugins = crate::plugin_cmds::load_registry();
+    }
+
     /// Replace the plugin registry (tests, or after a reload).
     pub fn set_plugins(&mut self, plugins: pipishrimp_plugins::PluginRegistry) {
         self.plugins = plugins;
@@ -181,6 +188,7 @@ mod tests {
             cli_version: "0.0.6".into(),
             reserved_commands: vec![],
             consent: Consent::Yes,
+            extra: Default::default(),
         };
         install(&paths, &fixture, o, &mut Vec::new())
             .unwrap()

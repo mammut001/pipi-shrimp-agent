@@ -252,6 +252,9 @@ pub async fn run_headless<O: Write, E: Write>(
                     "command: /{tok} is defined by several plugins; use {} (sent as plain text)",
                     forms.join(" or ")
                 ));
+            } else if let Some(h) = crate::plugin_cmds::headless_hint(&prompt) {
+                // Never installs anything here: the text is sent unchanged.
+                rep.error(&h);
             }
         }
     }

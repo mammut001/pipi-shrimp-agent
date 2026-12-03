@@ -60,6 +60,8 @@ pub enum Command {
     },
     /// `/context` lists the loaded AGENTS.md / CLAUDE.md files.
     Context,
+    /// `/plugins` lists installed plugins with their state.
+    Plugins,
     Quit,
     Unknown(String),
 }
@@ -75,6 +77,8 @@ pub enum Action {
     Permission(String, PermissionDecision),
     /// Cancel one worker (`agent.cancel`).
     CancelAgent(String),
+    /// Plugin offer: something for the app loop to do (fetch, install, persist a dismissal).
+    Offer(super::offer::OfferEffect),
 }
 
 #[derive(Default)]
@@ -114,6 +118,10 @@ pub struct ChatState {
     pub sessions_fetch: super::menu::Fetch,
     /// Where to fetch the model list; set on connect, never printed.
     pub model_source: Option<super::menu::ModelSource>,
+    /// A plugin offer in progress (`/review comes from the "docs-skills" plugin ...`).
+    pub offer: Option<super::offer::Offer>,
+    /// Plugins already offered in this session (offered at most once).
+    pub offered: std::collections::HashSet<String>,
 }
 
 const KEYS_TEXT: &str = "\
@@ -152,6 +160,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
         ("retry", _) => Command::Retry,
         ("model", id) => Command::Model(id.map(str::to_string)),
         ("context", _) => Command::Context,
+        ("plugins", _) => Command::Plugins,
         ("orchestrate", None) => Command::Orchestrate(None),
         ("orchestrate", Some("on" | "true" | "enable")) => Command::Orchestrate(Some(true)),
         ("orchestrate", Some("off" | "false" | "disable")) => Command::Orchestrate(Some(false)),
@@ -476,6 +485,9 @@ impl ChatState {
                 }
                 None => Action::None,
             };
+        }
+        if self.offer_awaiting() {
+            return self.offer_key(key);
         }
         if self.agents.view.is_some() {
             return self.view_key(key);

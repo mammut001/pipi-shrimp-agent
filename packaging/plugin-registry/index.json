@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "updated": "2026-12-03",
+  "plugins": [
+    {
+      "name": "docs-skills",
+      "description": "Documentation writing skill and a /review prompt",
+      "license": "Apache-2.0",
+      "versions": [
+        {
+          "version": "1.0.0",
+          "url": "packages/docs-skills-1.0.0.tar.gz",
+          "sha256": "1a1e11dd596517279a47f2dba1fe6f64856e38793916bd43f1ace35e0362447c",
+          "size": 815,
+          "compat": {
+            "pipishrimp": ">=0.0.1",
+            "protocol": 1
+          },
+          "provides": {
+            "skills": [
+              "skills/docs-guide"
+            ],
+            "commands": [
+              "review"
+            ]
+          },
+          "permissions": {
+            "fs_read": [
+              "{workdir}"
+            ],
+            "fs_write": [],
+            "network": [],
+            "exec": false,
+            "env": []
+          }
+        }
+      ],
+      "suggest": {
+        "commands": [
+          "review"
+        ],
+        "keywords": [
+          "documentation",
+          "readme"
+        ],
+        "file_globs": []
+      }
+    }
+  ]
+}

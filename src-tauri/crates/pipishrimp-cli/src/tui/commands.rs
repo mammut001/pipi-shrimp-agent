@@ -133,6 +133,14 @@ const BUILTIN_DEFS: &[Def] = &[
         arg: ArgDef::None,
     },
     Def {
+        name: "plugins",
+        aliases: &[],
+        hint: None,
+        required: false,
+        desc: "list installed plugins",
+        arg: ArgDef::None,
+    },
+    Def {
         name: "compact",
         aliases: &[],
         hint: Some("[focus]"),
@@ -568,6 +576,7 @@ mod tests {
             "retry",
             "model",
             "context",
+            "plugins",
             "orchestrate",
             "orchestrator",
             "agents",
@@ -581,7 +590,7 @@ mod tests {
             assert!(canonical_builtin(w).is_some());
         }
         // And nothing outside the catalog parses.
-        for w in ["foo", "ls", "plugins", ""] {
+        for w in ["foo", "ls", "plugin", ""] {
             assert!(canonical_builtin(w).is_none());
         }
     }
