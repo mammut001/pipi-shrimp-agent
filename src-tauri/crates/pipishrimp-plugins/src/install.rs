@@ -83,6 +83,18 @@ fn plural(k: usize, w: &str) -> String {
 }
 
 pub fn consent_text(v: &ConsentView<'_>) -> String {
+    consent_text_with_providers(v, &[], 0)
+}
+
+/// [`consent_text`] plus the tool providers (`provider_lines` as from
+/// `tool_provider::summary_lines`, `provider_count` declarations). A separate entry point so
+/// registry-side callers of [`ConsentView`] keep compiling: providers are not installable
+/// from a registry yet.
+pub fn consent_text_with_providers(
+    v: &ConsentView<'_>,
+    provider_lines: &[String],
+    provider_count: usize,
+) -> String {
     let list = |v: &[String]| {
         if v.is_empty() {
             "none".to_string()
@@ -102,6 +114,9 @@ pub fn consent_text(v: &ConsentView<'_>) -> String {
     if v.mcp_count > 0 {
         provides.push(plural(v.mcp_count, "MCP server"));
     }
+    if provider_count > 0 {
+        provides.push(plural(provider_count, "tool provider"));
+    }
     let mut s = format!("Install plugin \"{}\" {}\n", v.name, v.version);
     if !v.description.is_empty() {
         s.push_str(&format!("  {}\n", v.description));
@@ -118,6 +133,7 @@ pub fn consent_text(v: &ConsentView<'_>) -> String {
         s.push_str(&format!("    commands: {}\n", cmds.join(", ")));
     }
     s.push_str(&crate::mcp::consent_block_lines(&v.mcp));
+    s.push_str(&crate::tool_provider::consent_block_lines(provider_lines));
     s.push_str("  declared permissions (shown, not enforced in this version):\n");
     s.push_str(&format!("    read files:  {}\n", list(&p.fs_read)));
     s.push_str(&format!("    write files: {}\n", list(&p.fs_write)));
@@ -127,7 +143,7 @@ pub fn consent_text(v: &ConsentView<'_>) -> String {
         if p.exec { "yes" } else { "no" }
     ));
     s.push_str(&format!("    environment: {}\n", list(&p.env)));
-    if v.mcp.is_empty() {
+    if v.mcp.is_empty() && provider_lines.is_empty() {
         s.push_str(
             "  Skills and commands are prompt text only: nothing in the package is executed,\n\
              \x20 and no install script runs. Plugin text is added to the model's instructions, so install\n\
@@ -135,7 +151,7 @@ pub fn consent_text(v: &ConsentView<'_>) -> String {
         );
     } else {
         s.push_str(
-            "  No install script runs; the MCP servers above start only when a session first needs them.\n\
+            "  No install script runs; the MCP servers and tool providers above start only when a session first needs them.\n\
              \x20 They run with your user permissions and are NOT sandboxed: the permissions above are\n\
              \x20 declarations, not limits. Tool calls still go through the permission prompt. Plugin text is\n\
              \x20 added to the model's instructions, so install only plugins you trust.\n",
@@ -165,18 +181,22 @@ pub fn consent_summary_labeled(m: &Manifest, source: String) -> String {
 }
 
 pub fn consent_summary_signed(m: &Manifest, source: String, signature: Option<String>) -> String {
-    consent_text(&ConsentView {
-        name: &m.plugin.name,
-        version: &m.plugin.version,
-        description: &m.plugin.description,
-        source,
-        skills: m.skills.iter().map(|s| s.path.clone()).collect(),
-        commands: m.commands.iter().map(|c| c.name.clone()).collect(),
-        mcp: crate::mcp::summary_lines(&m.mcp_servers),
-        mcp_count: m.mcp_servers.len(),
-        permissions: &m.permissions,
-        signature,
-    })
+    consent_text_with_providers(
+        &ConsentView {
+            name: &m.plugin.name,
+            version: &m.plugin.version,
+            description: &m.plugin.description,
+            source,
+            skills: m.skills.iter().map(|s| s.path.clone()).collect(),
+            commands: m.commands.iter().map(|c| c.name.clone()).collect(),
+            mcp: crate::mcp::summary_lines(&m.mcp_servers),
+            mcp_count: m.mcp_servers.len(),
+            permissions: &m.permissions,
+            signature,
+        },
+        &crate::tool_provider::summary_lines(&m.tool_providers),
+        m.tool_providers.len(),
+    )
 }
 
 pub fn install(
@@ -409,5 +429,30 @@ mod consent_view_tests {
         });
         assert!(!text.contains("background process"), "{text}");
         assert!(text.contains("prompt text only"), "{text}");
+    }
+
+    /// A tool-provider plugin from a registry shows both the provider warning and the signature line.
+    #[test]
+    fn provider_consent_keeps_the_signature_line() {
+        let perms = crate::manifest::Permissions::default();
+        let text = consent_text_with_providers(
+            &ConsentView {
+                name: "p",
+                version: "1.0.0",
+                description: "",
+                source: "registry:x".into(),
+                skills: vec![],
+                commands: vec![],
+                mcp: vec![],
+                mcp_count: 0,
+                permissions: &perms,
+                signature: Some("signature: verified (key team)".into()),
+            },
+            &["tools: ./bin/provider".to_string()],
+            1,
+        );
+        assert!(text.contains("signature: verified (key team)"), "{text}");
+        assert!(text.contains("starts a background process"), "{text}");
+        assert!(text.contains("1 tool provider"), "{text}");
     }
 }

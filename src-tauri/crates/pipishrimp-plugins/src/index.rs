@@ -494,6 +494,11 @@ pub fn check_manifest_matches(name: &str, v: &IndexVersion, m: &Manifest) -> Res
             m.plugin.version
         );
     }
+    if !m.tool_providers.is_empty() {
+        bail!(
+            "package declares tool providers (a plugin that starts a process and talks to the core), which is not supported from a registry yet; install it from a local directory or package file instead"
+        );
+    }
     let (compat, provides, perms) = IndexVersion::describe_manifest(m);
     if compat != v.compat {
         bail!(
@@ -793,6 +798,19 @@ mod tests {
         // ... and a different name does not.
         advertised.provides.mcp_servers = vec!["other".into()];
         assert!(check_manifest_matches("p", &advertised, &with_server).is_err());
+    }
+
+    #[test]
+    fn packages_with_tool_providers_are_refused_from_a_registry() {
+        let m = Manifest::parse(
+            "[plugin]\nname=\"p\"\nversion=\"1.0.0\"\n[compat]\nprotocol=1\n[[commands]]\nname=\"rev\"\nfile=\"commands/rev.md\"\n[[tool_providers]]\nname=\"srv\"\ncommand=\"python3\"\n",
+        )
+        .unwrap();
+        let mut v = idx(vec![ver("1.0.0", None)]).versions[0].clone();
+        v.provides.commands = vec!["rev".into()];
+        v.provides.skills = vec![];
+        let e = check_manifest_matches("p", &v, &m).unwrap_err().to_string();
+        assert!(e.contains("not supported from a registry yet"), "{e}");
     }
 
     #[test]

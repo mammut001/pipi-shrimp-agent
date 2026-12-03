@@ -65,13 +65,31 @@ pub enum CommandRef<'a> {
     Path(&'a str),
 }
 
+pub fn command_ref_of(command: &str) -> CommandRef<'_> {
+    if command.contains('/') {
+        CommandRef::Package(command)
+    } else {
+        CommandRef::Path(command)
+    }
+}
+
+/// `command arg arg` for consent / info / doctor.
+pub fn command_line_of(command: &str, args: &[String]) -> String {
+    let mut s = command.to_string();
+    for a in args {
+        s.push(' ');
+        if a.is_empty() || a.contains(char::is_whitespace) {
+            s.push_str(&format!("{a:?}"));
+        } else {
+            s.push_str(a);
+        }
+    }
+    s
+}
+
 impl McpServerDecl {
     pub fn command_ref(&self) -> CommandRef<'_> {
-        if self.command.contains('/') {
-            CommandRef::Package(&self.command)
-        } else {
-            CommandRef::Path(&self.command)
-        }
+        command_ref_of(&self.command)
     }
 
     pub fn timeout_secs(&self) -> u64 {
@@ -80,16 +98,7 @@ impl McpServerDecl {
 
     /// `command arg arg` for consent / info / doctor.
     pub fn command_line(&self) -> String {
-        let mut s = self.command.clone();
-        for a in &self.args {
-            s.push(' ');
-            if a.is_empty() || a.contains(char::is_whitespace) {
-                s.push_str(&format!("{a:?}"));
-            } else {
-                s.push_str(a);
-            }
-        }
-        s
+        command_line_of(&self.command, &self.args)
     }
 }
 
@@ -121,6 +130,88 @@ fn valid_bare_command(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'+' | b'-'))
 }
 
+/// The fields every plugin-started process declaration shares (`[[mcp_servers]]` and
+/// `[[tool_providers]]`), borrowed for validation and command resolution.
+pub struct ProcessFields<'a> {
+    pub name: &'a str,
+    pub command: &'a str,
+    pub args: &'a [String],
+    pub env: &'a BTreeMap<String, String>,
+    pub timeout_secs: Option<u64>,
+    pub tools: &'a [McpToolDecl],
+}
+
+/// Manifest-level validation of one declaration (no filesystem access). `table` is the
+/// manifest table (`[[mcp_servers]]`), `what` the noun used in messages (`MCP server`).
+pub fn validate_process_fields(table: &str, what: &str, s: &ProcessFields<'_>) -> Result<()> {
+    let ctx = |e: String| anyhow!("in {table} '{}': {e}", s.name);
+    if !valid_server_name(s.name) {
+        bail!("invalid {what} name '{}': use lowercase letters, digits and '-' (max 32, not starting with '-')", s.name);
+    }
+    match command_ref_of(s.command) {
+        CommandRef::Package(rel) => {
+            validate_rel_path(rel).map_err(|e| ctx(format!("command: {e}")))?;
+            if rel.ends_with('/') {
+                return Err(ctx("command must name a file".into()));
+            }
+        }
+        CommandRef::Path(name) => {
+            if !valid_bare_command(name) {
+                return Err(ctx(format!(
+                    "command '{name}' is neither a plain executable name nor a path inside the package (use ./file for a packaged file)"
+                )));
+            }
+        }
+    }
+    if s.args.len() > MAX_ARGS {
+        return Err(ctx(format!("more than {MAX_ARGS} args")));
+    }
+    for a in s.args {
+        if a.chars().count() > MAX_ARG_LEN {
+            return Err(ctx(format!(
+                "an arg is longer than {MAX_ARG_LEN} characters"
+            )));
+        }
+        if a.contains('\0') {
+            return Err(ctx("args must not contain NUL".into()));
+        }
+    }
+    if s.env.len() > MAX_ENV {
+        return Err(ctx(format!("more than {MAX_ENV} env entries")));
+    }
+    for (k, v) in s.env {
+        if !valid_env_key(k) {
+            return Err(ctx(format!("invalid env variable name '{k}'")));
+        }
+        if v.chars().count() > MAX_ENV_VALUE_LEN || v.contains('\0') {
+            return Err(ctx(format!(
+                "env value of '{k}' is too long or contains NUL"
+            )));
+        }
+    }
+    if let Some(t) = s.timeout_secs {
+        if !(1..=MAX_TIMEOUT_SECS).contains(&t) {
+            return Err(ctx(format!(
+                "timeout_secs must be between 1 and {MAX_TIMEOUT_SECS}"
+            )));
+        }
+    }
+    if s.tools.len() > MAX_DECLARED_TOOLS {
+        return Err(ctx(format!("more than {MAX_DECLARED_TOOLS} tools entries")));
+    }
+    let mut tool_names: Vec<&str> = Vec::new();
+    for t in s.tools {
+        if t.name.is_empty() || t.name.len() > MAX_TOOL_NAME_LEN || t.name.contains('\0') {
+            return Err(ctx(format!("invalid tool name '{}'", t.name)));
+        }
+        if tool_names.contains(&t.name.as_str()) {
+            return Err(ctx(format!("tool '{}' declared twice", t.name)));
+        }
+        tool_names.push(&t.name);
+    }
+    Ok(())
+}
+
 /// Manifest-level validation (no filesystem access).
 pub fn validate_decls(servers: &[McpServerDecl]) -> Result<()> {
     if servers.len() > MAX_SERVERS_PER_PLUGIN {
@@ -128,75 +219,22 @@ pub fn validate_decls(servers: &[McpServerDecl]) -> Result<()> {
     }
     let mut seen: Vec<&str> = Vec::new();
     for s in servers {
-        let ctx = |e: String| anyhow!("in [[mcp_servers]] '{}': {e}", s.name);
-        if !valid_server_name(&s.name) {
-            bail!("invalid MCP server name '{}': use lowercase letters, digits and '-' (max 32, not starting with '-')", s.name);
-        }
+        validate_process_fields(
+            "[[mcp_servers]]",
+            "MCP server",
+            &ProcessFields {
+                name: &s.name,
+                command: &s.command,
+                args: &s.args,
+                env: &s.env,
+                timeout_secs: s.timeout_secs,
+                tools: &s.tools,
+            },
+        )?;
         if seen.contains(&s.name.as_str()) {
             bail!("MCP server '{}' declared twice", s.name);
         }
         seen.push(&s.name);
-        match s.command_ref() {
-            CommandRef::Package(rel) => {
-                validate_rel_path(rel).map_err(|e| ctx(format!("command: {e}")))?;
-                if rel.ends_with('/') {
-                    return Err(ctx("command must name a file".into()));
-                }
-            }
-            CommandRef::Path(name) => {
-                if !valid_bare_command(name) {
-                    return Err(ctx(format!(
-                        "command '{name}' is neither a plain executable name nor a path inside the package (use ./file for a packaged file)"
-                    )));
-                }
-            }
-        }
-        if s.args.len() > MAX_ARGS {
-            return Err(ctx(format!("more than {MAX_ARGS} args")));
-        }
-        for a in &s.args {
-            if a.chars().count() > MAX_ARG_LEN {
-                return Err(ctx(format!(
-                    "an arg is longer than {MAX_ARG_LEN} characters"
-                )));
-            }
-            if a.contains('\0') {
-                return Err(ctx("args must not contain NUL".into()));
-            }
-        }
-        if s.env.len() > MAX_ENV {
-            return Err(ctx(format!("more than {MAX_ENV} env entries")));
-        }
-        for (k, v) in &s.env {
-            if !valid_env_key(k) {
-                return Err(ctx(format!("invalid env variable name '{k}'")));
-            }
-            if v.chars().count() > MAX_ENV_VALUE_LEN || v.contains('\0') {
-                return Err(ctx(format!(
-                    "env value of '{k}' is too long or contains NUL"
-                )));
-            }
-        }
-        if let Some(t) = s.timeout_secs {
-            if !(1..=MAX_TIMEOUT_SECS).contains(&t) {
-                return Err(ctx(format!(
-                    "timeout_secs must be between 1 and {MAX_TIMEOUT_SECS}"
-                )));
-            }
-        }
-        if s.tools.len() > MAX_DECLARED_TOOLS {
-            return Err(ctx(format!("more than {MAX_DECLARED_TOOLS} tools entries")));
-        }
-        let mut tool_names: Vec<&str> = Vec::new();
-        for t in &s.tools {
-            if t.name.is_empty() || t.name.len() > MAX_TOOL_NAME_LEN || t.name.contains('\0') {
-                return Err(ctx(format!("invalid tool name '{}'", t.name)));
-            }
-            if tool_names.contains(&t.name.as_str()) {
-                return Err(ctx(format!("tool '{}' declared twice", t.name)));
-            }
-            tool_names.push(&t.name);
-        }
     }
     Ok(())
 }
@@ -271,7 +309,16 @@ pub fn resolve_command(
     plugin_root: &Path,
     path_var: Option<&OsStr>,
 ) -> Result<PathBuf> {
-    match decl.command_ref() {
+    resolve_command_str(&decl.command, plugin_root, path_var)
+}
+
+/// [`resolve_command`] for an already expanded command string.
+pub fn resolve_command_str(
+    command: &str,
+    plugin_root: &Path,
+    path_var: Option<&OsStr>,
+) -> Result<PathBuf> {
+    match command_ref_of(command) {
         CommandRef::Package(rel) => {
             let canon_root = fs::canonicalize(plugin_root)
                 .map_err(|e| anyhow!("cannot resolve {}: {e}", plugin_root.display()))?;
@@ -515,12 +562,6 @@ env = ["HOME_OVERRIDE"]
             .map(|i| format!("[[mcp_servers]]\nname = \"s{i}\"\ncommand = \"npx\"\n"))
             .collect();
         assert!(err(&servers).contains("more than 8"));
-    }
-
-    #[test]
-    fn tool_providers_are_still_rejected() {
-        let e = err("[[tool_providers]]\nname = \"x\"\n");
-        assert!(e.contains("tool_providers"), "{e}");
     }
 
     #[test]

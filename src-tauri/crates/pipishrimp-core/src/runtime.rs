@@ -259,6 +259,7 @@ impl SessionRuntime {
             }),
         };
         hub.bind(rt.downgrade());
+        rt.inner.deps.tools.bind_runtime(rt.downgrade());
         rt
     }
 

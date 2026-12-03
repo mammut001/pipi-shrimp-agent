@@ -37,6 +37,10 @@ pub struct PluginScope {
     /// when the plugin names none). `None` = no clamp. Order, most to least
     /// permissive: `allow-all`, `ask`, `allow-read-only`, `deny`.
     pub max_permission_mode: Option<PermissionMode>,
+    /// The tools this plugin provides are visible only in sessions it created, whatever
+    /// `sessionScopedTools` its `initialize` says (a manifest can only narrow, never be
+    /// widened by the child). A child may still ask for scoping when this is false.
+    pub force_session_scoped_tools: bool,
     pub limits: PluginLimits,
 }
 
@@ -51,6 +55,7 @@ impl PluginScope {
             max_sessions: DEFAULT_MAX_SESSIONS,
             may_use_orchestrator: false,
             max_permission_mode: None,
+            force_session_scoped_tools: false,
             limits: PluginLimits::default(),
         }
     }

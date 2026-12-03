@@ -253,18 +253,18 @@ fn install_rejects_bad_packages() {
         .unwrap_err()
         .to_string();
     assert!(err.contains(">=9.0"), "{err}");
-    // unsupported table
+    // unknown table
     let p = make_pkg(t.path(), "mcp", "1.0.0", &["x"], None);
     let m = fs::read_to_string(p.join("plugin.toml")).unwrap();
     fs::write(
         p.join("plugin.toml"),
-        format!("{m}[[tool_providers]]\nname = \"a\"\ncommand = \"b\"\n"),
+        format!("{m}[[hooks]]\nname = \"a\"\n"),
     )
     .unwrap();
     let err = install(&e.paths, &p, opts(Consent::Yes), &mut out)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("not supported in this version"), "{err}");
+    assert!(err.contains("unknown key `hooks`"), "{err}");
     // missing dir, no manifest
     assert!(install(
         &e.paths,

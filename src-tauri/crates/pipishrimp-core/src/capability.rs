@@ -432,7 +432,7 @@ pub const MAX_TOOL_SCHEMA_BYTES: usize = 16 * 1024;
 pub const MAX_PROVIDER_RESULT_BYTES: usize = 64 * 1024;
 
 /// Provider names that would read like a built-in namespace.
-const RESERVED_PROVIDER_NAMES: &[&str] = &[
+pub const RESERVED_PROVIDER_NAMES: &[&str] = &[
     "browser", "mcp", "core", "builtin", "system", "tool", "tools", "agent",
 ];
 
@@ -876,6 +876,10 @@ impl ToolExecutor for ClientCapabilityToolExecutor {
 
     fn attach_client(&self, link: Option<Arc<ClientLink>>) {
         *self.link.write().unwrap() = link;
+    }
+
+    fn bind_runtime(&self, runtime: crate::runtime::WeakRuntime) {
+        self.inner.bind_runtime(runtime);
     }
 
     fn provider_registry(&self) -> Option<Arc<ProviderRegistry>> {

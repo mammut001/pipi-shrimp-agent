@@ -26,7 +26,9 @@ pub fn engine_deps(
     let deps = RuntimeDeps {
         llm: Arc::new(EngineLlmClient::new(provider)),
         tools: Arc::new(ClientCapabilityToolExecutor::new(Arc::new(
-            crate::PluginMcpToolExecutor::new(Arc::new(EngineToolExecutor::new())),
+            crate::PluginProviderHost::new(Arc::new(crate::PluginMcpToolExecutor::new(Arc::new(
+                EngineToolExecutor::new(),
+            )))),
         ))),
         store: Arc::new(SqliteSessionStore::open()?),
         permissions: gate.clone(),

@@ -486,6 +486,26 @@ struct ServerHandle {
     notices: Arc<Mutex<Vec<String>>>,
 }
 
+/// The `pre_spawn` hook of plugin processes: re-verify the installed package (checksum,
+/// manifest, still enabled and the same version) right before every (re)start, so a plugin
+/// tampered with after the first start never starts again. Shared with the tool providers.
+pub(crate) fn reverify_hook(
+    paths: Paths,
+    plugin: String,
+    version: String,
+) -> pipishrimp_plugins::supervisor::PreSpawn {
+    Arc::new(move || {
+        let list = inspect_all(&paths, env!("CARGO_PKG_VERSION")).map_err(|e| format!("{e:#}"))?;
+        match list.iter().find(|s| s.name == plugin) {
+            Some(s) if s.version == version && s.enabled => match &s.problem {
+                None => Ok(()),
+                Some(p) => Err(p.message.clone()),
+            },
+            _ => Err("the plugin was removed, disabled or replaced".into()),
+        }
+    })
+}
+
 fn same_path_var() -> Option<std::ffi::OsString> {
     std::env::var_os("PATH")
 }
@@ -526,19 +546,11 @@ impl ServerHandle {
             };
             let mut opts = sup_opts.clone();
             if let Some(paths) = paths.cloned() {
-                let (plugin, version) = (entry.plugin.clone(), entry.version.clone());
-                opts.pre_spawn = Some(Arc::new(move || {
-                    // Re-verify the package right before every (re)start.
-                    let list = inspect_all(&paths, env!("CARGO_PKG_VERSION"))
-                        .map_err(|e| format!("{e:#}"))?;
-                    match list.iter().find(|s| s.name == plugin) {
-                        Some(s) if s.version == version && s.enabled => match &s.problem {
-                            None => Ok(()),
-                            Some(p) => Err(p.message.clone()),
-                        },
-                        _ => Err("the plugin was removed, disabled or replaced".into()),
-                    }
-                }));
+                opts.pre_spawn = Some(reverify_hook(
+                    paths,
+                    entry.plugin.clone(),
+                    entry.version.clone(),
+                ));
             }
             Supervisor::new(spec, opts)
         })
@@ -748,7 +760,7 @@ struct Table {
     routes: HashMap<String, Route>,
 }
 
-struct OwnedRt(Option<tokio::runtime::Runtime>);
+pub(crate) struct OwnedRt(pub(crate) Option<tokio::runtime::Runtime>);
 impl Drop for OwnedRt {
     fn drop(&mut self) {
         if let Some(rt) = self.0.take() {
@@ -1064,6 +1076,14 @@ impl ToolExecutor for PluginMcpToolExecutor {
 
     fn attach_client(&self, link: Option<Arc<pipishrimp_core::ClientLink>>) {
         self.inner.attach_client(link);
+    }
+
+    fn bind_runtime(&self, runtime: pipishrimp_core::WeakRuntime) {
+        self.inner.bind_runtime(runtime);
+    }
+
+    fn provider_registry(&self) -> Option<Arc<pipishrimp_core::ProviderRegistry>> {
+        self.inner.provider_registry()
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolOutput> {

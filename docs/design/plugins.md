@@ -112,11 +112,12 @@ v1 (small, high value, low risk):
 2. **Slash commands** (prompt templates).
 3. **MCP servers** (managed processes, tools exposed through the existing MCP client).
 
-v2:
+v2 (shipped in phase 4):
 4. **Tool providers**: a plugin process that connects over stdio and answers `capability.invoke`,
-   with a manifest-declared tool list. Browser becomes the first official one.
+   with a manifest-declared tool list. Browser becoming the first official one is still open (see
+   "Phase 4 as built").
 
-v3:
+v3 (shipped in phase 4 together with v2, as one connection):
 5. **Session-control plugins**: a plugin child process that drives sessions through the normal
    protocol. The core host spawns the child and serves the protocol over **that child's stdio**
    (no tokens, no sockets, nothing to leak: only the host holds the pipe) in a restricted
@@ -608,3 +609,82 @@ per working directory it is called with (normally one). `plugin enable/disable` 
 the next CLI start. Only the `tools` capability is used (no resources, prompts, sampling or list-changed
 notifications). A server whose first start fails transiently is retried by later turns until the restart budget is
 spent. Plugins are not sandboxed (decision): an MCP server can read and write anything the user can.
+
+## Phase 4 as built
+
+Tool-provider plugins: a plugin ships an executable that the core spawns through the phase-3 supervisor and talks
+to over **that child's stdio**, in the core protocol's restricted Plugin role (core-protocol.md section 9). The
+extension points "tool providers" (v2) and "session-control plugins" (v3) are one mechanism: the same connection
+offers tools (`initialize`) and, with `may_create_sessions`, drives sessions. User guide and the exact handshake:
+`docs/cli-plugins.md` ("Tool provider plugins"); template and fixture:
+`pipishrimp-plugins/tests/fixtures/echo-provider/` (python3).
+
+**Manifest** (`plugins/src/tool_provider.rs`). `[[tool_providers]] {name, command, args[], env{}, timeout_secs?,
+session_scoped?, may_create_sessions?, max_permission_mode?, tools?[{name, read_only?, risk?}]}`. Name, command
+resolution (package-relative executable inside the package, no `..`, no symlinks, or a bare PATH name), `args`,
+`env`, placeholders, caps and `tools` validation are the code of `[[mcp_servers]]` (`mcp::validate_process_fields`,
+`resolve_command_str`, `substitute`; the MCP functions are thin wrappers now). Additions: `{platform}` in `command`
+(`<os>-<arch>`: `macos-aarch64`, `linux-x86_64`, ... from `std::env::consts`; must be a package path; install fails
+with `no usable build for this platform (...)` when this platform's file is missing); `max_permission_mode` defaults
+to `ask`; `session_scoped` requires `may_create_sessions`. **One provider per plugin** and the plugin name must be a
+valid, non-reserved namespace (`^[a-z0-9][a-z0-9-]{0,31}$`): the plugin name is the `PluginScope` name and so the
+tool namespace `<plugin>__<tool>` (the scope name rule is stricter than the plugin name rule, which is why this is
+checked at manifest time); the provider `name` only labels the process (logs, `plugin info`) and must differ from
+the MCP server names of the same plugin. The install consent lists the provider (command and args, env keys,
+declared tools) under "each starts a background process on your machine and offers tools to the model", plus the
+`can start model sessions on your behalf (...; max permission mode: X)` line when `may_create_sessions`.
+`PluginRegistry::tool_providers()` exposes the providers of enabled, checksum-verified plugins (tampered, disabled,
+removed or `--no-plugins`: none).
+
+**Host** (`runtime/src/plugin_provider.rs`). `PluginProviderHost` wraps the inner executor in `engine_deps`
+(`ClientCapabilityToolExecutor(PluginProviderHost(PluginMcp(Engine)))`). `SessionRuntime::new` hands every executor a
+weak runtime handle (`ToolExecutor::bind_runtime`, delegated by all wrappers) which the host needs to serve
+connections on the shared runtime. Lazy exactly like phase 3: the first `list_tools_for` loads the registry, starts
+one controller task per provider on a private multi-thread runtime (it exists only when a plugin has a provider) and
+waits, bounded by the provider's timeout (max 30 s), until each finished `initialize` or ended up failed. Per
+provider the controller:
+
+1. `Supervisor::acquire()` (scrubbed env, session work dir, own process group, log rotation, restart policy,
+   `pre_spawn` checksum re-verification shared with MCP via `reverify_hook`);
+2. builds the `PluginScope` **from the manifest only** (`scope_for`: name = plugin, `may_create_sessions`,
+   `may_provide_tools = true`, no orchestrator, `max_permission_mode` = manifest or `ask`,
+   `force_session_scoped_tools` = manifest `session_scoped`; a new core field so the child cannot widen visibility);
+3. runs a **pump** holding the `ProcessGuard`: lines are forwarded between the child and an in-memory duplex served by
+   `serve_plugin`. The pump (a) rewrites the child's `initialize` so that its `readOnly`/`risk` claims are replaced by
+   the manifest `tools` table (unlisted: neither, so not read-only and high risk, then the core clamps), (b) notices
+   when `initialize` was answered (provider "connected") or refused, (c) enforces `timeout_secs` per
+   `capability.invoke`: it answers the core with a JSON-RPC error and sends the child `capability.cancel`
+   (the core's own timeout, 120 s, applies when `timeout_secs` is absent);
+4. when the child dies the pump ends, the pipe closes (the core fails the in-flight call, cancels the turns of the
+   child's sessions, detaches its tools), the supervisor records the crash, and after a backoff (250 ms doubling,
+   max 16x) the controller starts it again and connects it again (tools re-attach through the new `initialize`).
+   More than 3 restarts in 5 minutes: `failed`, no more restarts, ONE `plugin:` notice (same
+   `take_notices` -> `status_update` mechanism). A provider whose command cannot be resolved, whose `initialize` was
+   refused or never arrived (after the wait budget) also gives one notice. Transient crashes give none.
+
+`Supervisor::new_with_kind` names the process in messages ("tool provider"). Shutdown: `shutdown_all()` at CLI exit
+(unchanged), `PluginProviderHost::shutdown()` and drop of the host stop providers gracefully then kill the group.
+Tool calls themselves are the core's `ClientCapabilityToolExecutor` provider path, so the `PermissionGate` runs before
+each call with the clamped metadata, cancellation/disconnect/late answers behave as in core-protocol.md section 5.
+
+**CLI.** `plugin info` shows each provider (state, build for `{platform}`, log, namespace and visibility, session
+rights and ceiling, timeout, declared tools); `doctor` has a "tool providers" section (command resolves for this
+platform, executable, inside the package, credential-like `permissions.env`; never starts anything); `plugin list`
+counts providers in PROVIDES.
+
+**Registry.** Not wired: `check_manifest_matches` refuses a registry package that declares `[[tool_providers]]` with
+"not supported from a registry yet" (a one-line additive change in `index.rs`, no `Provides` field, so it does not
+conflict with the signatures work). Local directory / package installs work. Adding `provides.tool_providers`
+(names, validated and compared like `mcp_servers`) and the registry consent lines is the follow-up once signatures
+land.
+
+**Limits.** Unix-first (process groups; Windows has no group kill). The provider process is started once per CLI run
+with the CLI's working directory (`ensure_started` has no per-session work dir, unlike MCP's per-workdir handles).
+The provider connection and the turns its sessions run use the private runtime, not the main one. A provider's output
+line is capped at 4 MiB (longer: the provider is treated as crashed); request lines over 1 MiB are refused by the core.
+The connection (and so the host and the runtime) is kept alive by the provider's own tasks until `shutdown()` or
+process exit. Plugins are not sandboxed (decision).
+
+**Not shipped.** Browser as an official plugin (the `browser` capability stays a client capability); the orchestrator
+extracted into a plugin (it still lives in the core); registry install and `provides` for providers; signature
+wiring is a separate piece of work.

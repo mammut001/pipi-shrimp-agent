@@ -12,6 +12,7 @@ use crate::mcp::McpServerEntry;
 use crate::package::sha256_tree;
 use crate::state::{load_lock, load_state, Paths};
 use crate::template::expand_template;
+use crate::tool_provider::ToolProviderEntry;
 use crate::{truthy, DISABLE_ENV, MAX_PROMPT_FILE_BYTES};
 
 /// Cap for what `load_skill` returns.
@@ -205,6 +206,7 @@ pub struct PluginRegistry {
     commands: Vec<PluginCommand>,
     skills: Vec<PluginSkill>,
     mcp_servers: Vec<McpServerEntry>,
+    tool_providers: Vec<ToolProviderEntry>,
     warnings: Vec<String>,
     disabled: bool,
     workdir: String,
@@ -394,6 +396,17 @@ impl PluginRegistry {
                     permissions_env: m.permissions.env.clone(),
                 }));
         }
+        if !m.tool_providers.is_empty() {
+            parts.push(n(m.tool_providers.len(), "tool provider"));
+            self.tool_providers
+                .extend(m.tool_providers.iter().map(|d| ToolProviderEntry {
+                    plugin: plugin.clone(),
+                    version: st.version.clone(),
+                    root: st.dir.clone(),
+                    decl: d.clone(),
+                    permissions_env: m.permissions.env.clone(),
+                }));
+        }
         self.plugins.push(LoadedPlugin {
             name: plugin,
             version: st.version.clone(),
@@ -430,6 +443,10 @@ impl PluginRegistry {
     /// MCP servers of enabled plugins that passed the checksum and manifest checks.
     pub fn mcp_servers(&self) -> &[McpServerEntry] {
         &self.mcp_servers
+    }
+    /// Tool providers of enabled plugins that passed the checksum and manifest checks.
+    pub fn tool_providers(&self) -> &[ToolProviderEntry] {
+        &self.tool_providers
     }
 
     /// Command names defined by more than one plugin, with the qualified forms.
