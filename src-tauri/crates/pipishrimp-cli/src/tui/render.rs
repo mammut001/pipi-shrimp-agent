@@ -879,13 +879,15 @@ mod tests {
     #[test]
     fn offer_bar_replaces_the_input_cursor_and_shows_the_keys() {
         use super::super::offer::{Offer, OfferPhase};
-        let mut s = ChatState::default();
-        s.offer = Some(Offer {
-            plugin: "docs-skills".into(),
-            command: "review".into(),
-            input: "/review x".into(),
-            phase: OfferPhase::Ask,
-        });
+        let mut s = ChatState {
+            offer: Some(Offer {
+                plugin: "docs-skills".into(),
+                command: "review".into(),
+                input: "/review x".into(),
+                phase: OfferPhase::Ask,
+            }),
+            ..Default::default()
+        };
         let d = dump(&s, 90, 14);
         assert!(
             d.contains("plugin")

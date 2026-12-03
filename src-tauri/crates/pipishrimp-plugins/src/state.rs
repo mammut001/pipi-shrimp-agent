@@ -68,7 +68,7 @@ pub struct PluginState {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct StateFile {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugins: BTreeMap<String, PluginState>,
     /// `[suggestions] dismissed = [...]`: plugins the user said no to when offered.
     #[serde(default, skip_serializing_if = "SuggestionsState::is_empty")]

@@ -573,3 +573,95 @@ async fn headless_hint_for_an_uninstalled_suggested_command() {
         "{err}"
     );
 }
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&src, &dst);
+        } else {
+            std::fs::copy(&src, &dst).unwrap();
+        }
+    }
+}
+
+/// The starter registry under packaging/plugin-registry/ stays installable, matches its sources,
+/// and `tools/build-plugin-index.sh` reproduces it (under whatever /bin/sh is, e.g. dash on CI).
+#[tokio::test]
+async fn starter_registry_installs_and_the_build_script_reproduces_it() {
+    let starter = repo_root().join("packaging/plugin-registry");
+    let e = env();
+    // 1. install straight from the committed starter index (relative package url)
+    let mut c = e.cmd();
+    c.env("PIPISHRIMP_PLUGIN_INDEX", starter.join("index.json"))
+        .args(["plugin", "install", "docs-skills", "--yes"]);
+    let (code, o, err) = out(c).await;
+    assert_eq!(code, 0, "{o}\n{err}");
+    let fixture =
+        repo_root().join("src-tauri/crates/pipishrimp-plugins/tests/fixtures/docs-skills");
+    let mut c = e.cmd();
+    c.args(["plugin", "list"]);
+    let (_, o, _) = out(c).await;
+    assert!(o.contains("docs-skills") && o.contains("registry:"), "{o}");
+    // the starter's source copy is the same plugin as the test fixture
+    let a = std::fs::read(starter.join("plugins/docs-skills/plugin.toml")).unwrap();
+    assert_eq!(a, std::fs::read(fixture.join("plugin.toml")).unwrap());
+
+    // 2. rebuild a copy with the script: same packages, same index apart from the date
+    let work = tempfile::tempdir().unwrap();
+    let copy = work.path().join("registry");
+    copy_dir(&starter, &copy);
+    let before: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(copy.join("index.json")).unwrap()).unwrap();
+    let pkg_before = std::fs::read(copy.join("packages/docs-skills-1.0.0.tar.gz")).unwrap();
+    let script = repo_root().join("tools/build-plugin-index.sh");
+    let o = Command::new("sh")
+        .arg(&script)
+        .arg(&copy)
+        .env("PIPISHRIMP_BIN", env!("CARGO_BIN_EXE_pipishrimp"))
+        .env("PIPISHRIMP_CONFIG_DIR", e.cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", e.data.path())
+        .output()
+        .await
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let mut after: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(copy.join("index.json")).unwrap()).unwrap();
+    assert_eq!(
+        pkg_before,
+        std::fs::read(copy.join("packages/docs-skills-1.0.0.tar.gz")).unwrap()
+    );
+    after["updated"] = before["updated"].clone();
+    assert_eq!(
+        before, after,
+        "the committed index is what the script produces"
+    );
+    assert_eq!(
+        before["plugins"][0]["suggest"]["commands"][0], "review",
+        "hand-edited hints survive"
+    );
+
+    // 3. changing a published version's contents without a version bump is refused
+    std::fs::write(
+        copy.join("plugins/docs-skills/commands/review.md"),
+        "changed",
+    )
+    .unwrap();
+    let o = Command::new("sh")
+        .arg(&script)
+        .arg(&copy)
+        .env("PIPISHRIMP_BIN", env!("CARGO_BIN_EXE_pipishrimp"))
+        .output()
+        .await
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("already published with different contents")
+    );
+}

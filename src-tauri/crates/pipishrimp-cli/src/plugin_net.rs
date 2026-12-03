@@ -617,7 +617,7 @@ pub struct OfferPlan {
     /// The consent summary (multi-line).
     pub summary: String,
     /// Registry entry to install (absent in tests with a fake installer).
-    pub entry: Option<ResolvedEntry>,
+    pub entry: Option<Box<ResolvedEntry>>,
 }
 
 /// Network side of an accepted offer. A trait so the TUI state machine is testable without a
@@ -654,7 +654,7 @@ impl PluginInstaller for RegistryInstaller {
                 plugin: entry.name.clone(),
                 version: entry.version.version.clone(),
                 summary: entry_consent_text(&entry),
-                entry: Some(entry),
+                entry: Some(Box::new(entry)),
             })
         })
     }

@@ -347,9 +347,10 @@ mod tests {
     }
 
     fn ctx() -> SuggestCtx {
-        let mut c = SuggestCtx::default();
-        c.builtin = ["help", "model"].map(String::from).into();
-        c
+        SuggestCtx {
+            builtin: ["help", "model"].map(String::from).into(),
+            ..Default::default()
+        }
     }
 
     async fn effect(

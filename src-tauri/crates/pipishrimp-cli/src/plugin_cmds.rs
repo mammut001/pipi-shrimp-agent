@@ -120,14 +120,13 @@ pub fn process_suggest_ctx() -> Option<pipishrimp_plugins::suggest::SuggestCtx> 
     }
     Some(match Paths::from_env() {
         Some(p) => suggest_ctx(&p),
-        None => {
-            let mut c = pipishrimp_plugins::suggest::SuggestCtx::default();
-            c.builtin = BUILTIN_SLASH_COMMANDS
+        None => pipishrimp_plugins::suggest::SuggestCtx {
+            builtin: BUILTIN_SLASH_COMMANDS
                 .iter()
                 .map(|s| s.to_string())
-                .collect();
-            c
-        }
+                .collect(),
+            ..Default::default()
+        },
     })
 }
 

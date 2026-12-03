@@ -393,6 +393,7 @@ pub fn describe_registry_error(e: &FetchError, source: &RegistrySource) -> Strin
         }
         (FetchError::Offline(_), _) => format!("{e}; run `pipishrimp plugin refresh` when online"),
         (FetchError::Insecure(_), _) => e.to_string(),
+        (FetchError::Local(m), _) => format!("cannot load the plugin registry: {m}; {how}"),
         _ => format!(
             "cannot load the plugin registry {}: {e}; {how}",
             source.label()

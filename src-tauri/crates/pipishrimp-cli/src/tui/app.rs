@@ -426,6 +426,7 @@ async fn send_user_turn(
 }
 
 /// Returns true to quit.
+#[allow(clippy::too_many_arguments)]
 async fn handle_action(
     action: Action,
     chat: &mut ChatState,

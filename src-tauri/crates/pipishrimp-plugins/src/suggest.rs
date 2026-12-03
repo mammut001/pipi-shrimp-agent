@@ -141,8 +141,10 @@ mod tests {
     #[test]
     fn matching_rules() {
         let hints = embedded();
-        let mut ctx = SuggestCtx::default();
-        ctx.builtin = ["orchestrate", "agents"].map(String::from).into();
+        let mut ctx = SuggestCtx {
+            builtin: ["orchestrate", "agents"].map(String::from).into(),
+            ..Default::default()
+        };
         let m = |s: &str, ctx: &SuggestCtx| match_command(s, hints, ctx).map(|h| h.name.as_str());
         assert_eq!(m("/review the auth module", &ctx), Some("docs-skills"));
         assert_eq!(m("/REVIEW x", &ctx), Some("docs-skills"));
