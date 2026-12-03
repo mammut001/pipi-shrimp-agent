@@ -68,6 +68,8 @@ pub enum Action {
 #[derive(Default)]
 pub struct ChatState {
     pub blocks: Vec<Block>,
+    /// Tool calls shown elsewhere (orchestrator `spawn_agent` has its own `↳ spawned` notice).
+    pub hidden_tool_ids: std::collections::HashSet<String>,
     pub input: InputBuffer,
     pub history: History,
     pub pending: Option<PendingPermission>,
@@ -189,6 +191,9 @@ impl ChatState {
                 Some(Block::Reasoning(s)) => s.push_str(&content),
                 _ => self.blocks.push(Block::Reasoning(content)),
             },
+            Event::ToolCall { tool } if tool.name == "spawn_agent" => {
+                self.hidden_tool_ids.insert(tool.id);
+            }
             Event::ToolCall { tool } => self.blocks.push(Block::Tool {
                 id: tool.id,
                 name: tool.name,
@@ -196,6 +201,12 @@ impl ChatState {
                 result: None,
                 collapsed: true,
             }),
+            Event::ToolResult { id, content, is_error } if self.hidden_tool_ids.remove(&id) => {
+                // The `↳ spawned ...` notice covers success; a failed spawn must stay visible.
+                if is_error {
+                    self.notice(format!("spawn_agent failed: {}", content.lines().next().unwrap_or("")));
+                }
+            }
             Event::ToolResult { id, content, is_error } => {
                 let slot = self.blocks.iter_mut().rev().find_map(|b| match b {
                     Block::Tool { id: i, result, .. } if *i == id => Some(result),
@@ -620,6 +631,21 @@ mod tests {
         assert!(matches!(&s.blocks[0], Block::Tool { collapsed: false, .. }));
         s.toggle_tools();
         assert!(matches!(&s.blocks[0], Block::Tool { collapsed: true, .. }));
+    }
+
+    #[test]
+    fn spawn_agent_tool_block_is_hidden_but_failures_show() {
+        let mut s = st();
+        let call = |id: &str| Event::ToolCall {
+            tool: ToolCall { id: id.into(), name: "spawn_agent".into(), arguments: "{}".into() },
+        };
+        s.apply_event(env(call("c1")));
+        s.apply_event(env(Event::ToolResult { id: "c1".into(), content: "{\"agentId\":\"a1\"}".into(), is_error: false }));
+        assert!(s.blocks.is_empty(), "no tool block, no stray notice: {:?}", s.blocks.len());
+        s.apply_event(env(call("c2")));
+        s.apply_event(env(Event::ToolResult { id: "c2".into(), content: "too many agents".into(), is_error: true }));
+        assert!(matches!(s.blocks.last(), Some(Block::Notice(n)) if n.contains("spawn_agent failed") && n.contains("too many")));
+        assert!(s.hidden_tool_ids.is_empty());
     }
 
     #[test]
