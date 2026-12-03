@@ -1,13 +1,11 @@
 //! How the CLI obtains a connection to a core.
 //!
-//! Today `pipishrimp serve` is a stub, so [`default_launcher`] only works when
-//! `PIPISHRIMP_CORE_CMD` points at a working core. To wire the real core in:
-//! implement [`CoreLauncher`] with an in-process server over
-//! `DuplexTransport::pair()` (spawn the core's serve loop on the server end
-//! on a tokio task, return `DuplexTransport` for the client end) and return it
-//! from [`default_launcher`]; or keep the child launcher once `serve` is real.
+//! * [`InProcessCoreLauncher`] (default): runs the engine-backed core on a
+//!   tokio task in this process, connected through an in-memory duplex pipe.
+//! * [`ChildCoreLauncher`]: spawns `<program> <args>` speaking NDJSON on stdio;
+//!   selected when `PIPISHRIMP_CORE_CMD` is set (e.g. to test a remote core).
 
-use crate::client::{ChildTransport, Transport};
+use crate::client::{ChildTransport, DuplexTransport, Transport};
 
 pub trait CoreLauncher: Send + Sync {
     fn launch(&self) -> anyhow::Result<Box<dyn Transport>>;
@@ -28,15 +26,12 @@ impl ChildCoreLauncher {
         })
     }
 
-    /// Honours `PIPISHRIMP_CORE_CMD` (whitespace-separated program + args).
-    pub fn from_env_or_self() -> anyhow::Result<Self> {
-        if let Ok(cmd) = std::env::var("PIPISHRIMP_CORE_CMD") {
-            let mut parts = cmd.split_whitespace().map(String::from);
-            if let Some(program) = parts.next() {
-                return Ok(Self { program, args: parts.collect() });
-            }
-        }
-        Self::self_serve()
+    /// Parses `PIPISHRIMP_CORE_CMD` (whitespace-separated program + args).
+    pub fn from_env() -> Option<Self> {
+        let cmd = std::env::var("PIPISHRIMP_CORE_CMD").ok()?;
+        let mut parts = cmd.split_whitespace().map(String::from);
+        let program = parts.next()?;
+        Some(Self { program, args: parts.collect() })
     }
 }
 
@@ -46,6 +41,26 @@ impl CoreLauncher for ChildCoreLauncher {
     }
 }
 
+/// Runs the real core in this process. Must be called inside a tokio runtime.
+#[derive(Default)]
+pub struct InProcessCoreLauncher;
+
+impl CoreLauncher for InProcessCoreLauncher {
+    fn launch(&self) -> anyhow::Result<Box<dyn Transport>> {
+        let (client_end, server_end) = DuplexTransport::pair();
+        let (sr, sw) = tokio::io::split(server_end);
+        tokio::spawn(async move {
+            if let Err(e) = pipishrimp_runtime::serve_engine(sr, sw).await {
+                eprintln!("error: core stopped: {e}");
+            }
+        });
+        Ok(Box::new(client_end))
+    }
+}
+
 pub fn default_launcher() -> anyhow::Result<Box<dyn CoreLauncher>> {
-    Ok(Box::new(ChildCoreLauncher::from_env_or_self()?))
+    match ChildCoreLauncher::from_env() {
+        Some(child) => Ok(Box::new(child)),
+        None => Ok(Box::new(InProcessCoreLauncher)),
+    }
 }
