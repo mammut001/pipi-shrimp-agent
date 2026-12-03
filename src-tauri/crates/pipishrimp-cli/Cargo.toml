@@ -1,0 +1,18 @@
+[package]
+name = "pipishrimp-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "pipishrimp command line interface"
+
+[[bin]]
+name = "pipishrimp"
+path = "src/main.rs"
+
+[dependencies]
+pipishrimp-protocol = { path = "../pipishrimp-protocol" }
+pipishrimp-core = { path = "../pipishrimp-core" }
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1.0", features = ["full"] }
+serde_json = "1.0"
+anyhow = "1.0"

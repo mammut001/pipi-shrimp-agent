@@ -4481,6 +4481,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "pipishrimp-cli"
+version = "0.0.6"
+dependencies = [
+ "anyhow",
+ "clap",
+ "pipishrimp-core",
+ "pipishrimp-protocol",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "pipishrimp-core"
+version = "0.0.6"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "pipishrimp-protocol",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
+name = "pipishrimp-protocol"
+version = "0.0.6"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "pkg-config"
 version = "0.3.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
