@@ -9,10 +9,16 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 /// Static decision for the non-interactive modes. `None` means "ask".
+///
+/// * `AllowAll`: allow.
+/// * `AllowReadOnly`: allow `read_only` tools (any risk), deny the rest.
+/// * `Deny`: deny everything, including read-only tools.
 pub fn static_policy(mode: PermissionMode, read_only: bool) -> Option<PermissionDecision> {
     match mode {
         PermissionMode::AllowAll => Some(PermissionDecision::AllowOnce),
-        PermissionMode::Deny | PermissionMode::AllowReadOnly => Some(if read_only {
+        // `Deny` refuses everything, read-only tools included.
+        PermissionMode::Deny => Some(PermissionDecision::Deny),
+        PermissionMode::AllowReadOnly => Some(if read_only {
             PermissionDecision::AllowOnce
         } else {
             PermissionDecision::Deny

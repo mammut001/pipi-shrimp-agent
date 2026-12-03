@@ -118,44 +118,87 @@ async fn reasoning_deltas_are_forwarded() {
     );
 }
 
-#[tokio::test]
-async fn deny_policy_blocks_write_but_allows_read_only() {
+/// Runs one turn calling write (high), peek (read-only, medium) and echo
+/// (read-only, low) under `mode`; returns (is_error per call, executed tools).
+async fn modes_rig(mode: PermissionMode) -> (Vec<bool>, Vec<String>) {
+    let tools = echo_tools().tool("peek", true, RiskLevel::Medium, |_| ToolOutput::ok("peeked"));
     let steps = vec![
         MockStep::Chunks(vec![
             LlmChunk::ToolCall(call("c1", "write", "{}")),
-            LlmChunk::ToolCall(call("c2", "echo", "{}")),
+            LlmChunk::ToolCall(call("c2", "peek", "{}")),
+            LlmChunk::ToolCall(call("c3", "echo", "{}")),
         ]),
         MockStep::text("finished"),
     ];
-    let r = rig(steps, echo_tools()).await;
+    let r = rig(steps, tools).await;
     let mut rx = r.rt.subscribe();
-    let opts = TurnOptions {
-        permission_mode: Some(PermissionMode::Deny),
-        ..Default::default()
-    };
+    let opts = TurnOptions { permission_mode: Some(mode), ..Default::default() };
     r.rt.send_turn(&r.session, "go", opts).await.unwrap();
     let ev = collect_turn(&mut rx, &r.session).await;
-
-    let results: Vec<_> = ev
+    assert!(matches!(ev.last().unwrap().event, Event::TurnComplete { .. }));
+    let errs = ev
         .iter()
         .filter_map(|e| match &e.event {
-            Event::ToolResult {
-                id,
-                content,
-                is_error,
-            } => Some((id.clone(), content.clone(), *is_error)),
+            Event::ToolResult { is_error, content, .. } => {
+                assert!(!*is_error || content.contains("Permission denied"));
+                Some(*is_error)
+            }
             _ => None,
         })
         .collect();
-    assert_eq!(results.len(), 2);
-    assert!(results[0].2 && results[0].1.contains("Permission denied"));
-    assert!(!results[1].2);
-    let executed: Vec<_> = r.tools.executed().iter().map(|c| c.name.clone()).collect();
-    assert_eq!(executed, vec!["echo"]);
-    assert!(matches!(
-        ev.last().unwrap().event,
-        Event::TurnComplete { .. }
-    ));
+    let executed = r.tools.executed().iter().map(|c| c.name.clone()).collect();
+    (errs, executed)
+}
+
+#[tokio::test]
+async fn deny_mode_denies_everything_including_read_only() {
+    let (errs, executed) = modes_rig(PermissionMode::Deny).await;
+    assert_eq!(errs, vec![true, true, true]);
+    assert!(executed.is_empty());
+}
+
+#[tokio::test]
+async fn allow_read_only_runs_only_read_only_tools() {
+    let (errs, executed) = modes_rig(PermissionMode::AllowReadOnly).await;
+    assert_eq!(errs, vec![true, false, false]);
+    assert_eq!(executed, vec!["peek", "echo"]);
+}
+
+#[tokio::test]
+async fn allow_all_runs_everything() {
+    let (errs, executed) = modes_rig(PermissionMode::AllowAll).await;
+    assert_eq!(errs, vec![false, false, false]);
+    assert_eq!(executed, vec!["write", "peek", "echo"]);
+}
+
+#[tokio::test]
+async fn deny_mode_blocks_even_after_an_allow_all_turn() {
+    // a grant from an `ask` turn must not leak into a later `deny` turn
+    let steps = vec![
+        MockStep::tool("c1", "write", "{}"),
+        MockStep::text("one"),
+        MockStep::tool("c2", "write", "{}"),
+        MockStep::text("two"),
+    ];
+    let r = rig(steps, echo_tools()).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(
+        &r.session,
+        "a",
+        TurnOptions { permission_mode: Some(PermissionMode::AllowAll), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    r.rt.send_turn(
+        &r.session,
+        "b",
+        TurnOptions { permission_mode: Some(PermissionMode::Deny), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    assert_eq!(r.tools.executed().len(), 1);
 }
 
 #[tokio::test]
