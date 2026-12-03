@@ -14,14 +14,11 @@
  */
 import type { EngineEvent } from '../../core/types';
 import { useSettingsStore } from '../../store/settingsStore';
-import { useUIStore } from '../../store/uiStore';
-import { CoreClient } from './CoreClient';
-import { createDesktopCapabilityRegistry } from './capabilities';
-import {
-  cancelCoreChatTurn,
-  runCoreChatTurn,
-  type CoreChatDeps,
-} from './coreChatRuntime';
+// This module is imported by the chat, workflow and headless entry points, so it must stay
+// light: the heavy parts (CoreClient, the chat runtime, capabilities, the UI store) are loaded
+// with dynamic imports only when a turn really goes through the CLI core.
+import type { CoreClient } from './CoreClient';
+import type { CoreChatDeps } from './coreChatRuntime';
 import type { CorePermissionRequest } from './coreEventAdapter';
 import type { PermissionDecision, PermissionMode, ProviderConfig } from './protocol';
 
@@ -66,10 +63,11 @@ let sharedClient: CoreClient | null = null;
 
 export async function getSharedCoreClient(): Promise<CoreClient> {
   if (!sharedClient) {
-    const { TauriCoreTransport } = await import('./tauriTransport');
+    const [{ TauriCoreTransport }, { CoreClient: Client }, { createDesktopCapabilityRegistry }] =
+      await Promise.all([import('./tauriTransport'), import('./CoreClient'), import('./capabilities')]);
     // Offer the browser tools to the core only where they exist (the Tauri webview).
     const capabilityRegistry = isTauriRuntime() ? createDesktopCapabilityRegistry() : undefined;
-    sharedClient = new CoreClient(new TauriCoreTransport(), { client: 'desktop', capabilityRegistry });
+    sharedClient = new Client(new TauriCoreTransport(), { client: 'desktop', capabilityRegistry });
   }
   return sharedClient;
 }
@@ -96,6 +94,7 @@ export async function requestPermissionViaModal(req: CorePermissionRequest): Pro
   } catch {
     // arguments not JSON
   }
+  const { useUIStore } = await import('../../store/uiStore');
   const approved = await useUIStore.getState().waitForPermission({
     id: req.requestId,
     name: req.tool.name,
@@ -120,6 +119,7 @@ export async function* runChatTurnViaCliCore(
   args: ChatTurnViaCoreArgs,
 ): AsyncGenerator<EngineEvent, void, unknown> {
   const client = await getSharedCoreClient();
+  const { runCoreChatTurn } = await import('./coreChatRuntime');
   const deps: CoreChatDeps = {
     client,
     getProvider: readActiveProviderConfig,
@@ -141,5 +141,6 @@ export async function* runChatTurnViaCliCore(
 /** For stop-generation paths that want to cancel the core turn directly. */
 export async function cancelChatTurnViaCliCore(sessionId: string): Promise<void> {
   if (!sharedClient) return;
+  const { cancelCoreChatTurn } = await import('./coreChatRuntime');
   await cancelCoreChatTurn(sharedClient, sessionId);
 }

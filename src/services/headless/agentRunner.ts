@@ -31,10 +31,7 @@ import {
 } from '@/services/completion';
 import { CompletionRejectedError } from '@/services/completion/errors';
 import { buildAllowedToolsSystemPrompt, previewToolResult } from './toolLane';
-import {
-  runHeadlessAgentTurnViaCore,
-  shouldRunHeadlessViaCore,
-} from '@/services/core/coreAgentRunner';
+import { shouldUseCliCore } from '@/services/core/cliCoreSeam';
 
 type HeadlessMessage = {
   role: 'user' | 'assistant';
@@ -388,8 +385,12 @@ async function getNextEngineEvent<T>(
 export async function runHeadlessAgentTurn(
   input: HeadlessAgentRunnerInput,
 ): Promise<HeadlessAgentRunnerResult> {
-  if (shouldRunHeadlessViaCore(input)) {
-    return runHeadlessAgentTurnViaCore(input);
+  if (shouldUseCliCore()) {
+    // Loaded lazily: the core client graph is only needed when the run really goes through it.
+    const core = await import('@/services/core/coreAgentRunner');
+    if (core.shouldRunHeadlessViaCore(input)) {
+      return core.runHeadlessAgentTurnViaCore(input);
+    }
   }
   return runHeadlessAgentTurnLegacy(input);
 }

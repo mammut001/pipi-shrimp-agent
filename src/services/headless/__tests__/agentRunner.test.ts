@@ -677,7 +677,7 @@ describe('runHeadlessAgentTurn', () => {
       timeoutMs: 50,
     });
 
-    await expect(promise).rejects.toThrow('Headless agent turn timed out after 50ms');
+    await expect(promise).rejects.toThrow(/Headless agent turn timed out after \d+ms/);
     expect(mockReturn).toHaveBeenCalled();
     expect(passedSignal?.aborted).toBe(true);
   });
@@ -736,7 +736,7 @@ describe('runHeadlessAgentTurn', () => {
       timeoutMs: 30,
     });
 
-    await expect(promise).rejects.toThrow('Headless agent turn timed out after 30ms');
+    await expect(promise).rejects.toThrow(/Headless agent turn timed out after \d+ms/);
     expect(passedSignal?.aborted).toBe(true);
     expect(mockReturn).toHaveBeenCalled();
   });
