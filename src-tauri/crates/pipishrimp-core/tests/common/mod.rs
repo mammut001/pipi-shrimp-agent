@@ -142,6 +142,10 @@ pub fn kinds(events: &[EventEnvelope]) -> Vec<&'static str> {
             Event::CompletionUpdate { .. } => "completion",
             Event::TurnComplete { .. } => "turn_complete",
             Event::Error { .. } => "error",
+            Event::AgentStarted { .. } => "agent_started",
+            Event::AgentActivity { .. } => "agent_activity",
+            Event::AgentFinished { .. } => "agent_finished",
+            Event::CostUpdate { .. } => "cost_update",
         })
         .collect()
 }

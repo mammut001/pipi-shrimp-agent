@@ -483,3 +483,112 @@ fn path_rewrites_and_tool_gate_messages() {
     assert_eq!(capability::TOOL_GATE, "tool_gate");
     assert_eq!(PROTOCOL_VERSION, 1);
 }
+
+#[test]
+fn event_agent_started() {
+    pin(
+        env(Event::AgentStarted {
+            agent_id: "a1".into(),
+            parent_session_id: "s1".into(),
+            agent_session_id: "s1-a1".into(),
+            role: AgentRole::Explore,
+            model: "claude-haiku-5-5".into(),
+            task: "find the auth entry points".into(),
+        }),
+        json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"agent_started","agentId":"a1",
+               "parentSessionId":"s1","agentSessionId":"s1-a1","role":"explore",
+               "model":"claude-haiku-5-5","task":"find the auth entry points"}),
+    );
+}
+
+#[test]
+fn event_agent_activity() {
+    pin(
+        env(Event::AgentActivity {
+            agent_id: "a1".into(),
+            kind: AgentActivityKind::Tool,
+            summary: "grep_files auth".into(),
+        }),
+        json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"agent_activity","agentId":"a1",
+               "kind":"tool","summary":"grep_files auth"}),
+    );
+}
+
+#[test]
+fn event_agent_finished() {
+    pin(
+        env(Event::AgentFinished {
+            agent_id: "a1".into(),
+            status: AgentStatus::Done,
+            summary: "3 entry points".into(),
+            usage: Some(TokenUsage { input_tokens: 10, output_tokens: 5, model: Some("m".into()) }),
+            cost_usd: Some(0.0012),
+            elapsed_ms: 4200,
+        }),
+        json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"agent_finished","agentId":"a1",
+               "status":"done","summary":"3 entry points",
+               "usage":{"inputTokens":10,"outputTokens":5,"model":"m"},
+               "costUsd":0.0012,"elapsedMs":4200}),
+    );
+}
+
+#[test]
+fn event_cost_update() {
+    pin(
+        env(Event::CostUpdate {
+            orchestrator_usd: 0.5,
+            workers_usd: 0.05,
+            saved_estimate_usd: Some(0.4),
+        }),
+        json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"cost_update",
+               "orchestratorUsd":0.5,"workersUsd":0.05,"savedEstimateUsd":0.4}),
+    );
+}
+
+#[test]
+fn orchestrator_config_defaults_and_roundtrip() {
+    let c: OrchestratorConfig = serde_json::from_value(json!({"enabled":true})).unwrap();
+    assert_eq!(c.max_concurrent, 4);
+    assert_eq!(c.worker_max_tool_rounds, 25);
+    assert_eq!(c.worker_timeout_secs, 600);
+    assert!(c.auto_continue);
+    pin(
+        OrchestratorConfig {
+            enabled: true,
+            orchestrator_model: Some("claude-opus-5-5".into()),
+            worker_models: [("explore".to_string(), "claude-haiku-5-5".to_string())].into(),
+            default_worker_model: Some("claude-sonnet-5-5".into()),
+            max_concurrent: 3,
+            worker_max_tool_rounds: 10,
+            worker_timeout_secs: 120,
+            auto_continue: false,
+        },
+        json!({"enabled":true,"orchestratorModel":"claude-opus-5-5",
+               "workerModels":{"explore":"claude-haiku-5-5"},
+               "defaultWorkerModel":"claude-sonnet-5-5","maxConcurrent":3,
+               "workerMaxToolRounds":10,"workerTimeoutSecs":120,"autoContinue":false}),
+    );
+}
+
+#[test]
+fn agent_summary_roundtrip() {
+    pin(
+        AgentSummary {
+            agent_id: "a1".into(),
+            parent_session_id: "s1".into(),
+            session_id: "s1-a1".into(),
+            role: AgentRole::Code,
+            model: "m".into(),
+            task: "t".into(),
+            status: AgentStatus::Running,
+            elapsed_ms: 10,
+            usage: None,
+            cost_usd: None,
+            last_activity: Some("edit_file a.rs".into()),
+            summary: None,
+        },
+        json!({"agentId":"a1","parentSessionId":"s1","sessionId":"s1-a1","role":"code","model":"m",
+               "task":"t","status":"running","elapsedMs":10,"usage":null,"costUsd":null,
+               "lastActivity":"edit_file a.rs","summary":null}),
+    );
+}

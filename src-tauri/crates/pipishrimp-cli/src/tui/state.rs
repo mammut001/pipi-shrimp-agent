@@ -215,6 +215,11 @@ impl ChatState {
                 self.turn_started = None;
                 self.cancel_requested = false;
             }
+            // Orchestrator events: rendered by the agents panel (added with the orchestrator UI).
+            Event::AgentStarted { .. }
+            | Event::AgentActivity { .. }
+            | Event::AgentFinished { .. }
+            | Event::CostUpdate { .. } => {}
         }
     }
 

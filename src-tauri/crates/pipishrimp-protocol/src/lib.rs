@@ -104,6 +104,10 @@ pub mod method {
     /// Creates a session, sends one turn and replies only after the terminal
     /// event; other requests (e.g. `permission.respond`) stay serviceable meanwhile.
     pub const RUN_START: &str = "run.start";
+    /// `{sessionId}` -> `{agents: AgentSummary[]}`: workers spawned by that (orchestrator) session.
+    pub const AGENT_LIST: &str = "agent.list";
+    /// `{agentId}` -> `{cancelled: bool}`.
+    pub const AGENT_CANCEL: &str = "agent.cancel";
     /// `{sessionId, afterSeq?: u64}` -> `{events: EventEnvelope[], truncated: bool}`.
     pub const EVENTS_REPLAY: &str = "events.replay";
     /// Notification `{skipped: u64}` (core -> client). Follow up with `events.replay`.
@@ -254,6 +258,9 @@ pub struct TurnOverrides {
     pub path_rewrites: Vec<PathRewrite>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_gate: Option<bool>,
+    /// Orchestrator mode for this turn (spawn_agent & friends become available to the model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator: Option<OrchestratorConfig>,
 }
 
 /// Per-turn path prefix rewrite applied by the core to tool arguments
@@ -420,6 +427,181 @@ pub enum Event {
     },
     TurnComplete { token_usage: Option<TokenUsage> },
     Error { error: String },
+    /// Orchestrator mode: a worker agent was spawned. Its own events (text, tool calls...) flow
+    /// under its own session id, given here as `agentSessionId` (NOT `sessionId`, which the event
+    /// envelope already uses for the session the event is delivered under).
+    AgentStarted {
+        agent_id: String,
+        parent_session_id: String,
+        agent_session_id: String,
+        role: AgentRole,
+        model: String,
+        task: String,
+    },
+    /// Throttled one-line progress of a running worker (for the agents panel).
+    AgentActivity {
+        agent_id: String,
+        kind: AgentActivityKind,
+        summary: String,
+    },
+    /// A worker ended. `summary` is what the orchestrator receives, never the raw transcript.
+    AgentFinished {
+        agent_id: String,
+        status: AgentStatus,
+        summary: String,
+        usage: Option<TokenUsage>,
+        cost_usd: Option<f64>,
+        elapsed_ms: u64,
+    },
+    /// Running cost split after every worker finish and orchestrator turn.
+    /// `saved_estimate_usd` = what the workers' tokens would have cost on the orchestrator model
+    /// minus what they actually cost (an estimate from the pricing table; `None` if unknown).
+    CostUpdate {
+        orchestrator_usd: f64,
+        workers_usd: f64,
+        saved_estimate_usd: Option<f64>,
+    },
+}
+
+// ------------------------------------------------------- orchestrator mode
+
+/// What a worker is for. The role picks the tool allowlist and the default worker model.
+/// `explore` is read-only (read/list/search/grep), `code` can also write/edit/execute,
+/// `review` is read-only plus command execution for running tests, `general` = `code` tools.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRole {
+    Explore,
+    Code,
+    Review,
+    General,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStatus {
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+    TimedOut,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentActivityKind {
+    Text,
+    Tool,
+    Status,
+}
+
+/// Orchestrator settings: persisted with `config.set` key `"orchestrator"` or sent per turn in
+/// `TurnOverrides.orchestrator`. Disabled by default.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestratorConfig {
+    pub enabled: bool,
+    /// Model for the main (orchestrating) thread; `None` = the session/default model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator_model: Option<String>,
+    /// Worker model per role; a missing role falls back to `default_worker_model`, then to the
+    /// orchestrator model.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub worker_models: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_worker_model: Option<String>,
+    /// Workers running at the same time (default 4).
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent: u32,
+    /// Tool-round cap per worker (default 25).
+    #[serde(default = "default_worker_rounds")]
+    pub worker_max_tool_rounds: u32,
+    /// Wall-clock cap per worker in seconds (default 600).
+    #[serde(default = "default_worker_timeout")]
+    pub worker_timeout_secs: u64,
+    /// When workers finish while the orchestrator is idle, start a continuation turn so it can
+    /// react without the user typing (default true).
+    #[serde(default = "default_true")]
+    pub auto_continue: bool,
+}
+
+fn default_max_concurrent() -> u32 {
+    4
+}
+fn default_worker_rounds() -> u32 {
+    25
+}
+fn default_worker_timeout() -> u64 {
+    600
+}
+fn default_true() -> bool {
+    true
+}
+
+impl Default for OrchestratorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            orchestrator_model: None,
+            worker_models: Default::default(),
+            default_worker_model: None,
+            max_concurrent: default_max_concurrent(),
+            worker_max_tool_rounds: default_worker_rounds(),
+            worker_timeout_secs: default_worker_timeout(),
+            auto_continue: true,
+        }
+    }
+}
+
+/// Snapshot of one worker for `agent.list` and the agents panel.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSummary {
+    pub agent_id: String,
+    pub parent_session_id: String,
+    pub session_id: String,
+    pub role: AgentRole,
+    pub model: String,
+    pub task: String,
+    pub status: AgentStatus,
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub usage: Option<TokenUsage>,
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+    #[serde(default)]
+    pub last_activity: Option<String>,
+    /// Final summary once the worker is no longer running.
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+/// `agent.list` params.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentListParams {
+    pub session_id: String,
+}
+
+/// `agent.list` result.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentListResult {
+    pub agents: Vec<AgentSummary>,
+}
+
+/// `agent.cancel` params: cancel one running worker (its turn ends, status `cancelled`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCancelParams {
+    pub agent_id: String,
+}
+
+/// `agent.cancel` result.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCancelResult {
+    pub cancelled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
