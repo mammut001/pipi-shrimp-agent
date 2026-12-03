@@ -4644,11 +4644,17 @@ version = "0.0.6"
 dependencies = [
  "anyhow",
  "async-trait",
+ "chrono",
+ "futures",
  "pipishrimp-protocol",
+ "regex",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]
