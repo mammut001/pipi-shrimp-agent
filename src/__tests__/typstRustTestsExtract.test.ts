@@ -19,9 +19,9 @@ const loc = (rel: string) => {
   return src.split('\n').length - (src.endsWith('\n') ? 1 : 0);
 };
 
-const TYPST_RS = 'src-tauri/src/utils/typst.rs';
-const TESTS_RS = 'src-tauri/src/utils/typst/tests.rs';
-const TEMPLATES_RS = 'src-tauri/src/utils/typst/tests/template_examples.rs';
+const TYPST_RS = 'src-tauri/crates/pipishrimp-engine/src/utils/typst.rs';
+const TESTS_RS = 'src-tauri/crates/pipishrimp-engine/src/utils/typst/tests.rs';
+const TEMPLATES_RS = 'src-tauri/crates/pipishrimp-engine/src/utils/typst/tests/template_examples.rs';
 
 const testNames = (src: string) =>
   [...src.matchAll(/#\[test\]\s*(?:#\[ignore[^\]]*\]\s*)?fn (\w+)\(/g)].map((m) => m[1]);

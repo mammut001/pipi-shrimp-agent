@@ -5,7 +5,8 @@
  * `src-tauri/src/commands/code/tests.rs`.
  *
  * code.rs is now below 500 LOC, so AG-23 is fixed. These guards pin the test-module
- * move, all helper modules, and all 6 command wrappers staying in code.rs.
+ * move, the helper modules (now in pipishrimp-engine's code_exec) and all 6 command wrappers
+ * staying in code.rs.
  */
 import fs from 'fs';
 import path from 'path';
@@ -19,10 +20,10 @@ const loc = (rel: string) => {
 
 const CODE_RS = 'src-tauri/src/commands/code.rs';
 const TESTS_RS = 'src-tauri/src/commands/code/tests.rs';
-const CWD_RS = 'src-tauri/src/commands/code/cwd.rs';
+const CWD_RS = 'src-tauri/crates/pipishrimp-engine/src/code_exec/cwd.rs';
 const PYTHON_SESSION_RS = 'src-tauri/src/commands/code/python_session.rs';
-const PROCESS_RS = 'src-tauri/src/commands/code/process.rs';
-const RESPONSES_RS = 'src-tauri/src/commands/code/responses.rs';
+const PROCESS_RS = 'src-tauri/crates/pipishrimp-engine/src/code_exec/process.rs';
+const RESPONSES_RS = 'src-tauri/crates/pipishrimp-engine/src/code_exec/responses.rs';
 
 const TESTS = [
   'execute_bash_for_tool_returns_structured_timeout_result',
@@ -79,14 +80,17 @@ describe('AG-23 code.rs test-module extract guards', () => {
     expect(names).toEqual(TESTS);
   });
 
-  it('Python session management and cwd/WSL helpers move to child modules while commands stay in code.rs', () => {
+  // The engine extraction (pipishrimp-engine) moved the Tauri-free command helpers out of code.rs
+  // into `code_exec`: cwd/WSL resolution, process helpers, response builders, the command-safety
+  // check and execute_bash_for_tool. code.rs keeps only the Tauri command wrappers and the Python
+  // session child module, importing the helpers from the engine crate.
+  it('Python session management stays a child module while cwd/WSL helpers live in the engine crate', () => {
     const code = read(CODE_RS);
     const cwd = read(CWD_RS);
     const session = read(PYTHON_SESSION_RS);
-    expect(code).toContain('mod cwd;');
     expect(code).toContain('mod python_session;');
-    expect(code).toMatch(/^use self::cwd::resolve_command_cwd;$/m);
-    expect(cwd).toContain('pub(super) fn resolve_command_cwd(');
+    expect(code).toMatch(/^use pipishrimp_engine::code_exec::cwd::resolve_command_cwd;$/m);
+    expect(cwd).toContain('pub fn resolve_command_cwd(');
     expect(cwd).toContain('fn resolve_windows_command_cwd(');
     expect(cwd).toContain('fn normalize_wsl_style_path(');
     expect(cwd).toContain('fn join_wsl_paths(');
@@ -110,33 +114,37 @@ describe('AG-23 code.rs test-module extract guards', () => {
     expect(awaitCount).toBe(3);
   });
 
-  it('process and response helpers stay outside code.rs without moving command/safety logic', () => {
+  it('process and response helpers live in the engine crate without moving command wrappers', () => {
     const code = read(CODE_RS);
     const process = read(PROCESS_RS);
     const responses = read(RESPONSES_RS);
     const session = read(PYTHON_SESSION_RS);
-    expect(code).toContain('mod process;');
-    expect(code).toContain('mod responses;');
-    expect(code).toContain('use self::process::{command_exists, run_with_timeout};');
-    expect(process).toContain('pub(super) fn command_exists(');
-    expect(process).toContain('pub(super) fn run_with_timeout(');
+    expect(code).not.toContain('mod process;');
+    expect(code).not.toContain('mod responses;');
+    expect(code).toMatch(/^use pipishrimp_engine::code_exec::process::\{command_exists, run_with_timeout\};$/m);
+    expect(code).toMatch(/^use pipishrimp_engine::code_exec::responses::build_execute_code_response;$/m);
+    expect(process).toContain('pub fn command_exists(');
+    expect(process).toContain('pub fn run_with_timeout(');
     expect(process).not.toContain('#[tauri::command]');
-    expect(responses).toContain('pub(super) fn build_execute_code_response(');
-    expect(responses).toContain('pub(super) fn build_failed_command_response(');
-    expect(responses).toContain('pub(super) fn append_warning(');
+    expect(responses).toContain('pub fn build_execute_code_response(');
+    expect(responses).toContain('pub fn build_failed_command_response(');
+    expect(responses).toContain('pub fn append_warning(');
     expect(code).not.toContain('fn run_with_timeout(');
     expect(code).not.toContain('fn build_execute_code_response(');
-    expect(session).toContain('use super::process::command_exists;');
-    expect(session).toContain('use super::responses::build_execute_code_response;');
+    expect(session).toMatch(/^use pipishrimp_engine::code_exec::process::command_exists;$/m);
+    expect(session).toMatch(/^use pipishrimp_engine::code_exec::responses::build_execute_code_response;$/m);
   });
 
-  it('all 6 tauri commands and the command-safety code stay in code.rs', () => {
+  it('all 6 tauri commands stay in code.rs while the command-safety code lives in the engine crate', () => {
     const code = read(CODE_RS);
+    const engineCodeExec = read('src-tauri/crates/pipishrimp-engine/src/code_exec.rs');
     for (const name of COMMANDS) {
       expect(code).toMatch(new RegExp(`#\\[tauri::command\\]\\s*pub async fn ${name}\\(`));
     }
-    expect(code).toMatch(/^fn check_command_safety\(/m);
-    expect(code).toMatch(/^pub fn execute_bash_for_tool\(/m);
+    expect(engineCodeExec).toMatch(/^pub fn check_command_safety\(/m);
+    expect(engineCodeExec).toMatch(/^pub fn execute_bash_for_tool\(/m);
+    expect(code).toMatch(/^pub use pipishrimp_engine::code_exec::execute_bash_for_tool;$/m);
+    expect(code).not.toMatch(/^fn check_command_safety\(/m);
     expect(read(TESTS_RS)).not.toContain('#[tauri::command]');
   });
 });

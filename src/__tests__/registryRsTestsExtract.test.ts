@@ -16,12 +16,12 @@ const loc = (rel: string) => {
   return src.split('\n').length - (src.endsWith('\n') ? 1 : 0);
 };
 
-const REGISTRY_RS = 'src-tauri/src/tools/registry.rs';
-const TESTS_RS = 'src-tauri/src/tools/registry/tests.rs';
-const BUILTIN_FS_RS = 'src-tauri/src/tools/registry/builtin_fs.rs';
-const BUILTIN_SEARCH_RS = 'src-tauri/src/tools/registry/builtin_search.rs';
-const BUILTIN_COMMAND_RS = 'src-tauri/src/tools/registry/builtin_command.rs';
-const BUILTIN_BOOTSTRAP_RS = 'src-tauri/src/tools/registry/builtin_bootstrap.rs';
+const REGISTRY_RS = 'src-tauri/crates/pipishrimp-engine/src/tools/registry.rs';
+const TESTS_RS = 'src-tauri/crates/pipishrimp-engine/src/tools/registry/tests.rs';
+const BUILTIN_FS_RS = 'src-tauri/crates/pipishrimp-engine/src/tools/registry/builtin_fs.rs';
+const BUILTIN_SEARCH_RS = 'src-tauri/crates/pipishrimp-engine/src/tools/registry/builtin_search.rs';
+const BUILTIN_COMMAND_RS = 'src-tauri/crates/pipishrimp-engine/src/tools/registry/builtin_command.rs';
+const BUILTIN_BOOTSTRAP_RS = 'src-tauri/crates/pipishrimp-engine/src/tools/registry/builtin_bootstrap.rs';
 
 const TESTS = [
   'bootstrap_llm_tool_requires_provider_context',
@@ -82,7 +82,7 @@ describe('AG-25 registry extraction guards', () => {
       expect(src).toContain(`mod ${name};`);
     }
     expect(src).toMatch(
-      /builtin_fs::register_filesystem_tools\(registry\);\s*builtin_search::register_search_files\(registry\);\s*builtin_command::register_command_tools\(registry\);\s*builtin_search::register_glob_and_grep\(registry\);\s*builtin_bootstrap::register_bootstrap_tools\(registry\);\s*\/\/ --- test_barrier_tool/,
+      /builtin_fs::register_filesystem_tools\(registry\);\s*builtin_edit::register_edit_tool\(registry\);\s*builtin_search::register_search_files\(registry\);\s*builtin_command::register_command_tools\(registry\);\s*builtin_search::register_glob_and_grep\(registry\);\s*builtin_bootstrap::register_bootstrap_tools\(registry\);\s*\/\/ --- test_barrier_tool/,
     );
 
     const registered = (source: string) =>

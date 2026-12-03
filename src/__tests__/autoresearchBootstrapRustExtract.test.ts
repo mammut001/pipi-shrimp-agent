@@ -1,6 +1,6 @@
 /**
  * AG-26: source guards for mechanical extracts from
- * `src-tauri/src/tools/autoresearch_bootstrap/mod.rs`:
+ * `src-tauri/crates/pipishrimp-engine/src/tools/autoresearch_bootstrap/mod.rs`:
  *   - `scaffold_template.rs` — scaffold tables + rendering helpers
  *   - `paper_tools.rs` — PDF/paper/baseline/arXiv executors + parsing
  *   - `types.rs` — bootstrap data models and their deserialize helper
@@ -13,7 +13,7 @@ import fs from 'fs';
 import path from 'path';
 
 const ROOT = process.cwd();
-const DIR = 'src-tauri/src/tools/autoresearch_bootstrap';
+const DIR = 'src-tauri/crates/pipishrimp-engine/src/tools/autoresearch_bootstrap';
 const read = (rel: string) => fs.readFileSync(path.join(ROOT, DIR, rel), 'utf8');
 const loc = (rel: string) => {
   const src = read(rel);

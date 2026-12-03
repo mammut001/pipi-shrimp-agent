@@ -16,10 +16,10 @@ const loc = (rel: string) => {
   return src.split('\n').length - (src.endsWith('\n') ? 1 : 0);
 };
 
-const BUILDER_RS = 'src-tauri/src/claude/http/request_builder.rs';
-const TESTS_RS = 'src-tauri/src/claude/http/request_builder/tests.rs';
-const ARTIFACTS_RS = 'src-tauri/src/claude/http/request_builder/artifacts.rs';
-const OPENAI_HISTORY_RS = 'src-tauri/src/claude/http/request_builder/openai_history.rs';
+const BUILDER_RS = 'src-tauri/crates/pipishrimp-engine/src/claude/http/request_builder.rs';
+const TESTS_RS = 'src-tauri/crates/pipishrimp-engine/src/claude/http/request_builder/tests.rs';
+const ARTIFACTS_RS = 'src-tauri/crates/pipishrimp-engine/src/claude/http/request_builder/artifacts.rs';
+const OPENAI_HISTORY_RS = 'src-tauri/crates/pipishrimp-engine/src/claude/http/request_builder/openai_history.rs';
 
 const TESTS = [
   'detects_artifacts_from_code_html_and_mermaid',
