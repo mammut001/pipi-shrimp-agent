@@ -8,11 +8,11 @@
 //! its own session id while `agent_*` / `cost_update` events are delivered under
 //! the orchestrator's session id (and therefore live in its replay buffer).
 //!
-//! * [`tools`]: [`OrchestratorToolExecutor`], the executor wrapper adding
+//! * `tools`: [`OrchestratorToolExecutor`], the executor wrapper adding
 //!   `spawn_agent` / `wait_agents` / `agent_status` / `cancel_agent`.
-//! * [`locks`]: per-path write locks.
-//! * [`prompts`]: role prompts, allowlists, the `<agent-result>` wrapper.
-//! * [`pricing`]: [`PricingProvider`].
+//! * `locks`: per-path write locks.
+//! * `prompts`: role prompts, allowlists, the `<agent-result>` wrapper.
+//! * `pricing`: [`PricingProvider`].
 
 pub mod locks;
 pub mod pricing;
@@ -32,7 +32,7 @@ pub use tools::OrchestratorToolExecutor;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 /// Minimum spacing of `agent_activity` events per agent (<= 4 per second).
@@ -456,8 +456,9 @@ impl Orchestrator {
     ) -> Result<(String, bool), String> {
         let rt = self.rt().ok_or("runtime is shutting down")?;
         // Reserve under the lock: caps, id, model, inherited options.
-        let (id, cfg, options, orch_model, base_system, sem, locks, model_str, queued_hint) = {
-            let mut st = self.state.lock().unwrap();
+        let (id, cfg, options, orch_model, base_system, sem, locks, model_str) = {
+            let mut guard = self.state.lock().unwrap();
+            let st = &mut *guard;
             let s = st
                 .sessions
                 .get_mut(parent)
@@ -477,7 +478,6 @@ impl Orchestrator {
                 .or_else(|| s.config.worker_models.get(role_name(args.role)).cloned())
                 .or_else(|| s.config.default_worker_model.clone())
                 .or_else(|| s.orch_model.clone());
-            let queued_hint = s.semaphore.available_permits() == 0;
             let cfg = s.config.clone();
             let options = s.options.clone();
             let orch_model = s.orch_model.clone();
@@ -486,7 +486,7 @@ impl Orchestrator {
             let locks = s.locks.clone();
             st.next_id += 1;
             let id = format!("a{}", st.next_id);
-            (id, cfg, options, orch_model, base_system, sem, locks, model, queued_hint)
+            (id, cfg, options, orch_model, base_system, sem, locks, model)
         };
 
         let title = format!("agent {id} ({}): {}", role_name(args.role), first_line(&args.task, 60));
@@ -539,8 +539,13 @@ impl Orchestrator {
                 task: args.task.clone(),
             },
         );
+        // Take a slot now when one is free, so slots go out in spawn order; otherwise the
+        // worker queues (FIFO) inside its task.
+        let permit = sem.clone().try_acquire_owned().ok();
+        let queued_hint = permit.is_none();
         let hub = self.clone();
         let job = WorkerJob {
+            permit,
             worker,
             cfg,
             options,
@@ -570,19 +575,22 @@ impl Orchestrator {
     }
 
     async fn run_worker(&self, rt: SessionRuntime, job: WorkerJob) -> (AgentStatus, String) {
-        let WorkerJob { worker, cfg, options, base_system, model, context, sem, locks } = job;
+        let WorkerJob { permit, worker, cfg, options, base_system, model, context, sem, locks } = job;
         let w = worker.clone();
         let mut throttle = Throttle::new(&rt, &w);
-        if sem.available_permits() == 0 {
-            throttle.force(AgentActivityKind::Status, "queued");
-        }
-        let _permit = tokio::select! {
-            biased;
-            _ = w.cancel.cancelled() => return (AgentStatus::Cancelled, "cancelled before it started".into()),
-            p = sem.acquire_owned() => match p {
-                Ok(p) => p,
-                Err(_) => return (AgentStatus::Failed, "worker queue closed".into()),
-            },
+        let _permit = match permit {
+            Some(p) => p,
+            None => {
+                throttle.force(AgentActivityKind::Status, "queued");
+                tokio::select! {
+                    biased;
+                    _ = w.cancel.cancelled() => return (AgentStatus::Cancelled, "cancelled before it started".into()),
+                    p = sem.acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => return (AgentStatus::Failed, "worker queue closed".into()),
+                    },
+                }
+            }
         };
         let _locks = WorkerLocks::new(locks, w.id.clone());
         w.state.lock().unwrap().started_at = Some(Instant::now());
@@ -829,6 +837,7 @@ impl Orchestrator {
 }
 
 struct WorkerJob {
+    permit: Option<OwnedSemaphorePermit>,
     worker: Arc<Worker>,
     cfg: OrchestratorConfig,
     options: TurnOptions,

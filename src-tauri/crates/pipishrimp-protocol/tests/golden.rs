@@ -636,3 +636,30 @@ fn session_compact_messages() {
     let o: TurnOverrides = serde_json::from_value(json!({"contextWindow": 32000})).unwrap();
     assert_eq!(o.context_window, Some(32000));
 }
+
+#[test]
+fn orchestrator_config_validation_and_config_key() {
+    assert_eq!(CONFIG_KEY_ORCHESTRATOR, "orchestrator");
+    assert!(OrchestratorConfig::default().validate().is_ok());
+    let check = |f: fn(&mut OrchestratorConfig)| {
+        let mut c = OrchestratorConfig { enabled: true, ..Default::default() };
+        f(&mut c);
+        c.validate()
+    };
+    assert!(check(|c| c.max_concurrent = 1).is_ok());
+    assert!(check(|c| c.max_concurrent = 16).is_ok());
+    assert!(check(|c| c.max_concurrent = 0).unwrap_err().contains("maxConcurrent"));
+    assert!(check(|c| c.max_concurrent = 17).is_err());
+    assert!(check(|c| c.worker_max_tool_rounds = 0).unwrap_err().contains("workerMaxToolRounds"));
+    assert!(check(|c| c.worker_max_tool_rounds = 201).is_err());
+    assert!(check(|c| c.worker_timeout_secs = 0).unwrap_err().contains("workerTimeoutSecs"));
+    assert!(check(|c| {
+        c.worker_models.insert("explore".into(), "m".into());
+    })
+    .is_ok());
+    assert!(check(|c| {
+        c.worker_models.insert("wizard".into(), "m".into());
+    })
+    .unwrap_err()
+    .contains("wizard"));
+}

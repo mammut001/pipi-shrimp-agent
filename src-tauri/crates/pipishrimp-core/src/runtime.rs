@@ -671,10 +671,7 @@ impl SessionRuntime {
             turn_id: Some(turn_id),
         };
         let sid = state.id.clone();
-        let (session_model, _) = {
-            let m = state.meta.lock().unwrap();
-            (m.model.clone(), ())
-        };
+        let session_model = state.meta.lock().unwrap().model.clone();
         let orch_cfg = options.orchestrator.clone().filter(|c| c.enabled);
         // Model of the orchestrating thread (also the price basis for the savings estimate).
         let resolved_model = orch_cfg
