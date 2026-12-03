@@ -34,6 +34,9 @@ JSON-RPC 2.0, one JSON object per line (NDJSON), over stdio or a local socket.
 | -32001 | SESSION_BUSY | the session already has a running turn |
 | -32002 | PERMISSION_DENIED | reserved |
 | -32003 | CAPABILITY_UNAVAILABLE | client -> core error response to `capability.invoke` (section 5) |
+| -32004 | SCOPE_DENIED | plugin connection: method not allowed, or session/agent not owned (section 9) |
+| -32005 | LIMIT_EXCEEDED | plugin connection: max sessions, concurrent turns or request size (section 9) |
+| -32006 | RATE_LIMITED | plugin connection: request rate limit exhausted (section 9) |
 
 Error response: `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"..."}}`.
 
@@ -347,6 +350,10 @@ the turn (first matching rule wins):
 * `ProviderConfigListener` (`provider_changed(&ProviderConfig)`, also
   implemented for closures) - register via `ServeOptions::with_provider_listener`
   and rebuild the `LlmClient` there.
+* `SessionRuntime::attach_provider(name, link, specs) -> ProviderHandle` adds an
+  extra named tool provider next to the browser capability (section 9.2);
+  `ServeOptions::with_role(ConnectionRole::Plugin(scope))` / `serve_plugin`
+  serve a plugin child's stdio with restricted rights (section 9.1).
 * Entry points: `serve(reader, writer, deps)` (defaults),
   `serve_with_options(reader, writer, deps, options)`,
   `serve_runtime_with_options(reader, writer, runtime, options)`.
@@ -450,3 +457,161 @@ own model calls (compaction summaries are not counted), `workersUsd` = sum of pr
 `savedEstimateUsd` = sum over workers of (their tokens at the orchestrator model's price - actual cost);
 `null` when no worker finished or any finished worker or the orchestrator model is unpriced.
 `cost_update` is emitted after every worker finish and just before the orchestrator turn's terminal event.
+
+## 9. Plugin connections
+
+A plugin is a **child process** the core host spawns; the core serves this same
+protocol over that child's stdio (no sockets, no tokens: the pipe itself is the
+credential, and only the host holds it). The connection runs in a restricted
+**role** so a plugin can drive sessions and offer tools but cannot reach the
+user's configuration or approve anything. All wire changes are additive;
+`PROTOCOL_VERSION` stays 1.
+
+### 9.1 Roles and serving
+
+```rust
+let scope = PluginScope {
+    name: "notes".into(),            // [a-z0-9][a-z0-9-]{0,31}; also the tool namespace
+    may_create_sessions: true,
+    may_provide_tools: true,
+    max_sessions: 8,                 // default 8 live root sessions
+    may_use_orchestrator: false,
+    max_permission_mode: Some(PermissionMode::AllowReadOnly), // optional clamp
+    limits: PluginLimits::default(),
+};
+// child = Command::new(..).stdin(piped).stdout(piped).spawn(); then, on the SHARED runtime:
+tokio::spawn(serve_plugin(child_stdout, child_stdin, runtime.clone(), scope));
+// equivalent: serve_runtime_with_options(r, w, runtime, ServeOptions::default().with_role(ConnectionRole::Plugin(scope)))
+```
+
+The scope is built by the supervisor from the manifest's permissions, never from
+anything the plugin sends. Plugin connections share the primary connection's
+`SessionRuntime` (same store, gate, tools); a plugin leaving never disturbs the
+primary client or other plugins. An invalid `scope.name` makes `serve` return
+`InvalidInput` without reading anything.
+
+`PluginLimits` defaults: `max_concurrent_turns` 4, `max_request_bytes` 1 MiB,
+`rate_burst` 60, `rate_per_sec` 30.
+
+### Plugin `initialize`
+
+Must be the first request, once. Superset of the normal params; `client` is
+ignored, `capabilities` are ignored (a plugin cannot take over the primary
+client's browser or `tool.gate` link):
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"plugin":{
+  "name":"notes","version":"1.0.0","sessionScopedTools":false,
+  "tools":[{"name":"add","description":"Add a note","inputSchema":{"type":"object"},"readOnly":false,"risk":"medium"}]}}}
+```
+
+`plugin.name` must equal the scope name (else `INVALID_PARAMS`); non-empty `tools`
+need `may_provide_tools` (else `SCOPE_DENIED`). Any invalid tool refuses the
+whole `initialize` (`INVALID_PARAMS`, the connection stays uninitialized, a retry
+is allowed). The result is the normal `InitializeResult` (`tools` = the global
+tool names).
+
+### Allowed methods
+
+| method | plugin connection |
+|---|---|
+| `initialize` | once; declares identity and provided tools |
+| `session.create` | needs `may_create_sessions`; capped by `max_sessions` (`LIMIT_EXCEEDED`); the session is tagged `createdBy` |
+| `session.resume` | own sessions; also re-adopts a *detached* session of the same plugin name |
+| `session.list` | only own sessions (root sessions, not workers) |
+| `turn.send` | own sessions; see "Turn restrictions" |
+| `turn.cancel`, `session.compact`, `events.replay`, `agent.list` | own sessions only |
+| `agent.cancel` | agents of own sessions only |
+| `permission.respond` | **never** (`SCOPE_DENIED`) |
+| `config.get`, `config.set` | **never** (no provider / keychain / orchestrator config access) |
+| `run.start` | **never** |
+| `events.lagged`, `event`, `capability.*`, `tool.gate` (core -> client names) | `SCOPE_DENIED` if sent as a request |
+| any other name | `METHOD_NOT_FOUND` |
+
+A plugin cannot create other plugin connections (there is no method for it) and
+there is no provider/keychain method it could reach.
+
+### Ownership
+
+* A session is *owned* by the plugin that created it over a live connection;
+  workers spawned by an owned orchestrator session are owned too.
+* Naming a session the connection does not own returns `SCOPE_DENIED` with the
+  identical message `session not accessible to this connection`, whether the id
+  exists, belongs to the primary client, or to another plugin. Ids cannot be
+  probed.
+* **Events**: a plugin receives `event` notifications only for sessions it owns
+  (and `events.replay` only for those). `events.lagged` is forwarded unfiltered
+  (its `skipped` counts all sessions; follow up with `events.replay`).
+* **Primary client**: sees every event, including `permission_request` of plugin
+  sessions, and `session.list` hides plugin sessions by default (like workers).
+  `{"includePluginSessions":true}` lists them. `SessionSummary` gains optional
+  `createdBy` (plugin name) and `detached` (true when the creating connection is
+  gone); both are omitted when unset. The tag lives in memory for the life of the
+  core process (the session store has no field for it).
+* **Permissions**: tool calls of plugin sessions go through the normal
+  `PermissionGate` like any session. `permission_request` events are answered
+  by the primary client via `permission.respond`; the plugin sees the request but
+  `permission.respond` is `SCOPE_DENIED`. With no interactive gate the configured
+  policy decides (`ask` is denied).
+
+### Turn restrictions
+
+`turn.send` on a plugin connection additionally refuses (`SCOPE_DENIED`):
+`acceptCommands` / `acceptanceCommands` (shell commands outside the gate), a
+`provider` override (custom endpoint / key), and `orchestrator` unless
+`may_use_orchestrator`. A persisted `config.set "orchestrator"` is not applied to
+plugin turns without that right. `permissionMode` is clamped by
+`max_permission_mode`, including the runtime default used when none is sent.
+Order, most to least permissive: `allow-all`, `ask`, `allow-read-only`, `deny`;
+a request above the ceiling is lowered to it (a scope with `allow-read-only`
+cannot run `allow-all` turns).
+
+### Limits
+
+| limit | default | error |
+|---|---|---|
+| live sessions per connection (`max_sessions`, root sessions) | 8 | `LIMIT_EXCEEDED` |
+| concurrent running turns | 4 | `LIMIT_EXCEEDED` (a busy session still reports `SESSION_BUSY`) |
+| request line size | 1 MiB | `LIMIT_EXCEEDED` with `id: null`; the line is discarded unread, the connection stays up. Responses to `capability.invoke` count too |
+| request rate (token bucket, burst 60, 30/s) | | `RATE_LIMITED` (answered with the request's id) |
+| provider tools per plugin / description / schema / result | 64 / 2 KiB / 16 KiB / 64 KiB | `INVALID_PARAMS` at `initialize`; results are truncated |
+
+### Disconnect
+
+When the plugin's stdout closes the core: fails in-flight `capability.invoke`
+calls, cancels the running turns of the plugin's sessions (and their workers),
+detaches its provider tools, and keeps the sessions marked `detached`. A later
+connection with the same plugin name may `session.resume` them to adopt them
+again; any other plugin gets `SCOPE_DENIED`.
+
+### 9.2 Tool providers (several at once)
+
+Besides the primary client's capabilities (`browser`), any number of named
+providers can be attached while the core runs:
+`SessionRuntime::attach_provider(name, link, &[ProviderToolSpec]) -> ProviderHandle`
+(also `attach_provider_with(..., ProviderOptions {session_scoped, owner})`).
+A plugin connection does this for itself in `initialize`. Dropping the handle
+(or the connection ending) detaches it; an in-flight call is not aborted by a
+detach but ends when its link closes or times out, and new calls fail.
+
+* The model sees `<provider>__<tool>`. Provider names are `[a-z0-9][a-z0-9-]{0,31}`
+  and not `browser`, `mcp`, `core`, `builtin`, `system`, `tool`, `tools`, `agent`;
+  tool names `[A-Za-z0-9][A-Za-z0-9_-]*`, full name at most 64 characters. A
+  provider tool never shadows a built-in or another provider's tool (collisions
+  refuse the attach; a built-in always wins at call time). Duplicate provider
+  names are refused.
+* Declared metadata is clamped like MCP plugin tools: `readOnly` unspecified =
+  false; `risk` unspecified = `high`; a tool that is not read-only is never below
+  `medium`; a read-only tool without a risk is `medium` (a declared `low` is kept
+  only for read-only tools).
+* Calls are `capability.invoke` to that provider's link with
+  `capability = <provider>` and `tool = <the provider's own tool name>`; cancel,
+  the per-call timeout (the executor timeout, default 120 s), disconnect and
+  late-answer handling are exactly those of section 5. Failures become
+  model-readable error results naming the provider and tool. Results are
+  truncated at 64 KiB and are untrusted data like any tool result.
+* Tools go through the normal permission gate using the clamped metadata.
+* `session_scoped` providers (set `sessionScopedTools: true` in a plugin
+  `initialize`) are listed and callable only in sessions created by that plugin;
+  otherwise tools are global. `ToolExecutor::list_tools_for(session_id)` reflects
+  this; `list_tools()` (no session) shows global tools only.
