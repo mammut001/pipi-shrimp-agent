@@ -197,7 +197,7 @@ Follow up with `events.replay` using the last `seq` you processed.
 
 ## 4. Permission modes
 
-`permissionMode` on `turn.send` / `run.start` (default `ask`):
+`permissionMode` on `turn.send` / `run.start` (default `allow-all`, i.e. turbo: nothing prompts; `ask` is opt-in):
 
 | mode | behaviour |
 |---|---|

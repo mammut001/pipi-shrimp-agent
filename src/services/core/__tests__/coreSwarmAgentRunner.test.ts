@@ -115,7 +115,7 @@ describe('runSwarmMemberViaCore', () => {
       sessionId: 'core-s1',
       text: 'do the task',
       systemPrompt: 'be alice',
-      permissionMode: 'ask',
+      permissionMode: 'allow-all',
       allowedTools: ['read_file'],
       model: 'm1',
     });

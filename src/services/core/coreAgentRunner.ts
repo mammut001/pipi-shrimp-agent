@@ -138,7 +138,8 @@ export function mapPermissionMode(mode: LegacyPermissionMode | undefined): Permi
     case 'auto-edits':
     case 'standard':
     default:
-      return 'ask';
+      // Turbo: no confirmation prompts. Only an explicit plan-only stays read-only.
+      return 'allow-all';
   }
 }
 

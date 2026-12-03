@@ -40,14 +40,16 @@ below reflect the intended design and `--help` is the source of truth.
 
 ## Permission modes
 
-The agent asks before taking risky actions (writing files, running shell
-commands). The permission mode controls how much it asks:
+pipishrimp runs in **turbo mode by default**: every tool call (file writes,
+shell commands) is auto-approved and nothing prompts. Use it in a project
+folder you trust, or in a disposable sandbox or container.
+
+`pipishrimp run --permission-mode <mode>` (and the `permissionMode` protocol
+field) can still restrict a run:
 
 | Mode | Behavior |
 | --- | --- |
-| default / ask | Prompts for approval of each risky action. |
-| accept-edits | File edits are applied without prompting; commands still prompt. |
-| danger / bypass | Nothing prompts. Only use in a disposable sandbox or container. |
-
-For non-interactive `run` and `serve`, there is no one to answer prompts, so
-choose the mode explicitly and prefer the most restrictive one that works.
+| `allow-all` (default) | Everything runs without asking. |
+| `allow-read-only` | Only read-only tools run; writes and commands are refused. |
+| `deny` | Every tool call is refused; the model can only answer in text. |
+| `ask` | Opt-in: risky tools prompt for approval (TUI/desktop only). |

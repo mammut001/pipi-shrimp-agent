@@ -47,7 +47,7 @@ enum Command {
         /// Command that must pass for the run to count as accepted (repeatable)
         #[arg(long = "accept", value_name = "CMD")]
         accept: Vec<String>,
-        #[arg(long, value_enum, default_value = "deny")]
+        #[arg(long, value_enum, default_value = "allow-all")]
         permission_mode: PermissionModeArg,
         /// Provider id (see `pipishrimp login`); overrides saved config
         #[arg(long)]

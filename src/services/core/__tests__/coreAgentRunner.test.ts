@@ -309,9 +309,10 @@ describe('runHeadlessAgentTurnViaCore', () => {
     it('maps legacy permission modes onto core modes', () => {
       expect(mapPermissionMode('bypass')).toBe('allow-all');
       expect(mapPermissionMode('plan-only')).toBe('allow-read-only');
-      expect(mapPermissionMode('standard')).toBe('ask');
-      expect(mapPermissionMode('auto-edits')).toBe('ask');
-      expect(mapPermissionMode(undefined)).toBe('ask');
+      // Turbo: everything except an explicit plan-only is auto-approved (no ask prompts).
+      expect(mapPermissionMode('standard')).toBe('allow-all');
+      expect(mapPermissionMode('auto-edits')).toBe('allow-all');
+      expect(mapPermissionMode(undefined)).toBe('allow-all');
     });
 
     it('plan-only runs are read-only in the core and refused calls reach onToolResult as errors', async () => {
@@ -332,7 +333,7 @@ describe('runHeadlessAgentTurnViaCore', () => {
       expect(res.finalText).toBe('cannot write');
     });
 
-    it('ask mode: a denied permission_request is answered with deny', async () => {
+    it('a permission_request that still arrives is answered, and a denial maps to deny', async () => {
       const requestPermission = jest.fn(async () => 'deny' as const);
       const { t, deps } = setup({ requestPermission });
       t.handlers['turn.send'] = () => {
@@ -359,7 +360,7 @@ describe('runHeadlessAgentTurnViaCore', () => {
         }),
         deps,
       );
-      expect(t.callsOf('turn.send')[0].params.permissionMode).toBe('ask');
+      expect(t.callsOf('turn.send')[0].params.permissionMode).toBe('allow-all');
       expect(requestPermission).toHaveBeenCalledWith(
         expect.objectContaining({ requestId: 'p1', risk: 'high' }),
       );

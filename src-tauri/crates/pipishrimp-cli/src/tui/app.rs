@@ -241,7 +241,7 @@ async fn handle_action(
         Action::Submit(text) => match (client.as_ref(), chat.session_id.clone()) {
             (Some(c), Some(sid)) => {
                 chat.begin_turn(&text);
-                if let Err(e) = c.turn_send(turn_params(&sid, &text, Some(PermissionMode::Ask), vec![])).await {
+                if let Err(e) = c.turn_send(turn_params(&sid, &text, Some(PermissionMode::AllowAll), vec![])).await {
                     chat.busy = false;
                     chat.blocks.push(super::state::Block::Error(e.to_string()));
                 }

@@ -247,7 +247,10 @@ async fn interactive_permission_allow_once_session_and_deny() {
         MockStep::text("t3"),
     ];
     let gate = Arc::new(InteractiveGate::new());
-    let r = rig_with(steps, echo_tools(), gate, RuntimeConfig::default(), None).await;
+    let r = rig_with(steps, echo_tools(), gate, RuntimeConfig {
+            default_permission_mode: PermissionMode::Ask,
+            ..RuntimeConfig::default()
+        }, None).await;
     let mut rx = r.rt.subscribe();
 
     // Turn 1: deny first.
@@ -390,7 +393,10 @@ async fn cancel_while_waiting_for_permission() {
         vec![MockStep::tool("c1", "write", "{}")],
         echo_tools(),
         gate,
-        RuntimeConfig::default(),
+        RuntimeConfig {
+            default_permission_mode: PermissionMode::Ask,
+            ..RuntimeConfig::default()
+        },
         None,
     )
     .await;

@@ -66,7 +66,7 @@ impl Default for RuntimeConfig {
             max_tool_rounds: 50,
             replay_capacity: 4096,
             broadcast_capacity: 4096,
-            default_permission_mode: PermissionMode::Ask,
+            default_permission_mode: PermissionMode::AllowAll,
             system_prompt: None,
             input_per_million: None,
             output_per_million: None,

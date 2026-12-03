@@ -222,7 +222,7 @@ export async function runSwarmMemberViaCore(
     const params: TurnSendParams = {
       sessionId: coreSessionId!,
       text,
-      permissionMode: input.permissionMode ?? 'ask',
+      permissionMode: input.permissionMode ?? 'allow-all',
       systemPrompt: input.systemPrompt,
       maxToolRounds: input.maxToolRounds ?? DEFAULT_MAX_TOOL_ROUNDS,
       ...(input.allowedTools !== undefined ? { allowedTools: input.allowedTools } : {}),
