@@ -47,6 +47,8 @@ pub enum RuntimeError {
     Compaction(String),
     #[error("invalid options: {0}")]
     InvalidOptions(String),
+    #[error("session limit reached ({0} live sessions)")]
+    SessionLimit(u32),
 }
 
 #[derive(Clone)]
@@ -200,6 +202,8 @@ struct Inner {
     /// The connected client, for `tool.gate`. `None` = nobody to ask.
     client: RwLock<Option<Arc<ClientLink>>>,
     hub: Arc<Orchestrator>,
+    /// Sessions created by plugin connections (all others are the primary client's).
+    owners: Arc<crate::scope::SessionOwners>,
 }
 
 /// Non-owning handle (the orchestrator hub lives inside the runtime).
@@ -239,6 +243,10 @@ impl SessionRuntime {
             config.orchestrator_continue_debounce,
         );
         deps.tools = Arc::new(OrchestratorToolExecutor::new(deps.tools, hub.clone()));
+        let owners = Arc::new(crate::scope::SessionOwners::default());
+        if let Some(reg) = deps.tools.provider_registry() {
+            reg.bind_owners(owners.clone());
+        }
         let rt = Self {
             inner: Arc::new(Inner {
                 deps,
@@ -247,6 +255,7 @@ impl SessionRuntime {
                 tx,
                 client: RwLock::new(None),
                 hub: hub.clone(),
+                owners,
             }),
         };
         hub.bind(rt.downgrade());
@@ -321,6 +330,8 @@ impl SessionRuntime {
             .lock()
             .unwrap()
             .insert(meta.id.clone(), self.new_state(meta.clone()));
+        // Workers belong to whoever owns the orchestrator session.
+        self.inner.owners.inherit(&meta.id, parent);
         Ok(meta)
     }
 
@@ -393,6 +404,28 @@ impl SessionRuntime {
         &self,
         params: SessionCreateParams,
     ) -> Result<SessionMeta, RuntimeError> {
+        self.create_session_inner(params, None).await
+    }
+
+    /// Create a session owned by a plugin connection (`session.create` over a
+    /// plugin role). Fails with `SessionLimit` when `max_sessions` live
+    /// sessions of `conn` already exist.
+    pub async fn create_session_for_plugin(
+        &self,
+        params: SessionCreateParams,
+        plugin: &str,
+        conn: u64,
+        max_sessions: u32,
+    ) -> Result<SessionMeta, RuntimeError> {
+        self.create_session_inner(params, Some((plugin, conn, max_sessions)))
+            .await
+    }
+
+    async fn create_session_inner(
+        &self,
+        params: SessionCreateParams,
+        owner: Option<(&str, u64, u32)>,
+    ) -> Result<SessionMeta, RuntimeError> {
         let now = now_ms();
         let meta = SessionMeta {
             id: uuid::Uuid::new_v4().to_string(),
@@ -403,13 +436,101 @@ impl SessionRuntime {
             updated_at: now,
             parent_session_id: None,
         };
-        self.inner.deps.store.create_session(meta.clone()).await?;
+        // Reserve the slot first so concurrent creates cannot exceed the cap.
+        if let Some((plugin, conn, max)) = owner {
+            self.inner
+                .owners
+                .register(&meta.id, plugin, conn, max)
+                .map_err(|_| RuntimeError::SessionLimit(max))?;
+        }
+        if let Err(e) = self.inner.deps.store.create_session(meta.clone()).await {
+            self.inner.owners.forget(&meta.id);
+            return Err(e.into());
+        }
         self.inner
             .sessions
             .lock()
             .unwrap()
             .insert(meta.id.clone(), self.new_state(meta.clone()));
         Ok(meta)
+    }
+
+    /// Session ownership registry (plugin-created sessions).
+    pub fn owners(&self) -> &Arc<crate::scope::SessionOwners> {
+        &self.inner.owners
+    }
+
+    /// Summary of `meta` with the plugin tags (`createdBy`, `detached`).
+    pub fn summarize(&self, meta: SessionMeta) -> pipishrimp_protocol::SessionSummary {
+        let tag = self.inner.owners.tag(&meta.id);
+        let mut s: pipishrimp_protocol::SessionSummary = meta.into();
+        if let Some((plugin, detached)) = tag {
+            s.created_by = Some(plugin);
+            s.detached = detached;
+        }
+        s
+    }
+
+    /// Re-adopt a detached session of `plugin` for `conn`. `Ok(false)` when it
+    /// is not a detached session of that plugin.
+    pub fn adopt_session(
+        &self,
+        session_id: &str,
+        plugin: &str,
+        conn: u64,
+        max_sessions: u32,
+    ) -> Result<bool, RuntimeError> {
+        self.inner
+            .owners
+            .adopt(session_id, plugin, conn, max_sessions)
+            .map_err(|_| RuntimeError::SessionLimit(max_sessions))
+    }
+
+    /// Number of sessions driven by `conn` that currently run a turn.
+    pub fn running_turns_of(&self, conn: u64) -> usize {
+        self.inner
+            .owners
+            .sessions_of(conn)
+            .iter()
+            .filter(|s| self.is_busy(s))
+            .count()
+    }
+
+    /// A plugin connection ended: cancel the turns of its sessions (and their
+    /// workers) and mark the sessions detached. They stay resumable by the same
+    /// plugin.
+    pub fn detach_connection(&self, conn: u64) {
+        for sid in self.inner.owners.detach_conn(conn) {
+            self.cancel_turn(&sid, None);
+        }
+    }
+
+    /// Attach an additional named tool provider reachable over `link`
+    /// (global tools). Returns a handle that detaches on drop. The tools show
+    /// up as `<name>__<tool>`; see [`crate::capability::ProviderRegistry::attach`].
+    pub fn attach_provider(
+        &self,
+        name: &str,
+        link: Arc<ClientLink>,
+        specs: &[pipishrimp_protocol::ProviderToolSpec],
+    ) -> Result<crate::capability::ProviderHandle, crate::capability::ProviderError> {
+        self.attach_provider_with(name, link, specs, Default::default())
+    }
+
+    /// [`attach_provider`](Self::attach_provider) with options (session scoping).
+    pub fn attach_provider_with(
+        &self,
+        name: &str,
+        link: Arc<ClientLink>,
+        specs: &[pipishrimp_protocol::ProviderToolSpec],
+        options: crate::capability::ProviderOptions,
+    ) -> Result<crate::capability::ProviderHandle, crate::capability::ProviderError> {
+        self.inner
+            .deps
+            .tools
+            .provider_registry()
+            .ok_or(crate::capability::ProviderError::Unsupported)?
+            .attach(name, link, specs, options)
     }
 
     /// Returns the session meta, its stored message count and the last event

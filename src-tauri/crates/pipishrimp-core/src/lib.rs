@@ -17,11 +17,13 @@ pub mod pathrewrite;
 pub mod permission;
 pub mod run;
 pub mod runtime;
+pub mod scope;
 pub mod server;
 pub mod traits;
 
 pub use capability::{
     browser_specs, capability_for_tool, CapabilityError, ClientCapabilityToolExecutor, ClientLink,
+    ProviderError, ProviderHandle, ProviderOptions, ProviderRegistry,
 };
 pub use compaction::CompactionConfig;
 pub use config::{
@@ -35,5 +37,10 @@ pub use run::run_start;
 pub use runtime::{
     CompactOutcome, RuntimeConfig, RuntimeDeps, RuntimeError, SessionRuntime, TurnOptions,
 };
-pub use server::{serve, serve_runtime_with_options, serve_with_options, serve_with_runtime};
+pub use scope::{
+    clamp_mode, valid_plugin_name, Access, ConnectionRole, PluginLimits, PluginScope, SessionOwners,
+};
+pub use server::{
+    serve, serve_plugin, serve_runtime_with_options, serve_with_options, serve_with_runtime,
+};
 pub use traits::*;

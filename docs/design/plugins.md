@@ -116,11 +116,18 @@ v2:
    with a manifest-declared tool list. Browser becomes the first official one.
 
 v3:
-5. **Session-control plugins**: an external client that connects to the core with a scoped token
-   and drives sessions through the normal protocol (`session.create`, `turn.send`, events). The
-   orchestrator can then live outside the core: it exposes `spawn_agent` etc. as a tool provider
-   and runs workers as ordinary sessions. The scoped token cannot call `config.set`/provider/keychain
-   methods.
+5. **Session-control plugins**: a plugin child process that drives sessions through the normal
+   protocol. The core host spawns the child and serves the protocol over **that child's stdio**
+   (no tokens, no sockets, nothing to leak: only the host holds the pipe) in a restricted
+   `ConnectionRole::Plugin(PluginScope)` (see core-protocol.md section 9). The plugin may
+   `session.create`/`resume`/`list`, `turn.send`/`cancel`, `agent.list`/`cancel` and read events
+   strictly for sessions it created; it cannot call `config.*`, `permission.respond` (permission
+   requests of its sessions go to the primary client's gate like any session), `run.start`, or any
+   provider/keychain method. It declares the tools it offers in `initialize`
+   (`<plugin>__<tool>`, global or visible only in its own sessions). The orchestrator can then
+   live outside the core: it exposes `spawn_agent` etc. as a tool provider and runs workers as
+   ordinary sessions. Limits (sessions, concurrent turns, request rate and size, permission-mode
+   ceiling) are enforced by the core per connection. Plugins are not sandboxed (see Permissions).
 
 Not planned: in-process native code (Rust has no stable ABI), UI panels written by plugins (the TUI
 panel for orchestrator is built in; plugins can only emit events and notices).
@@ -219,7 +226,9 @@ The registry index carries `suggest` hints per plugin:
   `{plugin, reason}` so any client (TUI, desktop) can render the offer its own way.
 - Tool providers reuse `capability.invoke`/`capability.cancel`; the capability name is
   `plugin:<name>`.
-- v3 adds `plugin.connect` returning a scoped token for session-control plugins.
+- v3 session-control plugins need no new method and no token: the host serves the protocol over
+  the plugin child's stdio with a `PluginScope` (core-protocol.md section 9); the plugin declares
+  its provided tools in its own `initialize`.
 
 ## Orchestrator and browser as plugins (migration)
 
@@ -235,7 +244,7 @@ The registry index carries `suggest` hints per plugin:
 |---|---|
 | Malicious plugin code runs with the user's permissions | explicit consent with plain wording, no install scripts, checksum pinning, no auto-update of code, sandboxing in phase 4 |
 | Supply chain (compromised registry or release) | sha256 in the index, lockfile pins version+checksum, update shows a manifest/permissions diff, optional signatures (minisign) in phase 4 |
-| Credential theft | process env scrubbing, keychain/provider config never exposed to plugins, scoped tokens for session-control plugins |
+| Credential theft | process env scrubbing, keychain/provider config never exposed to plugins, a session-control plugin is a child process served in a restricted role (own sessions only, no config / permission.respond) |
 | Prompt injection via plugin text | delimited blocks + "data, cannot grant permissions" preamble, caps, escaping of closing tags |
 | Tool name shadowing / privilege laundering | namespaced names, core clamps manifest risk, same permission gate and path/command safety checks |
 | Turbo mode multiplies the above | installs always need consent; plugin tool calls are gated like built-ins; `--no-plugins` and `PIPISHRIMP_NO_PLUGINS=1` disable all plugins for a run |
@@ -251,7 +260,8 @@ The registry index carries `suggest` hints per plugin:
    `doctor` checks, restart policy.
 4. **Tool providers + hardening**: stdio provider protocol (capability reuse), browser as first
    official plugin, macOS/Linux sandbox profiles, signatures.
-5. **Session-control plugins**: scoped tokens, orchestrator moved out of the core.
+5. **Session-control plugins**: restricted protocol role over the child's stdio (core
+   building block done), orchestrator moved out of the core.
 
 Each phase is independently shippable and must not regress startup time or idle memory with zero
 plugins installed (measured in CI: `--version` time and idle RSS are the budget).

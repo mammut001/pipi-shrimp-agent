@@ -4,6 +4,7 @@
 //! provider `apiKey` (and any key that looks like a secret) in `config.get`
 //! results. Nothing here logs values.
 
+use crate::scope::ConnectionRole;
 use pipishrimp_protocol::{ProviderConfig, REDACTED};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -65,6 +66,8 @@ impl<F: Fn(&ProviderConfig) + Send + Sync> ProviderConfigListener for F {
 pub struct ServeOptions {
     pub config: Arc<dyn ConfigStore>,
     pub provider_listener: Option<Arc<dyn ProviderConfigListener>>,
+    /// `Primary` (the user's client, default) or a restricted plugin connection.
+    pub role: ConnectionRole,
 }
 
 impl Default for ServeOptions {
@@ -72,11 +75,19 @@ impl Default for ServeOptions {
         Self {
             config: Arc::new(InMemoryConfigStore::new()),
             provider_listener: None,
+            role: ConnectionRole::Primary,
         }
     }
 }
 
 impl ServeOptions {
+    /// Serve the connection with `role` (a plugin child's stdio gets
+    /// `ConnectionRole::Plugin(scope)`).
+    pub fn with_role(mut self, role: ConnectionRole) -> Self {
+        self.role = role;
+        self
+    }
+
     pub fn with_config(mut self, config: Arc<dyn ConfigStore>) -> Self {
         self.config = config;
         self
@@ -91,6 +102,7 @@ impl std::fmt::Debug for ServeOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServeOptions")
             .field("provider_listener", &self.provider_listener.is_some())
+            .field("role", &self.role)
             .finish_non_exhaustive()
     }
 }

@@ -169,6 +169,12 @@ pub trait ToolExecutor: Send + Sync {
     /// `initialize` (and with `None` when it ends). Executors that route calls
     /// back to the client (see [`crate::capability`]) keep it; others ignore it.
     fn attach_client(&self, _link: Option<Arc<crate::capability::ClientLink>>) {}
+
+    /// The registry for additional named tool providers (plugins), when this
+    /// executor supports them (see [`crate::capability::ClientCapabilityToolExecutor`]).
+    fn provider_registry(&self) -> Option<Arc<crate::capability::ProviderRegistry>> {
+        None
+    }
 }
 
 // ------------------------------------------------------------------- storage
@@ -196,6 +202,8 @@ impl From<SessionMeta> for pipishrimp_protocol::SessionSummary {
             updated_at: m.updated_at,
             project_folder: m.project_folder,
             model: m.model,
+            created_by: None,
+            detached: false,
         }
     }
 }

@@ -229,7 +229,67 @@ fn summary() -> SessionSummary {
         updated_at: 2,
         project_folder: Some("/p".into()),
         model: None,
+        created_by: None,
+        detached: false,
     }
+}
+
+#[test]
+fn plugin_connection_types() {
+    // session summary tags (additive, omitted when unset)
+    let mut s = summary();
+    s.created_by = Some("notes".into());
+    s.detached = true;
+    let mut j = summary_json();
+    j["createdBy"] = json!("notes");
+    j["detached"] = json!(true);
+    pin(s, j);
+
+    pin(
+        PluginInitializeParams {
+            protocol_version: 1,
+            client: None,
+            capabilities: vec![],
+            plugin: Some(PluginDeclaration {
+                name: "notes".into(),
+                version: Some("1.0.0".into()),
+                tools: vec![ProviderToolSpec {
+                    name: "add".into(),
+                    description: "Add a note".into(),
+                    input_schema: json!({"type":"object"}),
+                    read_only: Some(false),
+                    risk: Some(RiskLevel::Medium),
+                }],
+                session_scoped_tools: true,
+            }),
+        },
+        json!({"protocolVersion":1,"client":null,"capabilities":[],"plugin":{
+            "name":"notes","version":"1.0.0","sessionScopedTools":true,
+            "tools":[{"name":"add","description":"Add a note","inputSchema":{"type":"object"},
+                      "readOnly":false,"risk":"medium"}]}}),
+    );
+    // minimal declaration: defaults apply
+    let d: PluginDeclaration =
+        serde_json::from_value(json!({"name":"n","tools":[{"name":"t"}]})).unwrap();
+    assert!(!d.session_scoped_tools);
+    assert_eq!(d.tools[0].read_only, None);
+    assert_eq!(d.tools[0].risk, None);
+    assert_eq!(d.tools[0].input_schema, json!({"type":"object"}));
+
+    pin(
+        SessionListParams {
+            include_plugin_sessions: true,
+        },
+        json!({"includePluginSessions":true}),
+    );
+    let d: SessionListParams = serde_json::from_value(json!({})).unwrap();
+    assert!(!d.include_plugin_sessions);
+
+    // error codes are stable wire values
+    assert_eq!(error_code::SCOPE_DENIED, -32004);
+    assert_eq!(error_code::LIMIT_EXCEEDED, -32005);
+    assert_eq!(error_code::RATE_LIMITED, -32006);
+    assert!(method_all::ALL.contains(&"session.create"));
 }
 
 fn summary_json() -> Value {

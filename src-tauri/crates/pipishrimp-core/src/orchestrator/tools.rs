@@ -143,6 +143,10 @@ impl ToolExecutor for OrchestratorToolExecutor {
         self.inner.attach_client(link);
     }
 
+    fn provider_registry(&self) -> Option<Arc<crate::capability::ProviderRegistry>> {
+        self.inner.provider_registry()
+    }
+
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> anyhow::Result<ToolOutput> {
         if is_orchestrator_tool(&call.name) {
             return Ok(self.orchestrator_call(call, ctx).await);
