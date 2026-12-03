@@ -48,7 +48,24 @@ registry = "/abs/path/to/pipishrimp-plugins/index.json"   # https URL, file path
    the entry (version, relative url, sha256, size, compat, provides, permissions) into `index.json`.
 4. Optionally add `suggest` hints to the plugin's entry in `index.json` (by hand; rebuilds keep
    them): `"suggest": {"commands": ["review"], "keywords": [...], "file_globs": [...]}`.
-5. Review the diff (the permissions in the index are what users are shown and what the CLI checks
+5. Optionally sign the package (recommended once you publish for others). The CLI never touches
+   your secret key; sign the archive with [minisign](https://jedisct1.github.io/minisign/):
+
+   ```sh
+   minisign -G -p minisign.pub -s minisign.key        # once; keep minisign.key offline
+   minisign -S -s minisign.key -m packaging/plugin-registry/packages/<name>-<version>.tar.gz -t "<name> <version>"
+   tools/build-plugin-index.sh packaging/plugin-registry   # run again: embeds packages/<archive>.minisig
+   ```
+
+   The script embeds an existing `packages/<name>-<version>.tar.gz.minisig` into that version's
+   index entry as `signature` (the archive bytes are deterministic, so the signature stays valid across
+   rebuilds; if the bytes ever change under a trusted key the script stops). Commit the `.minisig` next
+   to the package. Publish your public key (the second line of `minisign.pub`) in your README so users
+   can run `pipishrimp plugin trust add <id> <key>`; an entry may instead point at a hosted signature with
+   `"signatureUrl"` (absolute https or relative to the index), or rely on `<package url>.minisig` being
+   served next to the package. A starter registry that is not signed is fine for local use: with the
+   default policy (`if_present`) unsigned packages install with a `signature: none` line.
+6. Review the diff (the permissions in the index are what users are shown and what the CLI checks
    the package against), commit, and publish the directory.
 
 Relative `url` values resolve against the location of `index.json`, so the same registry works from
@@ -63,5 +80,9 @@ a checkout, from `raw.githubusercontent.com` and from a static server. Absolute 
   absolute paths or `..`. The sha256 is checked before anything is extracted, and the package's
   `plugin.toml` must match the index entry (name, version, compat, provides and permissions);
   any difference refuses the install.
+* signatures (optional): `signature` (inline `.minisig` text, at most 4 KiB) or `signatureUrl` per
+  version entry; with neither, `<url>.minisig` is tried (404 = unsigned). Clients with signatures `required`
+  refuse unsigned versions; with a trusted key configured a present signature must verify (checked over the
+  downloaded bytes before anything is unpacked).
 * clients only fetch when the user asks (`plugin search|install|update|refresh`, or accepting an
   install offer), cache the index for 24 hours, and require https for remote registries.

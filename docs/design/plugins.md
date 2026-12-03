@@ -345,7 +345,7 @@ User guide and publishing: `docs/cli-plugins.md`; starter registry: `packaging/p
 compat: {pipishrimp?, protocol?}, provides: {skills: [paths], commands: [names]}, permissions: {fs_read, fs_write,
 network, exec, env}}], suggest: {commands, keywords, file_globs}}]}`. Required: `schema` (must be 1), `plugins`,
 per plugin `name` and non-empty `versions`, per version `version` (semver), `url`, `sha256` (64 lowercase hex),
-`size` (1 byte to 10 MiB) and a non-empty `provides`. Unknown fields are ignored (forward compatibility), except
+`size` (1 byte to 10 MiB) and a non-empty `provides`; optional `signature` / `signatureUrl` (see "Signatures (as built)"). Unknown fields are ignored (forward compatibility), except
 inside `permissions`, where an unknown permission kind is an error so that nothing the user should be told about is
 silently dropped. Caps: 500 plugins, 100 versions per plugin, 500 chars of description, 2048 of url, 50 entries of
 200 chars per permission list, 20 entries of 100 chars per suggest list. Duplicate plugin names and duplicate
@@ -428,63 +428,110 @@ the first `y`; one offer at a time; all failures (offline, unreachable, bad inde
 Headless `run "/review x"` prints a one-line stderr hint (not with `--quiet`, `--no-plugins` or when installed) and sends the
 text unchanged. `/plugins` lists installed plugins with state.
 
-**Not done yet.** Signatures (index and packages are checked by sha256 only, from a location the user configured, and the index
-itself is unauthenticated: whoever controls it controls what is offered); sandboxing of the declared permissions; MCP-server and
+**Not done yet.** Signatures were added afterwards (see "Signatures (as built)"; without a trusted key the index and packages are still
+checked by sha256 only, and the index itself is unauthenticated: whoever controls it controls what is offered); sandboxing of the declared permissions; MCP-server and
 tool-provider plugin kinds (phases 3-5); keyword and file-glob suggestions; `/plugins search` and in-chat update/remove;
 `plugin.*` protocol methods and the desktop UI; installs from a repository or tarball URL outside a registry; the real registry
 repository (`mammut001/pipishrimp-plugins` does not exist yet).
 
 Not built yet: registry/network install, `update`, suggestions, MCP and tool-provider plugins (phases 2-5).
 
-## Signatures (building block)
+## Signatures (as built)
 
-Module: `pipishrimp_plugins::signature` (standalone; not yet wired into the download path). It verifies a detached
-[minisign](https://jedisct1.github.io/minisign/) signature over the package bytes with the pure-Rust
-`minisign-verify` crate, fully offline. No sandboxing is involved; signatures only answer "did a key I trust
-publish exactly these bytes".
+Detached [minisign](https://jedisct1.github.io/minisign/) signatures over the package archive, verified offline with
+the pure-Rust `minisign-verify` crate. Code: `pipishrimp_plugins::signature` (policy, trust store, verification),
+`fetch::fetch_signature`, `registry_install` (wiring), `pipishrimp-cli` `plugin_trust` (config and `plugin trust`).
+No sandboxing is involved (decision): a signature only answers "did a key I trust publish exactly these bytes".
+User guide: `docs/cli-plugins.md` ("Signatures").
 
-**Trust.** `TrustStore::embedded()` reads `crates/pipishrimp-plugins/data/trusted-keys.json` (compiled in). It ships
-with an empty `keys` list and a documented placeholder for the project's future release key; only public keys are
-ever committed. Users add keys with `TrustStore::with_extra(parse_trusted_keys(..)?)`; the CLI config shape is:
-
-```toml
-[plugins]
-signatures = "if_present"      # off | if_present (default) | required
-trusted_keys = [
-  { id = "my-team", public_key = "RWQ...base64 from minisign.pub...", comment = "optional" },
-]
-```
-
-**Policy** (`SignaturePolicy::evaluate` / `evaluate_file`): `off` ignores signatures (never parsed); `if_present`
-(default) requires a present signature to verify (invalid = error) and allows a missing one with a notice
-(`Decision::Unsigned`); with no trusted keys configured a present signature cannot be checked and the result is
-`Decision::Skipped`; `required` makes a missing or invalid signature a hard error.
-
-**Proposed additive index fields** (per version entry; both optional, ignored by older clients):
+**Index fields** (per version entry, both optional, additive; ignored by older clients; `index.rs`):
 
 ```json
-{ "url": "https://.../mytool-1.2.0.tar.gz", "sha256": "...",
+{ "url": "mytool-1.2.0.tar.gz", "sha256": "...",
   "signature": "untrusted comment: ...\nRUQ...\ntrusted comment: ...\n...",
   "signatureUrl": "https://.../mytool-1.2.0.tar.gz.minisig" }
 ```
 
-`signature` (inline `.minisig` text, at most 4 KiB) wins over `signatureUrl`; when neither is present the default
-location is `signature_url_for(url)` (`<url>.minisig`), fetched only when the policy is not `off` and no inline
-signature exists (a 404 means "unsigned").
+`signature` is the inline `.minisig` text, at most 4 KiB; `signatureUrl` is an absolute https URL or relative to the
+index with the same rules as `url` (a remote index can never point it at `file://`). Index validation checks size,
+non-empty and no control characters other than newlines, and `signatureUrl` like any URL; it does **not** decode the
+signature, so one broken entry cannot lock `off` users out of the whole registry. Decoding happens when the policy
+looks at it (and in `plugin pack --signature`). A version without either field falls back to `<url>.minisig`.
+
+**Config** (additive; `[plugins]` survives onboarding persist, logout and `config set provider`, which previously
+dropped it): `signatures = "off" | "if_present" | "required"` (default `DEFAULT_POLICY` = `if_present`) and
+`trusted_keys = [{ id, public_key, comment }]`. Env `PIPISHRIMP_PLUGIN_SIGNATURES` overrides the policy. `Net` builds one
+`SignatureConfig { policy, store }` per process: `TrustStore::with_extra(parse_trusted_keys(..))`, where the embedded
+list (`data/trusted-keys.json`) is **empty** today with a documented placeholder for the future project key. An
+unreadable config file, an invalid policy or an invalid key is an error (never a silent fallback to a weaker policy).
+`plugin trust add|list|remove` edit `trusted_keys` (keys are validated with `parse_trusted_keys`; an id equal to a built-in
+key is refused; a different key under an existing id must be removed first; output never contains key text, only ids,
+comments and `key_fingerprint`: first 16 hex digits of the sha256 of the base64 key text).
+
+**Install and update flow** (`registry_install::prepare`, shared by `install`, `update` and the TUI offer):
+
+1. download into memory, check size and sha256 against the index (a mismatch writes nothing);
+2. `fetch_signature(policy)`: `off` returns nothing without looking; else inline `signature`, else `signatureUrl`, else
+   `<url>.minisig`; a 404 (or a missing local file) is "unsigned"; any other failure (network, https-only redirect rule,
+   5 redirects, 20 s timeout, 4 KiB cap, offline for a remote location, bad UTF-8) is an error so that blocking or
+   stripping a signature cannot pass for "unsigned";
+3. `SignatureConfig::evaluate` on the downloaded bytes (never re-packed ones; in memory, no temp file) -> `SignatureReport`;
+4. only then extract, cross-check the manifest, show consent, install. The consent summary has the line
+   `signature: verified (key <id>[, <trusted comment>])`, `signature: none (this package is not signed)`,
+   `signature: present but no trusted key is configured, not verified`, or `signature: not checked (signature checking is
+   off)`. Comments are stripped of control characters and cut at 120 chars. The lock entry records `verified_by = "<key id>"`
+   (additive, optional).
+
+Policy matrix (`SignaturePolicy::evaluate`): `off`: never fetched or parsed, always installs. `if_present`: no signature ->
+installs with the `none` line; signature and empty trust store -> installs with the `not verified` line; signature and a
+non-empty store -> must verify (unknown key = "signed by a key you do not trust", wrong bytes = "does not match the
+package", unparsable = "malformed"; all hard errors, nothing unpacked). `required`: no signature, empty store, unknown
+key, bad or malformed signature are all hard errors. Errors are reported as `<name> <version>: signature check failed: ...;
+nothing was installed` (exit 1).
+
+**Update guard.** `apply_update` compares the lock's `verified_by` of the installed version with the new package's
+report. Same key: proceed as before (the notice gains the signature line). The installed version was verified but the new
+one is unsigned, skipped, or verified by a different key: a `WARNING` with the reason and the signature line, then an
+interactive question; **`--yes` does not skip it** and without a terminal the outcome is `SignatureRefused` (exit 2), so
+the permissions-unchanged fast path can never silently drop a signature. An invalid signature on an update is an error,
+not a question. With policy `off` nothing is evaluated, so the guard is off too (the new lock entry has no `verified_by`).
+Rollback restores state and lock byte for byte as before.
+
+**TUI offer.** The second consent text is built before the download (nothing is fetched before the second `y`), so it carries
+what the entry lists: `signature: listed in the registry entry; verified against your trusted keys when it is downloaded`,
+`... listed ..., but no trusted key is configured to verify it`, `none listed ... (a .minisig next to the package is looked up
+when it is downloaded)` (with `required`: "the install is refused unless one is found"), or `not checked (... off)`. The real
+verification still happens after the second `y` and before extraction; the closing notice reports the result
+(`installed x 1.0.0 (signature: verified (key team, ...))`). Deviation from the first plan, which wanted the verified line
+itself before the question: that would need a download before consent.
+
+**Commands.** `plugin info` shows the installed version's signature status (from the lock) and, per registry version,
+whether the entry lists a signature, plus the active policy. `plugin pack --signature <file.minisig>` embeds an existing
+signature inline after checking it is well-formed and, when a trusted key matches, that it verifies against the just-packed
+archive (a signature of other bytes is refused); without it `pack` prints the `minisign -S -m <archive>` hint. The CLI never
+reads or creates secret keys. Re-packing the same bytes without `--signature` keeps the index entry's existing signature.
+`tools/build-plugin-index.sh` passes `--signature packages/<archive>.minisig` when that file exists (first run writes the
+archive, the maintainer signs it, a second run embeds the signature; a published version still may not change bytes).
+`pipishrimp doctor` prints `plugin signatures: policy ..., N trusted key(s)` and lists installed registry plugins without a
+verified signature (a warning; a failure under `required`).
 
 **Maintainer workflow.**
 
 ```sh
 minisign -G -p minisign.pub -s minisign.key     # once; keep minisign.key private and offline
-minisign -S -s minisign.key -m mytool-1.2.0.tar.gz -t "mytool 1.2.0"
-# publishes mytool-1.2.0.tar.gz.minisig next to the package; add it (or its text) to the index entry
+pipishrimp plugin pack ./my-plugin --out registry/packages --base-url packages --index registry/index.json
+minisign -S -s minisign.key -m registry/packages/my-plugin-1.2.0.tar.gz -t "my-plugin 1.2.0"
+pipishrimp plugin pack ./my-plugin --out registry/packages --base-url packages --index registry/index.json \
+    --signature registry/packages/my-plugin-1.2.0.tar.gz.minisig
 ```
 
-Publish the public key (second line of `minisign.pub`) so users can add it to `trusted_keys`.
-
-**Wiring (phase 2).** After download and the sha256 check, before consent/unpack:
-`signature_policy.evaluate_file(entry_signature, &store, &downloaded_path)?` and show the `Decision`
-(`Verified` -> "signed by <key_id>"; `Unsigned` -> notice). Update flows repeat it for the new version.
+**Not done yet.** No embedded project key (the list is empty, so a stock install trusts nothing and `if_present` shows
+the `not verified` line for signed packages); key rotation and revocation (users remove and add keys by hand; there is no
+revocation list, expiry or key-id pinning per plugin); the index itself is not signed (a malicious index can still withhold signatures, list other permissions or packages, hide
+newer versions or offer an older, validly signed version; only `required` closes the "strip the signature" hole, and the
+package's own `plugin.toml` must match the entry, which stops one signed package being passed off as another); rollback
+protection beyond the update guard; evaluating signatures in `plugin update --check` (they are evaluated when an update is
+applied).
 
 Not built in phase 1: registry/network install, `update`, suggestions (phase 2); tool providers and session-control
 plugins (phases 4-5). MCP servers came with phase 3, below.

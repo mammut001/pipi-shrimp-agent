@@ -29,10 +29,11 @@ A complete example package lives in
 |---|---|
 | `plugin install <name>[@version] [--yes] [--force]` | Install from the registry: resolve the highest version compatible with this CLI and protocol (or the named one), download, verify the sha256 from the index (a mismatch aborts before anything is extracted), cross-check the package's `plugin.toml` against the index entry, then the same consent summary and `[y/N]` as a local install. If `<name>` is also an existing directory, the directory wins (a note says so). |
 | `plugin search [term]` | Table of registry plugins: NAME, LATEST (highest compatible version), INSTALLED (your version or `-`), DESCRIPTION. `term` matches name, description and keywords. |
-| `plugin info <name>` | For an installed plugin: manifest summary, status, declared permissions, and (when it came from the registry) the registry's versions and compatibility. For a plugin that is not installed: the registry entry (provides, permissions, versions, compat). |
-| `plugin update [name] [--check] [--yes]` | Compare installed registry plugins with the registry. `--check` only prints. An update whose declared permissions are **identical** proceeds after a one-line notice (also without a terminal); an update that **changes permissions** prints a permission diff and asks, also in turbo mode (`--yes` skips only the question; without a terminal and without `--yes` it refuses, exit 2). The old version stays until the new one is verified and active; any failure restores the previous state. A disabled plugin stays disabled. Plugins installed from a local directory or `--link` are skipped. |
+| `plugin info <name>` | For an installed plugin: manifest summary, status, signature status (`verified by trusted key 'x' when it was installed`, or not verified), declared permissions, and (when it came from the registry) the registry's versions, compatibility and whether each lists a signature. For a plugin that is not installed: the registry entry (provides, permissions, versions, compat). |
+| `plugin update [name] [--check] [--yes]` | Compare installed registry plugins with the registry. `--check` only prints. An update whose declared permissions are **identical** proceeds after a one-line notice (also without a terminal); an update that **changes permissions** prints a permission diff and asks, also in turbo mode (`--yes` skips only the question; without a terminal and without `--yes` it refuses, exit 2). An update that **loses or changes its signature** (the installed version was verified, the new one is unsigned or signed by another key) is never silent and `--yes` does not bypass it: only an interactive `y` accepts it, otherwise it is refused (exit 2). The old version stays until the new one is verified and active; any failure restores the previous state. A disabled plugin stays disabled. Plugins installed from a local directory or `--link` are skipped. |
 | `plugin refresh` | Fetch the registry index now and update the cache. |
-| `plugin pack <dir> [--out <dir>] [--base-url <url>] [--index <file>]` | Validate a plugin and write a deterministic `<name>-<version>.tar.gz` (sorted entries, fixed mtimes and ownership, so the same sources always give the same bytes), print its sha256 and the registry entry JSON; `--index` merges the entry into an `index.json`. For maintainers; see "Publishing". |
+| `plugin pack <dir> [--out <dir>] [--base-url <url>] [--index <file>] [--signature <file.minisig>]` | Validate a plugin and write a deterministic `<name>-<version>.tar.gz` (sorted entries, fixed mtimes and ownership, so the same sources always give the same bytes), print its sha256 and the registry entry JSON; `--index` merges the entry into an `index.json`; `--signature` embeds an existing minisign signature in the entry. Without it, `pack` prints how to sign the archive. For maintainers; see "Publishing" and "Signatures". |
+| `plugin trust add <id> <public-key-or-file> [--comment ..]` / `trust list` / `trust remove <id>` | Manage the minisign public keys whose signatures you trust (`[plugins] trusted_keys` in `config.toml`); see "Signatures". Only ids, comments and short fingerprints are ever printed. |
 | `plugin install <dir> [--link] [--yes] [--force]` | Copy `<dir>` into `<data dir>/plugins/<name>/<version>/`. Always prints the consent summary (provides, declared permissions, "runs with your user permissions", prompt-text-only note) and asks `[y/N]`, also in turbo mode. `--yes` skips only the question. With no terminal on stdin and no `--yes` it refuses (exit 2). `--link` symlinks instead of copying (development; not checksum-checked). Re-installing the same version needs `--force`. |
 | `plugin list` | Table: NAME, VERSION, ENABLED, PROVIDES, SOURCE; problems are listed below it. |
 | `plugin info <name>` | Manifest summary, status, declared permissions. |
@@ -254,6 +255,68 @@ Package archives must be `.tar.gz`, at most 10 MiB, 200 files and 10 MiB expande
 device files, duplicate entries, absolute paths, `..` or backslashes; a single top-level directory is stripped;
 file modes are normalised (setuid/setgid/sticky are dropped).
 
+## Signatures
+
+Registry packages can be signed with [minisign](https://jedisct1.github.io/minisign/). The CLI verifies a
+signature offline (pure Rust, no `minisign` binary needed) over the exact bytes it downloaded, **after** the
+sha256 check and **before** anything is unpacked or you are asked to consent. A signature answers one question:
+"did a key I trust publish exactly these bytes". It is not a sandbox and says nothing about what the plugin does.
+
+**As a user.** Trust a publisher's public key (the second line of their `minisign.pub`, or the file itself):
+
+```sh
+pipishrimp plugin trust add acme "RWQ...base64..." --comment "Acme plugins"   # or a path to minisign.pub
+pipishrimp plugin trust list
+pipishrimp plugin trust remove acme
+```
+
+```toml
+# config.toml (written by the commands above; you can edit it by hand)
+[plugins]
+signatures = "if_present"          # off | if_present (default) | required
+trusted_keys = [
+  { id = "acme", public_key = "RWQ...", comment = "Acme plugins" },
+]
+```
+
+`PIPISHRIMP_PLUGIN_SIGNATURES=off|if_present|required` overrides `signatures`. An invalid value or key is an
+error, never a silent fallback. The project's own release key is not embedded yet (the built-in list is empty),
+so nothing is trusted until you add a key.
+
+| Policy | unsigned package | signed, no trusted keys configured | signed by a trusted key | signed by an unknown key / bad signature / malformed |
+|---|---|---|---|---|
+| `off` | installs (signatures are never fetched or parsed) | installs | installs, not checked | installs |
+| `if_present` (default) | installs, consent says `signature: none (this package is not signed)` | installs, `signature: present but no trusted key is configured, not verified` | installs, `signature: verified (key <id>[, <trusted comment>])` | refused, nothing is unpacked |
+| `required` | refused | refused | installs, verified | refused |
+
+Where the signature comes from, in order: the entry's inline `signature`, its `signatureUrl`, else
+`<package url>.minisig` (only when the policy is not `off`; a 404 means unsigned). Network failures, redirects to
+non-https, or a signature over 4 KiB are errors, not "unsigned", so blocking a signature cannot downgrade you.
+The `signature:` line is part of the consent summary of `install` and `update`; in the chat offer, the second
+question shows what the registry entry lists (`signature: listed in the registry entry; verified against your
+trusted keys when it is downloaded`) and the notice after the install reports the actual result. The lock
+file records the id of the key that verified a version (`verified_by`); `pipishrimp doctor` reports the policy,
+the number of trusted keys and installed registry plugins without a verified signature (a warning, a failure
+under `required`). Local installs and `--link` are not signed and not checked.
+
+**As a maintainer.** Keep the secret key offline; the CLI never handles it.
+
+```sh
+minisign -G -p minisign.pub -s minisign.key                    # once
+pipishrimp plugin pack ./my-plugin --out registry/packages --base-url packages --index registry/index.json
+minisign -S -s minisign.key -m registry/packages/my-plugin-1.0.0.tar.gz -t "my-plugin 1.0.0"
+pipishrimp plugin pack ./my-plugin --out registry/packages --base-url packages --index registry/index.json \
+    --signature registry/packages/my-plugin-1.0.0.tar.gz.minisig
+```
+
+Packing is deterministic, so the second `pack` writes the same bytes the signature was made over; `pack` checks that
+the file is a well-formed signature and, if you have trusted the matching key, that it matches the archive (a stale
+signature is refused). The entry gets the signature inline. Re-packing the same bytes without `--signature` keeps
+it. Alternatively publish `my-plugin-1.0.0.tar.gz.minisig` next to the package (found by default) or point
+`signatureUrl` at it. `tools/build-plugin-index.sh` embeds an existing `packages/<archive>.minisig`. Publish your
+public key so users can `trust add` it. Rotating or revoking keys is not automated yet: users remove the old key and
+add the new one, and a version signed by a key you no longer trust is refused under `if_present` and `required`.
+
 ## Trust
 
 Plugin text is added to the model's instructions, so install only plugins you trust. The permissions block is
@@ -263,5 +326,5 @@ tool-call permission prompts described above. Install only plugins you would be 
 
 ## Exit codes
 
-`plugin ...`: 0 ok, 1 failed or declined (including an unreachable registry), 2 usage error (including refusing
-to install or to apply a permission-changing update without confirmation on a non-interactive stdin). `run`: 0 ok/accepted, 1 failed/rejected, 2 usage error.
+`plugin ...`: 0 ok, 1 failed or declined (including an unreachable registry or a failed signature check), 2 usage error (including refusing
+to install or to apply a permission- or signature-changing update without confirmation on a non-interactive stdin). `run`: 0 ok/accepted, 1 failed/rejected, 2 usage error.
