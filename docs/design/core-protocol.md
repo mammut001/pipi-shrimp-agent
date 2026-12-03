@@ -1,0 +1,199 @@
+# Core Protocol reference (v1)
+
+Companion to `cli-core-split.md` section 6. Source of truth is the
+`pipishrimp-protocol` crate; every JSON example below is pinned by
+`crates/pipishrimp-protocol/tests/golden.rs` (events, results) or
+`crates/pipishrimp-core/tests/server.rs` (behaviour). If you change a shape,
+update the golden test, this file, and bump `PROTOCOL_VERSION` when it is
+breaking.
+
+## 1. Transport
+
+JSON-RPC 2.0, one JSON object per line (NDJSON), over stdio or a local socket.
+
+* Client -> core: requests `{"jsonrpc":"2.0","id":1,"method":...,"params":...}`.
+  Notifications from the client (no `id`) are ignored.
+* Core -> client: responses, plus notifications. Streaming output is
+  `{"jsonrpc":"2.0","method":"event","params":<EventEnvelope>}`.
+* `initialize` must be the first request; anything else before it fails with
+  `-32600`.
+* Naming: every field on the wire is **camelCase**. Enum values are snake_case
+  (`allow_once`, `turn_complete`), except `permissionMode` values which are
+  kebab-case (`allow-read-only`). Event `type` tags are snake_case.
+* Timestamps are unix milliseconds.
+
+### Error codes
+
+| code | name | meaning |
+|---|---|---|
+| -32700 | PARSE_ERROR | line is not JSON |
+| -32600 | INVALID_REQUEST | not a request, or not initialized |
+| -32601 | METHOD_NOT_FOUND | unknown method |
+| -32602 | INVALID_PARAMS | bad params, unknown session / permission request, bad protocol version, invalid provider config |
+| -32603 | INTERNAL_ERROR | store / config backend failure |
+| -32001 | SESSION_BUSY | the session already has a running turn |
+| -32002 | PERMISSION_DENIED | reserved |
+
+Error response: `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"..."}}`.
+
+## 2. Methods
+
+`?` marks an optional field.
+
+### initialize
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"client":"headless","capabilities":["permission.prompt"]}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"coreVersion":"0.0.6","tools":["bash","read_file"]}}
+```
+`client`: `tui` | `headless` | `desktop`. A version other than the core's is
+`-32602`.
+
+### session.create
+Params `{title?, projectFolder?, model?}` (params may be omitted).
+```json
+{"id":2,"method":"session.create","params":{"title":"demo","projectFolder":"/work/app"}}
+{"id":2,"result":{"sessionId":"s1","session":{"sessionId":"s1","title":"demo","createdAt":1733200000000,"updatedAt":1733200000000,"projectFolder":"/work/app","model":null}}}
+```
+
+### session.resume
+```json
+{"id":3,"method":"session.resume","params":{"sessionId":"s1"}}
+{"id":3,"result":{"sessionId":"s1","session":{...SessionSummary...},"messageCount":4,"lastSeq":9}}
+```
+`lastSeq` is the last event seq emitted by this core process (0 if none yet);
+use it as `afterSeq` baseline for `events.replay`.
+
+### session.list
+```json
+{"id":4,"method":"session.list","params":{}}
+{"id":4,"result":{"sessions":[{"sessionId":"s1","title":"demo","createdAt":1,"updatedAt":2,"projectFolder":"/work/app","model":null}]}}
+```
+
+### turn.send
+Params `{sessionId, text, model?, executionMode?, permissionMode?, acceptCommands?: string[]}`.
+Returns immediately; progress arrives as `event` notifications. With non-empty
+`acceptCommands` the turn is verified (acceptance commands run in the session's
+`projectFolder`) and repaired up to the default budget before it ends.
+```json
+{"id":5,"method":"turn.send","params":{"sessionId":"s1","text":"fix the bug","permissionMode":"allow-read-only","acceptCommands":["cargo test"]}}
+{"id":5,"result":{"turnId":"t1"}}
+```
+`-32001` if the session already has a running turn.
+
+### turn.cancel
+Params `{sessionId, turnId?}`. With `turnId`, cancels only if it is the active turn.
+```json
+{"id":6,"method":"turn.cancel","params":{"sessionId":"s1"}}
+{"id":6,"result":{"cancelled":true}}
+```
+A cancelled turn emits `status_update "turn cancelled"` then `turn_complete`.
+
+### permission.respond
+```json
+{"id":7,"method":"permission.respond","params":{"requestId":"p1","decision":"allow_session"}}
+{"id":7,"result":{}}
+```
+`decision`: `allow_once` | `allow_session` (grants the tool for the rest of the
+session) | `deny`. Unknown `requestId` is `-32602`.
+
+### config.get / config.set
+Backed by the core's `ConfigStore`. Secrets are never returned: `provider.apiKey`
+(and any field whose name contains apikey/token/secret/password/authorization)
+comes back as `"<redacted>"`.
+
+Key `"provider"` carries `{id, style, baseUrl?, model?, apiKey?}`:
+```json
+{"id":8,"method":"config.set","params":{"key":"provider","value":{"id":"anthropic","style":"anthropic","baseUrl":"https://api.anthropic.com","model":"claude-x","apiKey":"sk-..."}}}
+{"id":8,"result":{"key":"provider"}}
+{"id":9,"method":"config.get","params":{"key":"provider"}}
+{"id":9,"result":{"key":"provider","value":{"id":"anthropic","style":"anthropic","baseUrl":"https://api.anthropic.com","model":"claude-x","apiKey":"<redacted>"}}}
+```
+`config.get` of an unset key: `{"key":"theme","value":null}`. An invalid provider
+value is `-32602` with a generic message that never echoes the value. After a
+successful `config.set "provider"`, the host's `ProviderConfigListener` is
+called with the unredacted config.
+
+### run.start
+One call for headless clients: creates a session, sends one turn, replies after
+the terminal event. Params
+`{text, title?, projectFolder?, model?, executionMode?, permissionMode?, acceptCommands?, maxRepairTurns?}`.
+Events still stream as notifications while it runs, and the connection keeps
+serving other requests (`permission.respond`, `turn.cancel`).
+```json
+{"id":10,"method":"run.start","params":{"text":"make tests pass","projectFolder":"/work/app","acceptCommands":["cargo test"],"maxRepairTurns":2}}
+{"id":10,"result":{"sessionId":"s2","turnId":"t2","state":"accepted","detail":null}}
+```
+`state`:
+
+| state | when |
+|---|---|
+| `accepted` | contract given, acceptance gate passed |
+| `rejected` | contract given, still failing after the repair budget; `detail` = reasons |
+| `complete` | no `acceptCommands` (no contract), turn ended normally |
+| `error` | model/tool/storage failure, or cancelled (`detail` = message / `cancelled`) |
+
+### events.replay
+For reconnecting clients; reads the core's per-session replay buffer.
+```json
+{"id":11,"method":"events.replay","params":{"sessionId":"s1","afterSeq":5}}
+{"id":11,"result":{"events":[{"sessionId":"s1","turnId":"t1","seq":6,"type":"text_delta","content":"hi"}],"truncated":false}}
+```
+`afterSeq` defaults to 0. `truncated: true` means older events fell out of the
+buffer: reload the session from the store instead.
+
+## 3. Notifications
+
+### event
+`params` is an `EventEnvelope`: `{sessionId, turnId (null outside a turn), seq, type, ...fields}`.
+`seq` is monotonic per session starting at 1. Every turn ends with exactly one
+terminal event: `turn_complete` or `error`.
+
+| type | fields | example |
+|---|---|---|
+| `text_delta` | `content` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"text_delta","content":"hi"}` |
+| `reasoning_delta` | `content` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"reasoning_delta","content":"hm"}` |
+| `tool_call` | `tool{id,name,arguments}` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"tool_call","tool":{"id":"c1","name":"bash","arguments":"{\"cmd\":\"ls\"}"}}` |
+| `tool_result` | `id`, `content`, `isError` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"tool_result","id":"c1","content":"ok","isError":true}` |
+| `tools_cancelled` | `tools[{id,name}]`, `reason` (`user_cancel`/`ownership_lost`/`aborted`) | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"tools_cancelled","tools":[{"id":"c1","name":"bash"}],"reason":"user_cancel"}` |
+| `status_update` | `message` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"status_update","message":"working"}` |
+| `permission_request` | `requestId`, `tool`, `risk` (`low`/`medium`/`high`), `suggestedScope?` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"permission_request","requestId":"p1","tool":{"id":"c1","name":"bash","arguments":"{\"cmd\":\"ls\"}"},"risk":"high","suggestedScope":"bash"}` |
+| `completion_update` | `state` (`running`/`stalled`/`verifying`/`accepted`/`rejected`), `detail?` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"completion_update","state":"rejected","detail":"tests failed"}` |
+| `turn_complete` | `tokenUsage?{inputTokens,outputTokens,model}` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"turn_complete","tokenUsage":{"inputTokens":10,"outputTokens":5,"model":"m"}}` |
+| `error` | `error` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"error","error":"boom"}` |
+
+A rejected completion emits `completion_update{state:"rejected"}` followed by
+`error`. `permission_request` is only sent when someone can answer
+(interactive gate, `ask` mode); headless gates decide silently.
+
+### events.lagged
+Sent when this connection's live stream overflowed.
+```json
+{"jsonrpc":"2.0","method":"events.lagged","params":{"skipped":12}}
+```
+Follow up with `events.replay` using the last `seq` you processed.
+
+## 4. Permission modes
+
+`permissionMode` on `turn.send` / `run.start` (default `ask`):
+
+| mode | behaviour |
+|---|---|
+| `ask` | read-only low-risk tools run; everything else emits `permission_request` and blocks for `permission.respond`. Headless gates (nobody to ask) deny. |
+| `deny` | **every** tool call is refused, read-only tools included (even low-risk) and regardless of earlier `allow_session` grants. The model can only answer in text. |
+| `allow-read-only` | tools whose spec is `readOnly` run (any risk level); all others are refused. |
+| `allow-all` | everything runs without asking. |
+
+A refused call is fed back to the model as an error tool result
+(`Permission denied: ...`), so the model can adapt.
+
+## 5. Host-side extension points (Rust)
+
+* `ConfigStore` (`get`/`set` on raw JSON) - pluggable; `InMemoryConfigStore`
+  included. Pass via `ServeOptions::with_config`.
+* `ProviderConfigListener` (`provider_changed(&ProviderConfig)`, also
+  implemented for closures) - register via `ServeOptions::with_provider_listener`
+  and rebuild the `LlmClient` there.
+* Entry points: `serve(reader, writer, deps)` (defaults),
+  `serve_with_options(reader, writer, deps, options)`,
+  `serve_runtime_with_options(reader, writer, runtime, options)`.
+* `ProviderConfig` and `ConfigSetParams` print `<redacted>` in `Debug`.
