@@ -64,7 +64,7 @@ pub fn build_fonts(font_db: &FontDatabase) -> PrebuiltFonts {
         }
     }
 
-    println!("✅ Pre-built {} fonts for Typst", fonts.len());
+    eprintln!("✅ Pre-built {} fonts for Typst", fonts.len());
     PrebuiltFonts {
         book: Prehashed::new(book),
         fonts,
@@ -273,7 +273,7 @@ pub fn init_font_database() -> FontDatabase {
             };
 
         if expanded_path.exists() && db.load_font_file(&expanded_path).is_ok() {
-            println!(
+            eprintln!(
                 "✅ Loaded Times New Roman from: {}",
                 expanded_path.display()
             );
@@ -316,7 +316,7 @@ pub fn init_font_database() -> FontDatabase {
             };
 
         if expanded_path.exists() && db.load_font_file(&expanded_path).is_ok() {
-            println!("✅ Loaded CJK font from: {}", expanded_path.display());
+            eprintln!("✅ Loaded CJK font from: {}", expanded_path.display());
             cjk_loaded += 1;
         }
     }
@@ -325,10 +325,10 @@ pub fn init_font_database() -> FontDatabase {
     // 3. System-font fallback — only if nothing was found above
     // ------------------------------------------------------------------
     if !latin_loaded && cjk_loaded == 0 {
-        println!("⚠️ No bundled fonts found, falling back to full system font scan");
+        eprintln!("⚠️ No bundled fonts found, falling back to full system font scan");
         db.load_system_fonts();
     } else if cjk_loaded == 0 {
-        println!(
+        eprintln!(
             "⚠️ No CJK fonts found on this system — Chinese/Japanese/Korean text may not render"
         );
     }
