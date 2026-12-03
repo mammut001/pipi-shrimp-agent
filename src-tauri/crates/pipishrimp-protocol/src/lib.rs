@@ -231,6 +231,10 @@ pub struct AcceptanceCommandSpec {
 /// * `provider`: LLM provider for this turn only, overriding the global
 ///   `config.set "provider"` (agents with their own key/base URL). Its
 ///   `apiKey` is never printed by `Debug`.
+/// * `pathRewrites`: [`PathRewrite`] rules applied to tool arguments before the
+///   gate, permission check and execution.
+/// * `toolGate`: ask the client (`tool.gate`) before every tool call; needs the
+///   `tool_gate` capability and fails closed.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnOverrides {

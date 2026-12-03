@@ -63,7 +63,7 @@ pub fn rewrite_arguments(args: &Value, rules: &[PathRewrite]) -> Option<Value> {
             changed = true;
         }
     }
-    changed.then(|| Value::Object(next))
+    changed.then_some(Value::Object(next))
 }
 
 /// Convenience over a serialized `ToolCall::arguments` string.
@@ -172,22 +172,22 @@ impl Rule {
     }
 
     fn rewrite_embedded(&self, text: &str) -> String {
-        let from_text = self.from_text();
-        if from_text.is_empty() || !text.contains(&from_text) {
+        let source_prefix = self.source_prefix();
+        if source_prefix.is_empty() || !text.contains(&source_prefix) {
             return text.to_string();
         }
         let mut out = String::with_capacity(text.len());
         let mut i = 0;
-        while let Some(pos) = text[i..].find(&from_text) {
+        while let Some(pos) = text[i..].find(&source_prefix) {
             let start = i + pos;
-            let end = start + from_text.len();
+            let end = start + source_prefix.len();
             out.push_str(&text[i..start]);
             let before_ok = text[..start]
                 .chars()
                 .next_back()
-                .map_or(true, |c| c.is_whitespace() || "\"'`=:(;|&<>,{".contains(c));
+                .is_none_or(|c| c.is_whitespace() || "\"'`=:(;|&<>,{".contains(c));
             let after = text[end..].chars().next();
-            let after_ok = after.map_or(true, |c| {
+            let after_ok = after.is_none_or(|c| {
                 c == '/' || c == '\\' || c.is_whitespace() || "\"'`);|&<>,}".contains(c)
             });
             let mut replaced = false;
@@ -213,7 +213,7 @@ impl Rule {
         out
     }
 
-    fn from_text(&self) -> String {
+    fn source_prefix(&self) -> String {
         // Original spelling is not kept; rebuild the textual prefix as users write it.
         // On unix this is "/a/b"; Windows paths are matched via `rewrite_path` only.
         if self.win {
