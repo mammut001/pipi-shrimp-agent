@@ -81,9 +81,13 @@ async fn main() -> ExitCode {
             report(tui::run_login(store)).await
         }
         Some(Command::Serve) => {
-            // TODO: wire `pipishrimp_core` here (protocol server over stdio).
-            eprintln!("pipishrimp serve: TODO - the core server is provided by the pipishrimp-core crate and is not wired in yet");
-            EXIT_FAILED
+            // stdout carries the protocol; diagnostics go to stderr.
+            report(async {
+                pipishrimp_runtime::serve_engine(tokio::io::stdin(), tokio::io::stdout())
+                    .await
+                    .map_err(Into::into)
+            })
+            .await
         }
         Some(Command::Run { prompt, json, accept, permission_mode, provider, model, base_url }) => {
             if prompt.trim().is_empty() {

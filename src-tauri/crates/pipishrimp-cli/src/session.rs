@@ -39,6 +39,10 @@ pub async fn start(
     let s = client
         .session_create(SessionCreateParams {
             model: resolved.map(|r| r.model.clone()),
+            // Tools and acceptance commands run in the directory the CLI was started in.
+            project_folder: std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned()),
             ..Default::default()
         })
         .await?;
