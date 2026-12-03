@@ -66,23 +66,33 @@ export async function runAgentSync(options: SubagentOptions): Promise<SubagentRe
       // Build subagent system prompt
       const systemPrompt = await buildSubagentPrompt(options);
 
-      // Call the API with streaming
-      const response = await invoke<any>('send_claude_sdk_chat_streaming', {
-        messages: [{ role: 'user', content: options.prompt }],
-        apiKey: apiConfig.apiKey,
-        model: options.model || apiConfig.model,
-        baseUrl: apiConfig.baseUrl || '',
-        systemPrompt,
-        allowBrowserTools: false,
-        sessionId: `${options.sessionId}-sub-${agentId}`,
-        apiFormat: apiConfig.apiFormat,
-      });
+      // Swarm members run through the CLI core (legacy fallback below).
+      const swarmAgentId = options.parentContext?.teamName ? options.parentContext.agentId : null;
+      if (swarmAgentId && options.parentContext.teamName) {
+        const core = await import('../core/coreSwarmAgentRunner');
+        const legacyShape = (r: { content: string; success: boolean; error?: string }): SubagentResult => ({
+          agentId,
+          content: r.content,
+          success: r.success,
+          ...(r.error ? { error: r.error } : {}),
+        });
+        if (core.shouldRunSwarmMemberViaCore()) {
+          return await core.dispatchSwarmMemberRun<SubagentResult>(
+            {
+              agentId: swarmAgentId,
+              sessionId: options.sessionId,
+              prompt: options.prompt,
+              systemPrompt,
+              workDir: options.parentContext.workDir,
+              model: options.model || undefined,
+            },
+            () => runLegacySubagent(options, agentId, apiConfig, systemPrompt),
+            legacyShape,
+          );
+        }
+      }
 
-      return {
-        agentId,
-        content: response.content || '',
-        success: true,
-      };
+      return await runLegacySubagent(options, agentId, apiConfig, systemPrompt);
     } catch (e) {
       return {
         agentId,
@@ -92,6 +102,31 @@ export async function runAgentSync(options: SubagentOptions): Promise<SubagentRe
       };
     }
   });
+}
+
+async function runLegacySubagent(
+  options: SubagentOptions,
+  agentId: string,
+  apiConfig: { apiKey: string; model: string; baseUrl?: string; apiFormat?: string },
+  systemPrompt: string,
+): Promise<SubagentResult> {
+  // Call the API with streaming
+  const response = await invoke<any>('send_claude_sdk_chat_streaming', {
+    messages: [{ role: 'user', content: options.prompt }],
+    apiKey: apiConfig.apiKey,
+    model: options.model || apiConfig.model,
+    baseUrl: apiConfig.baseUrl || '',
+    systemPrompt,
+    allowBrowserTools: false,
+    sessionId: `${options.sessionId}-sub-${agentId}`,
+    apiFormat: apiConfig.apiFormat,
+  });
+
+  return {
+    agentId,
+    content: response.content || '',
+    success: true,
+  };
 }
 
 /**
