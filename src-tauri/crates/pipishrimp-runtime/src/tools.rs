@@ -29,6 +29,7 @@ pub const EXPOSED_TOOLS: &[(&str, RiskLevel)] = &[
     ("glob_search", RiskLevel::Low),
     ("grep_files", RiskLevel::Low),
     ("write_file", RiskLevel::Medium),
+    ("edit_file", RiskLevel::Medium),
     ("create_directory", RiskLevel::Medium),
     ("execute_command", RiskLevel::High),
     (WORKSPACE_TOOL, RiskLevel::Low),
@@ -282,6 +283,62 @@ mod tests {
             .unwrap();
         assert!(!r.is_error, "{}", r.content);
         assert!(r.content.contains("payload"));
+    }
+
+    #[test]
+    fn edit_file_is_a_medium_risk_write_tool() {
+        let ex = EngineToolExecutor::new();
+        let specs = ex.list_tools();
+        let s = specs.iter().find(|s| s.name == "edit_file").expect("edit_file exposed");
+        assert!(!s.read_only);
+        assert_eq!(s.risk, RiskLevel::Medium);
+        assert!(s.description.contains("EXACTLY ONCE"));
+        assert_eq!(s.input_schema["required"], serde_json::json!(["path"]));
+    }
+
+    #[tokio::test]
+    async fn edit_file_through_executor() {
+        let dir = tempfile::tempdir().unwrap();
+        let ex = EngineToolExecutor::new();
+        let c = ctx(dir.path());
+        std::fs::write(dir.path().join("a.txt"), "alpha\nbeta\ngamma\n").unwrap();
+        let ok = ex
+            .execute(
+                &call(
+                    "edit_file",
+                    serde_json::json!({"path": "a.txt", "edits": [
+                        {"old_text": "alpha", "new_text": "ALPHA"},
+                        {"old_text": "gamma\n", "new_text": ""}
+                    ]}),
+                ),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(!ok.is_error, "{}", ok.content);
+        assert!(ok.content.contains("-alpha") && ok.content.contains("+ALPHA"), "{}", ok.content);
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "ALPHA\nbeta\n");
+
+        // single-edit shape; ambiguous match fails atomically with a readable error
+        std::fs::write(dir.path().join("b.txt"), "x\nx\n").unwrap();
+        let bad = ex
+            .execute(&call("edit_file", serde_json::json!({"path": "b.txt", "old_text": "x", "new_text": "y"})), &c)
+            .await
+            .unwrap();
+        assert!(bad.is_error);
+        assert!(bad.content.contains("2 times") && bad.content.contains("lines 1, 2"), "{}", bad.content);
+        assert_eq!(std::fs::read_to_string(dir.path().join("b.txt")).unwrap(), "x\nx\n");
+
+        // escape attempts are refused
+        let out = tempfile::tempdir().unwrap();
+        std::fs::write(out.path().join("s.txt"), "secret").unwrap();
+        let abs = out.path().join("s.txt").to_string_lossy().into_owned();
+        let esc = ex
+            .execute(&call("edit_file", serde_json::json!({"path": abs, "old_text": "secret", "new_text": "x"})), &c)
+            .await
+            .unwrap();
+        assert!(esc.is_error, "{}", esc.content);
+        assert_eq!(std::fs::read_to_string(out.path().join("s.txt")).unwrap(), "secret");
     }
 
     #[tokio::test]

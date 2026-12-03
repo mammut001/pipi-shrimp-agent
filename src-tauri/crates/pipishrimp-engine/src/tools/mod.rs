@@ -307,6 +307,7 @@ fn requires_workspace(name: &str) -> bool {
         name,
         "read_file"
             | "write_file"
+            | "edit_file"
             | "list_files"
             | "create_directory"
             | "path_exists"
@@ -329,7 +330,7 @@ fn permission_class(name: &str, is_read_only: bool) -> &'static str {
     }
     match name {
         "execute_command" | "code_execution" | "ssh_exec" => "process_execution",
-        "write_file" | "create_directory" | "delete_file" | "append_file" => "workspace_mutation",
+        "write_file" | "edit_file" | "create_directory" | "delete_file" | "append_file" => "workspace_mutation",
         _ => "mutating",
     }
 }
