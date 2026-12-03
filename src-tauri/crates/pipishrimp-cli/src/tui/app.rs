@@ -328,6 +328,22 @@ async fn handle_action(
                         }
                         Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
                     },
+                    Command::Compact(focus) => match chat.session_id.clone() {
+                        _ if chat.busy => chat.notice("cannot compact while a turn is running"),
+                        None => chat.notice("no active session"),
+                        Some(sid) => {
+                            chat.notice("compacting context...");
+                            match c.session_compact(&sid, focus).await {
+                                // The `compaction` event already added the notice.
+                                Ok(r) if r.compacted => {}
+                                Ok(r) => chat.notice(format!(
+                                    "nothing compacted: {}",
+                                    r.reason.unwrap_or_default()
+                                )),
+                                Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
+                            }
+                        }
+                    },
                     Command::Resume(id) => match c.session_resume(&id).await {
                         Ok(r) => {
                             chat.reset_session(r.session_id.clone());
