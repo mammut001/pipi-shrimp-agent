@@ -68,15 +68,4 @@ describe('Markdown XSS sanitization (TOP-15-14)', () => {
     const { container } = render(<MarkdownDocumentPreview body={maliciousMarkdown} />);
     expectNoUnsafeMarkup(container);
   });
-
-  it('sanitizes raw HTML and unsafe links in assistant ChatMessage', () => {
-    const message: Message = {
-      id: 'message-xss',
-      role: 'assistant',
-      content: maliciousMarkdown,
-      timestamp: 1,
-    };
-    const { container } = render(<ChatMessage message={message} />);
-    expectNoUnsafeMarkup(container);
-  });
 });

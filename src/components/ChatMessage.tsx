@@ -24,7 +24,8 @@ import { ChatImage } from './ChatImage';
 import { ArtifactsBadge } from './ArtifactsBadge';
 import { useUIStore } from '@/store';
 import { isExtraEnabled } from '@/store/extrasStore';
-import { isSafeMarkdownHref, sanitizeAssistantMarkdown } from '@/utils/markdownSafety';
+import { isSafeMarkdownHref } from '@/utils/markdownSafety';
+import { rehypeSanitizeLite } from '@/utils/rehypeSanitizeLite';
 
 // Lazy-loaded heavy components — split into separate chunks
 const LazyCodeBlock = lazy(() => import('./LazyCodeBlock'));
@@ -161,7 +162,7 @@ export const ChatMessage = memo(function ChatMessage({ message, isLatest = false
             )}
 
             {/* Message Body */}
-            <div className="prose prose-sm max-w-none break-words">
+            <div className="prose prose-sm max-w-none break-words prose-code:before:hidden prose-code:after:hidden">
               {message.attachments && message.attachments.length > 0 && (
                 <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
                   {message.attachments.map((attachment) => (
@@ -192,7 +193,9 @@ export const ChatMessage = memo(function ChatMessage({ message, isLatest = false
                 /* Assistant messages: markdown */
                 <ReactMarkdown
                   remarkPlugins={[remarkGfm]}
-                  rehypePlugins={[rehypeRaw]}
+                  // Sanitize the parsed tree (after raw HTML is parsed), never the markdown source: sanitizing
+                  // the source turns `<`, `>`, `&` inside code into `&lt;`, `&gt;`, `&amp;`.
+                  rehypePlugins={[rehypeRaw, rehypeSanitizeLite]}
                   components={{
                     // Custom code block rendering
                     code({ className, children, ...props }) {
@@ -298,7 +301,7 @@ export const ChatMessage = memo(function ChatMessage({ message, isLatest = false
                     },
                   }}
                 >
-                  {sanitizeAssistantMarkdown(normalizedMessageContent)}
+                  {normalizedMessageContent}
                 </ReactMarkdown>
               )}
 

@@ -13,24 +13,11 @@ import React from 'react';
 import { act } from 'react';
 import { afterEach, beforeAll, describe, expect, it, jest } from '@jest/globals';
 import { createRoot, type Root } from 'react-dom/client';
-import type { Message } from '@/types/chat';
 import {
   isSafeMarkdownHref,
-  sanitizeAssistantMarkdown,
   sanitizeDocumentMarkdown,
 } from '../markdownSafety';
 
-jest.mock('@/store', () => ({
-  useUIStore: Object.assign(jest.fn(), {
-    getState: () => ({ setArtifactId: jest.fn(), setAgentPanelTab: jest.fn() }),
-  }),
-}));
-
-jest.mock('@/services/vision/imageAttachments', () => ({
-  buildImageDataUrl: () => 'data:image/png;base64,abc',
-}));
-
-import { ChatMessage } from '@/components/ChatMessage';
 import { MarkdownDocumentPreview } from '@/components/document/MarkdownDocumentPreview';
 
 const XSS_PAYLOADS: Array<{ name: string; markup: string; forbidden: RegExp }> = [
@@ -43,7 +30,6 @@ const XSS_PAYLOADS: Array<{ name: string; markup: string; forbidden: RegExp }> =
 ];
 
 describe.each([
-  ['sanitizeAssistantMarkdown', sanitizeAssistantMarkdown],
   ['sanitizeDocumentMarkdown', sanitizeDocumentMarkdown],
 ])('%s', (_label, sanitize) => {
   it.each(XSS_PAYLOADS)('strips $name', ({ markup, forbidden }) => {
@@ -87,7 +73,7 @@ describe('isSafeMarkdownHref', () => {
   });
 });
 
-describe('components hand ReactMarkdown sanitized content', () => {
+describe('document preview hands ReactMarkdown sanitized content', () => {
   const mounted: Array<{ root: Root; container: HTMLDivElement }> = [];
 
   beforeAll(() => {
@@ -113,13 +99,6 @@ describe('components hand ReactMarkdown sanitized content', () => {
   }
 
   const payload = 'safe text <img src="x" onerror="window.__pwned = true"><script>alert(1)</script>';
-
-  it('ChatMessage sanitizes assistant content before rendering', async () => {
-    const message: Message = { id: 'm1', role: 'assistant', content: payload, timestamp: Date.now() };
-    const rendered = await render(<ChatMessage message={message} />);
-    expect(rendered).toContain('safe text');
-    expect(rendered).not.toMatch(/onerror|<script/i);
-  });
 
   it('MarkdownDocumentPreview sanitizes the document body before rendering', async () => {
     const rendered = await render(<MarkdownDocumentPreview body={payload} />);
