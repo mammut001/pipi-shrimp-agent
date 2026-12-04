@@ -93,6 +93,25 @@ const WRAPPERS: &[&str] = &[
     "do",
     "else",
 ];
+/// Deletion calls of scripting languages (matched anywhere in the command text).
+const DELETE_APIS: &[&str] = &[
+    "shutil.rmtree",
+    "os.remove(",
+    "os.unlink(",
+    "os.rmdir(",
+    "os.removedirs(",
+    ".unlink(",
+    "rmSync(",
+    "unlinkSync(",
+    "rmdirSync(",
+    "fs.rm(",
+    "fs.unlink(",
+    "fs.rmdir(",
+    "FileUtils.rm",
+    "File.delete",
+    "Files.delete",
+    "rmtree(",
+];
 const RM_LIKE: &[&str] = &["rm", "rmdir", "unlink", "shred", "srm"];
 const GIT_SUBS: &[&str] = &[
     "clean", "reset", "push", "branch", "checkout", "restore", "switch", "stash", "tag", "rm",
@@ -118,11 +137,18 @@ fn analyze(words: &[&str]) -> Option<String> {
             return Some("`diskutil` erases a disk".into())
         }
         "find" if has("-delete") => return Some("`find -delete` deletes files".into()),
-        "find" if rest.iter().any(|w| RM_LIKE.contains(w)) => {
+        "find"
+            if rest
+                .iter()
+                .any(|w| RM_LIKE.contains(&w.rsplit('/').next().unwrap_or(w))) =>
+        {
             return Some("`find -exec rm` deletes files".into())
         }
         "rsync" if rest.iter().any(|w| w.starts_with("--delete")) => {
             return Some("`rsync --delete` removes files at the destination".into())
+        }
+        "rsync" if has("--remove-source-files") => {
+            return Some("`rsync --remove-source-files` deletes the source files".into())
         }
         "docker" | "podman" => {
             let sub = rest
@@ -244,6 +270,12 @@ pub fn command_reason(command: &str) -> Option<String> {
     if toks.iter().any(|t| t.rsplit('/').next() == Some("find")) && toks.contains(&"-delete") {
         return Some("`find -delete` deletes files".into());
     }
+    // `python -c "shutil.rmtree(..)"`, `node -e "fs.rmSync(..)"`, `ruby -e "FileUtils.rm_rf(..)"`:
+    // the deletion happens inside the interpreter, so look for the well-known calls. A false
+    // positive costs one confirmation.
+    if let Some(api) = DELETE_APIS.iter().find(|a| command.contains(**a)) {
+        return Some(format!("`{api}` deletes files"));
+    }
     // `>|` forces a redirect over an existing file.
     if command.contains(">|") {
         return Some("redirection with `>|` overwrites a file".into());
@@ -309,6 +341,36 @@ mod tests {
             "rsync -a --delete src/ dst/",
         ] {
             assert!(cmd(c).is_some(), "{c} should be destructive");
+        }
+    }
+
+    #[test]
+    fn flags_deletions_hidden_behind_full_paths_and_interpreters() {
+        for c in [
+            r"find . -exec /bin/rm {} \;",
+            "find . -type f -exec /usr/bin/rm -f {} +",
+            "rsync -a --remove-source-files src/ dst/",
+            "python3 -c \"import shutil; shutil.rmtree('build')\"",
+            "python3 -c 'import os; os.remove(\"a\")'",
+            "python -c \"import pathlib; pathlib.Path('x').unlink()\"",
+            "node -e \"require('fs').rmSync('x',{recursive:true})\"",
+            "ruby -e 'FileUtils.rm_rf(\"x\")'",
+        ] {
+            assert!(cmd(c).is_some(), "{c}");
+        }
+    }
+
+    #[test]
+    fn interpreters_that_do_not_delete_are_left_alone() {
+        for c in [
+            "python3 -c \"print(1)\"",
+            "python3 script.py",
+            "node -e \"console.log(require('fs').readFileSync('a','utf8'))\"",
+            "rsync -a src/ dst/",
+            "find . -name '*.rs' -exec grep -l foo {} +",
+            "cargo test",
+        ] {
+            assert!(cmd(c).is_none(), "{c}");
         }
     }
 

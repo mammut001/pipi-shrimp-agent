@@ -55,7 +55,10 @@ the terminal folder and database export.) The
 one guard is that **destructive calls are confirmed every single time**, in
 every mode including turbo: `rm`/`rmdir`/`unlink`/`shred`, `find -delete`,
 `git clean`, `git reset --hard`, force pushes, `git branch -D`, discarding
-checkouts, `dd`, and tools whose name says delete/remove/drop. The prompt is
+checkouts, `dd`, `rsync --remove-source-files`, scripting one-liners that call a deletion API
+(`shutil.rmtree`, `os.remove`, `fs.rmSync`, `FileUtils.rm_rf`, ...), and tools whose name says
+delete/remove/drop. The check is a best-effort scan of the command text (a false alarm costs one
+confirmation; deliberately obfuscated commands are not caught). The prompt is
 preceded by a `⚠ destructive` notice, offers no "allow for the session" option,
 and a session grant never covers these calls. Where nobody can answer
 (`pipishrimp run`, orchestrator workers without a client) they are refused.
