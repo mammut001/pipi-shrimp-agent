@@ -389,6 +389,31 @@ mod exe_agent {
     }
 
     #[test]
+    fn an_agent_that_errors_after_editing_is_still_judged_by_the_metric() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = script(
+            d.path(),
+            "echo 12 > score.txt; echo 'connection closed' >&2; exit 1",
+        );
+        let repo = repo();
+        let mut b = brief();
+        b.max_experiments = 1;
+        let mut out = Vec::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let s = run_loop(
+            repo.path(),
+            &b,
+            &agent(exe, 10, cancel.clone()),
+            &mut out,
+            &cancel,
+        )
+        .unwrap();
+        // Its edit raised the score, so it is kept even though the process exited non-zero.
+        assert_eq!(s.best, 12.0);
+        assert_eq!(s.best_branch.as_deref(), Some("research/exp-1"));
+    }
+
+    #[test]
     fn a_hung_agent_is_killed_with_everything_it_started() {
         let d = tempfile::tempdir().unwrap();
         // The grandchild writes a heartbeat file; once killed the file stops growing.

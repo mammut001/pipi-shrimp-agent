@@ -14,6 +14,7 @@ use crate::utils::{AppError, AppResult};
 use serde::{Deserialize, Serialize};
 use crate::events::SharedEventSink;
 
+use super::http::adapters::anthropic::prompt_tokens;
 use super::http::request_builder;
 use super::http::stream::split_think_content;
 use super::message::{Artifact, ChatResponse, Message, ToolCall, UsageInfo};
@@ -344,7 +345,7 @@ impl ProviderAdapter for AnthropicAdapter {
         let model_name = body["model"].as_str().unwrap_or(&config.model).to_string();
 
         let usage = UsageInfo {
-            input_tokens: body["usage"]["input_tokens"].as_i64().unwrap_or(0) as i32,
+            input_tokens: prompt_tokens(&body["usage"]),
             output_tokens: body["usage"]["output_tokens"].as_i64().unwrap_or(0) as i32,
         };
 
@@ -429,8 +430,17 @@ impl ProviderAdapter for AnthropicAdapter {
             "content_block_stop" => {
                 events.extend(ctx.emit_pending_tool_calls());
             }
+            "message_start" => {
+                if let Some(usage) = json.pointer("/message/usage") {
+                    ctx.usage.input_tokens = prompt_tokens(usage);
+                }
+            }
             "message_delta" => {
                 if let Some(usage) = json.get("usage") {
+                    let prompt = prompt_tokens(usage);
+                    if prompt > 0 {
+                        ctx.usage.input_tokens = prompt;
+                    }
                     ctx.usage.output_tokens = usage["output_tokens"].as_i64().unwrap_or(0) as i32;
                     ctx.emit_usage();
                 }

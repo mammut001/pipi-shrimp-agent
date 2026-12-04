@@ -254,6 +254,43 @@ impl Drop for TmpDir {
     }
 }
 
+/// Process groups of the agents running now, so a host that is about to exit can take them
+/// down: each agent sits in its own group (a timeout kills it whole), which a signal sent to
+/// this process never reaches.
+static LIVE_AGENTS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Kill every running agent with everything it started.
+pub fn kill_live_agents() {
+    let pids: Vec<u32> = LIVE_AGENTS.lock().map(|g| g.clone()).unwrap_or_default();
+    #[cfg(unix)]
+    for pid in pids {
+        // SAFETY: plain kill(2) on a process group this module created (pgid == pid).
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pids;
+}
+
+/// Registers an agent for [`kill_live_agents`] until dropped.
+struct LiveAgent(u32);
+impl LiveAgent {
+    fn new(pid: u32) -> Self {
+        if let Ok(mut g) = LIVE_AGENTS.lock() {
+            g.push(pid);
+        }
+        Self(pid)
+    }
+}
+impl Drop for LiveAgent {
+    fn drop(&mut self) {
+        if let Ok(mut g) = LIVE_AGENTS.lock() {
+            g.retain(|p| *p != self.0);
+        }
+    }
+}
+
 /// The real agent: `pipishrimp run` as a child process (own process group) with the worktree as
 /// cwd. Killed with its whole group on timeout or when the run is cancelled.
 pub struct ExeAgent {
@@ -303,6 +340,7 @@ impl Agent for ExeAgent {
                 other => break other?,
             }
         };
+        let _live = LiveAgent::new(child.id());
         let deadline = Instant::now() + Duration::from_secs(self.timeout_secs);
         let status = loop {
             if let Some(st) = child.try_wait()? {
@@ -321,10 +359,16 @@ impl Agent for ExeAgent {
         let text = std::fs::read_to_string(&out_path).unwrap_or_default();
         if !status.success() {
             let err = std::fs::read_to_string(&err_path).unwrap_or_default();
-            bail!(
-                "agent run failed ({status}): {}",
-                err.lines().last().unwrap_or("")
-            );
+            let why = err.lines().last().unwrap_or("");
+            // The metric, not the agent's exit code, decides whether its edits are kept: a run
+            // cut off at its final message (dropped connection) may already have made the
+            // improving change, and discarding that would also burn a patience step.
+            if git::is_dirty(worktree) {
+                return Ok(format!(
+                    "[the agent ended with an error ({status}): {why}]\n{text}"
+                ));
+            }
+            bail!("agent run failed ({status}): {why}");
         }
         Ok(text)
     }

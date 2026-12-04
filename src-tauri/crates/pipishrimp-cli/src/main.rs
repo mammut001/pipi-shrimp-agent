@@ -229,6 +229,7 @@ enum TrustCmd {
 enum Command {
     /// Run a task headless and exit (exit code reflects acceptance result)
     Run {
+        /// The task; `-` reads it from stdin
         prompt: String,
         /// Print each event as one JSON line on stdout
         #[arg(long)]
@@ -258,6 +259,9 @@ enum Command {
         /// Model for the worker agents of this run (needs --orchestrate)
         #[arg(long, value_name = "MODEL", requires = "orchestrate")]
         worker_model: Option<String>,
+        /// Most tool-using model rounds before the run is stopped (default 50)
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=1000))]
+        max_rounds: Option<u32>,
     },
     /// Choose a provider and store its API key
     Login {
@@ -509,7 +513,20 @@ async fn real_main(cli: Cli) -> i32 {
             verbose,
             orchestrate,
             worker_model,
+            max_rounds,
         }) => {
+            let prompt = if prompt == "-" {
+                let mut text = String::new();
+                match std::io::Read::read_to_string(&mut std::io::stdin(), &mut text) {
+                    Ok(_) => text,
+                    Err(e) => {
+                        eprintln!("error: could not read the prompt from stdin: {e}");
+                        return EXIT_USAGE;
+                    }
+                }
+            } else {
+                prompt
+            };
             if prompt.trim().is_empty() {
                 eprintln!("error: prompt must not be empty");
                 EXIT_USAGE
@@ -526,6 +543,7 @@ async fn real_main(cli: Cli) -> i32 {
                     },
                     (quiet, verbose),
                     (orchestrate, worker_model),
+                    max_rounds,
                 )
                 .await
             }
@@ -725,7 +743,22 @@ async fn research(action: ResearchCmd) -> i32 {
                     eprintln!("\nstopping: the experiment in progress is discarded (Ctrl-C again to quit now)...");
                     flag.store(true, std::sync::atomic::Ordering::SeqCst);
                     let _ = tokio::signal::ctrl_c().await;
+                    r::kill_live_agents();
                     std::process::exit(130);
+                });
+                // `kill` / a CI timeout: the agent runs in its own process group and would
+                // otherwise keep editing (and spending tokens) after this process is gone.
+                #[cfg(unix)]
+                tokio::spawn(async {
+                    use tokio::signal::unix::{signal, SignalKind};
+                    let (Ok(mut term), Ok(mut hup)) =
+                        (signal(SignalKind::terminate()), signal(SignalKind::hangup()))
+                    else {
+                        return;
+                    };
+                    let code = tokio::select! { _ = term.recv() => 143, _ = hup.recv() => 129 };
+                    r::kill_live_agents();
+                    std::process::exit(code);
                 });
                 let agent = r::ExeAgent {
                     model: brief.model.clone(),
@@ -756,6 +789,29 @@ async fn research(action: ResearchCmd) -> i32 {
 /// SIGINT/SIGTERM/SIGHUP end a headless run cleanly: tool processes live in their own process
 /// groups (so a timeout can kill them whole), which means neither Ctrl-C in a terminal nor a
 /// `kill` reaches them. Without this they outlive the CLI.
+fn exit_on_signal() {
+    #[cfg(unix)]
+    tokio::spawn(async {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) else {
+            return;
+        };
+        let code = tokio::select! {
+            _ = int.recv() => 130,
+            _ = term.recv() => 143,
+            _ = hup.recv() => 129,
+        };
+        pipishrimp_engine::tools::process_manager::kill_all();
+        pipishrimp_core::completion::acceptance::kill_running();
+        pipishrimp_plugins::supervisor::shutdown_all();
+        std::process::exit(code);
+    });
+}
+
 async fn report(f: impl std::future::Future<Output = anyhow::Result<()>>) -> i32 {
     match f.await {
         Ok(()) => 0,
@@ -766,6 +822,7 @@ async fn report(f: impl std::future::Future<Output = anyhow::Result<()>>) -> i32
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     prompt: String,
     json: bool,
@@ -774,6 +831,7 @@ async fn run(
     ov: Overrides,
     (quiet, verbose): (bool, bool),
     (orchestrate, worker_model): (bool, Option<String>),
+    max_rounds: Option<u32>,
 ) -> i32 {
     let store = secrets::default_store();
     let cfg = config::load().ok().flatten();
@@ -789,6 +847,7 @@ async fn run(
             return EXIT_USAGE;
         }
     };
+    exit_on_signal();
     let launcher = match default_launcher() {
         Ok(l) => l,
         Err(e) => {
@@ -816,6 +875,7 @@ async fn run(
             orchestrate,
             worker_model.as_deref(),
         ),
+        max_tool_rounds: max_rounds,
         ..RunOptions::new(prompt, permission_mode)
     };
     run_headless(

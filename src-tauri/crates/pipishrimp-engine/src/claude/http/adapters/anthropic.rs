@@ -93,7 +93,7 @@ impl ProviderAdapter for AnthropicAdapter {
         let model_name = body["model"].as_str().unwrap_or(&config.model).to_string();
 
         let usage = UsageInfo {
-            input_tokens: body["usage"]["input_tokens"].as_i64().unwrap_or(0) as i32,
+            input_tokens: prompt_tokens(&body["usage"]),
             output_tokens: body["usage"]["output_tokens"].as_i64().unwrap_or(0) as i32,
         };
 
@@ -145,6 +145,12 @@ impl ProviderAdapter for AnthropicAdapter {
 
         #[allow(unreachable_patterns)]
         match event_type {
+            // Real input usage (estimates only when a compatible endpoint sends none).
+            "message_start" => {
+                if let Some(usage) = json.pointer("/message/usage") {
+                    ctx.usage.input_tokens = prompt_tokens(usage);
+                }
+            }
             "content_block_delta" => {
                 if let Some(delta) = json.get("delta") {
                     if delta.get("type").and_then(|value| value.as_str())
@@ -194,6 +200,10 @@ impl ProviderAdapter for AnthropicAdapter {
             }
             "message_delta" => {
                 if let Some(usage) = json.get("usage") {
+                    let prompt = prompt_tokens(usage);
+                    if prompt > 0 {
+                        ctx.usage.input_tokens = prompt;
+                    }
                     ctx.usage.output_tokens = usage["output_tokens"].as_i64().unwrap_or(0) as i32;
                     ctx.emit_usage();
                 }
@@ -250,6 +260,19 @@ impl ProviderAdapter for AnthropicAdapter {
         }
         .with_finish(ctx.finish_reason))
     }
+}
+
+/// Everything the model read: with prompt caching `input_tokens` counts only the part after
+/// the last cache breakpoint, the cached part is reported separately.
+pub(crate) fn prompt_tokens(usage: &serde_json::Value) -> i32 {
+    [
+        "input_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    ]
+    .iter()
+    .map(|k| usage[*k].as_i64().unwrap_or(0))
+    .sum::<i64>() as i32
 }
 
 /// Streamed `tool_use` blocks open with an `input: {}` placeholder and then

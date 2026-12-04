@@ -68,17 +68,26 @@ pub fn evaluate_completion(
                 details.push(format!("验收命令「{}」未能执行：{why}。", r.command));
             }
             AcceptanceRunStatus::Failed => {
-                let code = r
-                    .exit_code
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "未知".into());
+                // Without an exit code the runner knows why (timed out, killed by a signal,
+                // cancelled) and says so in `detail`: "unknown" hid that from the user.
+                let (headline, short) = match (r.exit_code, r.detail.as_deref()) {
+                    (Some(code), _) => (format!("退出码为 {code}。"), format!("退出码 {code}")),
+                    (None, Some(why)) => (
+                        format!("未正常结束：{why}"),
+                        why.trim_end_matches('。').to_string(),
+                    ),
+                    (None, None) => (
+                        "未正常结束：退出码未知。".to_string(),
+                        "退出码未知".to_string(),
+                    ),
+                };
                 reasons.push(format!(
-                    "acceptance_failed: 命令「{}」退出码为 {code}。",
+                    "acceptance_failed: 命令「{}」{headline}",
                     r.command
                 ));
                 kinds.push(CompletionFailureReason::AcceptanceFailed);
                 details.push(format!(
-                    "验收命令「{}」失败（退出码 {code}）：\n{}",
+                    "验收命令「{}」失败（{short}）：\n{}",
                     r.command,
                     format_acceptance_output_for_repair(r, 4000)
                 ));
@@ -197,6 +206,27 @@ mod tests {
         assert!(e.detail.contains("stderr:"));
         let ok = evaluate_completion(&c, "ok", &[res(AcceptanceRunStatus::Pass, Some(0))]);
         assert!(ok.pass);
+    }
+
+    #[test]
+    fn a_command_without_an_exit_code_says_why_it_failed() {
+        let mut c = default_completion_contract();
+        c.require_delivery_report = false;
+        let mut timed_out = res(AcceptanceRunStatus::Failed, None);
+        timed_out.detail = Some("命令超时（120000 ms）。".into());
+        let e = evaluate_completion(&c, "ok", &[timed_out]);
+        assert!(
+            e.reasons[0].contains("命令超时（120000 ms）"),
+            "{}",
+            e.reasons[0]
+        );
+        assert!(!e.reasons[0].contains("未知"), "{}", e.reasons[0]);
+        assert!(e.detail.contains("命令超时"), "{}", e.detail);
+        // nothing known at all still reads sensibly
+        let mut bare = res(AcceptanceRunStatus::Failed, None);
+        bare.detail = None;
+        let e = evaluate_completion(&c, "ok", &[bare]);
+        assert!(e.reasons[0].contains("退出码未知"), "{}", e.reasons[0]);
     }
 
     #[test]

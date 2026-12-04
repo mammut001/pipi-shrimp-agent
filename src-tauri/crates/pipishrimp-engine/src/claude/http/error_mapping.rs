@@ -30,6 +30,28 @@ pub enum ClaudeHttpError {
 }
 
 impl ClaudeHttpError {
+    /// The provider is busy or limiting us (429/529/5xx): waiting helps, and for much longer
+    /// than a dropped connection does.
+    pub fn overloaded(&self) -> bool {
+        match self {
+            ClaudeHttpError::RateLimit { .. } => true,
+            ClaudeHttpError::Network {
+                detail: Some(d), ..
+            } => d.starts_with("HTTP "),
+            _ => false,
+        }
+    }
+
+    /// Fill in the wait from the `Retry-After` header when the body did not give one.
+    pub fn with_retry_after_header(self, seconds: Option<u64>) -> Self {
+        match self {
+            ClaudeHttpError::RateLimit { retry_after: None } => ClaudeHttpError::RateLimit {
+                retry_after: seconds,
+            },
+            other => other,
+        }
+    }
+
     pub fn retryable(&self) -> bool {
         match self {
             ClaudeHttpError::Network { retryable, .. } | ClaudeHttpError::Timeout { retryable } => {
@@ -139,13 +161,13 @@ impl From<reqwest::Error> for ClaudeHttpError {
         }
 
         if value.is_connect() || value.is_request() || value.is_body() {
-            // Walk the source chain ("tcp connect error: Connection refused"); the URL is
-            // dropped on purpose, some providers carry the key in it.
+            // The innermost cause ("Connection refused (os error 61)", a DNS failure) says what
+            // to fix. The URL is dropped on purpose: some providers carry the key in it.
             let value = value.without_url();
             let mut detail = value.to_string();
             let mut source = std::error::Error::source(&value);
             while let Some(e) = source {
-                detail.push_str(&format!(": {e}"));
+                detail = e.to_string();
                 source = e.source();
             }
             return ClaudeHttpError::Network {
@@ -170,7 +192,8 @@ pub fn map_http_status(status: u16, body: Option<&str>) -> ClaudeHttpError {
         401 | 403 => ClaudeHttpError::Auth {
             provider_message: sanitized,
         },
-        429 => ClaudeHttpError::RateLimit {
+        // 529 is Anthropic's "overloaded": the same wait-and-retry situation as a rate limit.
+        429 | 529 => ClaudeHttpError::RateLimit {
             retry_after: extract_retry_after(body),
         },
         500..=599 => ClaudeHttpError::Network {
@@ -302,5 +325,40 @@ mod tests {
         // No mention of retry → None
         let body = r#"{"error":"something else"}"#;
         assert_eq!(extract_retry_after(Some(body)), None);
+    }
+
+    #[test]
+    fn network_errors_say_why() {
+        assert_eq!(
+            map_http_status(503, None).to_string(),
+            "network error (retryable=true): HTTP 503"
+        );
+        let plain = ClaudeHttpError::Network {
+            retryable: false,
+            detail: None,
+        };
+        assert_eq!(plain.to_string(), "network error (retryable=false)");
+    }
+
+    #[test]
+    fn overload_class_and_retry_after_header() {
+        assert!(map_http_status(429, None).overloaded());
+        assert!(map_http_status(529, None).overloaded());
+        assert!(map_http_status(503, None).overloaded());
+        assert!(!ClaudeHttpError::Network {
+            retryable: true,
+            detail: Some("Connection refused".into())
+        }
+        .overloaded());
+        match map_http_status(429, Some("{}")).with_retry_after_header(Some(30)) {
+            ClaudeHttpError::RateLimit { retry_after } => assert_eq!(retry_after, Some(30)),
+            other => panic!("{other:?}"),
+        }
+        // a wait given in the body wins over the header
+        match map_http_status(429, Some(r#"{"retry_after": 7}"#)).with_retry_after_header(Some(30))
+        {
+            ClaudeHttpError::RateLimit { retry_after } => assert_eq!(retry_after, Some(7)),
+            other => panic!("{other:?}"),
+        }
     }
 }

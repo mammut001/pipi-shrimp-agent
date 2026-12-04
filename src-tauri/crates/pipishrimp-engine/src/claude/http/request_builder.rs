@@ -346,6 +346,35 @@ fn sanitize_header_value(api_key: &str) -> String {
         .collect()
 }
 
+/// Prompt caching: one breakpoint on the last block of the last message caches the whole
+/// prefix (tools, system, earlier turns). An agent loop resends that prefix every turn, so
+/// later turns read it at a fraction of the price. Only native Anthropic: compatible
+/// endpoints may reject the field.
+fn mark_cache_breakpoint(messages: &mut [Value]) {
+    let Some(last) = messages.last_mut() else {
+        return;
+    };
+    let marker = serde_json::json!({ "type": "ephemeral" });
+    match &mut last["content"] {
+        Value::String(text) if !text.is_empty() => {
+            last["content"] = serde_json::json!([
+                { "type": "text", "text": text.clone(), "cache_control": marker }
+            ]);
+        }
+        Value::Array(blocks) => {
+            // Thinking blocks and empty text cannot carry cache_control.
+            if let Some(block) = blocks.last_mut() {
+                let kind = block["type"].as_str().unwrap_or("");
+                let empty_text = kind == "text" && block["text"].as_str().is_none_or(str::is_empty);
+                if !empty_text && !kind.contains("thinking") {
+                    block["cache_control"] = marker;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn build_anthropic_body(
     config: &ResolvedProviderConfig,
     messages: &[Message],
@@ -356,11 +385,15 @@ pub fn build_anthropic_body(
 ) -> Value {
     let thinking_enabled = config.capabilities.supports_thinking;
     let max_tokens = if thinking_enabled { 64_000 } else { 16_384 };
+    let mut formatted = format_messages_for_anthropic(messages);
+    if config.provider_id == ProviderId::Anthropic {
+        mark_cache_breakpoint(&mut formatted);
+    }
     let mut body = serde_json::json!({
         "model": config.model,
         "max_tokens": max_tokens,
         "stream": streaming,
-        "messages": format_messages_for_anthropic(messages),
+        "messages": formatted,
         "system": merge_system_prompt(system_prompt, allow_browser_tools),
     });
 

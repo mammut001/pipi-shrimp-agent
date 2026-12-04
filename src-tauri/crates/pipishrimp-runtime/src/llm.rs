@@ -12,7 +12,9 @@ use crate::provider::{ProviderConfig, ProviderStyle, SharedProvider};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use pipishrimp_core::{ChatRequest, LlmChunk, LlmClient, LlmStream, Role};
-use pipishrimp_engine::claude::http::executor::{build_http_client, send_streaming_request};
+use pipishrimp_engine::claude::http::executor::{
+    build_streaming_http_client, send_streaming_request,
+};
 use pipishrimp_engine::claude::http::EXTRA_TOOLS;
 use pipishrimp_engine::claude::message::{Message, ToolCall as EngineToolCall};
 use pipishrimp_engine::events::EventSink;
@@ -66,7 +68,7 @@ impl EngineLlmClient {
     pub fn new(provider: SharedProvider) -> Self {
         Self {
             provider,
-            http: build_http_client(),
+            http: build_streaming_http_client(),
         }
     }
 }
@@ -211,26 +213,47 @@ impl LlmClient for EngineLlmClient {
         let http = self.http.clone();
 
         let handle = tokio::spawn(EXTRA_TOOLS.scope(extra_tools, async move {
-            let res = send_streaming_request(
-                &http,
-                &messages,
-                &cfg.api_key,
-                &model,
-                Some(cfg.base_url.as_str()),
-                system.as_deref(),
-                no_tools,
-                sink,
-                false,
-                &request_id,
-                provider_hint(&cfg.id),
-                Some(cfg.style.as_str()),
-                None,
-                None,
-                Some(&allowed),
-                None,
-            )
-            .await;
+            let mut malformed_retries = 0;
+            let res = loop {
+                let attempt = send_streaming_request(
+                    &http,
+                    &messages,
+                    &cfg.api_key,
+                    &model,
+                    Some(cfg.base_url.as_str()),
+                    system.as_deref(),
+                    no_tools,
+                    sink.clone(),
+                    false,
+                    &request_id,
+                    provider_hint(&cfg.id),
+                    Some(cfg.style.as_str()),
+                    None,
+                    None,
+                    Some(&allowed),
+                    None,
+                )
+                .await;
+                // A garbled tool call (bad JSON, missing name) is the model's slip, not a
+                // reason to abandon the run: ask again before giving up.
+                match &attempt {
+                    Err(e)
+                        if malformed_retries < 2
+                            && e.to_string().contains("malformed_tool_call") =>
+                    {
+                        malformed_retries += 1;
+                    }
+                    _ => break attempt,
+                }
+            };
             match res {
+                // The stream ended with no finish reason at all: the connection dropped mid-reply.
+                // Handing the fragment on would report half an answer (or half a tool call) as done.
+                Ok(resp) if resp.truncated && resp.finish_reason.is_none() => {
+                    let _ = tx.send(Err(anyhow!(
+                        "the connection closed before the model finished its answer"
+                    )));
+                }
                 Ok(resp) => {
                     for c in resp.tool_calls {
                         let _ = tx.send(Ok(LlmChunk::ToolCall(ToolCall {
@@ -369,6 +392,78 @@ mod tests {
         assert_eq!(reqs.len(), 1);
         let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
         body["tools"].as_array().cloned().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_garbled_tool_call_is_retried_not_fatal() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse(&[
+                r#"data: {"type":"message_start","message":{"id":"m","model":"test-model","usage":{"input_tokens":1,"output_tokens":0}}}"#,
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"read_file","input":{}}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{not json"}}"#,
+                r#"data: {"type":"content_block_stop","index":0}"#,
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}"#,
+                r#"data: {"type":"message_stop"}"#,
+            ]))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse(&[
+                r#"data: {"type":"message_start","message":{"id":"m2","model":"test-model","usage":{"input_tokens":1,"output_tokens":0}}}"#,
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"second try"}}"#,
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#,
+                r#"data: {"type":"message_stop"}"#,
+            ]))
+            .mount(&server)
+            .await;
+        let c = client(
+            ProviderStyle::Anthropic,
+            "anthropic",
+            format!("{}/v1", server.uri()),
+        );
+        let mut s = c.stream_chat(core_defined_request()).await.unwrap();
+        let mut text = String::new();
+        while let Some(item) = s.next().await {
+            if let LlmChunk::Text(t) = item.expect("the garbled call must not surface as an error")
+            {
+                text.push_str(&t);
+            }
+        }
+        assert_eq!(text, "second try");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_ends_without_finishing_is_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse(&[
+                r#"data: {"type":"message_start","message":{"id":"m","model":"test-model","usage":{"input_tokens":1,"output_tokens":0}}}"#,
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"half an ans"}}"#,
+            ]))
+            .mount(&server)
+            .await;
+        let c = client(
+            ProviderStyle::Anthropic,
+            "anthropic",
+            format!("{}/v1", server.uri()),
+        );
+        let mut s = c.stream_chat(core_defined_request()).await.unwrap();
+        let mut failed = None;
+        while let Some(item) = s.next().await {
+            if let Err(e) = item {
+                failed = Some(e.to_string());
+            }
+        }
+        let message = failed.expect("a cut stream must surface as an error");
+        assert!(message.contains("connection closed"), "{message}");
     }
 
     #[tokio::test]

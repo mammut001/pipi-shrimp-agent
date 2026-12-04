@@ -93,6 +93,12 @@ pub fn parse_stream_data(
 /// 3. Emits events to the frontend window
 ///
 /// Returns the final ChatResponse after all chunks are processed.
+/// Longest silence tolerated mid-stream. Providers send data (or keep-alive pings) far more
+/// often; a stream quieter than this is stuck, not thinking.
+pub const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+/// Longest wait for the first byte of the body.
+pub const FIRST_CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 pub async fn stream_response(
     response: Response,
     config: &ResolvedProviderConfig,
@@ -101,14 +107,49 @@ pub async fn stream_response(
     session_id: Option<String>,
     no_tools: bool,
 ) -> AppResult<super::message::ChatResponse> {
+    stream_response_with_idle(
+        response,
+        config,
+        window,
+        estimated_input,
+        session_id,
+        no_tools,
+        STREAM_IDLE_TIMEOUT,
+    )
+    .await
+}
+
+pub async fn stream_response_with_idle(
+    response: Response,
+    config: &ResolvedProviderConfig,
+    window: Option<SharedEventSink>,
+    estimated_input: i32,
+    session_id: Option<String>,
+    no_tools: bool,
+    idle: std::time::Duration,
+) -> AppResult<super::message::ChatResponse> {
     let adapter = get_adapter_for_config(config);
     let mut ctx = StreamContext::new_with_no_tools(estimated_input, window, session_id, no_tools);
 
     // Stream response body
     let mut stream = response.bytes_stream();
     let mut buffer = Vec::new();
+    // Reasoning models can think for minutes before the first byte; only mid-stream silence is
+    // a sign of a stuck connection.
+    let mut wait = idle.max(FIRST_CHUNK_TIMEOUT);
 
-    while let Some(chunk_result) = stream.next().await {
+    loop {
+        let next = match tokio::time::timeout(wait, stream.next()).await {
+            Ok(next) => next,
+            Err(_) => {
+                return Err(AppError::ProcessError(format!(
+                    "Stream error: no data from the model for {}s",
+                    wait.as_secs()
+                )));
+            }
+        };
+        wait = idle;
+        let Some(chunk_result) = next else { break };
         let chunk = match chunk_result {
             Ok(c) => c,
             Err(e) => {
@@ -330,6 +371,101 @@ const THINK_CLOSE: &str = "\u{003c}\u{002f}think\u{003e}"; // </think>
 
 #[cfg(test)]
 mod tests {
+
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncWriteExt;
+
+    /// What the fake provider does after sending half an answer.
+    #[derive(Clone, Copy)]
+    enum Ending {
+        Finish,
+        Close,
+        Stall,
+    }
+
+    async fn serve_one(ending: Ending) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 8192];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
+            let sse = |t: &str, d: &str| format!("event: {t}\ndata: {d}\n\n");
+            let mut body = String::new();
+            body += &sse(
+                "message_start",
+                r#"{"type":"message_start","message":{"id":"m","model":"x","usage":{"input_tokens":5,"output_tokens":0}}}"#,
+            );
+            body += &sse(
+                "content_block_start",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            );
+            body += &sse(
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"half an answer"}}"#,
+            );
+            if let Ending::Finish = ending {
+                body += &sse(
+                    "message_delta",
+                    r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}"#,
+                );
+                body += &sse("message_stop", r#"{"type":"message_stop"}"#);
+            }
+            let head =
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(body.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+            if let Ending::Stall = ending {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+            // dropping the socket closes the connection
+        });
+        url
+    }
+
+    async fn stream_from(
+        ending: Ending,
+        idle: Duration,
+    ) -> (AppResult<super::super::message::ChatResponse>, Duration) {
+        let url = serve_one(ending).await;
+        let response = reqwest::Client::new().post(url).send().await.unwrap();
+        let config = ResolvedProviderConfig::resolve(
+            "claude-sonnet-5-5",
+            "token",
+            None,
+            Some(super::super::provider::ProviderId::Anthropic),
+        );
+        let started = Instant::now();
+        let result = stream_response_with_idle(response, &config, None, 0, None, true, idle).await;
+        (result, started.elapsed())
+    }
+
+    #[tokio::test]
+    async fn a_finished_stream_is_a_success() {
+        let (result, _) = stream_from(Ending::Finish, Duration::from_secs(5)).await;
+        let response = result.expect("complete stream should succeed");
+        assert_eq!(response.content, "half an answer");
+        assert!(!response.truncated);
+    }
+
+    #[tokio::test]
+    async fn a_cut_stream_is_marked_truncated_with_no_finish_reason() {
+        // The caller decides what to do with it (the CLI runtime turns it into an error).
+        let (result, _) = stream_from(Ending::Close, Duration::from_secs(5)).await;
+        let response = result.expect("a cut stream still yields what arrived");
+        assert_eq!(response.content, "half an answer");
+        assert!(response.truncated);
+        assert!(response.finish_reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_silent_stream_ends_after_the_idle_timeout() {
+        let (result, took) = stream_from(Ending::Stall, Duration::from_secs(1)).await;
+        let error = result.expect_err("a stalled stream must fail");
+        assert!(error.to_string().contains("no data"), "{error}");
+        assert!(took < Duration::from_secs(10), "took {took:?}");
+    }
     use super::*;
 
     #[test]

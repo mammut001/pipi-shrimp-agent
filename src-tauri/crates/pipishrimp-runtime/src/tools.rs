@@ -279,6 +279,10 @@ impl ToolExecutor for EngineToolExecutor {
             _ => {}
         }
 
+        // The caller may drop this future outright when the turn is cancelled, in which case the
+        // `cancelled()` branch below never runs: the guard still kills the command then. A
+        // command that already finished is simply not found.
+        let _kill_on_drop = KillOnDrop(execution_id.clone());
         let registry = self.registry.clone();
         let session_id = ctx.session_id.clone();
         let handle = tokio::runtime::Handle::current();
@@ -302,6 +306,17 @@ impl ToolExecutor for EngineToolExecutor {
                 }
                 Ok(ToolOutput::error("cancelled"))
             }
+        }
+    }
+}
+
+/// Stops a running command (with everything it started) when dropped.
+struct KillOnDrop(Option<String>);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(id) = self.0.take() {
+            let _ = cancel_execution(&id);
         }
     }
 }
@@ -578,6 +593,44 @@ mod tests {
             .unwrap();
         assert!(!o.is_error, "{}", o.content);
         assert!(o.content.contains("localhost"), "{}", o.content);
+    }
+
+    /// The caller can drop the future outright instead of cancelling the token; the command it
+    /// started must die with it (a "cancelled" build that keeps running is worse than none).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_the_execute_future_kills_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let ex = EngineToolExecutor::new();
+        let c = ctx(dir.path());
+        let call = call(
+            "execute_command",
+            serde_json::json!({"command": "echo $$ > cmd.pid; exec sleep 30"}),
+        );
+        // dropped after 700ms, long enough for the command to have started
+        let r = tokio::time::timeout(std::time::Duration::from_millis(700), ex.execute(&call, &c))
+            .await;
+        assert!(r.is_err(), "the command should still have been running");
+        let pid: i32 = std::fs::read_to_string(dir.path().join("cmd.pid"))
+            .expect("the command never started")
+            .trim()
+            .parse()
+            .unwrap();
+        let mut dead = false;
+        for _ in 0..40 {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            let stat = String::from_utf8_lossy(&out.stdout);
+            // gone, or a zombie waiting to be reaped
+            if stat.trim().is_empty() || stat.trim().starts_with('Z') {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(dead, "the command outlived its dropped future");
     }
 
     #[tokio::test]

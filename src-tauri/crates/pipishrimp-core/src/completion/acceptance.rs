@@ -103,6 +103,43 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+/// Process groups of the acceptance commands running now, so a host that is about to exit can
+/// take them down: each runs in its own group (a timeout kills it whole), which a signal sent
+/// to the host never reaches.
+static RUNNING: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Kill every running acceptance command with everything it started.
+pub fn kill_running() {
+    let pids: Vec<u32> = RUNNING.lock().map(|g| g.clone()).unwrap_or_default();
+    #[cfg(unix)]
+    for pid in pids {
+        // SAFETY: plain kill(2) on a process group created in `run_one` (pgid == pid).
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pids;
+}
+
+/// Registers a command for [`kill_running`] until dropped.
+struct Running(u32);
+impl Running {
+    fn new(pid: u32) -> Self {
+        if let Ok(mut g) = RUNNING.lock() {
+            g.push(pid);
+        }
+        Self(pid)
+    }
+}
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Ok(mut g) = RUNNING.lock() {
+            g.retain(|p| *p != self.0);
+        }
+    }
+}
+
 async fn drain(mut task: tokio::task::JoinHandle<String>) -> String {
     match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
         Ok(r) => r.unwrap_or_default(),
@@ -142,6 +179,7 @@ async fn run_one(
         Ok(c) => c,
         Err(e) => return blocked(&item.command, format!("无法启动验收命令：{e}")),
     };
+    let _running = child.id().map(Running::new);
     let out_task = tokio::spawn(read_capped(child.stdout.take().unwrap()));
     let err_task = tokio::spawn(read_capped(child.stderr.take().unwrap()));
 

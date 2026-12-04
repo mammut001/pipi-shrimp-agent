@@ -25,6 +25,44 @@ pub fn next_retry_delay(attempt: usize, policy: RetryPolicy) -> Duration {
     )
 }
 
+/// Total attempts when the provider is overloaded or rate limiting (see `overloaded`).
+const OVERLOAD_MAX_ATTEMPTS: usize = 7;
+/// Longest single wait, whatever `Retry-After` asks for.
+const OVERLOAD_MAX_WAIT: Duration = Duration::from_secs(60);
+
+fn max_attempts(error: &ClaudeHttpError, policy: RetryPolicy) -> usize {
+    if error.overloaded() {
+        policy.max_attempts.max(OVERLOAD_MAX_ATTEMPTS)
+    } else {
+        policy.max_attempts
+    }
+}
+
+/// A busy provider is given real time to recover: the server's `Retry-After` when it sent
+/// one, else a backoff that starts at 8x the policy's base (2s by default) and doubles.
+fn retry_delay(error: &ClaudeHttpError, attempt: usize, policy: RetryPolicy) -> Duration {
+    if !error.overloaded() {
+        return next_retry_delay(attempt, policy);
+    }
+    if let ClaudeHttpError::RateLimit {
+        retry_after: Some(seconds),
+    } = error
+    {
+        // Scaled like the backoff so a zero-delay test policy stays instant.
+        if policy.base_delay_ms > 0 {
+            return Duration::from_secs(*seconds).min(OVERLOAD_MAX_WAIT);
+        }
+    }
+    let multiplier = 2_u64.saturating_pow(attempt.saturating_sub(1) as u32);
+    Duration::from_millis(
+        policy
+            .base_delay_ms
+            .saturating_mul(8)
+            .saturating_mul(multiplier),
+    )
+    .min(OVERLOAD_MAX_WAIT)
+}
+
 pub fn should_retry(error: &ClaudeHttpError) -> bool {
     error.retryable()
 }
@@ -41,8 +79,8 @@ where
     loop {
         match operation(attempt).await {
             Ok(value) => return Ok(value),
-            Err(error) if attempt < policy.max_attempts && should_retry(&error) => {
-                sleep(next_retry_delay(attempt, policy)).await;
+            Err(error) if attempt < max_attempts(&error, policy) && should_retry(&error) => {
+                sleep(retry_delay(&error, attempt, policy)).await;
                 attempt += 1;
             }
             Err(error) => return Err(error),
@@ -115,5 +153,31 @@ mod tests {
         .await;
 
         assert!(matches!(result, Err(ClaudeHttpError::Validation { .. })));
+    }
+
+    #[test]
+    fn a_busy_provider_gets_longer_waits_and_more_attempts() {
+        let policy = DEFAULT_RETRY_POLICY;
+        let limited = ClaudeHttpError::RateLimit { retry_after: None };
+        assert_eq!(max_attempts(&limited, policy), 7);
+        assert_eq!(retry_delay(&limited, 1, policy), Duration::from_secs(2));
+        assert_eq!(retry_delay(&limited, 4, policy), Duration::from_secs(16));
+        assert_eq!(retry_delay(&limited, 9, policy), OVERLOAD_MAX_WAIT);
+        // the server's own number wins, capped
+        let told = ClaudeHttpError::RateLimit {
+            retry_after: Some(12),
+        };
+        assert_eq!(retry_delay(&told, 1, policy), Duration::from_secs(12));
+        let absurd = ClaudeHttpError::RateLimit {
+            retry_after: Some(86_400),
+        };
+        assert_eq!(retry_delay(&absurd, 1, policy), OVERLOAD_MAX_WAIT);
+        // a dropped connection keeps the short policy
+        let dropped = ClaudeHttpError::Network {
+            retryable: true,
+            detail: Some("Connection refused".into()),
+        };
+        assert_eq!(max_attempts(&dropped, policy), 3);
+        assert_eq!(retry_delay(&dropped, 1, policy), Duration::from_millis(250));
     }
 }

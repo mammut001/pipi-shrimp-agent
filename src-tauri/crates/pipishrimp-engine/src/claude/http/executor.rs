@@ -33,6 +33,16 @@ pub fn build_http_client() -> reqwest::Client {
         .expect("Failed to build HTTP client")
 }
 
+/// Client for streaming replies. No total timeout: a long generation is not a failure, and
+/// `stream_response` already ends a stream that goes quiet. Only connecting is bounded here
+/// (and waiting for the response headers, in `send_streaming_request`).
+pub fn build_streaming_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .build()
+        .expect("Failed to build HTTP client")
+}
+
 /// AUDIT-FIX [fix-2#17] — Strip the `key=`, `api_key=`, and `token=` query
 /// parameters from a URL before logging. We keep the rest of the URL intact
 /// (path, host, port) so operators can still see the endpoint.
@@ -235,20 +245,30 @@ pub async fn send_request_impl(
             let headers = std::sync::Arc::clone(&headers);
             let body = std::sync::Arc::clone(&body);
             async move {
-                let response = client
-                    .post((*url).clone())
-                    .headers((*headers).clone())
-                    .json(&*body)
-                    .send()
-                    .await
-                    .map_err(ClaudeHttpError::from)?;
+                let response = tokio::time::timeout(
+                    Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS),
+                    client
+                        .post((*url).clone())
+                        .headers((*headers).clone())
+                        .json(&*body)
+                        .send(),
+                )
+                .await
+                .map_err(|_| ClaudeHttpError::Timeout { retryable: true })?
+                .map_err(ClaudeHttpError::from)?;
 
                 let status = response.status();
                 if status.is_success() {
                     Ok(response)
                 } else {
+                    let retry_after = response
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.trim().parse::<u64>().ok());
                     let body_text = response.text().await.unwrap_or_default();
-                    Err(map_http_status(status.as_u16(), Some(&body_text)))
+                    Err(map_http_status(status.as_u16(), Some(&body_text))
+                        .with_retry_after_header(retry_after))
                 }
             }
         },

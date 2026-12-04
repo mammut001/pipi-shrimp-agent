@@ -13,8 +13,8 @@ struct ManagedProcess {
     child: Option<Child>,
     /// Pipes are drained while the child runs: a reader that only starts after exit
     /// deadlocks any command that writes more than the pipe buffer (~64 KB).
-    stdout: Option<JoinHandle<Vec<u8>>>,
-    stderr: Option<JoinHandle<Vec<u8>>>,
+    stdout: Option<Drain>,
+    stderr: Option<Drain>,
     cancel_requested: bool,
     timed_out: bool,
 }
@@ -99,15 +99,51 @@ fn kill_managed_process(process: &mut ManagedProcess) {
     let _ = child.kill();
 }
 
-fn drain<R: Read + Send + 'static>(mut pipe: R) -> JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = pipe.read_to_end(&mut buf);
-        buf
-    })
+/// Reads a pipe on its own thread into a shared buffer.
+#[derive(Debug)]
+struct Drain {
+    /// `None` once collected: a background process may keep the pipe open for good, and its
+    /// later output must not pile up in memory.
+    buf: Arc<Mutex<Option<Vec<u8>>>>,
+    reader: JoinHandle<()>,
 }
 
-/// Reap the child and collect what the drain threads read (they finish at EOF).
+fn drain<R: Read + Send + 'static>(mut pipe: R) -> Drain {
+    let buf = Arc::new(Mutex::new(Some(Vec::new())));
+    let sink = Arc::clone(&buf);
+    let reader = std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = pipe.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            if let Some(buf) = sink.lock().expect("drain buffer poisoned").as_mut() {
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        }
+    });
+    Drain { buf, reader }
+}
+
+/// How long after the child exits to keep waiting for its pipes to close. Normally they close
+/// with it; a background process (`server &`) that inherited them would otherwise hold the
+/// call until it ends too.
+const PIPE_GRACE: Duration = Duration::from_millis(500);
+
+impl Drain {
+    fn collect(self, deadline: Instant) -> Vec<u8> {
+        while !self.reader.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.buf
+            .lock()
+            .expect("drain buffer poisoned")
+            .take()
+            .unwrap_or_default()
+    }
+}
+
+/// Reap the child and collect what its pipes held.
 fn collect_output(process: &mut ManagedProcess) -> AppResult<Output> {
     let mut child = process.child.take().ok_or_else(|| {
         AppError::ProcessError("Managed process handle lost its child process".to_string())
@@ -115,11 +151,12 @@ fn collect_output(process: &mut ManagedProcess) -> AppResult<Output> {
     let status = child
         .wait()
         .map_err(|e| AppError::ProcessError(e.to_string()))?;
-    let join = |h: Option<JoinHandle<Vec<u8>>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
+    let deadline = Instant::now() + PIPE_GRACE;
+    let read = |d: Option<Drain>| d.map(|d| d.collect(deadline)).unwrap_or_default();
     Ok(Output {
         status,
-        stdout: join(process.stdout.take()),
-        stderr: join(process.stderr.take()),
+        stdout: read(process.stdout.take()),
+        stderr: read(process.stderr.take()),
     })
 }
 
@@ -265,6 +302,23 @@ pub fn wait_for_managed_process(
     }
 }
 
+/// Kill every running tool process (each in its own process group). For a host that is
+/// about to exit: those groups are separate from the host's, so nothing else stops them.
+pub fn kill_all() {
+    let all: Vec<SharedManagedProcess> = PROCESS_MANAGER
+        .processes
+        .lock()
+        .expect("process manager poisoned")
+        .values()
+        .cloned()
+        .collect();
+    for process in all {
+        if let Ok(mut process) = process.lock() {
+            kill_managed_process(&mut process);
+        }
+    }
+}
+
 pub fn cancel_execution(execution_id: &str) -> AppResult<CancelToolExecutionResponse> {
     let Some(process_ref) = PROCESS_MANAGER.get(execution_id) else {
         return Ok(CancelToolExecutionResponse {
@@ -345,6 +399,27 @@ mod tests {
         assert_eq!(output.output.stdout.len(), 200_000);
         assert_eq!(output.output.stderr.len(), 100_000);
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn background_process_holding_the_pipe_does_not_hold_the_call() {
+        // `server &` keeps the inherited stdout open long after the shell has exited.
+        let handle = spawn_bash_process(
+            "(sleep 6; echo late) & echo started",
+            "/tmp",
+            Some("background-pipe-test"),
+        )
+        .expect("spawn should succeed");
+
+        let started = Instant::now();
+        let output = wait_for_managed_process(handle, 20).expect("wait should finish");
+        assert_eq!(output.status, ToolExecutionStatus::Succeeded);
+        assert_eq!(String::from_utf8_lossy(&output.output.stdout), "started\n");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "waited {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

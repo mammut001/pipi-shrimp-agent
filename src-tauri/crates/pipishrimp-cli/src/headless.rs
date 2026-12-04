@@ -35,6 +35,8 @@ pub struct RunOptions {
     /// After the turn ends in orchestrator mode, how long to wait for a continuation turn
     /// (the core re-engages the orchestrator when workers finish).
     pub orchestrate_grace: Duration,
+    /// Cap on model rounds that call tools (`--max-rounds`); `None` keeps the core's default.
+    pub max_tool_rounds: Option<u32>,
 }
 
 impl RunOptions {
@@ -50,6 +52,7 @@ impl RunOptions {
             context: Default::default(),
             orchestrator: None,
             orchestrate_grace: Duration::from_secs(3),
+            max_tool_rounds: None,
         }
     }
 }
@@ -303,6 +306,7 @@ pub async fn run_headless<O: Write, E: Write>(
         opts.accept.clone(),
     );
     params.overrides.system_prompt = opts.context.system_prompt();
+    params.overrides.max_tool_rounds = opts.max_tool_rounds;
     let orch = opts.orchestrator.as_ref().is_some_and(|c| c.enabled);
     let params = crate::client::with_orchestrator(params, opts.orchestrator.clone());
     if let Err(e) = client.turn_send(params).await {
@@ -472,6 +476,9 @@ pub async fn run_headless<O: Write, E: Write>(
                         .unwrap_or("");
                     if let Some(h) = crate::model_hint::model_error_hint(&error, model) {
                         rep.error(&h);
+                    }
+                    if error.contains("exceeded max tool rounds") {
+                        rep.error("hint: raise the limit with --max-rounds N; a run that loops for no reason is better narrowed down.");
                     }
                 }
                 failed = true;

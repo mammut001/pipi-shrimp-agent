@@ -60,3 +60,18 @@ fn non_empty_start_input_is_kept_when_no_deltas_follow() {
         serde_json::json!({ "path": "a.txt" })
     );
 }
+
+#[test]
+fn streamed_usage_counts_cached_prompt_tokens() {
+    let adapter = AnthropicAdapter::new();
+    let mut ctx = StreamContext::new(7, None, None);
+    for chunk in [
+        r#"{"type":"message_start","message":{"id":"m","model":"x","usage":{"input_tokens":12,"cache_read_input_tokens":9000,"cache_creation_input_tokens":300,"output_tokens":1}}}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":40}}"#,
+    ] {
+        adapter.parse_stream_chunk(chunk, &mut ctx).unwrap();
+    }
+    // The real prompt size, not the 7-token estimate and not just the uncached 12.
+    assert_eq!(ctx.usage.input_tokens, 9312);
+    assert_eq!(ctx.usage.output_tokens, 40);
+}

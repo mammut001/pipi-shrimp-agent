@@ -194,6 +194,33 @@ async fn run(
 
     let mut terminal = ratatui::init();
     term::chain_panic_hook();
+    // Closing the terminal window (SIGHUP) or `kill` (SIGTERM) must not leave a running command
+    // behind: tools run in their own process groups, out of the signal's reach. Ctrl-C is a key
+    // press in raw mode and is handled by the event loop.
+    #[cfg(unix)]
+    {
+        let research = svc.research.clone();
+        tokio::spawn(async move {
+            use tokio::signal::unix::{signal, SignalKind};
+            let (Ok(mut term), Ok(mut hup)) = (
+                signal(SignalKind::terminate()),
+                signal(SignalKind::hangup()),
+            ) else {
+                return;
+            };
+            let code = tokio::select! { _ = term.recv() => 143, _ = hup.recv() => 129 };
+            let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+            ratatui::restore();
+            if let Some(pid) = *research.lock().unwrap() {
+                // `research run` takes its own agent down on SIGTERM
+                unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+            }
+            pipishrimp_engine::tools::process_manager::kill_all();
+            pipishrimp_core::completion::acceptance::kill_running();
+            pipishrimp_plugins::supervisor::shutdown_all();
+            std::process::exit(code);
+        });
+    }
     // Stray stderr writes (from the in-process core, panics in tasks, ...) must not
     // corrupt the alternate screen; keep them in a log until we exit.
     let _stderr_guard = term::log_path().and_then(|p| term::StderrGuard::redirect(&p));

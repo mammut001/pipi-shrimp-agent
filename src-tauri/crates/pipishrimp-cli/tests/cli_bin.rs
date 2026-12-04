@@ -284,3 +284,333 @@ async fn demo_command_is_hidden_and_config_set_orchestrator_roundtrips() {
     );
     assert!(!file.to_lowercase().contains("sk-fake"));
 }
+
+/// Killing the CLI mid-command must not leave the command running: tool processes sit in their
+/// own process groups, so nothing but the CLI's signal handler can stop them.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn termination_signals_take_running_commands_down_with_the_cli() {
+    for (sig, expect) in [
+        (libc::SIGTERM, 143),
+        (libc::SIGINT, 130),
+        (libc::SIGHUP, 129),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(&[
+                r#"data: {"id":"1","model":"fake","choices":[{"index":0,"delta":{"role":"assistant","content":"Waiting."}}]}"#,
+                r#"data: {"id":"1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"execute_command","arguments":"{\"command\":\"echo $$ > pid.txt; exec sleep 600\"}"}}]}}]}"#,
+                r#"data: {"id":"1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+                "data: [DONE]",
+            ]))
+            .mount(&server)
+            .await;
+        let cfg = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        std::fs::write(
+            cfg.path().join("config.toml"),
+            format!(
+                "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+                server.uri()
+            ),
+        )
+        .unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+            .args(["run", "wait", "--no-plugins"])
+            .current_dir(work.path())
+            .env("HOME", data.path())
+            .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+            .env("PIPI_SHRIMP_DATA_DIR", data.path())
+            .env("OPENAI_API_KEY", "sk-fake")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid_file = work.path().join("pid.txt");
+        let mut tool_pid = None;
+        for _ in 0..200 {
+            if let Some(p) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|t| t.trim().parse::<i32>().ok())
+            {
+                tool_pid = Some(p);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let tool_pid = tool_pid.expect("the command never started");
+        unsafe { libc::kill(child.id().unwrap() as i32, sig) };
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+            .await
+            .expect("the CLI ignored the signal")
+            .unwrap();
+        assert_eq!(status.code(), Some(expect), "signal {sig}");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_ne!(
+            unsafe { libc::kill(tool_pid, 0) },
+            0,
+            "the command outlived the CLI (signal {sig})"
+        );
+    }
+}
+
+/// `run -` reads the task from stdin (the usual convention) instead of sending a literal "-".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn run_dash_reads_the_prompt_from_stdin() {
+    use tokio::io::AsyncWriteExt;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(final_turn())
+        .mount(&server)
+        .await;
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args(["run", "-", "--no-plugins", "-q"])
+        .current_dir(work.path())
+        .env("HOME", data.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(b"summarize the zebra report")
+        .await
+        .unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().await.unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let bodies: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect();
+    assert!(
+        bodies[0].contains("summarize the zebra report"),
+        "{}",
+        bodies[0]
+    );
+    assert!(!bodies[0].contains("\"content\":\"-\""), "{}", bodies[0]);
+}
+
+/// `--max-rounds` caps tool-using rounds, and a run that hits the cap fails with a hint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn max_rounds_stops_a_run_that_never_finishes() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(tool_turn())
+        .mount(&server)
+        .await;
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args([
+            "run",
+            "loop forever",
+            "--no-plugins",
+            "-q",
+            "--max-rounds",
+            "3",
+        ])
+        .current_dir(work.path())
+        .env("HOME", data.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("exceeded max tool rounds (3)"), "{err}");
+    assert!(err.contains("--max-rounds"), "{err}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+}
+
+/// Killing `research run` must not leave its agent running: the agent sits in its own process
+/// group (so a timeout can kill it whole), which a signal to the parent never reaches.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn research_run_takes_its_agent_down_with_it() {
+    let server = MockServer::start().await;
+    // The model never answers in time: the agent child stays alive, waiting.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(final_turn().set_delay(std::time::Duration::from_secs(60)))
+        .mount(&server)
+        .await;
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let sh = |c: &str| {
+        let ok = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(c)
+            .current_dir(repo.path())
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "{c}");
+    };
+    sh("git init -q -b main && git config user.email t@t && git config user.name t");
+    std::fs::write(repo.path().join("score.txt"), "10").unwrap();
+    std::fs::create_dir_all(repo.path().join(".pipishrimp/research")).unwrap();
+    std::fs::write(
+        repo.path().join(".pipishrimp/research/brief.json"),
+        r#"{"goal":"raise it","evalCmd":"echo METRIC: $(cat score.txt)","direction":"max","patience":2,"maxExperiments":3}"#,
+    )
+    .unwrap();
+    sh("git add -A && git commit -q -m init");
+
+    let mut parent = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args(["research", "run", "."])
+        .current_dir(repo.path())
+        .env("HOME", data.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let parent_pid = parent.id().unwrap();
+    // wait for the agent child to exist
+    let mut agent_pid = None;
+    for _ in 0..200 {
+        let out = std::process::Command::new("pgrep")
+            // only the agent (`run ... --quiet`), not the short-lived git children
+            .args(["-P", &parent_pid.to_string(), "-f", "--", "--quiet"])
+            .output()
+            .unwrap();
+        if let Some(p) = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .next()
+            .and_then(|p| p.parse::<i32>().ok())
+        {
+            agent_pid = Some(p);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let agent_pid = agent_pid.expect("the agent never started");
+    unsafe { libc::kill(parent_pid as i32, libc::SIGTERM) };
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), parent.wait())
+        .await
+        .expect("research run ignored SIGTERM")
+        .unwrap();
+    assert_eq!(status.code(), Some(143));
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_ne!(
+        unsafe { libc::kill(agent_pid, 0) },
+        0,
+        "the agent outlived research run"
+    );
+}
+
+/// A signal during acceptance verification must not leave the acceptance command (typically a
+/// long test suite) running: it sits in its own process group, out of the signal's reach.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn termination_during_acceptance_takes_the_acceptance_command_down() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(final_turn())
+        .mount(&server)
+        .await;
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args([
+            "run",
+            "go",
+            "--no-plugins",
+            "-q",
+            "--accept",
+            "echo $$ > accept.pid; exec sleep 600",
+        ])
+        .current_dir(work.path())
+        .env("HOME", data.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid_file = work.path().join("accept.pid");
+    let mut accept_pid = None;
+    for _ in 0..200 {
+        if let Some(p) = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|t| t.trim().parse::<i32>().ok())
+        {
+            accept_pid = Some(p);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let accept_pid = accept_pid.expect("the acceptance command never started");
+    unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) };
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+        .await
+        .expect("the CLI ignored the signal")
+        .unwrap();
+    assert_eq!(status.code(), Some(143));
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_ne!(
+        unsafe { libc::kill(accept_pid, 0) },
+        0,
+        "the acceptance command outlived the CLI"
+    );
+}

@@ -377,3 +377,38 @@ async fn a_provider_that_cannot_start_gives_one_notice_on_stderr() {
         "{err}"
     );
 }
+
+/// A signal mid-run must take the plugin's provider process down with the CLI: the provider is a
+/// child of the CLI, and exiting on the signal skips the normal shutdown that stops it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn termination_signal_leaves_no_provider_process() {
+    let d = dirs();
+    install_fixture(&d).await;
+    // the model takes a minute to answer: the run is stuck mid-turn with the provider running
+    let _server = provider(
+        &d,
+        final_turn().set_delay(std::time::Duration::from_secs(60)),
+    )
+    .await;
+    let mut c = cmd(&d);
+    c.args(["run", "use the echo tool", "-q"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = c.spawn().unwrap();
+    let mut pids = vec![];
+    for _ in 0..200 {
+        pids = provider_pids(&d);
+        if !pids.is_empty() && pids.iter().all(|p| alive(*p)) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!pids.is_empty(), "the provider never started");
+    unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) };
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+        .await
+        .expect("the CLI ignored the signal")
+        .unwrap();
+    assert_eq!(status.code(), Some(143));
+    assert_all_dead(&pids).await;
+}
