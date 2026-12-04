@@ -142,6 +142,8 @@ pub struct SessionSummary {
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
+    pub created_at: Option<i64>,
+    #[serde(default)]
     pub updated_at: Option<i64>,
     #[serde(default)]
     pub project_folder: Option<String>,

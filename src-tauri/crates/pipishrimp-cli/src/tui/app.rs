@@ -314,6 +314,13 @@ async fn run(
     .await;
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
+    // An untouched session this chat created is not worth keeping.
+    if let Some(id) = chat.empty_new_session.take() {
+        chat.discard.push(id);
+    }
+    if let Some(c) = client.as_ref() {
+        flush_discards(c, &mut chat).await;
+    }
     // A research run started with /research run must not outlive the chat: SIGINT makes it
     // kill its agent and eval process groups and clean up its worktree, then exit.
     #[cfg(unix)]
@@ -365,10 +372,16 @@ async fn connect(
         chat.arg_data.model_fallback = resolved
             .map(|r| r.provider.models.iter().map(|m| m.to_string()).collect())
             .unwrap_or_default();
+        if let Some(old) = chat.empty_new_session.take() {
+            chat.discard.push(old);
+        }
+        chat.empty_new_session = Some(sid.clone());
+        sweep_empty_sessions(c, Some(&sid)).await;
         chat.reset_session(sid);
         // `pipishrimp -c`: continue this folder's latest session (first connect only).
         if CONTINUE_LATEST.swap(false, std::sync::atomic::Ordering::SeqCst) {
             continue_latest(c, chat).await;
+            flush_discards(c, chat).await;
         }
         // A saved `[orchestrator] enabled = true` applies to every new session.
 
@@ -459,6 +472,49 @@ async fn send_user_turn(
     }
 }
 
+/// Sessions nobody ever wrote to: still the default title, never touched since creation, and old
+/// enough that no open chat is about to use them. Chats that were killed (closed terminal, SIGKILL)
+/// cannot clean up after themselves, so the next chat does it.
+pub(crate) fn stale_empty_sessions(
+    list: &[crate::client::SessionSummary],
+    now_ms: i64,
+    current: Option<&str>,
+) -> Vec<String> {
+    const MIN_AGE_MS: i64 = 60 * 60 * 1000;
+    list.iter()
+        .filter(|s| Some(s.session_id.as_str()) != current)
+        .filter(|s| s.title.as_deref() == Some("CLI session"))
+        .filter(|s| match (s.created_at, s.updated_at) {
+            (Some(c), Some(u)) => c == u && now_ms - c > MIN_AGE_MS,
+            _ => false,
+        })
+        .take(50)
+        .map(|s| s.session_id.clone())
+        .collect()
+}
+
+async fn sweep_empty_sessions(c: &Client, current: Option<&str>) {
+    let Ok(list) = c.session_list().await else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    for id in stale_empty_sessions(&list, now, current) {
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(2), c.session_delete(&id)).await;
+    }
+}
+
+/// Delete the empty sessions queued in `chat.discard` (best effort, never blocks for long).
+async fn flush_discards(c: &Client, chat: &mut ChatState) {
+    for id in chat.discard.drain(..).collect::<Vec<_>>() {
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(2), c.session_delete(&id)).await;
+    }
+}
+
 /// Same folder as the process working directory (symlinks resolved on both sides).
 fn in_this_folder(s: &crate::client::SessionSummary) -> bool {
     let (Some(folder), Ok(cwd)) = (s.project_folder.as_deref(), std::env::current_dir()) else {
@@ -510,6 +566,9 @@ pub(crate) fn session_lines(
 
 /// Switch to a resumed session and show where the conversation stopped.
 fn apply_resume(chat: &mut ChatState, r: crate::client::ResumeInfo) {
+    if let Some(old) = chat.empty_new_session.take() {
+        chat.discard.push(old);
+    }
     chat.reset_session(r.session_id.clone());
     chat.notice(format!(
         "resumed {} ({} messages)",
@@ -813,10 +872,13 @@ async fn handle_action(
                             }
                         }
                     },
-                    Command::Resume(id) => match c.session_resume(&id).await {
-                        Ok(r) => apply_resume(chat, r),
-                        Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
-                    },
+                    Command::Resume(id) => {
+                        match c.session_resume(&id).await {
+                            Ok(r) => apply_resume(chat, r),
+                            Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
+                        }
+                        flush_discards(&c, chat).await;
+                    }
                     Command::Rename(title) => match chat.session_id.clone() {
                         None => chat.notice("no active session"),
                         Some(sid) => match c.session_rename(&sid, &title).await {
@@ -855,7 +917,14 @@ async fn handle_action(
                     Command::New => {
                         let params = SessionCreateParams { model: chat.model.clone(), ..Default::default() };
                         match c.session_create(params).await {
-                            Ok(r) => chat.reset_session(r.session_id),
+                            Ok(r) => {
+                                if let Some(old) = chat.empty_new_session.take() {
+                                    chat.discard.push(old);
+                                }
+                                chat.empty_new_session = Some(r.session_id.clone());
+                                chat.reset_session(r.session_id);
+                                flush_discards(&c, chat).await;
+                            }
                             Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
                         }
                     }
@@ -980,6 +1049,7 @@ mod session_tests {
         SessionSummary {
             session_id: id.into(),
             title: title.map(Into::into),
+            created_at: None,
             updated_at: Some(updated),
             project_folder: folder.map(Into::into),
         }
@@ -1017,5 +1087,48 @@ mod session_tests {
         assert_eq!(all.len(), 4);
         assert!(all[0].starts_with("b  other folder"), "{all:?}");
         assert_eq!(session_lines(&list, true, 2).len(), 2, "capped");
+    }
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+    use crate::client::SessionSummary;
+
+    const HOUR: i64 = 60 * 60 * 1000;
+
+    fn s(id: &str, title: &str, created: i64, updated: i64) -> SessionSummary {
+        SessionSummary {
+            session_id: id.into(),
+            title: Some(title.into()),
+            created_at: Some(created),
+            updated_at: Some(updated),
+            project_folder: None,
+        }
+    }
+
+    #[test]
+    fn only_old_untouched_default_titled_sessions_are_swept() {
+        let now = 10 * HOUR;
+        let list = vec![
+            s("old-empty", "CLI session", HOUR, HOUR),
+            s(
+                "recent-empty",
+                "CLI session",
+                now - 5 * 60 * 1000,
+                now - 5 * 60 * 1000,
+            ),
+            s("used", "CLI session", HOUR, HOUR + 1),
+            s("named", "My project", HOUR, HOUR),
+            s("current", "CLI session", HOUR, HOUR),
+        ];
+        assert_eq!(
+            stale_empty_sessions(&list, now, Some("current")),
+            vec!["old-empty"]
+        );
+        // unknown timestamps are never swept
+        let mut unknown = s("x", "CLI session", 0, 0);
+        unknown.created_at = None;
+        assert!(stale_empty_sessions(&[unknown], now, None).is_empty());
     }
 }

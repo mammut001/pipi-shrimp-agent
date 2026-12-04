@@ -106,6 +106,11 @@ pub struct ChatState {
     pub pending: Option<PendingPermission>,
     /// Session id of a `/delete` waiting for its confirming repeat.
     pub pending_delete: Option<String>,
+    /// The session this chat created on its own and nothing was sent to yet. It is removed when the
+    /// chat moves on (resume, /new) or quits, so opening and closing the chat leaves no empty sessions.
+    pub empty_new_session: Option<String>,
+    /// Empty sessions waiting to be deleted by the async side.
+    pub discard: Vec<String>,
     pub busy: bool,
     pub cancel_requested: bool,
     pub completion: Option<CompletionState>,
@@ -209,6 +214,7 @@ impl ChatState {
     }
 
     pub fn begin_turn(&mut self, text: &str) {
+        self.empty_new_session = None;
         self.blocks.push(Block::User(text.to_string()));
         self.busy = true;
         self.cancel_requested = false;
