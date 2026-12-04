@@ -218,6 +218,48 @@ async fn malformed_input_gets_errors() {
 }
 
 #[tokio::test]
+async fn a_line_that_is_not_utf8_gets_a_parse_error_and_the_connection_survives() {
+    let (mut c, _, _) = Client::start(vec![], tools(), Arc::new(PolicyGate));
+    c.init().await;
+    c.w.write_all(&[0xff, 0xfe, 0xfd, b'\n']).await.unwrap();
+    let m = c.read_msg().await;
+    assert_eq!(m["error"]["code"], -32700, "{m}");
+    assert!(m["id"].is_null());
+    // the stream is still usable afterwards
+    let r = c.call("session.list", json!({})).await;
+    assert_eq!(r["sessions"], json!([]));
+}
+
+#[tokio::test]
+async fn odd_but_valid_json_never_breaks_the_connection() {
+    let (mut c, _, _) = Client::start(vec![], tools(), Arc::new(PolicyGate));
+    c.init().await;
+    let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+    for line in [
+        "null",
+        "[]",
+        "123",
+        "\"text\"",
+        "true",
+        "{}",
+        r#"[{"jsonrpc":"2.0","id":1,"method":"session.list"}]"#,
+        r#"{"jsonrpc":"2.0","method":"session.list"}"#,
+        r#"{"jsonrpc":"2.0","id":{"a":1},"method":"session.list"}"#,
+        r#"{"jsonrpc":"2.0","id":1.5,"method":"session.list"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":42}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"turn.send","params":"not an object"}"#,
+        deep.as_str(),
+        "\u{feff}",
+        "   ",
+    ] {
+        c.send_raw(line).await;
+    }
+    // whatever was answered or ignored above, the connection still serves requests
+    let r = c.call("session.list", json!({})).await;
+    assert_eq!(r["sessions"], json!([]));
+}
+
+#[tokio::test]
 async fn full_turn_roundtrip_with_events() {
     let steps = vec![MockStep::tool("c1", "echo", "{}"), MockStep::text("hello")];
     let (mut c, _, _) = Client::start(steps, tools(), Arc::new(PolicyGate));

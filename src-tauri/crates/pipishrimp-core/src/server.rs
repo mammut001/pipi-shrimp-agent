@@ -149,6 +149,8 @@ enum Line {
     Ok(String),
     /// Longer than the limit; the rest of it was discarded.
     TooLong,
+    /// A complete line that is not valid UTF-8: answered with a parse error, the connection stays.
+    NotUtf8,
     Eof,
 }
 
@@ -167,7 +169,7 @@ async fn read_line_bounded<R: AsyncBufRead + Unpin>(
             return Ok(match (any, overflow) {
                 (false, _) => Line::Eof,
                 (true, true) => Line::TooLong,
-                (true, false) => Line::Ok(finish_line(buf)?),
+                (true, false) => finish_line(buf),
             });
         }
         any = true;
@@ -188,21 +190,23 @@ async fn read_line_bounded<R: AsyncBufRead + Unpin>(
             return Ok(if overflow {
                 Line::TooLong
             } else {
-                Line::Ok(finish_line(buf)?)
+                finish_line(buf)
             });
         }
     }
 }
 
-fn finish_line(mut buf: Vec<u8>) -> std::io::Result<String> {
+fn finish_line(mut buf: Vec<u8>) -> Line {
     if buf.last() == Some(&b'\n') {
         buf.pop();
         if buf.last() == Some(&b'\r') {
             buf.pop();
         }
     }
-    String::from_utf8(buf)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+    match String::from_utf8(buf) {
+        Ok(s) => Line::Ok(s),
+        Err(_) => Line::NotUtf8,
+    }
 }
 
 /// [`serve_with_runtime`] with explicit [`ServeOptions`].
@@ -285,6 +289,19 @@ where
                     None,
                     error_code::LIMIT_EXCEEDED,
                     format!("request larger than {max_line} bytes was discarded"),
+                );
+                if out_tx.send(r.to_string()).is_err() {
+                    break;
+                }
+                continue;
+            }
+            Ok(Line::NotUtf8) => {
+                // One garbage line must not end the connection (that would also cancel every
+                // running turn): answer like any other unparsable request and carry on.
+                let r = err_response(
+                    None,
+                    error_code::PARSE_ERROR,
+                    "parse error: request is not valid UTF-8",
                 );
                 if out_tx.send(r.to_string()).is_err() {
                     break;
