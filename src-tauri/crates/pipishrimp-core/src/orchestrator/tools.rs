@@ -352,6 +352,9 @@ impl OrchestratorToolExecutor {
 mod tests {
     use super::*;
 
+    // Compile-time: a default wait longer than the cap would be silently clamped.
+    const _: () = assert!(DEFAULT_WAIT_SECS <= MAX_WAIT_SECS);
+
     fn call(name: &str, args: &str) -> ToolCall {
         ToolCall {
             id: "c1".into(),
@@ -405,7 +408,6 @@ mod tests {
             wait.input_schema["properties"]["timeoutSecs"]["maximum"],
             MAX_WAIT_SECS
         );
-        assert!(DEFAULT_WAIT_SECS <= MAX_WAIT_SECS);
     }
 
     #[test]
