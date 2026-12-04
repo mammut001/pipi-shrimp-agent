@@ -55,7 +55,6 @@ export type TranslationKeys = {
   'nav.chat': string;
   'nav.workflow': string;
   'nav.browser': string;
-  'nav.skill': string;
   'nav.diagnostics': string;
   'cliProvider.title': string;
   'cliProvider.notRead': string;
@@ -340,13 +339,6 @@ export type TranslationKeys = {
   'session.renameSession': string;
 
   // Swarm Memory
-  'swarm.memory.teamMemory': string;
-  'swarm.memory.agentMemory': string;
-  'swarm.memory.initSuccess': string;
-  'swarm.memory.initFailed': string;
-  'swarm.memory.extractionComplete': string;
-  'swarm.memory.extractionFailed': string;
-  'swarm.memory.noMemories': string;
 
   // Workflow
   'workflow.title': string;
@@ -879,80 +871,10 @@ export type TranslationKeys = {
   'browserBridge.browseTaskDescription': string;
 
   // Skill Page
-  'skill.title': string;
-  'skill.marketplace': string;
-  'skill.mySkills': string;
-  'skill.noSkills': string;
-  'skill.install': string;
-  'skill.uninstall': string;
-  'skill.backToChat': string;
-  'skill.addCustomSkill': string;
-  'skill.searchPlaceholder': string;
-  'skill.edit': string;
-  'skill.delete': string;
-  'skill.notFound': string;
-  'skill.tryOtherSearchTerms': string;
-  'skill.editSkill': string;
-  'skill.addCustomSkillModal': string;
-  'skill.name': string;
-  'skill.namePlaceholder': string;
-  'skill.description': string;
-  'skill.descriptionPlaceholder': string;
-  'skill.iconPreview': string;
-  'skill.iconPreviewHint': string;
-  'skill.cancel': string;
-  'skill.saveChanges': string;
-  'skill.addSkill': string;
 
   // Runtime skills page (src/pages/Skill.tsx)
-  'skill.runtime.subtitle': string;
-  'skill.runtime.badge': string;
-  'skill.runtime.filterPlaceholder': string;
-  'skill.runtime.discovering': string;
-  'skill.runtime.noMatch': string;
-  'skill.runtime.loadCustomLabel': string;
-  'skill.runtime.load': string;
-  'skill.runtime.instructionsTitle': string;
-  'skill.runtime.readOnlyPreview': string;
-  'skill.runtime.runThisSkill': string;
-  'skill.runtime.runDescription': string;
-  'skill.runtime.taskPlaceholder': string;
-  'skill.runtime.startingRuntime': string;
-  'skill.runtime.runInDanger': string;
-  'skill.runtime.noEditApiNote': string;
-  'skill.runtime.noSkillSelectedTitle': string;
-  'skill.runtime.noSkillSelectedDescription': string;
-  'skill.runtime.nameValidationError': string;
-  'skill.runtime.notFoundError': string;
-  'skill.runtime.loadFailedError': string;
-  'skill.runtime.defaultDescription': string;
 
   // Skill Documentation Content
-  'skill.pdf.name': string;
-  'skill.pdf.description': string;
-  'skill.pdf.documentation': string;
-  'skill.docx.name': string;
-  'skill.docx.description': string;
-  'skill.docx.documentation': string;
-  'skill.xlsx.name': string;
-  'skill.xlsx.description': string;
-  'skill.xlsx.documentation': string;
-  'skill.resume.name': string;
-  'skill.resume.description': string;
-  'skill.resume.documentation': string;
-  'skill.skillCreator.name': string;
-  'skill.skillCreator.description': string;
-  'skill.skillCreator.documentation': string;
-  'skill.autoresearch.name': string;
-  'skill.autoresearch.description': string;
-  'skill.autoresearch.documentation': string;
-  'skill.autoresearch.openInChat': string;
-  'skill.webResearch.name': string;
-  'skill.webResearch.description': string;
-  'skill.webResearch.documentation': string;
-  'skill.formFill.name': string;
-  'skill.formFill.description': string;
-  'skill.formFill.documentation': string;
 
   // Typst Preview
   'typst.title': string;

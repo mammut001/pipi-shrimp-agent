@@ -61,7 +61,6 @@ const zhCN: TranslationKeys = {
   'nav.chat': '对话',
   'nav.workflow': '工作流',
   'nav.browser': '浏览器',
-  'nav.skill': '技能',
   'nav.diagnostics': '诊断',
   'cliProvider.title': '模型提供商(来自 pipishrimp 命令行)',
   'cliProvider.notRead': '读不到 pipishrimp 的配置。',
@@ -346,13 +345,6 @@ const zhCN: TranslationKeys = {
   'session.renameSession': '重命名对话',
 
   // Swarm Memory
-  'swarm.memory.teamMemory': '团队记忆',
-  'swarm.memory.agentMemory': 'Agent 记忆',
-  'swarm.memory.initSuccess': '记忆已初始化',
-  'swarm.memory.initFailed': '记忆初始化失败',
-  'swarm.memory.extractionComplete': '记忆提取完成',
-  'swarm.memory.extractionFailed': '记忆提取失败',
-  'swarm.memory.noMemories': '尚无保存的记忆',
 
   // Workflow
   'workflow.title': '工作流',
@@ -885,246 +877,15 @@ const zhCN: TranslationKeys = {
   'browserBridge.browseTaskDescription': '浏览网页内容',
 
   // Skill Page
-  'skill.title': '技能',
-  'skill.marketplace': '技能市场',
-  'skill.mySkills': '我的技能',
-  'skill.noSkills': '暂无技能',
-  'skill.install': '安装',
-  'skill.uninstall': '卸载',
-  'skill.backToChat': '返回聊天',
-  'skill.addCustomSkill': '添加自定义 Skill',
-  'skill.searchPlaceholder': '搜索 Skill...',
-  'skill.edit': '编辑',
-  'skill.delete': '删除',
-  'skill.notFound': '未找到',
-  'skill.tryOtherSearchTerms': '尝试其他搜索词',
-  'skill.editSkill': '编辑 Skill',
-  'skill.addCustomSkillModal': '添加自定义 Skill',
-  'skill.name': '名称',
-  'skill.namePlaceholder': '例如：PDF 分析器',
-  'skill.description': '描述',
-  'skill.descriptionPlaceholder': '例如：读取 PDF，提取文本、表格、元数据',
-  'skill.iconPreview': '图标预览',
-  'skill.iconPreviewHint': '鼠标悬停在技能卡片上可以看到编辑按钮',
-  'skill.cancel': '取消',
-  'skill.saveChanges': '保存修改',
-  'skill.addSkill': '添加 Skill',
 
   // Runtime skills page (src/pages/Skill.tsx)
-  'skill.runtime.subtitle': '仅展示成功加载了真实 SKILL.md 的技能。',
-  'skill.runtime.badge': '运行时',
-  'skill.runtime.filterPlaceholder': '筛选已加载的技能…',
-  'skill.runtime.discovering': '正在发现运行时技能…',
-  'skill.runtime.noMatch': '没有技能匹配该筛选条件。',
-  'skill.runtime.loadCustomLabel': '加载已安装/自定义技能',
-  'skill.runtime.load': '加载',
-  'skill.runtime.instructionsTitle': '真实运行时指令',
-  'skill.runtime.readOnlyPreview': '只读预览',
-  'skill.runtime.runThisSkill': '运行此技能',
-  'skill.runtime.runDescription': '任务会附加到真实的 SKILL.md 中，并发送到危险模式对话。风险操作仍需批准；破坏性操作会被模式机制二次确认。',
-  'skill.runtime.taskPlaceholder': '描述这个技能要完成的具体任务…',
-  'skill.runtime.startingRuntime': '正在启动运行时…',
-  'skill.runtime.runInDanger': '以危险模式运行',
-  'skill.runtime.noEditApiNote': '此页面不提供技能的删除/编辑接口。',
-  'skill.runtime.noSkillSelectedTitle': '未选择运行时技能',
-  'skill.runtime.noSkillSelectedDescription': '按名称加载已安装的技能，或检查内置 SKILL.md 目录是否可用。',
-  'skill.runtime.nameValidationError': '技能名称只能包含字母、数字、短横线或下划线。',
-  'skill.runtime.notFoundError': '未在运行时技能目录中找到技能 "{id}"。',
-  'skill.runtime.loadFailedError': '加载 {id} 失败',
-  'skill.runtime.defaultDescription': '从 SKILL.md 加载的运行时技能',
 
   // Skill Documentation Content
-  'skill.pdf.name': 'PDF 分析器',
-  'skill.pdf.description': '读取 PDF，提取文本、表格、元数据',
-  'skill.pdf.documentation': `# PDF 分析器
 
-智能 PDF 文档分析工具，可以：
-- 提取文本内容
-- 识别表格结构
-- 获取文档元数据
-- 处理多页文档
 
-## 快速开始
 
-选择 PDF 文件后，工具会自动分析文档结构并提取相关信息。
 
-## 功能特性
 
-- 支持扫描的 PDF（OCR）
-- 表格识别和提取
-- 元数据读取
-- 批量处理`,
-
-  'skill.docx.name': 'Word 文档',
-  'skill.docx.description': '创建和编辑 Word 文档',
-  'skill.docx.documentation': `# Word 文档处理器
-
-创建和编辑 Microsoft Word 文档（.docx）
-
-## 功能
-
-- 创建新文档
-- 添加段落、标题、列表
-- 插入表格和图片
-- 设置页面样式
-- 导出为 PDF
-
-## 使用示例
-
-工具支持：
-- 文本格式化（加粗、斜体、下划线）
-- 页面设置（页边距、纸张大小）
-- 页码和页眉页脚
-- 目录生成`,
-
-  'skill.xlsx.name': '数据统计',
-  'skill.xlsx.description': '处理 CSV/JSON/Excel，生成报告',
-  'skill.xlsx.documentation': `# 数据统计分析工具
-
-处理电子表格数据，支持 CSV、JSON 和 Excel 格式。
-
-## 功能
-
-- 导入多种数据格式
-- 数据清理和转换
-- 统计分析和汇总
-- 图表生成
-- 报告输出
-
-## 支持的操作
-
-- 数据透视表
-- 公式计算
-- 条件格式化
-- 数据验证
-- 自动排序和筛选`,
-
-  'skill.resume.name': '简历生成器',
-  'skill.resume.description': '基于 Typst 的专业简历生成，一键排版',
-  'skill.resume.documentation': `# 简历生成器
-
-利用先进的 Typst 排版引擎，将你的经历转化为专业级的 PDF 简历。
-
-## 功能特性
-- **自动排版**：只需提供文字，AI 自动处理间距和对齐
-- **Typst 引擎**：原生 Rust 渲染，速度极快且质量极高
-- **现代设计**：内置经典、专业的简历模板`,
-
-  'skill.skillCreator.name': 'Skill 创建器',
-  'skill.skillCreator.description': '创建和优化自定义 skills',
-  'skill.skillCreator.documentation': `# Skill 创建器
-
-开发和优化自定义 skills
-
-## 创建新 Skill
-
-1. 点击"添加自定义 Skill"按钮
-2. 输入 skill 名称和描述
-3. 选择图标
-4. 保存 skill
-
-## 编辑 Skill
-
-- 鼠标悬停在 skill 卡片上
-- 点击编辑按钮修改信息
-- 或点击删除按钮移除 skill
-
-## Skill 最佳实践
-
-- 命名清晰明了
-- 描述详细准确
-- 图标简洁易识别`,
-
-  'skill.autoresearch.name': 'AutoResearch',
-  'skill.autoresearch.description': '自动实验循环 — SSH 远程训练与指标驱动优化',
-  'skill.autoresearch.documentation': `# AutoResearch
-
-自主实验循环，用于 ML 训练迭代与超参数优化。
-
-## 功能
-
-- 通过 SSH 在远程 VPS 上执行训练命令
-- 根据指标变化自动进入下一轮实验
-- 记录实验日志，支持失败回滚（基于 git）
-- 在右侧面板实时查看实验状态与输出
-
-## 使用方式
-
-1. 点击 **在 Chat 中打开** 进入 Chat 视图
-2. 系统会打开 AutoResearch 面板并弹出配置弹窗
-3. 完成 SSH 与实验参数后启动循环
-
-## 架构
-
-- 循环引擎每轮构建系统提示词
-- Agent 使用 ssh_exec / ssh_upload_file 工具执行实验
-- 解析结果并记录；改进的实验提交，失败的回滚`,
-  'skill.autoresearch.openInChat': '在 Chat 中打开',
-  'skill.webResearch.name': '网页研究',
-  'skill.webResearch.description': '使用 PageState 导航、内容提取和带来源摘要来研究实时网站。',
-  'skill.webResearch.documentation': `# 网页研究
-
-使用具备 PageState 感知能力的浏览器工具链，在真实浏览器中研究某个主题。
-
-## 适用场景
-
-- 对比多个公开网站上的信息
-- 从搜索结果追到原始来源
-- 在保留来源 URL 的前提下总结页面内容
-
-## 推荐工具循环
-
-- browser_navigate
-- browser_get_page
-- browser_click / browser_type / browser_press_key
-- browser_wait
-- browser_extract_content 或 browser_get_text
-
-## 示例提示词
-
-- 研究 Tauri 2 当前版本的发布说明，并总结最重要的 3 个变化。
-- 找到 Chromiumoxide 截图能力的官方文档页面，并提取关键 API 细节。
-- 打开一个商品页，识别价格和配送文案，并连同来源 URL 一起汇报。
-
-## 校验流程
-
-1. 打开目标页面或搜索引擎。
-2. 每次发生有意义的 DOM 变化后，重新读取 browser_get_page。
-3. 只提取回答问题所需的页面内容。
-4. 返回简洁结论，并附上页面标题和 URL。
-`,
-  'skill.formFill.name': '表单填写',
-  'skill.formFill.description': '使用 backend_node_id 定位、验证读取和受保护提交流程来填写网页表单。',
-  'skill.formFill.documentation': `# 表单填写
-
-在执行高风险动作前重新检查 PageState，安全地填写结构化网页表单。
-
-## 适用场景
-
-- 结账和注册表单
-- 支持工单或申请表单
-- 输入后页面会变化的多步骤流程
-
-## 推荐工具循环
-
-- browser_get_page
-- browser_type
-- browser_click
-- browser_wait
-- 提交前再次调用 browser_get_page
-
-## 示例提示词
-
-- 打开结账演示页面，用测试卡号填充卡片字段，并在提交前停止。
-- 找到登录表单，输入提供的邮箱，并确认还有哪个字段为空。
-- 尽可能填写所有你能明确识别的必填字段，然后列出具体发生了哪些变化。
-
-## 护栏
-
-- 每次高风险点击前都确认当前页面状态。
-- 除非用户明确要求继续，否则在不可逆提交前停止。
-- 遇到不确定或缺失的字段时直接说明，不要猜测。
-`,
 
   // Typst Preview
   'typst.title': '文档预览',

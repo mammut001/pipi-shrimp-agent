@@ -61,7 +61,6 @@ const enUS: TranslationKeys = {
   'nav.chat': 'Chat',
   'nav.workflow': 'Workflow',
   'nav.browser': 'Browser',
-  'nav.skill': 'Skill',
   'nav.diagnostics': 'Diagnostics',
   'cliProvider.title': 'Provider (from the pipishrimp CLI)',
   'cliProvider.notRead': 'Could not read the pipishrimp config.',
@@ -346,13 +345,6 @@ const enUS: TranslationKeys = {
   'session.renameSession': 'Rename Session',
 
   // Swarm Memory
-  'swarm.memory.teamMemory': 'Team Memory',
-  'swarm.memory.agentMemory': 'Agent Memory',
-  'swarm.memory.initSuccess': 'Memory initialized',
-  'swarm.memory.initFailed': 'Failed to initialize memory',
-  'swarm.memory.extractionComplete': 'Memory extraction complete',
-  'swarm.memory.extractionFailed': 'Memory extraction failed',
-  'swarm.memory.noMemories': 'No memories saved yet',
 
   // Workflow
   'workflow.title': 'Workflow',
@@ -885,246 +877,15 @@ const enUS: TranslationKeys = {
   'browserBridge.browseTaskDescription': 'Browse web content',
 
   // Skill Page
-  'skill.title': 'Skills',
-  'skill.marketplace': 'Marketplace',
-  'skill.mySkills': 'My Skills',
-  'skill.noSkills': 'No skills yet',
-  'skill.install': 'Install',
-  'skill.uninstall': 'Uninstall',
-  'skill.backToChat': 'Back to chat',
-  'skill.addCustomSkill': 'Add custom Skill',
-  'skill.searchPlaceholder': 'Search Skills...',
-  'skill.edit': 'Edit',
-  'skill.delete': 'Delete',
-  'skill.notFound': 'Not found',
-  'skill.tryOtherSearchTerms': 'Try other search terms',
-  'skill.editSkill': 'Edit Skill',
-  'skill.addCustomSkillModal': 'Add custom Skill',
-  'skill.name': 'Name',
-  'skill.namePlaceholder': 'e.g. PDF Analyzer',
-  'skill.description': 'Description',
-  'skill.descriptionPlaceholder': 'e.g. Read PDF, extract text, tables, metadata',
-  'skill.iconPreview': 'Icon preview',
-  'skill.iconPreviewHint': 'Hover over skill card to see edit button',
-  'skill.cancel': 'Cancel',
-  'skill.saveChanges': 'Save changes',
-  'skill.addSkill': 'Add Skill',
 
   // Runtime skills page (src/pages/Skill.tsx)
-  'skill.runtime.subtitle': 'Only skills that successfully load a real SKILL.md are shown.',
-  'skill.runtime.badge': 'Runtime',
-  'skill.runtime.filterPlaceholder': 'Filter loaded skills…',
-  'skill.runtime.discovering': 'Discovering runtime skills…',
-  'skill.runtime.noMatch': 'No loaded skills match this filter.',
-  'skill.runtime.loadCustomLabel': 'Load installed/custom skill',
-  'skill.runtime.load': 'Load',
-  'skill.runtime.instructionsTitle': 'Real runtime instructions',
-  'skill.runtime.readOnlyPreview': 'Read-only preview',
-  'skill.runtime.runThisSkill': 'Run this skill',
-  'skill.runtime.runDescription': 'The task is appended to the real SKILL.md and sent into a Danger-mode chat. Risky actions still keep approvals; destructive actions are double-checked by the mode harness.',
-  'skill.runtime.taskPlaceholder': 'Describe the concrete task for this skill…',
-  'skill.runtime.startingRuntime': 'Starting runtime…',
-  'skill.runtime.runInDanger': 'Run in Danger',
-  'skill.runtime.noEditApiNote': 'No Skill delete/edit API is exposed from this page.',
-  'skill.runtime.noSkillSelectedTitle': 'No runtime skill selected',
-  'skill.runtime.noSkillSelectedDescription': 'Load an installed skill by name, or check that the packaged SKILL.md directories are available.',
-  'skill.runtime.nameValidationError': 'Skill name can only contain letters, numbers, dash, or underscore.',
-  'skill.runtime.notFoundError': 'Skill "{id}" was not found in the runtime skill directories.',
-  'skill.runtime.loadFailedError': 'Failed to load {id}',
-  'skill.runtime.defaultDescription': 'Runtime skill loaded from SKILL.md',
 
   // Skill Documentation Content
-  'skill.pdf.name': 'PDF Analyzer',
-  'skill.pdf.description': 'Read PDF, extract text, tables, metadata',
-  'skill.pdf.documentation': `# PDF Analyzer
 
-Intelligent PDF document analysis tool that can:
-- Extract text content
-- Recognize table structures
-- Get document metadata
-- Process multi-page documents
 
-## Quick Start
 
-After selecting a PDF file, the tool will automatically analyze the document structure and extract relevant information.
 
-## Features
 
-- Support for scanned PDFs (OCR)
-- Table recognition and extraction
-- Metadata reading
-- Batch processing`,
-
-  'skill.resume.name': 'Resume Generator',
-  'skill.resume.description': 'Professional Typst-based resume generation with one-click layout',
-  'skill.resume.documentation': `# Resume Generator
-
-Leverage the powerful Typst typesetting engine to transform your experience into a professional-grade PDF resume.
-
-## Features
-- **Automatic Layout**: Provide text, and the AI handles spacing, alignment, and formatting automatically.
-- **Typst Engine**: Native Rust-based rendering for extreme speed and high fidelity.
-- **Modern Design**: Built-in classic and professional resume templates.`,
-
-  'skill.docx.name': 'Word Document',
-  'skill.docx.description': 'Create and edit Word documents',
-  'skill.docx.documentation': `# Word Document Processor
-
-Create and edit Microsoft Word documents (.docx)
-
-## Features
-
-- Create new documents
-- Add paragraphs, headings, lists
-- Insert tables and images
-- Set page styles
-- Export to PDF
-
-## Usage Examples
-
-The tool supports:
-- Text formatting (bold, italic, underline)
-- Page setup (margins, paper size)
-- Page numbers and headers/footers
-- Table of contents generation`,
-
-  'skill.xlsx.name': 'Data Statistics',
-  'skill.xlsx.description': 'Process CSV/JSON/Excel, generate reports',
-  'skill.xlsx.documentation': `# Data Statistics Analysis Tool
-
-Process spreadsheet data, supports CSV, JSON and Excel formats.
-
-## Features
-
-- Import multiple data formats
-- Data cleaning and transformation
-- Statistical analysis and summary
-- Chart generation
-- Report output
-
-## Supported Operations
-
-- Pivot tables
-- Formula calculations
-- Conditional formatting
-- Data validation
-- Auto sort and filter`,
-
-  'skill.skillCreator.name': 'Skill Creator',
-  'skill.skillCreator.description': 'Create and optimize custom skills',
-  'skill.skillCreator.documentation': `# Skill Creator
-
-Develop and optimize custom skills
-
-## Create New Skill
-
-1. Click "Add Custom Skill" button
-2. Enter skill name and description
-3. Select icon
-4. Save skill
-
-## Edit Skill
-
-- Hover over skill card
-- Click edit button to modify information
-- Or click delete button to remove skill
-
-## Skill Best Practices
-
-- Clear and explicit naming
-- Detailed and accurate description
-- Simple and recognizable icons`,
-
-  'skill.autoresearch.name': 'AutoResearch',
-  'skill.autoresearch.description': 'Autonomous experiment loop with SSH remote training & metric-driven optimization',
-  'skill.autoresearch.documentation': `# AutoResearch
-
-Autonomous experiment loop for iterative ML training and hyperparameter optimization.
-
-## Capabilities
-
-- Run training commands on a remote VPS via SSH
-- Automatically iterate based on metric improvements
-- Log experiments and support failure rollback (git-based)
-- Real-time status and live output in the right panel
-
-## How to Use
-
-1. Click **Open in Chat** to enter the Chat view
-2. The AutoResearch panel opens and a Setup modal appears
-3. Configure SSH connection and experiment parameters, then start the loop
-
-## Architecture
-
-- The loop engine builds a system prompt each iteration
-- The agent uses ssh_exec / ssh_upload_file tools to run experiments
-- Results are parsed and logged; improved experiments are committed, failures are rolled back`,
-  'skill.autoresearch.openInChat': 'Open in Chat',
-  'skill.webResearch.name': 'Web Research',
-  'skill.webResearch.description': 'Research live websites with PageState navigation, extraction, and source-backed summaries.',
-  'skill.webResearch.documentation': `# Web Research
-
-Research a topic in a live browser using the PageState-aware browser toolchain.
-
-## Best For
-
-- Comparing information across public websites
-- Following search results to the primary source
-- Summarizing page content with the source URL preserved
-
-## Preferred Tool Loop
-
-- browser_navigate
-- browser_get_page
-- browser_click / browser_type / browser_press_key
-- browser_wait
-- browser_extract_content or browser_get_text
-
-## Demo Prompts
-
-- Research the current release notes for Tauri 2 and summarize the top 3 changes.
-- Find the official documentation page for Chromiumoxide screenshot capture and extract the key API details.
-- Open a product page, identify the price and delivery text, and report both with the source URL.
-
-## Validation Flow
-
-1. Open the target page or a search engine.
-2. Re-read browser_get_page after each meaningful DOM change.
-3. Extract only the page needed to answer the question.
-4. Return a concise answer plus the title and URL.
-`,
-  'skill.formFill.name': 'Form Fill',
-  'skill.formFill.description': 'Fill web forms with backend_node_id targeting, verification reads, and guarded submission.',
-  'skill.formFill.documentation': `# Form Fill
-
-Fill structured browser forms while re-checking PageState before risky actions.
-
-## Best For
-
-- Checkout and signup forms
-- Support or application forms
-- Multi-step flows that change after typing
-
-## Preferred Tool Loop
-
-- browser_get_page
-- browser_type
-- browser_click
-- browser_wait
-- browser_get_page again before submit
-
-## Demo Prompts
-
-- Open the checkout demo, fill the card field with a test number, and stop before submission.
-- Find the login form, type the provided email, and confirm which field is still empty.
-- Fill every required field you can confidently identify, then list exactly what changed.
-
-## Guardrails
-
-- Confirm the current page state before each risky click.
-- Stop before irreversible submission unless the user explicitly asks to continue.
-- Report uncertain or missing fields instead of guessing.
-`,
 
   // Typst Preview
   'typst.title': 'Document Preview',
