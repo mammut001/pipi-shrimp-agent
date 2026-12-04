@@ -206,7 +206,7 @@ pub fn parse_metric(text: &str, prefix: &str) -> Option<f64> {
             let word_start = line[..at]
                 .chars()
                 .next_back()
-                .map_or(true, |c| !c.is_alphanumeric() && c != '_');
+                .is_none_or(|c| !c.is_alphanumeric() && c != '_');
             if !word_start {
                 continue;
             }

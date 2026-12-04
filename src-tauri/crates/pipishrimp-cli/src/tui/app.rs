@@ -317,7 +317,9 @@ async fn run(
     // A research run started with /research run must not outlive the chat: SIGINT makes it
     // kill its agent and eval process groups and clean up its worktree, then exit.
     #[cfg(unix)]
-    if let Some(pid) = *svc.research.lock().unwrap() {
+    let running_research = *svc.research.lock().unwrap();
+    #[cfg(unix)]
+    if let Some(pid) = running_research {
         unsafe { libc::kill(pid as i32, libc::SIGINT) };
         for _ in 0..30 {
             if unsafe { libc::kill(pid as i32, 0) } != 0 {
