@@ -347,3 +347,103 @@ impl OrchestratorToolExecutor {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(name: &str, args: &str) -> ToolCall {
+        ToolCall {
+            id: "c1".into(),
+            name: name.into(),
+            arguments: args.into(),
+        }
+    }
+
+    #[test]
+    fn exactly_the_four_orchestrator_tools_are_recognised() {
+        for t in [TOOL_SPAWN, TOOL_WAIT, TOOL_STATUS, TOOL_CANCEL] {
+            assert!(is_orchestrator_tool(t), "{t}");
+        }
+        for t in ["execute_command", "read_file", "spawn", ""] {
+            assert!(!is_orchestrator_tool(t), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn specs_cover_every_tool_and_stay_read_only_low_risk() {
+        // The permission gate relies on this: the orchestrator tools touch nothing themselves,
+        // the workers' own calls are what get gated.
+        let specs = orchestrator_specs();
+        let mut names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+        names.sort();
+        let mut want = vec![TOOL_SPAWN, TOOL_WAIT, TOOL_STATUS, TOOL_CANCEL];
+        want.sort();
+        assert_eq!(names, want);
+        for s in &specs {
+            assert!(s.read_only && s.risk == RiskLevel::Low, "{}", s.name);
+            assert_eq!(s.input_schema["type"], "object", "{}", s.name);
+        }
+    }
+
+    #[test]
+    fn spawn_requires_role_and_task_and_limits_roles() {
+        let spawn = orchestrator_specs()
+            .into_iter()
+            .find(|s| s.name == TOOL_SPAWN)
+            .unwrap();
+        assert_eq!(spawn.input_schema["required"], json!(["role", "task"]));
+        assert_eq!(
+            spawn.input_schema["properties"]["role"]["enum"],
+            json!(["explore", "code", "review", "general"])
+        );
+        let wait = orchestrator_specs()
+            .into_iter()
+            .find(|s| s.name == TOOL_WAIT)
+            .unwrap();
+        assert_eq!(
+            wait.input_schema["properties"]["timeoutSecs"]["maximum"],
+            MAX_WAIT_SECS
+        );
+        assert!(DEFAULT_WAIT_SECS <= MAX_WAIT_SECS);
+    }
+
+    #[test]
+    fn parse_args_accepts_objects_and_empty_and_rejects_the_rest() {
+        assert_eq!(parse_args(&call("t", "")).unwrap(), json!({}));
+        assert_eq!(parse_args(&call("t", "  \n")).unwrap(), json!({}));
+        assert_eq!(
+            parse_args(&call("t", r#"{"a":1}"#)).unwrap(),
+            json!({"a": 1})
+        );
+        let e = parse_args(&call("spawn_agent", "[1,2]")).unwrap_err();
+        assert_eq!(e, "Arguments for tool 'spawn_agent' must be a JSON object");
+        let e = parse_args(&call("spawn_agent", "{oops")).unwrap_err();
+        assert!(
+            e.starts_with("Invalid JSON arguments for tool 'spawn_agent'"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn str_list_is_strict_about_element_types() {
+        assert_eq!(str_list(None).unwrap(), Vec::<String>::new());
+        assert_eq!(str_list(Some(&Value::Null)).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            str_list(Some(&json!(["a.rs", "b.rs"]))).unwrap(),
+            ["a.rs", "b.rs"]
+        );
+        for bad in [
+            json!("a.rs"),
+            json!([1]),
+            json!(["a", null]),
+            json!({"a": 1}),
+        ] {
+            assert_eq!(
+                str_list(Some(&bad)).unwrap_err(),
+                "expected an array of strings",
+                "{bad}"
+            );
+        }
+    }
+}
