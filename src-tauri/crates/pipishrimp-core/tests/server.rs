@@ -800,3 +800,45 @@ async fn session_compact_over_the_wire() {
         .await;
     assert_eq!(missing["error"]["code"], -32602);
 }
+
+#[tokio::test]
+async fn session_rename_and_delete_over_the_wire() {
+    let (mut c, _llm, _) = Client::start(vec![MockStep::text("hi")], tools(), Arc::new(PolicyGate));
+    c.init().await;
+    let sid = c.call("session.create", json!({})).await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(
+        c.call(
+            "session.rename",
+            json!({"sessionId": sid, "title": "  Renamed  "})
+        )
+        .await,
+        json!({})
+    );
+    let listed = c.call("session.list", json!({})).await;
+    assert_eq!(listed["sessions"][0]["title"], "Renamed");
+    let empty = c
+        .call_full("session.rename", json!({"sessionId": sid, "title": " "}))
+        .await;
+    assert_eq!(empty["error"]["code"], -32602);
+    let missing = c
+        .call_full("session.rename", json!({"sessionId": "nope", "title": "x"}))
+        .await;
+    assert_eq!(missing["error"]["code"], -32602);
+
+    assert_eq!(
+        c.call("session.delete", json!({"sessionId": sid})).await,
+        json!({"deleted": true})
+    );
+    assert!(c.call("session.list", json!({})).await["sessions"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let again = c
+        .call_full("session.delete", json!({"sessionId": sid}))
+        .await;
+    assert_eq!(again["error"]["code"], -32602);
+}
