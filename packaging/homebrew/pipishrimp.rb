@@ -32,6 +32,14 @@ class Pipishrimp < Formula
     bin.install "pipishrimp"
   end
 
+  def caveats
+    <<~EOS
+      Reading PDFs (the agent's pdf_read tool, used by /research) needs poppler:
+        brew install poppler
+      The first run asks for a provider and API key; the key is stored in your OS keychain.
+    EOS
+  end
+
   test do
     assert_match version.to_s, shell_output("#{bin}/pipishrimp --version")
   end
