@@ -869,8 +869,17 @@ async fn cancelling_a_running_orchestrator_turn_cancels_its_workers() {
     })
     .await;
     assert!(evs.iter().any(|e| matches!(&e.event, Event::StatusUpdate { message } if message == pipishrimp_core::runtime::TURN_CANCELLED_MESSAGE)));
-    let done = finished(&mut rx, &r.session, 1).await;
-    assert_eq!(done[0].1, AgentStatus::Cancelled);
+    // The worker's `agent_finished` may arrive before or after `turn_complete`: look at what the
+    // wait above already consumed before waiting for more (it used to hang when it came first).
+    let status = evs.iter().find_map(|e| match &e.event {
+        Event::AgentFinished { status, .. } => Some(*status),
+        _ => None,
+    });
+    let status = match status {
+        Some(s) => s,
+        None => finished(&mut rx, &r.session, 1).await[0].1,
+    };
+    assert_eq!(status, AgentStatus::Cancelled);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

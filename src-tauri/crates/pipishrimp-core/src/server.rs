@@ -626,11 +626,26 @@ async fn dispatch(
             }
             let (meta, count, last_seq) = runtime.resume_session(&r.session_id).await?;
             let meta = summary(runtime, meta);
+            let recent = runtime
+                .recent_messages(&r.session_id, 6, 800)
+                .await?
+                .into_iter()
+                .map(|(role, text)| pipishrimp_protocol::RecentMessage {
+                    role: if role == crate::traits::Role::User {
+                        "user"
+                    } else {
+                        "assistant"
+                    }
+                    .into(),
+                    text,
+                })
+                .collect();
             to_json(SessionResumeResult {
                 session_id: meta.session_id.clone(),
                 session: meta,
                 message_count: count as u64,
                 last_seq,
+                recent,
             })
         }
         method::SESSION_LIST => {

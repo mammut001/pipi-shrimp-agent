@@ -41,7 +41,9 @@ pub struct PendingPermission {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
+    /// `/sessions` = this folder's, `/sessions all` = every folder.
     Sessions,
+    SessionsAll,
     Resume(String),
     New,
     Provider,
@@ -155,6 +157,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
     let word = it.next()?;
     let name = super::commands::canonical_builtin(word).unwrap_or("");
     Some(match (name, it.next()) {
+        ("sessions", Some("all")) => Command::SessionsAll,
         ("sessions", _) => Command::Sessions,
         ("resume", Some(id)) => Command::Resume(id.to_string()),
         ("new", _) => Command::New,
@@ -839,6 +842,7 @@ mod tests {
     #[test]
     fn commands() {
         assert_eq!(parse_command("/sessions"), Some(Command::Sessions));
+        assert_eq!(parse_command("/sessions all"), Some(Command::SessionsAll));
         assert_eq!(
             parse_command("/resume abc"),
             Some(Command::Resume("abc".into()))

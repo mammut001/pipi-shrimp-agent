@@ -96,11 +96,24 @@ fn to_meta(s: DbSession) -> SessionMeta {
     }
 }
 
+const DEFAULT_TITLE: &str = "CLI session";
+
+/// First non-empty line of `text`, whitespace collapsed, at most 60 characters.
+pub(crate) fn auto_title(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut t: String = line.chars().take(60).collect();
+    if line.chars().count() > 60 {
+        t.push('…');
+    }
+    Some(t)
+}
+
 fn to_db_session(m: SessionMeta) -> DbSession {
     DbSession {
         id: m.id,
         title: encode_title(
-            &m.title.unwrap_or_else(|| "CLI session".to_string()),
+            &m.title.unwrap_or_else(|| DEFAULT_TITLE.to_string()),
             m.parent_session_id.as_deref(),
         ),
         created_at: m.created_at,
@@ -242,6 +255,16 @@ impl SessionStore for SqliteSessionStore {
                 .find(|s| s.id == id)
             {
                 s.updated_at = now_ms();
+                // Name a still-default session after its first user message.
+                if s.title == DEFAULT_TITLE {
+                    if let Some(t) = rows
+                        .iter()
+                        .find(|r| r.role == "user" && !r.content.starts_with(TOOL_RESULT_PREFIX))
+                        .and_then(|r| auto_title(&r.content))
+                    {
+                        s.title = t;
+                    }
+                }
                 database::save_session(&s).map_err(|e| anyhow!("save_session: {e}"))?;
             }
             Ok(())
@@ -264,6 +287,21 @@ impl SessionStore for SqliteSessionStore {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auto_title_uses_the_first_line_trimmed_and_capped() {
+        use super::auto_title;
+        assert_eq!(
+            auto_title("  fix   the\tbug  \nmore detail").as_deref(),
+            Some("fix the bug")
+        );
+        assert_eq!(auto_title("\n\n  \nhello").as_deref(), Some("hello"));
+        assert_eq!(auto_title("   \n "), None);
+        let long = "x".repeat(80);
+        let t = auto_title(&long).unwrap();
+        assert_eq!(t.chars().count(), 61);
+        assert!(t.ends_with('…'));
+    }
+
     use super::*;
     use std::sync::OnceLock;
 

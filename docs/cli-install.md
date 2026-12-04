@@ -68,3 +68,11 @@ field) can still restrict a run:
 | `allow-read-only` | Only read-only tools run; writes and commands are refused. |
 | `deny` | Every tool call is refused; the model can only answer in text. |
 | `ask` | Opt-in: risky tools prompt for approval (TUI/desktop only). |
+
+## Sessions
+
+Every chat is saved (the same database the desktop app uses). `pipishrimp -c` (`--continue`) picks up the
+most recent session of the folder you start it in and shows where the conversation stopped. In the chat:
+`/sessions` lists this folder's sessions (newest first, with their age), `/sessions all` lists every folder,
+`/resume <id>` switches to one (Tab completes ids), `/new` starts a fresh one. A new session is named after
+its first message.

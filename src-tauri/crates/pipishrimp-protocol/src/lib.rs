@@ -840,7 +840,16 @@ pub struct SessionCreateResult {
     pub session: SessionSummary,
 }
 
-/// Result of `session.resume`: `{sessionId, session, messageCount, lastSeq}`.
+/// One of the last few user/assistant messages of a resumed session, so a client can show
+/// where the conversation stopped. Text is truncated.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RecentMessage {
+    /// `"user"` or `"assistant"`.
+    pub role: String,
+    pub text: String,
+}
+
+/// Result of `session.resume`: `{sessionId, session, messageCount, lastSeq, recent?}`.
 /// `lastSeq` is the last event seq of this process (0 if none yet).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -849,6 +858,9 @@ pub struct SessionResumeResult {
     pub session: SessionSummary,
     pub message_count: u64,
     pub last_seq: u64,
+    /// The last few user/assistant messages, oldest first (absent when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<RecentMessage>,
 }
 
 /// Result of `session.list`: `{sessions: [SessionSummary]}`.

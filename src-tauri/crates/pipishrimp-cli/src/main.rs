@@ -57,6 +57,9 @@ struct Cli {
     /// Never use the network for plugins: registry index from the cache only (also PIPISHRIMP_OFFLINE=1)
     #[arg(long, global = true)]
     offline: bool,
+    /// Continue this folder's most recent chat session instead of starting a new one
+    #[arg(short = 'c', long = "continue")]
+    continue_session: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -341,6 +344,9 @@ async fn real_main(cli: Cli) -> i32 {
     pipishrimp_cli::session::set_context_files_disabled(cli.no_context_files);
     match cli.command {
         None => {
+            if cli.continue_session {
+                tui::app::request_continue();
+            }
             let store: Arc<dyn secrets::SecretStore> = Arc::from(secrets::default_store());
             report(async {
                 let launcher = default_launcher()?;

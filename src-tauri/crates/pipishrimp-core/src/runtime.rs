@@ -548,6 +548,33 @@ impl SessionRuntime {
         Ok((meta, count, last_seq))
     }
 
+    /// The last `n` user/assistant messages with text, oldest first, each cut to `max_chars`.
+    pub async fn recent_messages(
+        &self,
+        id: &str,
+        n: usize,
+        max_chars: usize,
+    ) -> Result<Vec<(Role, String)>, RuntimeError> {
+        let all = compaction::visible_messages(self.inner.deps.store.load_messages(id).await?);
+        let mut out: Vec<(Role, String)> = all
+            .into_iter()
+            .rev()
+            .filter(|m| {
+                matches!(m.role, Role::User | Role::Assistant) && !m.content.trim().is_empty()
+            })
+            .take(n)
+            .map(|m| {
+                let mut text: String = m.content.trim().chars().take(max_chars).collect();
+                if m.content.trim().chars().count() > max_chars {
+                    text.push('…');
+                }
+                (m.role, text)
+            })
+            .collect();
+        out.reverse();
+        Ok(out)
+    }
+
     pub async fn list_sessions(&self) -> Result<Vec<SessionMeta>, RuntimeError> {
         Ok(self.inner.deps.store.list_sessions().await?)
     }

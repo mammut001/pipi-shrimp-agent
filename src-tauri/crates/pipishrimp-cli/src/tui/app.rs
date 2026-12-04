@@ -53,6 +53,13 @@ impl PluginInstaller for NoInstaller {
     }
 }
 
+/// Set by `pipishrimp -c` (via `request_continue`); consumed by the first connect.
+static CONTINUE_LATEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn request_continue() {
+    CONTINUE_LATEST.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 enum Internal {
     Validation(Result<(), String>),
     Models(Result<Vec<String>, String>),
@@ -345,7 +352,12 @@ async fn connect(
             .map(|r| r.provider.models.iter().map(|m| m.to_string()).collect())
             .unwrap_or_default();
         chat.reset_session(sid);
+        // `pipishrimp -c`: continue this folder's latest session (first connect only).
+        if CONTINUE_LATEST.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            continue_latest(c, chat).await;
+        }
         // A saved `[orchestrator] enabled = true` applies to every new session.
+
         if chat.agents.enabled() {
             match c.config_set_orchestrator(&chat.agents.cfg).await {
                 Ok(()) => {}
@@ -430,6 +442,91 @@ async fn send_user_turn(
     if let Err(e) = c.turn_send(params).await {
         chat.busy = false;
         chat.blocks.push(super::state::Block::Error(e.to_string()));
+    }
+}
+
+/// Same folder as the process working directory (symlinks resolved on both sides).
+fn in_this_folder(s: &crate::client::SessionSummary) -> bool {
+    let (Some(folder), Ok(cwd)) = (s.project_folder.as_deref(), std::env::current_dir()) else {
+        return false;
+    };
+    let norm = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    norm(std::path::Path::new(folder)) == norm(&cwd)
+}
+
+fn age(updated_ms: i64, now_ms: i64) -> String {
+    let s = ((now_ms - updated_ms) / 1000).max(0);
+    match s {
+        0..=89 => "just now".into(),
+        90..=5399 => format!("{} min ago", s / 60),
+        5400..=129_599 => format!("{} h ago", s / 3600),
+        _ => format!("{} d ago", s / 86_400),
+    }
+}
+
+/// Newest first; this folder's sessions unless `all`. `id  title  (age)`.
+pub(crate) fn session_lines(
+    list: &[crate::client::SessionSummary],
+    all: bool,
+    max: usize,
+) -> Vec<String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let mut v: Vec<&crate::client::SessionSummary> =
+        list.iter().filter(|s| all || in_this_folder(s)).collect();
+    v.sort_by_key(|s| std::cmp::Reverse(s.updated_at.unwrap_or(0)));
+    v.iter()
+        .take(max)
+        .map(|s| {
+            let title = s
+                .title
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| "(untitled)".into());
+            let when = s
+                .updated_at
+                .map(|u| format!("  ({})", age(u, now)))
+                .unwrap_or_default();
+            format!("{}  {title}{when}", s.session_id)
+        })
+        .collect()
+}
+
+/// Switch to a resumed session and show where the conversation stopped.
+fn apply_resume(chat: &mut ChatState, r: crate::client::ResumeInfo) {
+    chat.reset_session(r.session_id.clone());
+    chat.notice(format!(
+        "resumed {} ({} messages)",
+        r.session_id, r.message_count
+    ));
+    for m in r.recent {
+        chat.blocks.push(if m.role == "user" {
+            super::state::Block::User(m.text)
+        } else {
+            super::state::Block::Assistant(m.text)
+        });
+    }
+}
+
+/// `pipishrimp -c`: pick up this folder's most recent session instead of a fresh one.
+async fn continue_latest(c: &Client, chat: &mut ChatState) {
+    let list = match c.session_list().await {
+        Ok(l) => l,
+        Err(e) => return chat.notice(format!("could not list sessions: {e}")),
+    };
+    let current = chat.session_id.clone();
+    let latest = list
+        .iter()
+        .filter(|s| in_this_folder(s) && Some(&s.session_id) != current.as_ref())
+        .max_by_key(|s| s.updated_at.unwrap_or(0));
+    match latest {
+        None => chat.notice("no earlier session for this folder; starting a new one"),
+        Some(s) => match c.session_resume(&s.session_id).await {
+            Ok(r) => apply_resume(chat, r),
+            Err(e) => chat.notice(format!("could not resume {}: {e}", s.session_id)),
+        },
     }
 }
 
@@ -662,14 +759,19 @@ async fn handle_action(
                     return false;
                 };
                 match other {
-                    Command::Sessions => match c.session_list().await {
+                    Command::Sessions | Command::SessionsAll => match c.session_list().await {
                         Ok(list) if list.is_empty() => chat.notice("no sessions"),
                         Ok(list) => {
                             chat.set_sessions(
                                 list.iter().map(|s| (s.session_id.clone(), s.title.clone().unwrap_or_default())).collect(),
                             );
-                            for s in list {
-                                chat.notice(format!("{}  {}", s.session_id, s.title.unwrap_or_default()));
+                            let all = matches!(other, Command::SessionsAll);
+                            let shown = session_lines(&list, all, 15);
+                            if shown.is_empty() {
+                                chat.notice("no sessions for this folder (/sessions all lists every folder)");
+                            }
+                            for line in shown {
+                                chat.notice(line);
                             }
                         }
                         Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
@@ -691,10 +793,7 @@ async fn handle_action(
                         }
                     },
                     Command::Resume(id) => match c.session_resume(&id).await {
-                        Ok(r) => {
-                            chat.reset_session(r.session_id.clone());
-                            chat.notice(format!("resumed {}", r.session_id));
-                        }
+                        Ok(r) => apply_resume(chat, r),
                         Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
                     },
                     Command::New => {
@@ -814,4 +913,53 @@ async fn orchestrate(
             if saved { "" } else { " (this session only)" }
         )
     });
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use crate::client::SessionSummary;
+
+    fn s(id: &str, title: Option<&str>, updated: i64, folder: Option<&str>) -> SessionSummary {
+        SessionSummary {
+            session_id: id.into(),
+            title: title.map(Into::into),
+            updated_at: Some(updated),
+            project_folder: folder.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn ages_read_naturally() {
+        assert_eq!(age(1000, 1000), "just now");
+        assert_eq!(age(0, 5 * 60 * 1000), "5 min ago");
+        assert_eq!(age(0, 3 * 3600 * 1000), "3 h ago");
+        assert_eq!(age(0, 3 * 86_400 * 1000), "3 d ago");
+        assert_eq!(age(5000, 1000), "just now", "future timestamps clamp");
+    }
+
+    #[test]
+    fn sessions_are_filtered_to_this_folder_newest_first() {
+        let here = std::env::current_dir().unwrap();
+        let here = here.to_string_lossy().to_string();
+        let list = vec![
+            s("a", Some("old"), 1_000, Some(&here)),
+            s(
+                "b",
+                Some("other folder"),
+                9_000,
+                Some("/definitely/not/here"),
+            ),
+            s("c", None, 5_000, Some(&here)),
+            s("d", Some("no folder"), 7_000, None),
+        ];
+        let mine = session_lines(&list, false, 15);
+        assert_eq!(mine.len(), 2);
+        assert!(mine[0].starts_with("c  (untitled)"), "{mine:?}");
+        assert!(mine[1].starts_with("a  old"), "{mine:?}");
+        let all = session_lines(&list, true, 15);
+        assert_eq!(all.len(), 4);
+        assert!(all[0].starts_with("b  other folder"), "{all:?}");
+        assert_eq!(session_lines(&list, true, 2).len(), 2, "capped");
+    }
 }

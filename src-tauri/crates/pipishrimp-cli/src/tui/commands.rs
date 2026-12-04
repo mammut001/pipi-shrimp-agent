@@ -87,10 +87,10 @@ const BUILTIN_DEFS: &[Def] = &[
     Def {
         name: "sessions",
         aliases: &[],
-        hint: None,
+        hint: Some("[all]"),
         required: false,
-        desc: "list saved sessions",
-        arg: ArgDef::None,
+        desc: "list this folder's saved sessions (all = every folder)",
+        arg: ArgDef::Fixed(&[("all", "sessions of every folder")]),
     },
     Def {
         name: "resume",

@@ -143,6 +143,20 @@ pub struct SessionSummary {
     pub title: Option<String>,
     #[serde(default)]
     pub updated_at: Option<i64>,
+    #[serde(default)]
+    pub project_folder: Option<String>,
+}
+
+/// What `session.resume` tells a client (tolerant: older cores send only the id).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeInfo {
+    pub session_id: String,
+    #[serde(default)]
+    pub message_count: u64,
+    /// The last few user/assistant messages, oldest first.
+    #[serde(default)]
+    pub recent: Vec<pipishrimp_protocol::RecentMessage>,
 }
 
 struct Inner {
@@ -233,7 +247,7 @@ impl Client {
             .await
     }
 
-    pub async fn session_resume(&self, session_id: &str) -> Result<SessionRef, ClientError> {
+    pub async fn session_resume(&self, session_id: &str) -> Result<ResumeInfo, ClientError> {
         self.call_typed(method::SESSION_RESUME, json!({"sessionId": session_id}))
             .await
     }

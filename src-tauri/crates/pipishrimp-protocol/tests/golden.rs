@@ -312,8 +312,23 @@ fn sessions() {
             session: summary(),
             message_count: 4,
             last_seq: 9,
+            recent: vec![],
         },
         json!({"sessionId":"s1","session":summary_json(),"messageCount":4,"lastSeq":9}),
+    );
+    pin(
+        SessionResumeResult {
+            session_id: "s1".into(),
+            session: summary(),
+            message_count: 2,
+            last_seq: 0,
+            recent: vec![
+                RecentMessage { role: "user".into(), text: "hi".into() },
+                RecentMessage { role: "assistant".into(), text: "hello".into() },
+            ],
+        },
+        json!({"sessionId":"s1","session":summary_json(),"messageCount":2,"lastSeq":0,
+               "recent":[{"role":"user","text":"hi"},{"role":"assistant","text":"hello"}]}),
     );
     pin(
         SessionListResult {
