@@ -66,6 +66,14 @@ pub fn resolve_keeper_binary() -> Result<PathBuf, String> {
             return Ok(p);
         }
     }
+    // A development build must not fall back to an unsigned `target/debug` binary: macOS would ask
+    // for keychain access again after every rebuild, at app start. Release bundles ship a signed sidecar.
+    if cfg!(debug_assertions) {
+        return Err(
+            "no installed pipishrimp found (run tools/dev-install-cli.sh, or set PIPISHRIMP_BIN)"
+                .to_string(),
+        );
+    }
     resolve_binary()
 }
 

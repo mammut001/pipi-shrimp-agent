@@ -61,6 +61,7 @@ pub async fn cli_provider_config() -> Result<Value, String> {
     // An older installed CLI without `config export`: ask the bundled one instead.
     let out = if !out.status.success()
         && String::from_utf8_lossy(&out.stderr).contains("unrecognized subcommand")
+        && !cfg!(debug_assertions)
     {
         match crate::core_bridge::process::resolve_binary() {
             Ok(bundled) => {
