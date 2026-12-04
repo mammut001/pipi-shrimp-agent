@@ -479,10 +479,12 @@ pub(crate) fn stale_empty_sessions(
     list: &[crate::client::SessionSummary],
     now_ms: i64,
     current: Option<&str>,
+    in_scope: impl Fn(&crate::client::SessionSummary) -> bool,
 ) -> Vec<String> {
     const MIN_AGE_MS: i64 = 60 * 60 * 1000;
     list.iter()
         .filter(|s| Some(s.session_id.as_str()) != current)
+        .filter(|s| in_scope(s))
         .filter(|s| s.title.as_deref() == Some("CLI session"))
         .filter(|s| match (s.created_at, s.updated_at) {
             (Some(c), Some(u)) => c == u && now_ms - c > MIN_AGE_MS,
@@ -501,7 +503,8 @@ async fn sweep_empty_sessions(c: &Client, current: Option<&str>) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    for id in stale_empty_sessions(&list, now, current) {
+    // Only this folder's: another folder's chat (or the desktop app) may still be about to use theirs.
+    for id in stale_empty_sessions(&list, now, current, in_this_folder) {
         let _ =
             tokio::time::timeout(std::time::Duration::from_secs(2), c.session_delete(&id)).await;
     }
@@ -1122,13 +1125,16 @@ mod sweep_tests {
             s("named", "My project", HOUR, HOUR),
             s("current", "CLI session", HOUR, HOUR),
         ];
+        let all = |_: &SessionSummary| true;
         assert_eq!(
-            stale_empty_sessions(&list, now, Some("current")),
+            stale_empty_sessions(&list, now, Some("current"), all),
             vec!["old-empty"]
         );
+        // sessions outside the scope (another folder) are left alone
+        assert!(stale_empty_sessions(&list, now, Some("current"), |_| false).is_empty());
         // unknown timestamps are never swept
         let mut unknown = s("x", "CLI session", 0, 0);
         unknown.created_at = None;
-        assert!(stale_empty_sessions(&[unknown], now, None).is_empty());
+        assert!(stale_empty_sessions(&[unknown], now, None, all).is_empty());
     }
 }

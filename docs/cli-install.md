@@ -81,3 +81,6 @@ most recent session of the folder you start it in and shows where the conversati
 its first message; `/rename <title>` changes the name. `/delete <id>` removes a saved session and its messages
 for good: it describes what it will delete and only does so when you repeat the same command (the current
 session and running ones cannot be deleted).
+Opening and closing the chat leaves nothing behind: the session a chat created on its own is deleted again when
+nothing was sent, and the next chat in the same folder removes untouched `CLI session` leftovers of killed chats
+(older than an hour).
