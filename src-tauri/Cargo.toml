@@ -13,7 +13,6 @@ tauri-build = { version = "2", features = [] }
 pipishrimp-engine = { path = "crates/pipishrimp-engine" }
 tauri = { version = "2", features = ["devtools", "unstable"] }
 tauri-plugin-dialog = "2"
-tauri-plugin-shell = "2"
 tauri-plugin-notification = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
