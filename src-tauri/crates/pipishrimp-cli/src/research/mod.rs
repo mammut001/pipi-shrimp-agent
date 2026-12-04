@@ -232,12 +232,17 @@ struct TmpDir(PathBuf);
 
 impl TmpDir {
     fn new() -> Result<Self> {
+        // pid + clock + a counter: unique even for two calls in the same microsecond.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let p =
-            std::env::temp_dir().join(format!("pipishrimp-agent-{}-{nanos}", std::process::id()));
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+        let p = std::env::temp_dir().join(format!(
+            "pipishrimp-agent-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&p)?;
         Ok(Self(p))
     }
