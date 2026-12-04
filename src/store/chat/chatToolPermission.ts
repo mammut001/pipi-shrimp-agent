@@ -2,7 +2,6 @@ import type { ToolRequest } from '../../services/StreamingToolExecutor';
 import { canAutoApproveTool, type ToolPolicyPreviewResult, type PermissionMode } from '../../services/tools/toolExecutionPolicy';
 import { coerceRenderableText } from '@/utils/coerceRenderableText';
 import type { ToolBatchExecutionDeps } from './chatToolExecution';
-import { resolveParentAgentContext } from './chatToolAgentExec';
 
 export function buildPermissionContext(
   toolName: string,

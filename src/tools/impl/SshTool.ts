@@ -5,8 +5,6 @@ import {
   buildRemoteBashCommand,
   buildUploadCommand,
   ensureSshpassAvailable,
-  type ExecMode,
-  type SshAuthMode,
   shellEscapePath,
 } from '../../utils/remoteExec';
 import { useSettingsStore } from '@/store/settingsStore';
@@ -62,11 +60,6 @@ function toCfg(input: any): SshConfig {
     password: input.password ?? '',
     remoteWorkDir: input.remoteWorkDir ?? '',
   };
-}
-
-function labelForCommand(command: string): string {
-  const compact = command.replace(/\s+/g, ' ').trim();
-  return compact.length > 72 ? `${compact.slice(0, 72)}...` : compact || 'ssh_exec';
 }
 
 function buildLocalOrRemoteExecuteBashArgs(

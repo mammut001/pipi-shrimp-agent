@@ -43,7 +43,6 @@ export const AgentPanel: React.FC = () => {
     agentPanelTab: activeTab,
     setAgentPanelTab: setActiveTab,
     currentArtifactId,
-    setCurrentView,
   } = useUIStore();
   const { importedFiles: globalImportedFiles, removeImportedFile, clearImportedFiles } = useSettingsStore();
   const { currentMessages, currentSessionId, sessions, removeSessionWorkingFile } = useChatStore();

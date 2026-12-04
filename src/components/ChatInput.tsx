@@ -74,7 +74,6 @@ export function ChatInput({
   const draftStorageKey = `chat_draft_${draftKey}`;
   const blockDraftStorageKey = `chat_blocks_draft_${draftKey}`;
   const {
-    isCompact,
     textareaMaxHeight,
     textareaMinHeight,
     rootClassName,

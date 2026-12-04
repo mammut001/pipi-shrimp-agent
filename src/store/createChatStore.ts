@@ -7,8 +7,7 @@ import { hydrateSessionModes } from '../services/executionMode';
 import { getCompactConfig, getContextTokenStats } from '../services/compact/config';
 import { runMicrocompactCheck } from '../services/compact/microCompact';
 import { trySessionMemoryCompact } from '../services/compact/sessionMemoryCompact';
-import type { ChatState, Message, Session } from '../types/chat';
-import { createMessage } from '../types/chat';
+import type { ChatState, Session } from '../types/chat';
 import {
   dbToProject,
   dbToSession,

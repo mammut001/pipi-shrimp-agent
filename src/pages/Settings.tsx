@@ -57,7 +57,7 @@ export function Settings() {
     apiConfigs, activeConfigId, theme, availableModelEntries,
     agentSettings, windowsShellProfile,
     addApiConfig, updateApiConfig, removeApiConfig, fetchAvailableModels,
-    setActiveConfig, getActiveConfig, getAppActiveConfig, setTheme, setLanguage,
+    setActiveConfig, getAppActiveConfig, setTheme, setLanguage,
     updateAgentSettings, setWindowsShellProfile,
   } = useSettingsStore();
 
