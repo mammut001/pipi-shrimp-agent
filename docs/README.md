@@ -11,12 +11,10 @@ maintainers who need deeper context.
 
 | Subsystem | Document | What it covers | Language |
 |-----------|----------|----------------|----------|
-| AutoResearch | [`audits/auto-research.md`](./audits/auto-research.md) | Audit history, anchored fix log, design rationale, regression-test backlog | EN |
 | Full Codebase (10 rounds) | [`audits/full-codebase.md`](./audits/full-codebase.md) | 10-round audit summary (97 issues), fix log by P0/P1/P2/P3 priority, anchor index, backlog | EN |
 | Browser Automation | [`design/browser-automation.md`](./design/browser-automation.md) | Engine selection, action policy, vision fallback, observability, embedded surface, test map | EN |
 | Folders & Runs (concepts) | [`concepts/folders-and-runs.md`](./concepts/folders-and-runs.md) | Project Folder, PiPi Output Folder, Context Files, AutoResearch Workspace, Target Project, Scaffold Folder, Run Dir, Living Doc, Artifacts — owners, readers, writers, defaults, common mistakes | EN |
 | Execution Modes (concepts) | [`concepts/execution-modes.md`](./concepts/execution-modes.md) | Ask / Plan / Debug / Agent / Bypass — registry, allowed tools, hard-enforcement points, tests that protect each mode, UI ↔ enforcement honesty | EN |
-| AutoResearch Runtime (concepts) | [`concepts/autoresearch-runtime.md`](./concepts/autoresearch-runtime.md) | Guided vs manual bootstrap, local vs SSH, connection test, run lifecycle, artifacts / living doc / result.json, hard runtime vs prompt-only settings | EN |
 | Complexity Governance | [`architecture/complexity-governance.md`](./architecture/complexity-governance.md) | File-size thresholds, component / hook / pure-logic split rules, state-machine recommendation, PR size, required tests before extraction, how to run `npm run report:complexity` | EN |
 | Refactor Plan | [`architecture/refactor-plan.md`](./architecture/refactor-plan.md) | Per-anchor split roadmap for every `>800` LOC file (AG-01..AG-35 + TEST-01..TEST-06), wave definitions, promotion criteria for `500-800` LOC files, retirement protocol | EN |
 
@@ -27,7 +25,7 @@ maintainers who need deeper context.
 Three kinds of document live here, each with a different audience:
 
 ### `audits/` — Code-audit history
-**Audience:** anyone changing AutoResearch code, doing a code review, or
+**Audience:** anyone doing a code review or
 investigating a regression.
 
 These files record the issues found during systematic audits, the fixes

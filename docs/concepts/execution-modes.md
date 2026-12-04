@@ -1,5 +1,8 @@
 # Execution Modes
 
+> **Note:** the in-app AutoResearch described below was removed. Its replacement is the CLI loop `pipishrimp research`
+> (see [`../cli-research.md`](../cli-research.md)); the sections about it are kept as history.
+
 PiPi Shrimp exposes exactly three product-facing execution modes: **Ask**, **Plan**, and **Danger**.
 The registry in `src/services/executionMode/registry.ts` is the source of truth for the dropdown, prompt harness, model-facing tool catalog, and the compatibility mapping used while old sessions are migrated.
 
@@ -133,7 +136,7 @@ AutoResearch has its own runtime loop. Its structured Recipe remains the bootstr
 
 That separation is deliberate: removing a redundant UI path must not make old saved data unreadable.
 
-See also [`autoresearch-runtime.md`](./autoresearch-runtime.md) for abort/stop/pause wiring and the intentional `bypass` runner flag above.
+See also the history in git for abort/stop/pause wiring and the intentional `bypass` runner flag above.
 
 ## Skill runtime
 
