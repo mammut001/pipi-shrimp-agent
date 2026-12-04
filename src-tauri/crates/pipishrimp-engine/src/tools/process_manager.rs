@@ -2,13 +2,19 @@ use crate::models::ToolExecutionStatus;
 use crate::utils::{AppError, AppResult};
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
+use std::io::Read;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 struct ManagedProcess {
     child: Option<Child>,
+    /// Pipes are drained while the child runs: a reader that only starts after exit
+    /// deadlocks any command that writes more than the pipe buffer (~64 KB).
+    stdout: Option<JoinHandle<Vec<u8>>>,
+    stderr: Option<JoinHandle<Vec<u8>>>,
     cancel_requested: bool,
     timed_out: bool,
 }
@@ -93,10 +99,38 @@ fn kill_managed_process(process: &mut ManagedProcess) {
     let _ = child.kill();
 }
 
+fn drain<R: Read + Send + 'static>(mut pipe: R) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    })
+}
+
+/// Reap the child and collect what the drain threads read (they finish at EOF).
+fn collect_output(process: &mut ManagedProcess) -> AppResult<Output> {
+    let mut child = process.child.take().ok_or_else(|| {
+        AppError::ProcessError("Managed process handle lost its child process".to_string())
+    })?;
+    let status = child
+        .wait()
+        .map_err(|e| AppError::ProcessError(e.to_string()))?;
+    let join = |h: Option<JoinHandle<Vec<u8>>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout: join(process.stdout.take()),
+        stderr: join(process.stderr.take()),
+    })
+}
+
 impl ProcessManager {
-    fn insert(&self, execution_id: String, child: Child) -> ManagedProcessHandle {
+    fn insert(&self, execution_id: String, mut child: Child) -> ManagedProcessHandle {
+        let stdout = child.stdout.take().map(drain);
+        let stderr = child.stderr.take().map(drain);
         let process = Arc::new(Mutex::new(ManagedProcess {
             child: Some(child),
+            stdout,
+            stderr,
             cancel_requested: false,
             timed_out: false,
         }));
@@ -194,16 +228,7 @@ pub fn wait_for_managed_process(
 
             match child_status {
                 Ok(Some(_)) => {
-                    let output = process
-                        .child
-                        .take()
-                        .ok_or_else(|| {
-                            AppError::ProcessError(
-                                "Managed process handle lost its child process".to_string(),
-                            )
-                        })?
-                        .wait_with_output()
-                        .map_err(|e| AppError::ProcessError(e.to_string()))?;
+                    let output = collect_output(&mut process)?;
                     let status = if process.cancel_requested {
                         ToolExecutionStatus::Cancelled
                     } else if process.timed_out {
@@ -219,16 +244,7 @@ pub fn wait_for_managed_process(
                     if Instant::now() >= deadline {
                         process.timed_out = true;
                         kill_managed_process(&mut process);
-                        let output = process
-                            .child
-                            .take()
-                            .ok_or_else(|| {
-                                AppError::ProcessError(
-                                    "Managed process handle lost its child process".to_string(),
-                                )
-                            })?
-                            .wait_with_output()
-                            .map_err(|e| AppError::ProcessError(e.to_string()))?;
+                        let output = collect_output(&mut process)?;
                         Some((output, ToolExecutionStatus::TimedOut))
                     } else {
                         None
@@ -311,6 +327,24 @@ mod tests {
             ))
             .to_string_lossy()
             .to_string()
+    }
+
+    #[test]
+    fn large_output_does_not_deadlock_the_pipe() {
+        // 200 KB on stdout and 100 KB on stderr, well past the ~64 KB pipe buffer.
+        let handle = spawn_bash_process(
+            "head -c 200000 /dev/zero | tr '\\0' a; head -c 100000 /dev/zero | tr '\\0' b >&2",
+            "/tmp",
+            Some("large-output-test"),
+        )
+        .expect("spawn should succeed");
+
+        let started = Instant::now();
+        let output = wait_for_managed_process(handle, 20).expect("wait should finish");
+        assert_eq!(output.status, ToolExecutionStatus::Succeeded);
+        assert_eq!(output.output.stdout.len(), 200_000);
+        assert_eq!(output.output.stderr.len(), 100_000);
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

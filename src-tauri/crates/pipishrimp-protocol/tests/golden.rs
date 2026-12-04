@@ -323,8 +323,14 @@ fn sessions() {
             message_count: 2,
             last_seq: 0,
             recent: vec![
-                RecentMessage { role: "user".into(), text: "hi".into() },
-                RecentMessage { role: "assistant".into(), text: "hello".into() },
+                RecentMessage {
+                    role: "user".into(),
+                    text: "hi".into(),
+                },
+                RecentMessage {
+                    role: "assistant".into(),
+                    text: "hello".into(),
+                },
             ],
         },
         json!({"sessionId":"s1","session":summary_json(),"messageCount":2,"lastSeq":0,
