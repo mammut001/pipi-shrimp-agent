@@ -14,8 +14,6 @@
 import { useEffect, lazy, Suspense } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useSettingsStore, useChatStore, useUIStore } from '@/store';
-import { useAutoResearchStore } from '@/store/autoresearchStore';
-import { useExtrasStore } from '@/store/extrasStore';
 import { setupBrowserObservabilityWiring } from '@/store/browserObservabilityWiring';
 import { initializeTelegramStore } from '@/store/telegramStore';
 import { initModelPricingTable } from '@/services/modelPricingTable';
@@ -27,10 +25,6 @@ import { NewChatProjectPickerModal } from '@/components/NewChatProjectPickerModa
 const Settings = lazy(() => import('@/pages/Settings'));
 const Workflow = lazy(() => import('@/pages/Workflow'));
 const Diagnostics = lazy(() => import('@/pages/Diagnostics'));
-const AutoResearch = lazy(() => import('@/pages/AutoResearch'));
-const AutoResearchSetupModal = lazy(() => import('@/components/AutoResearchSetupModal').then((module) => ({
-  default: module.AutoResearchSetupModal,
-})));
 
 function AppLoadingShell() {
   return (
@@ -77,8 +71,6 @@ export default function App() {
   const { init: initChat } = useChatStore();
   const settingsOpen = useUIStore((state) => state.settingsOpen);
   const currentView = useUIStore((state) => state.currentView);
-  const autoresearchEnabled = useExtrasStore((state) => state.extras.autoresearch);
-  const showAutoResearchSetupModal = useAutoResearchStore((state) => state.showSetupModal);
 
   // Keyboard shortcuts handler
   const { showShortcuts, setShowShortcuts } = useKeyboardShortcuts();
@@ -153,8 +145,6 @@ export default function App() {
         return <Workflow />;
       case 'diagnostics':
         return <Diagnostics />;
-      case 'autoresearch':
-        return autoresearchEnabled ? <AutoResearch /> : <ChatBrowserWorkspaceShell />;
       case 'browser':
         return <DeprecatedBrowserViewFallback />;
       case 'chat':
@@ -175,13 +165,6 @@ export default function App() {
         isOpen={showShortcuts}
         onClose={() => setShowShortcuts(false)}
       />
-
-      {/* AutoResearch setup modal */}
-      {showAutoResearchSetupModal && (
-        <Suspense fallback={null}>
-          <AutoResearchSetupModal />
-        </Suspense>
-      )}
 
       {/* New chat project picker */}
       <NewChatProjectPickerModal />

@@ -24,11 +24,6 @@ jest.mock('@/store', () => ({
   useUIStore: (selector: (state: typeof mockUiState) => unknown) => selector(mockUiState),
 }));
 
-jest.mock('@/store/autoresearchStore', () => ({
-  useAutoResearchStore: (selector: (state: { showSetupModal: boolean }) => unknown) =>
-    selector({ showSetupModal: false }),
-}));
-
 jest.mock('@/store/browserObservabilityWiring', () => ({
   setupBrowserObservabilityWiring: () => mockSetupBrowserObservabilityWiring(),
 }));

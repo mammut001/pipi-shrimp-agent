@@ -71,24 +71,12 @@ export interface AgentSettings {
 
 export type WindowsShellProfile = 'auto' | 'powershell' | 'wsl';
 
-export interface AutoResearchLlmSettings {
-  defaultConfigId: string | null;
-  agentConfigId: string | null;
-  reflectionConfigId: string | null;
-}
-
 /** Default agent settings */
 export const DEFAULT_AGENT_SETTINGS: AgentSettings = {
   maxToolRounds: 17,
 };
 
 export const DEFAULT_WINDOWS_SHELL_PROFILE: WindowsShellProfile = 'auto';
-
-export const DEFAULT_AUTORESEARCH_LLM_SETTINGS: AutoResearchLlmSettings = {
-  defaultConfigId: null,
-  agentConfigId: null,
-  reflectionConfigId: null,
-};
 
 /** Source of a model entry — for observability and debugging */
 export type ModelSource = 'remote' | 'user' | 'default';
@@ -116,7 +104,6 @@ export interface SettingsState {
   importedFiles: ImportedFile[];
   budgetSettings: BudgetSettings;    // Budget alert settings
   agentSettings: AgentSettings;      // Agent behavior settings
-  autoResearchLlmSettings: AutoResearchLlmSettings;
   visionSettings: VisionSettings;
   windowsShellProfile: WindowsShellProfile;
   /** OpenRouter price table metadata (null until the backend table loads) */
@@ -210,7 +197,6 @@ export interface SettingsState {
    * Update agent settings
    */
   updateAgentSettings: (settings: Partial<AgentSettings>) => void;
-  updateAutoResearchLlmSettings: (settings: Partial<AutoResearchLlmSettings>) => void;
   updateVisionSettings: (settings: Partial<VisionSettings>) => void;
   setWindowsShellProfile: (profile: WindowsShellProfile) => void;
 

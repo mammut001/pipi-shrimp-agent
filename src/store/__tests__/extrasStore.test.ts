@@ -16,21 +16,21 @@ describe('extrasStore', () => {
 
   it('is off by default', async () => {
     const { useExtrasStore, isExtraEnabled } = await import('../extrasStore');
-    expect(useExtrasStore.getState().extras).toEqual({ autoresearch: false, resume: false });
+    expect(useExtrasStore.getState().extras).toEqual({ resume: false });
     expect(isExtraEnabled('resume')).toBe(false);
   });
 
   it('persists a toggle across reloads', async () => {
     const first = await import('../extrasStore');
-    first.useExtrasStore.getState().setExtra('autoresearch', true);
+    first.useExtrasStore.getState().setExtra('resume', true);
     jest.resetModules();
     const second = await import('../extrasStore');
-    expect(second.useExtrasStore.getState().extras).toEqual({ autoresearch: true, resume: false });
+    expect(second.useExtrasStore.getState().extras).toEqual({ resume: true });
   });
 
   it('ignores corrupt stored data', async () => {
     localStorage.setItem('pipishrimp-extras', '{nope');
     const { useExtrasStore } = await import('../extrasStore');
-    expect(useExtrasStore.getState().extras.autoresearch).toBe(false);
+    expect(useExtrasStore.getState().extras.resume).toBe(false);
   });
 });

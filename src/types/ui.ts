@@ -107,7 +107,7 @@ export interface UIState {
   sidebarVisible: boolean;
   settingsOpen: boolean;
   // NOTE: 'browser' is kept only for compatibility and is redirected to 'chat'
-  currentView: 'chat' | 'workflow' | 'browser' | 'diagnostics' | 'autoresearch';
+  currentView: 'chat' | 'workflow' | 'browser' | 'diagnostics';
   currentArtifactId?: string;
   permissionQueue: PermissionRequest[];  // FIFO queue — supports multiple concurrent tool calls
   permissionLedger: PermissionLedgerEntry[];
@@ -178,7 +178,7 @@ export interface UIState {
   /**
   * Set current view. Deprecated browser requests are redirected to chat.
    */
-  setCurrentView: (view: 'chat' | 'workflow' | 'browser' | 'diagnostics' | 'autoresearch') => void;
+  setCurrentView: (view: 'chat' | 'workflow' | 'browser' | 'diagnostics') => void;
 
   /**
    * Toggle sidebar visibility

@@ -2,8 +2,7 @@ import { useExtrasStore, type ExtraId } from '@/store/extrasStore';
 import { useUIStore } from '@/store';
 import { t } from '@/i18n';
 
-const ITEMS: { id: ExtraId; label: 'extras.autoresearch' | 'extras.resume'; hint: 'extras.autoresearchHint' | 'extras.resumeHint' }[] = [
-  { id: 'autoresearch', label: 'extras.autoresearch', hint: 'extras.autoresearchHint' },
+const ITEMS: { id: ExtraId; label: 'extras.resume'; hint: 'extras.resumeHint' }[] = [
   { id: 'resume', label: 'extras.resume', hint: 'extras.resumeHint' },
 ];
 

@@ -6,7 +6,6 @@ import {
   buildMiniMaxTemplateConfig,
   isStaleAliyunConfig,
   mergeBootstrappedApiConfigs,
-  resolveAutoResearchLlmSettingsOnBoot,
   resolvePreferredActiveConfigId,
 } from '../apiConfigBootstrap';
 
@@ -78,43 +77,5 @@ describe('apiConfigBootstrap', () => {
     const configs = [staleAliyun(), minimaxKeyed()];
     expect(isStaleAliyunConfig(configs[0]!)).toBe(true);
     expect(resolvePreferredActiveConfigId(configs, 'aliyun-anthropic')).toBe('cfg-minimax');
-  });
-
-  it('remaps AutoResearch LLM settings off stale Aliyun onto MiniMax', () => {
-    const configs = [staleAliyun(), minimaxKeyed()];
-    const resolved = resolveAutoResearchLlmSettingsOnBoot({
-      configs,
-      stored: {
-        defaultConfigId: 'aliyun-anthropic',
-        agentConfigId: 'aliyun-anthropic',
-        reflectionConfigId: 'aliyun-anthropic',
-      },
-      activeConfigId: 'aliyun-anthropic',
-    });
-
-    expect(resolved).toEqual({
-      defaultConfigId: 'cfg-minimax',
-      agentConfigId: 'cfg-minimax',
-      reflectionConfigId: 'cfg-minimax',
-    });
-  });
-
-  it('keeps a user MiniMax AutoResearch selection', () => {
-    const configs = [minimaxKeyed(), staleAliyun()];
-    const resolved = resolveAutoResearchLlmSettingsOnBoot({
-      configs,
-      stored: {
-        defaultConfigId: 'cfg-minimax',
-        agentConfigId: 'cfg-minimax',
-        reflectionConfigId: null,
-      },
-      activeConfigId: 'cfg-minimax',
-    });
-
-    expect(resolved).toEqual({
-      defaultConfigId: 'cfg-minimax',
-      agentConfigId: 'cfg-minimax',
-      reflectionConfigId: null,
-    });
   });
 });

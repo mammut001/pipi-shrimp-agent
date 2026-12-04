@@ -36,7 +36,6 @@ const mockRemoveSessionWorkingFile = jest.fn();
 const mockUpdateSessionPermissionMode = jest.fn();
 const mockLoadSkills = jest.fn();
 const mockSetupCdpConnectionMonitor = jest.fn(() => () => undefined);
-const mockAutoResearchSetShowSetupModal = jest.fn();
 
 const mockUseUIStore = createMockHook((set) => ({
   agentInstructions: 'Agent soul',
@@ -111,20 +110,6 @@ const mockUseCdpStore = ((selector?: (state: typeof mockCdpState) => unknown) =>
 mockUseCdpStore.getState = () => mockCdpState;
 mockUseCdpStore.setState = () => undefined;
 
-const mockUseAutoResearchStore = Object.assign(
-  (() => ({
-    loopState: 'running',
-    setShowSetupModal: mockAutoResearchSetShowSetupModal,
-  })) as SelectorHook<{ loopState: string; setShowSetupModal: typeof mockAutoResearchSetShowSetupModal }>,
-  {
-    getState: () => ({
-      loopState: 'running',
-      setShowSetupModal: mockAutoResearchSetShowSetupModal,
-    }),
-    setState: () => undefined,
-  },
-);
-
 jest.mock('@tauri-apps/api/core', () => ({
   invoke: (...args: unknown[]) => mockInvoke(...args),
 }));
@@ -148,10 +133,6 @@ jest.mock('@/store/cdpStore', () => ({
   useCdpStore: mockUseCdpStore,
 }));
 
-jest.mock('@/store/autoresearchStore', () => ({
-  useAutoResearchStore: mockUseAutoResearchStore,
-}));
-
 jest.mock('../CdpConnectorModal', () => ({
   CdpConnectorModal: () => null,
 }));
@@ -166,10 +147,6 @@ jest.mock('../DocPanel', () => ({
 
 jest.mock('../ChatImage', () => ({
   ChatImage: () => null,
-}));
-
-jest.mock('../AutoResearchPanel', () => ({
-  AutoResearchPanel: () => null,
 }));
 
 jest.mock('../ui/Section', () => {

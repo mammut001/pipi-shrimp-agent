@@ -57,7 +57,6 @@ import {
   shouldUseCliCore,
 } from './cliCoreSeam';
 
-import { autoResearchCoreIneligibleReason } from './autoresearchCoreEligibility';
 
 const DEFAULT_TIMEOUT_MS = 300_000;
 
@@ -99,23 +98,16 @@ async function defaultDeps(): Promise<CoreAgentRunnerDeps> {
 
 /**
  * Why a run cannot go through the core (null = eligible). These are the
- * legacy-only hooks: autoresearch tool rewriting/gating, lazy workdir
+ * legacy-only hooks: tool rewriting/gating, lazy workdir
  * resolution, the PiPi output folder (memory lookups) and non-linear history.
  */
 export function coreIneligibleReason(input: HeadlessAgentRunnerInput): string | null {
   const source = input.toolExecutionSource;
-  if (source === 'autoresearch_phase') {
-    // The core expresses AutoResearch's path rewrite (pathRewrites) and tool-lane
-    // gate (tool.gate); the check lives next to the policy.
-    const reason = autoResearchCoreIneligibleReason(input);
-    if (reason) return reason;
-  } else {
-    if (source && source !== 'headless_agent' && source !== 'workflow_agent') {
-      return `toolExecutionSource=${source}`;
-    }
-    if (input.rewriteToolArguments) return 'rewriteToolArguments';
-    if (input.allowToolExecution) return 'allowToolExecution';
+  if (source && source !== 'headless_agent' && source !== 'workflow_agent') {
+    return `toolExecutionSource=${source}`;
   }
+  if (input.rewriteToolArguments) return 'rewriteToolArguments';
+  if (input.allowToolExecution) return 'allowToolExecution';
   if (input.resolveWorkDir && !input.workDir) return 'resolveWorkDir';
   if (input.pipiOutputDir) return 'pipiOutputDir';
   if (input.completionWorkDir && input.completionWorkDir !== input.workDir) {
@@ -285,7 +277,7 @@ export async function runHeadlessAgentTurnViaCore(
       const list = [...allowedToolSet].join(', ');
       return {
         allow: false,
-        reason: `Tool "${p.tool}" is disabled for this AutoResearch run. Allowed tools: ${list}`,
+        reason: `Tool "${p.tool}" is disabled for this run. Allowed tools: ${list}`,
         cause: `Allowed tools: ${list}`,
       };
     }

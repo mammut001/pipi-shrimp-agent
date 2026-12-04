@@ -6,7 +6,6 @@
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useUIStore, useSettingsStore, useChatStore, useSkillStore } from '@/store';
-import { isExtraEnabled } from '@/store/extrasStore';
 import { t } from '@/i18n';
 import { usePolling } from '@/hooks/usePolling';
 import { useBrowserAgentStore } from '@/store/browserAgentStore';
@@ -14,7 +13,6 @@ import { useCdpStore } from '@/store/cdpStore';
 import { invoke } from '@tauri-apps/api/core';
 import { DocPanel } from './DocPanel';
 import { SessionGoalPanel } from './SessionGoalPanel';
-import { useAutoResearchStore } from '@/store/autoresearchStore';
 import {
   type SyncedWorkspaceEntry,
   combineWorkingFiles,
@@ -174,17 +172,6 @@ export const AgentPanel: React.FC = () => {
       }
     }
   }, [browserStatus, activeTab, setActiveTab]);
-
-  // AutoResearch skill: open the dedicated page (sidebar entry), not a right-panel tab.
-  useEffect(() => {
-    if (activeSkill === 'autoresearch' && isExtraEnabled('autoresearch')) {
-      setCurrentView('autoresearch');
-      const arStore = useAutoResearchStore.getState();
-      if (arStore.loopState === 'idle') {
-        arStore.setShowSetupModal(true);
-      }
-    }
-  }, [activeSkill, setCurrentView]);
 
   React.useEffect(() => {
     setLocalInstructions(agentInstructions);

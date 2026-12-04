@@ -54,10 +54,10 @@ const TokenStats = lazy(() => import('@/components/TokenStats').then((module) =>
 export function Settings() {
   const {
     apiConfigs, activeConfigId, theme, availableModelEntries,
-    agentSettings, autoResearchLlmSettings, windowsShellProfile,
+    agentSettings, windowsShellProfile,
     addApiConfig, updateApiConfig, removeApiConfig, fetchAvailableModels,
     setActiveConfig, getActiveConfig, setTheme, setLanguage,
-    updateAgentSettings, updateAutoResearchLlmSettings, setWindowsShellProfile,
+    updateAgentSettings, setWindowsShellProfile,
   } = useSettingsStore();
 
   const { addNotification, toggleSettings, showApiKey, toggleShowApiKey } = useUIStore();
@@ -421,8 +421,6 @@ export function Settings() {
           isTesting={isTesting}
           testResult={testResult}
           isFetchingModels={isFetchingModels}
-          autoResearchLlmSettings={autoResearchLlmSettings}
-          updateAutoResearchLlmSettings={updateAutoResearchLlmSettings}
           currentProviderModelEntries={currentProviderModelEntries}
           showPricingSection={showPricingSection}
           setShowPricingSection={setShowPricingSection}

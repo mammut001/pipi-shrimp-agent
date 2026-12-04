@@ -4,22 +4,19 @@
  */
 import { create } from 'zustand';
 
-export type ExtraId = 'autoresearch' | 'resume';
+export type ExtraId = 'resume';
 
 type ExtrasState = Record<ExtraId, boolean>;
 
 const STORAGE_KEY = 'pipishrimp-extras';
-const DEFAULTS: ExtrasState = { autoresearch: false, resume: false };
+const DEFAULTS: ExtrasState = { resume: false };
 
 function load(): ExtrasState {
   try {
     const raw = typeof localStorage === 'undefined' ? null : localStorage.getItem(STORAGE_KEY);
     if (!raw) return { ...DEFAULTS };
     const parsed = JSON.parse(raw) as Partial<ExtrasState>;
-    return {
-      autoresearch: parsed.autoresearch === true,
-      resume: parsed.resume === true,
-    };
+    return { resume: parsed.resume === true };
   } catch {
     return { ...DEFAULTS };
   }

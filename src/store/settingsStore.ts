@@ -10,12 +10,10 @@ import type {
   ImportedFile,
   BudgetSettings,
   AgentSettings,
-  AutoResearchLlmSettings,
   WindowsShellProfile,
 } from '../types/settings';
 import {
   DEFAULT_AGENT_SETTINGS,
-  DEFAULT_AUTORESEARCH_LLM_SETTINGS,
   DEFAULT_BUDGET_SETTINGS,
   DEFAULT_VISION_SETTINGS_STATE,
   DEFAULT_WINDOWS_SHELL_PROFILE,
@@ -34,43 +32,8 @@ import {
 } from './settings/settingsStorage';
 import {
   mergeBootstrappedApiConfigs,
-  resolveAutoResearchLlmSettingsOnBoot,
   resolvePreferredActiveConfigId,
 } from './settings/apiConfigBootstrap';
-import { useAutoResearchStore } from './autoresearchStore';
-import {
-  buildAutoResearchRunLockMessage,
-  getAutoResearchLifecycleLock,
-} from '@/services/autoresearch/runLock';
-
-function blockAutoResearchSettingsMutation(action: string): boolean {
-  const lock = getAutoResearchLifecycleLock(useAutoResearchStore.getState());
-  if (!lock.locked) {
-    return false;
-  }
-
-  useAutoResearchStore.setState({
-    statusMessage: buildAutoResearchRunLockMessage(action, lock),
-  });
-  return true;
-}
-
-function sanitizeAutoResearchLlmSettings(
-  settings: Partial<AutoResearchLlmSettings> | null | undefined,
-  configs: ApiConfig[],
-): AutoResearchLlmSettings {
-  const validIds = new Set(configs.map((config) => config.id));
-  const normalizeId = (value: string | null | undefined): string | null => (
-    value && validIds.has(value) ? value : null
-  );
-
-  return {
-    defaultConfigId: normalizeId(settings?.defaultConfigId),
-    agentConfigId: normalizeId(settings?.agentConfigId),
-    reflectionConfigId: normalizeId(settings?.reflectionConfigId),
-  };
-}
-
 /**
  * Settings store using Zustand
  */
@@ -87,7 +50,6 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   importedFiles: [],
   budgetSettings: DEFAULT_BUDGET_SETTINGS,
   agentSettings: DEFAULT_AGENT_SETTINGS,
-  autoResearchLlmSettings: DEFAULT_AUTORESEARCH_LLM_SETTINGS,
   visionSettings: DEFAULT_VISION_SETTINGS_STATE,
   windowsShellProfile: DEFAULT_WINDOWS_SHELL_PROFILE,
   pricingTableMeta: null,
@@ -114,24 +76,14 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       apiConfigs.length === 0 ? newConfig.id : get().activeConfigId,
     );
     const activeConfig = activeId === newConfig.id ? newConfig : get().apiConfig;
-    const autoResearchLlmSettings = sanitizeAutoResearchLlmSettings(
-      get().autoResearchLlmSettings,
-      updatedConfigs,
-    );
 
     set({
       apiConfigs: updatedConfigs,
       activeConfigId: activeId,
       apiConfig: activeConfig,
-      autoResearchLlmSettings,
     });
 
     persistApiConfigs(updatedConfigs, activeId);
-    persistSettingsJson(
-      SETTINGS_STORAGE_KEYS.autoResearchLlmSettings,
-      autoResearchLlmSettings,
-      'Failed to persist AutoResearch LLM settings:',
-    );
     return newConfig;
   },
 
@@ -139,10 +91,6 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
    * Update an existing API configuration
    */
   updateApiConfig: async (id, updates) => {
-    if (blockAutoResearchSettingsMutation('change the AutoResearch provider configuration')) {
-      return;
-    }
-
     const { apiConfigs, activeConfigId } = get();
     const updatedConfigs = apiConfigs.map((c) =>
       c.id === id ? { ...c, ...updates } : c
@@ -154,24 +102,14 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     const activeConfig = nextActiveConfigId
       ? updatedConfigs.find((c) => c.id === nextActiveConfigId) || null
       : null;
-    const autoResearchLlmSettings = sanitizeAutoResearchLlmSettings(
-      get().autoResearchLlmSettings,
-      updatedConfigs,
-    );
 
     set({
       apiConfigs: updatedConfigs,
       activeConfigId: nextActiveConfigId,
       apiConfig: activeConfig,
-      autoResearchLlmSettings,
     });
 
     persistApiConfigs(updatedConfigs, nextActiveConfigId);
-    persistSettingsJson(
-      SETTINGS_STORAGE_KEYS.autoResearchLlmSettings,
-      autoResearchLlmSettings,
-      'Failed to persist AutoResearch LLM settings:',
-    );
   },
 
   /**
@@ -190,34 +128,20 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     const activeConfig = newActiveId
       ? updatedConfigs.find((c) => c.id === newActiveId) || null
       : null;
-    const autoResearchLlmSettings = sanitizeAutoResearchLlmSettings(
-      get().autoResearchLlmSettings,
-      updatedConfigs,
-    );
 
     set({
       apiConfigs: updatedConfigs,
       activeConfigId: newActiveId,
       apiConfig: activeConfig,
-      autoResearchLlmSettings,
     });
 
     persistApiConfigs(updatedConfigs, newActiveId);
-    persistSettingsJson(
-      SETTINGS_STORAGE_KEYS.autoResearchLlmSettings,
-      autoResearchLlmSettings,
-      'Failed to persist AutoResearch LLM settings:',
-    );
   },
 
   /**
    * Set the active API configuration by ID
    */
   setActiveConfig: (id) => {
-    if (blockAutoResearchSettingsMutation('change the AutoResearch provider selection')) {
-      return;
-    }
-
     const { apiConfigs } = get();
     const config = apiConfigs.find((c) => c.id === id);
     if (config) {
@@ -445,32 +369,6 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     }
   },
 
-  updateAutoResearchLlmSettings: (settings) => {
-    if (blockAutoResearchSettingsMutation('change the AutoResearch provider selection')) {
-      return;
-    }
-
-    const nextSettings = sanitizeAutoResearchLlmSettings(
-      {
-        ...get().autoResearchLlmSettings,
-        ...settings,
-      },
-      get().apiConfigs,
-    );
-
-    set({ autoResearchLlmSettings: nextSettings });
-
-    try {
-      persistSettingsJson(
-        SETTINGS_STORAGE_KEYS.autoResearchLlmSettings,
-        nextSettings,
-        'Failed to persist AutoResearch LLM settings:',
-      );
-    } catch (error) {
-      console.error('Failed to persist AutoResearch LLM settings:', error);
-    }
-  },
-
   updateVisionSettings: (settings) => {
     const currentSettings = get().visionSettings;
     const newSettings = {
@@ -589,35 +487,13 @@ export const initializeSettings = async () => {
       ? configs.find((c) => c.id === activeId) || null
       : null;
 
-    let storedAutoResearchLlmSettings: Partial<AutoResearchLlmSettings> | null = null;
-    const storedAutoResearchLlmSettingsRaw = localStorage.getItem(SETTINGS_STORAGE_KEYS.autoResearchLlmSettings);
-    if (storedAutoResearchLlmSettingsRaw) {
-      try {
-        storedAutoResearchLlmSettings = JSON.parse(storedAutoResearchLlmSettingsRaw) as Partial<AutoResearchLlmSettings>;
-      } catch (error) {
-        console.error('Failed to parse AutoResearch LLM settings:', error);
-      }
-    }
-
-    const autoResearchLlmSettings = resolveAutoResearchLlmSettingsOnBoot({
-      configs,
-      stored: storedAutoResearchLlmSettings,
-      activeConfigId: activeId,
-    });
-
     useSettingsStore.setState({
       apiConfigs: configs,
       activeConfigId: activeId,
       apiConfig: activeConfig,
-      autoResearchLlmSettings,
     });
 
     persistApiConfigs(configs, activeId);
-    persistSettingsJson(
-      SETTINGS_STORAGE_KEYS.autoResearchLlmSettings,
-      autoResearchLlmSettings,
-      'Failed to persist AutoResearch LLM settings:',
-    );
 
     // Load Telegram token (migrate from legacy key if needed).
     // loadSecret / migrateLegacySecret are async because the active
@@ -704,3 +580,4 @@ void initializeSettings().catch((err) => {
 });
 
 export type { ApiConfig } from '../types/settings';
+
