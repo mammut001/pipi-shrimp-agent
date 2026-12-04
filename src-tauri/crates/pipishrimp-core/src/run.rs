@@ -131,3 +131,132 @@ pub async fn run_start(
         detail,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn done() -> Event {
+        Event::TurnComplete { token_usage: None }
+    }
+    fn verdict(state: CompletionState, detail: Option<&str>) -> Event {
+        Event::CompletionUpdate {
+            state,
+            detail: detail.map(String::from),
+        }
+    }
+    fn error(msg: &str) -> Event {
+        Event::Error { error: msg.into() }
+    }
+    fn text(c: &str) -> Event {
+        Event::TextDelta { content: c.into() }
+    }
+
+    #[test]
+    fn without_a_contract_the_turn_end_completes_the_run() {
+        let mut a = Acc::default();
+        assert_eq!(
+            a.fold(false, &text("hi")),
+            None,
+            "ordinary events are not terminal"
+        );
+        assert_eq!(a.fold(false, &done()), Some((RunState::Complete, None)));
+    }
+
+    #[test]
+    fn with_a_contract_only_an_accepted_verdict_accepts() {
+        let mut a = Acc::default();
+        assert_eq!(a.fold(true, &verdict(CompletionState::Running, None)), None);
+        assert_eq!(
+            a.fold(true, &verdict(CompletionState::Verifying, None)),
+            None
+        );
+        assert_eq!(
+            a.fold(true, &verdict(CompletionState::Accepted, None)),
+            None
+        );
+        assert_eq!(a.fold(true, &done()), Some((RunState::Accepted, None)));
+    }
+
+    #[test]
+    fn a_contract_turn_that_ends_without_acceptance_is_an_error() {
+        for last in [
+            None,
+            Some(CompletionState::Stalled),
+            Some(CompletionState::Verifying),
+        ] {
+            let mut a = Acc::default();
+            if let Some(s) = last {
+                a.fold(true, &verdict(s, None));
+            }
+            let (state, detail) = a.fold(true, &done()).unwrap();
+            assert_eq!(state, RunState::Error, "{last:?}");
+            assert_eq!(
+                detail.as_deref(),
+                Some("turn ended without an acceptance verdict")
+            );
+        }
+    }
+
+    #[test]
+    fn the_latest_verdict_wins() {
+        let mut a = Acc::default();
+        a.fold(true, &verdict(CompletionState::Accepted, None));
+        a.fold(true, &verdict(CompletionState::Verifying, None));
+        assert_eq!(a.fold(true, &done()).unwrap().0, RunState::Error);
+    }
+
+    #[test]
+    fn a_rejection_reports_its_detail_else_the_error() {
+        let mut a = Acc::default();
+        a.fold(
+            true,
+            &verdict(CompletionState::Rejected, Some("tests failed")),
+        );
+        assert_eq!(
+            a.fold(true, &error("max repair turns")),
+            Some((RunState::Rejected, Some("tests failed".to_string())))
+        );
+        let mut a = Acc::default();
+        a.fold(true, &verdict(CompletionState::Rejected, None));
+        assert_eq!(
+            a.fold(true, &error("max repair turns")),
+            Some((RunState::Rejected, Some("max repair turns".to_string())))
+        );
+    }
+
+    #[test]
+    fn a_plain_error_is_an_error_even_after_progress_updates() {
+        let mut a = Acc::default();
+        a.fold(true, &verdict(CompletionState::Verifying, None));
+        assert_eq!(
+            a.fold(true, &error("provider down")),
+            Some((RunState::Error, Some("provider down".to_string())))
+        );
+    }
+
+    #[test]
+    fn a_cancelled_turn_is_an_error_whatever_the_contract_says() {
+        for has_contract in [false, true] {
+            let mut a = Acc::default();
+            if has_contract {
+                a.fold(true, &verdict(CompletionState::Accepted, None));
+            }
+            let cancel = Event::StatusUpdate {
+                message: TURN_CANCELLED_MESSAGE.into(),
+            };
+            assert_eq!(a.fold(has_contract, &cancel), None);
+            assert_eq!(
+                a.fold(has_contract, &done()),
+                Some((RunState::Error, Some("cancelled".to_string())))
+            );
+        }
+        // other status updates are noise
+        let mut a = Acc::default();
+        let other = Event::StatusUpdate {
+            message: "compacting".into(),
+        };
+        assert_eq!(a.fold(false, &other), None);
+        assert_eq!(a.fold(false, &done()), Some((RunState::Complete, None)));
+    }
+}
