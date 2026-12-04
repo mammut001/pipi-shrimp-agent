@@ -51,7 +51,8 @@ pipishrimp research run --model claude-haiku-5-5   # cheaper experiment agents f
 1. The baseline is measured once on `HEAD`.
 2. Each experiment gets a **fresh git worktree** (branch `research/exp-N`) off the best version so far. The agent
    makes one focused change; it is told what was already tried and how that went. It never sees its own result:
-   the CLI runs `evalCmd` itself.
+   the CLI runs `evalCmd` itself, and the next experiment is shown the tail of that eval's output (losses,
+   warnings, errors), not just the number.
 3. Better than the best by more than `minDelta` -> the branch is kept and becomes the new base. Otherwise the
    worktree and branch are deleted and the next experiment starts again from the best version.
 4. Stops at `patience` experiments in a row without improvement (the plateau), at `maxExperiments`, or on Ctrl-C. An interrupted experiment is not logged and does not count toward patience. An agent step or eval that exceeds `agentTimeoutSecs` / `evalTimeoutSecs` is killed (with everything it started) and counts as a failed experiment.

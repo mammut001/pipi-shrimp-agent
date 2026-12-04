@@ -436,3 +436,63 @@ mod exe_agent {
         assert!(t.elapsed() < Duration::from_secs(5));
     }
 }
+
+#[test]
+fn the_prompt_shows_the_output_of_the_last_eval_and_the_history() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("eval-baseline.log"),
+        "epoch 1 loss 0.9\n\nepoch 2 loss 0.7\nMETRIC: 18\n",
+    )
+    .unwrap();
+    let baseline = Entry {
+        n: 0,
+        outcome: Outcome::Baseline,
+        metric: Some(18.0),
+        commit: Some("c0".into()),
+        branch: None,
+        summary: "baseline".into(),
+        secs: 1,
+    };
+    let (from, tail) = last_eval_tail(d.path(), std::slice::from_ref(&baseline)).unwrap();
+    assert_eq!(from, 0);
+    assert!(
+        tail.contains("epoch 2 loss 0.7") && !tail.contains("\n\n"),
+        "{tail}"
+    );
+    let p = build_prompt(
+        &brief(),
+        std::slice::from_ref(&baseline),
+        18.0,
+        1,
+        Some(&(from, tail)),
+    );
+    assert!(p.contains("OUTPUT OF THE LAST EVAL (the baseline"), "{p}");
+    assert!(p.contains("epoch 2 loss 0.7"));
+
+    // experiment logs are picked by the last entry's number; no log -> no section
+    let e1 = Entry {
+        n: 1,
+        outcome: Outcome::NoGain,
+        metric: Some(17.0),
+        ..baseline.clone()
+    };
+    // experiment #1 has no eval log of its own: fall back to the baseline's, or nothing
+    assert_eq!(
+        last_eval_tail(d.path(), &[baseline.clone(), e1.clone()])
+            .unwrap()
+            .0,
+        0
+    );
+    assert!(last_eval_tail(d.path(), std::slice::from_ref(&e1)).is_none());
+    std::fs::write(d.path().join("eval-1.log"), "x".repeat(4000)).unwrap();
+    let (n, tail) = last_eval_tail(d.path(), &[baseline, e1]).unwrap();
+    assert_eq!(n, 1);
+    assert!(
+        tail.chars().count() <= 1501,
+        "long output is cut to its end"
+    );
+    assert!(build_prompt(&brief(), &[], 18.0, 1, None)
+        .find("OUTPUT OF THE LAST EVAL")
+        .is_none());
+}

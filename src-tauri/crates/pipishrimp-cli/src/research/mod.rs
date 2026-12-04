@@ -356,7 +356,43 @@ fn run_eval(wt: &Path, brief: &Brief, log_path: &Path, cancel: &AtomicBool) -> R
     Ok(parse_metric(&text, &brief.metric_prefix))
 }
 
-fn build_prompt(brief: &Brief, history: &[Entry], best: f64, n: u32) -> String {
+/// The last lines of the most recent eval's output (the baseline's before any experiment), so
+/// the agent sees what the eval really prints (losses, warnings, errors), not only the number.
+fn last_eval_tail(dir: &Path, history: &[Entry]) -> Option<(u32, String)> {
+    // The newest entry that actually ran an eval (no-change and failed-agent entries did not).
+    let (n, text) = history.iter().rev().find_map(|e| {
+        let file = if e.n == 0 {
+            "eval-baseline.log".to_string()
+        } else {
+            format!("eval-{}.log", e.n)
+        };
+        std::fs::read_to_string(dir.join(file))
+            .ok()
+            .map(|t| (e.n, t))
+    })?;
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let mut tail = lines[lines.len().saturating_sub(15)..].join("\n");
+    if tail.chars().count() > 1500 {
+        let cut: String = tail
+            .chars()
+            .rev()
+            .take(1500)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        tail = format!("…{cut}");
+    }
+    (!tail.is_empty()).then_some((n, tail))
+}
+
+fn build_prompt(
+    brief: &Brief,
+    history: &[Entry],
+    best: f64,
+    n: u32,
+    eval_tail: Option<&(u32, String)>,
+) -> String {
     let mut p = format!(
         "You are running experiment #{n} of an automated improvement loop.\n\nGOAL: {}\nMETRIC: {} ({} is better), currently best = {best}.\nThe metric comes from `{}`; the harness runs it for you after you finish.\n",
         brief.goal,
@@ -385,6 +421,16 @@ fn build_prompt(brief: &Brief, history: &[Entry], best: f64, n: u32) -> String {
                 e.n, e.outcome, e.summary
             ));
         }
+    }
+    if let Some((from, tail)) = eval_tail {
+        let which = if *from == 0 {
+            "the baseline".to_string()
+        } else {
+            format!("experiment #{from}")
+        };
+        p.push_str(&format!(
+            "\nOUTPUT OF THE LAST EVAL ({which}, last lines):\n{tail}\n"
+        ));
     }
     p.push_str(
         "\nYou are in an isolated git worktree of the best version so far. Make ONE focused change that you believe will improve the metric. \
@@ -531,7 +577,7 @@ pub fn run_loop(
         let _ = write!(out, "#{n}: ");
         let _ = out.flush();
 
-        let prompt = build_prompt(brief, &log, best, n);
+        let prompt = build_prompt(brief, &log, best, n, last_eval_tail(&dir, &log).as_ref());
         let mut entry = Entry {
             n,
             outcome: Outcome::Failed,
