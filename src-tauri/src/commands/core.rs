@@ -44,6 +44,30 @@ pub async fn core_respond(
     bridge.respond(id, outcome).await
 }
 
+/// The provider saved by the `pipishrimp` CLI (`pipishrimp config export`), so the desktop app
+/// uses the same provider, model and key. `{ok: true, provider}` or `{ok: false, error}`;
+/// never an Err for "not configured" (that is a normal state).
+#[tauri::command]
+pub async fn cli_provider_config() -> Result<Value, String> {
+    let bin = crate::core_bridge::process::resolve_keeper_binary()?;
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(["config", "export"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output())
+        .await
+        .map_err(|_| "timed out reading the pipishrimp config (a keychain prompt may be open)".to_string())?
+        .map_err(|e| format!("could not run pipishrimp: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Ok(serde_json::json!({"ok": false, "error": err}));
+    }
+    match serde_json::from_slice::<Value>(&out.stdout) {
+        Ok(provider) => Ok(serde_json::json!({"ok": true, "provider": provider})),
+        Err(e) => Ok(serde_json::json!({"ok": false, "error": format!("unreadable config: {e}")})),
+    }
+}
+
 #[tauri::command]
 pub async fn core_stop(bridge: State<'_, CoreBridge>) -> Result<(), String> {
     bridge.stop().await

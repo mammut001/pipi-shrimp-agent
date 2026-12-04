@@ -61,7 +61,7 @@ export function SessionFolderBar({
   const outputBinding = isBindingOutput ?? (isBindingFolder === 'output');
 
   return (
-    <div className="px-4 pt-4 pb-2 flex items-center gap-2 flex-wrap" data-testid="session-folder-bar">
+    <div className="px-4 pt-3 pb-1 flex items-center gap-2 flex-wrap" data-testid="session-folder-bar">
       <SessionFolderChip
         kind="project"
         value={projectDir ?? null}
@@ -69,13 +69,16 @@ export function SessionFolderBar({
         onBind={onBindProject}
         onClear={onClearProject}
       />
-      <SessionFolderChip
-        kind="output"
-        value={pipiOutputDir ?? null}
-        isBinding={outputBinding}
-        onBind={onBindOutput}
-        onClear={onClearOutput}
-      />
+      {/* The output folder defaults to a managed location: show it only when the user set one. */}
+      {(pipiOutputDir || outputBinding) && (
+        <SessionFolderChip
+          kind="output"
+          value={pipiOutputDir ?? null}
+          isBinding={outputBinding}
+          onBind={onBindOutput}
+          onClear={onClearOutput}
+        />
+      )}
 
       {/* Terminal toggle button */}
       {showTerminal && (

@@ -45,6 +45,30 @@ pub fn resolve_binary() -> Result<PathBuf, String> {
     ))
 }
 
+/// The binary that should read the saved API key. macOS ties keychain access to the code
+/// signature, so prefer the installed CLI (the one that stored the key) over the bundled
+/// sidecar or a dev build, which would trigger a keychain prompt of their own.
+pub fn resolve_keeper_binary() -> Result<PathBuf, String> {
+    if let Some(p) = std::env::var_os("PIPISHRIMP_BIN").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(p);
+        if usable(&p) {
+            return Ok(p);
+        }
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(Path::new(&home).join(".cargo").join("bin"));
+    }
+    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    for d in dirs {
+        let p = d.join(BIN_NAME);
+        if usable(&p) {
+            return Ok(p);
+        }
+    }
+    resolve_binary()
+}
+
 /// `pipishrimp serve` command (stdio is configured by the bridge).
 pub fn serve_command() -> Result<Command, String> {
     let bin = resolve_binary()?;

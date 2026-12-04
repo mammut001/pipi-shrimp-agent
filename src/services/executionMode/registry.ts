@@ -111,8 +111,10 @@ export const EXECUTION_MODES: readonly ExecutionModeProfile[] = Object.freeze([
     descriptionKey: 'executionMode.danger.description',
     icon: 'bypass',
     riskLevel: 'dangerous',
-    // Full catalog, but keep the existing risky-action approval path instead
-    // of silently inheriting legacy Bypass auto-approval semantics.
+    // Persisted as 'auto-edits' (hydration relies on this id). With the CLI core (the
+    // default) Danger runs with no per-call prompts and the core confirms deleting
+    // operations every time; on the legacy TS path browser tools auto-approve too
+    // (see canAutoApproveTool) while shell/MCP/SSH keep their approval.
     permissionMode: 'auto-edits',
     systemPromptSuffix: DANGER_MODE_HARNESS,
     allowedToolPolicy: 'full',

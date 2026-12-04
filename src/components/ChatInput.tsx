@@ -393,11 +393,6 @@ export function ChatInput({
           </div>
         </div>
 
-        {!isCompact && (
-          <p className="text-center text-[10px] text-gray-400 mt-2 uppercase tracking-tight font-bold">
-            {t('chat.enterHint')} <span className="text-gray-300 mx-1">/</span> {t('chat.newLineHint')}
-          </p>
-        )}
       </div>
     </div>
   );

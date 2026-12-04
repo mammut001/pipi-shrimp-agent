@@ -23,6 +23,20 @@ fn load_cfg(path: &Path) -> (Option<Config>, Option<String>) {
     }
 }
 
+/// The resolved provider as one JSON object (camelCase, same shape as the protocol's
+/// `ProviderConfig`). Contains the API key: only ever written to a client's stdout.
+pub fn provider_export_json(r: &crate::onboarding::resolve::Resolved) -> String {
+    serde_json::json!({
+        "id": r.provider.id,
+        "style": r.provider.style.as_str(),
+        "baseUrl": r.base_url,
+        "model": r.model,
+        "apiKey": r.api_key,
+        "name": r.provider.name,
+    })
+    .to_string()
+}
+
 /// `pipishrimp config show`.
 pub fn config_show(
     cfg_path: &Path,
@@ -802,6 +816,24 @@ pub async fn doctor(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn provider_export_is_camel_case_json_with_the_key() {
+        use crate::onboarding::{providers, resolve::Resolved};
+        let r = Resolved {
+            provider: providers::find("anthropic").unwrap(),
+            base_url: "https://api.anthropic.com/v1".into(),
+            model: "claude-x".into(),
+            api_key: "sk-secret".into(),
+        };
+        let v: serde_json::Value = serde_json::from_str(&provider_export_json(&r)).unwrap();
+        assert_eq!(v["id"], "anthropic");
+        assert_eq!(v["style"], "anthropic");
+        assert_eq!(v["baseUrl"], "https://api.anthropic.com/v1");
+        assert_eq!(v["model"], "claude-x");
+        assert_eq!(v["apiKey"], "sk-secret");
+        assert_eq!(v["name"], "Anthropic");
+    }
+
     use super::*;
     use crate::onboarding::secrets::MemorySecretStore;
     use wiremock::matchers::{method, path};

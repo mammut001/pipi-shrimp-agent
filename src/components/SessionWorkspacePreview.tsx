@@ -548,14 +548,12 @@ export function SessionWorkspacePreviewPane({
 
 function WorkspaceFileGroup({
   title,
-  badge,
   entries,
   selectedFilePath,
   onSelectFile,
   onRevealPath,
 }: {
   title: string;
-  badge: string;
   entries: WorkspaceFileEntry[];
   selectedFilePath: string | null;
   onSelectFile: (path: string) => void;
@@ -567,20 +565,16 @@ function WorkspaceFileGroup({
 
   return (
     <section>
-      <div className="mb-3 flex items-center justify-between px-4">
-        <h3 className="text-[11px] font-bold uppercase tracking-[0.2em] text-[#7a756d]">{title}</h3>
-        <span className="rounded-full bg-[#efede8] px-2 py-0.5 text-[10px] font-semibold text-[#7a756d]">{badge}</span>
-      </div>
-
-      <div className="space-y-1">
+      <h3 className="mb-1 px-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-[#a09a90]">{title}</h3>
+      <div>
         {entries.map((entry) => {
           const isSelected = selectedFilePath === entry.path;
+          const openable = !entry.is_directory && entry.isPreviewable;
           const handleClick = () => {
-            if (entry.is_directory || !entry.isPreviewable) {
+            if (!openable) {
               void onRevealPath(entry.path);
               return;
             }
-
             onSelectFile(entry.path);
           };
 
@@ -589,49 +583,37 @@ function WorkspaceFileGroup({
               key={entry.path}
               type="button"
               onClick={handleClick}
-              className={`flex w-full items-center gap-3 rounded-2xl px-4 py-3 text-left transition-[background-color,color,box-shadow,transform] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+              title={openable ? entry.path : `${entry.path} (opens in Finder)`}
+              className={`flex w-full items-center gap-2 rounded-md py-1 pr-3 text-left text-[13px] transition-colors ${
                 isSelected
-                  ? 'bg-white text-[#2f251a] shadow-[0_10px_26px_rgba(15,23,42,0.06)] ring-1 ring-[#e7e2da]'
-                  : 'text-[#5f5a52] hover:-translate-y-px hover:bg-white/88 hover:text-[#37352f] hover:shadow-[0_8px_18px_rgba(15,23,42,0.035)]'
+                  ? 'bg-[#efede8] font-medium text-[#2f251a]'
+                  : openable
+                    ? 'text-[#4f4a42] hover:bg-[#f5f3ef]'
+                    : 'text-[#8f8a81] hover:bg-[#f5f3ef]'
               }`}
-              style={{ paddingLeft: `${1 + entry.depth * 0.9}rem` }}
+              style={{ paddingLeft: `${0.75 + entry.depth * 0.9}rem` }}
             >
-              {entry.is_directory ? (
-                <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#f1f3f5] text-[#6a7686]">
-                  <svg className="h-4 w-4" fill="currentColor" viewBox="0 0 20 20">
+              <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+                {entry.is_directory ? (
+                  <svg className="h-3.5 w-3.5 text-[#8a94a3]" fill="currentColor" viewBox="0 0 20 20">
                     <path d="M2 6a2 2 0 012-2h4l2 2h4a2 2 0 012 2v1H8a3 3 0 00-3 3v6H4a2 2 0 01-2-2V6z" />
                   </svg>
-                </div>
-              ) : (
-                <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-white shadow-[inset_0_0_0_1px_rgba(231,229,225,0.95)]">
+                ) : (
                   <FileIcon filename={entry.name} />
-                </div>
-              )}
-
-              <div className="min-w-0 flex-1">
-                <p className={`truncate text-sm ${isSelected ? 'font-semibold' : 'font-medium'}`}>{entry.displayName}</p>
-                <p className="mt-0.5 truncate text-[11px] text-[#938d83]">{entry.path}</p>
-              </div>
-
-              {entry.is_directory ? (
-                <span className="rounded-full bg-[#eef1f4] px-2 py-0.5 text-[10px] font-medium text-[#6c7786]">folder</span>
-              ) : entry.isPreviewable ? (
-                <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                  isSelected ? 'bg-[#ece6dd] text-[#5c4f40]' : 'bg-[#f2efea] text-[#7b756d]'
-                }`}>
-                  preview
-                </span>
-              ) : (
-                <span className="rounded-full bg-[#f0efec] px-2 py-0.5 text-[10px] font-medium text-[#8f8a81]">
-                  reveal
-                </span>
-              )}
+                )}
+              </span>
+              <span className="min-w-0 flex-1 truncate">{entry.displayName}</span>
             </button>
           );
         })}
       </div>
     </section>
   );
+}
+
+function baseName(path: string): string {
+  const trimmed = path.replace(/[\\/]+$/, '');
+  return trimmed.slice(Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\')) + 1) || trimmed;
 }
 
 export function SessionWorkspaceFileManagerPane({
@@ -664,70 +646,52 @@ export function SessionWorkspaceFileManagerPane({
 
   return (
     <div className={`flex h-full min-h-0 flex-col ${workspacePreviewChrome.shellBg}`}>
-      <div className={`${workspacePreviewChrome.toolbar} px-4 py-4`}>
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <p className="text-[11px] font-bold uppercase tracking-[0.2em] text-[#8a867f]">File Manager</p>
-            <h2 className="mt-2 text-lg font-semibold tracking-tight text-[#2f251a]">Session workspace</h2>
-            <p className="mt-1 text-xs leading-5 text-[#6f6e69]">
-              Preview-friendly files stay clickable. Other files and folders still open in Finder for quick inspection.
-            </p>
-          </div>
-
-          <button
-            type="button"
-            onClick={onRefresh}
-            className={workspacePreviewChrome.actionButton}
-          >
-            {isRefreshing ? 'Refreshing...' : 'Refresh'}
-          </button>
-        </div>
-
-        {workDir && (
+      <div className="flex items-center justify-between gap-2 border-b border-[#ecebe7] px-3 py-2.5">
+        {workDir ? (
           <button
             type="button"
             onClick={() => void onRevealPath(workDir)}
-            className="mt-4 w-full truncate rounded-[18px] border border-[#e7e5e1] bg-white/92 px-3 py-2.5 text-left text-[11px] font-medium text-[#686158] shadow-[0_1px_2px_rgba(15,23,42,0.02)] transition-[background-color,border-color,color,box-shadow,transform] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] hover:-translate-y-px hover:border-[#ded9d1] hover:bg-white hover:text-[#37352f] hover:shadow-[0_8px_18px_rgba(15,23,42,0.05)]"
+            className="min-w-0 truncate text-left text-sm font-semibold text-[#2f251a] hover:underline"
             title={workDir}
           >
-            {workDir}
+            {baseName(workDir)}
           </button>
+        ) : (
+          <span className="text-sm font-semibold text-[#2f251a]">Files</span>
         )}
-
-        {isTruncated && (
-          <div className="mt-3 rounded-2xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] leading-5 text-amber-700">
-            File listing is trimmed to the first {MAX_SCAN_ENTRIES} entries for responsiveness.
-          </div>
-        )}
+        <button
+          type="button"
+          onClick={onRefresh}
+          className="shrink-0 rounded-md px-2 py-1 text-xs text-[#6f6e69] hover:bg-[#efede8]"
+        >
+          {isRefreshing ? '…' : 'Refresh'}
+        </button>
       </div>
 
-      <div className="flex-1 min-h-0 space-y-6 overflow-y-auto px-3 py-4">
+      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-1 py-3">
         {!workDir ? (
-          <div className="rounded-[24px] border border-dashed border-[#ddd9d1] bg-white/72 px-5 py-6 text-sm leading-6 text-[#7a756d]">
-            The file manager appears once the current chat session has a working directory.
-          </div>
+          <p className="px-3 text-xs text-[#8f8a81]">Files appear once the chat has a working folder.</p>
         ) : entries.length === 0 ? (
-          <div className="rounded-[24px] border border-dashed border-[#ddd9d1] bg-white/72 px-5 py-6 text-sm leading-6 text-[#7a756d]">
-            No files detected yet. Run a task that writes docs or artifacts, then refresh this panel.
-          </div>
+          <p className="px-3 text-xs text-[#8f8a81]">No files yet.</p>
         ) : (
           <>
             <WorkspaceFileGroup
-              title="Generated Docs"
-              badge="preferred"
+              title="Docs"
               entries={generatedEntries}
               selectedFilePath={selectedFilePath}
               onSelectFile={onSelectFile}
               onRevealPath={onRevealPath}
             />
             <WorkspaceFileGroup
-              title="Workspace Files"
-              badge="session"
+              title="Files"
               entries={workspaceEntries}
               selectedFilePath={selectedFilePath}
               onSelectFile={onSelectFile}
               onRevealPath={onRevealPath}
             />
+            {isTruncated && (
+              <p className="px-3 text-[11px] text-[#a09a90]">Showing the first {MAX_SCAN_ENTRIES} entries.</p>
+            )}
           </>
         )}
       </div>

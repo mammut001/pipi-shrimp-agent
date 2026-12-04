@@ -95,7 +95,8 @@ export const useUIStore = create<UIState>((set) => ({
   selectedResumeTemplates: {},
 
   // Agentic UI State
-  rightPanelVisible: true,
+  // Quiet by default (CLI-like): the side panel opens on demand or when the browser starts.
+  rightPanelVisible: false,
   agentPanelTab: 'main' as const,
   agentInstructions: safeLocalStorageGet(AGENT_INSTRUCTIONS_STORAGE_KEY) || getDefaultAgentInstructions(),
   taskProgress: [],

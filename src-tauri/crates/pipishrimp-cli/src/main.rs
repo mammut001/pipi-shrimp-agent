@@ -5,7 +5,7 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand, ValueEnum};
 use pipishrimp_cli::client::Client;
 use pipishrimp_cli::cmds;
-use pipishrimp_cli::headless::{run_headless, RunOptions, EXIT_FAILED, EXIT_USAGE};
+use pipishrimp_cli::headless::{run_headless, RunOptions, EXIT_FAILED, EXIT_OK, EXIT_USAGE};
 use pipishrimp_cli::launcher::default_launcher;
 use pipishrimp_cli::onboarding::resolve::{resolve, Overrides, ResolveError};
 use pipishrimp_cli::onboarding::{config, providers, secrets, state};
@@ -84,6 +84,8 @@ impl From<PermissionModeArg> for PermissionMode {
 enum ConfigCmd {
     /// Print provider, model, base URL and whether an API key is stored (never the key)
     Show,
+    /// Print the active provider as JSON for GUI clients (INCLUDES the API key; stdout only)
+    Export,
     /// Change a non-secret setting
     Set {
         #[command(subcommand)]
@@ -362,6 +364,27 @@ async fn real_main(cli: Cli) -> i32 {
                     &mut std::io::stdout(),
                 ),
                 None => no_config_dir(),
+            }
+        }
+        Some(Command::Config {
+            action: Some(ConfigCmd::Export),
+        }) => {
+            let store = secrets::default_store();
+            let cfg = config::load().ok().flatten();
+            match pipishrimp_cli::onboarding::resolve::resolve(
+                &Overrides::default(),
+                cfg.as_ref(),
+                &|k| std::env::var(k).ok(),
+                store.as_ref(),
+            ) {
+                Ok(r) => {
+                    println!("{}", pipishrimp_cli::cmds::provider_export_json(&r));
+                    EXIT_OK
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    EXIT_FAILED
+                }
             }
         }
         Some(Command::Config {

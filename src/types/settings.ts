@@ -106,6 +106,10 @@ export interface SettingsState {
   agentSettings: AgentSettings;      // Agent behavior settings
   visionSettings: VisionSettings;
   windowsShellProfile: WindowsShellProfile;
+  /** Provider read from the pipishrimp CLI (not persisted; wins over the app's own configs). */
+  cliConfig: ApiConfig | null;
+  /** Why the CLI provider could not be read (null when fine or not asked yet). */
+  cliConfigError: string | null;
   /** OpenRouter price table metadata (null until the backend table loads) */
   pricingTableMeta: RemotePricingMeta | null;
 
@@ -199,6 +203,7 @@ export interface SettingsState {
   updateAgentSettings: (settings: Partial<AgentSettings>) => void;
   updateVisionSettings: (settings: Partial<VisionSettings>) => void;
   setWindowsShellProfile: (profile: WindowsShellProfile) => void;
+  setCliConfig: (config: ApiConfig | null, error?: string | null) => void;
 
   /**
    * Get pricing for a specific model (custom or default)

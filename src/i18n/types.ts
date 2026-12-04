@@ -57,6 +57,11 @@ export type TranslationKeys = {
   'nav.browser': string;
   'nav.skill': string;
   'nav.diagnostics': string;
+  'cliProvider.title': string;
+  'cliProvider.notRead': string;
+  'cliProvider.hint': string;
+  'cliProvider.refresh': string;
+  'cliProvider.advanced': string;
   'extras.title': string;
   'extras.hint': string;
   'extras.resume': string;

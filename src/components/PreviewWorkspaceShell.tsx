@@ -12,7 +12,6 @@ import {
   SessionWorkspacePreviewPane,
   workspacePreviewChrome,
 } from './SessionWorkspacePreview';
-import { t } from '@/i18n';
 
 export interface PreviewWorkspaceShellProps {
   workspaceMode: 'chat' | 'preview';
@@ -49,12 +48,7 @@ export function PreviewWorkspaceShell({
         data-testid="preview-workspace-toolbar"
       >
         <div className="flex items-center justify-between gap-4">
-          <div>
-            <p className={workspacePreviewChrome.eyebrow}>{t('chat.workspaceView')}</p>
-            <p className={workspacePreviewChrome.secondaryText}>
-              {t('chat.workspaceViewDescription')}
-            </p>
-          </div>
+          <span />
 
           <ChatWorkspaceModeToggle
             mode={workspaceMode}
@@ -65,12 +59,6 @@ export function PreviewWorkspaceShell({
       </div>
       <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden">
         <div className="flex w-[420px] min-w-[360px] max-w-[460px] flex-col border-r border-[#e9e9e7] bg-[#fbfbfa] shadow-[inset_-1px_0_0_rgba(255,255,255,0.6)]">
-          <div className="border-b border-[#e9e9e7] bg-[#fbfbfa]/92 px-4 py-3 shadow-[0_1px_0_rgba(255,255,255,0.72)]">
-            <p className={workspacePreviewChrome.eyebrow}>{t('chat.conversationPanel')}</p>
-            <p className={workspacePreviewChrome.secondaryText}>
-              {t('chat.conversationPanelDescription')}
-            </p>
-          </div>
           <div className="flex-1 min-h-0 min-w-0">{chat}</div>
         </div>
 

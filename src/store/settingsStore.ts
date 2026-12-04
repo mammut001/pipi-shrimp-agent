@@ -52,6 +52,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   agentSettings: DEFAULT_AGENT_SETTINGS,
   visionSettings: DEFAULT_VISION_SETTINGS_STATE,
   windowsShellProfile: DEFAULT_WINDOWS_SHELL_PROFILE,
+  cliConfig: null,
+  cliConfigError: null,
   pricingTableMeta: null,
 
   // ========== Imported Files Methods ==========
@@ -157,7 +159,11 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
    * Get the currently active API configuration
    */
   getActiveConfig: () => {
-    const { apiConfigs, activeConfigId } = get();
+    const { apiConfigs, activeConfigId, cliConfig } = get();
+    // The pipishrimp CLI's saved provider is the source of truth when it exists.
+    if (cliConfig?.apiKey) {
+      return cliConfig;
+    }
     const resolvedActiveId = resolvePreferredActiveConfigId(apiConfigs, activeConfigId);
     if (!resolvedActiveId) {
       return null;
@@ -390,6 +396,10 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     }
   },
 
+  setCliConfig: (config, error = null) => {
+    set({ cliConfig: config, cliConfigError: config ? null : error });
+  },
+
   setWindowsShellProfile: (profile: WindowsShellProfile) => {
     set({ windowsShellProfile: profile });
     try {
@@ -580,4 +590,4 @@ void initializeSettings().catch((err) => {
 });
 
 export type { ApiConfig } from '../types/settings';
-
+

@@ -403,6 +403,7 @@ pub fn run() {
             commands::core::core_request,
             commands::core::core_respond,
             commands::core::core_stop,
+            commands::core::cli_provider_config,
             // Startup health
             get_startup_health,
         ])

@@ -51,7 +51,8 @@ describe('SessionFolderBar', () => {
 
     expect(screen.getByTestId('session-folder-bar')).toBeTruthy();
     expect(screen.getByTestId('project-folder-empty')).toBeTruthy();
-    expect(screen.getByTestId('pipi-output-folder-empty')).toBeTruthy();
+    // The output folder defaults to a managed location and stays hidden until the user sets one.
+    expect(screen.queryByTestId('pipi-output-folder-empty')).toBeNull();
     expect(screen.queryByTestId('terminal-toggle-button')).toBeNull();
   });
 
@@ -112,9 +113,6 @@ describe('SessionFolderBar', () => {
 
     fireEvent.click(screen.getByTestId('project-folder-empty'));
     expect(onBindProject).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(screen.getByTestId('pipi-output-folder-empty'));
-    expect(onBindOutput).toHaveBeenCalledTimes(1);
   });
 
   it('renders bound chips and fires bind / clear callbacks', () => {
