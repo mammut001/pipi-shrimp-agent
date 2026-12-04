@@ -207,4 +207,125 @@ mod tests {
         assert!(!p.contains("project-context"));
         assert!(l.plugins().expand_command("/review x").is_some());
     }
+
+    // ---- connect sequence, against a scripted in-memory core ----
+    use crate::client::DuplexTransport;
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    /// A core that records every request and answers by method name. `config.set` can be made to
+    /// fail with the given RPC error code.
+    fn scripted_core(config_set_error: Option<i32>) -> (Client, Arc<Mutex<Vec<Value>>>) {
+        let (t, server_end) = DuplexTransport::pair();
+        let (client, _events) = Client::connect(Box::new(t));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let _keep_events_open = _events;
+            let (r, mut w) = tokio::io::split(server_end);
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                log.lock().unwrap().push(req.clone());
+                let reply = match req["method"].as_str().unwrap() {
+                    "initialize" => json!({"protocolVersion": 1, "coreVersion": "t", "tools": []}),
+                    "session.create" => json!({"sessionId": "s-new"}),
+                    "config.set" => {
+                        if let Some(code) = config_set_error {
+                            let e = json!({"id": req["id"], "error": {"code": code, "message": "boom"}});
+                            w.write_all(format!("{e}\n").as_bytes()).await.unwrap();
+                            continue;
+                        }
+                        json!({})
+                    }
+                    other => panic!("unexpected {other}"),
+                };
+                let m = json!({"id": req["id"], "result": reply});
+                w.write_all(format!("{m}\n").as_bytes()).await.unwrap();
+            }
+        });
+        (client, seen)
+    }
+
+    fn resolved() -> Resolved {
+        Resolved {
+            provider: crate::onboarding::providers::find("anthropic").unwrap(),
+            base_url: "https://api.example/v1".into(),
+            model: "claude-x".into(),
+            api_key: "sk-secret".into(),
+        }
+    }
+
+    fn methods(seen: &Arc<Mutex<Vec<Value>>>) -> Vec<String> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .map(|r| r["method"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn start_initializes_configures_the_provider_then_creates_the_session_here() {
+        let (client, seen) = scripted_core(None);
+        let r = resolved();
+        let id = start(&client, ClientKind::Tui, vec![], Some(&r))
+            .await
+            .unwrap();
+        assert_eq!(id, "s-new");
+        assert_eq!(
+            methods(&seen),
+            ["initialize", "config.set", "session.create"]
+        );
+
+        let log = seen.lock().unwrap();
+        let cfg = &log[1]["params"];
+        assert_eq!(cfg["key"], "provider");
+        assert_eq!(cfg["value"]["id"], "anthropic");
+        assert_eq!(cfg["value"]["model"], "claude-x");
+        assert_eq!(cfg["value"]["baseUrl"], "https://api.example/v1");
+        assert_eq!(
+            cfg["value"]["apiKey"], "sk-secret",
+            "the core needs the key"
+        );
+        let create = &log[2]["params"];
+        assert_eq!(create["model"], "claude-x");
+        assert_eq!(
+            create["projectFolder"]
+                .as_str()
+                .map(std::path::PathBuf::from),
+            std::env::current_dir().ok(),
+            "tools run where the CLI was started"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_without_a_provider_skips_config_set() {
+        let (client, seen) = scripted_core(None);
+        start(&client, ClientKind::Tui, vec![], None).await.unwrap();
+        assert_eq!(methods(&seen), ["initialize", "session.create"]);
+        assert!(seen.lock().unwrap()[1]["params"]["model"].is_null());
+    }
+
+    #[tokio::test]
+    async fn a_core_without_config_set_is_tolerated_but_other_failures_are_not() {
+        let (client, _) = scripted_core(Some(pipishrimp_protocol::error_code::METHOD_NOT_FOUND));
+        assert!(apply_provider(&client, &resolved()).await.is_ok());
+
+        let (client, _) = scripted_core(Some(-32000));
+        match apply_provider(&client, &resolved()).await {
+            Err(ClientError::Rpc(e)) => assert_eq!(e.code, -32000),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn context_files_can_be_switched_off_and_say_so() {
+        let l = ContextLoader::default();
+        assert!(!l.enabled());
+        assert!(l.cwd().is_none() && l.notices().is_empty() && l.system_prompt().is_none());
+        assert!(l.describe().contains("disabled"));
+        let mut l = l;
+        assert!(!l.refresh(), "nothing to re-discover when disabled");
+    }
 }
