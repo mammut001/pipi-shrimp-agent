@@ -163,10 +163,13 @@ export default function App() {
 
   return (
     <>
-      <Suspense fallback={<AppLoadingShell />}>
-        {renderMainContent()}
-        {settingsOpen && <Settings />}
-      </Suspense>
+      <Suspense fallback={<AppLoadingShell />}>{renderMainContent()}</Suspense>
+      {/* Own boundary: loading the Settings chunk must not blank the whole window. */}
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <Settings />
+        </Suspense>
+      )}
 
       {/* Keyboard shortcuts modal */}
       <KeyboardShortcutsModal
