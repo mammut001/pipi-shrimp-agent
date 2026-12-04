@@ -291,7 +291,18 @@ impl Agent for ExeAgent {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        let mut child = cmd.spawn()?;
+        // ETXTBSY (os error 26): a script that was just written can still be held open for writing
+        // by a concurrently forked process. It clears within milliseconds, so retry briefly.
+        let mut tries = 0;
+        let mut child = loop {
+            match cmd.spawn() {
+                Err(e) if e.raw_os_error() == Some(26) && tries < 10 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                other => break other?,
+            }
+        };
         let deadline = Instant::now() + Duration::from_secs(self.timeout_secs);
         let status = loop {
             if let Some(st) = child.try_wait()? {
