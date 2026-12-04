@@ -78,4 +78,6 @@ Every chat is saved (the same database the desktop app uses). `pipishrimp -c` (`
 most recent session of the folder you start it in and shows where the conversation stopped. In the chat:
 `/sessions` lists this folder's sessions (newest first, with their age), `/sessions all` lists every folder,
 `/resume <id>` switches to one (Tab completes ids), `/new` starts a fresh one. A new session is named after
-its first message.
+its first message; `/rename <title>` changes the name. `/delete <id>` removes a saved session and its messages
+for good: it describes what it will delete and only does so when you repeat the same command (the current
+session and running ones cannot be deleted).
