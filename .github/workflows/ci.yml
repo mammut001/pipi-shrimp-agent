@@ -64,7 +64,7 @@ jobs:
           cargo metadata --locked --format-version 1 --manifest-path src-tauri/Cargo.toml > /dev/null
           rustfmt --edition 2021 --check src-tauri/src/commands/secure_storage.rs
           cargo check --locked --manifest-path src-tauri/Cargo.toml --lib
-          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib commands::secure_storage::tests
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
 
   website-lint-build:
     name: Website lint & build
