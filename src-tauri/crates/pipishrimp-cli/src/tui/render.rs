@@ -13,7 +13,7 @@ use super::input::layout_input;
 use super::markdown;
 use super::panel;
 use super::state::{Block, ChatState};
-use super::tools::{result_preview, summarize_tool, truncate};
+use super::tools::{relative_to_cwd, result_preview, summarize_tool, truncate};
 
 const TOOL_BODY_MAX_LINES: usize = 200;
 const INPUT_MAX_ROWS: usize = 6;
@@ -168,7 +168,14 @@ pub fn scrollback_lines(
                     Some((_, false)) => ("✓", Color::Green),
                     Some((_, true)) => ("✗", Color::Red),
                 };
-                let summary = truncate(&summarize_tool(name, args), width.saturating_sub(4).max(8));
+                let cwd = std::env::current_dir().ok();
+                let summary = truncate(
+                    &relative_to_cwd(
+                        &summarize_tool(name, args),
+                        cwd.as_deref().and_then(|p| p.to_str()),
+                    ),
+                    width.saturating_sub(4).max(8),
+                );
                 lines.push(Line::from(vec![
                     Span::styled(format!("  {mark} "), Style::default().fg(color)),
                     Span::styled(summary, Style::default().add_modifier(Modifier::BOLD)),

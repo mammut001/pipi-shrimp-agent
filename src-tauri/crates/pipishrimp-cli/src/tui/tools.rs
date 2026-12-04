@@ -88,6 +88,17 @@ pub fn summarize_tool(name: &str, args: &str) -> String {
     format!("{name} {compact}")
 }
 
+/// Paths under `cwd` shown relative (`cwd/src/a.rs` -> `src/a.rs`, `cwd` -> `.`).
+pub fn relative_to_cwd(text: &str, cwd: Option<&str>) -> String {
+    match cwd
+        .map(|d| d.trim_end_matches('/'))
+        .filter(|d| !d.is_empty())
+    {
+        Some(dir) => text.replace(&format!("{dir}/"), "").replace(dir, "."),
+        None => text.to_string(),
+    }
+}
+
 /// First non-empty line of a tool result, for the collapsed preview. Paths under the current
 /// working directory are shown relative, and extra output lines are counted (`(+N lines)`).
 pub fn result_preview(content: &str, max: usize) -> String {
@@ -140,13 +151,7 @@ pub fn result_preview_in(content: &str, max: usize, cwd: Option<&str>) -> String
         return "(no output)".to_string();
     };
     let more = lines.count();
-    let mut first = first.to_string();
-    if let Some(dir) = cwd
-        .map(|d| d.trim_end_matches('/'))
-        .filter(|d| !d.is_empty())
-    {
-        first = first.replace(&format!("{dir}/"), "").replace(dir, ".");
-    }
+    let first = relative_to_cwd(first, cwd);
     let suffix = match more {
         0 => String::new(),
         1 => "  (+1 line)".to_string(),
@@ -158,6 +163,25 @@ pub fn result_preview_in(content: &str, max: usize, cwd: Option<&str>) -> String
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paths_under_the_cwd_are_shown_relative() {
+        let cwd = Some("/work/proj");
+        assert_eq!(
+            relative_to_cwd("list_files /work/proj/src/a.rs", cwd),
+            "list_files src/a.rs"
+        );
+        assert_eq!(
+            relative_to_cwd("list_files /work/proj", cwd),
+            "list_files ."
+        );
+        assert_eq!(
+            relative_to_cwd("read_file /etc/hosts", cwd),
+            "read_file /etc/hosts"
+        );
+        assert_eq!(relative_to_cwd("x /work/proj/", Some("/work/proj/")), "x ");
+        assert_eq!(relative_to_cwd("read_file /a/b", None), "read_file /a/b");
+    }
+
     #[test]
     fn command_results_show_the_output_not_the_json() {
         let ok = r#"{"execution_id":"x","status":"succeeded","stdout":"1 4 9\n16\n","stderr":"","exit_code":0}"#;
