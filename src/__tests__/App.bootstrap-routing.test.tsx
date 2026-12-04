@@ -6,12 +6,10 @@ import { cleanup, render, screen, waitFor } from '@testing-library/react';
 
 const mockGetApiConfig = jest.fn(async () => undefined);
 const mockInitChat = jest.fn(async () => undefined);
-const mockInitSwarm = jest.fn(async () => undefined);
 const mockShowWindow = jest.fn(async () => undefined);
 const mockSetShowShortcuts = jest.fn();
 const mockInitializeTelegramStore = jest.fn(async () => undefined);
 const mockSetupBrowserObservabilityWiring = jest.fn(() => jest.fn());
-const mockSetupTaskDiagnosticsWiring = jest.fn(() => jest.fn());
 const mockUiState = {
   settingsOpen: false,
   currentView: 'workflow',
@@ -31,17 +29,8 @@ jest.mock('@/store/autoresearchStore', () => ({
     selector({ showSetupModal: false }),
 }));
 
-jest.mock('@/store/swarmStore', () => ({
-  useSwarmStore: (selector: (state: { init: typeof mockInitSwarm }) => unknown) =>
-    selector({ init: mockInitSwarm }),
-}));
-
 jest.mock('@/store/browserObservabilityWiring', () => ({
   setupBrowserObservabilityWiring: () => mockSetupBrowserObservabilityWiring(),
-}));
-
-jest.mock('@/services/taskDiagnosticsWiring', () => ({
-  setupTaskDiagnosticsWiring: () => mockSetupTaskDiagnosticsWiring(),
 }));
 
 jest.mock('@/store/telegramStore', () => ({

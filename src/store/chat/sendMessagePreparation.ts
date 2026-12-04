@@ -101,47 +101,6 @@ export async function prepareSendMessageContext(
     useSessionGoalStore.getState().recordTrace(activeSessionId, 'system', '自动续跑触发');
   }
 
-  if (!isPlanMode) {
-    try {
-      const {
-        classifyIntent,
-        buildDelegationPlan,
-        describePlan,
-        runDelegationPlan: executePlan,
-        buildSynthesisPrompt,
-        resolveFollowThrough,
-      } = await import('../../services/orchestration');
-
-      const classification = classifyIntent(content);
-      if (classification.shouldDelegate) {
-        const plan = buildDelegationPlan(classification, content);
-        if (plan.delegate && plan.agents.length > 0) {
-          await addMessage(createMessage('assistant', describePlan(plan)));
-          const currentSession = get().sessions.find((session) => session.id === activeSessionId);
-          // Two-folder model: delegated sub-agents run with the
-          // **Project Folder** as their cwd so they can edit the
-          // user's repo directly. The PiPi Output Folder is
-          // resolved via the helper inside each agent when it
-          // needs to write outputs.
-          sessionWorkDir = resolveSessionProjectDir(currentSession);
-          const delegationResult = await executePlan(plan, activeSessionId, sessionWorkDir);
-          const followThrough = resolveFollowThrough(plan);
-          const synthesisPrompt = buildSynthesisPrompt(plan, delegationResult, followThrough);
-          const synthesisMsg = createMessage('user', synthesisPrompt);
-          synthesisMsg.metadata = {
-            orchestrationPlanId: plan.id,
-            orchestrationPhase: 'synthesis',
-            followThroughMode: followThrough.mode,
-            hidden: true,
-          };
-          await addMessage(synthesisMsg);
-        }
-      }
-    } catch (orchestrationError) {
-      console.warn('[Orchestration] Classification/delegation failed, continuing normally:', orchestrationError);
-    }
-  }
-
   setStreaming(true);
   set({ streamingContent: '', streamingSessionId: activeSessionId });
   updateDiagnosticsTask(diagnosticsTaskId, {

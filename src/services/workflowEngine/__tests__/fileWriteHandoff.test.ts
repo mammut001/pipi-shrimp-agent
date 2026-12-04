@@ -35,7 +35,7 @@ jest.mock('@/services/headless/agentRunner', () => ({
   runHeadlessAgentTurn: (params: any) => mockRunHeadlessAgentTurn(params),
 }));
 
-import { clearAll } from '@/services/swarm/repository';
+import { clearWorkflowInbox as clearAll } from '@/services/workflowNotifier';
 import { notifyOnComplete, readAgentInbox } from '@/services/workflowNotifier';
 import { buildDownstreamAgentPrompt } from '@/services/workflowPromptBuilder';
 import { runAgentWithRetry } from '../agentRunner';

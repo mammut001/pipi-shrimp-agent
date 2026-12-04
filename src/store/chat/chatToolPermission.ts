@@ -144,73 +144,16 @@ export async function resolveSerialToolPermission(
     });
   }
 
-  let parsedAgentArgs: Record<string, unknown> | null = null;
-  try {
-    parsedAgentArgs = JSON.parse(effectiveArgs) as Record<string, unknown>;
-  } catch {
-    parsedAgentArgs = null;
-  }
-
-  const isSwarmTeammateRequest = Boolean(parsedAgentArgs?.team_name && parsedAgentArgs?.name);
-  if (!isSwarmTeammateRequest || !parsedAgentArgs) {
-    return deps.uiStore.getState().waitForPermission({
-      id: tool.id,
-      name: tool.name,
-      arguments: effectiveArgs,
-      description: permissionContext?.description,
-      source: permissionContext?.source,
-      workingDirectory: permissionContext?.workingDirectory,
-      commandPreview: permissionContext?.commandPreview,
-      riskReason: permissionContext?.riskReason,
-      approvalToken: permissionContext?.approvalToken,
-      sessionId: activeSessionId,
-    });
-  }
-
-  const swarm = await deps.loadSwarmModule();
-  const parentCtx = resolveParentAgentContext(deps, activeSessionId, workDir);
-  const swarmProjectRoot = parentCtx.workDir || workDir || undefined;
-  const { useSwarmStore } = await deps.loadSwarmStore();
-  useSwarmStore.getState().init();
-  let activeRun = swarm.getActiveRunForChatSession(activeSessionId);
-  if (!activeRun) {
-    activeRun = swarm.startRun(activeSessionId);
-  }
-  let runtimeTeam = swarm.getTeamByName(String(parsedAgentArgs.team_name));
-  if (!runtimeTeam) {
-    runtimeTeam = (
-      await swarm.createTeam({
-        name: String(parsedAgentArgs.team_name),
-        sessionId: activeSessionId,
-        description: String(parsedAgentArgs.description || `Team ${String(parsedAgentArgs.team_name)}`),
-        leaderName: 'leader',
-        projectRoot: swarmProjectRoot,
-      })
-    ).team;
-  }
-  const { agent: runtimeAgent } = await swarm.spawnAgent({
-    teamId: runtimeTeam.id,
-    name: String(parsedAgentArgs.name),
-    role: 'member',
+  return deps.uiStore.getState().waitForPermission({
+    id: tool.id,
+    name: tool.name,
+    arguments: effectiveArgs,
+    description: permissionContext?.description,
+    source: permissionContext?.source,
+    workingDirectory: permissionContext?.workingDirectory,
+    commandPreview: permissionContext?.commandPreview,
+    riskReason: permissionContext?.riskReason,
+    approvalToken: permissionContext?.approvalToken,
     sessionId: activeSessionId,
-    parentAgentId: parentCtx.agentId,
-    model: typeof parsedAgentArgs.model === 'string' ? parsedAgentArgs.model : undefined,
-    projectRoot: swarmProjectRoot,
   });
-
-  const approved = await swarm.enqueuePermissionInUI({
-    sessionId: activeSessionId,
-    teamId: runtimeTeam.id,
-    agentId: runtimeAgent.id,
-    agentName: String(parsedAgentArgs.name),
-    toolName: tool.name,
-    toolArgs: effectiveArgs,
-  });
-
-  if (!approved) {
-    swarm.failAgent(runtimeAgent.id, deps.t('permission.deniedMessage'));
-    swarm.reconcileRunForChatSession(activeSessionId);
-  }
-
-  return approved;
 }

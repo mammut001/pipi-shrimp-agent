@@ -14,7 +14,6 @@ const mockClearPermissionsForSession = jest.fn();
 const mockGetActiveConfig = jest.fn();
 const mockGetActiveTemplate = jest.fn();
 const mockBuildPrompt = jest.fn();
-const mockClassifyIntent = jest.fn();
 const mockRunMicrocompactCheck = jest.fn();
 const mockTrySessionMemoryCompact = jest.fn();
 const mockGetContextTokenStats = jest.fn();
@@ -74,16 +73,6 @@ jest.mock('../../promptStore', () => ({
       getActiveTemplate: mockGetActiveTemplate,
     }),
   },
-}));
-
-jest.mock('../../../services/orchestration', () => ({
-  classifyIntent: (...args: unknown[]) => mockClassifyIntent(...args),
-  buildDelegationPlan: jest.fn(),
-  describePlan: jest.fn(),
-  runDelegationPlan: jest.fn(),
-  buildSynthesisPrompt: jest.fn(),
-  buildProgressMessage: jest.fn(),
-  resolveFollowThrough: jest.fn(),
 }));
 
 jest.mock('../../../services/prompt/promptBuilder', () => ({
@@ -325,7 +314,6 @@ describe('chatStore sendMessage integration', () => {
     mockGetActiveConfig.mockReset();
     mockGetActiveTemplate.mockReset();
     mockBuildPrompt.mockReset();
-    mockClassifyIntent.mockReset();
     mockRunMicrocompactCheck.mockReset();
     mockTrySessionMemoryCompact.mockReset();
     mockGetContextTokenStats.mockReset();
@@ -370,7 +358,6 @@ describe('chatStore sendMessage integration', () => {
     });
     mockGetActiveTemplate.mockReturnValue({ sections: [] });
     mockBuildPrompt.mockReturnValue({ systemPrompt: 'system prompt' });
-    mockClassifyIntent.mockReturnValue({ shouldDelegate: false });
     mockRunChatTurn.mockImplementation(() => streamOneAssistantReply());
     mockExecuteBatch.mockResolvedValue({
       results: [{ id: 'tool-1', content: 'created /work/out.svg', is_error: false }],
@@ -568,7 +555,6 @@ describe('chatStore sendMessage integration', () => {
 
     await useChatStore.getState().sendMessage('帮我实现一个新的设置项');
 
-    expect(mockClassifyIntent).not.toHaveBeenCalled();
     // Note: chatActions.ts uses a static `import { runChatTurn } from
     // '../../core/QueryEngine'`, so the `jest.mock` above does intercept
     // it and the mock is what we assert against. (Previously this file

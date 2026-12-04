@@ -1,8 +1,43 @@
 import type { WorkflowAgent } from '@/types/workflow';
-import { listUnread, markRead, sendMessage } from '@/services/swarm/messageService';
 import { truncate, type WorkflowInboxPromptItem } from './workflowPromptBuilder';
 
 const WORKFLOW_NOTIFICATION_VERSION = 1;
+
+/** Tiny in-memory inbox that carries agent_output notes between workflow agents of one run. */
+interface InboxMessage {
+  id: string;
+  teamId: string;
+  fromAgentId: string;
+  toAgentId: string;
+  content: string;
+  createdAt: number;
+  read: boolean;
+}
+
+const inbox = new Map<string, InboxMessage>();
+let inboxSeq = 0;
+
+function sendMessage(msg: Omit<InboxMessage, 'id' | 'createdAt' | 'read'> & { messageType?: string }): void {
+  const id = `wfmsg-${++inboxSeq}`;
+  inbox.set(id, {
+    id,
+    teamId: msg.teamId,
+    fromAgentId: msg.fromAgentId,
+    toAgentId: msg.toAgentId,
+    content: msg.content,
+    createdAt: Date.now(),
+    read: false,
+  });
+}
+
+function listUnread(agentId: string): InboxMessage[] {
+  return [...inbox.values()].filter((m) => m.toAgentId === agentId && !m.read);
+}
+
+function markRead(id: string): void {
+  const m = inbox.get(id);
+  if (m) m.read = true;
+}
 
 interface WorkflowNotificationContent {
   version: number;
@@ -94,4 +129,13 @@ export function readAgentInbox(
   }
 
   return promptItems;
+}
+
+/** Test helpers for the in-memory inbox. */
+export function clearWorkflowInbox(): void {
+  inbox.clear();
+}
+
+export function getUnreadWorkflowMessages(agentId: string): unknown[] {
+  return listUnread(agentId);
 }

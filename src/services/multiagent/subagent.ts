@@ -66,32 +66,6 @@ export async function runAgentSync(options: SubagentOptions): Promise<SubagentRe
       // Build subagent system prompt
       const systemPrompt = await buildSubagentPrompt(options);
 
-      // Swarm members run through the CLI core (legacy fallback below).
-      const swarmAgentId = options.parentContext?.teamName ? options.parentContext.agentId : null;
-      if (swarmAgentId && options.parentContext.teamName) {
-        const core = await import('../core/coreSwarmAgentRunner');
-        const legacyShape = (r: { content: string; success: boolean; error?: string }): SubagentResult => ({
-          agentId,
-          content: r.content,
-          success: r.success,
-          ...(r.error ? { error: r.error } : {}),
-        });
-        if (core.shouldRunSwarmMemberViaCore()) {
-          return await core.dispatchSwarmMemberRun<SubagentResult>(
-            {
-              agentId: swarmAgentId,
-              sessionId: options.sessionId,
-              prompt: options.prompt,
-              systemPrompt,
-              workDir: options.parentContext.workDir,
-              model: options.model || undefined,
-            },
-            () => runLegacySubagent(options, agentId, apiConfig, systemPrompt),
-            legacyShape,
-          );
-        }
-      }
-
       return await runLegacySubagent(options, agentId, apiConfig, systemPrompt);
     } catch (e) {
       return {
@@ -131,16 +105,9 @@ async function runLegacySubagent(
 
 /**
  * Run a subagent in background (fire-and-forget with notification).
- * When invoked with a swarm-aware parentContext (has teamName), lifecycle
- * events are recorded in the new swarm runtime.
  */
 export async function runAgentBackground(options: SubagentOptions): Promise<string> {
   const agentId = `agent-bg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-
-  // Resolve the swarm runtime agent ID if running in a swarm context
-  const swarmAgentId = options.parentContext?.teamName
-    ? options.parentContext.agentId
-    : null;
 
   // Fire-and-forget
   (async () => {
@@ -149,75 +116,6 @@ export async function runAgentBackground(options: SubagentOptions): Promise<stri
         ...options,
         runInBackground: false,
       });
-
-      // Record result in swarm runtime if applicable
-      if (swarmAgentId) {
-        try {
-          const swarm = await import('../swarm');
-          const { onAgentFinished } = await import('../swarm/inboxCoordinator');
-          swarm.recordAssistantOutput(swarmAgentId, result.content || '');
-          const agent = swarm.getAgent(swarmAgentId);
-          if (result.success) {
-            swarm.completeAgent(swarmAgentId);
-            if (agent?.currentTaskId) {
-              swarm.completeTask(agent.currentTaskId, result.content?.slice(0, 500));
-            }
-          } else {
-            swarm.failAgent(swarmAgentId, result.error);
-            if (agent?.currentTaskId) {
-              swarm.failTask(agent.currentTaskId, result.error);
-            }
-          }
-
-          // Send task_result message to team leader so inbox polling fires task_result_received
-          if (agent) {
-            const team = swarm.getTeam(agent.teamId);
-            if (team && team.leaderId !== swarmAgentId) {
-              const msgContent = result.success
-                ? (result.content || '')
-                : `FAILED: ${result.error || 'Unknown error'}`;
-              swarm.sendMessage({
-                teamId: agent.teamId,
-                fromAgentId: swarmAgentId,
-                toAgentId: team.leaderId,
-                messageType: 'task_result',
-                content: msgContent,
-                taskId: agent.currentTaskId ?? undefined,
-              });
-            }
-          }
-
-          // Stop inbox polling and process remaining messages
-          onAgentFinished(swarmAgentId);
-
-          // Extract agent memory after successful completion (fire-and-forget)
-          if (result.success && result.content && agent) {
-            swarm.getSwarmBaseDir(options.parentContext?.workDir).then(async baseDir => {
-              await swarm.extractAgentMemory(
-                `${baseDir}/swarm/${agent.teamId}/${swarmAgentId}/memory`,
-                result.content,
-                options.prompt,
-              );
-              // If leader, also extract team memory
-              const team = swarm.getTeam(agent.teamId);
-              if (team && team.leaderId === swarmAgentId) {
-                await swarm.extractTeamMemory(
-                  `${baseDir}/swarm/${agent.teamId}/team-memory`,
-                  result.content,
-                  options.prompt,
-                );
-              }
-            }).catch((e: any) => console.warn('[Subagent] Memory extraction failed:', e));
-          }
-
-          if (agent?.sessionId) {
-            swarm.reconcileRunForChatSession(agent.sessionId);
-          }
-        } catch (_e) {
-          // Swarm runtime recording is best-effort
-          console.warn('[Subagent] Failed to record swarm lifecycle:', _e);
-        }
-      }
 
       // Emit completion event
       const window = getCurrentWindow();
@@ -229,39 +127,6 @@ export async function runAgentBackground(options: SubagentOptions): Promise<stri
         error: result.error,
       });
     } catch (e) {
-      // Record failure in swarm runtime if applicable
-      if (swarmAgentId) {
-        try {
-          const swarm = await import('../swarm');
-          const { onAgentFinished } = await import('../swarm/inboxCoordinator');
-          const errMsg = e instanceof Error ? e.message : String(e);
-          swarm.failAgent(swarmAgentId, errMsg);
-          const agent = swarm.getAgent(swarmAgentId);
-          if (agent?.currentTaskId) {
-            swarm.failTask(agent.currentTaskId, errMsg);
-          }
-          // Send failure task_result to leader so the delegation can resolve
-          if (agent) {
-            const team = swarm.getTeam(agent.teamId);
-            if (team && team.leaderId !== swarmAgentId) {
-              swarm.sendMessage({
-                teamId: agent.teamId,
-                fromAgentId: swarmAgentId,
-                toAgentId: team.leaderId,
-                messageType: 'task_result',
-                content: `FAILED: ${errMsg}`,
-                taskId: agent.currentTaskId ?? undefined,
-              });
-            }
-          }
-          // Stop inbox polling and process remaining messages
-          onAgentFinished(swarmAgentId);
-          if (agent?.sessionId) {
-            swarm.reconcileRunForChatSession(agent.sessionId);
-          }
-        } catch (_) { /* best-effort */ }
-      }
-
       const window = getCurrentWindow();
       await window.emit('subagent-error', {
         agentId,
@@ -340,47 +205,6 @@ ${options.prompt}
 ## Context
 Working directory: ${workingDirLabel}
 `;
-  }
-
-  // Inject swarm memory prompts if running in a swarm context
-  if (options.parentContext?.teamName) {
-    try {
-      const swarm = await import('../swarm');
-      const baseDir = await swarm.getSwarmBaseDir(options.parentContext.workDir);
-      const agentId = options.parentContext.agentId;
-
-      // Find the team to get the teamId
-      const team = swarm.getTeamByName(options.parentContext.teamName);
-      if (team) {
-        if (isCoordinator) {
-          // Coordinator gets team memory for context
-          const teamMemoryPrompt = await swarm.buildTeamMemoryPrompt(
-            `${baseDir}/swarm/${team.id}/team-memory`,
-          );
-          if (teamMemoryPrompt) {
-            base += `\n\n---\n\n## Team Context\n\n${teamMemoryPrompt}`;
-          }
-        } else {
-          // Agent Memory
-          const agentMemoryPrompt = await swarm.buildAgentMemoryPrompt(
-            `${baseDir}/swarm/${team.id}/${agentId}/memory`,
-          );
-          if (agentMemoryPrompt) {
-            base += `\n\n---\n\n${agentMemoryPrompt}`;
-          }
-
-          // Team Memory (read-only for all team agents)
-          const teamMemoryPrompt = await swarm.buildTeamMemoryPrompt(
-            `${baseDir}/swarm/${team.id}/team-memory`,
-          );
-          if (teamMemoryPrompt) {
-            base += `\n\n---\n\n${teamMemoryPrompt}`;
-          }
-        }
-      }
-    } catch (e) {
-      console.warn('[Subagent] Failed to inject memory prompts:', e);
-    }
   }
 
   return base;

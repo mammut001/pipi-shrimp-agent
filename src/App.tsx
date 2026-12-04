@@ -17,9 +17,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useSettingsStore, useChatStore, useUIStore } from '@/store';
 import { useAutoResearchStore } from '@/store/autoresearchStore';
 import { setupBrowserObservabilityWiring } from '@/store/browserObservabilityWiring';
-import { useSwarmStore } from '@/store/swarmStore';
 import { initializeTelegramStore } from '@/store/telegramStore';
-import { setupTaskDiagnosticsWiring } from '@/services/taskDiagnosticsWiring';
 import { initModelPricingTable } from '@/services/modelPricingTable';
 import { ChatBrowserWorkspaceShell } from '@/components/ChatBrowserWorkspaceShell';
 import { useKeyboardShortcuts, KeyboardShortcutsModal } from '@/components/KeyboardShortcutsModal';
@@ -80,7 +78,6 @@ export default function App() {
   const { init: initChat } = useChatStore();
   const settingsOpen = useUIStore((state) => state.settingsOpen);
   const currentView = useUIStore((state) => state.currentView);
-  const initSwarm = useSwarmStore((s) => s.init);
   const showAutoResearchSetupModal = useAutoResearchStore((state) => state.showSetupModal);
 
   // Keyboard shortcuts handler
@@ -92,7 +89,6 @@ export default function App() {
   useEffect(() => {
     let disposed = false;
     let cleanupBrowserObservability: (() => void) | null = null;
-    let cleanupTaskDiagnostics: (() => void) | null = null;
 
     const startBackgroundInitialization = () => {
       // Wrap in Promise.resolve().then() to safely handle functions that may
@@ -102,24 +98,9 @@ export default function App() {
         console.warn('Telegram background initialization failed:', error);
       });
 
-      Promise.resolve().then(() => initSwarm()).catch((error) => {
-        console.warn('Swarm background initialization failed:', error);
-      });
-
       Promise.resolve().then(() => initModelPricingTable()).catch((error) => {
         console.warn('Model pricing initialization failed:', error);
       });
-
-      try {
-        const cleanup = setupTaskDiagnosticsWiring();
-        if (disposed) {
-          cleanup();
-          return;
-        }
-        cleanupTaskDiagnostics = cleanup;
-      } catch (error) {
-        console.error('Task diagnostics wiring failed:', error);
-      }
 
       try {
         const cleanup = setupBrowserObservabilityWiring();
@@ -160,10 +141,9 @@ export default function App() {
 
     return () => {
       disposed = true;
-      cleanupTaskDiagnostics?.();
       cleanupBrowserObservability?.();
     };
-  }, [getApiConfig, initChat, initSwarm]);
+  }, [getApiConfig, initChat]);
 
   // Render active page based on currentView
   // Note: 'browser' view is deprecated - browser is now a dock mode in chat view

@@ -378,36 +378,6 @@ export const useChatStore = create<ChatState>()(
           );
         });
         runtimeListenerCleanups.push(unlistenToolError);
-
-        const swarmModule = await import('../services/swarm');
-        const unsubscribeSwarmTaskResults = swarmModule.swarmEvents.on('task_result_received', async (detail) => {
-          try {
-            const { findDelegationForAgent } = await import('../services/orchestration');
-            if (findDelegationForAgent(detail.fromAgentId)) {
-              return;
-            }
-          } catch {
-            // ignore orchestration availability issues here
-          }
-
-          const team = swarmModule.getTeam(detail.teamId);
-          if (!team?.sessionId) {
-            return;
-          }
-          if (!get().sessions.some((session) => session.id === team.sessionId)) {
-            return;
-          }
-          const fromAgent = swarmModule.getAgent(detail.fromAgentId);
-          const agentName = fromAgent?.name || detail.fromAgentId.slice(-8);
-          const task = detail.taskId ? swarmModule.getTask(detail.taskId) : undefined;
-          const taskDesc = task?.description?.slice(0, 80) ?? 'task';
-          await get().addMessageToSession(
-            team.sessionId,
-            createMessage('user', `[Swarm] Teammate "${agentName}" completed "${taskDesc}":\n\n${detail.content}`),
-          );
-          useUIStore.getState().addNotification('success', `Teammate "${agentName}" finished: ${taskDesc}`, team.sessionId);
-        });
-        runtimeListenerCleanups.push(unsubscribeSwarmTaskResults);
       } catch (error) {
         console.error('Failed to load sessions:', error);
         try {
