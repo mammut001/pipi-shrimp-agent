@@ -1,7 +1,21 @@
 # 设计文档:抽出独立 CLI(agent core),桌面前端降级为客户端
 
-状态:草案 / 待评审
+状态:已实施(见下方「实施状态」);本文其余部分保留设计时的推理
 日期:2026-12-03
+
+## 实施状态(2026-12-04)
+
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| 0 | 协议与边界 | 完成(JSON-RPC/NDJSON,golden 测试,`protocolVersion`) |
+| 1–2 | 能力外置 / 核心去 Tauri | 完成(`pipishrimp-engine` 与 `pipishrimp-core` 不依赖 Tauri) |
+| 3 | `pipishrimp run` 与 `serve` | 完成 |
+| 4 | TUI | 完成(onboarding、斜杠命令补全、orchestrator 面板、会话管理) |
+| 5 | 桌面前端改为协议客户端 | 基本完成:聊天、workflow、headless agent、浏览器能力默认走 core;桌面使用 CLI 保存的 provider(`config export`);尚缺真机端到端验收 |
+| 6 | 迁到 Rust core | 完成(core 直接用 Rust 实现,方案 B) |
+
+方向上的后续取舍(与最初设计不同):沙箱已删除,改为"删除类调用每次确认";Swarm、TS 自动编排、TS AutoResearch 已删除,
+委派统一为 core 的 Orchestrator,研究循环为命令行 `pipishrimp research`;Workflow 保留。
 
 ## 1. 目标与非目标
 
