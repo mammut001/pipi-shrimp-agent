@@ -273,3 +273,89 @@ pub trait PermissionGate: Send + Sync {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tc() -> ToolCall {
+        ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        }
+    }
+
+    #[test]
+    fn constructors_set_role_and_linkage() {
+        let u = ChatMessage::user("hi");
+        assert_eq!((u.role, u.content.as_str()), (Role::User, "hi"));
+        assert!(u.tool_calls.is_empty() && u.tool_call_id.is_none() && !u.is_error);
+
+        let a = ChatMessage::assistant("ok", vec![tc()]);
+        assert_eq!(a.role, Role::Assistant);
+        assert_eq!(a.tool_calls.len(), 1);
+
+        let t = ChatMessage::tool_result("c1", "boom", true);
+        assert_eq!(t.role, Role::Tool);
+        assert_eq!(t.tool_call_id.as_deref(), Some("c1"));
+        assert!(t.is_error);
+    }
+
+    #[test]
+    fn stored_message_json_omits_empty_fields() {
+        // Messages are persisted: the shape must stay small and stable.
+        assert_eq!(
+            serde_json::to_value(ChatMessage::user("hi")).unwrap(),
+            json!({"role": "user", "content": "hi"})
+        );
+        assert_eq!(
+            serde_json::to_value(ChatMessage::tool_result("c1", "x", false)).unwrap(),
+            json!({"role": "tool", "content": "x", "tool_call_id": "c1"})
+        );
+        let v = serde_json::to_value(ChatMessage::tool_result("c1", "x", true)).unwrap();
+        assert_eq!(v["is_error"], true);
+    }
+
+    #[test]
+    fn older_stored_messages_without_optional_fields_still_load() {
+        let m: ChatMessage =
+            serde_json::from_value(json!({"role": "assistant", "content": "done"})).unwrap();
+        assert_eq!(m, ChatMessage::assistant("done", vec![]));
+        for role in ["system", "user", "assistant", "tool"] {
+            let m: ChatMessage =
+                serde_json::from_value(json!({"role": role, "content": ""})).unwrap();
+            assert_eq!(serde_json::to_value(m.role).unwrap(), role);
+        }
+        assert!(
+            serde_json::from_value::<ChatMessage>(json!({"role": "bot", "content": ""})).is_err()
+        );
+    }
+
+    #[test]
+    fn tool_spec_and_output_helpers() {
+        let s = ToolSpec::new("read_file", true, RiskLevel::Low);
+        assert_eq!(
+            (s.name.as_str(), s.read_only, s.risk),
+            ("read_file", true, RiskLevel::Low)
+        );
+        assert_eq!(s.input_schema, json!({"type": "object"}));
+        assert!(s.description.is_empty());
+
+        assert_eq!(
+            ToolOutput::ok("fine"),
+            ToolOutput {
+                content: "fine".into(),
+                is_error: false
+            }
+        );
+        assert_eq!(
+            ToolOutput::error("bad"),
+            ToolOutput {
+                content: "bad".into(),
+                is_error: true
+            }
+        );
+    }
+}
