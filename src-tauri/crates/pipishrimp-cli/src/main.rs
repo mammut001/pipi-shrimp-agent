@@ -135,6 +135,9 @@ enum ResearchCmd {
         /// Override the brief's experiment cap
         #[arg(long)]
         max_experiments: Option<u32>,
+        /// Model for the experiment agents (a cheaper model keeps long runs affordable)
+        #[arg(long)]
+        model: Option<String>,
     },
     /// Show the experiment log
     Status { dir: Option<std::path::PathBuf> },
@@ -702,7 +705,7 @@ async fn research(action: ResearchCmd) -> i32 {
                 println!("{}", r::status_text(&repo).trim_end());
                 Ok(())
             }
-            ResearchCmd::Run { dir, patience, max_experiments } => {
+            ResearchCmd::Run { dir, patience, max_experiments, model } => {
                 let repo = r::git::toplevel(&dir_of(dir))?;
                 let mut brief = r::load_brief(&repo)?;
                 if let Some(p) = patience {
@@ -710,6 +713,9 @@ async fn research(action: ResearchCmd) -> i32 {
                 }
                 if let Some(m) = max_experiments {
                     brief.max_experiments = m;
+                }
+                if model.is_some() {
+                    brief.model = model;
                 }
                 brief.validate()?;
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

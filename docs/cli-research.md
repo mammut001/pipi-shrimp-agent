@@ -45,6 +45,7 @@ Or from a shell:
 ```bash
 pipishrimp research run            # Ctrl-C stops; the experiment in progress is discarded
 pipishrimp research status         # the log
+pipishrimp research run --model claude-haiku-5-5   # cheaper experiment agents for long runs
 ```
 
 1. The baseline is measured once on `HEAD`.
