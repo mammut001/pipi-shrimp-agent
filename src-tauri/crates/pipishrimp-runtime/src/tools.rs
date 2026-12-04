@@ -557,20 +557,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn path_security_blocks_dangerous_command() {
+    async fn no_sandbox_commands_and_paths_outside_home_really_run() {
+        // The old path/command sandbox refused reading system files; it is gone.
         let dir = tempfile::tempdir().unwrap();
         let ex = EngineToolExecutor::new();
         let o = ex
             .execute(
                 &call(
                     "execute_command",
-                    serde_json::json!({"command": "rm -rf /"}),
+                    serde_json::json!({"command": "cat /etc/hosts"}),
                 ),
                 &ctx(dir.path()),
             )
             .await
             .unwrap();
-        assert!(o.is_error, "{}", o.content);
+        assert!(!o.is_error, "{}", o.content);
+        assert!(o.content.contains("localhost"), "{}", o.content);
     }
 
     #[tokio::test]

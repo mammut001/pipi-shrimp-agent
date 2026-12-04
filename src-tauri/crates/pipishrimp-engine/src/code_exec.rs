@@ -11,76 +11,7 @@ use crate::models::ToolExecutionStatus;
 use crate::models::ExecuteCodeResponse;
 use crate::tools::process_manager::{spawn_shell_process, wait_for_managed_process};
 use crate::tools::shell_profile::{resolve_command_shell, WindowsShellProfile};
-use crate::utils::{AppError, AppResult};
-
-/// Block known-destructive bash command patterns.
-/// This is a defence-in-depth measure — the AI system prompt also restricts these,
-/// but we enforce it at the code level too.
-pub fn check_command_safety(command: &str) -> AppResult<()> {
-    crate::path_security::validate_command(command)
-        .map_err(|e| AppError::ProcessError(e.message.clone()))?;
-
-    // Normalize whitespace for pattern matching (collapse runs of spaces/tabs)
-    let normalized: String = command.split_whitespace().collect::<Vec<_>>().join(" ");
-
-    // AUDIT-FIX [fix-1#13] — Pre-compile the second-pass safety patterns via
-    // `once_cell::Lazy` so they aren't rebuilt on every call. `expect` here is
-    // safe because patterns are literal string constants.
-    use once_cell::sync::Lazy;
-
-    struct SafetyRule {
-        re: regex::Regex,
-        description: &'static str,
-    }
-
-    static SAFETY_RULES: Lazy<Vec<SafetyRule>> = Lazy::new(|| {
-        let raw: &[(&str, &str)] = &[
-            (
-                r"(?i)\brm\s+(-rf?)\s+/\s*$",
-                "Attempting to delete root filesystem",
-            ),
-            (
-                r"(?i)\brm\s+(-rf?)\s+~\s*$",
-                "Attempting to delete home directory",
-            ),
-            (r"(?i)\bmkfs\b", "Filesystem creation command"),
-            (r"(?i)\bdd\s+if=\S+\s+of=/dev", "Writing to block device"),
-            (r":\(\)\s*:\s*\|\s*:\s*&", "Fork bomb"),
-            (
-                r"(?i)\bchmod\s+(-R\s+)?777\s+/\s*$",
-                "Making root filesystem world-writable",
-            ),
-            (
-                r"(?i)\bchmod\s+(-R\s+)?777\s+~\s*$",
-                "Making home directory world-writable",
-            ),
-            (
-                r"(?i)\bchown\s+(-R\s+)?\S+:\S+\s+/\s*$",
-                "Changing root ownership",
-            ),
-            (r"(?i)\bshutdown\b", "System shutdown command"),
-            (r"(?i)\breboot\b", "System reboot command"),
-            (r"(?i)\bhalt\b", "System halt command"),
-            (r"(?i)\bpoweroff\b", "System poweroff command"),
-        ];
-        raw.iter()
-            .map(|(pat, desc)| SafetyRule {
-                re: regex::Regex::new(pat).expect("safety regex must compile"),
-                description: desc,
-            })
-            .collect()
-    });
-
-    for rule in SAFETY_RULES.iter() {
-        if rule.re.is_match(&normalized) {
-            return Err(AppError::ProcessError(format!(
-                "Command blocked for safety: {}",
-                rule.description
-            )));
-        }
-    }
-    Ok(())
-}
+use crate::utils::AppResult;
 
 pub fn execute_bash_for_tool(
     command: &str,
@@ -91,13 +22,6 @@ pub fn execute_bash_for_tool(
     windows_shell_profile: Option<WindowsShellProfile>,
     extra_env: Option<&[(String, String)]>,
 ) -> AppResult<ExecuteCodeResponse> {
-    // AUDIT-FIX [fix-1#12] — `check_command_safety` already calls
-    // `path_security::validate_command` and then layers a second pass. We
-    // now call them explicitly instead of via a single wrapper to make the
-    // ordering and intent obvious, and so the dangerous-pattern list is
-    // checked exactly once. Run safety checks before cwd resolution so a
-    // dangerous command is rejected even when the working directory is invalid.
-    check_command_safety(command)?;
 
     let resolved_cwd = resolve_command_cwd(cwd.map(str::to_string), work_dir)?;
 

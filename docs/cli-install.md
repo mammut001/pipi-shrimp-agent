@@ -44,17 +44,18 @@ pipishrimp runs in **turbo mode by default**: every tool call (file writes,
 shell commands) is auto-approved and nothing prompts. Use it in a project
 folder you trust, or in a disposable sandbox or container.
 
-There is no path or command sandbox (the old blocklists for system
-directories and "dangerous" commands are off in the CLI; set
-`PIPISHRIMP_SANDBOX=1` to bring them back). In their place, **destructive calls
-are confirmed every single time**, in every mode including turbo: `rm`/`rmdir`/
-`unlink`/`shred`, `find -delete`, `git clean`, `git reset --hard`, force pushes,
-`git branch -D`, discarding checkouts, `dd`, and tools whose name says
-delete/remove/drop. The prompt is preceded by a `⚠ destructive` notice, offers
-no "allow for the session" option, and a session grant never covers these
-calls. Where nobody can answer (`pipishrimp run`, orchestrator workers without
-a client) they are refused. Wiping `/` or `~`, `mkfs`, `dd` to a device, fork
-bombs and shutdown commands stay blocked outright.
+There is no sandbox: the old blocklists for system directories, the
+"dangerous command" refusals and the allowed-roots check are deleted from the
+engine, so commands and file paths run as written (the shell is yours). The
+one guard is that **destructive calls are confirmed every single time**, in
+every mode including turbo: `rm`/`rmdir`/`unlink`/`shred`, `find -delete`,
+`git clean`, `git reset --hard`, force pushes, `git branch -D`, discarding
+checkouts, `dd`, and tools whose name says delete/remove/drop. The prompt is
+preceded by a `⚠ destructive` notice, offers no "allow for the session" option,
+and a session grant never covers these calls. Where nobody can answer
+(`pipishrimp run`, orchestrator workers without a client) they are refused.
+A bound project folder still confines file tools to that folder (the
+orchestrator relies on it to scope workers).
 
 `pipishrimp run --permission-mode <mode>` (and the `permissionMode` protocol
 field) can still restrict a run:

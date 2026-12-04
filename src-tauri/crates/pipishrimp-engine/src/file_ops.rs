@@ -14,45 +14,12 @@ pub struct LocalFileToolError {
     pub cause: String,
 }
 
-/// Allowed root directories for file operations (path sandbox)
-pub fn allowed_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        roots.push(home);
-    }
-    // Also allow /tmp for temporary file operations
-    roots.push(PathBuf::from("/tmp"));
-    // macOS surfaces temp files under /var/folders, not /tmp
-    roots.push(std::env::temp_dir());
-    roots
-}
-
-/**
- * Expand ~ to home directory and validate path is within sandbox
- *
- * Converts paths like "~/Desktop" to "/Users/username/Desktop"
- * and ensures the resolved path is inside an allowed root directory.
- * This prevents path traversal attacks like "../../../etc/passwd".
- *
- * SECURITY: Even if HOME is set to a malicious path, we validate that
- * the final resolved path is within an allowed root directory.
- */
+/// Expand a leading `~` to the home directory.
 pub fn expand_home(path: &str) -> PathBuf {
     let path = crate::tools::shell_profile::normalize_windows_native_path(path);
-    if path.starts_with("~") {
+    if path.starts_with('~') {
         if let Some(home) = dirs::home_dir() {
-            let home_str = home.to_string_lossy();
-            let expanded = PathBuf::from(path.replacen("~", &home_str, 1));
-            // AUDIT-FIX [fix-1#1-fb] — Use the shared `is_within_dir` helper
-            // (sibling-prefix safe) instead of the raw `starts_with`. A naive
-            // starts_with would let `~/Desktop-evil` slip past when the home
-            // root is `~/Desktop`.
-            let allowed = allowed_roots();
-            if allowed.iter().any(|root| is_within_dir(&expanded, root)) {
-                return expanded;
-            }
-            // If expanded path is not in allowed roots, fall through to
-            // path without expansion (will likely fail later validation)
+            return PathBuf::from(path.replacen('~', &home.to_string_lossy(), 1));
         }
     }
     PathBuf::from(path)
@@ -107,18 +74,6 @@ pub fn validate_in_scope(
         return Ok(());
     }
 
-    if !crate::path_security::sandbox_enabled() {
-        return Ok(());
-    }
-    let roots = allowed_roots();
-    // AUDIT-FIX [fix-1#1-fc] — Same fix for the fallback HOME/ /tmp check.
-    let is_allowed = roots.iter().any(|root| is_within_dir(canonical, root));
-    if !is_allowed {
-        return Err(AppError::FileError(format!(
-            "Access denied: path '{}' is outside allowed directories (HOME, /tmp)",
-            original_path
-        )));
-    }
     Ok(())
 }
 

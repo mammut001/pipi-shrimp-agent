@@ -135,13 +135,13 @@ describe('AG-23 code.rs test-module extract guards', () => {
     expect(session).toMatch(/^use pipishrimp_engine::code_exec::responses::build_execute_code_response;$/m);
   });
 
-  it('all 6 tauri commands stay in code.rs while the command-safety code lives in the engine crate', () => {
+  it('all 6 tauri commands stay in code.rs while command execution lives in the engine crate', () => {
     const code = read(CODE_RS);
     const engineCodeExec = read('src-tauri/crates/pipishrimp-engine/src/code_exec.rs');
     for (const name of COMMANDS) {
       expect(code).toMatch(new RegExp(`#\\[tauri::command\\]\\s*pub async fn ${name}\\(`));
     }
-    expect(engineCodeExec).toMatch(/^pub fn check_command_safety\(/m);
+    expect(engineCodeExec).not.toMatch(/check_command_safety/); // the command sandbox is gone
     expect(engineCodeExec).toMatch(/^pub fn execute_bash_for_tool\(/m);
     expect(code).toMatch(/^pub use pipishrimp_engine::code_exec::execute_bash_for_tool;$/m);
     expect(code).not.toMatch(/^fn check_command_safety\(/m);

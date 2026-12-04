@@ -36,8 +36,6 @@ pub mod file_ops;
 pub mod mcp;
 pub mod models;
 pub mod path_security;
-#[cfg(test)]
-mod path_security_test;
 pub mod pricing;
 pub mod providers;
 pub mod services;

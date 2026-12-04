@@ -548,12 +548,9 @@ fn evaluate_ssh_exec_policy(
     args: &serde_json::Value,
 ) -> AppResult<PolicyDecision> {
     require_remote_work_dir(args, &req.name)?;
-    let command = args
-        .get("command")
+    args.get("command")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| AppError::InvalidInput("Missing 'command' argument".to_string()))?;
-    crate::path_security::validate_command(command)
-        .map_err(|e| AppError::SecurityError(e.message))?;
 
     let is_bypass = req
         .execution_mode
