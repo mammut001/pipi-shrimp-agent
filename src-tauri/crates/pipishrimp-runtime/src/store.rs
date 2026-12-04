@@ -68,6 +68,10 @@ const PARENT_PREFIX: &str = "[agent-of:";
 fn encode_title(title: &str, parent: Option<&str>) -> String {
     match parent {
         Some(p) => format!("{PARENT_PREFIX}{p}] {title}"),
+        // A user-chosen title (or one taken from a first message) that happens to start with the
+        // marker must not be read back as "worker of <id>": workers are hidden from the session
+        // list and deleted with their parent. A leading space keeps the text and defuses it.
+        None if title.starts_with(PARENT_PREFIX) => format!(" {title}"),
         None => title.to_string(),
     }
 }
@@ -262,7 +266,7 @@ impl SessionStore for SqliteSessionStore {
                         .find(|r| r.role == "user" && !r.content.starts_with(TOOL_RESULT_PREFIX))
                         .and_then(|r| auto_title(&r.content))
                     {
-                        s.title = t;
+                        s.title = encode_title(&t, None);
                     }
                 }
                 database::save_session(&s).map_err(|e| anyhow!("save_session: {e}"))?;
@@ -280,7 +284,9 @@ impl SessionStore for SqliteSessionStore {
                 .into_iter()
                 .find(|s| s.id == id)
                 .ok_or_else(|| anyhow!("no such session: {id}"))?;
-            s.title = title;
+            // Keep a worker's link to its parent: only the visible part of the title changes.
+            let (parent, _) = decode_title(&s.title);
+            s.title = encode_title(&title, parent.as_deref());
             database::save_session(&s).map_err(|e| anyhow!("save_session: {e}"))
         })
         .await
@@ -362,6 +368,53 @@ mod tests {
             decode_title("[agent-of:] x"),
             (None, "[agent-of:] x".into())
         );
+    }
+
+    #[tokio::test]
+    async fn a_title_that_looks_like_the_worker_marker_does_not_hide_or_adopt_a_session() {
+        let s = store();
+        s.create_session(meta("title-top")).await.unwrap();
+        // `/rename [agent-of:other] x` must not turn a session into somebody's worker
+        // (workers are hidden from `session.list` and deleted with their parent).
+        s.rename_session("title-top", "[agent-of:other] sneaky")
+            .await
+            .unwrap();
+        let m = s.get_session("title-top").await.unwrap().unwrap();
+        assert_eq!(m.parent_session_id, None, "{m:?}");
+        assert_eq!(
+            m.title.as_deref().map(str::trim),
+            Some("[agent-of:other] sneaky")
+        );
+
+        // the same through the auto-title from a first message
+        let mut fresh = meta("title-auto");
+        fresh.title = None;
+        s.create_session(fresh).await.unwrap();
+        s.append_messages(
+            "title-auto",
+            &[ChatMessage::user("[agent-of:other] pasted log line")],
+        )
+        .await
+        .unwrap();
+        let m = s.get_session("title-auto").await.unwrap().unwrap();
+        assert_eq!(m.parent_session_id, None, "{m:?}");
+        assert!(m.title.unwrap().contains("pasted log line"));
+    }
+
+    #[tokio::test]
+    async fn renaming_a_worker_keeps_its_parent() {
+        let s = store();
+        let mut w = meta("title-worker");
+        w.parent_session_id = Some("title-parent".into());
+        s.create_session(w).await.unwrap();
+        s.rename_session("title-worker", "new name").await.unwrap();
+        let m = s.get_session("title-worker").await.unwrap().unwrap();
+        assert_eq!(
+            m.parent_session_id.as_deref(),
+            Some("title-parent"),
+            "{m:?}"
+        );
+        assert_eq!(m.title.as_deref(), Some("new name"));
     }
 
     #[tokio::test]
