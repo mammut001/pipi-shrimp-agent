@@ -28,7 +28,10 @@ impl ChildCoreLauncher {
 
     /// Parses `PIPISHRIMP_CORE_CMD` (whitespace-separated program + args).
     pub fn from_env() -> Option<Self> {
-        let cmd = std::env::var("PIPISHRIMP_CORE_CMD").ok()?;
+        Self::parse(&std::env::var("PIPISHRIMP_CORE_CMD").ok()?)
+    }
+
+    fn parse(cmd: &str) -> Option<Self> {
         let mut parts = cmd.split_whitespace().map(String::from);
         let program = parts.next()?;
         Some(Self {
@@ -65,5 +68,32 @@ pub fn default_launcher() -> anyhow::Result<Box<dyn CoreLauncher>> {
     match ChildCoreLauncher::from_env() {
         Some(child) => Ok(Box::new(child)),
         None => Ok(Box::new(InProcessCoreLauncher)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_cmd_splits_program_and_args_on_whitespace() {
+        let c = ChildCoreLauncher::parse("  ssh  host  pipishrimp   serve ").unwrap();
+        assert_eq!(c.program, "ssh");
+        assert_eq!(c.args, ["host", "pipishrimp", "serve"]);
+        let c = ChildCoreLauncher::parse("pipishrimp").unwrap();
+        assert_eq!((c.program.as_str(), c.args.len()), ("pipishrimp", 0));
+    }
+
+    #[test]
+    fn blank_core_cmd_means_in_process() {
+        assert!(ChildCoreLauncher::parse("").is_none());
+        assert!(ChildCoreLauncher::parse("   \t ").is_none());
+    }
+
+    #[test]
+    fn self_serve_runs_this_binary_in_serve_mode() {
+        let c = ChildCoreLauncher::self_serve().unwrap();
+        assert_eq!(c.args, ["serve"]);
+        assert!(!c.program.is_empty());
     }
 }
