@@ -492,3 +492,51 @@ async fn second_compaction_merges_previous_summary() {
     let ctx = SessionContext::from_stored(stored);
     assert!(ctx.marker.unwrap().summarized_messages > 4);
 }
+
+#[tokio::test]
+async fn the_kept_tail_is_sized_by_the_providers_count_not_the_estimate() {
+    // Window 4000, threshold 3200, keep budget 1000 estimated tokens. The provider says the
+    // conversation is ~2.2x what the estimate thinks (dense text), so the tail must shrink by
+    // the same factor or the next compaction follows within a few rounds.
+    let steps = vec![
+        MockStep::Chunks(vec![
+            LlmChunk::ToolCall(call("c1", "t", "{}")),
+            LlmChunk::Usage(TokenUsage {
+                input_tokens: 9000,
+                output_tokens: 1,
+                model: None,
+            }),
+        ]),
+        MockStep::text("SUMMARY-TEXT"),
+        MockStep::text("final"),
+    ];
+    let tools = MockTools::new().tool("t", true, RiskLevel::Low, |_| ToolOutput::ok("short"));
+    let cfg = RuntimeConfig {
+        context_window: Some(4000),
+        compaction: CompactionConfig {
+            reserve_tokens: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let r = rig_with(steps, tools, Arc::new(PolicyGate), cfg, None).await;
+    let msgs: Vec<ChatMessage> = (0..28)
+        .map(|i| {
+            if i % 2 == 0 {
+                ChatMessage::user(big(&format!("U{i}")))
+            } else {
+                ChatMessage::assistant(big(&format!("A{i}")), vec![])
+            }
+        })
+        .collect();
+    preload(&r, &msgs).await;
+    let ev = send(&r, "go", allow_all()).await;
+    assert!(kinds(&ev).contains(&"compaction"), "{:?}", kinds(&ev));
+    let last = r.llm.requests().into_iter().last().unwrap();
+    // summary + at most ~5 kept messages + the tool round; unscaled it keeps about 10 + the round (~13).
+    assert!(
+        last.messages.len() <= 8,
+        "kept {} messages",
+        last.messages.len()
+    );
+}

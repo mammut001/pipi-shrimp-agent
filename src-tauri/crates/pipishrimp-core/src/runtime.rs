@@ -1085,9 +1085,20 @@ impl TurnCtx {
         );
         let threshold = cfg.threshold(window);
         let overhead = compaction::estimate_overhead_tokens(system, &self.specs);
-        if self.estimate_request(overhead) <= threshold {
+        let est_now = self.estimate_request(overhead);
+        if est_now <= threshold {
             return Ok(());
         }
+
+        // The kept tail is sized with the chars/4 estimate, which undercounts dense text (hex,
+        // base64, minified code) by 2-3x: the tail then really holds far more than its budget and
+        // the next compaction follows within a few rounds. Shrink the budget by how far off the
+        // estimate is, as measured by the provider's own count.
+        let heuristic =
+            overhead + compaction::estimate_messages_tokens(&self.ctx.view(self.trunc_upto));
+        let scale = (est_now as f64 / heuristic.max(1) as f64).clamp(1.0, 4.0);
+        let mut cfg = cfg;
+        cfg.keep_recent_ratio /= scale;
 
         let res = if self.summary_failed {
             Ok(None)
