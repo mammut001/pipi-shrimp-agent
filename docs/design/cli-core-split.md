@@ -16,6 +16,7 @@
 
 方向上的后续取舍(与最初设计不同):沙箱已删除,改为"删除类调用每次确认";Swarm、TS 自动编排、TS AutoResearch 已删除,
 委派统一为 core 的 Orchestrator,研究循环为命令行 `pipishrimp research`;Workflow 保留。
+桌面 webview 可调用面也一并收窄:移除 fs、shell 插件及其权限,注销 27 个前端从未调用的 Tauri 命令(含任意 URL 的 `proxy_http_request`、`run_agent`、`open_devtools`),删除遗留的 TS 子代理运行器 `commands/agent.rs`。
 
 ## 1. 目标与非目标
 
