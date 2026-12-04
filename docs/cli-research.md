@@ -36,6 +36,11 @@ creates a template):
 
 ## 2. Run it
 
+In the chat: `/research run` (runs in the background while you keep chatting; its output streams into the
+transcript), `/research status` for the log, `/research stop` to stop after the current experiment.
+
+Or from a shell:
+
 ```bash
 pipishrimp research run            # Ctrl-C stops after the current experiment
 pipishrimp research status         # the log

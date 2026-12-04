@@ -34,6 +34,9 @@ enum Mode {
 struct Services {
     installer: Arc<dyn PluginInstaller>,
     offer_tx: mpsc::UnboundedSender<OfferEvent>,
+    int_tx: mpsc::UnboundedSender<Internal>,
+    /// pid of the running `research run` child, if any.
+    research: Arc<std::sync::Mutex<Option<u32>>>,
 }
 
 /// Installer used when there is no config/data directory (offers then explain why).
@@ -54,6 +57,8 @@ enum Internal {
     Validation(Result<(), String>),
     Models(Result<Vec<String>, String>),
     Sessions(Vec<(String, String)>),
+    /// A line from the background research loop.
+    Note(String),
 }
 
 pub async fn run_tui(
@@ -176,6 +181,8 @@ async fn run(
     let svc = Services {
         installer,
         offer_tx,
+        int_tx: int_tx.clone(),
+        research: Arc::new(std::sync::Mutex::new(None)),
     };
 
     let mut terminal = ratatui::init();
@@ -269,6 +276,7 @@ async fn run(
                     match i {
                         Internal::Models(r) => chat.set_models(r),
                         Internal::Sessions(l) => chat.set_sessions(l),
+                        Internal::Note(line) => chat.notice(line),
                         Internal::Validation(r) => {
                             if let Mode::Onboard(o) = &mut mode {
                                 o.set_validation(r);
@@ -425,6 +433,92 @@ async fn send_user_turn(
     }
 }
 
+/// `/research run|status|stop`: drive the loop as a child process so its output streams
+/// into the transcript while the chat stays usable.
+fn research_command(arg: &str, chat: &mut ChatState, svc: &Services) {
+    use crate::research as r;
+    let repo = match std::env::current_dir()
+        .map_err(anyhow::Error::from)
+        .and_then(|d| r::git::toplevel(&d))
+    {
+        Ok(p) => p,
+        Err(e) => return chat.notice(format!("research: {e}")),
+    };
+    match arg {
+        "status" => chat.notice(r::status_text(&repo).trim_end().to_string()),
+        "stop" => match *svc.research.lock().unwrap() {
+            #[cfg(unix)]
+            Some(pid) => {
+                // SIGINT = "finish the current experiment, then stop".
+                unsafe { libc::kill(pid as i32, libc::SIGINT) };
+                chat.notice("research: stopping after the current experiment...");
+            }
+            _ => chat.notice("research: nothing is running"),
+        },
+        "run" => {
+            if svc.research.lock().unwrap().is_some() {
+                return chat.notice("research: already running (/research stop to end it)");
+            }
+            if let Err(e) = r::load_brief(&repo) {
+                return chat.notice(format!(
+                    "research: {e}\nrun /research (no argument) to plan one with the agent"
+                ));
+            }
+            let exe = match std::env::current_exe() {
+                Ok(e) => e,
+                Err(e) => return chat.notice(format!("research: {e}")),
+            };
+            let mut cmd = tokio::process::Command::new(exe);
+            cmd.args(["research", "run"])
+                .current_dir(&repo)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => return chat.notice(format!("research: could not start: {e}")),
+            };
+            *svc.research.lock().unwrap() = child.id();
+            chat.notice("research: started in the background (/research status, /research stop)");
+            let tx = svc.int_tx.clone();
+            let slot = svc.research.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, BufReader};
+                let out = child.stdout.take().map(|s| BufReader::new(s).lines());
+                let err = child.stderr.take().map(|s| BufReader::new(s).lines());
+                let tx2 = tx.clone();
+                let a = async move {
+                    if let Some(mut l) = out {
+                        while let Ok(Some(line)) = l.next_line().await {
+                            let _ = tx2.send(Internal::Note(format!("research: {line}")));
+                        }
+                    }
+                };
+                let tx3 = tx.clone();
+                let b = async move {
+                    if let Some(mut l) = err {
+                        while let Ok(Some(line)) = l.next_line().await {
+                            let _ = tx3.send(Internal::Note(format!("research: {line}")));
+                        }
+                    }
+                };
+                tokio::join!(a, b);
+                let code = child.wait().await.ok().and_then(|s| s.code());
+                *slot.lock().unwrap() = None;
+                let _ = tx.send(Internal::Note(format!(
+                    "research: finished (exit {})",
+                    code.map(|c| c.to_string())
+                        .unwrap_or_else(|| "signal".into())
+                )));
+            });
+        }
+        other => chat.notice(format!(
+            "research: unknown option `{other}` (run, status, stop)"
+        )),
+    }
+}
+
 /// Returns true to quit.
 #[allow(clippy::too_many_arguments)]
 async fn handle_action(
@@ -478,9 +572,10 @@ async fn handle_action(
                 let t = crate::plugin_cmds::plugins_summary();
                 chat.notice(t);
             }
-            Command::Research => {
+            Command::Research(None) => {
                 send_user_turn(chat, client, "/research", crate::research::IDEATION_PROMPT).await;
             }
+            Command::Research(Some(arg)) => research_command(&arg, chat, svc),
             Command::Orchestrate(arg) => orchestrate(arg, chat, client.as_ref(), store).await,
             Command::Agents { list } => {
                 if let (Some(c), Some(sid)) = (client.as_ref(), chat.session_id.clone()) {

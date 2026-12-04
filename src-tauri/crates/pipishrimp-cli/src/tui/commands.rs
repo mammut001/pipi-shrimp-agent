@@ -135,10 +135,14 @@ const BUILTIN_DEFS: &[Def] = &[
     Def {
         name: "research",
         aliases: &[],
-        hint: None,
+        hint: Some("[run|status|stop]"),
         required: false,
-        desc: "plan an autonomous improve-until-plateau research run",
-        arg: ArgDef::None,
+        desc: "plan (no argument) or run an improve-until-plateau research loop",
+        arg: ArgDef::Fixed(&[
+            ("run", "start the loop in git worktrees (needs a brief)"),
+            ("status", "show the experiment log"),
+            ("stop", "stop after the current experiment"),
+        ]),
     },
     Def {
         name: "plugins",

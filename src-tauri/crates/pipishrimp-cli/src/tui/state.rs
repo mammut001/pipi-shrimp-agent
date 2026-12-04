@@ -62,8 +62,8 @@ pub enum Command {
     Context,
     /// `/plugins` lists installed plugins with their state.
     Plugins,
-    /// `/research` starts the chat that shapes a research brief for `pipishrimp research run`.
-    Research,
+    /// `/research` shapes a brief with the agent; `/research run|status|stop` drives the loop.
+    Research(Option<String>),
     Quit,
     Unknown(String),
 }
@@ -163,7 +163,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
         ("model", id) => Command::Model(id.map(str::to_string)),
         ("context", _) => Command::Context,
         ("plugins", _) => Command::Plugins,
-        ("research", _) => Command::Research,
+        ("research", arg) => Command::Research(arg.map(str::to_string)),
         ("orchestrate", None) => Command::Orchestrate(None),
         ("orchestrate", Some("on" | "true" | "enable")) => Command::Orchestrate(Some(true)),
         ("orchestrate", Some("off" | "false" | "disable")) => Command::Orchestrate(Some(false)),
@@ -852,6 +852,11 @@ mod tests {
             Some(Command::Model(Some("x-1".into())))
         );
         assert_eq!(parse_command("/context"), Some(Command::Context));
+        assert_eq!(parse_command("/research"), Some(Command::Research(None)));
+        assert_eq!(
+            parse_command("/research run"),
+            Some(Command::Research(Some("run".into())))
+        );
         assert_eq!(parse_command("/quit"), Some(Command::Quit));
         assert_eq!(parse_command("/compact"), Some(Command::Compact(None)));
         assert_eq!(
