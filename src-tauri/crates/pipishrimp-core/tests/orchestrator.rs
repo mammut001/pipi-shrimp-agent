@@ -261,6 +261,16 @@ async fn rig_full(
     config: RuntimeConfig,
     pricing: Option<StaticPricing>,
 ) -> Rig {
+    rig_with_gate(orch, worker, config, pricing, Arc::new(PolicyGate)).await
+}
+
+async fn rig_with_gate(
+    orch: PlanFn,
+    worker: PlanFn,
+    config: RuntimeConfig,
+    pricing: Option<StaticPricing>,
+    permissions: Arc<dyn PermissionGate>,
+) -> Rig {
     let llm = Arc::new(Router {
         orch,
         worker,
@@ -276,7 +286,7 @@ async fn rig_full(
             llm: llm.clone(),
             tools: tools.clone(),
             store: store.clone(),
-            permissions: Arc::new(PolicyGate),
+            permissions,
         },
         config,
     );
@@ -1598,4 +1608,45 @@ mod wire {
         let l = c.call("agent.list", json!({"sessionId":"nope"})).await;
         assert_eq!(l["result"]["agents"].as_array().unwrap().len(), 0);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_deleting_call_is_refused_at_once_not_left_waiting_for_a_prompt() {
+    // With an interactive gate nobody answers a worker's permission request; the call used to hang
+    // until the worker timed out. It must now be refused immediately.
+    let worker = script(vec![
+        tools(&[("d1", "execute_command", json!({"command": "rm -rf build"}))]),
+        text("worker done"),
+    ]);
+    let r = rig_with_gate(
+        script(vec![
+            tools(&[(
+                "s1",
+                "spawn_agent",
+                json!({"role":"code","task":"clean the build dir"}),
+            )]),
+            tools(&[("w1", "wait_agents", json!({"timeoutSecs": 20}))]),
+            text("ok"),
+        ]),
+        worker,
+        fast_config(),
+        None,
+        Arc::new(InteractiveGate::new()),
+    )
+    .await;
+    let mut rx = r.send("go", opts(cfg())).await;
+    let t0 = std::time::Instant::now();
+    let done = finished(&mut rx, &r.session, 1).await;
+    assert_eq!(done[0].1, AgentStatus::Done, "{:?}", done[0]);
+    assert!(
+        t0.elapsed() < Duration::from_secs(8),
+        "the worker hung on a prompt"
+    );
+    assert!(
+        r.tools
+            .executed()
+            .iter()
+            .all(|c| c.name != "execute_command"),
+        "the deleting call must not have run"
+    );
 }
