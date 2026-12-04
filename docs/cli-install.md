@@ -30,7 +30,10 @@ cd src-tauri && cargo install --path crates/pipishrimp-cli
 
 ```sh
 pipishrimp                 # interactive session in the current directory
+pipishrimp -c              # continue this folder's latest chat
 pipishrimp run "<prompt>"  # run one task non-interactively and exit
+pipishrimp research run    # improve-until-plateau loop (plan it with /research in the chat; docs/cli-research.md)
+pipishrimp doctor          # check config, keychain, provider, git and pdftotext
 pipishrimp serve           # run as a long-lived server for other front ends
 pipishrimp --help          # authoritative list of commands and flags
 ```
