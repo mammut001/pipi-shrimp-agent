@@ -1613,6 +1613,16 @@ impl TurnCtx {
         // single time: no session grant, no read-only shortcut, and `allow-all`
         // does not skip it. With nobody to answer, the gate denies.
         let destructive = crate::destructive::reason(call);
+        // Worker sessions have nobody to ask (their prompts would hang until the worker's
+        // timeout), so a destructive call there is refused outright.
+        if let Some(why) = &destructive {
+            let is_worker = self.state.meta.lock().unwrap().parent_session_id.is_some();
+            if is_worker {
+                return Err(format!(
+                    "Refused: {why}. Worker agents cannot delete or discard data; report what should be removed instead."
+                ));
+            }
+        }
         if destructive.is_none() {
             if self.state.grants.lock().unwrap().contains(&call.name) {
                 return Ok(());

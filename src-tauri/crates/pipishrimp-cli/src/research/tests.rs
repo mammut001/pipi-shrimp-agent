@@ -35,6 +35,7 @@ fn brief() -> Brief {
         patience: 3,
         max_experiments: 20,
         eval_timeout_secs: 30,
+        agent_timeout_secs: 30,
         notes: String::new(),
         model: None,
     }
@@ -218,4 +219,118 @@ fn brief_roundtrips_and_validates() {
     let mut bad = minimal.clone();
     bad.patience = 0;
     assert!(bad.validate().is_err());
+}
+
+#[test]
+fn parse_metric_edge_cases() {
+    // the prefix must start a word
+    assert_eq!(parse_metric("XMETRIC: 3\nsubMETRIC=4", "METRIC"), None);
+    // the last occurrence decides, even when it is not a number
+    assert_eq!(parse_metric("METRIC: 5\nMETRIC: nan", "METRIC"), None);
+    assert_eq!(parse_metric("METRIC: nan\nMETRIC: 5", "METRIC"), Some(5.0));
+    assert_eq!(parse_metric("METRIC: inf", "METRIC"), None);
+    // an empty prefix never loops
+    assert_eq!(parse_metric("anything", ""), None);
+}
+
+#[test]
+fn empty_metric_prefix_is_rejected() {
+    let mut b = brief();
+    b.metric_prefix = " ".into();
+    assert!(b.validate().is_err());
+}
+
+#[test]
+fn commit_failures_become_failed_experiments_and_leave_nothing_behind() {
+    let d = repo();
+    // A pre-commit-style failure the harness cannot skip: make `git commit` itself fail.
+    sh(d.path(), "git config user.useConfigOnly true");
+    sh(d.path(), "mkdir -p .git/hooks");
+    let (s, out) = {
+        // The agent's change cannot be committed because the index is locked.
+        struct Locker;
+        impl Agent for Locker {
+            fn attempt(&self, wt: &Path, _p: &str) -> Result<String> {
+                std::fs::write(wt.join("score.txt"), "99")?;
+                // Lock the worktree's index so `git add`/`git commit` fail.
+                let gitdir = std::fs::read_to_string(wt.join(".git"))?;
+                let gitdir = gitdir
+                    .trim()
+                    .trim_start_matches("gitdir:")
+                    .trim()
+                    .to_string();
+                std::fs::write(Path::new(&gitdir).join("index.lock"), "")?;
+                Ok("APPROACH: set 99".into())
+            }
+        }
+        let mut out = Vec::new();
+        let mut b = brief();
+        b.patience = 1;
+        let s = run_loop(d.path(), &b, &Locker, &mut out, &AtomicBool::new(false)).unwrap();
+        (s, String::from_utf8(out).unwrap())
+    };
+    assert_eq!(s.best, 10.0);
+    assert!(out.contains("commit failed"), "{out}");
+    assert!(!git::branch_exists(d.path(), "research/exp-1"));
+    assert_eq!(
+        std::fs::read_dir(state_dir(d.path()).join("wt"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn never_reuses_the_number_of_a_surviving_branch() {
+    let d = repo();
+    sh(d.path(), "git branch research/exp-7");
+    let (s, _) = run(d.path(), &brief(), vec!["12", "same", "same", "same"]);
+    assert_eq!(s.best_branch.as_deref(), Some("research/exp-8"));
+    assert!(
+        git::branch_exists(d.path(), "research/exp-7"),
+        "kept work is never deleted"
+    );
+}
+
+#[test]
+fn an_interrupt_mid_experiment_is_not_logged_and_does_not_burn_patience() {
+    let d = repo();
+    let cancel = AtomicBool::new(false);
+    struct CancelsItself<'a>(&'a AtomicBool);
+    impl Agent for CancelsItself<'_> {
+        fn attempt(&self, wt: &Path, _p: &str) -> Result<String> {
+            std::fs::write(wt.join("score.txt"), "50")?;
+            self.0.store(true, Ordering::SeqCst);
+            Ok("APPROACH: x".into())
+        }
+    }
+    let mut out = Vec::new();
+    let s = run_loop(
+        d.path(),
+        &brief(),
+        &CancelsItself(&cancel),
+        &mut out,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(s.stop, "interrupted");
+    assert_eq!(s.experiments, 0);
+    assert_eq!(load_log(d.path()).len(), 1, "only the baseline is logged");
+    assert!(!git::branch_exists(d.path(), "research/exp-1"));
+}
+
+#[test]
+fn a_repository_without_commits_gets_a_clear_error() {
+    let d = tempfile::tempdir().unwrap();
+    sh(d.path(), "git init -q -b main");
+    let mut out = Vec::new();
+    let err = run_loop(
+        d.path(),
+        &brief(),
+        &Script(RefCell::new(vec![])),
+        &mut out,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("no commits"), "{err}");
 }

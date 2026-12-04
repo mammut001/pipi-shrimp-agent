@@ -159,11 +159,17 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
    * Get the currently active API configuration
    */
   getActiveConfig: () => {
-    const { apiConfigs, activeConfigId, cliConfig } = get();
     // The pipishrimp CLI's saved provider is the source of truth when it exists.
+    const { cliConfig } = get();
     if (cliConfig?.apiKey) {
       return cliConfig;
     }
+    return get().getAppActiveConfig();
+  },
+
+  /** The active config among the app's own list (ignores the CLI provider). */
+  getAppActiveConfig: () => {
+    const { apiConfigs, activeConfigId } = get();
     const resolvedActiveId = resolvePreferredActiveConfigId(apiConfigs, activeConfigId);
     if (!resolvedActiveId) {
       return null;
@@ -590,4 +596,4 @@ void initializeSettings().catch((err) => {
 });
 
 export type { ApiConfig } from '../types/settings';
-
+

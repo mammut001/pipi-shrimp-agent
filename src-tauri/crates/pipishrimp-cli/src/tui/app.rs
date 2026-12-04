@@ -314,6 +314,18 @@ async fn run(
     .await;
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
+    // A research run started with /research run must not outlive the chat: SIGINT makes it
+    // kill its agent and eval process groups and clean up its worktree, then exit.
+    #[cfg(unix)]
+    if let Some(pid) = *svc.research.lock().unwrap() {
+        unsafe { libc::kill(pid as i32, libc::SIGINT) };
+        for _ in 0..30 {
+            if unsafe { libc::kill(pid as i32, 0) } != 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
     drop(_stderr_guard);
     result
 }
@@ -548,7 +560,7 @@ fn research_command(arg: &str, chat: &mut ChatState, svc: &Services) {
             Some(pid) => {
                 // SIGINT = "finish the current experiment, then stop".
                 unsafe { libc::kill(pid as i32, libc::SIGINT) };
-                chat.notice("research: stopping after the current experiment...");
+                chat.notice("research: stopping (the experiment in progress is discarded)...");
             }
             _ => chat.notice("research: nothing is running"),
         },

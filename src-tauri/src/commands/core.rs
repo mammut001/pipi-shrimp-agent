@@ -58,6 +58,26 @@ pub async fn cli_provider_config() -> Result<Value, String> {
         .await
         .map_err(|_| "timed out reading the pipishrimp config (a keychain prompt may be open)".to_string())?
         .map_err(|e| format!("could not run pipishrimp: {e}"))?;
+    // An older installed CLI without `config export`: ask the bundled one instead.
+    let out = if !out.status.success()
+        && String::from_utf8_lossy(&out.stderr).contains("unrecognized subcommand")
+    {
+        match crate::core_bridge::process::resolve_binary() {
+            Ok(bundled) => {
+                let mut cmd = tokio::process::Command::new(bundled);
+                cmd.args(["config", "export"])
+                    .stdin(std::process::Stdio::null())
+                    .kill_on_drop(true);
+                tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output())
+                    .await
+                    .map_err(|_| "timed out reading the pipishrimp config".to_string())?
+                    .map_err(|e| format!("could not run pipishrimp: {e}"))?
+            }
+            Err(_) => out,
+        }
+    } else {
+        out
+    };
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Ok(serde_json::json!({"ok": false, "error": err}));

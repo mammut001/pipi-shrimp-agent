@@ -141,7 +141,7 @@ const BUILTIN_DEFS: &[Def] = &[
         arg: ArgDef::Fixed(&[
             ("run", "start the loop in git worktrees (needs a brief)"),
             ("status", "show the experiment log"),
-            ("stop", "stop after the current experiment"),
+            ("stop", "stop; the experiment in progress is discarded"),
         ]),
     },
     Def {

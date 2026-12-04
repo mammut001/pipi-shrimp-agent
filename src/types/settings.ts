@@ -204,6 +204,8 @@ export interface SettingsState {
   updateVisionSettings: (settings: Partial<VisionSettings>) => void;
   setWindowsShellProfile: (profile: WindowsShellProfile) => void;
   setCliConfig: (config: ApiConfig | null, error?: string | null) => void;
+  /** Active config of the app's own list, ignoring the CLI provider (used by the settings form). */
+  getAppActiveConfig: () => ApiConfig | null;
 
   /**
    * Get pricing for a specific model (custom or default)

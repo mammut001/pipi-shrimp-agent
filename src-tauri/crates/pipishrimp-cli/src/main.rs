@@ -716,15 +716,19 @@ async fn research(action: ResearchCmd) -> i32 {
                 let flag = cancel.clone();
                 tokio::spawn(async move {
                     let _ = tokio::signal::ctrl_c().await;
-                    eprintln!("\nstopping after the current experiment (Ctrl-C again to quit now)...");
+                    eprintln!("\nstopping: the experiment in progress is discarded (Ctrl-C again to quit now)...");
                     flag.store(true, std::sync::atomic::Ordering::SeqCst);
                     let _ = tokio::signal::ctrl_c().await;
                     std::process::exit(130);
                 });
-                let model = brief.model.clone();
+                let agent = r::ExeAgent {
+                    model: brief.model.clone(),
+                    timeout_secs: brief.agent_timeout_secs,
+                    cancel: cancel.clone(),
+                };
                 let repo2 = repo.clone();
                 let summary = tokio::task::spawn_blocking(move || {
-                    r::run_loop(&repo2, &brief, &r::ExeAgent { model }, &mut std::io::stdout(), &cancel)
+                    r::run_loop(&repo2, &brief, &agent, &mut std::io::stdout(), &cancel)
                 })
                 .await??;
                 println!(
@@ -740,6 +744,30 @@ async fn research(action: ResearchCmd) -> i32 {
         }
     })
     .await
+}
+
+/// SIGINT/SIGTERM/SIGHUP end a headless run cleanly: tool processes live in their own process
+/// groups (so a timeout can kill them whole), which means neither Ctrl-C in a terminal nor a
+/// `kill` reaches them. Without this they outlive the CLI.
+fn exit_on_signal() {
+    #[cfg(unix)]
+    tokio::spawn(async {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) else {
+            return;
+        };
+        let code = tokio::select! {
+            _ = int.recv() => 130,
+            _ = term.recv() => 143,
+            _ = hup.recv() => 129,
+        };
+        pipishrimp_engine::tools::process_manager::kill_all();
+        std::process::exit(code);
+    });
 }
 
 async fn report(f: impl std::future::Future<Output = anyhow::Result<()>>) -> i32 {
@@ -775,6 +803,7 @@ async fn run(
             return EXIT_USAGE;
         }
     };
+    exit_on_signal();
     let launcher = match default_launcher() {
         Ok(l) => l,
         Err(e) => {

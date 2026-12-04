@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
-import { toApiConfig, CLI_CONFIG_ID } from '../cliProvider';
+import { toApiConfig, CLI_CONFIG_ID, refreshCliProviderOnFocus } from '../cliProvider';
 
 describe('toApiConfig (provider exported by `pipishrimp config export`)', () => {
   it('maps the exported provider onto an app config', () => {
@@ -26,5 +26,11 @@ describe('toApiConfig (provider exported by `pipishrimp config export`)', () => 
     expect(toApiConfig({ id: 'anthropic', model: 'm' })).toBeNull();
     expect(toApiConfig({ id: 'anthropic', apiKey: 'k' })).toBeNull();
     expect(toApiConfig({ id: '', apiKey: 'k', model: 'm' })).toBeNull();
+  });
+});
+
+describe('refreshCliProviderOnFocus', () => {
+  it('does nothing outside the Tauri webview', async () => {
+    await expect(refreshCliProviderOnFocus(Date.now() + 10 * 60 * 1000)).resolves.toBeUndefined();
   });
 });

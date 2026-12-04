@@ -40,8 +40,23 @@ function isTauri(): boolean {
 }
 
 let inflight: Promise<void> | null = null;
+let lastOkAt = 0;
+let lastFailed = false;
 
-/** Re-read the CLI's saved provider. Safe to call often; concurrent calls share one run. */
+/** A focus-triggered re-read is worth it at most this often. */
+export const FOCUS_REFRESH_MIN_MS = 5 * 60 * 1000;
+
+/**
+ * Re-read on window focus, but gently: never right after a failure (a denied or pending
+ * keychain prompt would re-open every time the window regains focus) and at most once per
+ * `FOCUS_REFRESH_MIN_MS`. The Reload button and app start always read.
+ */
+export function refreshCliProviderOnFocus(now: number = Date.now()): Promise<void> {
+  if (lastFailed || now - lastOkAt < FOCUS_REFRESH_MIN_MS) return Promise.resolve();
+  return refreshCliProvider();
+}
+
+/** Re-read the CLI's saved provider. Concurrent calls share one run. */
 export function refreshCliProvider(): Promise<void> {
   if (!isTauri()) return Promise.resolve();
   if (inflight) return inflight;
@@ -53,11 +68,15 @@ export function refreshCliProvider(): Promise<void> {
       if (res.ok) {
         const cfg = toApiConfig(res.provider);
         setCliConfig(cfg, cfg ? null : 'the pipishrimp config is incomplete; run `pipishrimp login`');
+        lastFailed = !cfg;
+        if (cfg) lastOkAt = Date.now();
       } else {
         setCliConfig(null, res.error || 'pipishrimp is not configured; run `pipishrimp login`');
+        lastFailed = true;
       }
     } catch (e) {
       setCliConfig(null, e instanceof Error ? e.message : String(e));
+      lastFailed = true;
     } finally {
       inflight = null;
     }

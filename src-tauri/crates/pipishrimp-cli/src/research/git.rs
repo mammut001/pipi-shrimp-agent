@@ -29,13 +29,35 @@ pub fn toplevel(dir: &Path) -> Result<PathBuf> {
 }
 
 pub fn head(repo: &Path) -> Result<String> {
-    git(repo, &["rev-parse", "HEAD"])
+    git(repo, &["rev-parse", "--verify", "HEAD"]).map_err(|_| {
+        anyhow::anyhow!(
+            "this repository has no commits yet; commit once so experiments have a starting point"
+        )
+    })
 }
 
-/// Uncommitted changes in the main checkout (experiments branch from HEAD, so
-/// these would be silently left out).
+/// Highest N among existing `research/exp-N` branches (0 when there are none).
+pub fn highest_exp_branch(repo: &Path) -> u32 {
+    git(
+        repo,
+        &[
+            "branch",
+            "--list",
+            "research/exp-*",
+            "--format=%(refname:short)",
+        ],
+    )
+    .unwrap_or_default()
+    .lines()
+    .filter_map(|l| l.trim().strip_prefix("research/exp-")?.parse::<u32>().ok())
+    .max()
+    .unwrap_or(0)
+}
+
+/// Uncommitted or untracked changes in the main checkout (experiments branch from HEAD, so
+/// these would be silently left out; `.pipishrimp/` is excluded from the listing).
 pub fn is_dirty(repo: &Path) -> bool {
-    git(repo, &["status", "--porcelain", "--untracked-files=no"])
+    git(repo, &["status", "--porcelain"])
         .map(|s| !s.is_empty())
         .unwrap_or(false)
 }
@@ -106,6 +128,8 @@ pub fn commit_all(wt: &Path, message: &str) -> Result<Option<String>> {
     git(
         wt,
         &[
+            "-c",
+            "commit.gpgsign=false",
             "-c",
             "user.name=pipishrimp",
             "-c",

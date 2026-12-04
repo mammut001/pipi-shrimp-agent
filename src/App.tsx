@@ -17,7 +17,7 @@ import { useSettingsStore, useChatStore, useUIStore } from '@/store';
 import { setupBrowserObservabilityWiring } from '@/store/browserObservabilityWiring';
 import { initializeTelegramStore } from '@/store/telegramStore';
 import { initModelPricingTable } from '@/services/modelPricingTable';
-import { refreshCliProvider } from '@/services/core/cliProvider';
+import { refreshCliProvider, refreshCliProviderOnFocus } from '@/services/core/cliProvider';
 import { ChatBrowserWorkspaceShell } from '@/components/ChatBrowserWorkspaceShell';
 import { useKeyboardShortcuts, KeyboardShortcutsModal } from '@/components/KeyboardShortcutsModal';
 import { NewChatProjectPickerModal } from '@/components/NewChatProjectPickerModal';
@@ -107,10 +107,10 @@ export default function App() {
       }
     };
 
-    // Use the provider saved by the pipishrimp CLI; re-read when the window regains focus
-    // (the user may have run `pipishrimp login` in a terminal meanwhile).
+    // Use the provider saved by the pipishrimp CLI; re-read (gently) when the window regains
+    // focus, since the user may have run `pipishrimp login` in a terminal meanwhile.
     void refreshCliProvider();
-    const onFocus = () => void refreshCliProvider();
+    const onFocus = () => void refreshCliProviderOnFocus();
     window.addEventListener('focus', onFocus);
 
     const init = async () => {

@@ -57,6 +57,9 @@ fn d_max() -> u32 {
 fn d_timeout() -> u64 {
     1800
 }
+fn d_agent_timeout() -> u64 {
+    3600
+}
 
 /// `.pipishrimp/research/brief.json`
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -79,6 +82,9 @@ pub struct Brief {
     pub max_experiments: u32,
     #[serde(default = "d_timeout")]
     pub eval_timeout_secs: u64,
+    /// One experiment's agent step may take at most this long.
+    #[serde(default = "d_agent_timeout")]
+    pub agent_timeout_secs: u64,
     /// Constraints, files in scope, what the papers said: given to every experiment.
     #[serde(default)]
     pub notes: String,
@@ -97,6 +103,7 @@ impl Brief {
             patience: d_patience(),
             max_experiments: d_max(),
             eval_timeout_secs: d_timeout(),
+            agent_timeout_secs: d_agent_timeout(),
             notes: String::new(),
             model: None,
         }
@@ -108,6 +115,9 @@ impl Brief {
         }
         if self.patience == 0 || self.max_experiments == 0 {
             bail!("patience and maxExperiments must be at least 1");
+        }
+        if self.metric_prefix.trim().is_empty() {
+            bail!("metricPrefix must not be empty");
         }
         Ok(())
     }
@@ -180,23 +190,32 @@ fn append_log(repo: &Path, e: &Entry) -> Result<()> {
     Ok(())
 }
 
-/// Last `<prefix>: <number>` (or `=`) in `text`.
+/// The last `<prefix>: <number>` (or `=`) in `text`; the prefix must start a word. When the
+/// last occurrence is not a finite number the result is `None` (a later `METRIC: nan` is not
+/// papered over by an earlier good value).
 pub fn parse_metric(text: &str, prefix: &str) -> Option<f64> {
+    if prefix.is_empty() {
+        return None;
+    }
     let mut found = None;
     for line in text.lines() {
         let mut from = 0;
         while let Some(i) = line[from..].find(prefix) {
-            let rest = line[from + i + prefix.len()..].trim_start_matches([' ', '\t', ':', '=']);
+            let at = from + i;
+            from = at + prefix.len();
+            let word_start = line[..at]
+                .chars()
+                .next_back()
+                .map_or(true, |c| !c.is_alphanumeric() && c != '_');
+            if !word_start {
+                continue;
+            }
+            let rest = line[from..].trim_start_matches([' ', '\t', ':', '=']);
             let tok: String = rest
                 .chars()
                 .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
                 .collect();
-            if let Ok(v) = tok.parse::<f64>() {
-                if v.is_finite() {
-                    found = Some(v);
-                }
-            }
-            from += i + prefix.len();
+            found = tok.parse::<f64>().ok().filter(|v| v.is_finite());
         }
     }
     found
@@ -208,9 +227,34 @@ pub trait Agent {
     fn attempt(&self, worktree: &Path, prompt: &str) -> Result<String>;
 }
 
-/// The real agent: `pipishrimp run` as a child process with the worktree as cwd.
+/// A scratch directory removed on drop.
+struct TmpDir(PathBuf);
+
+impl TmpDir {
+    fn new() -> Result<Self> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let p =
+            std::env::temp_dir().join(format!("pipishrimp-agent-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&p)?;
+        Ok(Self(p))
+    }
+}
+
+impl Drop for TmpDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The real agent: `pipishrimp run` as a child process (own process group) with the worktree as
+/// cwd. Killed with its whole group on timeout or when the run is cancelled.
 pub struct ExeAgent {
     pub model: Option<String>,
+    pub timeout_secs: u64,
+    pub cancel: std::sync::Arc<AtomicBool>,
 }
 
 impl Agent for ExeAgent {
@@ -224,24 +268,59 @@ impl Agent for ExeAgent {
         if let Some(m) = &self.model {
             cmd.args(["--model", m]);
         }
-        let out = cmd.current_dir(worktree).stdin(Stdio::null()).output()?;
-        let text = String::from_utf8_lossy(&out.stdout).to_string();
-        if !out.status.success() {
+        // Output goes to files so a chatty agent can never block on a full pipe.
+        let tmp = TmpDir::new()?;
+        let out_path = tmp.0.join("stdout");
+        let err_path = tmp.0.join("stderr");
+        cmd.current_dir(worktree)
+            .stdin(Stdio::null())
+            .stdout(std::fs::File::create(&out_path)?)
+            .stderr(std::fs::File::create(&err_path)?);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = cmd.spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(self.timeout_secs);
+        let status = loop {
+            if let Some(st) = child.try_wait()? {
+                break st;
+            }
+            if self.cancel.load(Ordering::SeqCst) {
+                kill_group(&mut child);
+                bail!("agent cancelled");
+            }
+            if Instant::now() >= deadline {
+                kill_group(&mut child);
+                bail!("agent timed out after {}s", self.timeout_secs);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let text = std::fs::read_to_string(&out_path).unwrap_or_default();
+        if !status.success() {
+            let err = std::fs::read_to_string(&err_path).unwrap_or_default();
             bail!(
-                "agent run failed ({}): {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-                    .lines()
-                    .last()
-                    .unwrap_or("")
+                "agent run failed ({status}): {}",
+                err.lines().last().unwrap_or("")
             );
         }
         Ok(text)
     }
 }
 
+/// Kill the child and everything in its process group, then reap it.
+fn kill_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Run `eval_cmd` in `wt`; output goes to `log_path`. Killed (whole group) on timeout.
-fn run_eval(wt: &Path, brief: &Brief, log_path: &Path) -> Result<Option<f64>> {
+fn run_eval(wt: &Path, brief: &Brief, log_path: &Path, cancel: &AtomicBool) -> Result<Option<f64>> {
     let log = std::fs::File::create(log_path)?;
     let log2 = log.try_clone()?;
     let mut cmd = Command::new("sh");
@@ -258,14 +337,13 @@ fn run_eval(wt: &Path, brief: &Brief, log_path: &Path) -> Result<Option<f64>> {
         if child.try_wait()?.is_some() {
             break;
         }
-        if Instant::now() >= deadline {
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
+        let timed_out = Instant::now() >= deadline;
+        if timed_out || cancel.load(Ordering::SeqCst) {
+            kill_group(&mut child);
+            if timed_out {
+                bail!("eval timed out after {}s", brief.eval_timeout_secs);
             }
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("eval timed out after {}s", brief.eval_timeout_secs);
+            bail!("eval cancelled");
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -368,7 +446,7 @@ pub fn run_loop(
     let mut log = load_log(repo);
 
     if git::is_dirty(repo) {
-        writeln!(out, "note: uncommitted changes in your checkout are NOT part of the experiments (they branch from the last commit)")?;
+        writeln!(out, "note: uncommitted or untracked files in your checkout are NOT part of the experiments (they branch from the last commit); commit what the eval needs")?;
     }
 
     // 1. Baseline (once).
@@ -384,7 +462,7 @@ pub fn run_loop(
             &base[..8.min(base.len())]
         )?;
         let t = Instant::now();
-        let m = run_eval(&wt, brief, &dir.join("eval-baseline.log"));
+        let m = run_eval(&wt, brief, &dir.join("eval-baseline.log"), cancel);
         git::worktree_remove(repo, &wt);
         let Some(metric) = m? else {
             bail!(
@@ -413,7 +491,13 @@ pub fn run_loop(
         .unwrap_or(0.0);
     let (mut best_commit, mut best, mut best_branch) = best_of(&log).expect("baseline present");
 
-    let mut n = log.iter().map(|e| e.n).max().unwrap_or(0);
+    // Never reuse a number whose branch still exists (e.g. the log was wiped but kept work remains).
+    let mut n = log
+        .iter()
+        .map(|e| e.n)
+        .max()
+        .unwrap_or(0)
+        .max(git::highest_exp_branch(repo));
     let mut stale = log
         .iter()
         .rev()
@@ -438,12 +522,9 @@ pub fn run_loop(
         let branch = format!("research/exp-{n}");
         let wt = dir.join("wt").join(format!("exp-{n}"));
         git::worktree_remove(repo, &wt);
-        if git::branch_exists(repo, &branch) {
-            git::branch_delete(repo, &branch);
-        }
         git::worktree_add(repo, &wt, Some(&branch), &best_commit)?;
-        write!(out, "#{n}: ")?;
-        out.flush()?;
+        let _ = write!(out, "#{n}: ");
+        let _ = out.flush();
 
         let prompt = build_prompt(brief, &log, best, n);
         let mut entry = Entry {
@@ -461,12 +542,25 @@ pub fn run_loop(
             Ok(text) => {
                 entry.summary = summary_of(&text);
                 if cancel.load(Ordering::SeqCst) {
-                    entry.summary = "interrupted".into();
+                    // Interrupted: not an experiment result; leave no trace and do not burn patience.
+                    git::worktree_remove(repo, &wt);
+                    git::branch_delete(repo, &branch);
+                    n -= 1;
+                    break "interrupted".to_string();
                 } else {
-                    match git::commit_all(&wt, &format!("research exp {n}: {}", entry.summary))? {
-                        None => entry.outcome = Outcome::NoChange,
-                        Some(commit) => {
-                            match run_eval(&wt, brief, &dir.join(format!("eval-{n}.log"))) {
+                    match git::commit_all(&wt, &format!("research exp {n}: {}", entry.summary)) {
+                        Err(e) => entry.summary = format!("{} [commit failed: {e}]", entry.summary),
+                        Ok(None) => entry.outcome = Outcome::NoChange,
+                        Ok(Some(commit)) => {
+                            match run_eval(&wt, brief, &dir.join(format!("eval-{n}.log")), cancel) {
+                                Err(e) if cancel.load(Ordering::SeqCst) => {
+                                    // Cancelled mid-eval: same as an interrupted experiment.
+                                    let _ = e;
+                                    git::worktree_remove(repo, &wt);
+                                    git::branch_delete(repo, &branch);
+                                    n -= 1;
+                                    break "interrupted".to_string();
+                                }
                                 Err(e) => entry.summary = format!("{} [{e}]", entry.summary),
                                 Ok(None) => {
                                     entry.summary =

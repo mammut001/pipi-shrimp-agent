@@ -57,7 +57,7 @@ export function Settings() {
     apiConfigs, activeConfigId, theme, availableModelEntries,
     agentSettings, windowsShellProfile,
     addApiConfig, updateApiConfig, removeApiConfig, fetchAvailableModels,
-    setActiveConfig, getActiveConfig, setTheme, setLanguage,
+    setActiveConfig, getActiveConfig, getAppActiveConfig, setTheme, setLanguage,
     updateAgentSettings, setWindowsShellProfile,
   } = useSettingsStore();
 
@@ -93,7 +93,8 @@ export function Settings() {
   const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [hydratedConfigId, setHydratedConfigId] = useState<string | null>(null);
-  const resolvedActiveConfigId = getActiveConfig()?.id ?? null;
+  // The edit form works on the app's own list; the CLI provider is shown by the banner.
+  const resolvedActiveConfigId = getAppActiveConfig()?.id ?? null;
 
   useEffect(() => {
     setOtherSettings({ theme, language: getCurrentLocale() });
@@ -102,14 +103,14 @@ export function Settings() {
 
   useEffect(() => {
     if (apiConfigs.length === 0) return;
-    const active = getActiveConfig();
+    const active = getAppActiveConfig();
     if (!active || hydratedConfigId === active.id) return;
 
     setEditingConfigId(active.id);
     setFormData(settingsFormDataFromConfig(active));
     setShowPricingSection(!!active.pricing);
     setHydratedConfigId(active.id);
-  }, [apiConfigs, activeConfigId, hydratedConfigId, getActiveConfig]);
+  }, [apiConfigs, activeConfigId, hydratedConfigId, getAppActiveConfig]);
 
   const getEditingConfig = () => (
     editingConfigId ? apiConfigs.find((config) => config.id === editingConfigId) || null : null

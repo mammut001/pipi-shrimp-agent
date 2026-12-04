@@ -26,6 +26,7 @@ creates a template):
   "patience": 5,
   "maxExperiments": 50,
   "evalTimeoutSecs": 1800,
+  "agentTimeoutSecs": 3600,
   "notes": "only touch train.py and config/*.yaml; the paper suggests label smoothing and cosine decay",
   "model": null
 }
@@ -37,12 +38,12 @@ creates a template):
 ## 2. Run it
 
 In the chat: `/research run` (runs in the background while you keep chatting; its output streams into the
-transcript), `/research status` for the log, `/research stop` to stop after the current experiment.
+transcript), `/research status` for the log, `/research stop` to stop (the experiment in progress is discarded, nothing is left behind). Quitting the chat stops it too.
 
 Or from a shell:
 
 ```bash
-pipishrimp research run            # Ctrl-C stops after the current experiment
+pipishrimp research run            # Ctrl-C stops; the experiment in progress is discarded
 pipishrimp research status         # the log
 ```
 
@@ -52,10 +53,10 @@ pipishrimp research status         # the log
    the CLI runs `evalCmd` itself.
 3. Better than the best by more than `minDelta` -> the branch is kept and becomes the new base. Otherwise the
    worktree and branch are deleted and the next experiment starts again from the best version.
-4. Stops at `patience` experiments in a row without improvement (the plateau), at `maxExperiments`, or on Ctrl-C.
+4. Stops at `patience` experiments in a row without improvement (the plateau), at `maxExperiments`, or on Ctrl-C. An interrupted experiment is not logged and does not count toward patience. An agent step or eval that exceeds `agentTimeoutSecs` / `evalTimeoutSecs` is killed (with everything it started) and counts as a failed experiment.
 
 Your checkout is never touched (experiments branch from the last commit; uncommitted changes are not included,
-and you get a note if there are any). State is in `.pipishrimp/research/` (kept out of `git status` through
+and you get a note if there are any, untracked files included: commit what the eval needs). State is in `.pipishrimp/research/` (kept out of `git status` through
 `.git/info/exclude`) and runs are resumable: run it again and it continues from the log, keeping the best so far.
 When it stops, review the best branch and merge it: `git merge research/exp-N`.
 
