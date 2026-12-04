@@ -6,6 +6,7 @@
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useUIStore, useSettingsStore, useChatStore, useSkillStore } from '@/store';
+import { isExtraEnabled } from '@/store/extrasStore';
 import { t } from '@/i18n';
 import { usePolling } from '@/hooks/usePolling';
 import { useBrowserAgentStore } from '@/store/browserAgentStore';
@@ -176,7 +177,7 @@ export const AgentPanel: React.FC = () => {
 
   // AutoResearch skill: open the dedicated page (sidebar entry), not a right-panel tab.
   useEffect(() => {
-    if (activeSkill === 'autoresearch') {
+    if (activeSkill === 'autoresearch' && isExtraEnabled('autoresearch')) {
       setCurrentView('autoresearch');
       const arStore = useAutoResearchStore.getState();
       if (arStore.loopState === 'idle') {

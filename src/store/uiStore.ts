@@ -48,7 +48,7 @@ function safeLocalStorageSet(key: string, value: string): void {
   }
 }
 
-type CurrentView = 'chat' | 'workflow' | 'skill' | 'browser' | 'diagnostics' | 'autoresearch';
+type CurrentView = 'chat' | 'workflow' | 'browser' | 'diagnostics' | 'autoresearch';
 
 const persistCurrentView = (view: PersistedCurrentView): void => {
   safeLocalStorageSet(CURRENT_VIEW_STORAGE_KEY, view);

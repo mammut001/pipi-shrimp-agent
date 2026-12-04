@@ -23,6 +23,7 @@ import { buildImageDataUrl } from '@/services/vision/imageAttachments';
 import { ChatImage } from './ChatImage';
 import { ArtifactsBadge } from './ArtifactsBadge';
 import { useUIStore } from '@/store';
+import { isExtraEnabled } from '@/store/extrasStore';
 import { isSafeMarkdownHref, sanitizeAssistantMarkdown } from '@/utils/markdownSafety';
 
 // Lazy-loaded heavy components — split into separate chunks
@@ -218,7 +219,7 @@ export const ChatMessage = memo(function ChatMessage({ message, isLatest = false
                         return <ChatImage src={codeContent} isSVG alt="SVG Preview" />;
                       }
 
-                      if (shouldRenderResumeTemplateCarousel(language)) {
+                      if (isExtraEnabled('resume') && shouldRenderResumeTemplateCarousel(language)) {
                         return (
                           <Suspense fallback={<div className="p-4 text-gray-400 text-sm">Loading carousel...</div>}>
                             <ResumeTemplateCarousel dataJson={codeContent} />

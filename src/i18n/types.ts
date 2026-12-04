@@ -58,6 +58,13 @@ export type TranslationKeys = {
   'nav.skill': string;
   'nav.autoresearch': string;
   'nav.diagnostics': string;
+  'extras.title': string;
+  'extras.hint': string;
+  'extras.autoresearch': string;
+  'extras.autoresearchHint': string;
+  'extras.resume': string;
+  'extras.resumeHint': string;
+  'extras.openDiagnostics': string;
   'nav.settings': string;
   'nav.newChat': string;
   'nav.sessions': string;

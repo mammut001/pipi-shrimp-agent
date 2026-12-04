@@ -1,4 +1,4 @@
-export type PersistedCurrentView = 'chat' | 'workflow' | 'skill' | 'diagnostics' | 'autoresearch';
+export type PersistedCurrentView = 'chat' | 'workflow' | 'diagnostics' | 'autoresearch';
 
 export interface PersistedAgentSettings {
   maxToolRounds: number;
@@ -20,7 +20,6 @@ export function normalizePersistedCurrentView(value: string | null): CurrentView
   if (
     value === 'chat' ||
     value === 'workflow' ||
-    value === 'skill' ||
     value === 'diagnostics' ||
     value === 'autoresearch'
   ) {

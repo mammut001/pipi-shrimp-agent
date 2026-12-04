@@ -31,7 +31,8 @@ describe('SidebarViewSwitcher', () => {
 
     expect(screen.getByRole('button', { name: t('nav.chat') })).toBeDefined();
     expect(screen.getByRole('button', { name: t('nav.workflow') })).toBeDefined();
-    expect(screen.getByRole('button', { name: t('nav.diagnostics') })).toBeDefined();
+    // Diagnostics moved to Settings > Optional features.
+    expect(screen.queryByRole('button', { name: t('nav.diagnostics') })).toBeNull();
     expect(screen.getByRole('button', { name: t('sidebar.select') })).toBeDefined();
   });
 });

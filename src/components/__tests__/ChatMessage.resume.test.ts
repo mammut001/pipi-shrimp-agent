@@ -21,6 +21,10 @@ jest.mock('@/store', () => ({
   useUIStore,
 }));
 
+jest.mock('@/store/extrasStore', () => ({
+  isExtraEnabled: () => true,
+}));
+
 jest.mock('@/i18n', () => ({
   t: (key: string) => key,
 }));

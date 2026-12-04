@@ -1,13 +1,12 @@
 /**
  * App - Main application component
  *
- * Handles routing between Chat, Workflow, and Skill pages via uiStore.currentView.
+ * Handles routing between Chat and Workflow (plus optional extras) via uiStore.currentView.
  * Browser is no longer a full-page route - it's now a dockable workspace surface.
  * See browser-docked-layout-design.md for details.
  *
  * Layout model:
  * - 'workflow' -> renders Workflow page
- * - 'skill' -> renders Skill page
  * - 'chat' -> renders ChatBrowserWorkspaceShell (handles split layout)
  * - 'browser' -> DEPRECATED, redirects to 'chat' with dock mode
  */
@@ -16,6 +15,7 @@ import { useEffect, lazy, Suspense } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useSettingsStore, useChatStore, useUIStore } from '@/store';
 import { useAutoResearchStore } from '@/store/autoresearchStore';
+import { useExtrasStore } from '@/store/extrasStore';
 import { setupBrowserObservabilityWiring } from '@/store/browserObservabilityWiring';
 import { initializeTelegramStore } from '@/store/telegramStore';
 import { initModelPricingTable } from '@/services/modelPricingTable';
@@ -26,7 +26,6 @@ import { NewChatProjectPickerModal } from '@/components/NewChatProjectPickerModa
 // Lazy-load heavy pages so they don't bloat the initial bundle
 const Settings = lazy(() => import('@/pages/Settings'));
 const Workflow = lazy(() => import('@/pages/Workflow'));
-const Skill = lazy(() => import('@/pages/Skill'));
 const Diagnostics = lazy(() => import('@/pages/Diagnostics'));
 const AutoResearch = lazy(() => import('@/pages/AutoResearch'));
 const AutoResearchSetupModal = lazy(() => import('@/components/AutoResearchSetupModal').then((module) => ({
@@ -78,6 +77,7 @@ export default function App() {
   const { init: initChat } = useChatStore();
   const settingsOpen = useUIStore((state) => state.settingsOpen);
   const currentView = useUIStore((state) => state.currentView);
+  const autoresearchEnabled = useExtrasStore((state) => state.extras.autoresearch);
   const showAutoResearchSetupModal = useAutoResearchStore((state) => state.showSetupModal);
 
   // Keyboard shortcuts handler
@@ -151,12 +151,10 @@ export default function App() {
     switch (currentView) {
       case 'workflow':
         return <Workflow />;
-      case 'skill':
-        return <Skill />;
       case 'diagnostics':
         return <Diagnostics />;
       case 'autoresearch':
-        return <AutoResearch />;
+        return autoresearchEnabled ? <AutoResearch /> : <ChatBrowserWorkspaceShell />;
       case 'browser':
         return <DeprecatedBrowserViewFallback />;
       case 'chat':
