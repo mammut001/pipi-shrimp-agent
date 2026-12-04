@@ -305,7 +305,25 @@ fn indicator_line(s: &ChatState, hidden_below: usize) -> Option<Line<'static>> {
     })
 }
 
+/// Draw the whole screen. Text from the model, from tools and from the user is untrusted: it can
+/// carry terminal control sequences (`ESC ] 52` writes the clipboard, `ESC [ 2 J` clears the
+/// screen, ...). Every cell is checked once the frame is composed, so no widget can forget it.
 pub fn draw(f: &mut Frame, s: &ChatState) {
+    draw_screen(f, s);
+    scrub_controls(f);
+}
+
+/// Replace any cell that holds a control character with a visible placeholder, so the byte never
+/// reaches the terminal.
+fn scrub_controls(f: &mut Frame) {
+    for cell in f.buffer_mut().content.iter_mut() {
+        if cell.symbol().chars().any(char::is_control) {
+            cell.set_symbol("\u{fffd}");
+        }
+    }
+}
+
+fn draw_screen(f: &mut Frame, s: &ChatState) {
     if s.agents.view.is_some() && s.agents.viewed().is_some() {
         return panel::draw_worker_view(f, s);
     }
@@ -1040,6 +1058,45 @@ mod tests {
                         s.blocks
                     )
                 });
+            }
+        }
+    }
+
+    /// Model, tool and user text can carry terminal control sequences (`ESC ] 52` writes the
+    /// clipboard, `ESC [ 2 J` clears the screen). Nothing of the kind may reach the terminal: every
+    /// cell of the drawn screen is free of control characters.
+    #[test]
+    fn terminal_escape_sequences_in_text_never_reach_the_screen() {
+        let evil = "before \u{1b}]52;c;aGVsbG8=\u{7} mid \u{1b}[2J\u{1b}[31m red \u{9b}31m \u{8}\u{8} after\r\u{0}";
+        let mut s = ChatState::default();
+        s.blocks.push(Block::User(evil.into()));
+        s.blocks.push(Block::Assistant(evil.into()));
+        s.blocks.push(Block::Reasoning(evil.into()));
+        s.blocks.push(Block::Notice(evil.into()));
+        s.blocks.push(Block::Error(evil.into()));
+        s.blocks.push(tool(
+            "execute_command",
+            &format!("{{\"command\":{evil:?}}}"),
+            Some((evil, false)),
+        ));
+        s.blocks.push(Block::Agent {
+            status: None,
+            text: evil.into(),
+        });
+        s.input.set(evil);
+        s.session_id = Some(evil.into());
+        s.usage.model = Some(evil.into());
+        for (w, h) in [(80u16, 24u16), (20, 8)] {
+            let t = term(&s, w, h);
+            let buf = t.backend().buffer().clone();
+            for y in 0..buf.area.height {
+                for x in 0..buf.area.width {
+                    let sym = buf[(x, y)].symbol();
+                    assert!(
+                        !sym.chars().any(|c| c.is_control()),
+                        "control character {sym:?} on screen at ({x},{y}) size {w}x{h}"
+                    );
+                }
             }
         }
     }
