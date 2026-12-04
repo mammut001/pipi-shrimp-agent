@@ -12,7 +12,6 @@
     "check:skill-sync": "node tools/check-skill-sync.mjs",
     "check:repo-hygiene": "node tools/check-repo-hygiene.mjs",
     "check:i18n-unused": "node tools/find-unused-i18n-keys.mjs",
-    "smoke:autoresearch:local": "bash tools/smoke-autoresearch-local.sh",
     "test": "jest",
     "test:coverage": "jest --coverage",
     "test:browser-gate": "bash tests/browser/release-gate.sh",
