@@ -39,6 +39,13 @@ pub struct PendingPermission {
     pub risk: RiskLevel,
 }
 
+impl PendingPermission {
+    /// Why this call deletes data (such calls are confirmed every time and never granted for the session).
+    pub fn destructive_reason(&self) -> Option<String> {
+        pipishrimp_core::destructive::reason(&self.tool)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     /// `/sessions` = this folder's, `/sessions all` = every folder.
@@ -269,6 +276,8 @@ impl ChatState {
                 let names: Vec<_> = tools.iter().map(|t| t.name.as_str()).collect();
                 self.notice(format!("tools cancelled: {}", names.join(", ")));
             }
+            // The permission prompt already says why a deleting call needs confirmation.
+            Event::StatusUpdate { message } if message.starts_with("⚠ destructive:") => {}
             Event::StatusUpdate { message } => self.status = Some(message),
             Event::Compaction { before_tokens, after_tokens, summarized_messages } => self.notice(format!(
                 "context compacted: ~{before_tokens} -> ~{after_tokens} tokens ({summarized_messages} messages summarised)"
@@ -479,7 +488,10 @@ impl ChatState {
         if let Some(p) = &self.pending {
             let d = match key.code {
                 KeyCode::Char('y') => Some(PermissionDecision::AllowOnce),
-                KeyCode::Char('a') => Some(PermissionDecision::AllowSession),
+                // A deleting call is confirmed every single time: there is no session grant.
+                KeyCode::Char('a') if p.destructive_reason().is_none() => {
+                    Some(PermissionDecision::AllowSession)
+                }
                 KeyCode::Char('n') | KeyCode::Esc => Some(PermissionDecision::Deny),
                 _ => None,
             };
@@ -819,6 +831,29 @@ mod tests {
             );
             assert!(s.pending.is_none());
         }
+    }
+
+    #[test]
+    fn deleting_calls_have_no_session_grant_key() {
+        let mut s = st();
+        s.apply_event(env(Event::PermissionRequest {
+            request_id: "p1".into(),
+            tool: ToolCall {
+                id: "c".into(),
+                name: "execute_command".into(),
+                arguments: r#"{"command":"rm -rf build"}"#.into(),
+            },
+            risk: RiskLevel::High,
+            suggested_scope: None,
+        }));
+        assert!(s.pending.as_ref().unwrap().destructive_reason().is_some());
+        // `a` does nothing for a deleting call; the prompt stays.
+        assert_eq!(s.on_key(key(KeyCode::Char('a'))), Action::None);
+        assert!(s.pending.is_some());
+        assert_eq!(
+            s.on_key(key(KeyCode::Char('y'))),
+            Action::Permission("p1".into(), PermissionDecision::AllowOnce)
+        );
     }
 
     #[test]

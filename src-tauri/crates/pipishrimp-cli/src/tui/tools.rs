@@ -95,7 +95,46 @@ pub fn result_preview(content: &str, max: usize) -> String {
     result_preview_in(content, max, cwd.as_deref().and_then(|p| p.to_str()))
 }
 
+/// `execute_command` results are JSON (`{"status":..,"stdout":..,"exit_code":..}`): show what a
+/// person wants to see (the output, or why it failed) instead of the raw object.
+fn command_result_text(content: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(content.trim()).ok()?;
+    let obj = v.as_object()?;
+    if !obj.contains_key("status") || !(obj.contains_key("stdout") || obj.contains_key("stderr")) {
+        return None;
+    }
+    let text = |k: &str| {
+        obj.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let (stdout, stderr) = (text("stdout"), text("stderr"));
+    let code = obj.get("exit_code").and_then(|c| c.as_i64());
+    let timed_out = obj
+        .get("timed_out")
+        .and_then(|t| t.as_bool())
+        .unwrap_or(false);
+    if timed_out {
+        return Some("timed out".into());
+    }
+    match code {
+        Some(c) if c != 0 => {
+            let why = if stderr.is_empty() { stdout } else { stderr };
+            Some(if why.is_empty() {
+                format!("exit {c}")
+            } else {
+                format!("exit {c}: {why}")
+            })
+        }
+        _ => Some(if stdout.is_empty() { stderr } else { stdout }),
+    }
+}
+
 pub fn result_preview_in(content: &str, max: usize, cwd: Option<&str>) -> String {
+    let unwrapped = command_result_text(content);
+    let content = unwrapped.as_deref().unwrap_or(content);
     let mut lines = content.lines().map(str::trim).filter(|l| !l.is_empty());
     let Some(first) = lines.next() else {
         return "(no output)".to_string();
@@ -119,6 +158,27 @@ pub fn result_preview_in(content: &str, max: usize, cwd: Option<&str>) -> String
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn command_results_show_the_output_not_the_json() {
+        let ok = r#"{"execution_id":"x","status":"succeeded","stdout":"1 4 9\n16\n","stderr":"","exit_code":0}"#;
+        assert_eq!(result_preview_in(ok, 80, None), "1 4 9  (+1 line)");
+        let empty = r#"{"status":"succeeded","stdout":"","stderr":"","exit_code":0}"#;
+        assert_eq!(result_preview_in(empty, 80, None), "(no output)");
+        let bad =
+            r#"{"status":"failed","stdout":"","stderr":"cat: nope: No such file\n","exit_code":1}"#;
+        assert_eq!(
+            result_preview_in(bad, 80, None),
+            "exit 1: cat: nope: No such file"
+        );
+        let silent_fail = r#"{"status":"failed","stdout":"","stderr":"","exit_code":2}"#;
+        assert_eq!(result_preview_in(silent_fail, 80, None), "exit 2");
+        let slow = r#"{"status":"failed","stdout":"","stderr":"","exit_code":-1,"timed_out":true}"#;
+        assert_eq!(result_preview_in(slow, 80, None), "timed out");
+        // other JSON and plain text are untouched
+        assert_eq!(result_preview_in(r#"{"a":1}"#, 80, None), r#"{"a":1}"#);
+        assert_eq!(result_preview_in("hello", 80, None), "hello");
+    }
+
     use super::*;
 
     #[test]

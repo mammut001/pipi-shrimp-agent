@@ -366,19 +366,32 @@ pub fn draw(f: &mut Frame, s: &ChatState) {
     }
 
     if let Some(p) = &s.pending {
-        let text = vec![
-            Line::from(format!(
+        let destructive = p.destructive_reason();
+        let first = match &destructive {
+            Some(why) => format!(
+                "Allow {}?  ⚠ {why}",
+                truncate(
+                    &summarize_tool(&p.tool.name, &p.tool.arguments),
+                    (area.width as usize).saturating_sub(24).max(8) / 2
+                )
+            ),
+            None => format!(
                 "Allow {} ({:?} risk)?",
                 truncate(
                     &summarize_tool(&p.tool.name, &p.tool.arguments),
                     (area.width as usize).saturating_sub(24).max(8)
                 ),
                 p.risk
-            )),
-            Line::from(Span::styled(
-                "y: allow once   a: allow for session   n: deny",
-                Style::default().fg(Color::Yellow),
-            )),
+            ),
+        };
+        let keys = if destructive.is_some() {
+            "y: allow once   n: deny   (deleting calls are confirmed every time)"
+        } else {
+            "y: allow once   a: allow for session   n: deny"
+        };
+        let text = vec![
+            Line::from(truncate(&first, area.width as usize)),
+            Line::from(Span::styled(keys, Style::default().fg(Color::Yellow))),
         ];
         f.render_widget(
             Paragraph::new(text).block(
