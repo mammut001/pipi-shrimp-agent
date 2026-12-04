@@ -442,3 +442,121 @@ async fn read_loop(
         let _ = tx.send(Err(ClientError::Closed));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    /// A scripted server end: reads one request line at a time.
+    struct Server {
+        lines: tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        w: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    }
+
+    impl Server {
+        async fn request(&mut self) -> Value {
+            let line = self.lines.next_line().await.unwrap().expect("a request");
+            serde_json::from_str(&line).unwrap()
+        }
+        async fn send(&mut self, v: Value) {
+            self.w.write_all(format!("{v}\n").as_bytes()).await.unwrap();
+        }
+        async fn send_raw(&mut self, s: &str) {
+            self.w.write_all(s.as_bytes()).await.unwrap();
+        }
+    }
+
+    fn pair() -> (Client, EventRx, Server) {
+        let (t, server_end) = DuplexTransport::pair();
+        let (client, events) = Client::connect(Box::new(t));
+        let (r, w) = tokio::io::split(server_end);
+        let server = Server {
+            lines: BufReader::new(r).lines(),
+            w,
+        };
+        (client, events, server)
+    }
+
+    #[tokio::test]
+    async fn a_call_gets_the_result_for_its_own_id() {
+        let (client, _ev, mut s) = pair();
+        let call = tokio::spawn(async move { client.call("ping", json!({"a": 1})).await });
+        let req = s.request().await;
+        assert_eq!(req["method"], "ping");
+        assert_eq!(req["params"], json!({"a": 1}));
+        s.send(json!({"jsonrpc":"2.0","id":req["id"],"result":{"ok":true}}))
+            .await;
+        assert_eq!(call.await.unwrap().unwrap(), json!({"ok": true}));
+    }
+
+    #[tokio::test]
+    async fn concurrent_calls_are_matched_by_id_not_by_order() {
+        let (client, _ev, mut s) = pair();
+        let client = Arc::new(client);
+        let (c1, c2) = (client.clone(), client.clone());
+        let a = tokio::spawn(async move { c1.call("first", json!({})).await });
+        let first = s.request().await;
+        let b = tokio::spawn(async move { c2.call("second", json!({})).await });
+        let second = s.request().await;
+        assert_ne!(first["id"], second["id"]);
+        // answer the later request first
+        s.send(json!({"id":second["id"],"result":"two"})).await;
+        s.send(json!({"id":first["id"],"result":"one"})).await;
+        assert_eq!(a.await.unwrap().unwrap(), json!("one"));
+        assert_eq!(b.await.unwrap().unwrap(), json!("two"));
+    }
+
+    #[tokio::test]
+    async fn an_rpc_error_surfaces_with_code_and_message() {
+        let (client, _ev, mut s) = pair();
+        let call = tokio::spawn(async move { client.call("nope", json!({})).await });
+        let req = s.request().await;
+        s.send(json!({"id":req["id"],"error":{"code":-32601,"message":"no such method"}}))
+            .await;
+        let err = call.await.unwrap().unwrap_err();
+        match &err {
+            ClientError::Rpc(e) => {
+                assert_eq!((e.code, e.message.as_str()), (-32601, "no such method"))
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(err.to_string(), "rpc error -32601: no such method");
+    }
+
+    #[tokio::test]
+    async fn events_are_forwarded_and_garbage_lines_are_skipped() {
+        let (client, mut ev, mut s) = pair();
+        s.send_raw("\nnot json at all\n").await;
+        s.send(json!({"jsonrpc":"2.0","id":"str-id","result":1}))
+            .await; // string ids are not ours
+        s.send(json!({"jsonrpc":"2.0","method":"event","params":
+            {"sessionId":"s1","turnId":"t1","seq":7,"type":"text_delta","content":"hi"}}))
+            .await;
+        let env = ev.recv().await.expect("an event");
+        assert_eq!((env.session_id.as_str(), env.seq), ("s1", 7));
+        assert!(
+            matches!(env.event, pipishrimp_protocol::Event::TextDelta { ref content } if content == "hi")
+        );
+        // the connection still works after the noise
+        let call = tokio::spawn(async move { client.call("ping", json!({})).await });
+        let req = s.request().await;
+        s.send(json!({"id":req["id"],"result":null})).await;
+        assert_eq!(call.await.unwrap().unwrap(), Value::Null);
+    }
+
+    #[tokio::test]
+    async fn closing_the_connection_fails_waiting_calls_and_ends_the_event_stream() {
+        let (client, mut ev, mut s) = pair();
+        let call = tokio::spawn(async move { client.call("slow", json!({})).await });
+        let _ = s.request().await;
+        drop(s); // the core goes away without answering
+        let err = call.await.unwrap().unwrap_err();
+        assert!(matches!(err, ClientError::Closed), "{err:?}");
+        assert_eq!(err.to_string(), "connection to core closed");
+        assert!(
+            ev.recv().await.is_none(),
+            "event stream closes with the connection"
+        );
+    }
+}
