@@ -8,7 +8,7 @@ import {
   type DiagnosticsTaskState,
 } from '@/store/taskRegistryStore';
 
-const TASK_KIND_OPTIONS: Array<'all' | DiagnosticsTaskKind> = ['all', 'chat', 'workflow', 'swarm', 'telegram', 'browser'];
+const TASK_KIND_OPTIONS: Array<'all' | DiagnosticsTaskKind> = ['all', 'chat', 'workflow', 'telegram', 'browser'];
 const TASK_STATE_OPTIONS: Array<'all' | DiagnosticsTaskState> = ['all', 'created', 'running', 'completed', 'failed', 'cancelled'];
 
 function formatTaskKind(kind: DiagnosticsTaskKind): string {

@@ -52,8 +52,6 @@ const zhCN: TranslationKeys = {
   // Artifacts
   'artifacts.singleFileGenerated': '已生成 {count} 个文件',
   'artifacts.multipleFilesGenerated': '已生成 {count} 个文件',
-
-  // AutoResearch
   'screenshot.unavailable': '截图暂不可用。',
   'screenshot.invalid': '截图数据无效。',
 
@@ -148,7 +146,7 @@ const zhCN: TranslationKeys = {
   'diagnostics.notAvailable': '暂无',
   'diagnostics.path': '数据路径',
   'diagnostics.title': '运行诊断',
-  'diagnostics.description': '集中查看 chat、workflow、swarm、telegram、browser 五类运行任务，并在这里执行筛选与取消。',
+  'diagnostics.description': '集中查看 chat、workflow、telegram、browser 四类运行任务，并在这里执行筛选与取消。',
   'diagnostics.sectionLabel': '运行诊断',
   'diagnostics.tasksPanelTitle': '任务面板',
   'diagnostics.tasksPanelDescription': '展示跨五类任务源的状态流转，并为支持取消的任务提供取消操作。',
@@ -166,7 +164,6 @@ const zhCN: TranslationKeys = {
   'diagnostics.table.actions': '操作',
   'diagnostics.taskKind.chat': '对话',
   'diagnostics.taskKind.workflow': '工作流',
-  'diagnostics.taskKind.swarm': 'Swarm',
   'diagnostics.taskKind.telegram': 'Telegram',
   'diagnostics.taskKind.browser': '浏览器',
   'diagnostics.taskState.created': '已创建',
@@ -257,7 +254,7 @@ const zhCN: TranslationKeys = {
   'runtime.planSaved': '计划已保存到文档：{filename}',
   'runtime.planNoOutputFolder': '计划已生成，但没有可用的输出目录，未能保存到文档。',
   'runtime.planSaveFailed': '计划已生成，但保存到文档失败。',
-  'chat.pipiOutputFolderTooltip': '应用自有的产出根目录，存放生成的文档、记忆、对话产出和 AutoResearch 产物。',
+  'chat.pipiOutputFolderTooltip': '应用自有的产出根目录，存放生成的文档、记忆和对话产出。',
   'chat.setPipiOutputFolder': '设置产出文件夹',
   'chat.noPipiOutputFolderHint': '当前没有设置产出文件夹——使用应用默认位置。',
   'chat.selectPipiOutputFolderDialog': '选择皮皮虾产出文件夹',
@@ -343,8 +340,6 @@ const zhCN: TranslationKeys = {
   'session.noWorkDir': '未绑定工作目录',
   'session.deleteSession': '删除对话',
   'session.renameSession': '重命名对话',
-
-  // Swarm Memory
 
   // Workflow
   'workflow.title': '工作流',

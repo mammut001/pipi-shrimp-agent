@@ -160,7 +160,6 @@ export type TranslationKeys = {
   'diagnostics.table.actions': string;
   'diagnostics.taskKind.chat': string;
   'diagnostics.taskKind.workflow': string;
-  'diagnostics.taskKind.swarm': string;
   'diagnostics.taskKind.telegram': string;
   'diagnostics.taskKind.browser': string;
   'diagnostics.taskState.created': string;
@@ -337,8 +336,6 @@ export type TranslationKeys = {
   'session.noWorkDir': string;
   'session.deleteSession': string;
   'session.renameSession': string;
-
-  // Swarm Memory
 
   // Workflow
   'workflow.title': string;
@@ -1231,8 +1228,6 @@ export type TranslationKeys = {
   // Artifacts
   'artifacts.singleFileGenerated': string;
   'artifacts.multipleFilesGenerated': string;
-
-  // AutoResearch
   'screenshot.unavailable': string;
   'screenshot.invalid': string;
 

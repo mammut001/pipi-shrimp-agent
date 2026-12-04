@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 
-export type DiagnosticsTaskKind = 'chat' | 'workflow' | 'swarm' | 'telegram' | 'browser';
+export type DiagnosticsTaskKind = 'chat' | 'workflow' | 'telegram' | 'browser';
 export type DiagnosticsTaskState = 'created' | 'running' | 'completed' | 'failed' | 'cancelled';
 
 export interface DiagnosticsTask {

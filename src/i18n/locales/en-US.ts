@@ -52,8 +52,6 @@ const enUS: TranslationKeys = {
   // Artifacts
   'artifacts.singleFileGenerated': '{count} file generated',
   'artifacts.multipleFilesGenerated': '{count} files generated',
-
-  // AutoResearch
   'screenshot.unavailable': 'Screenshot unavailable.',
   'screenshot.invalid': 'Screenshot data is invalid.',
 
@@ -148,7 +146,7 @@ const enUS: TranslationKeys = {
   'diagnostics.notAvailable': 'Not available',
   'diagnostics.path': 'Data Path',
   'diagnostics.title': 'Diagnostics',
-  'diagnostics.description': 'Inspect runtime signals and review task activity across chat, workflow, swarm, telegram, and browser sources.',
+  'diagnostics.description': 'Inspect runtime signals and review task activity across chat, workflow, telegram, and browser sources.',
   'diagnostics.sectionLabel': 'Runtime Diagnostics',
   'diagnostics.tasksPanelTitle': 'Diagnostics Tasks Panel',
   'diagnostics.tasksPanelDescription': 'Track task state transitions across the five runtime task sources and cancel tasks that expose a cancellation action.',
@@ -166,7 +164,6 @@ const enUS: TranslationKeys = {
   'diagnostics.table.actions': 'Actions',
   'diagnostics.taskKind.chat': 'Chat',
   'diagnostics.taskKind.workflow': 'Workflow',
-  'diagnostics.taskKind.swarm': 'Swarm',
   'diagnostics.taskKind.telegram': 'Telegram',
   'diagnostics.taskKind.browser': 'Browser',
   'diagnostics.taskState.created': 'Created',
@@ -257,7 +254,7 @@ const enUS: TranslationKeys = {
   'runtime.planSaved': 'Plan saved to Docs: {filename}',
   'runtime.planNoOutputFolder': 'Plan generated, but there was no output folder to save it to Docs.',
   'runtime.planSaveFailed': 'Plan generated, but saving it to Docs failed.',
-  'chat.pipiOutputFolderTooltip': 'App-owned output root. Stores generated docs, memory, chat outputs, and AutoResearch artifacts.',
+  'chat.pipiOutputFolderTooltip': 'App-owned output root. Stores generated docs, memory, and chat outputs.',
   'chat.setPipiOutputFolder': 'Set output folder',
   'chat.noPipiOutputFolderHint': 'No output folder set — using the app-managed default location.',
   'chat.selectPipiOutputFolderDialog': 'Select PiPi Output Folder',
@@ -343,8 +340,6 @@ const enUS: TranslationKeys = {
   'session.noWorkDir': 'No work directory',
   'session.deleteSession': 'Delete Session',
   'session.renameSession': 'Rename Session',
-
-  // Swarm Memory
 
   // Workflow
   'workflow.title': 'Workflow',
