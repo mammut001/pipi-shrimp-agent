@@ -10,9 +10,11 @@ use crate::claude::message::{Message, ToolCall};
 use crate::claude::provider::{anthropic_thinking, AnthropicThinking};
 
 mod artifacts;
+mod cache;
 mod openai_history;
 
 pub use self::artifacts::detect_artifacts;
+use self::cache::mark_cache_breakpoint;
 use self::openai_history::{build_openai_user_content, sanitize_openai_history_messages};
 
 const OPENAI_TOOL_CALL_PROTOCOL_ADDENDUM: &str = r#"## Tool Calling Protocol
@@ -344,35 +346,6 @@ fn sanitize_header_value(api_key: &str) -> String {
         .chars()
         .filter(|c| !matches!(*c, '\r' | '\n' | '\t' | '\0'))
         .collect()
-}
-
-/// Prompt caching: one breakpoint on the last block of the last message caches the whole
-/// prefix (tools, system, earlier turns). An agent loop resends that prefix every turn, so
-/// later turns read it at a fraction of the price. Only native Anthropic: compatible
-/// endpoints may reject the field.
-fn mark_cache_breakpoint(messages: &mut [Value]) {
-    let Some(last) = messages.last_mut() else {
-        return;
-    };
-    let marker = serde_json::json!({ "type": "ephemeral" });
-    match &mut last["content"] {
-        Value::String(text) if !text.is_empty() => {
-            last["content"] = serde_json::json!([
-                { "type": "text", "text": text.clone(), "cache_control": marker }
-            ]);
-        }
-        Value::Array(blocks) => {
-            // Thinking blocks and empty text cannot carry cache_control.
-            if let Some(block) = blocks.last_mut() {
-                let kind = block["type"].as_str().unwrap_or("");
-                let empty_text = kind == "text" && block["text"].as_str().is_none_or(str::is_empty);
-                if !empty_text && !kind.contains("thinking") {
-                    block["cache_control"] = marker;
-                }
-            }
-        }
-        _ => {}
-    }
 }
 
 pub fn build_anthropic_body(

@@ -1,0 +1,122 @@
+use serde_json::Value;
+
+/// Prompt caching: one breakpoint on the last block of the last message caches the whole
+/// prefix (tools, system, earlier turns). An agent loop resends that prefix every turn, so
+/// later turns read it at a fraction of the price. Only native Anthropic: compatible
+/// endpoints may reject the field.
+pub(super) fn mark_cache_breakpoint(messages: &mut [Value]) {
+    let Some(last) = messages.last_mut() else {
+        return;
+    };
+    let marker = serde_json::json!({ "type": "ephemeral" });
+    match &mut last["content"] {
+        Value::String(text) if !text.is_empty() => {
+            last["content"] = serde_json::json!([
+                { "type": "text", "text": text.clone(), "cache_control": marker }
+            ]);
+        }
+        Value::Array(blocks) => {
+            // Thinking blocks and empty text cannot carry cache_control.
+            if let Some(block) = blocks.last_mut() {
+                let kind = block["type"].as_str().unwrap_or("");
+                let empty_text = kind == "text" && block["text"].as_str().is_none_or(str::is_empty);
+                if !empty_text && !kind.contains("thinking") {
+                    block["cache_control"] = marker;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::claude::http::build_anthropic_body;
+    use crate::claude::http::ProviderId;
+    use crate::claude::message::Message;
+
+    fn msg(role: &str, content: &str) -> Message {
+        Message {
+            role: role.to_string(),
+            content: content.to_string(),
+            attachments: None,
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning: None,
+        }
+    }
+
+    fn cache_marks(body: &Value) -> Vec<usize> {
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                m["content"]
+                    .as_array()
+                    .is_some_and(|blocks| blocks.iter().any(|b| b.get("cache_control").is_some()))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    #[test]
+    fn anthropic_body_puts_one_cache_breakpoint_on_the_last_message() {
+        let config = crate::claude::provider::ResolvedProviderConfig::resolve(
+            "claude-sonnet-5-5",
+            "token",
+            None,
+            Some(ProviderId::Anthropic),
+        );
+        let messages = [
+            msg("user", "first"),
+            msg("assistant", "second"),
+            msg("user", "third"),
+        ];
+        let body = build_anthropic_body(&config, &messages, None, false, true, true);
+        assert_eq!(cache_marks(&body), vec![2]);
+        assert_eq!(
+            body["messages"][2]["content"][0],
+            serde_json::json!({ "type": "text", "text": "third", "cache_control": { "type": "ephemeral" } })
+        );
+        // earlier turns stay plain strings
+        assert_eq!(body["messages"][0]["content"], "first");
+    }
+
+    #[test]
+    fn cache_breakpoint_goes_on_the_last_block_of_a_tool_result_turn() {
+        let mut messages = vec![
+            serde_json::json!({ "role": "assistant", "content": [{ "type": "tool_use", "id": "t1", "name": "x", "input": {} }] }),
+            serde_json::json!({ "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "t1", "content": "a" },
+                { "type": "tool_result", "tool_use_id": "t2", "content": "b" },
+            ] }),
+        ];
+        mark_cache_breakpoint(&mut messages);
+        assert!(messages[1]["content"][0].get("cache_control").is_none());
+        assert!(messages[1]["content"][1].get("cache_control").is_some());
+        assert!(messages[0]["content"][0].get("cache_control").is_none());
+
+        // nothing to mark must not panic or invent content
+        let mut empty: Vec<Value> = vec![];
+        mark_cache_breakpoint(&mut empty);
+        let mut blank = vec![serde_json::json!({ "role": "user", "content": "" })];
+        mark_cache_breakpoint(&mut blank);
+        assert_eq!(blank[0]["content"], "");
+    }
+
+    #[test]
+    fn other_providers_never_get_cache_control() {
+        let config = crate::claude::provider::ResolvedProviderConfig::resolve(
+            "MiniMax-M2",
+            "token",
+            None,
+            Some(ProviderId::MiniMax),
+        );
+        let body = build_anthropic_body(&config, &[msg("user", "hi")], None, false, true, true);
+        assert!(cache_marks(&body).is_empty());
+        assert_eq!(body["messages"][0]["content"], "hi");
+    }
+}
