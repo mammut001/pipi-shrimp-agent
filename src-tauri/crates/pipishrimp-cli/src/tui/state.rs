@@ -116,6 +116,8 @@ pub struct ChatState {
     pub completion: Option<CompletionState>,
     pub model: Option<String>,
     pub usage: TokenUsage,
+    /// Price of the current model in USD per million tokens `(input, output)`, when known.
+    pub price: Option<(f64, f64)>,
     pub status: Option<String>,
     pub session_id: Option<String>,
     /// Lines scrolled up from the bottom (0 = follow the newest output).
@@ -211,6 +213,16 @@ pub fn parse_command(text: &str) -> Option<Command> {
 impl ChatState {
     pub fn notice(&mut self, s: impl Into<String>) {
         self.blocks.push(Block::Notice(s.into()));
+    }
+
+    /// Rough session cost from the token counts and the model's list price.
+    pub fn estimated_cost(&self) -> Option<f64> {
+        let (input, output) = self.price?;
+        let used = self.usage.input_tokens + self.usage.output_tokens;
+        (used > 0).then(|| {
+            self.usage.input_tokens as f64 / 1e6 * input
+                + self.usage.output_tokens as f64 / 1e6 * output
+        })
     }
 
     pub fn begin_turn(&mut self, text: &str) {

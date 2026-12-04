@@ -361,6 +361,7 @@ async fn connect(
         )
         .await?;
         chat.model = resolved.map(|r| r.model.clone());
+        chat.price = chat.model.as_deref().and_then(price_of);
         // Remembered in memory for the lazy `/model <prefix>` list (never printed or logged).
         chat.model_source = resolved.map(|r| super::menu::ModelSource {
             style: r.provider.style,
@@ -508,6 +509,14 @@ async fn sweep_empty_sessions(c: &Client, current: Option<&str>) {
         let _ =
             tokio::time::timeout(std::time::Duration::from_secs(2), c.session_delete(&id)).await;
     }
+}
+
+/// List price `(input, output)` USD per million tokens for a model id, from the bundled table.
+fn price_of(model: &str) -> Option<(f64, f64)> {
+    use pipishrimp_core::PricingProvider;
+    pipishrimp_runtime::pricing::EnginePricing::load()
+        .price(model)
+        .map(|p| (p.input_per_million, p.output_per_million))
 }
 
 /// Delete the empty sessions queued in `chat.discard` (best effort, never blocks for long).
@@ -797,6 +806,7 @@ async fn handle_action(
                 chat.model.as_deref().unwrap_or("(default)")
             )),
             Command::Model(Some(id)) => {
+                chat.price = price_of(&id);
                 chat.model = Some(id.clone());
                 // Non-secret setting only; the API key is never touched here.
                 let saved = match onboarding::config::load() {

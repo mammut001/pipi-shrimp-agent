@@ -8,7 +8,7 @@ use ratatui::widgets::{Block as UiBlock, Borders, Paragraph};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthChar;
 
-use super::agents::cost_label;
+use super::agents::{cost_label, fmt_usd};
 use super::input::layout_input;
 use super::markdown;
 use super::panel;
@@ -253,6 +253,12 @@ pub fn status_line(s: &ChatState) -> String {
         s.usage.output_tokens,
         completion_label(s)
     );
+    // Orchestrator mode reports its own (more detailed) cost below.
+    if !s.agents.enabled() {
+        if let Some(c) = s.estimated_cost() {
+            out.push_str(&format!(" | ≈{}", fmt_usd(c)));
+        }
+    }
     let running = s.agents.running_count();
     if running > 0 {
         out.push_str(&format!(" | ⟡ {running} running"));
@@ -474,6 +480,28 @@ pub fn draw(f: &mut Frame, s: &ChatState) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn status_line_shows_an_estimated_cost_when_the_price_is_known() {
+        let mut s = ChatState {
+            model: Some("m".into()),
+            usage: pipishrimp_protocol::TokenUsage {
+                input_tokens: 2_000_000,
+                output_tokens: 1_000_000,
+                model: None,
+            },
+            ..Default::default()
+        };
+        // unknown price: no estimate
+        assert!(!status_line(&s).contains('≈'));
+        s.price = Some((3.0, 15.0));
+        let line = status_line(&s);
+        assert!(line.contains("≈$21.00"), "{line}");
+        // nothing used yet: nothing to show
+        s.usage.input_tokens = 0;
+        s.usage.output_tokens = 0;
+        assert!(!status_line(&s).contains('≈'));
+    }
+
     use super::*;
     use pipishrimp_protocol::{PermissionDecision as _PD, RiskLevel, ToolCall};
     use ratatui::backend::TestBackend;
