@@ -88,3 +88,184 @@ impl PermissionGate for InteractiveGate {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pipishrimp_protocol::{RiskLevel, ToolCall};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const MODES: [PermissionMode; 4] = [
+        PermissionMode::Ask,
+        PermissionMode::Deny,
+        PermissionMode::AllowReadOnly,
+        PermissionMode::AllowAll,
+    ];
+
+    fn query(
+        mode: PermissionMode,
+        read_only: bool,
+        destructive: Option<&str>,
+        announced: &Arc<AtomicUsize>,
+    ) -> PermissionQuery {
+        let announced = announced.clone();
+        PermissionQuery {
+            session_id: "s".into(),
+            request_id: "r1".into(),
+            tool: ToolCall {
+                id: "c1".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            },
+            read_only,
+            risk: RiskLevel::High,
+            mode,
+            destructive: destructive.map(String::from),
+            announce: Arc::new(move || {
+                announced.fetch_add(1, Ordering::SeqCst);
+            }),
+        }
+    }
+
+    #[test]
+    fn static_policy_matrix() {
+        use PermissionDecision::*;
+        for read_only in [true, false] {
+            assert_eq!(
+                static_policy(PermissionMode::AllowAll, read_only),
+                Some(AllowOnce)
+            );
+            assert_eq!(static_policy(PermissionMode::Deny, read_only), Some(Deny));
+            assert_eq!(static_policy(PermissionMode::Ask, read_only), None);
+        }
+        assert_eq!(
+            static_policy(PermissionMode::AllowReadOnly, true),
+            Some(AllowOnce)
+        );
+        assert_eq!(
+            static_policy(PermissionMode::AllowReadOnly, false),
+            Some(Deny)
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_gate_never_allows_a_destructive_call_in_any_mode() {
+        let n = Arc::new(AtomicUsize::new(0));
+        for mode in MODES {
+            for read_only in [true, false] {
+                let q = query(mode, read_only, Some("rm -rf"), &n);
+                let d = PolicyGate.decide(&q, &CancellationToken::new()).await;
+                assert_eq!(
+                    d,
+                    PermissionDecision::Deny,
+                    "{mode:?} read_only={read_only}"
+                );
+            }
+        }
+        assert_eq!(
+            n.load(Ordering::SeqCst),
+            0,
+            "a headless gate never announces"
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_gate_denies_ask_because_nobody_can_answer() {
+        let n = Arc::new(AtomicUsize::new(0));
+        let q = query(PermissionMode::Ask, false, None, &n);
+        assert_eq!(
+            PolicyGate.decide(&q, &CancellationToken::new()).await,
+            PermissionDecision::Deny
+        );
+        let q = query(PermissionMode::AllowAll, false, None, &n);
+        assert_eq!(
+            PolicyGate.decide(&q, &CancellationToken::new()).await,
+            PermissionDecision::AllowOnce
+        );
+    }
+
+    #[tokio::test]
+    async fn interactive_gate_answers_static_modes_without_asking() {
+        let gate = InteractiveGate::new();
+        let n = Arc::new(AtomicUsize::new(0));
+        let q = query(PermissionMode::AllowAll, false, None, &n);
+        assert_eq!(
+            gate.decide(&q, &CancellationToken::new()).await,
+            PermissionDecision::AllowOnce
+        );
+        let q = query(PermissionMode::Deny, true, None, &n);
+        assert_eq!(
+            gate.decide(&q, &CancellationToken::new()).await,
+            PermissionDecision::Deny
+        );
+        assert_eq!(n.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn destructive_calls_ask_even_in_allow_all_but_refusing_modes_refuse() {
+        let gate = Arc::new(InteractiveGate::new());
+        let n = Arc::new(AtomicUsize::new(0));
+
+        // refusing modes: denied outright, nobody is asked
+        for mode in [PermissionMode::Deny, PermissionMode::AllowReadOnly] {
+            let q = query(mode, false, Some("rm -rf"), &n);
+            assert_eq!(
+                gate.decide(&q, &CancellationToken::new()).await,
+                PermissionDecision::Deny,
+                "{mode:?}"
+            );
+        }
+        assert_eq!(n.load(Ordering::SeqCst), 0);
+
+        // AllowAll: still asks, and the answer decides
+        let q = query(PermissionMode::AllowAll, false, Some("rm -rf"), &n);
+        let g = gate.clone();
+        let task = tokio::spawn(async move { g.decide(&q, &CancellationToken::new()).await });
+        while n.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(gate.respond("r1", PermissionDecision::AllowOnce));
+        assert_eq!(task.await.unwrap(), PermissionDecision::AllowOnce);
+    }
+
+    #[tokio::test]
+    async fn ask_blocks_until_answered_and_a_cancelled_turn_denies() {
+        let gate = Arc::new(InteractiveGate::new());
+        let n = Arc::new(AtomicUsize::new(0));
+
+        let q = query(PermissionMode::Ask, false, None, &n);
+        let cancel = CancellationToken::new();
+        let (g, c) = (gate.clone(), cancel.clone());
+        let task = tokio::spawn(async move { g.decide(&q, &c).await });
+        while n.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(!task.is_finished(), "still waiting for the client");
+        cancel.cancel();
+        assert_eq!(task.await.unwrap(), PermissionDecision::Deny);
+        // the cancelled request no longer accepts an answer
+        assert!(!gate.respond("r1", PermissionDecision::AllowOnce));
+    }
+
+    #[tokio::test]
+    async fn respond_to_an_unknown_request_is_false_and_each_answer_counts_once() {
+        let gate = Arc::new(InteractiveGate::new());
+        assert!(!gate.respond("nope", PermissionDecision::AllowOnce));
+
+        let n = Arc::new(AtomicUsize::new(0));
+        let q = query(PermissionMode::Ask, false, None, &n);
+        let g = gate.clone();
+        let task = tokio::spawn(async move { g.decide(&q, &CancellationToken::new()).await });
+        while n.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(gate.respond("r1", PermissionDecision::AllowSession));
+        assert!(
+            !gate.respond("r1", PermissionDecision::Deny),
+            "second answer is ignored"
+        );
+        assert_eq!(task.await.unwrap(), PermissionDecision::AllowSession);
+    }
+}
