@@ -951,4 +951,96 @@ mod tests {
         let d = dump(&s, 90, 14);
         assert!(!d.contains("y: fetch details"), "{d}");
     }
+
+    /// Random screens at odd terminal sizes (down to 1x1): drawing never panics. Layout code is
+    /// where unsigned underflows hide.
+    #[test]
+    fn random_screens_at_odd_sizes_never_panic() {
+        const TEXTS: &[&str] = &[
+            "",
+            "hi",
+            "a much longer line that has to wrap more than once on a narrow terminal",
+            "中文字符串很长很长很长很长很长很长",
+            "😀😀😀 emoji \u{200d} zero-width \u{0301}",
+            "line one\nline two\n\nline four",
+            "```rs\nfn main() {}\n```\n- a\n- b\n1. x\n> q\n# H\n**b** `c`",
+            "\u{1b}[31mansi\u{1b}[0m \0 \t tab",
+        ];
+        let mut seed: u64 = 0x1234_5678_9abc_def1;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let sizes: &[(u16, u16)] = &[
+            (1, 1),
+            (2, 2),
+            (3, 1),
+            (1, 5),
+            (5, 3),
+            (10, 4),
+            (20, 6),
+            (40, 10),
+            (80, 24),
+            (200, 50),
+        ];
+        for round in 0..120 {
+            let mut s = ChatState::default();
+            for _ in 0..(next() % 8) {
+                let t = TEXTS[(next() % TEXTS.len() as u64) as usize].to_string();
+                s.blocks.push(match next() % 7 {
+                    0 => Block::User(t),
+                    1 => Block::Assistant(t),
+                    2 => Block::Reasoning(t),
+                    3 => Block::Notice(t),
+                    4 => Block::Error(t),
+                    5 => Block::Tool {
+                        id: "1".into(),
+                        name: "execute_command".into(),
+                        args: format!("{{\"command\":{:?}}}", t),
+                        result: (next() % 2 == 0).then(|| (t.clone(), next() % 2 == 0)),
+                        collapsed: next() % 2 == 0,
+                    },
+                    _ => Block::Agent {
+                        status: None,
+                        text: t,
+                    },
+                });
+            }
+            s.input.set(TEXTS[(next() % TEXTS.len() as u64) as usize]);
+            if next() % 3 == 0 {
+                s.input.set("/m");
+            }
+            s.sync_menu();
+            s.busy = next() % 2 == 0;
+            s.usage.input_tokens = next() % 5000;
+            s.usage.model = (next() % 2 == 0).then(|| "claude-x".to_string());
+            s.session_id = (next() % 2 == 0).then(|| "abcdef0123456789".to_string());
+            if next() % 4 == 0 {
+                s.pending = Some(super::super::state::PendingPermission {
+                    request_id: "p".into(),
+                    tool: ToolCall {
+                        id: "c".into(),
+                        name: ["rm", "execute_command", "write_file"][(next() % 3) as usize].into(),
+                        arguments: "{\"command\":\"rm -rf x\"}".into(),
+                    },
+                    risk: RiskLevel::High,
+                });
+            }
+            s.scroll.set((next() % 40) as usize);
+            for &(w, h) in sizes {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    term(&s, w, h);
+                }))
+                .map_err(|_| {
+                    panic!(
+                        "draw panicked: round {round} size {w}x{h} input {:?} blocks {:?}",
+                        s.input.text(),
+                        s.blocks
+                    )
+                });
+            }
+        }
+    }
 }

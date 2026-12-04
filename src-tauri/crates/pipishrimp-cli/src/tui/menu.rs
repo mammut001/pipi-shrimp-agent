@@ -1085,4 +1085,60 @@ mod tests {
             rows.join("\n")
         );
     }
+
+    /// Random keystrokes (including multi-byte characters around `/`, Tab, Enter, arrows, kills):
+    /// the menu, the completion splice and the editor never panic or split a character.
+    #[test]
+    fn random_keystrokes_never_panic_in_the_command_menu() {
+        const CHARS: &[char] = &[
+            '/', '/', '/', ' ', 'm', 'o', 'd', 'e', 'l', 'r', 's', 'é', '中', '😀', '\u{200d}',
+            '-', 'a',
+        ];
+        let mut seed: u64 = 0xdead_beef_cafe_f00d;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..150 {
+            let mut s = st();
+            for step in 0..80 {
+                let k = match next() % 22 {
+                    0..=8 => key(KeyCode::Char(CHARS[(next() % CHARS.len() as u64) as usize])),
+                    9 => key(KeyCode::Tab),
+                    10 => key(KeyCode::Enter),
+                    11 => key(KeyCode::Up),
+                    12 => key(KeyCode::Down),
+                    13 => key(KeyCode::Left),
+                    14 => key(KeyCode::Right),
+                    15 => key(KeyCode::Backspace),
+                    16 => key(KeyCode::Delete),
+                    17 => key(KeyCode::Home),
+                    18 => key(KeyCode::End),
+                    19 => key(KeyCode::Esc),
+                    20 => ctrl(['a', 'e', 'w', 'u', 'k'][(next() % 5) as usize]),
+                    _ => ctrl(['p', 'n'][(next() % 2) as usize]),
+                };
+                let _ = s.on_key(k);
+                s.sync_menu();
+                let ctx = format!(
+                    "round {round} step {step} text {:?} cursor {}",
+                    s.input.text(),
+                    s.input.cursor()
+                );
+                assert!(s.input.text().is_char_boundary(s.input.cursor()), "{ctx}");
+                if let Some(v) = s.menu_view() {
+                    let (a, b) = v.menu.range;
+                    let t = s.input.text();
+                    assert!(a <= b && b <= t.len(), "{ctx}: range {a}..{b}");
+                    assert!(
+                        t.is_char_boundary(a) && t.is_char_boundary(b),
+                        "{ctx}: range {a}..{b}"
+                    );
+                    assert!(v.sel < v.menu.items.len().max(1), "{ctx}: sel {}", v.sel);
+                }
+            }
+        }
+    }
 }
