@@ -9,15 +9,36 @@
 //! Detection is best-effort and deliberately conservative: a false positive
 //! costs one extra prompt, a false negative costs data. It covers file
 //! deletion, destructive git, disk/device writes, container/cluster deletes and
-//! tools that are *named* like deletions; it does not try to understand
-//! arbitrary scripts (`python -c`, `> file` truncation, `sed -i`, `mv` over a file).
+//! tools that are *named* like deletions, plus well-known deletion calls inside
+//! scripting one-liners (`shutil.rmtree`, `fs.rmSync`, ...). It does not try to understand arbitrary
+//! scripts (`> file` truncation, `sed -i`, `mv` over a file, obfuscated commands).
 
 use pipishrimp_protocol::ToolCall;
 
 /// Words that mean "delete" when they are a whole token of a tool name.
 const NAME_VERBS: &[&str] = &[
-    "delete", "del", "remove", "rm", "unlink", "trash", "destroy", "drop", "purge", "wipe",
-    "erase", "truncate", "rmdir", "kill",
+    "delete",
+    "del",
+    "remove",
+    "rm",
+    "unlink",
+    "trash",
+    "destroy",
+    "drop",
+    "purge",
+    "wipe",
+    "erase",
+    "truncate",
+    "rmdir",
+    "kill",
+    "rimraf",
+    "shred",
+    "prune",
+    "uninstall",
+    "terminate",
+    "nuke",
+    "obliterate",
+    "undeploy",
 ];
 /// Verbs long enough to be recognised as the *start* of a joined token (`deletefile`).
 const PREFIX_VERBS: &[&str] = &[
@@ -42,14 +63,20 @@ fn split_camel(s: &str) -> String {
 fn name_is_destructive(name: &str) -> bool {
     // `<provider>__<tool>` -> look at the tool part.
     let tool = split_camel(name.rsplit("__").next().unwrap_or(name));
-    tool.split(|c: char| !c.is_ascii_alphanumeric())
+    let parts: Vec<&str> = tool
+        .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|p| !p.is_empty())
-        .any(|part| {
-            NAME_VERBS.contains(&part)
-                || PREFIX_VERBS
-                    .iter()
-                    .any(|v| part.starts_with(v) && part.len() > v.len())
-        })
+        .collect();
+    // `force_push`, `push-force`: rewrites remote history.
+    if parts.contains(&"force") && parts.contains(&"push") {
+        return true;
+    }
+    parts.iter().any(|part| {
+        NAME_VERBS.contains(part)
+            || PREFIX_VERBS
+                .iter()
+                .any(|v| part.starts_with(v) && part.len() > v.len())
+    })
 }
 
 /// Why `call` is destructive, or `None`.
@@ -408,6 +435,43 @@ mod tests {
                 "{c} should not be destructive: {:?}",
                 cmd(c)
             );
+        }
+    }
+
+    #[test]
+    fn flags_more_deletion_vocabulary_in_tool_names() {
+        for n in [
+            "rimraf",
+            "shred_file",
+            "prune_branches",
+            "uninstall_package",
+            "terminate_instance",
+            "nukeEnv",
+            "obliterate",
+            "undeploy",
+            "git_force_push",
+            "mcp__git__push-force",
+        ] {
+            let c = ToolCall {
+                id: "x".into(),
+                name: n.into(),
+                arguments: "{}".into(),
+            };
+            assert!(reason(&c).is_some(), "{n}");
+        }
+        for n in [
+            "read_file",
+            "write_file",
+            "list_files",
+            "push_branch",
+            "force_refresh",
+        ] {
+            let c = ToolCall {
+                id: "x".into(),
+                name: n.into(),
+                arguments: "{}".into(),
+            };
+            assert!(reason(&c).is_none(), "{n}");
         }
     }
 
