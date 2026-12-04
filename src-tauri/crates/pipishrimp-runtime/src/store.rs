@@ -17,6 +17,18 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 const TOOL_RESULT_PREFIX: &str = "__TOOL_RESULT__:";
+
+/// The stored form is `__TOOL_RESULT__:<id>:<output>` and is split at the first `:`, but some
+/// OpenAI-compatible providers use ids that contain one (`functions.get_weather:0`). Escape `%`
+/// and `:` in the id when writing; ordinary ids are unchanged, so rows stay readable by the
+/// desktop app, and older rows (written without escaping) decode as before.
+fn escape_call_id(id: &str) -> String {
+    id.replace('%', "%25").replace(':', "%3A")
+}
+
+fn unescape_call_id(id: &str) -> String {
+    id.replace("%3A", ":").replace("%25", "%")
+}
 static INIT: Mutex<bool> = Mutex::new(false);
 static LAST_TS: AtomicI64 = AtomicI64::new(0);
 
@@ -148,7 +160,7 @@ pub fn to_db_message(session_id: &str, m: &ChatMessage) -> DbMessage {
             "user",
             format!(
                 "{TOOL_RESULT_PREFIX}{}:{}",
-                m.tool_call_id.clone().unwrap_or_default(),
+                escape_call_id(m.tool_call_id.as_deref().unwrap_or_default()),
                 m.content
             ),
             None,
@@ -204,7 +216,7 @@ pub fn from_db_message(m: DbMessage) -> ChatMessage {
         _ => {
             if let Some(rest) = m.content.strip_prefix(TOOL_RESULT_PREFIX) {
                 if let Some((id, out)) = rest.split_once(':') {
-                    return ChatMessage::tool_result(id, out, false);
+                    return ChatMessage::tool_result(unescape_call_id(id), out, false);
                 }
             }
             ChatMessage::user(m.content)
@@ -415,6 +427,58 @@ mod tests {
             "{m:?}"
         );
         assert_eq!(m.title.as_deref(), Some("new name"));
+    }
+
+    #[tokio::test]
+    async fn tool_call_ids_with_colons_survive_a_reload() {
+        // Some OpenAI-compatible providers use ids like `functions.get_weather:0`.
+        let s = store();
+        s.create_session(meta("tid-1")).await.unwrap();
+        for id in [
+            "functions.get_weather:0",
+            "a:b:c",
+            "100%:x",
+            "plain_id",
+            "%3A",
+            "%253A",
+        ] {
+            let call = ToolCall {
+                id: id.into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            };
+            let msgs = vec![
+                ChatMessage::assistant("", vec![call]),
+                ChatMessage::tool_result(id, "out: with:colons", false),
+            ];
+            s.append_messages("tid-1", &msgs).await.unwrap();
+        }
+        let back = s.load_messages("tid-1").await.unwrap();
+        assert_eq!(back.len(), 12);
+        for pair in back.chunks(2) {
+            let call_id = &pair[0].tool_calls[0].id;
+            assert_eq!(pair[1].tool_call_id.as_ref(), Some(call_id), "{pair:?}");
+            assert_eq!(pair[1].content, "out: with:colons");
+        }
+    }
+
+    #[test]
+    fn rows_written_before_the_id_escaping_still_decode() {
+        let legacy = DbMessage {
+            id: "m".into(),
+            session_id: "s".into(),
+            role: "user".into(),
+            content: format!("{TOOL_RESULT_PREFIX}call_1:out:with:colons"),
+            reasoning: None,
+            attachments: None,
+            artifacts: None,
+            tool_calls: None,
+            token_usage: None,
+            created_at: 1,
+        };
+        let m = from_db_message(legacy);
+        assert_eq!(m.tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(m.content, "out:with:colons");
     }
 
     #[tokio::test]
