@@ -731,6 +731,7 @@ async fn research(action: ResearchCmd) -> i32 {
                     model: brief.model.clone(),
                     timeout_secs: brief.agent_timeout_secs,
                     cancel: cancel.clone(),
+                    exe: None,
                 };
                 let repo2 = repo.clone();
                 let summary = tokio::task::spawn_blocking(move || {

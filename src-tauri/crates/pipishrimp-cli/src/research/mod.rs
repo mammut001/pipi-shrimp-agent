@@ -255,11 +255,16 @@ pub struct ExeAgent {
     pub model: Option<String>,
     pub timeout_secs: u64,
     pub cancel: std::sync::Arc<AtomicBool>,
+    /// The program to run; `None` = this executable (`pipishrimp run ...`). Tests substitute a script.
+    pub exe: Option<PathBuf>,
 }
 
 impl Agent for ExeAgent {
     fn attempt(&self, worktree: &Path, prompt: &str) -> Result<String> {
-        let exe = std::env::current_exe()?;
+        let exe = match &self.exe {
+            Some(e) => e.clone(),
+            None => std::env::current_exe()?,
+        };
         let mut cmd = Command::new(exe);
         cmd.arg("run")
             .arg(prompt)

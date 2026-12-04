@@ -334,3 +334,105 @@ fn a_repository_without_commits_gets_a_clear_error() {
     .unwrap_err();
     assert!(err.to_string().contains("no commits"), "{err}");
 }
+
+#[cfg(unix)]
+mod exe_agent {
+    use super::*;
+    use std::sync::Arc;
+
+    /// A stand-in for `pipishrimp run`: a script that ignores its arguments.
+    fn script(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join("fake-agent.sh");
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    fn agent(exe: PathBuf, timeout_secs: u64, cancel: Arc<AtomicBool>) -> ExeAgent {
+        ExeAgent {
+            model: None,
+            timeout_secs,
+            cancel,
+            exe: Some(exe),
+        }
+    }
+
+    #[test]
+    fn returns_what_the_agent_printed_and_runs_in_the_worktree() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = script(
+            d.path(),
+            "echo working; echo 'APPROACH: touched a file'; touch marker",
+        );
+        let wt = tempfile::tempdir().unwrap();
+        let out = agent(exe, 10, Arc::new(AtomicBool::new(false)))
+            .attempt(wt.path(), "prompt")
+            .unwrap();
+        assert!(out.contains("APPROACH: touched a file"), "{out}");
+        assert!(wt.path().join("marker").exists(), "cwd is the worktree");
+    }
+
+    #[test]
+    fn a_failing_agent_reports_its_last_stderr_line() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = script(
+            d.path(),
+            "echo 'warming up' >&2; echo 'model unavailable' >&2; exit 3",
+        );
+        let wt = tempfile::tempdir().unwrap();
+        let err = agent(exe, 10, Arc::new(AtomicBool::new(false)))
+            .attempt(wt.path(), "p")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("model unavailable"), "{err}");
+    }
+
+    #[test]
+    fn a_hung_agent_is_killed_with_everything_it_started() {
+        let d = tempfile::tempdir().unwrap();
+        // The grandchild writes a heartbeat file; once killed the file stops growing.
+        let exe = script(
+            d.path(),
+            "(while true; do echo x >> beat; sleep 0.1; done) &\nsleep 30",
+        );
+        let wt = tempfile::tempdir().unwrap();
+        let t = Instant::now();
+        let err = agent(exe, 1, Arc::new(AtomicBool::new(false)))
+            .attempt(wt.path(), "p")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(t.elapsed() < Duration::from_secs(10));
+        let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let beat = wt.path().join("beat");
+        std::thread::sleep(Duration::from_millis(400));
+        let before = size(&beat);
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(
+            before,
+            size(&beat),
+            "the background process must be dead too"
+        );
+    }
+
+    #[test]
+    fn cancelling_stops_the_agent_promptly() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = script(d.path(), "sleep 30");
+        let wt = tempfile::tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let t = Instant::now();
+        let err = agent(exe, 60, cancel)
+            .attempt(wt.path(), "p")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
+}
