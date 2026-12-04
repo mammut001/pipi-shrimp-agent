@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::autoresearch_bootstrap::{self, BootstrapExecutionContext, BootstrapProviderContext};
-use super::{ToolCallRequest, ToolCallResult, ToolHandlerOutput, ToolMetadata, classify_tool_error_code};
+use super::{
+    classify_tool_error_code, ToolCallRequest, ToolCallResult, ToolHandlerOutput, ToolMetadata,
+};
 use crate::tools::test_barrier;
 use jsonschema::{JSONSchema, ValidationError};
 
@@ -389,7 +391,6 @@ pub fn register_builtin_tools(registry: &mut ToolRegistry) {
             }),
         },
     );
-
 }
 
 #[cfg(test)]

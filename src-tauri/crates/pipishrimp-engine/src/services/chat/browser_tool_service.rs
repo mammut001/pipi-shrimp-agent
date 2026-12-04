@@ -220,10 +220,7 @@ pub trait BrowserChatRuntime {
     }
 }
 
-pub async fn execute_browser_chat_tool_call<R>(
-    call: BrowserChatToolCall,
-    runtime: &R,
-) -> String
+pub async fn execute_browser_chat_tool_call<R>(call: BrowserChatToolCall, runtime: &R) -> String
 where
     R: BrowserChatRuntime + Sync,
 {
@@ -245,10 +242,7 @@ where
                     if is_browser_not_connected_error(&error) {
                         browser_not_connected_message()
                     } else {
-                        format!(
-                            "ERROR: 导航失败。URL: {}。原因: {}",
-                            url, error
-                        )
+                        format!("ERROR: 导航失败。URL: {}。原因: {}", url, error)
                     }
                 }
             }

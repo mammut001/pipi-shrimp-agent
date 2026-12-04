@@ -30,22 +30,30 @@ pub fn parse_edits(args: &serde_json::Value) -> Result<Vec<Edit>, String> {
             .get("old_text")
             .and_then(|x| x.as_str())
             .ok_or_else(|| format!("{label}: missing string field old_text"))?;
-        let new_text = v
-            .get("new_text")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| format!("{label}: missing string field new_text (use \"\" to delete)"))?;
-        Ok(Edit { old_text: old_text.to_string(), new_text: new_text.to_string() })
+        let new_text = v.get("new_text").and_then(|x| x.as_str()).ok_or_else(|| {
+            format!("{label}: missing string field new_text (use \"\" to delete)")
+        })?;
+        Ok(Edit {
+            old_text: old_text.to_string(),
+            new_text: new_text.to_string(),
+        })
     }
     let has_single = args.get("old_text").is_some() || args.get("new_text").is_some();
     match args.get("edits") {
         Some(serde_json::Value::Array(items)) => {
             if has_single {
-                return Err("Provide either `edits` or top-level old_text/new_text, not both".into());
+                return Err(
+                    "Provide either `edits` or top-level old_text/new_text, not both".into(),
+                );
             }
             if items.is_empty() {
                 return Err("`edits` must contain at least one edit".into());
             }
-            items.iter().enumerate().map(|(i, v)| one(v, &format!("edit {}", i + 1))).collect()
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, v)| one(v, &format!("edit {}", i + 1)))
+                .collect()
         }
         Some(_) => Err("`edits` must be an array of {old_text, new_text}".into()),
         None if has_single => Ok(vec![one(args, "edit 1")?]),
@@ -85,19 +93,29 @@ fn locate(original: &str, edits: &[Edit]) -> Result<(String, Vec<Span>, bool), S
     let crlf = original.contains("\r\n");
     let normalize = is_pure_crlf(original);
     let mixed = crlf && !normalize;
-    let norm = |s: &str| if normalize { s.replace("\r\n", "\n") } else { s.to_string() };
+    let norm = |s: &str| {
+        if normalize {
+            s.replace("\r\n", "\n")
+        } else {
+            s.to_string()
+        }
+    };
     let text = norm(original);
 
     let mut spans: Vec<Span> = Vec::new();
     for (i, e) in edits.iter().enumerate() {
         let n = i + 1;
         if e.old_text.is_empty() {
-            return Err(format!("edit {n}: old_text is empty; it must contain the exact text to replace."));
+            return Err(format!(
+                "edit {n}: old_text is empty; it must contain the exact text to replace."
+            ));
         }
         let old = norm(&e.old_text);
         let new = norm(&e.new_text);
         if old == new {
-            return Err(format!("edit {n}: old_text and new_text are identical (no-op)."));
+            return Err(format!(
+                "edit {n}: old_text and new_text are identical (no-op)."
+            ));
         }
         let hits = match_offsets(&text, &old);
         match hits.len() {
@@ -111,7 +129,12 @@ fn locate(original: &str, edits: &[Edit]) -> Result<(String, Vec<Span>, bool), S
                 }
                 return Err(msg);
             }
-            1 => spans.push(Span { start: hits[0], end: hits[0] + old.len(), idx: i, new }),
+            1 => spans.push(Span {
+                start: hits[0],
+                end: hits[0] + old.len(),
+                idx: i,
+                new,
+            }),
             c => {
                 let shown: Vec<String> = hits
                     .iter()
@@ -151,7 +174,11 @@ pub fn apply_edits(original: &str, edits: &[Edit]) -> Result<String, String> {
         pos = s.end;
     }
     out.push_str(&text[pos..]);
-    Ok(if normalize { out.replace('\n', "\r\n") } else { out })
+    Ok(if normalize {
+        out.replace('\n', "\r\n")
+    } else {
+        out
+    })
 }
 
 /// Compact unified diff built from the edit regions (LF view of the file).
@@ -160,7 +187,11 @@ pub fn render_diff(original: &str, edits: &[Edit], path: &str) -> String {
         return String::new();
     };
     let lines: Vec<&str> = text.split('\n').collect();
-    let real_lines = if lines.last() == Some(&"") { lines.len() - 1 } else { lines.len() };
+    let real_lines = if lines.last() == Some(&"") {
+        lines.len() - 1
+    } else {
+        lines.len()
+    };
     let mut starts = Vec::with_capacity(lines.len());
     let mut acc = 0;
     for l in &lines {
@@ -215,7 +246,11 @@ pub fn render_diff(original: &str, edits: &[Edit], path: &str) -> String {
         } else {
             s.push_str(&text[pos..range_end]);
         }
-        let new_lines = if s.is_empty() { Vec::new() } else { s.split('\n').map(String::from).collect() };
+        let new_lines = if s.is_empty() {
+            Vec::new()
+        } else {
+            s.split('\n').map(String::from).collect()
+        };
         chgs.push(Chg { a, b, new_lines });
         i = j + 1;
     }
@@ -259,10 +294,15 @@ pub fn render_diff(original: &str, edits: &[Edit], path: &str) -> String {
             cur += 1;
         }
         let old_start = ctx_start as isize + 1;
-        let header = format!("@@ -{old_start},{old_n} +{},{new_n} @@\n", old_start + delta);
+        let header = format!(
+            "@@ -{old_start},{old_n} +{},{new_n} @@\n",
+            old_start + delta
+        );
         delta += new_n as isize - old_n as isize;
         let add = 1 + old_n.max(1) + new_n;
-        if body_lines + add > DIFF_MAX_LINES || out.len() + header.len() + hunk.len() > DIFF_MAX_CHARS {
+        if body_lines + add > DIFF_MAX_LINES
+            || out.len() + header.len() + hunk.len() > DIFF_MAX_CHARS
+        {
             truncated = true;
             break;
         }
@@ -277,7 +317,11 @@ pub fn render_diff(original: &str, edits: &[Edit], path: &str) -> String {
     out
 }
 
-pub fn edit_file_for_tool(path: &str, edits: &[Edit], work_dir: Option<&str>) -> Result<String, String> {
+pub fn edit_file_for_tool(
+    path: &str,
+    edits: &[Edit],
+    work_dir: Option<&str>,
+) -> Result<String, String> {
     let fail = |c: String| format!("Failed to edit file '{path}': {c}");
     // Resolve + validate (symlinks, `..`, work dir scope) BEFORE any read/write.
     let resolved = resolve_tool_path(path, work_dir).map_err(|e| fail(e.to_string()))?;
@@ -294,12 +338,15 @@ pub fn edit_file_for_tool(path: &str, edits: &[Edit], work_dir: Option<&str>) ->
     }
     let bytes = fs::read(&resolved).map_err(|e| fail(e.to_string()))?;
     if bytes.contains(&0) {
-        return Err(fail("file looks binary (contains NUL bytes); refusing to edit".into()));
+        return Err(fail(
+            "file looks binary (contains NUL bytes); refusing to edit".into(),
+        ));
     }
-    let original =
-        String::from_utf8(bytes).map_err(|_| fail("file is not valid UTF-8; refusing to edit".into()))?;
+    let original = String::from_utf8(bytes)
+        .map_err(|_| fail("file is not valid UTF-8; refusing to edit".into()))?;
 
-    let updated = apply_edits(&original, edits).map_err(|e| fail(format!("{e} No changes were made.")))?;
+    let updated =
+        apply_edits(&original, edits).map_err(|e| fail(format!("{e} No changes were made.")))?;
     write_atomic(&resolved, &updated, &meta).map_err(|e| fail(e.to_string()))?;
 
     let diff = render_diff(&original, edits, path);
@@ -313,7 +360,10 @@ pub fn edit_file_for_tool(path: &str, edits: &[Edit], work_dir: Option<&str>) ->
 
 fn write_atomic(path: &Path, content: &str, meta: &fs::Metadata) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let tmp = dir.join(format!(".{name}.pipi-edit-{}.tmp", std::process::id()));
     let res = (|| {
         fs::write(&tmp, content)?;

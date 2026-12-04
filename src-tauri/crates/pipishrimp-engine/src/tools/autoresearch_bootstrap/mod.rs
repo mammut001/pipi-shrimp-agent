@@ -21,8 +21,8 @@ use paper_tools::{
 use scaffold_template::{normalize_scaffold_vars, render_known_scaffold_template};
 use types::{
     AutoResearchBootstrapResult, BootstrapPlan, ExtractedBaseline, IfEmptyThen, PaperReference,
-    RenderedScaffoldFile, ScaffoldFile,
-    ScaffoldPlan, ScaffoldRenderResult, TemplateDefinition, TemplateFileSource,
+    RenderedScaffoldFile, ScaffoldFile, ScaffoldPlan, ScaffoldRenderResult, TemplateDefinition,
+    TemplateFileSource,
 };
 
 const PYTHON_GITIGNORE: &str = "__pycache__/\nartifacts/\n.venv/\nnode_modules/\n";
@@ -157,8 +157,8 @@ async fn run_json_bootstrap_inference(
         attachments: None,
         tool_calls: None,
         tool_call_id: None,
-            reasoning: None,
-        }];
+        reasoning: None,
+    }];
 
     let response = send_request_impl(
         &client,

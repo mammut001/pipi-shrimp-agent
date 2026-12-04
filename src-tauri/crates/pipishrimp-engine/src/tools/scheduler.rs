@@ -17,11 +17,9 @@
  *   → Batch 2: [C]     (not safe → serial)
  *   → Batch 3: [D]     (not safe because C broke the chain → serial)
  */
-
-
 use super::registry::ToolRegistry;
-use crate::events::SharedEventSink;
 use super::{classify_tool_error_code, ToolCallRequest, ToolCallResult};
+use crate::events::SharedEventSink;
 
 /// A batch of tool calls that share the same concurrency safety property
 struct Batch {

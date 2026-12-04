@@ -15,6 +15,7 @@ use pipishrimp_protocol::PermissionMode;
 const HELP_EXAMPLES: &str = "\
 Examples:
   pipishrimp                         open the interactive chat (first run walks you through setup)
+  pipishrimp -c                      continue this folder's latest chat (also: /sessions, /resume <id>)
   pipishrimp login                   choose a provider and save its API key
   pipishrimp login --provider groq   jump straight to the key step for one provider
   pipishrimp run \"add a --version flag\" --accept \"cargo test\"
@@ -28,6 +29,7 @@ Examples:
                                      delegate to parallel worker agents on a cheaper model
   pipishrimp config set orchestrator on     persist orchestrator mode (also /orchestrate in the chat)
   pipishrimp config set worker-model explore <id>   worker model per role (or `default`)
+  pipishrimp research run            improve-until-plateau loop in git worktrees (plan it with /research in the chat)
   pipishrimp context                 list the AGENTS.md / CLAUDE.md files the agent would load here
   pipishrimp plugin search [term]    browse the plugin registry (fetched only by plugin commands)
   pipishrimp plugin install docs-skills   install from the registry (or ./my-plugin from a directory); asks first, --yes skips
@@ -697,7 +699,7 @@ async fn research(action: ResearchCmd) -> i32 {
             }
             ResearchCmd::Status { dir } => {
                 let repo = r::git::toplevel(&dir_of(dir))?;
-                print!("{}", r::status_text(&repo));
+                println!("{}", r::status_text(&repo).trim_end());
                 Ok(())
             }
             ResearchCmd::Run { dir, patience, max_experiments } => {

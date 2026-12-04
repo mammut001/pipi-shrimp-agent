@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
 use super::super::handler_output_from_execute_code;
+use super::{ToolHandlerOutput, ToolMetadata, ToolRegistry};
 use crate::code_exec::execute_bash_for_tool;
 use crate::tools::shell_profile::WindowsShellProfile;
 use crate::tools::ssh_bridge::{execute_ssh_exec, execute_ssh_read_file, execute_ssh_upload};
-use super::{ToolHandlerOutput, ToolMetadata, ToolRegistry};
 
 pub(super) fn register_command_tools(registry: &mut ToolRegistry) {
     // --- execute_command ---
@@ -169,6 +169,4 @@ pub(super) fn register_command_tools(registry: &mut ToolRegistry) {
             }),
         },
     );
-
-
 }

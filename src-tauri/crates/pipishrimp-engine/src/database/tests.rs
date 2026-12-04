@@ -1,5 +1,5 @@
-use super::*;
 use super::schema::{reconcile_schema, version_at_least, LATEST_SCHEMA_VERSION};
+use super::*;
 use once_cell::sync::Lazy;
 use std::sync::Mutex;
 
@@ -22,9 +22,7 @@ fn with_temp_data_dir(test_fn: impl FnOnce(&Path)) {
 fn backup_sibling_prefix() {
     with_temp_data_dir(|_| {
         let backup_dir = get_backup_directory().expect("backup dir");
-        let backup_dir = backup_dir
-            .canonicalize()
-            .expect("canonicalize backup dir");
+        let backup_dir = backup_dir.canonicalize().expect("canonicalize backup dir");
 
         // Accepted: real file under the managed backup directory.
         let inside = backup_dir.join("db-20240101-000000-v1.sqlite");
@@ -302,8 +300,7 @@ fn orphan_messages_survive_db_reopen_after_mid_tool() {
             attachments: None,
             artifacts: None,
             tool_calls: Some(
-                r#"[{"id":"tc-crash-a","name":"test_barrier_tool","arguments":"{}"}]"#
-                    .to_string(),
+                r#"[{"id":"tc-crash-a","name":"test_barrier_tool","arguments":"{}"}]"#.to_string(),
             ),
             token_usage: None,
             created_at: 2,
@@ -531,7 +528,11 @@ fn updating_a_session_keeps_its_messages() {
         save_session(&session).expect("re-save session");
 
         let messages = get_messages_for_session("sess-update").expect("load messages");
-        assert_eq!(messages.len(), 1, "session update must not cascade-delete messages");
+        assert_eq!(
+            messages.len(),
+            1,
+            "session update must not cascade-delete messages"
+        );
         let stored = get_all_sessions()
             .expect("load sessions")
             .into_iter()

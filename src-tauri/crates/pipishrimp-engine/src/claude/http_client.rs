@@ -1,5 +1,5 @@
-use crate::utils::AppResult;
 use crate::events::SharedEventSink;
+use crate::utils::AppResult;
 
 use super::http::{
     build_http_client, send_request_impl, send_streaming_request, validate_messages,

@@ -45,7 +45,11 @@ pub struct Message {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     /// Assistant reasoning / thinking trace (DeepSeek: serialized as reasoning_content).
-    #[serde(default, alias = "reasoning_content", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "reasoning_content",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub reasoning: Option<String>,
 }
 
@@ -101,10 +105,7 @@ pub struct ChatResponse {
 }
 
 /// Classify whether a provider finish reason means the reply was cut short.
-pub fn is_truncated_finish_reason(
-    finish_reason: Option<&str>,
-    has_partial_output: bool,
-) -> bool {
+pub fn is_truncated_finish_reason(finish_reason: Option<&str>, has_partial_output: bool) -> bool {
     match finish_reason {
         Some("stop")
         | Some("tool_calls")
@@ -257,7 +258,6 @@ impl ToolResult {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,7 +278,10 @@ mod tests {
             content: "ping".to_string(),
             artifacts: vec![],
             model: "m".to_string(),
-            usage: UsageInfo { input_tokens: 1, output_tokens: 1 },
+            usage: UsageInfo {
+                input_tokens: 1,
+                output_tokens: 1,
+            },
             tool_calls: vec![],
             finish_reason: None,
             truncated: false,

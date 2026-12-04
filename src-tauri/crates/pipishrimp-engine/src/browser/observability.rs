@@ -438,7 +438,13 @@ impl BrowserEventBus {
         lines.push(String::new());
         lines.push("## Native Agent Run".to_string());
         lines.push(String::new());
-        lines.push(format!("Outcome: {}", stats.outcome.clone().unwrap_or_else(|| "unknown".to_string())));
+        lines.push(format!(
+            "Outcome: {}",
+            stats
+                .outcome
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string())
+        ));
         lines.push(format!("Total runtime: {} ms", stats.total_runtime_ms));
         lines.push(format!("Steps: {}", stats.total_steps));
         lines.push(format!(

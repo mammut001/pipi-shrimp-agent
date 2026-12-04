@@ -1,7 +1,12 @@
 use std::time::Duration;
 
 pub(super) const WRITE_TOOLS: &[&str] = &["write_file", "edit_file", "create_directory"];
-pub(super) const WORKSPACE_BOUND_TOOLS: &[&str] = &["write_file", "edit_file", "create_directory", "execute_command"];
+pub(super) const WORKSPACE_BOUND_TOOLS: &[&str] = &[
+    "write_file",
+    "edit_file",
+    "create_directory",
+    "execute_command",
+];
 
 /// AUDIT-FIX [fix-3#2] — Cap the lifetime of an approval token so that a
 /// user who never acts on a prompt can't accidentally "carry" the token
@@ -21,9 +26,26 @@ pub(super) fn is_mcp_tool(name: &str) -> bool {
 /// conservative — false positives only add an approval prompt.
 pub fn is_destructive_mcp_tool(tool_name: &str) -> bool {
     const KEYWORDS: &[&str] = &[
-        "delete", "remove", "write", "put", "update", "create", "send",
-        "execute", "run", "destroy", "drop", "unlink", "truncate",
-        "overwrite", "insert", "patch", "upload", "move", "rename", "kill",
+        "delete",
+        "remove",
+        "write",
+        "put",
+        "update",
+        "create",
+        "send",
+        "execute",
+        "run",
+        "destroy",
+        "drop",
+        "unlink",
+        "truncate",
+        "overwrite",
+        "insert",
+        "patch",
+        "upload",
+        "move",
+        "rename",
+        "kill",
     ];
     let leaf = tool_name
         .rsplit("__")

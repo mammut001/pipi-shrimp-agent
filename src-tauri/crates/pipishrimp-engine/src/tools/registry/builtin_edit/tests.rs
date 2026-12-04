@@ -9,7 +9,10 @@ fn tmp(label: &str) -> PathBuf {
 }
 
 fn e(o: &str, n: &str) -> Edit {
-    Edit { old_text: o.into(), new_text: n.into() }
+    Edit {
+        old_text: o.into(),
+        new_text: n.into(),
+    }
 }
 
 fn run(dir: &Path, file: &str, edits: &[Edit]) -> Result<String, String> {
@@ -21,7 +24,10 @@ fn single_edit_and_diff() {
     let d = tmp("single");
     fs::write(d.join("a.txt"), "one\ntwo\nthree\nfour\n").unwrap();
     let out = run(&d, "a.txt", &[e("two", "TWO")]).unwrap();
-    assert_eq!(fs::read_to_string(d.join("a.txt")).unwrap(), "one\nTWO\nthree\nfour\n");
+    assert_eq!(
+        fs::read_to_string(d.join("a.txt")).unwrap(),
+        "one\nTWO\nthree\nfour\n"
+    );
     assert!(out.contains("Applied 1 edit to"));
     assert!(out.contains("@@ -1,4 +1,4 @@"), "{out}");
     assert!(out.contains("-two\n+TWO\n"), "{out}");
@@ -51,8 +57,14 @@ fn many_matches_report_lines() {
     let d = tmp("many");
     fs::write(d.join("a.txt"), "foo\nbar\nfoo\nbaz\nfoo\n").unwrap();
     let err = run(&d, "a.txt", &[e("foo", "x")]).unwrap_err();
-    assert!(err.contains("edit 1") && err.contains("3 times") && err.contains("lines 1, 3, 5"), "{err}");
-    assert_eq!(fs::read_to_string(d.join("a.txt")).unwrap(), "foo\nbar\nfoo\nbaz\nfoo\n");
+    assert!(
+        err.contains("edit 1") && err.contains("3 times") && err.contains("lines 1, 3, 5"),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read_to_string(d.join("a.txt")).unwrap(),
+        "foo\nbar\nfoo\nbaz\nfoo\n"
+    );
 }
 
 #[test]
@@ -69,7 +81,10 @@ fn overlapping_edits_rejected() {
     fs::write(d.join("a.txt"), "hello world\n").unwrap();
     let err = run(&d, "a.txt", &[e("hello wor", "x"), e("o world", "y")]).unwrap_err();
     assert!(err.contains("overlap"), "{err}");
-    assert_eq!(fs::read_to_string(d.join("a.txt")).unwrap(), "hello world\n");
+    assert_eq!(
+        fs::read_to_string(d.join("a.txt")).unwrap(),
+        "hello world\n"
+    );
 }
 
 #[test]
@@ -77,7 +92,10 @@ fn same_line_edits_ok() {
     let d = tmp("sameline");
     fs::write(d.join("a.txt"), "let a = 1; let b = 2;\n").unwrap();
     let out = run(&d, "a.txt", &[e("a = 1", "a = 10"), e("b = 2", "b = 20")]).unwrap();
-    assert_eq!(fs::read_to_string(d.join("a.txt")).unwrap(), "let a = 10; let b = 20;\n");
+    assert_eq!(
+        fs::read_to_string(d.join("a.txt")).unwrap(),
+        "let a = 10; let b = 20;\n"
+    );
     assert!(out.contains("+let a = 10; let b = 20;"), "{out}");
 }
 
@@ -86,7 +104,10 @@ fn crlf_preserved() {
     let d = tmp("crlf");
     fs::write(d.join("a.txt"), "a\r\nb\r\nc\r\n").unwrap();
     run(&d, "a.txt", &[e("a\nb", "A\nB\nB2")]).unwrap();
-    assert_eq!(fs::read_to_string(d.join("a.txt")).unwrap(), "A\r\nB\r\nB2\r\nc\r\n");
+    assert_eq!(
+        fs::read_to_string(d.join("a.txt")).unwrap(),
+        "A\r\nB\r\nB2\r\nc\r\n"
+    );
 }
 
 #[test]
@@ -112,11 +133,21 @@ fn deletion_and_empty_old_text() {
 fn binary_and_oversize_refused() {
     let d = tmp("bin");
     fs::write(d.join("b.bin"), b"ab\0cd").unwrap();
-    assert!(run(&d, "b.bin", &[e("ab", "x")]).unwrap_err().contains("binary"));
+    assert!(run(&d, "b.bin", &[e("ab", "x")])
+        .unwrap_err()
+        .contains("binary"));
     fs::write(d.join("bad.txt"), [0xff, 0xfe, b'a']).unwrap();
-    assert!(run(&d, "bad.txt", &[e("a", "x")]).unwrap_err().contains("UTF-8"));
-    fs::write(d.join("big.txt"), vec![b'a'; (MAX_EDIT_FILE_BYTES + 1) as usize]).unwrap();
-    assert!(run(&d, "big.txt", &[e("a", "x")]).unwrap_err().contains("limit"));
+    assert!(run(&d, "bad.txt", &[e("a", "x")])
+        .unwrap_err()
+        .contains("UTF-8"));
+    fs::write(
+        d.join("big.txt"),
+        vec![b'a'; (MAX_EDIT_FILE_BYTES + 1) as usize],
+    )
+    .unwrap();
+    assert!(run(&d, "big.txt", &[e("a", "x")])
+        .unwrap_err()
+        .contains("limit"));
 }
 
 #[test]
@@ -124,7 +155,9 @@ fn missing_file_and_dir_refused() {
     let d = tmp("missing");
     assert!(run(&d, "nope.txt", &[e("a", "b")]).is_err());
     fs::create_dir_all(d.join("sub")).unwrap();
-    assert!(run(&d, "sub", &[e("a", "b")]).unwrap_err().contains("regular file"));
+    assert!(run(&d, "sub", &[e("a", "b")])
+        .unwrap_err()
+        .contains("regular file"));
 }
 
 #[test]
@@ -134,18 +167,30 @@ fn path_escape_refused() {
     fs::write(outside.join("secret.txt"), "secret\n").unwrap();
     let work = d.join("work");
     fs::create_dir_all(&work).unwrap();
-    let rel = format!("../../{}/secret.txt", outside.file_name().unwrap().to_string_lossy());
-    assert!(run(&work, &rel, &[e("secret", "x")]).unwrap_err().contains("outside"));
+    let rel = format!(
+        "../../{}/secret.txt",
+        outside.file_name().unwrap().to_string_lossy()
+    );
+    assert!(run(&work, &rel, &[e("secret", "x")])
+        .unwrap_err()
+        .contains("outside"));
     let abs = outside.join("secret.txt");
     assert!(run(&work, abs.to_str().unwrap(), &[e("secret", "x")]).is_err());
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(outside.join("secret.txt"), work.join("link.txt")).unwrap();
-        assert!(run(&work, "link.txt", &[e("secret", "x")]).unwrap_err().contains("outside"));
+        assert!(run(&work, "link.txt", &[e("secret", "x")])
+            .unwrap_err()
+            .contains("outside"));
         std::os::unix::fs::symlink(&outside, work.join("linkdir")).unwrap();
-        assert!(run(&work, "linkdir/secret.txt", &[e("secret", "x")]).unwrap_err().contains("outside"));
+        assert!(run(&work, "linkdir/secret.txt", &[e("secret", "x")])
+            .unwrap_err()
+            .contains("outside"));
     }
-    assert_eq!(fs::read_to_string(outside.join("secret.txt")).unwrap(), "secret\n");
+    assert_eq!(
+        fs::read_to_string(outside.join("secret.txt")).unwrap(),
+        "secret\n"
+    );
 }
 
 #[test]
@@ -157,7 +202,10 @@ fn parse_shapes() {
     assert!(parse_edits(&json!({"path":"p"})).is_err());
     assert!(parse_edits(&json!({"path":"p","edits":[]})).is_err());
     assert!(parse_edits(&json!({"path":"p","old_text":"a"})).is_err());
-    assert!(parse_edits(&json!({"path":"p","edits":[{"old_text":"a","new_text":"b"}],"old_text":"a","new_text":"b"})).is_err());
+    assert!(parse_edits(
+        &json!({"path":"p","edits":[{"old_text":"a","new_text":"b"}],"old_text":"a","new_text":"b"})
+    )
+    .is_err());
 }
 
 #[test]
@@ -165,8 +213,10 @@ fn diff_is_capped() {
     let d = tmp("cap");
     let body: String = (0..400).map(|i| format!("line{i}\n")).collect();
     fs::write(d.join("a.txt"), &body).unwrap();
-    let edits: Vec<Edit> =
-        (0..400).step_by(10).map(|i| e(&format!("line{i}\n"), &format!("LINE{i}\n"))).collect();
+    let edits: Vec<Edit> = (0..400)
+        .step_by(10)
+        .map(|i| e(&format!("line{i}\n"), &format!("LINE{i}\n")))
+        .collect();
     let out = run(&d, "a.txt", &edits).unwrap();
     assert!(out.contains("diff truncated"));
     assert!(out.lines().count() < 120);

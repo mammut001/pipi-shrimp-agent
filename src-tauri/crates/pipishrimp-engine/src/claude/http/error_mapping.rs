@@ -4,6 +4,8 @@ use crate::utils::AppError;
 pub enum ClaudeHttpError {
     Network {
         retryable: bool,
+        /// Why (connection refused, HTTP 503...): without it the user cannot tell what to fix.
+        detail: Option<String>,
     },
     Timeout {
         retryable: bool,
@@ -30,7 +32,7 @@ pub enum ClaudeHttpError {
 impl ClaudeHttpError {
     pub fn retryable(&self) -> bool {
         match self {
-            ClaudeHttpError::Network { retryable } | ClaudeHttpError::Timeout { retryable } => {
+            ClaudeHttpError::Network { retryable, .. } | ClaudeHttpError::Timeout { retryable } => {
                 *retryable
             }
             ClaudeHttpError::RateLimit { .. } => true,
@@ -78,8 +80,12 @@ impl ClaudeHttpError {
 impl std::fmt::Display for ClaudeHttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ClaudeHttpError::Network { retryable } => {
-                write!(f, "network error (retryable={})", retryable)
+            ClaudeHttpError::Network { retryable, detail } => {
+                write!(f, "network error (retryable={})", retryable)?;
+                match detail {
+                    Some(d) => write!(f, ": {d}"),
+                    None => Ok(()),
+                }
             }
             ClaudeHttpError::Timeout { retryable } => {
                 write!(f, "timeout error (retryable={})", retryable)
@@ -133,7 +139,19 @@ impl From<reqwest::Error> for ClaudeHttpError {
         }
 
         if value.is_connect() || value.is_request() || value.is_body() {
-            return ClaudeHttpError::Network { retryable: true };
+            // Walk the source chain ("tcp connect error: Connection refused"); the URL is
+            // dropped on purpose, some providers carry the key in it.
+            let value = value.without_url();
+            let mut detail = value.to_string();
+            let mut source = std::error::Error::source(&value);
+            while let Some(e) = source {
+                detail.push_str(&format!(": {e}"));
+                source = e.source();
+            }
+            return ClaudeHttpError::Network {
+                retryable: true,
+                detail: Some(detail),
+            };
         }
 
         ClaudeHttpError::Unknown {
@@ -155,7 +173,10 @@ pub fn map_http_status(status: u16, body: Option<&str>) -> ClaudeHttpError {
         429 => ClaudeHttpError::RateLimit {
             retry_after: extract_retry_after(body),
         },
-        500..=599 => ClaudeHttpError::Network { retryable: true },
+        500..=599 => ClaudeHttpError::Network {
+            retryable: true,
+            detail: Some(format!("HTTP {status}")),
+        },
         _ => ClaudeHttpError::Provider {
             provider: "http".to_string(),
             message: sanitized.unwrap_or_else(|| format!("HTTP {}", status)),

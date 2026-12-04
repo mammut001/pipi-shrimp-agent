@@ -99,7 +99,9 @@ pub async fn capture_light_observation(
     // The script returns a JSON-encoded string. Convert the EvaluationResult
     // into a serde_json::Value (which can be either a string or whatever the
     // runtime actually returned) and normalise it back to a JSON object.
-    let raw_value = evaluation.into_value::<serde_json::Value>().unwrap_or(serde_json::json!({}));
+    let raw_value = evaluation
+        .into_value::<serde_json::Value>()
+        .unwrap_or(serde_json::json!({}));
     let raw_string = match raw_value {
         serde_json::Value::String(s) => s,
         other => other.to_string(),
@@ -111,8 +113,16 @@ pub async fn capture_light_observation(
     let now = chrono::Utc::now().timestamp_millis();
 
     Ok(LightObservation {
-        url: obj.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        title: obj.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        url: obj
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        title: obj
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
         navigation_id: obj
             .get("navigation_id")
             .and_then(|v| v.as_str())
@@ -386,10 +396,22 @@ mod tests {
 
     #[test]
     fn format_parser_accepts_short_form() {
-        assert_eq!(ScreenshotFormatArg::from_str("png"), ScreenshotFormatArg::Png);
-        assert_eq!(ScreenshotFormatArg::from_str("JPEG"), ScreenshotFormatArg::Jpeg);
-        assert_eq!(ScreenshotFormatArg::from_str("jpg"), ScreenshotFormatArg::Jpeg);
-        assert_eq!(ScreenshotFormatArg::from_str("unknown"), ScreenshotFormatArg::Jpeg);
+        assert_eq!(
+            ScreenshotFormatArg::from_str("png"),
+            ScreenshotFormatArg::Png
+        );
+        assert_eq!(
+            ScreenshotFormatArg::from_str("JPEG"),
+            ScreenshotFormatArg::Jpeg
+        );
+        assert_eq!(
+            ScreenshotFormatArg::from_str("jpg"),
+            ScreenshotFormatArg::Jpeg
+        );
+        assert_eq!(
+            ScreenshotFormatArg::from_str("unknown"),
+            ScreenshotFormatArg::Jpeg
+        );
     }
 
     #[test]
@@ -417,7 +439,11 @@ mod tests {
     fn resize_screenshot_reduces_width_when_over_max() {
         let raw = make_test_jpeg(1920, 1080);
         let result = resize_screenshot(&raw, 960, ScreenshotFormatArg::Jpeg, Some(70)).unwrap();
-        assert!(result.width <= 960, "width {} should be <= 960", result.width);
+        assert!(
+            result.width <= 960,
+            "width {} should be <= 960",
+            result.width
+        );
         assert!(result.height > 0, "height should be positive");
         // Aspect ratio preserved: 960/1920 = 0.5 → height = 540
         let expected_h = (1080.0_f64 * 960.0_f64 / 1920.0_f64).round() as u32;

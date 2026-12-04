@@ -5,11 +5,12 @@ mod sessions;
 mod swarm;
 mod token_usage;
 
-pub use backup::{
-    backup_before_migration, export_database_backup_file, list_database_backups, restore_database_from_backup, DbBackupEntry,
-};
 #[cfg(test)]
 use backup::get_backup_directory;
+pub use backup::{
+    backup_before_migration, export_database_backup_file, list_database_backups,
+    restore_database_from_backup, DbBackupEntry,
+};
 pub use projects::*;
 pub use schema::{get_database_diagnostics, init_database, init_database_with_error};
 pub use sessions::*;
@@ -226,8 +227,8 @@ pub struct DbSession {
     pub cwd: Option<String>,
     pub project_id: Option<String>,
     pub model: Option<String>,
-    pub work_dir: Option<String>,        // legacy single-folder mirror of `project_dir`
-    pub working_files: Option<String>,   // JSON serialized ImportedFile[]
+    pub work_dir: Option<String>, // legacy single-folder mirror of `project_dir`
+    pub working_files: Option<String>, // JSON serialized ImportedFile[]
     pub permission_mode: Option<String>, // NEW: session permission mode ('standard', 'auto-edits', 'bypass', 'plan-only')
     /// Two-folder model: the user's repo/project path. Tools run
     /// commands and read/write project files relative to this folder.
@@ -386,4 +387,3 @@ fn path_with_suffix(path: &Path, suffix: &str) -> PathBuf {
 pub fn get_connection() -> SqliteResult<std::sync::MutexGuard<'static, Option<Connection>>> {
     get_db()
 }
-

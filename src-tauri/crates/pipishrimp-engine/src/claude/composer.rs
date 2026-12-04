@@ -95,9 +95,7 @@ impl ToolCallTracker {
     }
 
     fn has_result(&self, tool_call_id: &str) -> bool {
-        self.completed_results
-            .iter()
-            .any(|id| id == tool_call_id)
+        self.completed_results.iter().any(|id| id == tool_call_id)
     }
 
     /// Check if a tool call ID is orphaned (no matching call was ever made)
@@ -478,7 +476,10 @@ mod tests {
         ];
 
         let (normalized, result) = normalize_messages(&messages);
-        assert!(result.warnings.iter().any(|warning| warning.contains("unparseable")));
+        assert!(result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unparseable")));
         assert_eq!(normalized.len(), 1);
     }
 
@@ -495,7 +496,10 @@ mod tests {
         ];
 
         let (normalized, result) = normalize_messages(&messages);
-        assert!(result.warnings.iter().any(|warning| warning.contains("duplicate")));
+        assert!(result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("duplicate")));
         assert_eq!(normalized.len(), 2);
     }
 
@@ -508,7 +512,10 @@ mod tests {
         ];
 
         let (normalized, result) = normalize_messages(&messages);
-        assert!(result.warnings.iter().any(|warning| warning.contains("unsupported role")));
+        assert!(result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unsupported role")));
         assert_eq!(normalized.len(), 2);
         assert_eq!(normalized[0].role, "user");
         assert_eq!(normalized[1].role, "assistant");

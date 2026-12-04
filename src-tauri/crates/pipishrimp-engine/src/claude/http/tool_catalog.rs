@@ -818,18 +818,34 @@ mod extra_tools_tests {
 
     #[test]
     fn appends_to_anthropic_body_without_duplicating_catalog_tools() {
-        let mut body = json!({"tools": [{"name": "read_file", "description": "r", "input_schema": {}}]});
-        let n = append_extra_tools(&mut body, &[extra("read_file"), extra("edit_file"), extra("edit_file")], false);
+        let mut body =
+            json!({"tools": [{"name": "read_file", "description": "r", "input_schema": {}}]});
+        let n = append_extra_tools(
+            &mut body,
+            &[extra("read_file"), extra("edit_file"), extra("edit_file")],
+            false,
+        );
         assert_eq!(n, 1, "catalog wins and duplicates are dropped");
-        let names: Vec<_> = body["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+        let names: Vec<_> = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
         assert_eq!(names, ["read_file", "edit_file"]);
-        assert_eq!(body["tools"][1]["input_schema"]["properties"]["x"]["type"], "string");
+        assert_eq!(
+            body["tools"][1]["input_schema"]["properties"]["x"]["type"],
+            "string"
+        );
     }
 
     #[test]
     fn converts_to_openai_function_shape() {
         let mut body = json!({"tools": []});
-        assert_eq!(append_extra_tools(&mut body, &[extra("spawn_agent")], true), 1);
+        assert_eq!(
+            append_extra_tools(&mut body, &[extra("spawn_agent")], true),
+            1
+        );
         assert_eq!(body["tools"][0]["type"], "function");
         assert_eq!(body["tools"][0]["function"]["name"], "spawn_agent");
         assert_eq!(body["tools"][0]["function"]["parameters"]["type"], "object");
@@ -838,7 +854,15 @@ mod extra_tools_tests {
     #[test]
     fn creates_tools_when_absent_and_skips_malformed() {
         let mut body = json!({"model": "m"});
-        let n = append_extra_tools(&mut body, &[json!({"description": "no name"}), json!({"name": ""}), extra("a")], false);
+        let n = append_extra_tools(
+            &mut body,
+            &[
+                json!({"description": "no name"}),
+                json!({"name": ""}),
+                extra("a"),
+            ],
+            false,
+        );
         assert_eq!(n, 1);
         assert_eq!(body["tools"].as_array().unwrap().len(), 1);
         let mut none = json!({});
@@ -848,10 +872,20 @@ mod extra_tools_tests {
 
     #[tokio::test]
     async fn task_local_is_request_scoped() {
-        assert!(EXTRA_TOOLS.try_with(|e| e.len()).is_err(), "unset outside a scope");
-        let seen = EXTRA_TOOLS.scope(vec![extra("a")], async { EXTRA_TOOLS.try_with(|e| e.len()).unwrap() }).await;
+        assert!(
+            EXTRA_TOOLS.try_with(|e| e.len()).is_err(),
+            "unset outside a scope"
+        );
+        let seen = EXTRA_TOOLS
+            .scope(vec![extra("a")], async {
+                EXTRA_TOOLS.try_with(|e| e.len()).unwrap()
+            })
+            .await;
         assert_eq!(seen, 1);
-        assert!(EXTRA_TOOLS.try_with(|e| e.len()).is_err(), "gone after the scope");
+        assert!(
+            EXTRA_TOOLS.try_with(|e| e.len()).is_err(),
+            "gone after the scope"
+        );
     }
 }
 

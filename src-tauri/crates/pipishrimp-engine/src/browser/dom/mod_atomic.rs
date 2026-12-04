@@ -19,7 +19,9 @@ pub struct AtomicMs {
 
 impl AtomicMs {
     pub fn new() -> Self {
-        Self { inner: AtomicU64::new(0) }
+        Self {
+            inner: AtomicU64::new(0),
+        }
     }
 
     pub fn record(&self, elapsed: Duration) {

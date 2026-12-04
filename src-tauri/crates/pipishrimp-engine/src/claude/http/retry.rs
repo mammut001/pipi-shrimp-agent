@@ -80,7 +80,10 @@ mod tests {
                     let mut count = calls_clone.lock().unwrap();
                     *count += 1;
                     if *count < 3 {
-                        Err(ClaudeHttpError::Network { retryable: true })
+                        Err(ClaudeHttpError::Network {
+                            retryable: true,
+                            detail: None,
+                        })
                     } else {
                         Ok("ok")
                     }

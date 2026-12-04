@@ -1,8 +1,8 @@
 pub mod accessibility;
 pub mod dom_extras;
-pub mod mod_atomic;
 pub mod interactive;
 pub mod merge;
+pub mod mod_atomic;
 pub mod page_state;
 pub mod snapshot;
 

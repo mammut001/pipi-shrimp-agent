@@ -20,24 +20,24 @@ impl BrowserAction for ScreenshotAction {
     type Input = Option<ScreenshotOptions>;
     type Output = ScreenshotOutput;
 
-    async fn execute(
-        &self,
-        ctx: &ActionContext,
-        input: Self::Input,
-    ) -> ActionResult<Self::Output> {
+    async fn execute(&self, ctx: &ActionContext, input: Self::Input) -> ActionResult<Self::Output> {
         let page = ctx.page().await?;
         let options = input.unwrap_or_else(default_screenshot_options);
 
-        let processed = capture_screenshot_with_options(&page, std::time::Duration::from_secs(15), options)
-            .await
-            .map_err(|error| {
-                BrowserActionError::execution_failed(
-                    "browser.action_failed",
-                    format!("Screenshot failed: {}", error),
-                )
-            })?;
+        let processed =
+            capture_screenshot_with_options(&page, std::time::Duration::from_secs(15), options)
+                .await
+                .map_err(|error| {
+                    BrowserActionError::execution_failed(
+                        "browser.action_failed",
+                        format!("Screenshot failed: {}", error),
+                    )
+                })?;
 
-        Ok(ScreenshotArtifact::from_processed(options.format, &processed))
+        Ok(ScreenshotArtifact::from_processed(
+            options.format,
+            &processed,
+        ))
     }
 }
 

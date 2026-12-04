@@ -40,7 +40,8 @@ struct BarrierRegistry {
     executions: HashMap<String, Arc<Mutex<ExecutionWaiter>>>,
 }
 
-static REGISTRY: Lazy<Mutex<BarrierRegistry>> = Lazy::new(|| Mutex::new(BarrierRegistry::default()));
+static REGISTRY: Lazy<Mutex<BarrierRegistry>> =
+    Lazy::new(|| Mutex::new(BarrierRegistry::default()));
 
 fn get_or_create_barrier(registry: &mut BarrierRegistry, barrier_id: &str) -> Arc<Barrier> {
     registry
@@ -495,7 +496,6 @@ mod tests {
         assert_eq!(outcome_b, BarrierWaitOutcome::Released);
     }
 
-
     /// GPT #73 Ready gate: dual-session cancel isolation through the real
     /// ToolRegistry + ToolScheduler path (execute_tool_calls), not wait_on_barrier().
     #[test]
@@ -524,8 +524,8 @@ mod tests {
 
         // Same path as the cancel_tool_execution command (process cancel, then barrier cancel).
         let cancel_a = {
-            let process_result = crate::tools::process_manager::cancel_execution(&exec_a)
-                .expect("cancel_execution");
+            let process_result =
+                crate::tools::process_manager::cancel_execution(&exec_a).expect("cancel_execution");
             if process_result.cancelled {
                 process_result.cancelled
             } else {
@@ -552,8 +552,16 @@ mod tests {
 
         let results_a = handle_a.join().expect("join a");
         let results_b = handle_b.join().expect("join b");
-        assert_eq!(results_a.len(), 1, "session_a should return one tool result");
-        assert_eq!(results_b.len(), 1, "session_b should return one tool result");
+        assert_eq!(
+            results_a.len(),
+            1,
+            "session_a should return one tool result"
+        );
+        assert_eq!(
+            results_b.len(),
+            1,
+            "session_b should return one tool result"
+        );
         assert_eq!(
             results_a[0].status,
             ToolTerminalStatus::Cancelled,

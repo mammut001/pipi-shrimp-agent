@@ -148,7 +148,8 @@ impl CdpPageSnapshotSource {
         .map_err(|error| {
             CdpError::Session(format!("Unable to capture accessibility tree: {}", error))
         })?;
-        self.timings.record("accessibility_ms", ax_started.elapsed());
+        self.timings
+            .record("accessibility_ms", ax_started.elapsed());
 
         Ok(normalize_ax_nodes(response.result.nodes))
     }
@@ -166,7 +167,8 @@ impl StablePageSnapshotSource for CdpPageSnapshotSource {
         )
         .await?
         .map_err(|error| CdpError::Session(format!("Unable to get frame tree: {}", error)))?;
-        self.timings.record("frame_tree_ms", frame_started.elapsed());
+        self.timings
+            .record("frame_tree_ms", frame_started.elapsed());
 
         let layout_started = std::time::Instant::now();
         let layout_metrics = run_with_timeout(
@@ -176,7 +178,8 @@ impl StablePageSnapshotSource for CdpPageSnapshotSource {
         )
         .await?
         .map_err(|error| CdpError::Session(format!("Unable to get layout metrics: {}", error)))?;
-        self.timings.record("layout_metrics_ms", layout_started.elapsed());
+        self.timings
+            .record("layout_metrics_ms", layout_started.elapsed());
 
         let dom_started = std::time::Instant::now();
         let dom_snapshot_params = CaptureSnapshotParams::builder()
@@ -191,7 +194,8 @@ impl StablePageSnapshotSource for CdpPageSnapshotSource {
         )
         .await?
         .map_err(|error| CdpError::Session(format!("Unable to capture DOM snapshot: {}", error)))?;
-        self.timings.record("dom_snapshot_ms", dom_started.elapsed());
+        self.timings
+            .record("dom_snapshot_ms", dom_started.elapsed());
 
         let frames = flatten_frame_tree(&frame_tree.frame_tree);
         let root_frame = frames.first().cloned().ok_or_else(|| {

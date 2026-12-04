@@ -115,10 +115,7 @@ impl BrowserSessionManager {
         self.store_page_state_in_cache(cache_key, &page_state);
     }
 
-    pub fn enqueue_page_state_capture_for_test(
-        &mut self,
-        result: Result<PageState, CdpError>,
-    ) {
+    pub fn enqueue_page_state_capture_for_test(&mut self, result: Result<PageState, CdpError>) {
         self.test_page_state_captures.push_back(result);
     }
 

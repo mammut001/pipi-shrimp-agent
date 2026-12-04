@@ -454,11 +454,8 @@ mod tests {
 
     #[test]
     fn local_mode_does_not_embed_cd_prefix_for_workdir() {
-        let command = build_remote_bash_command(
-            &local_cfg("/tmp; echo PWNED"),
-            "echo SAFE",
-        )
-        .unwrap();
+        let command =
+            build_remote_bash_command(&local_cfg("/tmp; echo PWNED"), "echo SAFE").unwrap();
         assert_eq!(command, "echo SAFE");
         assert!(!command.contains("cd "));
         assert!(!command.contains("PWNED"));
@@ -476,16 +473,9 @@ mod tests {
 
     #[test]
     fn local_upload_treats_injection_payload_as_single_path_argument() {
-        let command = build_upload_command(
-            &local_cfg("/work"),
-            "/tmp/foo; echo PWNED",
-            "/tmp/bar",
-        )
-        .unwrap();
-        assert_eq!(
-            command,
-            "cp -f '/tmp/foo; echo PWNED' '/tmp/bar'"
-        );
+        let command =
+            build_upload_command(&local_cfg("/work"), "/tmp/foo; echo PWNED", "/tmp/bar").unwrap();
+        assert_eq!(command, "cp -f '/tmp/foo; echo PWNED' '/tmp/bar'");
     }
 
     #[test]

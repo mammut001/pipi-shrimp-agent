@@ -265,12 +265,11 @@ pub fn init_font_database() -> FontDatabase {
 
     let mut latin_loaded = false;
     for path in &times_new_roman_paths {
-        let expanded_path =
-            if let Some(home) = dirs::home_dir().filter(|_| path.starts_with('~')) {
-                home.join(&path[2..])
-            } else {
-                std::path::PathBuf::from(path)
-            };
+        let expanded_path = if let Some(home) = dirs::home_dir().filter(|_| path.starts_with('~')) {
+            home.join(&path[2..])
+        } else {
+            std::path::PathBuf::from(path)
+        };
 
         if expanded_path.exists() && db.load_font_file(&expanded_path).is_ok() {
             crate::engine_log!(
@@ -308,12 +307,11 @@ pub fn init_font_database() -> FontDatabase {
 
     let mut cjk_loaded = 0usize;
     for path in cjk_font_paths {
-        let expanded_path =
-            if let Some(home) = dirs::home_dir().filter(|_| path.starts_with('~')) {
-                home.join(&path[2..])
-            } else {
-                std::path::PathBuf::from(path)
-            };
+        let expanded_path = if let Some(home) = dirs::home_dir().filter(|_| path.starts_with('~')) {
+            home.join(&path[2..])
+        } else {
+            std::path::PathBuf::from(path)
+        };
 
         if expanded_path.exists() && db.load_font_file(&expanded_path).is_ok() {
             crate::engine_log!("✅ Loaded CJK font from: {}", expanded_path.display());

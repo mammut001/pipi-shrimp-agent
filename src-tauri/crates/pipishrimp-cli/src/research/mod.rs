@@ -158,7 +158,7 @@ pub fn load_brief(repo: &Path) -> Result<Brief> {
         )
     })?;
     let b: Brief = serde_json::from_str(&raw)
-        .with_context(|| format!("{} is not a valid brief", p.display()))?;
+        .map_err(|e| anyhow::anyhow!("{} is not a valid brief: {e}", p.display()))?;
     b.validate()?;
     Ok(b)
 }

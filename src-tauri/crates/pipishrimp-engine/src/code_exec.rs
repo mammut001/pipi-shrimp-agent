@@ -7,8 +7,8 @@ pub mod responses;
 use self::cwd::resolve_command_cwd;
 use self::process::command_exists;
 use self::responses::{append_warning, build_execute_code_response, build_failed_command_response};
-use crate::models::ToolExecutionStatus;
 use crate::models::ExecuteCodeResponse;
+use crate::models::ToolExecutionStatus;
 use crate::tools::process_manager::{spawn_shell_process, wait_for_managed_process};
 use crate::tools::shell_profile::{resolve_command_shell, WindowsShellProfile};
 use crate::utils::AppResult;
@@ -22,7 +22,6 @@ pub fn execute_bash_for_tool(
     windows_shell_profile: Option<WindowsShellProfile>,
     extra_env: Option<&[(String, String)]>,
 ) -> AppResult<ExecuteCodeResponse> {
-
     let resolved_cwd = resolve_command_cwd(cwd.map(str::to_string), work_dir)?;
 
     let shell_plan =

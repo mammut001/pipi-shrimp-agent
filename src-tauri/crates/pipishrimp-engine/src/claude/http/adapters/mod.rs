@@ -1,8 +1,8 @@
 use crate::claude::message::{Artifact, ChatResponse, Message, ToolCall, UsageInfo};
 use crate::claude::provider::{ApiFormat, ProviderId, ResolvedProviderConfig};
+use crate::events::SharedEventSink;
 use crate::utils::{AppError, AppResult};
 use serde::{Deserialize, Serialize};
-use crate::events::SharedEventSink;
 
 mod anthropic;
 mod openai;
@@ -55,7 +55,11 @@ pub struct StreamContext {
 }
 
 impl StreamContext {
-    pub fn new(estimated_input: i32, window: Option<SharedEventSink>, session_id: Option<String>) -> Self {
+    pub fn new(
+        estimated_input: i32,
+        window: Option<SharedEventSink>,
+        session_id: Option<String>,
+    ) -> Self {
         Self::new_with_no_tools(estimated_input, window, session_id, false)
     }
 

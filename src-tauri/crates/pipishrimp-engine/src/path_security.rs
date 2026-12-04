@@ -416,10 +416,7 @@ pub fn canonicalize_artifact_path(
     let canonical = canonicalize_existing_or_future_path(path_obj)?;
 
     let root_refs: Vec<&Path> = roots.iter().map(|p| p.as_path()).collect();
-    if !root_refs
-        .iter()
-        .any(|root| is_within_dir(&canonical, root))
-    {
+    if !root_refs.iter().any(|root| is_within_dir(&canonical, root)) {
         return Err(PathSecurityError {
             message: ARTIFACT_PATH_OUTSIDE_ROOTS.to_string(),
         });

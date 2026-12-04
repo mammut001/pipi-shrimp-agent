@@ -34,7 +34,12 @@ pub(super) fn approval_arguments_match(stored: &str, incoming: &str) -> bool {
 
 pub(super) fn inject_work_dir_into_args(req: &ToolCallRequest, args: &mut serde_json::Value) {
     if let Some(object) = args.as_object_mut() {
-        if let Some(work_dir) = req.work_dir.as_ref().map(|v| v.trim()).filter(|v| !v.is_empty()) {
+        if let Some(work_dir) = req
+            .work_dir
+            .as_ref()
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+        {
             object
                 .entry("work_dir".to_string())
                 .or_insert_with(|| serde_json::Value::String(work_dir.to_string()));

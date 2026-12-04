@@ -6,13 +6,13 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 mod classify;
+/// Re-exported at the same path: `crate::commands::mcp` imports this via
+/// `crate::tools::execution_policy::is_destructive_mcp_tool`.
+pub use classify::is_destructive_mcp_tool;
 use classify::{
     command_is_long_running, command_uses_network, is_browser_mutation_tool, is_command_tool,
     is_mcp_tool, is_read_tool, is_ssh_tool, is_write_tool, APPROVAL_TTL, WORKSPACE_BOUND_TOOLS,
 };
-/// Re-exported at the same path: `crate::commands::mcp` imports this via
-/// `crate::tools::execution_policy::is_destructive_mcp_tool`.
-pub use classify::is_destructive_mcp_tool;
 
 mod ssh_paths;
 use ssh_paths::{require_remote_work_dir, validate_remote_path};
@@ -112,9 +112,7 @@ fn mode_auto_approves_browser(execution_mode: Option<&str>) -> bool {
     execution_mode
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(|value| {
-            value.eq_ignore_ascii_case("bypass") || value.eq_ignore_ascii_case("agent")
-        })
+        .map(|value| value.eq_ignore_ascii_case("bypass") || value.eq_ignore_ascii_case("agent"))
         .unwrap_or(false)
 }
 
@@ -260,8 +258,7 @@ fn consume_matching_approval(
     if !mismatched.is_empty() {
         return ApprovalConsumeOutcome::Mismatch {
             fields: mismatched,
-            stored_session_prefix: session_mismatch
-                .then(|| session_id_prefix(&record.session_id)),
+            stored_session_prefix: session_mismatch.then(|| session_id_prefix(&record.session_id)),
             expected_session_prefix: session_mismatch
                 .then(|| session_id_prefix(expected_session_id)),
         };
@@ -372,9 +369,9 @@ fn evaluate_request_policy(
             ToolExecutionSource::Unknown => {
                 reject("Unknown execution source cannot run MCP tools.")
             }
-            _ if is_destructive_mcp_tool(&req.name) => require_confirmation(
-                "Destructive MCP tool execution requires explicit approval.",
-            ),
+            _ if is_destructive_mcp_tool(&req.name) => {
+                require_confirmation("Destructive MCP tool execution requires explicit approval.")
+            }
             _ => allow(None),
         });
     }
@@ -660,9 +657,9 @@ fn evaluate_cdp_execute_script_policy(
 ) -> PolicyDecision {
     if is_trusted_browser_internal_script(script) {
         return match source {
-            ToolExecutionSource::Unknown | ToolExecutionSource::AutoresearchPhase => reject(
-                "Browser script execution denied by policy.",
-            ),
+            ToolExecutionSource::Unknown | ToolExecutionSource::AutoresearchPhase => {
+                reject("Browser script execution denied by policy.")
+            }
             _ => allow(None),
         };
     }
@@ -721,11 +718,11 @@ pub fn enforce_cdp_execute_script_policy(
 
     match decision.action {
         PolicyAction::Allow => Ok(()),
-        PolicyAction::Reject => Err(AppError::SecurityError(
-            decision
-                .reason
-                .unwrap_or_else(|| "Browser script execution denied by policy.".to_string()),
-        )),
+        PolicyAction::Reject => {
+            Err(AppError::SecurityError(decision.reason.unwrap_or_else(
+                || "Browser script execution denied by policy.".to_string(),
+            )))
+        }
         PolicyAction::RequireConfirmation => {
             let Some(expected_session_id) = session_id else {
                 return Err(AppError::SecurityError(format!(
@@ -735,8 +732,7 @@ pub fn enforce_cdp_execute_script_policy(
             };
             let mut normalized_args = serde_json::json!({ "script": script });
             inject_work_dir_into_args(&request, &mut normalized_args);
-            match consume_matching_approval(&request, &normalized_args, Some(expected_session_id))
-            {
+            match consume_matching_approval(&request, &normalized_args, Some(expected_session_id)) {
                 ApprovalConsumeOutcome::Consumed => Ok(()),
                 outcome => {
                     let base = decision.reason.unwrap_or_else(|| {

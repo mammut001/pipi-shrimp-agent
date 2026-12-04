@@ -124,6 +124,4 @@ pub(super) fn register_bootstrap_tools(registry: &mut ToolRegistry) {
         false,
         false,
     );
-
-
 }

@@ -227,7 +227,9 @@ pub async fn refresh_pricing_table() -> Result<PricingTable, String> {
     let body = fetch_openrouter_catalog().await?;
     let path = pricing_file_path();
     let previous = load_pricing_table_from(&path);
-    let updated_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%z").to_string();
+    let updated_at = chrono::Local::now()
+        .format("%Y-%m-%d %H:%M:%S%z")
+        .to_string();
     let table = parse_openrouter_catalog(&body, Some(&previous), updated_at)?;
     save_pricing_table_to(&path, &table)?;
     Ok(table)

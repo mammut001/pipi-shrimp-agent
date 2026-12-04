@@ -31,7 +31,10 @@ fn streamed_tool_arguments_do_not_keep_the_empty_input_placeholder() {
         r#"{"type":"content_block_stop","index":1}"#,
     ]);
 
-    assert_eq!(only_arguments(&events), serde_json::json!({ "path": "Cargo.toml" }));
+    assert_eq!(
+        only_arguments(&events),
+        serde_json::json!({ "path": "Cargo.toml" })
+    );
 }
 
 #[test]
@@ -52,5 +55,8 @@ fn non_empty_start_input_is_kept_when_no_deltas_follow() {
         r#"{"type":"content_block_stop","index":0}"#,
     ]);
 
-    assert_eq!(only_arguments(&events), serde_json::json!({ "path": "a.txt" }));
+    assert_eq!(
+        only_arguments(&events),
+        serde_json::json!({ "path": "a.txt" })
+    );
 }

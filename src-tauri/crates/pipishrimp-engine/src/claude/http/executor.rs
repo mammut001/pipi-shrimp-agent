@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use once_cell::sync::Lazy;
 use crate::events::SharedEventSink;
+use once_cell::sync::Lazy;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -411,14 +411,19 @@ pub fn validate_messages(messages: Vec<Message>, surface: &str) -> AppResult<Vec
     if !unclosed.is_empty() {
         return Err(AppError::InvalidInput(format!(
             "Message validation failed: {}",
-            unclosed.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+            unclosed
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         )));
     }
 
     if !validation.warnings.is_empty() {
         crate::engine_log!(
             "[{}] Validation warnings: {:?}",
-            surface, validation.warnings
+            surface,
+            validation.warnings
         );
     }
 

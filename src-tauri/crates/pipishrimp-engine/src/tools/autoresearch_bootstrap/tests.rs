@@ -26,9 +26,8 @@ fn renders_python_scaffold_with_required_files() {
         "requirementsExtra": "torch",
     }));
 
-    let rendered =
-        render_known_scaffold_template("python-ml-baseline", "/tmp/test-project", &vars)
-            .expect("render should succeed");
+    let rendered = render_known_scaffold_template("python-ml-baseline", "/tmp/test-project", &vars)
+        .expect("render should succeed");
 
     assert!(rendered
         .rendered_files

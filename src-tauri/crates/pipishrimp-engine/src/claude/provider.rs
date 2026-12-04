@@ -395,8 +395,7 @@ impl ResolvedProviderConfig {
                     || model_lower.contains("flash")
                     || model_lower.contains("reasoner")
                     || model_lower.contains("v4");
-                let supports_reasoning =
-                    model_lower.contains("reasoning") || deepseek_like;
+                let supports_reasoning = model_lower.contains("reasoning") || deepseek_like;
                 ProviderCapabilities {
                     supports_thinking: false,
                     supports_reasoning,
@@ -692,17 +691,27 @@ mod tests {
     #[test]
     fn test_anthropic_thinking_mode_per_generation() {
         use super::{anthropic_thinking, AnthropicThinking::*};
-        let adaptive = Some(Adaptive { summarized_by_default: false });
+        let adaptive = Some(Adaptive {
+            summarized_by_default: false,
+        });
 
         // budget_tokens is still how 3.7 through 4.5 think.
-        assert_eq!(anthropic_thinking("claude-3-7-sonnet-20250219"), Some(Budget));
+        assert_eq!(
+            anthropic_thinking("claude-3-7-sonnet-20250219"),
+            Some(Budget)
+        );
         assert_eq!(anthropic_thinking("claude-sonnet-4-20250514"), Some(Budget));
         assert_eq!(anthropic_thinking("claude-sonnet-4-5"), Some(Budget));
-        assert_eq!(anthropic_thinking("claude-haiku-4-5-20251001"), Some(Budget));
+        assert_eq!(
+            anthropic_thinking("claude-haiku-4-5-20251001"),
+            Some(Budget)
+        );
         // 4.6 is adaptive with summaries on; 4.7+ / 5.x / Fable reject budgets.
         assert_eq!(
             anthropic_thinking("claude-opus-4-6"),
-            Some(Adaptive { summarized_by_default: true })
+            Some(Adaptive {
+                summarized_by_default: true
+            })
         );
         assert_eq!(anthropic_thinking("claude-opus-4-8"), adaptive);
         assert_eq!(anthropic_thinking("anthropic/claude-opus-4.7"), adaptive);

@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+use crate::events::SharedEventSink;
 /**
  * Stream Parser
  *
@@ -14,7 +15,6 @@
  */
 use futures::stream::StreamExt;
 use reqwest::Response;
-use crate::events::SharedEventSink;
 
 use crate::utils::{AppError, AppResult};
 
@@ -178,10 +178,7 @@ pub async fn stream_response(
                 Ok(events) => {
                     for event in &events {
                         if let StreamEvent::Error(msg) = event {
-                            return Err(AppError::ProcessError(format!(
-                                "Stream error: {}",
-                                msg
-                            )));
+                            return Err(AppError::ProcessError(format!("Stream error: {}", msg)));
                         }
                     }
                 }
@@ -379,7 +376,10 @@ mod tests {
     #[test]
     fn test_take_sse_buffer_remainder_detects_trailing_done() {
         let mut buffer = b"data: [DONE]".to_vec();
-        assert_eq!(take_sse_buffer_remainder(&mut buffer), Some("[DONE]".to_string()));
+        assert_eq!(
+            take_sse_buffer_remainder(&mut buffer),
+            Some("[DONE]".to_string())
+        );
         assert!(buffer.is_empty());
     }
 

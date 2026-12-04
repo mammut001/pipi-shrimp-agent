@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
+use super::{ToolHandlerOutput, ToolMetadata, ToolRegistry};
 use crate::file_ops::{
     create_directory_for_tool, read_file_for_tool, resolve_path as resolve_tool_path,
     write_file_for_tool,
 };
-use super::{ToolHandlerOutput, ToolMetadata, ToolRegistry};
 
 pub(super) fn register_filesystem_tools(registry: &mut ToolRegistry) {
     // --- read_file ---
@@ -192,6 +192,4 @@ pub(super) fn register_filesystem_tools(registry: &mut ToolRegistry) {
             }),
         },
     );
-
-
 }

@@ -162,7 +162,8 @@ pub(super) fn reconcile_schema(conn: &Connection) -> SqliteResult<bool> {
         crate::engine_log!(
             "⚠️  [db] SQLite {} < {}; unrecognised columns will not be dropped automatically. \
              Re-init on a newer runtime to clean up.",
-            sqlite_version, SQLITE_MIN_DROP_COLUMN_VERSION
+            sqlite_version,
+            SQLITE_MIN_DROP_COLUMN_VERSION
         );
     }
 
@@ -180,7 +181,8 @@ pub(super) fn reconcile_schema(conn: &Connection) -> SqliteResult<bool> {
     if ahead > 0 {
         crate::engine_log!(
             "🧹 [db] Discarding {} schema_version row(s) > v{} (build is behind the DB)",
-            ahead, latest_known
+            ahead,
+            latest_known
         );
         conn.execute(
             "DELETE FROM schema_version WHERE version > ?1",
@@ -196,9 +198,8 @@ pub(super) fn reconcile_schema(conn: &Connection) -> SqliteResult<bool> {
 /// `required`. Intentionally simple because SQLite version strings are
 /// always `major.minor.patch` with no pre-release suffix.
 pub(super) fn version_at_least(actual: &str, required: &str) -> bool {
-    let parse = |s: &str| -> Vec<u32> {
-        s.split('.').filter_map(|p| p.parse::<u32>().ok()).collect()
-    };
+    let parse =
+        |s: &str| -> Vec<u32> { s.split('.').filter_map(|p| p.parse::<u32>().ok()).collect() };
     let a = parse(actual);
     let r = parse(required);
     for i in 0..a.len().max(r.len()) {
@@ -678,9 +679,7 @@ pub fn init_database() -> SqliteResult<()> {
     let reconciled = reconcile_schema(&conn)?;
 
     let current_version = current_schema_version(&conn);
-    if (current_version < LATEST_SCHEMA_VERSION || reconciled)
-        && database_has_user_tables(&conn)?
-    {
+    if (current_version < LATEST_SCHEMA_VERSION || reconciled) && database_has_user_tables(&conn)? {
         let backup_db_path = db_path.clone();
         let backup_version = current_version;
         let backup_path = std::thread::spawn(move || {

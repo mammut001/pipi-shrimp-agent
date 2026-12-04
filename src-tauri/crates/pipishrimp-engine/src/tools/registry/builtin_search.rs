@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use crate::file_ops::resolve_path as resolve_tool_path;
 use super::{ToolHandlerOutput, ToolMetadata, ToolRegistry};
+use crate::file_ops::resolve_path as resolve_tool_path;
 
 pub(super) fn register_search_files(registry: &mut ToolRegistry) {
     // --- search_files (ripgrep) ---
@@ -97,8 +97,6 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
             }),
         },
     );
-
-
 }
 
 pub(super) fn register_glob_and_grep(registry: &mut ToolRegistry) {
@@ -115,8 +113,8 @@ pub(super) fn register_glob_and_grep(registry: &mut ToolRegistry) {
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("Missing required parameter: path"))?;
             let work_dir = args.get("work_dir").and_then(|v| v.as_str());
-            let expanded_path = resolve_tool_path(path, work_dir)
-                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            let expanded_path =
+                resolve_tool_path(path, work_dir).map_err(|e| anyhow::anyhow!(e.to_string()))?;
             let full_pattern = format!("{}/{}", expanded_path.display(), pattern);
             let mut files = Vec::new();
             for entry in glob::glob(&full_pattern)
@@ -134,7 +132,8 @@ pub(super) fn register_glob_and_grep(registry: &mut ToolRegistry) {
         }),
         ToolMetadata {
             name: "glob_search".to_string(),
-            description: "Find files matching a glob pattern under the given directory.".to_string(),
+            description: "Find files matching a glob pattern under the given directory."
+                .to_string(),
             is_read_only: true,
             is_concurrency_safe: true,
             input_schema: serde_json::json!({
@@ -162,8 +161,8 @@ pub(super) fn register_glob_and_grep(registry: &mut ToolRegistry) {
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("Missing required parameter: path"))?;
             let work_dir = args.get("work_dir").and_then(|v| v.as_str());
-            let expanded_path = resolve_tool_path(path, work_dir)
-                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            let expanded_path =
+                resolve_tool_path(path, work_dir).map_err(|e| anyhow::anyhow!(e.to_string()))?;
             let output = std::process::Command::new("grep")
                 .arg("-n")
                 .arg("--binary-files=without-match")
@@ -204,6 +203,4 @@ pub(super) fn register_glob_and_grep(registry: &mut ToolRegistry) {
             }),
         },
     );
-
-
 }

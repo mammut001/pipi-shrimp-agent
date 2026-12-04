@@ -1,6 +1,9 @@
 use crate::utils::{AppError, AppResult};
 
-pub(super) fn require_remote_work_dir(args: &serde_json::Value, tool_name: &str) -> AppResult<String> {
+pub(super) fn require_remote_work_dir(
+    args: &serde_json::Value,
+    tool_name: &str,
+) -> AppResult<String> {
     let remote_work_dir = args
         .get("remoteWorkDir")
         .and_then(serde_json::Value::as_str)

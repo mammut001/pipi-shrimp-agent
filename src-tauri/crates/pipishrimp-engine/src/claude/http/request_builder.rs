@@ -1,9 +1,9 @@
 use serde_json::Value;
 
 use super::error_mapping::ClaudeHttpError;
-use super::provider_adapter::{ProviderId, ResolvedProviderConfig};
 #[cfg(test)]
 use super::provider_adapter::ProviderCapabilities;
+use super::provider_adapter::{ProviderId, ResolvedProviderConfig};
 use super::telemetry::sanitize_endpoint;
 use super::tool_catalog::{convert_tools_to_openai_format, get_tools, merge_system_prompt};
 use crate::claude::message::{Message, ToolCall};
@@ -271,10 +271,7 @@ pub fn build_anthropic_url(base_url: &str) -> String {
     // Strip a trailing "/v1" so both "https://api.anthropic.com" and
     // "https://api.anthropic.com/v1" resolve to the same correct endpoint.
     let base = sanitize_endpoint(base_url);
-    let base = base
-        .strip_suffix("/v1")
-        .map(str::to_string)
-        .unwrap_or(base);
+    let base = base.strip_suffix("/v1").map(str::to_string).unwrap_or(base);
     format!("{}/v1/messages", base)
 }
 

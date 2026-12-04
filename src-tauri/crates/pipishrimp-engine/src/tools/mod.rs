@@ -110,7 +110,6 @@ impl ToolTerminalStatus {
             Self::TimedOut => "timed_out",
         }
     }
-
 }
 
 /// Map a structured `error_code` onto a terminal status.
@@ -330,7 +329,9 @@ fn permission_class(name: &str, is_read_only: bool) -> &'static str {
     }
     match name {
         "execute_command" | "code_execution" | "ssh_exec" => "process_execution",
-        "write_file" | "edit_file" | "create_directory" | "delete_file" | "append_file" => "workspace_mutation",
+        "write_file" | "edit_file" | "create_directory" | "delete_file" | "append_file" => {
+            "workspace_mutation"
+        }
         _ => "mutating",
     }
 }
@@ -524,7 +525,8 @@ mod terminal_status_tests {
 
     #[test]
     fn serde_defaults_missing_status_to_success() {
-        let json = r#"{"id":"1","name":"read_file","content":"ok","is_error":false,"error_code":null}"#;
+        let json =
+            r#"{"id":"1","name":"read_file","content":"ok","is_error":false,"error_code":null}"#;
         let result: ToolCallResult = serde_json::from_str(json).expect("deserialize");
         assert_eq!(result.status, ToolTerminalStatus::Success);
     }

@@ -334,7 +334,11 @@ pub fn resolve_command_shell_for_platform(
             args.push("bash".to_string());
             args.push("-lc".to_string());
             if !resolved_wsl_cwd.is_empty() {
-                args.push(format!("cd '{}' && {}", resolved_wsl_cwd.replace("'", "'\\''"), command));
+                args.push(format!(
+                    "cd '{}' && {}",
+                    resolved_wsl_cwd.replace("'", "'\\''"),
+                    command
+                ));
             } else {
                 args.push(command.to_string());
             }

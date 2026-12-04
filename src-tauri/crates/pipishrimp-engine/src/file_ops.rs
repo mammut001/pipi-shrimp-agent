@@ -1,6 +1,6 @@
 //! Path-sandboxed file helpers used by the file tools (no Tauri dependency).
-use crate::path_security::is_within_dir;
 use crate::models::FileResponse;
+use crate::path_security::is_within_dir;
 use crate::utils::{AppError, AppResult};
 use std::fs;
 use std::path::{Path, PathBuf};

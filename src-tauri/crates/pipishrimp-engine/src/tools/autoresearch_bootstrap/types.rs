@@ -37,7 +37,11 @@ pub(super) struct ReportedMetric {
 #[serde(rename_all = "camelCase")]
 pub(super) struct BaselineMethod {
     pub(super) summary: String,
-    #[serde(default, deserialize_with = "deserialize_optional_json_map", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_json_map",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub(super) key_hyperparams: Option<Map<String, Value>>,
 }
 
