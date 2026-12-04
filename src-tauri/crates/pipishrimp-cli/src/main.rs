@@ -113,6 +113,27 @@ enum SetCmd {
 }
 
 #[derive(Subcommand)]
+enum ResearchCmd {
+    /// Create `.pipishrimp/research/brief.json` to fill in (or plan it in the chat with /research)
+    Init {
+        /// Repository (default: current directory)
+        dir: Option<std::path::PathBuf>,
+    },
+    /// Run experiments until the metric plateaus; each in its own worktree, your checkout untouched
+    Run {
+        dir: Option<std::path::PathBuf>,
+        /// Override the brief's plateau patience
+        #[arg(long)]
+        patience: Option<u32>,
+        /// Override the brief's experiment cap
+        #[arg(long)]
+        max_experiments: Option<u32>,
+    },
+    /// Show the experiment log
+    Status { dir: Option<std::path::PathBuf> },
+}
+
+#[derive(Subcommand)]
 enum PluginCmd {
     /// Install a plugin: `<name>[@version]` from the registry, or a local directory (always
     /// shows what it provides and asks first)
@@ -262,6 +283,11 @@ enum Command {
     Plugin {
         #[command(subcommand)]
         action: PluginCmd,
+    },
+    /// Autonomous improve-until-plateau loop in git worktrees (plan it with /research in the chat)
+    Research {
+        #[command(subcommand)]
+        action: ResearchCmd,
     },
     /// Serve the core protocol over stdio for GUI clients
     Serve,
@@ -426,6 +452,7 @@ async fn real_main(cli: Cli) -> i32 {
             &mut std::io::stdout(),
         ),
         Some(Command::Plugin { action }) => plugin(action).await,
+        Some(Command::Research { action }) => research(action).await,
         Some(Command::Serve) => {
             // stdout carries the protocol; diagnostics go to stderr.
             report(async {
@@ -618,6 +645,70 @@ async fn login(provider: Option<String>) -> i32 {
     }
     let store: Arc<dyn secrets::SecretStore> = Arc::from(secrets::default_store());
     report(tui::run_login(store)).await
+}
+
+async fn research(action: ResearchCmd) -> i32 {
+    use pipishrimp_cli::research as r;
+    let dir_of = |d: Option<std::path::PathBuf>| d.unwrap_or_else(|| std::path::PathBuf::from("."));
+    report(async move {
+        match action {
+            ResearchCmd::Init { dir } => {
+                let repo = r::git::toplevel(&dir_of(dir))?;
+                r::git::exclude_state_dir(&repo)?;
+                std::fs::create_dir_all(r::state_dir(&repo))?;
+                let p = r::brief_path(&repo);
+                if p.exists() {
+                    println!("{} already exists", p.display());
+                } else {
+                    std::fs::write(&p, serde_json::to_string_pretty(&r::Brief::template())?)?;
+                    println!("wrote {}", p.display());
+                }
+                println!("Fill it in, or run `pipishrimp` here and use /research to plan it with the agent.\nThen: pipishrimp research run");
+                Ok(())
+            }
+            ResearchCmd::Status { dir } => {
+                let repo = r::git::toplevel(&dir_of(dir))?;
+                print!("{}", r::status_text(&repo));
+                Ok(())
+            }
+            ResearchCmd::Run { dir, patience, max_experiments } => {
+                let repo = r::git::toplevel(&dir_of(dir))?;
+                let mut brief = r::load_brief(&repo)?;
+                if let Some(p) = patience {
+                    brief.patience = p;
+                }
+                if let Some(m) = max_experiments {
+                    brief.max_experiments = m;
+                }
+                brief.validate()?;
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let flag = cancel.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::signal::ctrl_c().await;
+                    eprintln!("\nstopping after the current experiment (Ctrl-C again to quit now)...");
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = tokio::signal::ctrl_c().await;
+                    std::process::exit(130);
+                });
+                let model = brief.model.clone();
+                let repo2 = repo.clone();
+                let summary = tokio::task::spawn_blocking(move || {
+                    r::run_loop(&repo2, &brief, &r::ExeAgent { model }, &mut std::io::stdout(), &cancel)
+                })
+                .await??;
+                println!(
+                    "\nstopped: {}\nbaseline {} -> best {} after {} experiments",
+                    summary.stop, summary.baseline, summary.best, summary.experiments
+                );
+                match summary.best_branch {
+                    Some(b) => println!("best version is on branch {b}; review it and `git merge {b}` when happy"),
+                    None => println!("no experiment beat the baseline"),
+                }
+                Ok(())
+            }
+        }
+    })
+    .await
 }
 
 async fn report(f: impl std::future::Future<Output = anyhow::Result<()>>) -> i32 {

@@ -629,9 +629,11 @@ mod tests {
     fn typing_filters_live_and_hides_without_match() {
         let mut s = st();
         type_str(&mut s, "/re");
-        assert_eq!(&names(&s)[..2], ["/resume", "/retry"]);
+        let mut head: Vec<String> = names(&s)[..3].to_vec();
+        head.sort();
+        assert_eq!(head, ["/research", "/resume", "/retry"]);
         type_str(&mut s, "s");
-        assert_eq!(names(&s)[0], "/resume");
+        assert!(["/resume", "/research"].contains(&names(&s)[0].as_str()), "{:?}", names(&s));
         type_str(&mut s, "zz");
         assert!(s.menu_view().is_none());
         // Multi-line input never opens it.
@@ -679,13 +681,15 @@ mod tests {
     fn tab_with_ambiguous_prefix_completes_selected() {
         let mut s = st();
         type_str(&mut s, "/re");
+        let first = names(&s)[0].clone();
+        let second = names(&s)[1].clone();
         press(&mut s, key(KeyCode::Tab));
-        assert_eq!(s.input.text(), "/resume ");
+        assert_eq!(s.input.text(), format!("{first} "));
         let mut s = st();
         type_str(&mut s, "/re");
         press(&mut s, key(KeyCode::Down));
         press(&mut s, key(KeyCode::Tab));
-        assert_eq!(s.input.text(), "/retry ");
+        assert_eq!(s.input.text(), format!("{second} "));
     }
 
     #[test]

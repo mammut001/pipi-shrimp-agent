@@ -133,6 +133,14 @@ const BUILTIN_DEFS: &[Def] = &[
         arg: ArgDef::None,
     },
     Def {
+        name: "research",
+        aliases: &[],
+        hint: None,
+        required: false,
+        desc: "plan an autonomous improve-until-plateau research run",
+        arg: ArgDef::None,
+    },
+    Def {
         name: "plugins",
         aliases: &[],
         hint: None,
@@ -577,6 +585,7 @@ mod tests {
             "model",
             "context",
             "plugins",
+            "research",
             "orchestrate",
             "orchestrator",
             "agents",
@@ -618,10 +627,12 @@ mod tests {
                 .map(|m| cat.entries()[m.index].name.clone())
                 .collect()
         };
-        // "re": prefix resume, retry; fuzzy: provider? (p-r-o-v-i-d-e-r has r,e) , compact? no.
+        // "re": prefix resume, retry, research; fuzzy: provider (p-r-o-v-i-d-e-r has r,e).
         let n = names("re");
-        assert_eq!(&n[..2], ["resume", "retry"]);
-        assert!(n[2..].contains(&"provider".to_string()));
+        let mut head: Vec<&str> = n[..3].iter().map(String::as_str).collect();
+        head.sort();
+        assert_eq!(head, ["research", "resume", "retry"]);
+        assert!(n[3..].contains(&"provider".to_string()));
         // Stable catalog order inside the prefix group.
         assert!(names("s").starts_with(&["sessions".to_string()]));
         // Subsequence: "ort" matches orchestrate (o-r-...-t).

@@ -62,6 +62,8 @@ pub enum Command {
     Context,
     /// `/plugins` lists installed plugins with their state.
     Plugins,
+    /// `/research` starts the chat that shapes a research brief for `pipishrimp research run`.
+    Research,
     Quit,
     Unknown(String),
 }
@@ -161,6 +163,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
         ("model", id) => Command::Model(id.map(str::to_string)),
         ("context", _) => Command::Context,
         ("plugins", _) => Command::Plugins,
+        ("research", _) => Command::Research,
         ("orchestrate", None) => Command::Orchestrate(None),
         ("orchestrate", Some("on" | "true" | "enable")) => Command::Orchestrate(Some(true)),
         ("orchestrate", Some("off" | "false" | "disable")) => Command::Orchestrate(Some(false)),

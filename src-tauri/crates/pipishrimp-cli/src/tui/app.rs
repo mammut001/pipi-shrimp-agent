@@ -478,6 +478,9 @@ async fn handle_action(
                 let t = crate::plugin_cmds::plugins_summary();
                 chat.notice(t);
             }
+            Command::Research => {
+                send_user_turn(chat, client, "/research", crate::research::IDEATION_PROMPT).await;
+            }
             Command::Orchestrate(arg) => orchestrate(arg, chat, client.as_ref(), store).await,
             Command::Agents { list } => {
                 if let (Some(c), Some(sid)) = (client.as_ref(), chat.session_id.clone()) {
