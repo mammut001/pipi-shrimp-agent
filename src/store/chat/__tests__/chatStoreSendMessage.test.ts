@@ -1,4 +1,5 @@
 import { describe, expect, it, beforeEach, afterEach, jest } from '@jest/globals';
+import { setPendingNewChatMode } from '../../../services/executionMode';
 import type { Session } from '../../../types/chat';
 
 const mockInvoke = jest.fn<(...args: unknown[]) => Promise<unknown>>();
@@ -62,6 +63,8 @@ jest.mock('../../uiStore', () => ({
       clearArtifactId: jest.fn(),
       clearNotificationHistory: jest.fn(),
       setAgentPanelTab: jest.fn(),
+      setCurrentView: jest.fn(),
+      showNewChatProjectPicker: jest.fn(async () => null),
       showExecutionModeUpgradePrompt: (...args: unknown[]) => mockShowExecutionModeUpgradePrompt(...args),
     }),
   },
@@ -1019,6 +1022,33 @@ describe('chatStore sendMessage integration', () => {
       'executionMode.upgrade.switchedToDanger',
       'session-1',
     );
+  });
+
+  describe('first send with no chat yet (the composer shows the new-chat mode)', () => {
+    afterEach(() => {
+      setPendingNewChatMode(null);
+    });
+
+    it.each([
+      ['the new-chat default (Danger)', null, 0],
+      ['a Plan pick for the next chat', 'plan' as const, 0],
+      ['an Ask pick for the next chat', 'ask' as const, 1],
+    ])('judges %s, not a missing session', async (_label, pending, promptCalls) => {
+      setPendingNewChatMode(pending);
+      useChatStore.setState({ sessions: [], currentSessionId: null });
+
+      await useChatStore.getState().sendMessage('运行 npm test');
+
+      expect(mockShowExecutionModeUpgradePrompt).toHaveBeenCalledTimes(promptCalls);
+    });
+  });
+
+  it('a chat id that is set but missing from the store still fails closed to Ask', async () => {
+    useChatStore.setState({ sessions: [], currentSessionId: 'ghost-session' });
+
+    await useChatStore.getState().sendMessage('运行 npm test');
+
+    expect(mockShowExecutionModeUpgradePrompt).toHaveBeenCalledTimes(1);
   });
 
   it('Danger mode sendMessage does not pass a restricted allowlist', async () => {

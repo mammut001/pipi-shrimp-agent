@@ -40,7 +40,7 @@ export function PreviewWorkspaceShell({
 }: PreviewWorkspaceShellProps) {
   return (
     <div
-      className={`flex h-full min-h-0 min-w-0 flex-col ${workspacePreviewChrome.shellBg}`}
+      className={`flex min-h-0 min-w-0 flex-1 flex-col ${workspacePreviewChrome.shellBg}`}
       data-testid="preview-workspace-shell"
     >
       <div
@@ -59,10 +59,10 @@ export function PreviewWorkspaceShell({
       </div>
       <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden">
         <div className="flex w-[420px] min-w-[360px] max-w-[460px] flex-col border-r border-[#e9e9e7] bg-[#fbfbfa] shadow-[inset_-1px_0_0_rgba(255,255,255,0.6)]">
-          <div className="flex-1 min-h-0 min-w-0">{chat}</div>
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col">{chat}</div>
         </div>
 
-        <div className={`flex-1 min-w-0 ${workspacePreviewChrome.shellBg}`}>
+        <div className={`flex min-h-0 min-w-0 flex-1 flex-col ${workspacePreviewChrome.shellBg}`}>
           <SessionWorkspacePreviewPane
             workDir={workDir}
             selectedFilePath={selectedFilePath}

@@ -45,6 +45,38 @@ pub fn save_session(session: &DbSession) -> SqliteResult<()> {
     Ok(())
 }
 
+const RESEARCH_WORKTREE_MARKER: &str = "/.pipishrimp/research/wt/";
+
+/// Sessions run by `pipishrimp research` experiment agents live in git worktrees under
+/// `<repo>/.pipishrimp/research/wt/<name>`. They are automation noise: kept in the database
+/// (resumable by id) but left out of session lists.
+pub fn is_research_experiment_folder(folder: &str) -> bool {
+    let folder = folder.replace('\\', "/");
+    folder
+        .split_once(RESEARCH_WORKTREE_MARKER)
+        .is_some_and(|(_, rest)| !rest.is_empty())
+}
+
+/// True for sessions that session lists (desktop sidebar, CLI `session.list`) should skip.
+/// `get_all_sessions` itself stays unfiltered so a hidden session is still reachable by id.
+pub fn is_hidden_automation_session(s: &DbSession) -> bool {
+    // The folder a session is listed under: the same precedence the core's store uses for
+    // `SessionMeta.project_folder`, so the desktop sidebar and the CLI's `session.list` agree.
+    s.project_dir
+        .as_deref()
+        .or(s.work_dir.as_deref())
+        .or(s.cwd.as_deref())
+        .is_some_and(is_research_experiment_folder)
+}
+
+/// `sessions` without the hidden automation sessions: what the desktop sidebar lists.
+pub fn visible_sessions(sessions: Vec<DbSession>) -> Vec<DbSession> {
+    sessions
+        .into_iter()
+        .filter(|s| !is_hidden_automation_session(s))
+        .collect()
+}
+
 /**
  * Get all sessions from database
  */

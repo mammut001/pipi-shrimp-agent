@@ -7,10 +7,10 @@ import {
 } from '../index';
 
 describe('executionMode defaults affordance', () => {
-  it('keeps Ask as the product default for new sessions', () => {
-    expect(getDefaultExecutionMode().id).toBe('ask');
+  it('keeps Danger as the product default for new sessions and Ask as chat-only', () => {
+    expect(getDefaultExecutionMode().id).toBe('danger');
     const ask = getExecutionModeAffordance('ask');
-    expect(ask.isDefault).toBe(true);
+    expect(ask.isDefault).toBe(false);
     expect(ask.toolsActive).toBe(false);
     expect(ask.hintKey).toBe('executionMode.affordance.ask');
     expect(ask.testId).toBe('execution-mode-affordance-ask');
@@ -20,7 +20,7 @@ describe('executionMode defaults affordance', () => {
     const danger = getExecutionModeAffordance('danger');
     expect(danger.toolsActive).toBe(true);
     expect(danger.riskyApprovalsRemain).toBe(true);
-    expect(danger.isDefault).toBe(false);
+    expect(danger.isDefault).toBe(true);
     expect(danger.hintKey).toBe('executionMode.affordance.danger');
     expect(danger.testId).toBe('execution-mode-affordance-danger');
 
@@ -39,9 +39,10 @@ describe('executionMode defaults affordance', () => {
   });
 
   it('exposes greppable English summaries for soak / docs', () => {
-    expect(describeExecutionModeAffordance('ask')).toContain('default Ask');
-    expect(describeExecutionModeAffordance('ask')).toContain('Danger');
+    expect(describeExecutionModeAffordance('ask')).toContain('Ask');
+    expect(describeExecutionModeAffordance('ask')).toContain('no tools');
+    expect(describeExecutionModeAffordance('danger')).toContain('default for new chats');
     expect(describeExecutionModeAffordance('danger')).toContain('tools/shell active');
-    expect(describeExecutionModeAffordance('danger')).toContain('risky ops still confirm');
+    expect(describeExecutionModeAffordance('danger')).toContain('destructive ops still confirm');
   });
 });

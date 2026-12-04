@@ -631,6 +631,96 @@ async fn run_start_error_state_and_invalid_params() {
 }
 
 #[tokio::test]
+async fn session_list_hides_research_experiment_sessions_but_they_stay_reachable() {
+    let (mut c, _, _) = Client::start(vec![], tools(), Arc::new(PolicyGate));
+    c.init().await;
+    let normal = c
+        .call(
+            "session.create",
+            json!({"projectFolder": "/home/me/project"}),
+        )
+        .await;
+    let exp = c
+        .call(
+            "session.create",
+            json!({"projectFolder": "/repo/.pipishrimp/research/wt/exp-3"}),
+        )
+        .await;
+    // near misses are listed: the folder itself, and a path that only looks similar
+    let near1 = c
+        .call(
+            "session.create",
+            json!({"projectFolder": "/repo/.pipishrimp/research/wt"}),
+        )
+        .await;
+    let near2 = c
+        .call(
+            "session.create",
+            json!({"projectFolder": "/repo/.pipishrimp/research/log/exp-3"}),
+        )
+        .await;
+    // "wt/" with nothing after it, and a different directory that merely starts with "wt"
+    let near3 = c
+        .call(
+            "session.create",
+            json!({"projectFolder": "/repo/.pipishrimp/research/wt/"}),
+        )
+        .await;
+    let near4 = c
+        .call(
+            "session.create",
+            json!({"projectFolder": "/repo/.pipishrimp/research/wtx/exp-1"}),
+        )
+        .await;
+    let win = c
+        .call(
+            "session.create",
+            json!({"projectFolder": "C:\\repo\\.pipishrimp\\research\\wt\\exp-4"}),
+        )
+        .await;
+
+    let listed = c.call("session.list", json!({})).await;
+    let ids: Vec<&str> = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["sessionId"].as_str().unwrap())
+        .collect();
+    let id = |v: &Value| v["sessionId"].as_str().unwrap().to_string();
+    assert!(ids.contains(&id(&normal).as_str()), "{ids:?}");
+    assert!(
+        ids.contains(&id(&near1).as_str()) && ids.contains(&id(&near2).as_str()),
+        "{ids:?}"
+    );
+    assert!(
+        ids.contains(&id(&near3).as_str()) && ids.contains(&id(&near4).as_str()),
+        "{ids:?}"
+    );
+    assert!(
+        !ids.contains(&id(&exp).as_str()),
+        "experiment listed: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&id(&win).as_str()),
+        "windows-style experiment listed: {ids:?}"
+    );
+
+    // hidden sessions are still reachable by id
+    let resumed = c
+        .call("session.resume", json!({"sessionId": id(&exp)}))
+        .await;
+    assert_eq!(
+        resumed["sessionId"].as_str(),
+        Some(id(&exp).as_str()),
+        "{resumed}"
+    );
+    let deleted = c
+        .call("session.delete", json!({"sessionId": id(&exp)}))
+        .await;
+    assert_eq!(deleted["deleted"], true, "{deleted}");
+}
+
+#[tokio::test]
 async fn run_start_keeps_serving_permission_respond_while_running() {
     let steps = vec![MockStep::tool("c1", "write", "{}"), MockStep::text("done")];
     let (mut c, _, tools) = Client::start(steps, tools(), Arc::new(InteractiveGate::new()));

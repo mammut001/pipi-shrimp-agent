@@ -24,6 +24,8 @@ import {
 import {
   getExecutionMode,
   resolveSessionExecutionModeId,
+  resolveComposerExecutionModeId,
+  peekPendingNewChatMode,
   detectAskModeToolNeed,
   type AskModeToolNeedReason,
 } from '@/services/executionMode';
@@ -144,7 +146,12 @@ export function createSendMessageActionMethod(
       let sessionSnapshot = activeSessionId
         ? get().sessions.find((session) => session.id === activeSessionId)
         : undefined;
-      let executionModeId = resolveSessionExecutionModeId(sessionSnapshot);
+      // No chat yet: the first send creates one in the mode the composer shows (the mode picked for
+      // the next chat, else the new-chat default), so the Ask tool-need gate must judge THAT mode.
+      // A chat id that is set but not found in the store still fails closed to Ask.
+      let executionModeId = activeSessionId
+        ? resolveSessionExecutionModeId(sessionSnapshot)
+        : resolveComposerExecutionModeId(undefined, peekPendingNewChatMode());
       let executionModeProfile = getExecutionMode(executionModeId);
       let isAskMode = executionModeId === 'ask';
       let isPlanMode = executionModeId === 'plan';

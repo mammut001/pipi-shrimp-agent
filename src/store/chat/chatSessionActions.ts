@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type { ImportedFile } from '../../types/settings';
 import type { ChatState, OutputFolder, Session } from '../../types/chat';
 import { createProject, createSession } from '../../types/chat';
+import { consumePendingNewChatMode } from '../../services/executionMode/pendingNewChatMode';
 import { projectToDb, sessionToDb } from '../../utils/chatHelpers';
 import { safeInvoke, safeInvokeOrNull } from '../../utils/safeInvoke';
 import { useArtifactsStore } from '../artifactsStore';
@@ -79,7 +80,8 @@ export const createChatSessionLifecycleActions: (
 ) => ChatSessionLifecycleActions = (set, get) => ({
     startSession: async (projectId?: string | null, model?: string) => {
       const title = `Chat ${get().sessions.length + 1}`;
-      const newSession = createSession(title, projectId, model);
+      // A mode picked in the composer before any chat existed applies to this new chat.
+      const newSession = createSession(title, projectId, model, consumePendingNewChatMode() ?? undefined);
       const previousSessionId = get().currentSessionId;
       const uiStore = useUIStore.getState();
       const artifactsStore = useArtifactsStore.getState();

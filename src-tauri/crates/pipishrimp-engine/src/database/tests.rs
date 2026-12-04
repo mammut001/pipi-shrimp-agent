@@ -542,3 +542,94 @@ fn updating_a_session_keeps_its_messages() {
         assert_eq!(stored.updated_at, 3);
     });
 }
+
+#[test]
+fn research_experiment_folders_are_recognised_exactly() {
+    for hidden in [
+        "/r/.pipishrimp/research/wt/exp-1",
+        "/r/.pipishrimp/research/wt/baseline",
+        "C:\\r\\.pipishrimp\\research\\wt\\exp-2",
+    ] {
+        assert!(is_research_experiment_folder(hidden), "{hidden}");
+    }
+    for shown in [
+        "/r/.pipishrimp/research/log",
+        "/tmp/p",
+        "/r/wt/exp-1",
+        "/r/.pipishrimp/research/wt",
+        "/r/.pipishrimp/research/wt/",
+        "/r/.pipishrimp/research/wtx/exp-1",
+    ] {
+        assert!(!is_research_experiment_folder(shown), "{shown}");
+    }
+}
+
+#[test]
+fn hidden_automation_session_matches_any_of_the_three_folders() {
+    let base = DbSession {
+        id: "s".to_string(),
+        title: "t".to_string(),
+        created_at: 1,
+        updated_at: 1,
+        cwd: None,
+        project_id: None,
+        model: None,
+        work_dir: None,
+        working_files: None,
+        permission_mode: None,
+        project_dir: None,
+        pipi_output_dir: None,
+        execution_mode: None,
+    };
+    let exp = Some("/r/.pipishrimp/research/wt/exp-1".to_string());
+    assert!(!is_hidden_automation_session(&base));
+    let mut s = base.clone();
+    s.cwd = exp.clone();
+    assert!(is_hidden_automation_session(&s));
+    let mut s = base.clone();
+    s.work_dir = exp.clone();
+    assert!(is_hidden_automation_session(&s));
+    let mut s = base.clone();
+    s.project_dir = exp.clone();
+    assert!(is_hidden_automation_session(&s));
+    // precedence project_dir > work_dir > cwd (same as the core's SessionMeta.project_folder): a real
+    // project whose cwd happens to be a research worktree is NOT hidden
+    let mut s = base.clone();
+    s.project_dir = Some("/tmp/p".to_string());
+    s.cwd = exp.clone();
+    assert!(!is_hidden_automation_session(&s));
+    let mut s = base.clone();
+    s.work_dir = Some("/tmp/p".to_string());
+    s.cwd = exp;
+    assert!(!is_hidden_automation_session(&s));
+    let mut s = base;
+    s.project_dir = Some("/tmp/p".to_string());
+    assert!(!is_hidden_automation_session(&s));
+}
+
+#[test]
+fn visible_sessions_drops_only_the_hidden_ones_and_keeps_order() {
+    let mk = |id: &str, folder: &str| DbSession {
+        id: id.to_string(),
+        title: "t".to_string(),
+        created_at: 1,
+        updated_at: 1,
+        cwd: Some(folder.to_string()),
+        project_id: None,
+        model: None,
+        work_dir: None,
+        working_files: None,
+        permission_mode: None,
+        project_dir: None,
+        pipi_output_dir: None,
+        execution_mode: None,
+    };
+    let all = vec![
+        mk("a", "/tmp/p"),
+        mk("b", "/r/.pipishrimp/research/wt/exp-1"),
+        mk("c", "/r/.pipishrimp/research/wt"),
+        mk("d", "C:\\r\\.pipishrimp\\research\\wt\\exp-2"),
+    ];
+    let ids: Vec<String> = visible_sessions(all).into_iter().map(|s| s.id).collect();
+    assert_eq!(ids, ["a", "c"]);
+}

@@ -141,6 +141,11 @@ describe('ComposerActionToolbar', () => {
       expect(onOpenFolder).toHaveBeenCalledTimes(1);
     });
 
+    it('keeps the open-folder button (the only reveal path for the session folder)', () => {
+      render(<ComposerActionToolbar {...defaultProps} />);
+      expect(screen.getByTestId('composer-open-folder-button')).toBeTruthy();
+    });
+
     it('calls onAddImageClick when add-image button is clicked', () => {
       render(<ComposerActionToolbar {...defaultProps} />);
 
@@ -232,5 +237,54 @@ describe('ComposerActionToolbar', () => {
 
       expect(screen.queryByTestId(COMPOSER_STOP_BUSY_HINT_TEST_ID)).toBeNull();
     });
+  });
+
+  describe('terminal toggle', () => {
+    it('is hidden unless showTerminal is true', () => {
+      const { rerender } = render(<ComposerActionToolbar {...defaultProps} />);
+      expect(screen.queryByTestId('terminal-toggle-button')).toBeNull();
+
+      rerender(<ComposerActionToolbar {...defaultProps} showTerminal={false} />);
+      expect(screen.queryByTestId('terminal-toggle-button')).toBeNull();
+    });
+
+    it('renders with show/hide titles and calls onToggleTerminal', () => {
+      const onToggleTerminal = jest.fn();
+      const { rerender } = render(
+        <ComposerActionToolbar
+          {...defaultProps}
+          showTerminal
+          terminalPanelVisible={false}
+          onToggleTerminal={onToggleTerminal}
+        />,
+      );
+
+      const btn = screen.getByTestId('terminal-toggle-button');
+      expect(btn.getAttribute('title')).toBe('chat.showTerminal');
+      expect(btn.getAttribute('aria-pressed')).toBe('false');
+
+      fireEvent.click(btn);
+      expect(onToggleTerminal).toHaveBeenCalledTimes(1);
+
+      rerender(
+        <ComposerActionToolbar
+          {...defaultProps}
+          showTerminal
+          terminalPanelVisible
+          onToggleTerminal={onToggleTerminal}
+        />,
+      );
+      const active = screen.getByTestId('terminal-toggle-button');
+      expect(active.getAttribute('title')).toBe('chat.hideTerminal');
+      expect(active.getAttribute('aria-pressed')).toBe('true');
+    });
+  });
+
+  it('pins send and stop to the right with ml-auto', () => {
+    const { rerender } = render(<ComposerActionToolbar {...defaultProps} />);
+    expect(screen.getByTestId(COMPOSER_SEND_CONTROL_TEST_ID).classList.contains('ml-auto')).toBe(true);
+
+    rerender(<ComposerActionToolbar {...defaultProps} showStopControl />);
+    expect(screen.getByTestId(COMPOSER_STOP_CONTROL_TEST_ID).classList.contains('ml-auto')).toBe(true);
   });
 });

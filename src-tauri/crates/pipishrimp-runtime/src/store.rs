@@ -414,6 +414,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_store_lists_every_session_including_research_experiments() {
+        // Hiding research experiments is a presentation rule (the core's `session.list` handler and
+        // the desktop sidebar apply it). Internal callers, e.g. the cascade that deletes a
+        // session's workers, need the complete set.
+        let s = store();
+        let mut exp = meta("rt-exp-1");
+        exp.project_folder = Some("/r/.pipishrimp/research/wt/exp-1".into());
+        s.create_session(exp).await.unwrap();
+
+        let listed = s.list_sessions().await.unwrap();
+        assert!(listed.iter().any(|m| m.id == "rt-exp-1"), "{listed:?}");
+        assert!(s.get_session("rt-exp-1").await.unwrap().is_some());
+        s.delete_session("rt-exp-1").await.unwrap();
+        assert!(s.get_session("rt-exp-1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn renaming_a_worker_keeps_its_parent() {
         let s = store();
         let mut w = meta("title-worker");

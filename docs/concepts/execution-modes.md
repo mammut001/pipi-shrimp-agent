@@ -10,15 +10,19 @@ Historical ids **Debug**, **Agent**, and **Bypass** remain accepted only as load
 
 > Hard rule: UI copy, prompt harnesses, tool visibility, and approval behavior must describe the same capability. A prompt-only instruction is never a substitute for runtime enforcement.
 
-## Defaults affordance (composer)
+## Defaults (composer)
 
-Fresh sessions **default to Ask**. The composer shows a compact status hint under the mode control (`getExecutionModeAffordance` / `ExecutionModeDropdown`):
+New chats **default to Danger** (canonical id `danger`), the same as the CLI. Existing sessions are never changed by the default: a saved mode is kept, and a corrupt or missing value fails closed to **Ask** (`FAIL_CLOSED_EXECUTION_MODE_ID`), never to the default. Sessions created by remote/automated paths pass an explicit mode (the Telegram mirror creates `ask` sessions).
 
-- **Ask** — default · no tools — switch to Danger for shell/tools
+A mode picked in the composer before any chat exists is remembered for the next chat that is created (once; it is dropped as soon as a chat is open, so it never ambushes a later one). With no chat and no pick, the composer shows Danger, and the first send is judged in that mode. A chat id that is set but missing from the store never gets the default: it fails closed to Ask.
+
+The composer shows only the mode dropdown; there is no hint row and no "switch to Danger" link. `getExecutionModeAffordance` still feeds the trigger's `aria-description` / tooltip and the Danger warning dialog:
+
+- **Ask** — chat only · no tools
 - **Plan** — read-only tools · Danger needed for shell/writes
-- **Danger** — tools/shell active · risky ops still confirm (not legacy Bypass auto-approve)
+- **Danger** — tools/shell active · destructive actions still confirm every time
 
-Selecting Danger still shows the warning dialog; approval gates for risky categories remain. See [`docs/danger-mode-defaults-affordance.md`](../danger-mode-defaults-affordance.md).
+Switching to Danger by hand still shows the warning dialog; new chats start in it without one, like the CLI. Under the CLI core the desktop sends: Ask -> `deny` (the core refuses every tool call), Plan -> `allow-read-only`, Danger -> no mode (the core default `allow-all`, destructive calls still confirmed each time). See [`docs/danger-mode-defaults-affordance.md`](../danger-mode-defaults-affordance.md).
 
 ## Mode contract
 
@@ -80,7 +84,7 @@ Rows that predate `executionMode` use the same conservative rule:
 - `plan-only` -> Plan
 - `standard` / `auto-edits` -> Plan
 - `bypass` -> Danger
-- unknown/corrupt values -> Ask
+- unknown/corrupt/missing values -> Ask (fail closed; the Danger default applies to new sessions only)
 
 If an explicit `executionMode` is present but invalid, it collapses to Ask even if a stale `permissionMode` is more powerful. This prevents corrupt data from becoming an escalation path.
 

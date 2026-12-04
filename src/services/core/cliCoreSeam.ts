@@ -112,7 +112,7 @@ export interface ChatTurnViaCoreArgs {
   sessionId: string;
   messages: Array<{ role: string; content: unknown }>;
   projectRoot?: string;
-  options?: { signal?: AbortSignal; allowedTools?: string[] };
+  options?: { signal?: AbortSignal; allowedTools?: string[]; noTools?: boolean };
 }
 
 export async function* runChatTurnViaCliCore(
@@ -125,10 +125,14 @@ export async function* runChatTurnViaCliCore(
     getProvider: readActiveProviderConfig,
     requestPermission: requestPermissionViaModal,
   };
-  // Plan/ask mode passes an allowedTools allowlist: restrict to read-only tools.
-  const permissionMode: PermissionMode | undefined = args.options?.allowedTools?.length
-    ? 'allow-read-only'
-    : undefined;
+  // Ask mode sets noTools: the core refuses every call. Plan mode passes an
+  // allowedTools allowlist: restrict to read-only tools. Danger sends neither,
+  // so the core default (allow-all, destructive calls still confirmed) applies.
+  const permissionMode: PermissionMode | undefined = args.options?.noTools
+    ? 'deny'
+    : args.options?.allowedTools?.length
+      ? 'allow-read-only'
+      : undefined;
   yield* runCoreChatTurn(deps, {
     sessionId: args.sessionId,
     messages: args.messages,

@@ -26,17 +26,18 @@ export const workspacePreviewChrome = {
   statusStrip: 'border-t border-[#e9e9e7] bg-[#fbfbfa]/94 shadow-[0_-1px_0_rgba(255,255,255,0.72)] backdrop-blur-xl',
   statusBadge: 'inline-flex items-center gap-1.5 rounded-full border border-[#e7e5e1] bg-white/90 px-2.5 py-1 text-[11px] text-[#6f6e69] shadow-[0_1px_2px_rgba(15,23,42,0.02)]',
   statusValue: 'font-semibold text-[#37352f]',
-  segmented: 'inline-flex rounded-full border border-[#e7e5e1] bg-white/88 p-1 shadow-[0_10px_30px_rgba(15,23,42,0.05)]',
-  segmentedButton: 'inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-xs font-semibold transition-[background-color,color,box-shadow,transform] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]',
-  segmentedButtonSmall: 'rounded-full px-3 py-1 text-[11px] font-semibold transition-[background-color,color,box-shadow,transform] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]',
-  segmentedButtonActive: 'bg-[#2f251a] text-white shadow-[0_8px_18px_rgba(47,37,26,0.16)]',
-  segmentedButtonInactive: 'text-[#6f6e69] hover:bg-[#f3f3f1] hover:text-[#37352f]',
-  segmentedButtonInactiveDisabled: 'text-[#6f6e69] hover:bg-[#f3f3f1] hover:text-[#37352f] disabled:cursor-not-allowed disabled:text-[#b8b3aa]',
+  // Same look as the sidebar's tab switcher (SidebarViewSwitcher).
+  segmented: 'inline-flex gap-1 rounded-xl bg-gray-100 p-1',
+  segmentedButton: 'inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors',
+  segmentedButtonSmall: 'rounded-lg px-3 py-1 text-[11px] font-medium transition-colors',
+  segmentedButtonActive: 'bg-white text-gray-900 shadow-sm',
+  segmentedButtonInactive: 'text-gray-600 hover:text-gray-900',
+  segmentedButtonInactiveDisabled: 'text-gray-600 hover:text-gray-900 disabled:cursor-not-allowed disabled:text-gray-300',
   actionButton: 'rounded-full border border-[#e7e5e1] bg-white/92 px-3 py-1.5 text-[11px] font-medium text-[#5f5a52] shadow-[0_1px_2px_rgba(15,23,42,0.02)] transition-[background-color,border-color,color,box-shadow,transform] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] hover:-translate-y-px hover:border-[#ded9d1] hover:bg-white hover:text-[#37352f] hover:shadow-[0_8px_18px_rgba(15,23,42,0.06)] active:translate-y-0',
   terminalDivider: 'group flex h-4 flex-shrink-0 cursor-row-resize items-center justify-center border-t border-[#e9e9e7] bg-[#f7f6f3] transition-[background-color,border-color] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-[#e2dfd9] hover:bg-[#fbfbfa]',
   terminalDividerThumb: 'h-1.5 w-12 rounded-full bg-[#d5d1ca] transition-[background-color,transform,box-shadow] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:scale-x-[1.04] group-hover:bg-[#c4beb4] group-hover:shadow-[0_4px_10px_rgba(15,23,42,0.08)]',
   subtlePill: 'rounded-full bg-[#f1efeb] px-2.5 py-1 text-[10px] font-medium text-[#7a756d]',
-  canvasCard: 'flex min-h-full w-full flex-col overflow-hidden rounded-[24px] border border-[#e9e7e2] bg-white shadow-[0_18px_48px_rgba(15,23,42,0.05)]',
+  canvasCard: 'flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-[24px] border border-[#e9e7e2] bg-white shadow-[0_18px_48px_rgba(15,23,42,0.05)]',
   emptyCard: 'max-w-md rounded-[28px] border border-[#e9e7e2] bg-white px-8 py-10 text-center shadow-[0_18px_50px_rgba(15,23,42,0.06)]',
 } as const;
 
@@ -370,7 +371,7 @@ function EmptyState({
   description: string;
 }) {
   return (
-    <div className="flex h-full items-center justify-center px-8 py-12">
+    <div className="flex min-h-0 flex-1 items-center justify-center px-8 py-12">
       <div className={workspacePreviewChrome.emptyCard}>
         <p className="text-[10px] font-bold uppercase tracking-[0.32em] text-[#8a867f]">{eyebrow}</p>
         <h3 className="mt-4 text-3xl font-semibold tracking-tight text-[#2f251a]">{title}</h3>
@@ -411,20 +412,19 @@ export function SessionWorkspacePreviewPane({
 
     if (previewKind === 'text') {
       return (
-        <pre className="flex-1 overflow-auto whitespace-pre-wrap break-words px-8 py-8 font-mono text-[13px] leading-6 text-[#4a3c2d]">
+        <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words px-8 py-8 font-mono text-[13px] leading-6 text-[#4a3c2d]">
           {selectedContent}
         </pre>
       );
     }
 
     return (
-      <div className="flex-1 overflow-auto bg-[#0f1720]">
+      <div className="min-h-0 flex-1 overflow-auto bg-[#0f1720]">
         <SyntaxHighlighter
           language={fileLanguage(selectedFilePath)}
           style={oneDark}
           customStyle={{
             margin: 0,
-            minHeight: '100%',
             background: '#0f1720',
             padding: '24px',
             fontSize: '12px',
@@ -457,7 +457,7 @@ export function SessionWorkspacePreviewPane({
   }
 
   return (
-    <div className={`flex h-full min-h-0 flex-col ${workspacePreviewChrome.shellBg}`}>
+    <div className={`flex min-h-0 flex-1 flex-col ${workspacePreviewChrome.shellBg}`}>
       <div className={`${workspacePreviewChrome.toolbar} px-5 py-3`}>
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0">
@@ -512,7 +512,7 @@ export function SessionWorkspacePreviewPane({
         </div>
       </div>
 
-      <div className="flex-1 min-h-0 overflow-auto p-4">
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-4">
         <div className={workspacePreviewChrome.canvasCard}>
           {fileLoading ? (
             <div className="flex flex-1 items-center justify-center px-8 py-12 text-sm text-[#7a756d]">
@@ -525,7 +525,7 @@ export function SessionWorkspacePreviewPane({
               </div>
             </div>
           ) : viewMode === 'preview' && previewKind === 'markdown' ? (
-            <div className="flex-1 overflow-auto px-8 py-10">
+            <div className="min-h-0 flex-1 overflow-auto px-8 py-10">
               <article className="prose prose-stone max-w-none prose-headings:font-semibold prose-pre:rounded-2xl prose-pre:border prose-pre:border-[#2c303a] prose-code:before:hidden prose-code:after:hidden">
                 <ReactMarkdown remarkPlugins={[remarkGfm]}>{selectedContent}</ReactMarkdown>
               </article>
@@ -535,7 +535,7 @@ export function SessionWorkspacePreviewPane({
               title={filename ?? 'HTML preview'}
               sandbox=""
               srcDoc={selectedContent}
-              className="h-full min-h-[720px] w-full bg-white"
+              className="min-h-0 w-full flex-1 border-0 bg-white"
             />
           ) : (
             renderSourceView()

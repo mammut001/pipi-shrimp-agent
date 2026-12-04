@@ -548,6 +548,21 @@ fn to_json<T: serde::Serialize>(v: T) -> Result<Value, RpcFail> {
     serde_json::to_value(v).map_err(internal)
 }
 
+/// Sessions of `pipishrimp research` experiment agents run in git worktrees under
+/// `<repo>/.pipishrimp/research/wt/<name>`: automation noise. They stay in storage and reachable
+/// by id (resume, rename, delete) but are not listed. Kept out of `SessionStore::list_sessions`
+/// on purpose: internal callers (the delete cascade over a session's workers) need the full set.
+fn is_research_experiment_session(meta: &crate::traits::SessionMeta) -> bool {
+    meta.project_folder
+        .as_deref()
+        .map(|f| f.replace('\\', "/"))
+        .and_then(|f| {
+            f.split_once("/.pipishrimp/research/wt/")
+                .map(|(_, rest)| !rest.is_empty())
+        })
+        .unwrap_or(false)
+}
+
 fn summary(runtime: &SessionRuntime, meta: crate::traits::SessionMeta) -> SessionSummary {
     runtime.summarize(meta)
 }
@@ -679,6 +694,7 @@ async fn dispatch(
                 sessions: sessions
                     .into_iter()
                     .filter(|m| m.parent_session_id.is_none())
+                    .filter(|m| !is_research_experiment_session(m))
                     .filter(|m| match &conn.scope {
                         None => {
                             lp.include_plugin_sessions

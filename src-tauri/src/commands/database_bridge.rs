@@ -1,5 +1,5 @@
 use crate::database::{
-    delete_message, delete_project, delete_session,
+    delete_message, delete_project, delete_session, visible_sessions,
     export_database_backup_file, find_telegram_task_by_source, get_all_projects, get_all_sessions,
     get_daily_token_stats, get_data_directory, get_database_diagnostics, get_messages_for_session,
     get_model_token_stats, get_monthly_token_stats, get_telegram_binding,
@@ -84,7 +84,8 @@ pub fn db_save_session(session: DbSession) -> Result<(), String> {
 
 #[tauri::command]
 pub fn db_get_all_sessions() -> Result<Vec<DbSession>, String> {
-    get_all_sessions().map_err(|e| e.to_string())
+    // Research experiment sessions stay in the database but are not listed in the sidebar.
+    get_all_sessions().map(visible_sessions).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

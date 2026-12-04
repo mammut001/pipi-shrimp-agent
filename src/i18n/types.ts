@@ -264,7 +264,6 @@ export type TranslationKeys = {
   'chat.imageAttachment': string;
   'chat.imagesAdded': string;
   'chat.imagesAddFailed': string;
-  'chat.terminal': string;
   'chat.showTerminal': string;
   'chat.hideTerminal': string;
   'chat.enterHint': string;
@@ -374,11 +373,9 @@ export type TranslationKeys = {
   'executionMode.advancedSection': string;
   'executionMode.ask.label': string;
   'executionMode.ask.description': string;
-  'executionMode.ask.defaultBadge': string;
   'executionMode.affordance.ask': string;
   'executionMode.affordance.plan': string;
   'executionMode.affordance.danger': string;
-  'executionMode.affordance.switchToDanger': string;
   'executionMode.upgrade.title': string;
   'executionMode.upgrade.body.browser': string;
   'executionMode.upgrade.body.workspace': string;
