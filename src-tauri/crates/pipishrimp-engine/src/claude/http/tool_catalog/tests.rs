@@ -14,8 +14,8 @@ fn exposes_browser_tools_only_when_enabled() {
     // action (see `PLAN_MODE_SYSTEM_PROMPT` in
     // `src/services/planMode.ts`) so the model never calls a tool
     // the Rust registry does not implement.
-    assert_eq!(get_tools(false).len(), 26);
-    assert_eq!(get_tools(true).len(), 36);
+    assert_eq!(get_tools(false).len(), 21);
+    assert_eq!(get_tools(true).len(), 31);
 }
 
 #[test]

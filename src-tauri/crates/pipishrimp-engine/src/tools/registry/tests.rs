@@ -23,77 +23,40 @@ fn make_request(name: &str, arguments: serde_json::Value) -> ToolCallRequest {
 }
 
 #[tokio::test]
-async fn bootstrap_llm_tool_requires_provider_context() {
+async fn paper_tools_run_through_the_contextual_registry_path() {
     let mut registry = ToolRegistry::new();
     register_builtin_tools(&mut registry);
+    assert!(registry.is_registered("pdf_read"));
+    assert!(registry.is_registered("arxiv_search"));
+    // The tools the removed AutoResearch bootstrap used to provide are gone.
+    for gone in [
+        "paper_extract_meta",
+        "baseline_extract",
+        "scaffold_generate",
+        "git_init_workdir",
+        "bootstrap_finalize",
+    ] {
+        assert!(!registry.is_registered(gone), "{gone}");
+    }
 
+    // A missing file is a structured error, not a panic.
+    let mut request = make_request(
+        "pdf_read",
+        serde_json::json!({ "path": "/definitely/not/here.pdf" }),
+    );
+    request.work_dir = Some(std::env::temp_dir().to_string_lossy().to_string());
     let result = registry
-        .execute_with_context(
-            &make_request(
-                "paper_extract_meta",
-                serde_json::json!({ "text": "A paper about strong baselines." }),
-            ),
-            None,
-        )
+        .execute_with_context(&request, None)
         .await
         .expect("execution should return structured result");
-
     assert!(result.is_error);
-    assert_eq!(result.error_code.as_deref(), Some("invalid_input"));
-    assert!(result.content.contains("requires active provider context"));
-}
 
-#[tokio::test]
-async fn scaffold_generate_executes_through_contextual_registry_path() {
-    let mut registry = ToolRegistry::new();
-    register_builtin_tools(&mut registry);
-
-    let work_dir = std::env::temp_dir().join(format!("pipi-bootstrap-registry-{}", Uuid::new_v4()));
-    let request = make_request(
-        "scaffold_generate",
-        serde_json::json!({
-            "templateId": "python-ml-baseline",
-            "workDir": work_dir.to_string_lossy(),
-            "researchGoal": "Improve benchmark accuracy",
-            "successCriteria": "Beat the baseline by at least 1 point.",
-            "primaryMetric": "accuracy",
-            "baselineName": "ResNet50",
-            "datasetName": "CIFAR10",
-            "projectName": "registry-test",
-        }),
-    );
-
+    // arxiv_search needs a query (rejected by the schema before any network call).
     let result = registry
-        .execute_with_context(&request, None)
+        .execute_with_context(&make_request("arxiv_search", serde_json::json!({})), None)
         .await
-        .expect("execution should succeed");
-
-    assert!(
-        !result.is_error,
-        "scaffold_generate failed: {}",
-        result.content
-    );
-    assert!(result.content.contains("python-ml-baseline"));
-    assert!(work_dir.join("run_experiment.py").exists());
-    assert!(work_dir.join("AUTORESEARCH.md").exists());
-
-    let train_path = work_dir.join("train.py");
-    std::fs::write(&train_path, "# KEEP-TRAIN-MARKER\n").expect("seed train.py");
-    let second = registry
-        .execute_with_context(&request, None)
-        .await
-        .expect("second scaffold should succeed");
-    assert!(
-        !second.is_error,
-        "second scaffold_generate failed: {}",
-        second.content
-    );
-    assert!(second.content.contains("\"skippedExisting\""));
-    assert!(second.content.contains("train.py"));
-    let preserved = std::fs::read_to_string(&train_path).expect("train.py should remain");
-    assert_eq!(preserved, "# KEEP-TRAIN-MARKER\n");
-
-    let _ = std::fs::remove_dir_all(work_dir);
+        .expect("execution should return structured result");
+    assert!(result.is_error);
 }
 
 #[test]

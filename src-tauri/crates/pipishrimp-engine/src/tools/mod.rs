@@ -10,9 +10,9 @@
  * - Layer 3: Concurrent scheduler (scheduler.rs)
  * - Layer 4: Tauri command exposure (commands/tools.rs)
  */
-pub mod autoresearch_bootstrap;
 pub mod execution_policy;
 pub mod output_sanitizer;
+pub mod paper_tools;
 pub mod process_manager;
 pub mod registry;
 pub mod scheduler;

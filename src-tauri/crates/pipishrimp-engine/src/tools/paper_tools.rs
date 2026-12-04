@@ -1,0 +1,239 @@
+//! Paper-reading tools for the agent: `pdf_read` (poppler's `pdftotext`) and `arxiv_search`.
+
+use std::path::Path;
+
+use regex::Regex;
+use serde::Serialize;
+use serde_json::{json, Value};
+use tokio::process::Command;
+
+use crate::file_ops::resolve_path;
+use crate::utils::{AppError, AppResult};
+
+pub const PAPER_TOOL_NAMES: &[&str] = &["pdf_read", "arxiv_search"];
+
+/// One arXiv search hit.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PaperReference {
+    source: String,
+    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authors: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    year: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    venue: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    original_url: Option<String>,
+    #[serde(rename = "abstract", skip_serializing_if = "Option::is_none")]
+    abstract_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    citation_key: Option<String>,
+}
+
+/// `Ok(None)` when `tool_name` is not a paper tool.
+pub async fn execute_tool(
+    tool_name: &str,
+    args: &Value,
+    work_dir: Option<&str>,
+) -> AppResult<Option<String>> {
+    Ok(match tool_name {
+        "pdf_read" => Some(execute_pdf_read_tool(args, work_dir).await?),
+        "arxiv_search" => Some(execute_arxiv_search_tool(args).await?),
+        _ => None,
+    })
+}
+
+fn require_string_arg(args: &Value, keys: &[&str], message: &str) -> AppResult<String> {
+    for key in keys {
+        if let Some(value) = args.get(*key).and_then(Value::as_str) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_string());
+            }
+        }
+    }
+    Err(AppError::InvalidInput(message.to_string()))
+}
+
+async fn run_command(program: &str, args: &[&str], cwd: &Path) -> AppResult<std::process::Output> {
+    Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .await
+        .map_err(|error| {
+            let hint = if error.kind() == std::io::ErrorKind::NotFound && program == "pdftotext" {
+                " (install poppler: `brew install poppler` or `apt install poppler-utils`)"
+            } else {
+                ""
+            };
+            AppError::ProcessError(format!("Failed to run {program}: {error}{hint}"))
+        })
+}
+
+fn output_string(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).trim().to_string()
+}
+
+fn extract_arxiv_tag(entry: &str, tag: &str) -> Option<String> {
+    let pattern = format!(r"<{tag}[^>]*>([\s\S]*?)</{tag}>");
+    let regex = Regex::new(&pattern).ok()?;
+    regex
+        .captures(entry)
+        .and_then(|captures| captures.get(1))
+        .map(|capture| {
+            capture
+                .as_str()
+                .replace("<![CDATA[", "")
+                .replace("]]>", "")
+                .trim()
+                .to_string()
+        })
+}
+
+fn parse_arxiv_atom_feed(feed: &str) -> AppResult<Vec<PaperReference>> {
+    let author_regex = Regex::new(r"<name>([^<]+)</name>")
+        .map_err(|error| AppError::InternalError(format!("Invalid arXiv author regex: {error}")))?;
+
+    Ok(feed
+        .split("<entry>")
+        .skip(1)
+        .map(|entry| {
+            let original_url = extract_arxiv_tag(entry, "id");
+            let title = extract_arxiv_tag(entry, "title")
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "Untitled arXiv paper".to_string());
+            let abstract_text = extract_arxiv_tag(entry, "summary");
+            let year = extract_arxiv_tag(entry, "published").and_then(|published| {
+                published
+                    .get(0..4)
+                    .and_then(|year| year.parse::<i64>().ok())
+            });
+            let authors: Vec<String> = author_regex
+                .captures_iter(entry)
+                .filter_map(|captures| {
+                    captures
+                        .get(1)
+                        .map(|author| author.as_str().trim().to_string())
+                })
+                .filter(|author| !author.is_empty())
+                .collect();
+
+            PaperReference {
+                source: "arxiv".to_string(),
+                title,
+                authors: if authors.is_empty() {
+                    None
+                } else {
+                    Some(authors)
+                },
+                year,
+                venue: None,
+                file_path: None,
+                original_url,
+                abstract_text,
+                citation_key: None,
+            }
+        })
+        .collect())
+}
+
+async fn execute_pdf_read_tool(args: &Value, work_dir: Option<&str>) -> AppResult<String> {
+    let path = require_string_arg(args, &["path", "filePath"], "pdf_read requires path")?;
+    let resolved_path = resolve_path(&path, work_dir)?;
+    let output = run_command(
+        "pdftotext",
+        &[
+            "-layout",
+            "-nopgbrk",
+            resolved_path.to_string_lossy().as_ref(),
+            "-",
+        ],
+        resolved_path.parent().unwrap_or_else(|| Path::new("/")),
+    )
+    .await?;
+
+    if !output.status.success() {
+        let stderr = output_string(&output.stderr);
+        return Err(AppError::ProcessError(if stderr.is_empty() {
+            format!("Failed to read PDF: {}", resolved_path.display())
+        } else {
+            stderr
+        }));
+    }
+
+    let text = output_string(&output.stdout);
+    Ok(json!({
+        "filePath": resolved_path.to_string_lossy(),
+        "text": text,
+        "sections": [{ "heading": "Document", "text": text }],
+    })
+    .to_string())
+}
+
+async fn execute_arxiv_search_tool(args: &Value) -> AppResult<String> {
+    let query = require_string_arg(args, &["query"], "arxiv_search requires query")?;
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(5)
+        .clamp(1, 20);
+    let url = format!(
+        "https://export.arxiv.org/api/query?search_query=all:{}&start=0&max_results={}",
+        urlencoding::encode(&query),
+        limit
+    );
+    let response = reqwest::get(&url)
+        .await
+        .map_err(|error| AppError::ProcessError(format!("arxiv_search failed: {error}")))?;
+    if !response.status().is_success() {
+        return Err(AppError::ProcessError(format!(
+            "arxiv_search failed with HTTP {}",
+            response.status()
+        )));
+    }
+    let feed = response.text().await.map_err(|error| {
+        AppError::ProcessError(format!("Failed to read arXiv response: {error}"))
+    })?;
+    let papers = parse_arxiv_atom_feed(&feed)?;
+    Ok(json!({ "papers": papers }).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FEED: &str = r#"<feed><entry><id>http://arxiv.org/abs/1</id><title> Label  Smoothing </title>
+<summary>It helps.</summary><published>2019-06-06T00:00:00Z</published>
+<author><name>A. Author</name></author><author><name>B. Author</name></author></entry>
+<entry><title></title></entry></feed>"#;
+
+    #[test]
+    fn parses_an_arxiv_atom_feed() {
+        let papers = parse_arxiv_atom_feed(FEED).unwrap();
+        assert_eq!(papers.len(), 2);
+        assert_eq!(papers[0].year, Some(2019));
+        assert_eq!(papers[0].authors.as_deref().unwrap().len(), 2);
+        assert_eq!(
+            papers[0].original_url.as_deref(),
+            Some("http://arxiv.org/abs/1")
+        );
+        assert_eq!(papers[1].title, "Untitled arXiv paper");
+    }
+
+    #[tokio::test]
+    async fn unknown_tools_and_missing_arguments_are_clean_errors() {
+        assert!(execute_tool("nope", &json!({}), None)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(execute_tool("pdf_read", &json!({}), None).await.is_err());
+        assert!(execute_tool("arxiv_search", &json!({}), None)
+            .await
+            .is_err());
+    }
+}

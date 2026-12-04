@@ -67,7 +67,7 @@ pub(super) fn register_command_tools(registry: &mut ToolRegistry) {
                     },
                     "timeoutSecs": {
                         "type": "number",
-                        "description": "Optional timeout hint in seconds"
+                        "description": "Seconds before the command is killed (default 300). Set it higher for slow builds, installs or test suites; a command that takes longer than the limit fails and its output is cut."
                     },
                     "executionId": {
                         "type": "string",

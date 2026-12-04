@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::autoresearch_bootstrap::{self, BootstrapExecutionContext, BootstrapProviderContext};
+use super::paper_tools;
 use super::{
     classify_tool_error_code, ToolCallRequest, ToolCallResult, ToolHandlerOutput, ToolMetadata,
 };
@@ -37,16 +37,6 @@ struct ToolEntry {
 pub struct ToolRegistry {
     tools: HashMap<String, ToolEntry>,
 }
-
-const BOOTSTRAP_TOOL_NAMES: &[&str] = &[
-    "pdf_read",
-    "paper_extract_meta",
-    "baseline_extract",
-    "arxiv_search",
-    "scaffold_generate",
-    "git_init_workdir",
-    "bootstrap_finalize",
-];
 
 impl ToolRegistry {
     pub fn new() -> Self {
@@ -156,7 +146,7 @@ impl ToolRegistry {
             return Ok(result);
         }
 
-        if BOOTSTRAP_TOOL_NAMES.contains(&req.name.as_str()) {
+        if paper_tools::PAPER_TOOL_NAMES.contains(&req.name.as_str()) {
             return Ok(ToolCallResult::error(
                 req.id.clone(),
                 req.name.clone(),
@@ -205,28 +195,9 @@ impl ToolRegistry {
             return Ok(result);
         }
 
-        if BOOTSTRAP_TOOL_NAMES.contains(&req.name.as_str()) {
-            let provider_context = match (&req.api_key, &req.model) {
-                (Some(api_key), Some(model))
-                    if !api_key.trim().is_empty() && !model.trim().is_empty() =>
-                {
-                    Some(BootstrapProviderContext {
-                        api_key: api_key.clone(),
-                        model: model.clone(),
-                        base_url: req.base_url.clone(),
-                        provider: req.provider.clone(),
-                        api_format: req.api_format.clone(),
-                        provider_capabilities: req.provider_capabilities.clone(),
-                    })
-                }
-                _ => None,
-            };
-            let context = BootstrapExecutionContext {
-                work_dir: req.work_dir.clone(),
-                provider: provider_context,
-            };
-
-            return match autoresearch_bootstrap::execute_tool(&req.name, &args, &context).await {
+        if paper_tools::PAPER_TOOL_NAMES.contains(&req.name.as_str()) {
+            return match paper_tools::execute_tool(&req.name, &args, req.work_dir.as_deref()).await
+            {
                 Ok(Some(content)) => Ok(ToolCallResult::success(
                     req.id.clone(),
                     req.name.clone(),

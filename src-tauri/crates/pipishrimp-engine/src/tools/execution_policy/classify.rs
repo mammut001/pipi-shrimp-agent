@@ -81,8 +81,6 @@ pub(super) fn is_read_tool(name: &str) -> bool {
             | "glob_search"
             | "grep_files"
             | "pdf_read"
-            | "paper_extract_meta"
-            | "baseline_extract"
             | "arxiv_search"
             | "ssh_read_file"
     )
