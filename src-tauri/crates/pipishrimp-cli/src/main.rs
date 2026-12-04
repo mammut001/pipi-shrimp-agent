@@ -749,27 +749,6 @@ async fn research(action: ResearchCmd) -> i32 {
 /// SIGINT/SIGTERM/SIGHUP end a headless run cleanly: tool processes live in their own process
 /// groups (so a timeout can kill them whole), which means neither Ctrl-C in a terminal nor a
 /// `kill` reaches them. Without this they outlive the CLI.
-fn exit_on_signal() {
-    #[cfg(unix)]
-    tokio::spawn(async {
-        use tokio::signal::unix::{signal, SignalKind};
-        let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
-            signal(SignalKind::interrupt()),
-            signal(SignalKind::terminate()),
-            signal(SignalKind::hangup()),
-        ) else {
-            return;
-        };
-        let code = tokio::select! {
-            _ = int.recv() => 130,
-            _ = term.recv() => 143,
-            _ = hup.recv() => 129,
-        };
-        pipishrimp_engine::tools::process_manager::kill_all();
-        std::process::exit(code);
-    });
-}
-
 async fn report(f: impl std::future::Future<Output = anyhow::Result<()>>) -> i32 {
     match f.await {
         Ok(()) => 0,
@@ -803,7 +782,6 @@ async fn run(
             return EXIT_USAGE;
         }
     };
-    exit_on_signal();
     let launcher = match default_launcher() {
         Ok(l) => l,
         Err(e) => {
