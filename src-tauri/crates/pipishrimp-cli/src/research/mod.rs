@@ -18,7 +18,7 @@ pub mod git;
 /// What `/research` sends: the agent helps shape the brief, then writes it.
 pub const IDEATION_PROMPT: &str = r#"We are going to set up an autonomous research run for the project in the current directory. Your job now is ONLY to help me decide the setup; do not start optimising.
 
-1. Look around first (README, code, any papers/notes/PDFs/data I point to) and summarise in a few lines what you understand the project to be.
+1. Look around first (README, code, any papers/notes/data I point to; read PDFs with `pdf_read`, look papers up with `arxiv_search`) and summarise in a few lines what you understand the project to be.
 2. Ask me, a few questions at a time and only what you cannot infer:
    - the goal: what exactly should get better?
    - the metric and how to measure it: a single command that runs one experiment and prints a line `METRIC: <number>` (propose one and offer to write it, e.g. an eval script). Is higher or lower better?

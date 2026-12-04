@@ -902,6 +902,24 @@ more",
     }
 
     #[test]
+    fn command_results_show_exit_status_not_the_envelope() {
+        let ok = r#"{"execution_id":"x","stdout":"\nhello\nworld","stderr":"","exit_code":0}"#;
+        assert_eq!(tool_outcome(ok, false), (false, "hello".into()));
+        let bad = r#"{"execution_id":"x","stdout":"","stderr":"npm ERR! missing script\nmore","exit_code":1}"#;
+        assert_eq!(
+            tool_outcome(bad, false),
+            (true, "exit 1: npm ERR! missing script".into())
+        );
+        let silent = r#"{"execution_id":"x","stdout":"","stderr":"","exit_code":2}"#;
+        assert_eq!(tool_outcome(silent, false), (true, "exit 2".into()));
+        assert_eq!(
+            tool_outcome("plain text", false),
+            (false, "plain text".into())
+        );
+        assert_eq!(tool_outcome("boom", true), (true, "boom".into()));
+    }
+
+    #[test]
     fn arg_summaries() {
         assert_eq!(
             summarize_args(r#"{"path":"a/b.txt","content":"zzz"}"#),

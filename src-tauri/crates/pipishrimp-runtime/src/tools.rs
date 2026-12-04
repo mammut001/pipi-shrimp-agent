@@ -32,6 +32,9 @@ pub const EXPOSED_TOOLS: &[(&str, RiskLevel)] = &[
     ("edit_file", RiskLevel::Medium),
     ("create_directory", RiskLevel::Medium),
     ("execute_command", RiskLevel::High),
+    // Reading papers (for `/research` and general use): local PDF text, arXiv search.
+    ("pdf_read", RiskLevel::Low),
+    ("arxiv_search", RiskLevel::Low),
     (WORKSPACE_TOOL, RiskLevel::Low),
     (LOAD_SKILL_TOOL, RiskLevel::Low),
 ];
@@ -350,6 +353,8 @@ mod tests {
             "search_files",
             "glob_search",
             "grep_files",
+            "pdf_read",
+            "arxiv_search",
         ] {
             let s = get(n);
             assert!(s.read_only, "{n}");
@@ -598,5 +603,73 @@ mod tests {
             .unwrap();
         assert!(o.is_error);
         assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    }
+}
+
+#[cfg(test)]
+mod paper_tool_tests {
+    use super::*;
+
+    /// A one-page PDF with the text "Label smoothing improves accuracy".
+    fn mini_pdf() -> Vec<u8> {
+        let mut objs: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_vec(),
+        ];
+        let stream = b"BT /F1 14 Tf 20 50 Td (Label smoothing improves accuracy) Tj ET";
+        let mut c = format!("<< /Length {} >>\nstream\n", stream.len()).into_bytes();
+        c.extend_from_slice(stream);
+        c.extend_from_slice(b"\nendstream");
+        objs.push(c);
+        objs.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offs = vec![];
+        for (i, o) in objs.iter().enumerate() {
+            offs.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            out.extend_from_slice(o);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let x = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes(),
+        );
+        for o in offs {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n",
+                objs.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[tokio::test]
+    async fn pdf_read_is_exposed_and_extracts_text() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("paper.pdf"), mini_pdf()).unwrap();
+        let ex = EngineToolExecutor::new();
+        let o = ex
+            .execute(
+                &ToolCall {
+                    id: "1".into(),
+                    name: "pdf_read".into(),
+                    arguments: serde_json::json!({"path": "paper.pdf"}).to_string(),
+                },
+                &ToolContext {
+                    session_id: "s".into(),
+                    turn_id: "t".into(),
+                    work_dir: Some(dir.path().to_string_lossy().to_string()),
+                    cancel: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!o.is_error, "{}", o.content);
+        assert!(o.content.contains("Label smoothing"), "{}", o.content);
     }
 }

@@ -51,6 +51,7 @@ pub fn command_reason(command: &str) -> Option<String> {
         )
     }) {
         let mut words = segment.split_whitespace().peekable();
+        let mut wrapped = false;
         // Skip env assignments and wrappers.
         while let Some(w) = words.peek().copied() {
             let base = w.rsplit('/').next().unwrap_or(w);
@@ -68,6 +69,12 @@ pub fn command_reason(command: &str) -> Option<String> {
                         | "xargs"
                         | "exec"
                         | "builtin"
+                        | "timeout"
+                        | "setsid"
+                        | "stdbuf"
+                        | "ionice"
+                        | "caffeinate"
+                        | "watch"
                         | "-exec"
                         | "!"
                         | "then"
@@ -77,13 +84,28 @@ pub fn command_reason(command: &str) -> Option<String> {
                 || w.starts_with('-') && matches!(base, "-exec" | "-execdir")
             {
                 words.next();
+                if !is_assign {
+                    wrapped = true;
+                }
                 continue;
             }
             break;
         }
         let Some(first) = words.next() else { continue };
+        let first = first.trim_start_matches('\\');
         let prog = first.rsplit('/').next().unwrap_or(first);
         let rest: Vec<&str> = words.collect();
+        // After a wrapper (`sudo -u root rm x`, `xargs -I{} rm {}`, `timeout 5 rm x`) the real
+        // command can be any later word: look at all of them.
+        if wrapped {
+            for w in std::iter::once(&first).chain(rest.iter()) {
+                let b = w.trim_start_matches('\\');
+                let b = b.rsplit('/').next().unwrap_or(b);
+                if matches!(b, "rm" | "rmdir" | "unlink" | "shred" | "srm") {
+                    return Some(format!("`{b}` deletes files"));
+                }
+            }
+        }
         let has = |f: &str| rest.contains(&f);
         match prog {
             "rm" | "rmdir" | "unlink" | "shred" | "srm" => {
@@ -100,9 +122,13 @@ pub fn command_reason(command: &str) -> Option<String> {
             }
             "find" if has("-delete") => return Some("`find -delete` deletes files".into()),
             "git" => {
+                // `git -C dir clean ...`: the subcommand is the first word that names one.
+                const SUBS: &[&str] = &[
+                    "clean", "reset", "push", "branch", "checkout", "restore", "stash", "tag", "rm",
+                ];
                 let sub = rest
                     .iter()
-                    .find(|w| !w.starts_with('-'))
+                    .find(|w| SUBS.contains(*w))
                     .copied()
                     .unwrap_or("");
                 let force = rest.iter().any(|w| {
@@ -119,6 +145,7 @@ pub fn command_reason(command: &str) -> Option<String> {
                 });
                 match sub {
                     "clean" => return Some("`git clean` deletes untracked files".into()),
+                    "rm" => return Some("`git rm` deletes files".into()),
                     "reset" if has("--hard") => {
                         return Some("`git reset --hard` discards uncommitted work".into())
                     }
@@ -195,6 +222,14 @@ mod tests {
             "$(rm x)",
             "unlink a",
             "shred -u secret",
+            "xargs -I{} rm {}",
+            "ls | xargs -n1 rm -f",
+            "sudo -u root rm -rf /var/x",
+            "timeout 5 rm big.iso",
+            r"\rm file",
+            "git -C ../other clean -fdx",
+            "git rm old.txt",
+            "nice -n 5 rm -r build",
         ] {
             assert!(cmd(c).is_some(), "{c} should be destructive");
         }
@@ -215,6 +250,12 @@ mod tests {
             "grep -rn rm src",
             "mkdir -p a/b",
             "cp a b",
+            "git -C sub status",
+            "git log --oneline",
+            "xargs echo hi",
+            "sudo ls /root",
+            "timeout 5 cargo test",
+            "git commit -m \"clean up rm\"",
         ] {
             assert!(
                 cmd(c).is_none(),
