@@ -99,6 +99,44 @@ fn clip(s: &str) -> String {
     }
 }
 
+/// Failed flag and one-line detail for a tool result. `execute_command` answers with a JSON
+/// envelope (`execution_id`, `stdout`, `stderr`, `exit_code`...): showing its first line is
+/// noise, and a non-zero exit arrives with `is_error == false`.
+fn tool_outcome(content: &str, is_error: bool) -> (bool, String) {
+    let envelope = serde_json::from_str::<serde_json::Value>(content)
+        .ok()
+        .filter(|v| v.get("exit_code").is_some());
+    let Some(v) = envelope else {
+        return (is_error, first_line(content));
+    };
+    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
+    let code = v["exit_code"].as_i64().unwrap_or(-1);
+    if code == 0 && !is_error {
+        let line = first_line(text("stdout"));
+        return (
+            false,
+            if line.is_empty() {
+                first_line(text("stderr"))
+            } else {
+                line
+            },
+        );
+    }
+    let line = [text("stderr"), text("stdout")]
+        .into_iter()
+        .map(first_line)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    (
+        true,
+        if line.is_empty() {
+            format!("exit {code}")
+        } else {
+            format!("exit {code}: {line}")
+        },
+    )
+}
+
 fn first_line(s: &str) -> String {
     clip(s.lines().find(|l| !l.trim().is_empty()).unwrap_or(""))
 }
@@ -358,21 +396,18 @@ pub async fn run_headless<O: Write, E: Write>(
                     .remove(&id)
                     .unwrap_or_else(|| ("tool".into(), String::new()));
                 order.retain(|x| x != &id);
-                let mark = if is_error { "\u{2717}" } else { "\u{2713}" };
+                let (failed, msg) = tool_outcome(&content, is_error);
+                let mark = if failed { "\u{2717}" } else { "\u{2713}" };
                 let mut line = format!("  {mark} {name}");
                 if !summary.is_empty() {
                     line.push_str(&format!(" {summary}"));
                 }
-                if is_error {
-                    let msg = first_line(&content);
+                if failed {
                     if !msg.is_empty() {
                         line.push_str(&format!("  ({msg})"));
                     }
-                } else if opts.verbose {
-                    let msg = first_line(&content);
-                    if !msg.is_empty() {
-                        line.push_str(&format!("  -> {msg}"));
-                    }
+                } else if opts.verbose && !msg.is_empty() {
+                    line.push_str(&format!("  -> {msg}"));
                 }
                 rep.note(&line);
             }

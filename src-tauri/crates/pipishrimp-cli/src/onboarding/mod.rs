@@ -37,8 +37,8 @@ mod tests {
     fn persist_carries_over_orchestrator_and_plugin_tables() {
         use secrets::MemorySecretStore;
         let dir = tempfile::tempdir().unwrap();
-        // Only this test sets the config dir for the library test process.
-        std::env::set_var("PIPISHRIMP_CONFIG_DIR", dir.path());
+        // Thread-local, so parallel tests never see this config dir.
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
         let existing = config::Config {
             provider: Some("openai".into()),
             orchestrator: Some(config::OrchestratorSettings {
@@ -69,7 +69,7 @@ mod tests {
         };
         persist(&out, &MemorySecretStore::default()).unwrap();
         let after = config::load().unwrap().unwrap();
-        std::env::remove_var("PIPISHRIMP_CONFIG_DIR");
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
         assert_eq!(after.provider.as_deref(), Some("groq"));
         assert!(after.orchestrator.unwrap().enabled);
         let plugins = after.plugins.unwrap();

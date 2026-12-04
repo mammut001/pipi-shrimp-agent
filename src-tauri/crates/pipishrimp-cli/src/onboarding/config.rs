@@ -129,8 +129,19 @@ pub fn save_orchestrator(o: OrchestratorSettings) -> bool {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Per-thread config dir for tests: unlike the environment variable it cannot leak into
+    /// tests running in parallel on other threads.
+    pub(crate) static TEST_CONFIG_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 /// `PIPISHRIMP_CONFIG_DIR` overrides the platform config dir.
 pub fn config_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(d) = TEST_CONFIG_DIR.with(|c| c.borrow().clone()) {
+        return Some(d);
+    }
     if let Ok(d) = std::env::var("PIPISHRIMP_CONFIG_DIR") {
         if !d.is_empty() {
             return Some(PathBuf::from(d));
