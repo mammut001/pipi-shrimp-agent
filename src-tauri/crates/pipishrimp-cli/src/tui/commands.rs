@@ -118,7 +118,7 @@ const BUILTIN_DEFS: &[Def] = &[
     },
     Def {
         name: "new",
-        aliases: &[],
+        aliases: &["clear"],
         hint: None,
         required: false,
         desc: "start a fresh session",
@@ -616,6 +616,7 @@ mod tests {
             "?",
             "quit",
             "exit",
+            "clear",
         ] {
             assert!(cat.resolve(w).is_some(), "{w} missing from catalog");
             assert!(canonical_builtin(w).is_some());

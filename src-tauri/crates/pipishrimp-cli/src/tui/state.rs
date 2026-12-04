@@ -910,6 +910,7 @@ mod tests {
     fn commands() {
         assert_eq!(parse_command("/sessions"), Some(Command::Sessions));
         assert_eq!(parse_command("/sessions all"), Some(Command::SessionsAll));
+        assert_eq!(parse_command("/clear"), Some(Command::New));
         assert_eq!(
             parse_command("/rename  auth   refactor "),
             Some(Command::Rename("auth   refactor".into()))
