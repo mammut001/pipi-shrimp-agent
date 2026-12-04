@@ -684,6 +684,13 @@ async fn handle_action(
                 chat.notice(t);
             }
             Command::Research(None) => {
+                // The brief is written under .pipishrimp/: keep it out of `git status` from the start.
+                if let Ok(repo) = std::env::current_dir()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|d| crate::research::git::toplevel(&d))
+                {
+                    let _ = crate::research::git::exclude_state_dir(&repo);
+                }
                 send_user_turn(chat, client, "/research", crate::research::IDEATION_PROMPT).await;
             }
             Command::Research(Some(arg)) => research_command(&arg, chat, svc),
