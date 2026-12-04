@@ -633,7 +633,11 @@ mod tests {
         head.sort();
         assert_eq!(head, ["/research", "/resume", "/retry"]);
         type_str(&mut s, "s");
-        assert!(["/resume", "/research"].contains(&names(&s)[0].as_str()), "{:?}", names(&s));
+        assert!(
+            ["/resume", "/research"].contains(&names(&s)[0].as_str()),
+            "{:?}",
+            names(&s)
+        );
         type_str(&mut s, "zz");
         assert!(s.menu_view().is_none());
         // Multi-line input never opens it.
