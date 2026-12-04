@@ -484,4 +484,70 @@ mod tests {
         assert_eq!(v.len(), HISTORY_MAX);
         assert_eq!(v.last().unwrap(), &format!("n{}", HISTORY_MAX + 4));
     }
+
+    /// Random editing with multi-byte, wide, combining and zero-width characters: the cursor stays
+    /// on a char boundary, nothing panics, and the layout always places the cursor inside it.
+    #[test]
+    fn random_edits_never_panic_or_split_a_character() {
+        const CHARS: &[char] = &[
+            'a', 'Z', ' ', '\n', '\t', 'é', 'ß', '中', '文', '😀', '👨', '\u{200d}', '\u{0301}',
+            '\u{feff}', '\u{202e}', 'ｱ', '\0',
+        ];
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..200 {
+            let mut b = InputBuffer::default();
+            for step in 0..120 {
+                let r = next();
+                match r % 17 {
+                    0..=4 => b.insert_char(CHARS[(next() % CHARS.len() as u64) as usize]),
+                    5 => b.insert_str("héllo 中文 😀\nnext"),
+                    6 => b.backspace(),
+                    7 => b.delete(),
+                    8 => b.left(),
+                    9 => b.right(),
+                    10 => b.home(),
+                    11 => b.end(),
+                    12 => b.word_left(),
+                    13 => b.word_right(),
+                    14 => b.delete_word(),
+                    15 => {
+                        let _ = if r % 2 == 0 { b.up() } else { b.down() };
+                    }
+                    _ => {
+                        if next() % 4 == 0 {
+                            b.kill_to_end();
+                        } else if next() % 4 == 1 {
+                            b.kill_to_start();
+                        } else {
+                            let c = (next() % 40) as usize;
+                            let t = b.text().to_string();
+                            b.set_with_cursor(&t, c);
+                        }
+                    }
+                }
+                let ctx = format!(
+                    "round {round} step {step} text {:?} cursor {}",
+                    b.text(),
+                    b.cursor()
+                );
+                assert!(b.cursor() <= b.text().len(), "{ctx}");
+                assert!(b.text().is_char_boundary(b.cursor()), "{ctx}");
+                for width in [1usize, 2, 3, 5, 8, 20] {
+                    let (rows, (row, col)) = layout_input(b.text(), b.cursor(), width);
+                    assert!(
+                        row < rows.len().max(1),
+                        "{ctx} width {width}: row {row} of {}",
+                        rows.len()
+                    );
+                    assert!(col <= width.max(2), "{ctx} width {width}: col {col}");
+                }
+            }
+        }
+    }
 }

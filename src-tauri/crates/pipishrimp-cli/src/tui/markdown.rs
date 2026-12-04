@@ -223,6 +223,25 @@ fn is_rule(t: &str) -> bool {
 }
 
 /// Render `text` as styled lines no wider than `width` columns.
+/// `s` cut to at most `max` display columns, ending in `…` when something was dropped.
+fn fit_columns(s: &str, max: usize) -> String {
+    if s.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>() <= max {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut cols = 0;
+    for c in s.chars() {
+        let w = c.width().unwrap_or(0);
+        if cols + w + 1 > max {
+            break;
+        }
+        out.push(c);
+        cols += w;
+    }
+    out.push('…');
+    out
+}
+
 pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
     let width = width.max(4);
     let dim = Style::default().add_modifier(Modifier::DIM);
@@ -249,6 +268,9 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
             in_fence = true;
             let lang = m.trim_start_matches(['`', '~']).trim();
             let label = if lang.is_empty() { "code" } else { lang };
+            // A long info string (`python title="a long file name.py"`) must not push the header
+            // past the pane: cut it to fit.
+            let label = fit_columns(label, width.saturating_sub(3).max(1));
             lines.push(Line::from(Span::styled(format!("╭─ {label}"), dim)));
             continue;
         }
@@ -373,6 +395,18 @@ mod tests {
     }
 
     #[test]
+    fn a_long_code_fence_label_is_cut_to_the_width() {
+        let l = plain(&render(
+            "```python title=\"a very long file name.py\"\nx\n```",
+            16,
+        ));
+        assert_eq!(l[0], "╭─ python title…");
+        assert!(l[0].chars().count() <= 16);
+        // short labels are untouched
+        assert_eq!(plain(&render("```rust\nx\n```", 16))[0], "╭─ rust");
+    }
+
+    #[test]
     fn streaming_prefixes_never_panic() {
         let src = "# H\n**bold *it* `c` _x_\n```rs\nfn 你好() {}\n```\n> q\n1. a\n- b 你好吗\\";
         let mut acc = String::new();
@@ -387,6 +421,46 @@ mod tests {
                         .map(|c| c.width().unwrap_or(0))
                         .sum();
                     assert!(n <= w.max(4), "line too wide ({n} > {w}) for {acc:?}");
+                }
+            }
+        }
+    }
+
+    /// Random markdown-ish soup (unbalanced emphasis, fences, wide and zero-width characters, lone
+    /// backslashes): rendering never panics and, at realistic widths, never exceeds the width.
+    #[test]
+    fn random_markdown_soup_never_panics_or_overflows() {
+        const TOKENS: &[&str] = &[
+            "*", "**", "_", "__", "`", "```", "```rs\n", "\n", "\n\n", "# ", "## ", "> ", "- ",
+            "1. ", "10. ", "\\", "[", "](", ")", "|", " ", "  ", "\t", "word", "你好", "😀", "é",
+            "\u{200d}", "\u{0301}", "~~", "---", "***", "<", ">", "&", "\0",
+        ];
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..400 {
+            let n = 1 + (next() % 40) as usize;
+            let mut src = String::new();
+            for _ in 0..n {
+                src.push_str(TOKENS[(next() % TOKENS.len() as u64) as usize]);
+            }
+            // tiny widths (below any real terminal) must only not panic
+            for w in [1usize, 2, 4] {
+                let _ = render(&src, w);
+            }
+            for w in [8usize, 9, 20, 80] {
+                for l in render(&src, w) {
+                    let cols: usize = l
+                        .spans
+                        .iter()
+                        .flat_map(|s| s.content.chars())
+                        .map(|c| c.width().unwrap_or(0))
+                        .sum();
+                    assert!(cols <= w, "line too wide ({cols} > {w}) for {src:?}");
                 }
             }
         }
