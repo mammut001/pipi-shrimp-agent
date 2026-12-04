@@ -471,6 +471,29 @@ impl Check<'_> {
     }
 }
 
+/// Optional programs some features shell out to: reported, never a failure.
+fn doctor_tools(c: &mut Check<'_>) {
+    let have = |prog: &str, arg: &str| std::process::Command::new(prog).arg(arg).output().is_ok();
+    if have("git", "--version") {
+        c.pass("git", "found (needed by `pipishrimp research`)");
+    } else {
+        c.warn(
+            "git",
+            "not found",
+            "install git to use `pipishrimp research`",
+        );
+    }
+    if have("pdftotext", "-v") {
+        c.pass("pdf reading", "pdftotext found");
+    } else {
+        c.warn(
+            "pdf reading",
+            "pdftotext not found (the pdf_read tool needs it)",
+            "brew install poppler (or apt install poppler-utils)",
+        );
+    }
+}
+
 fn doctor_plugins(c: &mut Check<'_>, paths: &pipishrimp_plugins::Paths) {
     use crate::plugin_cmds::{reserved_commands, CLI_VERSION};
     use pipishrimp_plugins::{inspect_all, LoadOptions, PluginRegistry, ProblemKind};
@@ -796,6 +819,7 @@ pub async fn doctor(
     };
     doctor_plugins(&mut c, &plugin_paths);
     doctor_signatures(&mut c, &plugin_paths, cfg.as_ref(), env);
+    doctor_tools(&mut c);
 
     let failed = c.failed;
     let _ = writeln!(
