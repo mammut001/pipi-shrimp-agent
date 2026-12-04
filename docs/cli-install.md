@@ -44,9 +44,11 @@ pipishrimp runs in **turbo mode by default**: every tool call (file writes,
 shell commands) is auto-approved and nothing prompts. Use it in a project
 folder you trust, or in a disposable sandbox or container.
 
-There is no sandbox: the old blocklists for system directories, the
+There is no sandbox around the agent: the old blocklists for system directories, the
 "dangerous command" refusals and the allowed-roots check are deleted from the
-engine, so commands and file paths run as written (the shell is yours). The
+engine, so commands and file paths run as written (the shell is yours). (The
+desktop app keeps path checks only for the commands its webview can call, such as
+the terminal folder and database export.) The
 one guard is that **destructive calls are confirmed every single time**, in
 every mode including turbo: `rm`/`rmdir`/`unlink`/`shred`, `find -delete`,
 `git clean`, `git reset --hard`, force pushes, `git branch -D`, discarding
