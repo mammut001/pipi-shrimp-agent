@@ -251,10 +251,6 @@ pub fn run() {
             commands::database_bridge::db_get_total_token_stats,
             // Reset token estimate
             commands::reset_token_estimate,
-            // Swarm snapshot persistence commands
-            commands::database_bridge::swarm_save_snapshot,
-            commands::database_bridge::swarm_load_snapshot,
-            commands::database_bridge::swarm_clear_snapshot,
             // Typst rendering commands
             commands::typst_render::render_typst_to_svg,
             commands::typst_render::render_typst_to_pdf,
@@ -269,7 +265,6 @@ pub fn run() {
             commands::get_next_output_dir,
             commands::canonicalize_artifact_path,
             commands::get_app_default_dir,
-            commands::get_app_autoresearch_dir,
             commands::get_app_memory_projects_dir,
             commands::delete_app_chat_dir,
             commands::list_pipi_shrimp_index,

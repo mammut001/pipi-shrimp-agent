@@ -275,22 +275,3 @@ pub fn get_total_token_stats(api_config_id: Option<&str>) -> SqliteResult<(i64, 
 
     Ok((0, 0, 0))
 }
-
-// =============================================================================
-// Swarm Snapshot Persistence (minimal SQLite support)
-// =============================================================================
-
-/**
- * Swarm snapshot stored as a single JSON blob.
- * This is the simplest possible approach — the entire swarm state
- * is serialized as JSON and stored in one row.
- *
- * Future: normalize into separate tables (runs, teams, agents, etc.)
- */
-#[allow(dead_code)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DbSwarmSnapshot {
-    pub id: i64,
-    pub snapshot_json: String,
-    pub saved_at: i64,
-}

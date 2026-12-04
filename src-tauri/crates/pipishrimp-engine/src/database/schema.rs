@@ -698,7 +698,6 @@ pub fn init_database() -> SqliteResult<()> {
     }
 
     // Initialize swarm snapshot table (always, regardless of version)
-    init_swarm_table(&conn)?;
 
     crate::engine_log!(
         "✅ Database initialized successfully (schema v{})",

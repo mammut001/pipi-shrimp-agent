@@ -2,7 +2,6 @@ mod backup;
 mod projects;
 mod schema;
 mod sessions;
-mod swarm;
 mod token_usage;
 
 #[cfg(test)]
@@ -14,7 +13,6 @@ pub use backup::{
 pub use projects::*;
 pub use schema::{get_database_diagnostics, init_database, init_database_with_error};
 pub use sessions::*;
-pub use swarm::*;
 pub use token_usage::*;
 
 #[cfg(test)]
