@@ -98,9 +98,15 @@ These are the parts that make an agent usable for real projects instead of only 
 ```bash
 git clone https://github.com/mammut001/pipi-shrimp-agent.git
 cd pipi-shrimp-agent
+tools/dev-install-cli.sh   # once, and after changing the CLI: builds, signs and links `pipishrimp`
 pnpm install
 pnpm run tauri:dev
 ```
+
+The desktop app uses the provider saved by the `pipishrimp` CLI (run `pipishrimp` once to set it up). A
+development build only talks to the installed, signed CLI (`tools/dev-install-cli.sh`, or `PIPISHRIMP_BIN`),
+never to an unsigned `target/debug` binary, so macOS asks for keychain access once instead of after every
+rebuild.
 
 ### Build
 
