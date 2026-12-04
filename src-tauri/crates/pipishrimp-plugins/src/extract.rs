@@ -468,6 +468,116 @@ mod tests {
         assert_eq!(mode("d"), 0o755);
     }
 
+    /// Archives with valid checksums but hostile contents (path tricks, every entry type, odd
+    /// modes, link targets): extraction either fails or yields only plain files and directories
+    /// inside the target, with no setuid/setgid/sticky bits, and nothing is written next to it.
+    #[cfg(unix)]
+    #[test]
+    fn hostile_entries_never_escape_or_leave_links() {
+        use std::os::unix::fs::PermissionsExt;
+        const NAMES: &[&str] = &[
+            "plugin.toml",
+            "a.txt",
+            "dir/",
+            "dir/b.txt",
+            "../evil.txt",
+            "../../evil.txt",
+            "/abs/evil.txt",
+            "a/../../evil.txt",
+            "a/./b/../c.txt",
+            "C:\\win\\evil.txt",
+            "..\\evil.txt",
+            "a\\b.txt",
+            "dir//x.txt",
+            ".",
+            "./",
+            "..",
+            "",
+            "A.TXT",
+            "a.txt ",
+            "a.txt.",
+            "é.txt",
+            "中文/文件.txt",
+            "name-with-\u{202e}-bidi.txt",
+            "very/deep/path/that/keeps/going/and/going/file.txt",
+            ".git/config",
+            "~/evil",
+            "a\0b.txt",
+        ];
+        const LINKS: &[&str] = &["", "../evil", "/etc/passwd", "a.txt", "dir", "../../x"];
+        let mut seed: u64 = 0xabad_1dea_5eed_cafe;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut accepted = 0;
+        for round in 0..1500 {
+            let mut raw = Raw::new();
+            for _ in 0..(1 + next() % 6) {
+                let name = NAMES[(next() % NAMES.len() as u64) as usize];
+                // plain file/dir most of the time, otherwise any type flag
+                let kind = match next() % 10 {
+                    0 => b'1',
+                    1 => b'2',
+                    2 => b'3',
+                    3 => b'4',
+                    4 => b'6',
+                    5 => [b'x', b'g', b'L', b'K', b'S', b'7', 0, 255][(next() % 8) as usize],
+                    6 => b'5',
+                    _ => b'0',
+                };
+                let mode = [0o644, 0o755, 0o4755, 0o2755, 0o1777, 0o7777, 0o000, 0o777]
+                    [(next() % 8) as usize];
+                let data: &[u8] = if next() % 3 == 0 { b"" } else { b"payload" };
+                let link = LINKS[(next() % LINKS.len() as u64) as usize];
+                raw = raw.entry(name, kind, mode, data, link);
+            }
+            if next() % 2 == 0 {
+                raw = raw.file("plugin.toml", TOML.as_bytes());
+            }
+            let archive = raw.finish();
+            let t = tempfile::tempdir().unwrap();
+            let out = t.path().join("out");
+            let r = extract_tar_gz(&archive, &out);
+            // nothing next to `out`
+            let siblings: Vec<_> = fs::read_dir(t.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(siblings, ["out"], "round {round}: {siblings:?}");
+            if r.is_ok() {
+                accepted += 1;
+            }
+            // whatever was written (even by a failed extraction the caller will delete) is inert
+            let mut stack = vec![out.clone()];
+            while let Some(d) = stack.pop() {
+                for e in fs::read_dir(&d).unwrap() {
+                    let p = e.unwrap().path();
+                    let md = fs::symlink_metadata(&p).unwrap();
+                    assert!(p.starts_with(&out), "round {round}: {}", p.display());
+                    assert!(
+                        !md.file_type().is_symlink(),
+                        "round {round}: link {}",
+                        p.display()
+                    );
+                    if md.is_dir() {
+                        stack.push(p);
+                    } else {
+                        assert!(md.is_file(), "round {round}: special file {}", p.display());
+                        let mode = md.permissions().mode();
+                        assert_eq!(mode & 0o7000, 0, "round {round}: special bits {mode:o}");
+                    }
+                }
+            }
+        }
+        assert!(
+            accepted > 0,
+            "no hostile-ish archive was accepted: the fuzz is too destructive"
+        );
+    }
+
     #[test]
     fn refuses_existing_destination() {
         let t = tempfile::tempdir().unwrap();
