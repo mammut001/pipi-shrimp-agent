@@ -40,11 +40,6 @@ pub struct StartupHealthState {
     pub database_error: Option<String>,
 }
 
-#[tauri::command]
-fn get_startup_health(state: tauri::State<'_, StartupHealthState>) -> StartupHealthState {
-    (*state).clone()
-}
-
 /**
  * Main entry point for the Tauri application
  */
@@ -119,12 +114,6 @@ pub fn run() {
             println!("🔧 Tool registry initialized with {} tools", tool_registry.len());
             app.manage(commands::tools::ToolRegistryState(Arc::new(Mutex::new(tool_registry))));
 
-            // Initialize Agent State
-            app.manage(commands::agent::AgentState {
-                agents: Arc::new(Mutex::new(std::collections::HashMap::new())),
-            });
-            println!("🤖 Agent state initialized");
-
             // Initialize MCP State
             let mcp_data_dir = dirs::data_local_dir()
                 .unwrap_or_else(|| std::path::PathBuf::from("."))
@@ -142,7 +131,6 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             // Chat commands
-            commands::start_session,
             commands::send_message,
             commands::get_session,
             commands::execute_tool,
@@ -150,7 +138,6 @@ pub fn run() {
             commands::execute_bash,
             commands::execute_python,
             commands::execute_python_session,
-            commands::close_python_session,
             commands::execute_node,
             // File operation commands
             commands::read_file,
@@ -278,8 +265,6 @@ pub fn run() {
             commands::browser_navigate,
             commands::browser_reload,
             // Embedded webview commands (fallback/legacy)
-            commands::set_embedded_mode,
-            commands::get_embedded_mode,
             commands::capture_screenshot,
             commands::get_browser_dimensions,
             // Embedded surface commands (primary for real-browser-in-app experience)
@@ -293,9 +278,7 @@ pub fn run() {
             commands::reload_embedded_surface,
             commands::close_embedded_surface,
             // HTTP proxy command (bypass page CSP for LLM API calls)
-            commands::browser::proxy_http_request,
             // DevTools command (debug only)
-            commands::browser::open_devtools,
             // Telegram commands
             commands::telegram_connect,
             commands::telegram_disconnect,
@@ -316,8 +299,6 @@ pub fn run() {
             commands::telegram_delete_webhook,
             commands::telegram_get_webhook_info,
             // Compact commands (Layer 1: Microcompact)
-            commands::estimate_tokens,
-            commands::estimate_messages_tokens,
             commands::microcompact_clear_old_tool_results,
             commands::microcompact_by_count,
             commands::get_session_token_stats,
@@ -340,7 +321,6 @@ pub fn run() {
             commands::reset_test_barriers,
             commands::get_available_tools,
             // Multi-agent commands
-            commands::run_agent,
             // Skill execution commands
             commands::execute_skill,
             // Search commands
@@ -379,8 +359,6 @@ pub fn run() {
             commands::core::core_respond,
             commands::core::core_stop,
             commands::core::cli_provider_config,
-            // Startup health
-            get_startup_health,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

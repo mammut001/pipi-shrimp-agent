@@ -10,7 +10,6 @@
  * - search: High-performance text searching (ripgrep)
  * - workspace: Work directory management
  */
-pub mod agent; // Multi-agent: subagent/coordinator/swarm
 pub mod browser; // NEW - Browser window commands for PageAgent
 pub mod chat;
 pub mod claude_sdk; // Claude-compatible provider bridge commands
@@ -38,7 +37,6 @@ pub mod typst_render; // Typst rendering bridge commands
 pub mod web;
 pub mod workspace;
 
-pub use agent::*;
 pub use browser::*; // NEW
 pub use chat::*;
 pub use code::*;
