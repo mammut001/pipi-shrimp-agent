@@ -575,6 +575,47 @@ impl SessionRuntime {
         Ok(out)
     }
 
+    /// Rename a session (the title is trimmed and must not be empty).
+    pub async fn rename_session(&self, id: &str, title: &str) -> Result<(), RuntimeError> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(RuntimeError::InvalidOptions(
+                "title must not be empty".into(),
+            ));
+        }
+        let state = self.ensure_state(id).await?;
+        self.inner.deps.store.rename_session(id, title).await?;
+        state.meta.lock().unwrap().title = Some(title.to_string());
+        Ok(())
+    }
+
+    /// Delete a session, its messages and its orchestrator worker sessions for good.
+    /// `SessionBusy` while a turn of the session (or one of its workers) is running.
+    pub async fn delete_session(&self, id: &str) -> Result<(), RuntimeError> {
+        let state = self.ensure_state(id).await?;
+        if state.active.lock().unwrap().is_some() {
+            return Err(RuntimeError::SessionBusy(id.to_string()));
+        }
+        let store = &self.inner.deps.store;
+        let workers: Vec<String> = store
+            .list_sessions()
+            .await?
+            .into_iter()
+            .filter(|s| s.parent_session_id.as_deref() == Some(id))
+            .map(|s| s.id)
+            .collect();
+        if let Some(busy) = workers.iter().find(|w| self.is_busy(w)) {
+            return Err(RuntimeError::SessionBusy(busy.clone()));
+        }
+        for w in &workers {
+            store.delete_session(w).await?;
+            self.inner.sessions.lock().unwrap().remove(w);
+        }
+        store.delete_session(id).await?;
+        self.inner.sessions.lock().unwrap().remove(id);
+        Ok(())
+    }
+
     pub async fn list_sessions(&self) -> Result<Vec<SessionMeta>, RuntimeError> {
         Ok(self.inner.deps.store.list_sessions().await?)
     }

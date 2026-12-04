@@ -129,6 +129,22 @@ a turn is running. Emits a `compaction` event and a `status_update`.
 When there is nothing old enough to summarise: `{"compacted":false,...,"reason":"..."}`. A failed
 summary call is a JSON-RPC internal error (no fallback for the manual command).
 
+### session.rename
+Params `{sessionId, title}` (the title is trimmed; empty is `-32602`). Result `{}`.
+```json
+{"id":6,"method":"session.rename","params":{"sessionId":"s1","title":"auth refactor"}}
+{"id":6,"result":{}}
+```
+
+### session.delete
+Params `{sessionId}`. Removes the session, its stored messages and its orchestrator worker sessions for
+good. Result `{"deleted":true}`; `-32001` while a turn of the session or one of its workers is running;
+`-32602` for an unknown session. The client is expected to confirm with the user first.
+```json
+{"id":6,"method":"session.delete","params":{"sessionId":"s1"}}
+{"id":6,"result":{"deleted":true}}
+```
+
 ### permission.respond
 ```json
 {"id":7,"method":"permission.respond","params":{"requestId":"p1","decision":"allow_session"}}
@@ -522,7 +538,7 @@ tool names).
 | `turn.send` | own sessions; see "Turn restrictions" |
 | `turn.cancel`, `session.compact`, `events.replay`, `agent.list` | own sessions only |
 | `agent.cancel` | agents of own sessions only |
-| `permission.respond` | **never** (`SCOPE_DENIED`) |
+| `permission.respond`, `session.rename`, `session.delete` | **never** (`SCOPE_DENIED`) |
 | `config.get`, `config.set` | **never** (no provider / keychain / orchestrator config access) |
 | `run.start` | **never** |
 | `events.lagged`, `event`, `capability.*`, `tool.gate` (core -> client names) | `SCOPE_DENIED` if sent as a request |

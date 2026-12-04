@@ -101,6 +101,22 @@ const BUILTIN_DEFS: &[Def] = &[
         arg: ArgDef::Sessions,
     },
     Def {
+        name: "rename",
+        aliases: &[],
+        hint: Some("<title>"),
+        required: true,
+        desc: "rename the current session",
+        arg: ArgDef::Free,
+    },
+    Def {
+        name: "delete",
+        aliases: &[],
+        hint: Some("<id>"),
+        required: true,
+        desc: "delete a saved session for good (asks to repeat)",
+        arg: ArgDef::Sessions,
+    },
+    Def {
         name: "new",
         aliases: &[],
         hint: None,
@@ -583,6 +599,8 @@ mod tests {
         for w in [
             "sessions",
             "resume",
+            "rename",
+            "delete",
             "new",
             "provider",
             "retry",
@@ -631,12 +649,12 @@ mod tests {
                 .map(|m| cat.entries()[m.index].name.clone())
                 .collect()
         };
-        // "re": prefix resume, retry, research; fuzzy: provider (p-r-o-v-i-d-e-r has r,e).
+        // "re": prefix rename, research, resume, retry; fuzzy: provider (p-r-o-v-i-d-e-r has r,e).
         let n = names("re");
-        let mut head: Vec<&str> = n[..3].iter().map(String::as_str).collect();
+        let mut head: Vec<&str> = n[..4].iter().map(String::as_str).collect();
         head.sort();
-        assert_eq!(head, ["research", "resume", "retry"]);
-        assert!(n[3..].contains(&"provider".to_string()));
+        assert_eq!(head, ["rename", "research", "resume", "retry"]);
+        assert!(n[4..].contains(&"provider".to_string()));
         // Stable catalog order inside the prefix group.
         assert!(names("s").starts_with(&["sessions".to_string()]));
         // Subsequence: "ort" matches orchestrate (o-r-...-t).

@@ -181,6 +181,23 @@ impl MemoryStore {
 
 #[async_trait]
 impl SessionStore for MemoryStore {
+    async fn rename_session(&self, id: &str, title: &str) -> anyhow::Result<()> {
+        let mut sessions = self.sessions.lock().unwrap();
+        match sessions.iter_mut().find(|s| s.id == id) {
+            Some(s) => {
+                s.title = Some(title.to_string());
+                Ok(())
+            }
+            None => anyhow::bail!("no such session: {id}"),
+        }
+    }
+    async fn delete_session(&self, id: &str) -> anyhow::Result<bool> {
+        let mut sessions = self.sessions.lock().unwrap();
+        let before = sessions.len();
+        sessions.retain(|s| s.id != id);
+        self.messages.lock().unwrap().remove(id);
+        Ok(sessions.len() != before)
+    }
     async fn create_session(&self, meta: SessionMeta) -> anyhow::Result<()> {
         self.messages
             .lock()

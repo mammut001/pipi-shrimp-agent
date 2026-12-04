@@ -253,6 +253,8 @@ async fn method_matrix_every_protocol_method() {
         "config.get",
         "config.set",
         "run.start",
+        "session.rename",
+        "session.delete",
         "events.lagged",
         "event",
         "capability.invoke",

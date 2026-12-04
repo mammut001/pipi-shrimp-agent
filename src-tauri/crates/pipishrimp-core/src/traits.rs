@@ -228,6 +228,14 @@ pub trait SessionStore: Send + Sync {
     async fn list_sessions(&self) -> anyhow::Result<Vec<SessionMeta>>;
     async fn append_messages(&self, id: &str, messages: &[ChatMessage]) -> anyhow::Result<()>;
     async fn load_messages(&self, id: &str) -> anyhow::Result<Vec<ChatMessage>>;
+    /// Change a session's title. Stores that cannot rename say so.
+    async fn rename_session(&self, _id: &str, _title: &str) -> anyhow::Result<()> {
+        anyhow::bail!("this store cannot rename sessions")
+    }
+    /// Delete a session and its messages for good. `Ok(false)` when it did not exist.
+    async fn delete_session(&self, _id: &str) -> anyhow::Result<bool> {
+        anyhow::bail!("this store cannot delete sessions")
+    }
 }
 
 // ---------------------------------------------------------------- permission

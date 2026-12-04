@@ -817,6 +817,41 @@ async fn handle_action(
                         Ok(r) => apply_resume(chat, r),
                         Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
                     },
+                    Command::Rename(title) => match chat.session_id.clone() {
+                        None => chat.notice("no active session"),
+                        Some(sid) => match c.session_rename(&sid, &title).await {
+                            Ok(()) => chat.notice(format!("session renamed to \"{title}\"")),
+                            Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
+                        },
+                    },
+                    Command::Delete(id) => {
+                        if chat.session_id.as_deref() == Some(id.as_str()) {
+                            chat.notice("this is the current session: /new first, then delete it");
+                        } else if chat.pending_delete.as_deref() != Some(id.as_str()) {
+                            let label = match c.session_list().await {
+                                Ok(l) => l
+                                    .into_iter()
+                                    .find(|s| s.session_id == id)
+                                    .map(|s| s.title.unwrap_or_default()),
+                                Err(_) => None,
+                            };
+                            match label {
+                                None => chat.notice(format!("no session {id}")),
+                                Some(t) => {
+                                    chat.pending_delete = Some(id.clone());
+                                    chat.notice(format!(
+                                        "/delete {id} removes \"{t}\" and its messages for good. Run the same command again to confirm."
+                                    ));
+                                }
+                            }
+                        } else {
+                            chat.pending_delete = None;
+                            match c.session_delete(&id).await {
+                                Ok(()) => chat.notice(format!("deleted {id}")),
+                                Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
+                            }
+                        }
+                    }
                     Command::New => {
                         let params = SessionCreateParams { model: chat.model.clone(), ..Default::default() };
                         match c.session_create(params).await {

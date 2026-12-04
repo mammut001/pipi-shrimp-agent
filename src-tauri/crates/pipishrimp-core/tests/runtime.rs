@@ -988,3 +988,72 @@ async fn non_destructive_calls_still_run_without_asking_in_allow_all() {
     assert!(!kinds(&ev).contains(&"permission_request"));
     assert_eq!(r.tools.executed().len(), 1);
 }
+
+#[tokio::test]
+async fn rename_and_delete_a_session() {
+    let r = rig(vec![MockStep::text("hello")], echo_tools()).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "hi", TurnOptions::default())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    wait_idle(&r.rt, &r.session).await;
+
+    // rename: trimmed, visible in the list and in resume, empty rejected
+    r.rt.rename_session(&r.session, "  New name  ")
+        .await
+        .unwrap();
+    let listed = r.rt.list_sessions().await.unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .find(|s| s.id == r.session)
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("New name")
+    );
+    let (meta, _, _) = r.rt.resume_session(&r.session).await.unwrap();
+    assert_eq!(meta.title.as_deref(), Some("New name"));
+    assert!(matches!(
+        r.rt.rename_session(&r.session, "   ").await,
+        Err(RuntimeError::InvalidOptions(_))
+    ));
+    assert!(matches!(
+        r.rt.rename_session("nope", "x").await,
+        Err(RuntimeError::SessionNotFound(_))
+    ));
+
+    // delete: gone for good, and resuming it is an error
+    r.rt.delete_session(&r.session).await.unwrap();
+    assert!(r
+        .rt
+        .list_sessions()
+        .await
+        .unwrap()
+        .iter()
+        .all(|s| s.id != r.session));
+    assert!(r.rt.resume_session(&r.session).await.is_err());
+    assert!(matches!(
+        r.rt.delete_session(&r.session).await,
+        Err(RuntimeError::SessionNotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_running_session_cannot_be_deleted() {
+    let tools = MockTools::new().hanging("slow", false, RiskLevel::Low);
+    let r = rig(vec![MockStep::tool("c1", "slow", "{}")], tools).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "go", TurnOptions::default())
+        .await
+        .unwrap();
+    wait_for(&mut rx, &r.session, |e| matches!(e, Event::ToolCall { .. })).await;
+    assert!(matches!(
+        r.rt.delete_session(&r.session).await,
+        Err(RuntimeError::SessionBusy(_))
+    ));
+    r.rt.cancel_turn(&r.session, None);
+    wait_idle(&r.rt, &r.session).await;
+    r.rt.delete_session(&r.session).await.unwrap();
+}

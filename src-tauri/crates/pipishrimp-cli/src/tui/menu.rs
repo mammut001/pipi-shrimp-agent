@@ -629,9 +629,9 @@ mod tests {
     fn typing_filters_live_and_hides_without_match() {
         let mut s = st();
         type_str(&mut s, "/re");
-        let mut head: Vec<String> = names(&s)[..3].to_vec();
+        let mut head: Vec<String> = names(&s)[..4].to_vec();
         head.sort();
-        assert_eq!(head, ["/research", "/resume", "/retry"]);
+        assert_eq!(head, ["/rename", "/research", "/resume", "/retry"]);
         type_str(&mut s, "s");
         assert!(
             ["/resume", "/research"].contains(&names(&s)[0].as_str()),

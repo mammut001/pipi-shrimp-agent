@@ -103,6 +103,11 @@ pub mod method {
     /// context (the stored history is untouched). `SESSION_BUSY` while a turn runs. Emits a
     /// `compaction` event when something was compacted; `compacted: false` + `reason` otherwise.
     pub const SESSION_COMPACT: &str = "session.compact";
+    /// `{sessionId, title}` -> `{}`. Renames the session (empty titles are `INVALID_PARAMS`).
+    pub const SESSION_RENAME: &str = "session.rename";
+    /// `{sessionId}` -> `{deleted: true}`. Removes the session and its stored messages for good.
+    /// `SESSION_BUSY` while a turn runs; `INVALID_PARAMS` for an unknown session.
+    pub const SESSION_DELETE: &str = "session.delete";
     /// `{sessionId, turnId?}` -> `{cancelled: bool}`.
     pub const TURN_CANCEL: &str = "turn.cancel";
     /// `{requestId, decision: "allow_once"|"allow_session"|"deny"}` -> `{}`.
@@ -153,6 +158,8 @@ pub mod method_all {
         SESSION_LIST,
         TURN_SEND,
         SESSION_COMPACT,
+        SESSION_RENAME,
+        SESSION_DELETE,
         TURN_CANCEL,
         PERMISSION_RESPOND,
         CONFIG_GET,
@@ -867,6 +874,20 @@ pub struct SessionResumeResult {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionListResult {
     pub sessions: Vec<SessionSummary>,
+}
+
+/// Params of `session.rename`: `{sessionId, title}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRenameParams {
+    pub session_id: String,
+    pub title: String,
+}
+
+/// Result of `session.delete`: `{deleted: true}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionDeleteResult {
+    pub deleted: bool,
 }
 
 /// Params of `session.compact`: `{sessionId, instructions?}`.

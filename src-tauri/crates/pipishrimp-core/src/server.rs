@@ -18,9 +18,9 @@ use pipishrimp_protocol::{
     EventsReplayParams, EventsReplayResult, InitializeParams, InitializeResult, Notification,
     OrchestratorConfig, PermissionRespondParams, PluginInitializeParams, ProviderConfig, Request,
     RequestId, RunStartParams, SessionCompactParams, SessionCompactResult, SessionCreateParams,
-    SessionCreateResult, SessionListParams, SessionListResult, SessionRef, SessionResumeResult,
-    SessionSummary, TurnCancelParams, TurnCancelResult, TurnSendParams, TurnSendResult,
-    CONFIG_KEY_ORCHESTRATOR, CONFIG_KEY_PROVIDER, PROTOCOL_VERSION,
+    SessionCreateResult, SessionDeleteResult, SessionListParams, SessionListResult, SessionRef,
+    SessionRenameParams, SessionResumeResult, SessionSummary, TurnCancelParams, TurnCancelResult,
+    TurnSendParams, TurnSendResult, CONFIG_KEY_ORCHESTRATOR, CONFIG_KEY_PROVIDER, PROTOCOL_VERSION,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -765,6 +765,16 @@ async fn dispatch(
                 summarized_messages: o.summarized_messages as u64,
                 reason: o.reason,
             })
+        }
+        method::SESSION_RENAME => {
+            let r: SessionRenameParams = params(p)?;
+            runtime.rename_session(&r.session_id, &r.title).await?;
+            Ok(serde_json::json!({}))
+        }
+        method::SESSION_DELETE => {
+            let r: SessionRef = params(p)?;
+            runtime.delete_session(&r.session_id).await?;
+            to_json(SessionDeleteResult { deleted: true })
         }
         method::TURN_CANCEL => {
             let c: TurnCancelParams = params(p)?;

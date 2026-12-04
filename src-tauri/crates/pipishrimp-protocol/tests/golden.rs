@@ -337,6 +337,17 @@ fn sessions() {
                "recent":[{"role":"user","text":"hi"},{"role":"assistant","text":"hello"}]}),
     );
     pin(
+        SessionRenameParams {
+            session_id: "s1".into(),
+            title: "new title".into(),
+        },
+        json!({"sessionId":"s1","title":"new title"}),
+    );
+    pin(
+        SessionDeleteResult { deleted: true },
+        json!({"deleted":true}),
+    );
+    pin(
         SessionListResult {
             sessions: vec![summary()],
         },
@@ -833,6 +844,8 @@ fn agent_summary_roundtrip() {
 #[test]
 fn session_compact_messages() {
     assert_eq!(method::SESSION_COMPACT, "session.compact");
+    assert_eq!(method::SESSION_RENAME, "session.rename");
+    assert_eq!(method::SESSION_DELETE, "session.delete");
     pin(
         SessionCompactParams {
             session_id: "s1".into(),

@@ -271,6 +271,23 @@ impl Client {
             .map(|_| ())
     }
 
+    /// `session.rename`.
+    pub async fn session_rename(&self, session_id: &str, title: &str) -> Result<(), ClientError> {
+        self.call(
+            method::SESSION_RENAME,
+            json!({"sessionId": session_id, "title": title}),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// `session.delete` (removes the session and its messages for good).
+    pub async fn session_delete(&self, session_id: &str) -> Result<(), ClientError> {
+        self.call(method::SESSION_DELETE, json!({"sessionId": session_id}))
+            .await
+            .map(|_| ())
+    }
+
     /// `session.compact`: summarise the older part of the session's context.
     pub async fn session_compact(
         &self,

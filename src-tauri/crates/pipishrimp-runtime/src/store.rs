@@ -272,6 +272,33 @@ impl SessionStore for SqliteSessionStore {
         .await
     }
 
+    async fn rename_session(&self, id: &str, title: &str) -> Result<()> {
+        let (id, title) = (id.to_string(), title.to_string());
+        blocking(move || {
+            let mut s = database::get_all_sessions()
+                .map_err(|e| anyhow!("get_all_sessions: {e}"))?
+                .into_iter()
+                .find(|s| s.id == id)
+                .ok_or_else(|| anyhow!("no such session: {id}"))?;
+            s.title = title;
+            database::save_session(&s).map_err(|e| anyhow!("save_session: {e}"))
+        })
+        .await
+    }
+
+    async fn delete_session(&self, id: &str) -> Result<bool> {
+        let id = id.to_string();
+        blocking(move || {
+            let existed = database::get_all_sessions()
+                .map_err(|e| anyhow!("get_all_sessions: {e}"))?
+                .iter()
+                .any(|s| s.id == id);
+            database::delete_session(&id).map_err(|e| anyhow!("delete_session: {e}"))?;
+            Ok(existed)
+        })
+        .await
+    }
+
     async fn load_messages(&self, id: &str) -> Result<Vec<ChatMessage>> {
         let id = id.to_string();
         blocking(move || {
@@ -362,6 +389,36 @@ mod tests {
             .unwrap()
             .iter()
             .any(|m| m.id == "rt-1"));
+    }
+
+    #[tokio::test]
+    async fn rename_and_delete_sessions() {
+        let s = store();
+        s.create_session(meta("rt-del")).await.unwrap();
+        s.append_messages("rt-del", &[ChatMessage::user("hello")])
+            .await
+            .unwrap();
+        s.rename_session("rt-del", "Renamed").await.unwrap();
+        assert_eq!(
+            s.get_session("rt-del")
+                .await
+                .unwrap()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Renamed")
+        );
+        assert!(s.rename_session("rt-missing", "x").await.is_err());
+        // history survives a rename
+        assert_eq!(s.load_messages("rt-del").await.unwrap().len(), 1);
+
+        assert!(s.delete_session("rt-del").await.unwrap());
+        assert!(s.get_session("rt-del").await.unwrap().is_none());
+        assert!(s.load_messages("rt-del").await.unwrap().is_empty());
+        assert!(
+            !s.delete_session("rt-del").await.unwrap(),
+            "second delete: nothing to do"
+        );
     }
 
     #[tokio::test]

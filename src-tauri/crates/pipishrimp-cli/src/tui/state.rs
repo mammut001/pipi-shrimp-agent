@@ -52,6 +52,10 @@ pub enum Command {
     Sessions,
     SessionsAll,
     Resume(String),
+    /// `/rename <title>` renames the current session.
+    Rename(String),
+    /// `/delete <id>` deletes a saved session (asks to repeat the command to confirm).
+    Delete(String),
     New,
     Provider,
     /// `/retry` re-reads the saved provider/key and connects (e.g. after approving the keychain dialog).
@@ -100,6 +104,8 @@ pub struct ChatState {
     pub input: InputBuffer,
     pub history: History,
     pub pending: Option<PendingPermission>,
+    /// Session id of a `/delete` waiting for its confirming repeat.
+    pub pending_delete: Option<String>,
     pub busy: bool,
     pub cancel_requested: bool,
     pub completion: Option<CompletionState>,
@@ -167,6 +173,14 @@ pub fn parse_command(text: &str) -> Option<Command> {
         ("sessions", Some("all")) => Command::SessionsAll,
         ("sessions", _) => Command::Sessions,
         ("resume", Some(id)) => Command::Resume(id.to_string()),
+        ("rename", Some(_)) => Command::Rename(
+            rest.trim_start()
+                .strip_prefix(word)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+        ),
+        ("delete", Some(id)) => Command::Delete(id.to_string()),
         ("new", _) => Command::New,
         ("provider", _) => Command::Provider,
         ("retry", _) => Command::Retry,
@@ -878,6 +892,19 @@ mod tests {
     fn commands() {
         assert_eq!(parse_command("/sessions"), Some(Command::Sessions));
         assert_eq!(parse_command("/sessions all"), Some(Command::SessionsAll));
+        assert_eq!(
+            parse_command("/rename  auth   refactor "),
+            Some(Command::Rename("auth   refactor".into()))
+        );
+        assert_eq!(
+            parse_command("/delete abc-123"),
+            Some(Command::Delete("abc-123".into()))
+        );
+        // without their argument they are unknown (the menu fills the argument in first)
+        assert!(matches!(
+            parse_command("/rename"),
+            Some(Command::Unknown(_))
+        ));
         assert_eq!(
             parse_command("/resume abc"),
             Some(Command::Resume("abc".into()))
