@@ -391,8 +391,18 @@ pub async fn run_headless<O: Write, E: Write>(
                 tool,
                 ..
             } => {
-                let d = auto_decision(opts.permission_mode, risk);
-                if d == PermissionDecision::Deny {
+                let destructive = pipishrimp_core::destructive::reason(&tool);
+                let d = if destructive.is_some() {
+                    PermissionDecision::Deny
+                } else {
+                    auto_decision(opts.permission_mode, risk)
+                };
+                if let Some(why) = &destructive {
+                    rep.note(&format!(
+                        "  ! refused {}: {why}; destructive calls need an interactive confirmation (use the TUI)",
+                        tool.name
+                    ));
+                } else if d == PermissionDecision::Deny {
                     rep.note(&format!(
                         "  ! denied {} (permission mode {:?})",
                         tool.name, opts.permission_mode

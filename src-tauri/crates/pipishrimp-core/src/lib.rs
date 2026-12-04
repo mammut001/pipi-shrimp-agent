@@ -11,6 +11,7 @@ pub mod capability;
 pub mod compaction;
 pub mod completion;
 pub mod config;
+pub mod destructive;
 pub mod mock;
 pub mod orchestrator;
 pub mod pathrewrite;

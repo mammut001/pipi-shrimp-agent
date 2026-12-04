@@ -1582,22 +1582,40 @@ impl TurnCtx {
                 call.name
             ));
         }
-        if self.state.grants.lock().unwrap().contains(&call.name) {
-            return Ok(());
+        // Destructive calls (deletions, force pushes, ...) are confirmed every
+        // single time: no session grant, no read-only shortcut, and `allow-all`
+        // does not skip it. With nobody to answer, the gate denies.
+        let destructive = crate::destructive::reason(call);
+        if destructive.is_none() {
+            if self.state.grants.lock().unwrap().contains(&call.name) {
+                return Ok(());
+            }
+            if read_only && risk == RiskLevel::Low {
+                return Ok(());
+            }
         }
-        if read_only && risk == RiskLevel::Low {
-            return Ok(());
-        }
+        let risk = if destructive.is_some() {
+            RiskLevel::High
+        } else {
+            risk
+        };
         let request_id = uuid::Uuid::new_v4().to_string();
         let emitter = self.emitter.clone();
         let announced_call = call.clone();
         let rid = request_id.clone();
+        let warn = destructive.clone();
         let announce: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(why) = &warn {
+                emitter.emit(Event::StatusUpdate {
+                    message: format!("⚠ destructive: {why} — confirmation required every time"),
+                });
+            }
             emitter.emit(Event::PermissionRequest {
                 request_id: rid.clone(),
                 tool: announced_call.clone(),
                 risk,
-                suggested_scope: Some(announced_call.name.clone()),
+                // No "allow for the session" scope for destructive calls.
+                suggested_scope: warn.is_none().then(|| announced_call.name.clone()),
             });
         });
         let query = PermissionQuery {
@@ -1607,13 +1625,17 @@ impl TurnCtx {
             read_only,
             risk,
             mode,
+            destructive: destructive.clone(),
             announce,
         };
         let gate = self.deps().permissions.clone();
         match gate.decide(&query, &self.cancel).await {
             PermissionDecision::AllowOnce => Ok(()),
             PermissionDecision::AllowSession => {
-                self.state.grants.lock().unwrap().insert(call.name.clone());
+                // A session grant never covers destructive calls.
+                if destructive.is_none() {
+                    self.state.grants.lock().unwrap().insert(call.name.clone());
+                }
                 Ok(())
             }
             PermissionDecision::Deny => Err(format!(

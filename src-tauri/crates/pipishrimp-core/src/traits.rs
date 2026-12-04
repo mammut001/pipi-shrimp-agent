@@ -240,6 +240,9 @@ pub struct PermissionQuery {
     pub read_only: bool,
     pub risk: RiskLevel,
     pub mode: PermissionMode,
+    /// Set when the call deletes or irreversibly rewrites data: gates must
+    /// ask (never auto-allow, whatever `mode` says).
+    pub destructive: Option<String>,
     /// Call once the gate is genuinely waiting for a client answer: the runtime
     /// uses it to emit the `permission_request` event (so a response can never
     /// arrive before the gate is ready, and headless gates never emit it).

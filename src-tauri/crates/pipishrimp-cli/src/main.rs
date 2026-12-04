@@ -272,6 +272,15 @@ enum Command {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // No path/command sandbox in the CLI core: destructive operations are
+    // guarded by an explicit per-call confirmation instead (see
+    // pipishrimp_core::destructive). `PIPISHRIMP_SANDBOX=1` restores the
+    // engine's old blocklists.
+    pipishrimp_engine::path_security::set_sandbox_enabled(
+        std::env::var("PIPISHRIMP_SANDBOX")
+            .map(|v| v == "1")
+            .unwrap_or(false),
+    );
     // Engine startup chatter (database paths, migrations) would corrupt the TUI
     // and pollute `run` output. Set this before the runtime spawns any threads.
     let verbose = std::env::var("PIPISHRIMP_VERBOSE")

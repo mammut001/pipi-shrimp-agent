@@ -35,6 +35,9 @@ pub struct PolicyGate;
 #[async_trait]
 impl PermissionGate for PolicyGate {
     async fn decide(&self, q: &PermissionQuery, _cancel: &CancellationToken) -> PermissionDecision {
+        if q.destructive.is_some() {
+            return PermissionDecision::Deny; // nobody can confirm
+        }
         static_policy(q.mode, q.read_only).unwrap_or(PermissionDecision::Deny)
     }
 }
@@ -56,8 +59,13 @@ impl InteractiveGate {
 #[async_trait]
 impl PermissionGate for InteractiveGate {
     async fn decide(&self, q: &PermissionQuery, cancel: &CancellationToken) -> PermissionDecision {
-        if let Some(d) = static_policy(q.mode, q.read_only) {
-            return d;
+        if q.destructive.is_none() {
+            if let Some(d) = static_policy(q.mode, q.read_only) {
+                return d;
+            }
+        } else if q.mode == PermissionMode::AllowReadOnly || q.mode == PermissionMode::Deny {
+            // Policy modes that refuse writes also refuse destructive calls.
+            return PermissionDecision::Deny;
         }
         let (tx, rx) = oneshot::channel();
         self.pending

@@ -10,6 +10,23 @@
  * 3. Sensitive file blocking (/etc/shadow, /etc/passwd, etc.)
  */
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Process-wide switch for the *path/command sandbox* (system-directory
+/// blocklists, HOME/tmp roots, dangerous-command refusal). On by default so
+/// the legacy in-process desktop engine keeps its audited behaviour. The
+/// `pipishrimp` CLI turns it off: there the guard is an explicit, per-call
+/// user confirmation of destructive operations instead of a hard refusal.
+/// Bound work-directory confinement (`work_dir`) is NOT part of this switch.
+static SANDBOX_ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_sandbox_enabled(enabled: bool) {
+    SANDBOX_ENABLED.store(enabled, Ordering::SeqCst);
+}
+
+pub fn sandbox_enabled() -> bool {
+    SANDBOX_ENABLED.load(Ordering::SeqCst)
+}
 
 /// System directories that are blocked from access.
 ///
@@ -463,6 +480,10 @@ pub fn validate_path(path: &str, work_dir: Option<&str>) -> Result<(), PathSecur
         }
     }
 
+    if !sandbox_enabled() {
+        return Ok(());
+    }
+
     // AUDIT-FIX [fix-1#3] — Windows paths are now also blocked.
     if is_within_or_matches_blocked_prefix(&canonical_str) {
         return Err(PathSecurityError {
@@ -594,6 +615,9 @@ static DANGEROUS_RULES: Lazy<Vec<CompiledRule>> = Lazy::new(|| {
 /// Validate a command string for dangerous patterns (defense-in-depth)
 /// This is a backup to the TypeScript-side dangerousPatterns check
 pub fn validate_command(command: &str) -> Result<(), PathSecurityError> {
+    if !sandbox_enabled() {
+        return Ok(());
+    }
     for rule in DANGEROUS_RULES.iter() {
         if rule.re.is_match(command) {
             return Err(PathSecurityError {

@@ -107,6 +107,9 @@ pub fn validate_in_scope(
         return Ok(());
     }
 
+    if !crate::path_security::sandbox_enabled() {
+        return Ok(());
+    }
     let roots = allowed_roots();
     // AUDIT-FIX [fix-1#1-fc] — Same fix for the fallback HOME/ /tmp check.
     let is_allowed = roots.iter().any(|root| is_within_dir(canonical, root));

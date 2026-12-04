@@ -888,3 +888,103 @@ mod completion {
             .is_empty());
     }
 }
+
+#[tokio::test]
+async fn destructive_calls_are_confirmed_every_time_even_in_allow_all() {
+    let rm = r#"{"command":"rm -rf build"}"#;
+    let steps = vec![
+        MockStep::tool("c1", "execute_command", rm),
+        MockStep::tool("c2", "execute_command", rm),
+        MockStep::text("done"),
+    ];
+    let tools = MockTools::new().tool("execute_command", false, RiskLevel::High, |_| {
+        ToolOutput::ok("ok")
+    });
+    let r = rig_with(
+        steps,
+        tools,
+        Arc::new(InteractiveGate::new()),
+        RuntimeConfig {
+            default_permission_mode: PermissionMode::AllowAll,
+            ..RuntimeConfig::default()
+        },
+        None,
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "go", TurnOptions::default())
+        .await
+        .unwrap();
+
+    // 1st rm: asked despite allow-all, no session scope offered; allow-session
+    // must not become a standing grant.
+    let seen = wait_for(&mut rx, &r.session, |e| {
+        matches!(e, Event::PermissionRequest { .. })
+    })
+    .await;
+    assert!(
+        seen.iter().any(|e| matches!(&e.event, Event::StatusUpdate { message } if message.contains("destructive"))),
+        "a warning precedes the prompt"
+    );
+    let id = match &seen.last().unwrap().event {
+        Event::PermissionRequest {
+            request_id,
+            suggested_scope,
+            risk,
+            ..
+        } => {
+            assert_eq!(*suggested_scope, None);
+            assert_eq!(*risk, RiskLevel::High);
+            request_id.clone()
+        }
+        _ => unreachable!(),
+    };
+    assert!(r
+        .rt
+        .respond_permission(&id, PermissionDecision::AllowSession));
+
+    // 2nd rm: asked again.
+    let seen = wait_for(&mut rx, &r.session, |e| {
+        matches!(e, Event::PermissionRequest { .. })
+    })
+    .await;
+    let id = match &seen.last().unwrap().event {
+        Event::PermissionRequest { request_id, .. } => request_id.clone(),
+        _ => unreachable!(),
+    };
+    assert!(r.rt.respond_permission(&id, PermissionDecision::Deny));
+    let ev = collect_turn(&mut rx, &r.session).await;
+    assert!(ev
+        .iter()
+        .any(|e| matches!(&e.event, Event::ToolResult { is_error: true, .. })));
+    assert_eq!(r.tools.executed().len(), 1, "only the confirmed call ran");
+}
+
+#[tokio::test]
+async fn non_destructive_calls_still_run_without_asking_in_allow_all() {
+    let steps = vec![
+        MockStep::tool("c1", "execute_command", r#"{"command":"ls"}"#),
+        MockStep::text("done"),
+    ];
+    let tools = MockTools::new().tool("execute_command", false, RiskLevel::High, |_| {
+        ToolOutput::ok("ok")
+    });
+    let r = rig_with(
+        steps,
+        tools,
+        Arc::new(InteractiveGate::new()),
+        RuntimeConfig {
+            default_permission_mode: PermissionMode::AllowAll,
+            ..RuntimeConfig::default()
+        },
+        None,
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "go", TurnOptions::default())
+        .await
+        .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    assert!(!kinds(&ev).contains(&"permission_request"));
+    assert_eq!(r.tools.executed().len(), 1);
+}
