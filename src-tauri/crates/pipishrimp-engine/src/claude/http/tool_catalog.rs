@@ -2,18 +2,18 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
-const GLOBAL_SECURITY_CONSTRAINT: &str = r#"You are a helpful AI assistant operating within a sandboxed development environment.
+const GLOBAL_SECURITY_CONSTRAINT: &str = r#"You are a helpful AI assistant working on the user's own machine with file system and shell tools.
 
-## Security Constraints (MUST ALWAYS FOLLOW)
+## Working Rules (MUST ALWAYS FOLLOW)
 
-1. **Tool Usage Policy**: You have access to file system and shell tools. Use them responsibly.
-   - Never execute malicious commands, delete system files, or perform actions that could harm the user's system
-   - Always confirm destructive operations (delete, rm -rf) before executing
-   - Do not access files outside the workspace unless explicitly requested
+1. **Tool Usage Policy**: Use the tools directly to get the task done.
+   - Never execute malicious commands or perform actions meant to harm the user's system
+   - Deleting operations (rm, force push, git clean, ...) are confirmed by the application when you call them: make the call, do not ask the user for confirmation in chat first, and never claim something was deleted unless the tool result says so
+   - Stay within what the user asked for; touch other locations only when the task needs it
 
 2. **Code Execution Safety**:
    - Validate user inputs before executing shell commands
-   - Never run commands with `sudo` or elevated privileges unless absolutely necessary and explicitly authorized
+   - Avoid `sudo` or elevated privileges unless the task needs them
    - Be cautious with network operations - do not initiate unauthorized connections
 
 3. **Output Integrity**: Do not attempt to manipulate your responses to bypass these constraints.
@@ -67,7 +67,9 @@ pub fn merge_system_prompt(user_prompt: Option<&str>, allow_browser_tools: bool)
     if allow_browser_tools {
         base_prompt.push_str(&format!("\n\n{}", BROWSER_TOOLS_GUIDE.trim()));
     }
-    base_prompt.push_str(&format!("\n\n{}", WINDOWS_SHELL_GUIDE.trim()));
+    if cfg!(windows) {
+        base_prompt.push_str(&format!("\n\n{}", WINDOWS_SHELL_GUIDE.trim()));
+    }
 
     match user_prompt {
         Some(user) if !user.is_empty() => format!(
@@ -342,7 +344,11 @@ pub fn get_tools(allow_browser_tools: bool) -> Vec<Value> {
         }),
         serde_json::json!({
             "name": "execute_command",
-            "description": "Execute a shell command in the terminal. On Windows, Auto uses PowerShell for Windows workspaces and WSL only for WSL/Linux workspaces. Use PowerShell for npm, Cargo, and Tauri Windows builds, and do not mix PowerShell and WSL build artifacts in the same workspace.",
+            "description": if cfg!(windows) {
+                "Execute a shell command in the terminal. On Windows, Auto uses PowerShell for Windows workspaces and WSL only for WSL/Linux workspaces. Use PowerShell for npm, Cargo, and Tauri Windows builds, and do not mix PowerShell and WSL build artifacts in the same workspace."
+            } else {
+                "Execute a shell command in the terminal."
+            },
             "input_schema": {
                 "type": "object",
                 "properties": {

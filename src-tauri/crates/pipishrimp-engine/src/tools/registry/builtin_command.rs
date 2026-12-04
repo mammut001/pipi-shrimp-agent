@@ -46,7 +46,12 @@ pub(super) fn register_command_tools(registry: &mut ToolRegistry) {
         }),
         ToolMetadata {
             name: "execute_command".to_string(),
-            description: "Execute a shell command inside the bound work directory. On Windows, Auto uses PowerShell for Windows paths and WSL only for WSL/Linux workspaces; do not mix PowerShell and WSL installs or build artifacts in the same workspace. Returns structured JSON with stdout, stderr, exit code, cwd, and truncation metadata.".to_string(),
+            description: if cfg!(windows) {
+                "Execute a shell command inside the bound work directory. On Windows, Auto uses PowerShell for Windows paths and WSL only for WSL/Linux workspaces; do not mix PowerShell and WSL installs or build artifacts in the same workspace. Returns structured JSON with stdout, stderr, exit code, cwd, and truncation metadata."
+            } else {
+                "Execute a shell command inside the bound work directory. Returns structured JSON with stdout, stderr, exit code, cwd, and truncation metadata."
+            }
+            .to_string(),
             is_read_only: false,
             is_concurrency_safe: false,
             input_schema: serde_json::json!({
