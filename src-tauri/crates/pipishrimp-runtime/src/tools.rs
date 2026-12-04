@@ -650,6 +650,11 @@ mod paper_tool_tests {
 
     #[tokio::test]
     async fn pdf_read_is_exposed_and_extracts_text() {
+        // pdf_read shells out to poppler's `pdftotext`; without it the tool must say so.
+        let have_pdftotext = std::process::Command::new("pdftotext")
+            .arg("-v")
+            .output()
+            .is_ok();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("paper.pdf"), mini_pdf()).unwrap();
         let ex = EngineToolExecutor::new();
@@ -669,6 +674,11 @@ mod paper_tool_tests {
             )
             .await
             .unwrap();
+        if !have_pdftotext {
+            assert!(o.is_error);
+            assert!(o.content.contains("poppler"), "{}", o.content);
+            return;
+        }
         assert!(!o.is_error, "{}", o.content);
         assert!(o.content.contains("Label smoothing"), "{}", o.content);
     }

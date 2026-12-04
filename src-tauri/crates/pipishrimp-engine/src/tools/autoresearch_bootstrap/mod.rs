@@ -210,7 +210,14 @@ async fn run_command(program: &str, args: &[&str], cwd: &Path) -> AppResult<std:
         .current_dir(cwd)
         .output()
         .await
-        .map_err(|error| AppError::ProcessError(format!("Failed to run {program}: {error}")))
+        .map_err(|error| {
+            let hint = if error.kind() == std::io::ErrorKind::NotFound && program == "pdftotext" {
+                " (install poppler: `brew install poppler` or `apt install poppler-utils`)"
+            } else {
+                ""
+            };
+            AppError::ProcessError(format!("Failed to run {program}: {error}{hint}"))
+        })
 }
 
 fn output_string(bytes: &[u8]) -> String {
