@@ -60,4 +60,4 @@ fs_read  = ["{workdir}"]
 fs_write = ["{data_dir}"]
 network  = ["*"]
 exec     = true
-env      = ["HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"]
+env      = ["HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy"]

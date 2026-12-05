@@ -10,8 +10,8 @@
         {
           "version": "1.0.0",
           "url": "packages/browser-1.0.0.tar.gz",
-          "sha256": "c79444aa32fba64ebfceea339e3c8aecc283b015e21006be7a18e89c62279b96",
-          "size": 2844,
+          "sha256": "2e351f67ffbbb425b18c159ae4a1dd199b48bfe1aaae58077eb954ad2eec0e86",
+          "size": 2858,
           "compat": {
             "pipishrimp": ">=0.1.1",
             "protocol": 1
@@ -41,7 +41,10 @@
             "env": [
               "HTTPS_PROXY",
               "HTTP_PROXY",
-              "NO_PROXY"
+              "NO_PROXY",
+              "https_proxy",
+              "http_proxy",
+              "no_proxy"
             ]
           }
         }
@@ -65,8 +68,8 @@
         {
           "version": "1.0.0",
           "url": "packages/chrome-1.0.0.tar.gz",
-          "sha256": "ff747f464eb1b85559537f3441917422c6c455a3ca48c4dda9030f3f4d45fe9c",
-          "size": 2412,
+          "sha256": "fe45cea7ac8e46d91c359990279b946053e14de282f6fdebc4949f091c5a2f92",
+          "size": 2426,
           "compat": {
             "pipishrimp": ">=0.1.0",
             "protocol": 1
@@ -94,7 +97,10 @@
             "env": [
               "HTTPS_PROXY",
               "HTTP_PROXY",
-              "NO_PROXY"
+              "NO_PROXY",
+              "https_proxy",
+              "http_proxy",
+              "no_proxy"
             ]
           }
         }
