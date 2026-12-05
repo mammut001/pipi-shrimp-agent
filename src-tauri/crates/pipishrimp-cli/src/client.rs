@@ -309,8 +309,28 @@ impl Client {
             .await
     }
 
+    /// `turn_send` for a turn that follows one that just ended: the core emits `turn_complete`
+    /// a moment before the session counts as idle, so an immediate send can be refused with
+    /// "already has a running turn". Retry that, and only that, for up to ~3 seconds.
+    pub async fn turn_send_after_turn(
+        &self,
+        params: TurnSendParams,
+    ) -> Result<TurnSendResult, ClientError> {
+        let mut tries = 0;
+        loop {
+            match self.turn_send(params.clone()).await {
+                Err(e) if tries < 30 && e.to_string().contains("already has a running turn") => {
+                    tries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
     pub async fn turn_cancel(
         &self,
+
         session_id: &str,
         turn_id: Option<String>,
     ) -> Result<(), ClientError> {

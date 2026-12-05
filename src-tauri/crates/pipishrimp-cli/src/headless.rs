@@ -557,7 +557,10 @@ pub async fn run_headless<O: Write, E: Write>(
                 state = None;
                 finished = false;
                 grace = false;
-                if let Err(e) = client.turn_send(build_params(&next_prompt)).await {
+                if let Err(e) = client
+                    .turn_send_after_turn(build_params(&next_prompt))
+                    .await
+                {
                     rep.error(&format!("error: {e}"));
                     failed = true;
                     break 'turns;

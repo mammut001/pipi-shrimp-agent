@@ -505,7 +505,7 @@ async fn send_user_turn(
         params,
         chat.agents.enabled().then(|| chat.agents.cfg.clone()),
     );
-    if let Err(e) = c.turn_send(params).await {
+    if let Err(e) = c.turn_send_after_turn(params).await {
         chat.busy = false;
         chat.blocks.push(super::state::Block::Error(e.to_string()));
     }
