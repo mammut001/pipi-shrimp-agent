@@ -40,9 +40,10 @@ core flag on they are mostly unreachable, but they are not gone:
 | Native browser agent (`nativeBrowserAgent`, `browserAgent*`) | ~2k LOC | its own step loop with direct provider calls | rewrite as a core turn with the browser capability tools, or keep the UI and send its LLM calls through `llm.complete` |
 | TS sub-agents (`multiagent/subagent.ts`, the `Agent` tool) | ~200 LOC | legacy | the core's `spawn_agent` orchestrator replaces it; delete |
 
-Also open: the desktop builds a system prompt (memory context, project `core.md`, goal, mode) in
-`sendMessagePreparation.ts`. Only the persona, the output folder and the session goal reach the core today
-(`systemPromptSuffix`, `src/services/core/desktopPromptSuffix.ts`); memory and `core.md` do not.
+The desktop builds a system prompt (memory context, project `core.md`, goal, mode) in `sendMessagePreparation.ts`.
+The persona, the output folder, the session goal, the recalled memories and `core.md` all reach the core as
+`systemPromptSuffix` (`src/services/core/desktopPromptSuffix.ts`, `turnPromptContext.ts`). Unit-tested only, not yet
+run inside the real desktop app.
 
 Unverified: whether a desktop chat and its core session both show up in the sidebar (both are rows of the shared
 database), and whether anything in the core-on path still reaches the legacy tool executor at runtime.

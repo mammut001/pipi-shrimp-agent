@@ -26,5 +26,6 @@ All commits are on `feat/pipishrimp-cli` (PR #229). Commit ids are from `git log
   the demo page, unit tests and a real core, not by the app itself.
 - Whether a desktop chat and its core session both appear in the sidebar is unverified.
 - The desktop still carries a legacy TypeScript engine (see `docs/desktop-on-cli.md`).
-- The price table is a snapshot; the CLI has no command to refresh it yet (the desktop refreshes it).
+- The price table is a snapshot; `pipishrimp pricing status | update` (`0f37933`) refreshes it, checked against a local
+  fake catalog but not yet against the real OpenRouter.
 - The engine crate has older clippy warnings, so it is not in the CI clippy set.
