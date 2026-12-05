@@ -121,6 +121,8 @@ pub enum Action {
     CancelAgent(String),
     /// Plugin offer: something for the app loop to do (fetch, install, persist a dismissal).
     Offer(super::offer::OfferEffect),
+    /// The orchestrator panel saved new settings: tell the core.
+    OrchSync(crate::onboarding::config::OrchestratorSettings),
 }
 
 /// What a cache read costs relative to a normal input token (Anthropic: 10%).
@@ -178,8 +180,8 @@ pub struct ChatState {
     /// Slash commands (built-ins plus whatever plugins add through `catalog.extend`).
     pub catalog: super::commands::CommandCatalog,
     pub menu_ui: super::menu::MenuUi,
-    /// `/orchestrate` setup chain in progress (worker picker, then main picker).
-    pub orch_setup: Option<super::orch_setup::OrchSetup>,
+    /// The `/orchestrate` model panel; while open it owns the keyboard.
+    pub orch_panel: Option<super::orch_panel::OrchPanel>,
     /// Data for argument completion (model ids, session ids).
     pub arg_data: super::commands::ArgData,
     pub models_fetch: super::menu::Fetch,
@@ -371,7 +373,7 @@ impl ChatState {
         self.pending = None;
         self.usage = TokenUsage::default();
         self.agents.reset();
-        self.orch_setup = None;
+        self.orch_panel = None;
         self.goal = None;
         self.completion = None;
         self.scroll.set(0);
@@ -513,7 +515,7 @@ impl ChatState {
     }
 
     pub fn on_paste(&mut self, text: &str) {
-        if self.pending.is_none() {
+        if self.pending.is_none() && self.orch_panel.is_none() {
             self.history.stop_browsing();
             self.input
                 .insert_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
@@ -632,12 +634,15 @@ impl ChatState {
 
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
         let a = self.on_key_inner(key);
-        self.orch_validate(&a);
         self.sync_menu();
         a
     }
 
     fn on_key_inner(&mut self, key: KeyEvent) -> Action {
+        // The orchestrator panel owns the keyboard: nothing reaches the input box or history.
+        if self.orch_panel.is_some() {
+            return self.orch_key(key);
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if ctrl && key.code == KeyCode::Char('c') {

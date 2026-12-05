@@ -212,6 +212,7 @@ impl ChatState {
     /// The popup to show for the current input, if any.
     pub fn menu_view(&self) -> Option<MenuView> {
         if self.pending.is_some()
+            || self.orch_panel.is_some()
             || self.agents.view.is_some()
             || self.agents.focused
             || self.history.browsing()
@@ -283,10 +284,6 @@ impl ChatState {
     /// Menu-specific keys. `Some(action)` = handled; `None` = fall through to the
     /// normal editor (possibly after rewriting the input, as `Enter` does).
     pub fn menu_key(&mut self, key: KeyEvent) -> Option<Action> {
-        if key.code == KeyCode::Esc && self.orch_picker_open() {
-            self.orch_skip();
-            return Some(Action::None);
-        }
         let v = self.menu_view()?;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let n = v.menu.items.len();
@@ -432,13 +429,18 @@ impl ChatState {
         self.models_fetch = Fetch::Done;
         match list {
             Ok(l) => self.arg_data.models = l,
-            Err(e) => self.notice(format!(
-                "could not fetch the model list ({}); showing built-in suggestions",
-                e.chars()
-                    .filter(|c| !c.is_control())
-                    .take(120)
-                    .collect::<String>()
-            )),
+            Err(e) => {
+                let why: String = e.chars().filter(|c| !c.is_control()).take(120).collect();
+                if let Some(p) = &mut self.orch_panel {
+                    p.status = Some(format!(
+                        "model list unavailable ({why}): built-in suggestions"
+                    ));
+                } else {
+                    self.notice(format!(
+                        "could not fetch the model list ({why}); showing built-in suggestions"
+                    ));
+                }
+            }
         }
     }
 

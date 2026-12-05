@@ -29,7 +29,7 @@ pub fn apply_suggestion(
     provider_id: &str,
     live_models: &[String],
 ) -> Option<String> {
-    if s.default_worker_model.is_some() {
+    if s.default_worker_model.is_some() || s.worker_model_chosen {
         return None;
     }
     let m = suggest_worker_model(provider_id, live_models)?;

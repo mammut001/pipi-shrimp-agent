@@ -630,7 +630,7 @@ fn draw_screen(f: &mut Frame, s: &ChatState) {
         Paragraph::new(shown_rows).block(UiBlock::default().borders(Borders::ALL).title(title)),
         input_area,
     );
-    if s.pending.is_none() && offer_bar.is_none() {
+    if s.pending.is_none() && offer_bar.is_none() && s.orch_panel.is_none() {
         f.set_cursor_position((
             input_area.x + 1 + ccol as u16,
             input_area.y + 1 + (crow - top) as u16,
@@ -638,6 +638,9 @@ fn draw_screen(f: &mut Frame, s: &ChatState) {
     }
     if let Some(m) = &menu {
         super::menu::draw_popup(f, area, input_area, m);
+    }
+    if let Some(p) = &s.orch_panel {
+        super::orch_panel::draw(f, area, input_area, p, &s.arg_data(), s.model.as_deref());
     }
     f.render_widget(Paragraph::new(Line::from(status_spans(s))), status_area);
 }
