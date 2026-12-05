@@ -203,12 +203,15 @@ const BUILTIN_DEFS: &[Def] = &[
     Def {
         name: "orchestrate",
         aliases: &["orchestrator"],
-        hint: Some("[on|off]"),
+        hint: Some("[on|off|status|main|worker]"),
         required: false,
-        desc: "delegate work to parallel worker agents",
+        desc: "delegate work to parallel worker agents; main/worker pick their models",
         arg: ArgDef::Fixed(&[
             ("on", "enable orchestrator mode"),
             ("off", "disable orchestrator mode"),
+            ("status", "show the main and worker models"),
+            ("main", "choose the main agent model"),
+            ("worker", "choose the sub-agent (worker) model"),
         ]),
     },
     Def {
@@ -739,7 +742,7 @@ mod tests {
             .starts_with("usage: /resume <id>"));
         assert!(cat
             .unknown_message("/orchestrate maybe")
-            .starts_with("usage: /orchestrate [on|off]"));
+            .starts_with("usage: /orchestrate [on|off|status|main|worker]"));
     }
 
     #[test]
@@ -773,7 +776,7 @@ mod tests {
         let orch = arg_candidates(cat.resolve("orchestrate").unwrap(), &data);
         assert_eq!(
             orch.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(),
-            ["on", "off"]
+            ["on", "off", "status", "main", "worker"]
         );
         assert_eq!(
             arg_candidates(cat.resolve("agents").unwrap(), &data)[0].0,

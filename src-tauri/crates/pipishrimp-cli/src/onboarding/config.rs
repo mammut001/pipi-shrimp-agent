@@ -88,9 +88,21 @@ pub struct OrchestratorSettings {
     pub max_concurrent: Option<u32>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub worker_models: std::collections::BTreeMap<String, String>,
+    /// The user picked a worker model themselves (so `default_worker_model` is theirs, not the
+    /// suggested default stored by `/orchestrate on`). Not sent to the core.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worker_model_chosen: bool,
+    /// The one-time "you can pick your worker model" hint was shown. Not sent to the core.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worker_hint_shown: bool,
 }
 
 impl OrchestratorSettings {
+    /// The user chose a worker model (default or per role), as opposed to the suggested default.
+    pub fn worker_chosen(&self) -> bool {
+        self.worker_model_chosen || !self.worker_models.is_empty()
+    }
+
     /// Wire config: protocol defaults for everything not set here.
     pub fn to_protocol(&self) -> pipishrimp_protocol::OrchestratorConfig {
         let mut c = pipishrimp_protocol::OrchestratorConfig {

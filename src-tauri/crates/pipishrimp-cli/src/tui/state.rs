@@ -30,6 +30,20 @@ pub enum Block {
         status: Option<AgentStatus>,
         text: String,
     },
+    /// `/usage` report: numbers only, rendered with colours and a bar.
+    Usage(UsageReport),
+}
+
+/// Snapshot behind `/usage` (no free text from the model besides the model name).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageReport {
+    pub input: u64,
+    /// Part of `input` that was read from the prompt cache.
+    pub cached: u64,
+    pub output: u64,
+    pub model: Option<String>,
+    pub cost: Option<f64>,
+    pub price: Option<(f64, f64)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -67,6 +81,13 @@ pub enum Command {
     Help,
     /// `/orchestrate [on|off]` (no argument toggles).
     Orchestrate(Option<bool>),
+    /// `/orchestrate status` prints the main / worker model choices.
+    OrchestrateStatus,
+    /// `/orchestrate main|worker [id]`: pick that role's model (no id opens the model list).
+    OrchestrateModel {
+        worker: bool,
+        model: Option<String>,
+    },
     /// `/agents` toggles the panel; `/agents list` prints the workers.
     Agents {
         list: bool,
@@ -219,6 +240,11 @@ pub fn parse_command(text: &str) -> Option<Command> {
         ("orchestrate", None) => Command::Orchestrate(None),
         ("orchestrate", Some("on" | "true" | "enable")) => Command::Orchestrate(Some(true)),
         ("orchestrate", Some("off" | "false" | "disable")) => Command::Orchestrate(Some(false)),
+        ("orchestrate", Some("status")) => Command::OrchestrateStatus,
+        ("orchestrate", Some(role @ ("main" | "worker"))) => Command::OrchestrateModel {
+            worker: role == "worker",
+            model: it.next().map(str::to_string),
+        },
         ("agents", None) => Command::Agents { list: false },
         ("agents", Some("list" | "ls")) => Command::Agents { list: true },
         ("compact", _) => {
@@ -320,35 +346,16 @@ impl ChatState {
         }
     }
 
-    /// Text of `/usage`.
-    pub fn usage_text(&self) -> String {
+    pub fn usage_report(&self) -> UsageReport {
         let u = &self.usage;
-        let mut out = format!(
-            "usage this session: {} in / {} out tokens",
-            u.input_tokens, u.output_tokens
-        );
-        if let Some(m) = u.model.as_ref().or(self.model.as_ref()) {
-            out.push_str(&format!(" ({m})"));
+        UsageReport {
+            input: u.input_tokens,
+            cached: u.cache_read_tokens.min(u.input_tokens),
+            output: u.output_tokens,
+            model: u.model.clone().or(self.model.clone()),
+            cost: self.estimated_cost(),
+            price: self.price,
         }
-        if u.cache_read_tokens > 0 && u.input_tokens > 0 {
-            out.push_str(&format!(
-                "\nprompt cache: {} of the input tokens ({}%) were read from the cache",
-                u.cache_read_tokens,
-                u.cache_read_tokens * 100 / u.input_tokens
-            ));
-        }
-        match (self.estimated_cost(), self.price) {
-            (Some(c), Some((pi, po))) => out.push_str(&format!(
-                "\nestimated cost: about ${c:.4} at ${pi}/M in, ${po}/M out (list price{})",
-                if u.cache_read_tokens > 0 {
-                    ", cache reads at 10%"
-                } else {
-                    ""
-                }
-            )),
-            _ => out.push_str("\nestimated cost: unknown (no list price for this model)"),
-        }
-        out
     }
 
     pub fn elapsed_secs(&self) -> u64 {
@@ -534,6 +541,7 @@ impl ChatState {
             KeyCode::Down | KeyCode::Char('j') if !ctrl => self.agents.select_next(),
             KeyCode::Esc | KeyCode::Tab => self.agents.focused = false,
             KeyCode::Char(' ') => self.agents.collapsed = !self.agents.collapsed,
+            KeyCode::Char('v') if !ctrl => self.agents.list_view = !self.agents.list_view,
             KeyCode::Enter => {
                 if let Some(w) = self.agents.selected_worker() {
                     self.agents.view = Some(w.id.clone());
@@ -1448,6 +1456,24 @@ mod tests {
             parse_command("/orchestrate off"),
             Some(Command::Orchestrate(Some(false)))
         );
+        assert_eq!(
+            parse_command("/orchestrate status"),
+            Some(Command::OrchestrateStatus)
+        );
+        assert_eq!(
+            parse_command("/orchestrate worker"),
+            Some(Command::OrchestrateModel {
+                worker: true,
+                model: None
+            })
+        );
+        assert_eq!(
+            parse_command("/orchestrator main  claude-x-1 extra"),
+            Some(Command::OrchestrateModel {
+                worker: false,
+                model: Some("claude-x-1".into())
+            })
+        );
         assert!(matches!(
             parse_command("/orchestrate maybe"),
             Some(Command::Unknown(_))
@@ -1569,16 +1595,18 @@ mod tests {
     }
 
     #[test]
-    fn usage_text_reports_tokens_and_cost() {
+    fn usage_report_clamps_the_cache_share_and_prices_it() {
         let mut s = ChatState::default();
         s.usage.input_tokens = 1_000_000;
         s.usage.output_tokens = 100_000;
-        assert!(s.usage_text().contains("cost: unknown"));
+        assert_eq!(s.usage_report().cost, None);
         s.price = Some((3.0, 15.0));
-        let t = s.usage_text();
-        assert!(
-            t.contains("1000000 in / 100000 out") && t.contains("$4.5000"),
-            "{t}"
-        );
+        let r = s.usage_report();
+        assert_eq!((r.input, r.cached, r.output), (1_000_000, 0, 100_000));
+        assert!((r.cost.unwrap() - 4.5).abs() < 1e-9);
+        s.usage.cache_read_tokens = 5_000_000;
+        assert_eq!(s.usage_report().cached, 1_000_000);
+        s.model = Some("m".into());
+        assert_eq!(s.usage_report().model.as_deref(), Some("m"));
     }
 }

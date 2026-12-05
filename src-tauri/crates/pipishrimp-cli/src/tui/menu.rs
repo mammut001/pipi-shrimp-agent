@@ -136,10 +136,24 @@ pub fn compute(text: &str, cursor: usize, cat: &CommandCatalog, data: &ArgData) 
     }
     let entry = cat.resolve(&text[1..tok_end])?;
     let arg_start = tok_end + (text.len() - tok_end - text[tok_end..].trim_start().len());
-    let argtext = &text[arg_start..];
-    if argtext.contains(char::is_whitespace) {
-        return None;
+    let mut arg_start = arg_start;
+    let mut argtext = &text[arg_start..];
+    // `/orchestrate main|worker <model>`: the second word completes from the model list.
+    let mut role_entry = None;
+    if let Some(ws) = argtext.find(char::is_whitespace) {
+        if entry.name != "orchestrate" || !matches!(&argtext[..ws], "main" | "worker") {
+            return None;
+        }
+        arg_start += ws + (argtext[ws..].len() - argtext[ws..].trim_start().len());
+        argtext = &text[arg_start..];
+        if argtext.contains(char::is_whitespace) {
+            return None;
+        }
+        let mut e = entry.clone();
+        e.arg_kind = ArgKind::Models;
+        role_entry = Some(e);
     }
+    let entry = role_entry.as_ref().unwrap_or(entry);
     let kind = Kind::Args {
         cmd: entry.name.clone(),
         arg: entry.arg_kind.clone(),
@@ -351,13 +365,21 @@ impl ChatState {
                     let argtext = &text[v.menu.range.0..];
                     // Closed sets (on/off, list) always take the selection; open ones
                     // (model ids, session ids) keep what was typed unless the user navigated.
+                    // A model list with nothing typed yet is a picker: Enter takes the highlighted entry.
                     let closed = matches!(
                         &v.menu.kind,
                         Kind::Args {
                             arg: ArgKind::Fixed(_),
                             ..
                         }
-                    );
+                    ) || (argtext.is_empty()
+                        && matches!(
+                            &v.menu.kind,
+                            Kind::Args {
+                                arg: ArgKind::Models,
+                                ..
+                            }
+                        ));
                     if (self.menu_ui.touched || closed)
                         && !argtext.eq_ignore_ascii_case(&item.insert)
                     {
@@ -398,8 +420,15 @@ impl ChatState {
 
     pub fn set_models(&mut self, list: Result<Vec<String>, String>) {
         self.models_fetch = Fetch::Done;
-        if let Ok(l) = list {
-            self.arg_data.models = l;
+        match list {
+            Ok(l) => self.arg_data.models = l,
+            Err(e) => self.notice(format!(
+                "could not fetch the model list ({}); showing built-in suggestions",
+                e.chars()
+                    .filter(|c| !c.is_control())
+                    .take(120)
+                    .collect::<String>()
+            )),
         }
     }
 
@@ -830,7 +859,7 @@ mod tests {
     fn orchestrate_agents_compact_and_resume_args() {
         let mut s = st();
         type_str(&mut s, "/orchestrate ");
-        assert_eq!(names(&s), ["on", "off"]);
+        assert_eq!(names(&s), ["on", "off", "status", "main", "worker"]);
         type_str(&mut s, "of");
         assert_eq!(names(&s), ["off"]);
         assert_eq!(
@@ -870,6 +899,61 @@ mod tests {
             press(&mut s, key(KeyCode::Enter)),
             Action::Command(super::super::state::Command::Resume("abc-1".into()))
         );
+    }
+
+    #[test]
+    fn orchestrate_role_picker_lists_models_and_enter_applies() {
+        use super::super::state::{Block, Command};
+        let cmd = |worker, model: Option<&str>| {
+            Action::Command(Command::OrchestrateModel {
+                worker,
+                model: model.map(Into::into),
+            })
+        };
+        let mut s = st();
+        s.arg_data.models = vec!["m-new".into(), "m-old".into()];
+        s.model = Some("m-cur".into());
+        type_str(&mut s, "/orchestrate worker ");
+        assert_eq!(names(&s), ["m-cur", "m-new", "m-old"]);
+        // Nothing typed: Enter takes the highlighted entry, after moving too.
+        press(&mut s, key(KeyCode::Down));
+        assert_eq!(press(&mut s, key(KeyCode::Enter)), cmd(true, Some("m-new")));
+        let mut s = st();
+        s.arg_data.models = vec!["m-new".into(), "m-old".into()];
+        type_str(&mut s, "/orchestrate main m-o");
+        assert_eq!(names(&s), ["m-old"]);
+        assert_eq!(press(&mut s, key(KeyCode::Enter)), cmd(false, Some("m-o")));
+        // Esc closes the popup and changes nothing.
+        let mut s = st();
+        s.arg_data.models = vec!["m-new".into()];
+        type_str(&mut s, "/orchestrate worker ");
+        press(&mut s, key(KeyCode::Esc));
+        assert!(s.menu_view().is_none());
+        assert_eq!(s.input.text(), "/orchestrate worker ");
+        // Other commands / extra words never open a model list.
+        let mut s = st();
+        type_str(&mut s, "/orchestrate on m");
+        assert!(s.menu_view().is_none());
+        type_str(&mut s, "x y");
+        assert!(s.menu_view().is_none());
+        // The model fetch is requested for the role picker (live list, like /model).
+        let mut s = st();
+        s.model_source = Some(ModelSource {
+            style: crate::onboarding::providers::Style::Anthropic,
+            base_url: "http://x".into(),
+            api_key: "k".into(),
+        });
+        type_str(&mut s, "/orchestrate main ");
+        s.sync_menu();
+        assert!(s.take_models_request().is_some());
+        // A failed fetch keeps the built-in suggestions and says so.
+        s.arg_data.model_fallback = vec!["builtin-1".into()];
+        s.set_models(Err("network error".into()));
+        assert_eq!(names(&s), ["builtin-1"]);
+        assert!(matches!(
+            s.blocks.last(),
+            Some(Block::Notice(n)) if n.contains("network error") && n.contains("built-in suggestions")
+        ));
     }
 
     #[test]

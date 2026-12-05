@@ -12,7 +12,7 @@ use super::agents::{cost_label, fmt_usd};
 use super::input::layout_input;
 use super::markdown;
 use super::panel;
-use super::state::{Block, ChatState};
+use super::state::{Block, ChatState, UsageReport};
 use super::tools::{relative_to_cwd, result_preview, summarize_tool, truncate};
 
 const TOOL_BODY_MAX_LINES: usize = 200;
@@ -131,6 +131,7 @@ pub fn scrollback_lines(
                 dim.add_modifier(Modifier::ITALIC),
             ),
             Block::Notice(t) => push_wrapped(&mut lines, "• ", t, width, dim),
+            Block::Usage(r) => lines.extend(usage_lines(r, width)),
             Block::Error(t) => push_wrapped(
                 &mut lines,
                 "error: ",
@@ -240,45 +241,190 @@ fn completion_label(s: &ChatState) -> String {
     .to_string()
 }
 
+/// Plain text of the status line (tests and anything that wants no styling).
 pub fn status_line(s: &ChatState) -> String {
+    status_spans(s)
+        .iter()
+        .map(|sp| sp.content.as_ref())
+        .collect()
+}
+
+fn pct(part: u64, whole: u64) -> u64 {
+    (part.min(whole) * 100).checked_div(whole).unwrap_or(0)
+}
+
+/// The status line as coloured spans: in = cyan, out = green, cached = magenta, cost = yellow,
+/// saved = green, chrome dim.
+pub fn status_spans(s: &ChatState) -> Vec<Span<'static>> {
+    let dim = Style::default().add_modifier(Modifier::DIM);
+    let fg = |c: Color| Style::default().fg(c);
+    let sep = || Span::styled(" | ", dim);
     let model = s
         .usage
         .model
         .clone()
         .or(s.model.clone())
         .unwrap_or_else(|| "-".into());
-    let mut out = format!(
-        " {model} | in {} out {} | {}",
-        s.usage.input_tokens,
-        s.usage.output_tokens,
-        completion_label(s)
-    );
+    let mut out = vec![
+        Span::styled(
+            format!(" {model}"),
+            Style::default().add_modifier(Modifier::BOLD | Modifier::DIM),
+        ),
+        sep(),
+        Span::styled(format!("in {}", s.usage.input_tokens), fg(Color::Cyan)),
+        Span::raw(" "),
+        Span::styled(format!("out {}", s.usage.output_tokens), fg(Color::Green)),
+    ];
+    if s.usage.cache_read_tokens > 0 {
+        out.push(Span::styled(
+            format!(
+                " {}% cached",
+                pct(s.usage.cache_read_tokens, s.usage.input_tokens)
+            ),
+            fg(Color::Magenta),
+        ));
+    }
+    out.push(sep());
+    out.push(Span::raw(completion_label(s)));
     // Orchestrator mode reports its own (more detailed) cost below.
     if !s.agents.enabled() {
         if let Some(c) = s.estimated_cost() {
-            out.push_str(&format!(" | ≈{}", fmt_usd(c)));
+            out.push(sep());
+            out.push(Span::styled(format!("≈{}", fmt_usd(c)), fg(Color::Yellow)));
         }
     }
     if let Some(g) = &s.goal {
-        out.push_str(&format!(" | goal {}/{}", g.turns, crate::goal::MAX_TURNS));
+        out.push(sep());
+        out.push(Span::raw(format!(
+            "goal {}/{}",
+            g.turns,
+            crate::goal::MAX_TURNS
+        )));
     }
     let running = s.agents.running_count();
     if running > 0 {
-        out.push_str(&format!(" | ⟡ {running} running"));
+        out.push(sep());
+        out.push(Span::styled(
+            format!("⟡ {running} running"),
+            fg(Color::Cyan),
+        ));
     } else if s.agents.enabled() {
-        out.push_str(" | ⟡ orchestrator");
+        out.push(sep());
+        out.push(Span::styled("⟡ orchestrator", fg(Color::Cyan)));
     }
     if let Some(c) = s.agents.cost.as_ref().and_then(cost_label) {
-        out.push_str(&format!(" | {c}"));
+        out.push(sep());
+        match c.split_once(" · saved") {
+            Some((spent, saved)) => {
+                out.push(Span::styled(spent.to_string(), fg(Color::Yellow)));
+                out.push(Span::styled(format!(" · saved{saved}"), fg(Color::Green)));
+            }
+            None => out.push(Span::styled(c, fg(Color::Yellow))),
+        }
     }
-
     if let Some(id) = &s.session_id {
-        out.push_str(&format!(" | #{}", id.chars().take(8).collect::<String>()));
+        out.push(sep());
+        out.push(Span::styled(
+            format!("#{}", id.chars().take(8).collect::<String>()),
+            dim,
+        ));
     }
     if let Some(m) = &s.status {
-        out.push_str(&format!(" | {}", m.lines().next().unwrap_or("")));
+        out.push(sep());
+        out.push(Span::raw(m.lines().next().unwrap_or("").to_string()));
     }
     out
+}
+
+const BAR_MAX: usize = 24;
+
+/// Cells for (uncached input, cached input, output) in a bar `width` cells wide: proportional,
+/// every non-zero part gets at least one cell, the cells always add up to `width` (all zero when
+/// the total is 0).
+pub fn bar_cells(parts: [u64; 3], width: usize) -> [usize; 3] {
+    let total: u64 = parts.iter().sum();
+    if total == 0 || width == 0 {
+        return [0; 3];
+    }
+    let mut cells = parts.map(|p| {
+        if p == 0 {
+            0
+        } else {
+            ((p as u128 * width as u128 / total as u128) as usize).max(1)
+        }
+    });
+    // Fix rounding on the largest part.
+    let big = (0..3).max_by_key(|&i| parts[i]).unwrap_or(0);
+    let sum: usize = cells.iter().sum();
+    cells[big] = (cells[big] + width).saturating_sub(sum).max(1);
+    cells
+}
+
+/// `▇▇▇▇▇▇▇▇` coloured by share: uncached input cyan, cached magenta, output green.
+pub fn usage_bar(r: &UsageReport, width: usize) -> Option<Line<'static>> {
+    let cells = bar_cells([r.input - r.cached, r.cached, r.output], width.min(BAR_MAX));
+    if cells.iter().sum::<usize>() == 0 {
+        return None;
+    }
+    let colors = [Color::Cyan, Color::Magenta, Color::Green];
+    let mut spans = vec![Span::raw("  ")];
+    for (n, c) in cells.into_iter().zip(colors) {
+        if n > 0 {
+            spans.push(Span::styled("▇".repeat(n), Style::default().fg(c)));
+        }
+    }
+    Some(Line::from(spans))
+}
+
+fn usage_lines(r: &UsageReport, width: usize) -> Vec<Line<'static>> {
+    let dim = Style::default().add_modifier(Modifier::DIM);
+    let fg = |c: Color| Style::default().fg(c);
+    let mut lines = vec![Line::from(vec![
+        Span::styled("• usage this session: ", dim),
+        Span::styled(format!("{} in", r.input), fg(Color::Cyan)),
+        Span::styled(" / ", dim),
+        Span::styled(format!("{} out", r.output), fg(Color::Green)),
+        Span::styled(" tokens", dim),
+    ])];
+    if let Some(m) = &r.model {
+        lines.push(Line::from(Span::styled(
+            format!("  model: {}", truncate(m, width.saturating_sub(9).max(8))),
+            dim,
+        )));
+    }
+    if r.cached > 0 {
+        lines.push(Line::from(vec![
+            Span::styled("  prompt cache: ", dim),
+            Span::styled(
+                format!("{} cached ({}%)", r.cached, pct(r.cached, r.input)),
+                fg(Color::Magenta),
+            ),
+            Span::styled(" of the input tokens", dim),
+        ]));
+    }
+    lines.extend(usage_bar(r, width.saturating_sub(2)));
+    lines.push(match (r.cost, r.price) {
+        (Some(c), Some((pi, po))) => Line::from(vec![
+            Span::styled("  estimated cost: ", dim),
+            Span::styled(format!("about ${c:.4}"), fg(Color::Yellow)),
+            Span::styled(
+                format!(
+                    " (list ${pi}/M in, ${po}/M out{})",
+                    if r.cached > 0 {
+                        "; cache reads 10%"
+                    } else {
+                        ""
+                    }
+                ),
+                dim,
+            ),
+        ]),
+        _ => Line::from(Span::styled(
+            "  estimated cost: unknown (no list price for this model)",
+            dim,
+        )),
+    });
+    lines
 }
 
 fn indicator_line(s: &ChatState, hidden_below: usize) -> Option<Line<'static>> {
@@ -493,10 +639,7 @@ fn draw_screen(f: &mut Frame, s: &ChatState) {
     if let Some(m) = &menu {
         super::menu::draw_popup(f, area, input_area, m);
     }
-    f.render_widget(
-        Paragraph::new(status_line(s)).style(Style::default().add_modifier(Modifier::REVERSED)),
-        status_area,
-    );
+    f.render_widget(Paragraph::new(Line::from(status_spans(s))), status_area);
 }
 
 #[cfg(test)]
@@ -772,7 +915,8 @@ mod tests {
 
     #[test]
     fn panel_sits_above_the_input_and_status_shows_cost_split() {
-        let s = with_workers();
+        let mut s = with_workers();
+        s.agents.list_view = true;
         for (w, h) in [(80u16, 24u16), (120, 30), (50, 20)] {
             let out = dump(&s, w, h);
             let rows: Vec<&str> = out.lines().collect();
@@ -1103,6 +1247,169 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    fn colours(spans: &[Span<'static>]) -> Vec<(String, Option<Color>)> {
+        spans
+            .iter()
+            .map(|sp| (sp.content.to_string(), sp.style.fg))
+            .collect()
+    }
+
+    fn coloured(spans: &[Span<'static>], text: &str) -> Option<Color> {
+        spans
+            .iter()
+            .find(|sp| sp.content.contains(text))
+            .and_then(|sp| sp.style.fg)
+    }
+
+    #[test]
+    fn status_spans_colour_each_segment_and_keep_the_plain_text() {
+        let mut s = ChatState {
+            model: Some("some-very-long-model-name-that-goes-on-and-on".into()),
+            usage: pipishrimp_protocol::TokenUsage {
+                input_tokens: 300,
+                output_tokens: 7,
+                cache_read_tokens: 200,
+                ..Default::default()
+            },
+            price: Some((3.0, 15.0)),
+            ..Default::default()
+        };
+        let sp = status_spans(&s);
+        assert_eq!(coloured(&sp, "in 300"), Some(Color::Cyan));
+        assert_eq!(coloured(&sp, "out 7"), Some(Color::Green));
+        assert_eq!(coloured(&sp, "66% cached"), Some(Color::Magenta));
+        assert_eq!(coloured(&sp, "≈$"), Some(Color::Yellow));
+        let plain: String = sp.iter().map(|x| x.content.as_ref()).collect();
+        assert_eq!(plain, status_line(&s));
+        assert!(plain.starts_with(" some-very-long-model-name"), "{plain}");
+        // no cache read: no cached segment
+        s.usage.cache_read_tokens = 0;
+        assert!(!status_line(&s).contains("cached"));
+        // cache larger than input never exceeds 100%
+        s.usage.cache_read_tokens = 900;
+        assert!(status_line(&s).contains("100% cached"));
+        // model dim, session id dim
+        s.session_id = Some("abcdefghijkl".into());
+        let sp = status_spans(&s);
+        assert!(sp[0].style.add_modifier.contains(Modifier::DIM));
+        assert!(sp
+            .last()
+            .unwrap()
+            .style
+            .add_modifier
+            .contains(Modifier::DIM));
+        assert_eq!(sp.last().unwrap().content, "#abcdefgh");
+        let _ = colours(&sp);
+    }
+
+    #[test]
+    fn status_spans_colour_orchestrator_cost_and_saved() {
+        let mut s = ChatState::default();
+        s.agents.cost_update(0.5, 0.25, Some(0.3));
+        let sp = status_spans(&s);
+        assert_eq!(
+            coloured(&sp, "orch $0.50 · workers $0.25"),
+            Some(Color::Yellow)
+        );
+        assert_eq!(coloured(&sp, "saved ≈ $0.30"), Some(Color::Green));
+    }
+
+    #[test]
+    fn bar_cells_are_proportional_and_fill_the_width() {
+        assert_eq!(bar_cells([0, 0, 0], 24), [0; 3]);
+        assert_eq!(bar_cells([100, 0, 0], 24), [24, 0, 0]);
+        assert_eq!(bar_cells([50, 50, 0], 10), [5, 5, 0]);
+        // a tiny non-zero part still shows one cell
+        let c = bar_cells([1_000_000, 0, 1], 24);
+        assert_eq!(c, [23, 0, 1]);
+        for parts in [[7, 11, 13], [1, 1, 1], [5, 1000, 3], [0, 3, 3]] {
+            for w in [3, 10, 24] {
+                let c = bar_cells(parts, w);
+                assert_eq!(c.iter().sum::<usize>(), w, "{parts:?} {w} {c:?}");
+            }
+        }
+    }
+
+    fn report(input: u64, cached: u64, output: u64) -> UsageReport {
+        UsageReport {
+            input,
+            cached,
+            output,
+            model: Some("m".into()),
+            cost: Some(1.5),
+            price: Some((3.0, 15.0)),
+        }
+    }
+
+    #[test]
+    fn usage_block_renders_coloured_through_the_real_path() {
+        let mut s = ChatState::default();
+        s.blocks.push(Block::Usage(report(1000, 500, 250)));
+        let t = term(&s, 80, 14);
+        let buf = t.backend().buffer().clone();
+        let out = dump(&s, 80, 14);
+        assert!(
+            out.contains("usage this session: 1000 in / 250 out tokens")
+                && out.contains("500 cached (50%)")
+                && out.contains("about $1.5000")
+                && out.contains("cache reads 10%"),
+            "{out}"
+        );
+        // bar: 1000 total = 500 uncached, 500 cached, 250 out -> 24 cells split 10/10/4 (+-1)
+        let mut seen = Vec::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                if c.symbol() == "▇" {
+                    seen.push(c.fg);
+                }
+            }
+        }
+        assert_eq!(seen.len(), 24);
+        for col in [Color::Cyan, Color::Magenta, Color::Green] {
+            assert!(seen.contains(&col), "{col:?}");
+        }
+        let first = seen.iter().position(|c| *c == Color::Magenta).unwrap();
+        let last_cyan = seen.iter().rposition(|c| *c == Color::Cyan).unwrap();
+        assert!(last_cyan < first, "cyan before magenta");
+    }
+
+    #[test]
+    fn usage_block_without_tokens_cache_or_price_has_no_bar() {
+        let r = UsageReport {
+            input: 0,
+            cached: 0,
+            output: 0,
+            model: None,
+            cost: None,
+            price: None,
+        };
+        let lines = usage_lines(&r, 80);
+        let text: String = lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|x| x.content.to_string()))
+            .collect();
+        assert!(
+            !text.contains('▇') && !text.contains("cache") && text.contains("unknown"),
+            "{text}"
+        );
+        assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn usage_block_truncates_a_long_model_name_to_the_width() {
+        let mut r = report(10, 0, 10);
+        r.model = Some("x".repeat(200));
+        for l in usage_lines(&r, 40).iter().skip(1).take(1) {
+            let w: usize = l
+                .spans
+                .iter()
+                .map(|x| unicode_width::UnicodeWidthStr::width(x.content.as_ref()))
+                .sum();
+            assert!(w <= 40, "{w}");
         }
     }
 }

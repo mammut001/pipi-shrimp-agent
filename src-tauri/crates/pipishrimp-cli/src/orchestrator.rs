@@ -47,7 +47,10 @@ pub fn set_worker_model(
     let model = model.trim();
     let clear = matches!(model.to_lowercase().as_str(), "" | "none" | "unset");
     match role.as_str() {
-        "default" => s.default_worker_model = (!clear).then(|| model.to_string()),
+        "default" => {
+            s.default_worker_model = (!clear).then(|| model.to_string());
+            s.worker_model_chosen = !clear;
+        }
         r if ROLES.contains(&r) => {
             if clear {
                 s.worker_models.remove(r);
@@ -63,6 +66,78 @@ pub fn set_worker_model(
         }
     }
     Ok(())
+}
+
+/// Model id as the user (or a provider list) gave it: trimmed, no whitespace or control
+/// characters, at most 128 chars. `None` otherwise (ids from providers are untrusted text).
+pub fn clean_model_id(id: &str) -> Option<String> {
+    let id = id.trim();
+    let ok = !id.is_empty()
+        && id.chars().count() <= 128
+        && !id.chars().any(|c| c.is_whitespace() || c.is_control());
+    ok.then(|| id.to_string())
+}
+
+/// `/orchestrate main <id>`: the orchestrator (main agent) model. Empty / `none` / `unset` goes
+/// back to the session model.
+pub fn set_main_model(s: &mut OrchestratorSettings, model: &str) {
+    let m = model.trim();
+    let clear = matches!(m.to_lowercase().as_str(), "" | "none" | "unset");
+    s.orchestrator_model = (!clear).then(|| m.to_string());
+}
+
+/// Applies `/orchestrate main|worker <id>` to `s`; the returned text is the confirming notice.
+pub fn choose_model(
+    s: &mut OrchestratorSettings,
+    worker: bool,
+    id: &str,
+) -> Result<String, String> {
+    let id = clean_model_id(id).ok_or("not a usable model id (no spaces or control characters)")?;
+    if worker {
+        set_worker_model(s, "default", &id)?;
+        Ok(format!("worker (sub-agent) model set to {id}"))
+    } else {
+        set_main_model(s, &id);
+        Ok(format!("main agent model set to {id}"))
+    }
+}
+
+/// Status lines for `/orchestrate`: the main and worker models and where each came from.
+pub fn choices_text(s: &OrchestratorSettings, session_model: Option<&str>) -> String {
+    let main = match &s.orchestrator_model {
+        Some(m) => format!("{m} (your choice)"),
+        None => format!(
+            "{} (the session model; change with /orchestrate main)",
+            session_model.unwrap_or("default")
+        ),
+    };
+    let worker = match (&s.default_worker_model, s.worker_chosen()) {
+        (Some(m), true) => format!("{m} (your choice)"),
+        (Some(m), false) => format!("{m} (suggested default; change with /orchestrate worker)"),
+        (None, _) => "the main model (change with /orchestrate worker)".to_string(),
+    };
+    let mut out = format!("  main agent model: {main}\n  worker model:     {worker}");
+    for (role, m) in &s.worker_models {
+        out.push_str(&format!("\n  worker {role}: {m} (your choice)"));
+    }
+    out
+}
+
+/// The one-time invitation shown when orchestrator mode is switched on before the user ever chose
+/// a worker model. Returns the text once and records that in `s` (the caller saves it).
+pub fn take_worker_hint(s: &mut OrchestratorSettings) -> Option<String> {
+    if s.worker_chosen() || s.worker_hint_shown {
+        return None;
+    }
+    s.worker_hint_shown = true;
+    let now = match &s.default_worker_model {
+        Some(m) => format!("Workers will use {m} (suggested)"),
+        None => "Workers will use the main model".to_string(),
+    };
+    Some(format!(
+        "tip: you can pick your own sub-agent model. {now}. Type /orchestrate worker to choose \
+         from the models your key can use (Enter picks, Esc skips), or ignore this to keep it."
+    ))
 }
 
 /// Orchestrator config for `run`: on with `--orchestrate` or a saved `enabled = true`;
@@ -175,6 +250,64 @@ mod tests {
         assert!(set_worker_model(&mut s, "boss", "m")
             .unwrap_err()
             .contains("unknown role"));
+    }
+
+    #[test]
+    fn main_model_choices_and_hint() {
+        let mut s = OrchestratorSettings::default();
+        let t = choices_text(&s, Some("sess-1"));
+        assert!(
+            t.contains("sess-1 (the session model") && t.contains("the main model"),
+            "{t}"
+        );
+        // The suggested default is not a user choice; the hint names it once.
+        apply_suggestion(&mut s, "anthropic", &l(&["claude-haiku-9"]));
+        assert!(choices_text(&s, None).contains("claude-haiku-9 (suggested default"));
+        let hint = take_worker_hint(&mut s).unwrap();
+        assert!(hint.contains("claude-haiku-9") && hint.contains("/orchestrate worker"));
+        assert!(s.worker_hint_shown);
+        assert_eq!(take_worker_hint(&mut s), None, "shown only once");
+        // A user choice: marked, shown as such, and never hinted.
+        let mut c = OrchestratorSettings::default();
+        set_worker_model(&mut c, "default", "mine").unwrap();
+        set_main_model(&mut c, "big");
+        assert!(c.worker_chosen() && c.orchestrator_model.as_deref() == Some("big"));
+        let t = choices_text(&c, None);
+        assert!(
+            t.contains("big (your choice)") && t.contains("mine (your choice)"),
+            "{t}"
+        );
+        assert_eq!(take_worker_hint(&mut c), None);
+        set_main_model(&mut c, "none");
+        assert_eq!(c.orchestrator_model, None);
+        set_worker_model(&mut c, "default", "none").unwrap();
+        assert!(!c.worker_chosen());
+    }
+
+    #[test]
+    fn choose_model_applies_per_role() {
+        let mut s = OrchestratorSettings::default();
+        let n = choose_model(&mut s, true, " w-1 ").unwrap();
+        assert!(n.contains("worker") && n.contains("w-1"), "{n}");
+        let n = choose_model(&mut s, false, "m-1").unwrap();
+        assert!(n.contains("main") && n.contains("m-1"), "{n}");
+        assert_eq!(s.default_worker_model.as_deref(), Some("w-1"));
+        assert_eq!(s.orchestrator_model.as_deref(), Some("m-1"));
+        assert!(s.worker_model_chosen);
+        assert!(choose_model(&mut s, true, "bad id").is_err());
+        assert_eq!(s.default_worker_model.as_deref(), Some("w-1"));
+    }
+
+    #[test]
+    fn model_ids_are_scrubbed() {
+        assert_eq!(
+            clean_model_id("  claude-x-1 ").as_deref(),
+            Some("claude-x-1")
+        );
+        assert_eq!(clean_model_id("a b"), None);
+        assert_eq!(clean_model_id("a\u{1b}[31m"), None);
+        assert_eq!(clean_model_id(""), None);
+        assert_eq!(clean_model_id(&"m".repeat(129)), None);
     }
 
     #[test]

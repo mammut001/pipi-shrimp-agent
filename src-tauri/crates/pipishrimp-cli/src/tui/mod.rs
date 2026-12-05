@@ -3,6 +3,7 @@
 pub mod agents;
 pub mod app;
 pub mod commands;
+pub mod graph;
 pub mod input;
 pub mod markdown;
 pub mod menu;

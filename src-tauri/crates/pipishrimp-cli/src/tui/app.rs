@@ -807,6 +807,13 @@ async fn handle_action(
             }
             Command::Research(Some(arg)) => research_command(&arg, chat, svc),
             Command::Orchestrate(arg) => orchestrate(arg, chat, client.as_ref(), store).await,
+            Command::OrchestrateStatus => {
+                let t = orchestrate_status(chat);
+                chat.notice(t);
+            }
+            Command::OrchestrateModel { worker, model } => {
+                orchestrate_model(worker, model, chat, client.as_ref()).await
+            }
             Command::Agents { list } => {
                 if let (Some(c), Some(sid)) = (client.as_ref(), chat.session_id.clone()) {
                     if let Ok(l) = c.agent_list(&sid).await {
@@ -909,8 +916,8 @@ async fn handle_action(
                 chat.notice(if had { "goal cleared (the current turn, if any, finishes)" } else { "no goal set" });
             }
             Command::Usage => {
-                let t = chat.usage_text();
-                chat.notice(t);
+                let r = chat.usage_report();
+                chat.blocks.push(super::state::Block::Usage(r));
             }
             Command::Quit => return true,
             other => {
@@ -1084,6 +1091,40 @@ async fn orchestrate(
             }
         }
     }
+    let hint = if on {
+        crate::orchestrator::take_worker_hint(&mut settings)
+    } else {
+        None
+    };
+    let saved = push_orchestrator(chat, client, &settings).await;
+    let workers = match (&suggested, &settings.default_worker_model) {
+        (Some(m), _) => {
+            format!("workers on {m} (suggested, the cheapest-looking model your key lists)")
+        }
+        (None, Some(m)) => format!("workers on {m}"),
+        (None, None) => "workers use the same model (choose one with /orchestrate worker)".into(),
+    };
+    chat.notice(if on {
+        format!(
+            "orchestrator mode on: the model delegates work to parallel agents; {workers}{}{}",
+            if saved { "" } else { " (this session only)" },
+            hint.map(|h| format!("\n{h}")).unwrap_or_default()
+        )
+    } else {
+        format!(
+            "orchestrator mode off{}",
+            if saved { "" } else { " (this session only)" }
+        )
+    });
+}
+
+/// Updates the in-memory config, tells the core and saves `settings` (never the API key).
+/// Returns whether the file was written.
+async fn push_orchestrator(
+    chat: &mut ChatState,
+    client: Option<&Client>,
+    settings: &config::OrchestratorSettings,
+) -> bool {
     chat.agents.cfg = settings.to_protocol();
     if let Some(c) = client {
         match c.config_set_orchestrator(&chat.agents.cfg).await {
@@ -1096,33 +1137,120 @@ async fn orchestrate(
             Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
         }
     }
-    let saved = config::save_orchestrator(settings.clone());
-    let workers = match (&suggested, &settings.default_worker_model) {
-        (Some(m), _) => {
-            format!("workers on {m} (suggested, the cheapest-looking model your key lists)")
-        }
-        (None, Some(m)) => format!("workers on {m}"),
-        (None, None) => {
-            "workers use the same model (set one with `config set worker-model default <id>`)"
-                .into()
-        }
+    config::save_orchestrator(settings.clone())
+}
+
+fn saved_orchestrator() -> config::OrchestratorSettings {
+    config::load()
+        .ok()
+        .flatten()
+        .and_then(|c| c.orchestrator)
+        .unwrap_or_default()
+}
+
+/// `/orchestrate status`: on/off and where the main and worker models come from.
+fn orchestrate_status(chat: &ChatState) -> String {
+    let s = saved_orchestrator();
+    format!(
+        "orchestrator mode {}\n{}\n  change: /orchestrate main, /orchestrate worker (opens your model list)",
+        if chat.agents.enabled() { "on" } else { "off" },
+        crate::orchestrator::choices_text(&s, chat.model.as_deref())
+    )
+}
+
+/// `/orchestrate main|worker [id]`: with an id set it; without, put the role in the input so the
+/// model popup (live list, built-in suggestions on failure) is the picker: Enter applies, Esc cancels.
+async fn orchestrate_model(
+    worker: bool,
+    model: Option<String>,
+    chat: &mut ChatState,
+    client: Option<&Client>,
+) {
+    let role = if worker { "worker" } else { "main" };
+    let Some(id) = model else {
+        chat.input.set(&format!("/orchestrate {role} "));
+        chat.notice(format!(
+            "pick the {} model: Up/Down choose, Enter applies, Esc cancels{}",
+            if worker {
+                "sub-agent (worker)"
+            } else {
+                "main agent"
+            },
+            if chat.model_source.is_some() {
+                " (your key's models load in the background; built-in suggestions until then)"
+            } else {
+                " (no key to list models with: built-in suggestions; type any id)"
+            }
+        ));
+        return;
     };
-    chat.notice(if on {
-        format!(
-            "orchestrator mode on: the model delegates work to parallel agents; {workers}{}",
-            if saved { "" } else { " (this session only)" }
-        )
-    } else {
-        format!(
-            "orchestrator mode off{}",
-            if saved { "" } else { " (this session only)" }
-        )
-    });
+    let mut settings = saved_orchestrator();
+    match crate::orchestrator::choose_model(&mut settings, worker, &id) {
+        Ok(text) => {
+            let saved = push_orchestrator(chat, client, &settings).await;
+            chat.notice(format!(
+                "{text}{}",
+                if saved { "" } else { " (this session only)" }
+            ));
+        }
+        Err(e) => chat.notice(format!("/orchestrate {role}: {e}")),
+    }
 }
 
 #[cfg(test)]
 mod session_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn orchestrate_model_choices_persist_and_the_hint_shows_once() {
+        // Temp config dir (thread-local); the keychain is never touched: no store is used.
+        let dir = tempfile::tempdir().unwrap();
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
+        config::save(&config::Config {
+            provider: Some("anthropic".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut chat = ChatState::default();
+        let last = |c: &ChatState| match c.blocks.last() {
+            Some(super::super::state::Block::Notice(n)) => n.clone(),
+            _ => String::new(),
+        };
+        // No id: the role goes into the input so the model popup is the picker.
+        orchestrate_model(true, None, &mut chat, None).await;
+        assert_eq!(chat.input.text(), "/orchestrate worker ");
+        assert!(saved_orchestrator().default_worker_model.is_none());
+        // An id applies, persists and names role and model.
+        orchestrate_model(true, Some("cheap-1".into()), &mut chat, None).await;
+        assert!(last(&chat).contains("worker") && last(&chat).contains("cheap-1"));
+        orchestrate_model(false, Some("big-1".into()), &mut chat, None).await;
+        assert!(last(&chat).contains("main agent") && last(&chat).contains("big-1"));
+        orchestrate_model(false, Some("bad id".into()), &mut chat, None).await;
+        let s = saved_orchestrator();
+        assert_eq!(s.default_worker_model.as_deref(), Some("cheap-1"));
+        assert_eq!(s.orchestrator_model.as_deref(), Some("big-1"));
+        assert!(s.worker_model_chosen);
+        let wire = config::load_orchestrator();
+        assert_eq!(wire.default_worker_model.as_deref(), Some("cheap-1"));
+        assert_eq!(wire.orchestrator_model.as_deref(), Some("big-1"));
+        assert!(orchestrate_status(&chat).contains("cheap-1 (your choice)"));
+        // The API-key related config fields are untouched.
+        assert_eq!(
+            config::load().unwrap().unwrap().provider.as_deref(),
+            Some("anthropic")
+        );
+        // One-time hint: shown by the first take, recorded in the config, then never again.
+        let mut fresh = saved_orchestrator();
+        fresh.worker_model_chosen = false;
+        fresh.default_worker_model = None;
+        fresh.orchestrator_model = None;
+        assert!(crate::orchestrator::take_worker_hint(&mut fresh).is_some());
+        assert!(config::save_orchestrator(fresh));
+        assert!(saved_orchestrator().worker_hint_shown);
+        let mut again = saved_orchestrator();
+        assert!(crate::orchestrator::take_worker_hint(&mut again).is_none());
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
+    }
     use crate::client::SessionSummary;
 
     fn s(id: &str, title: Option<&str>, updated: i64, folder: Option<&str>) -> SessionSummary {

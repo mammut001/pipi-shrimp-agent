@@ -16,6 +16,7 @@ use ratatui::Frame;
 use unicode_width::UnicodeWidthChar;
 
 use super::agents::{first_line, fmt_elapsed, fmt_usage, fmt_usd, role_name, short_model, Worker};
+use super::graph::{render_graph, GraphNode};
 use super::markdown;
 use super::render::{scrollback_lines, spinner};
 use super::state::ChatState;
@@ -37,7 +38,7 @@ pub fn role_color(r: AgentRole) -> Color {
         AgentRole::Explore => Color::Cyan,
         AgentRole::Code => Color::Magenta,
         AgentRole::Review => Color::Yellow,
-        AgentRole::General => Color::White,
+        AgentRole::General => Color::Gray,
     }
 }
 
@@ -323,13 +324,64 @@ fn worker_row(
 }
 
 fn hint(width: usize) -> &'static str {
-    if width >= 72 {
-        "↑↓ select · Enter transcript · x cancel · Space fold · Esc leave"
+    // The long hint is 79 columns and the footer indents it by up to 5.
+    if width >= 86 {
+        "↑↓ select · Enter transcript · x cancel · v list/graph · Space fold · Esc leave"
     } else if width >= 44 {
         "↑↓ · Enter open · x cancel · Esc"
     } else {
         "Enter · x · Esc"
     }
+}
+
+/// Header + fan-out graph (+ hint when focused); `None` falls back to the list.
+fn graph_lines(s: &ChatState, width: usize, max_rows: usize) -> Option<Vec<Line<'static>>> {
+    let a = &s.agents;
+    if a.list_view || width > u16::MAX as usize {
+        return None;
+    }
+    let focused = a.focused;
+    let rows = max_rows.saturating_sub(1 + usize::from(focused));
+    let nodes: Vec<GraphNode> = a
+        .workers
+        .iter()
+        .enumerate()
+        .map(|(i, w)| GraphNode {
+            role: w.role,
+            status: w.status,
+            cancelling: w.cancelling,
+            task: first_line(&w.task).to_string(),
+            elapsed: fmt_elapsed(w.elapsed_ms(), false),
+            activity: activity_text(w),
+            age_ms: if w.base_ms == 0 {
+                w.started.elapsed().as_millis() as u64
+            } else {
+                u64::MAX
+            },
+            selected: focused && i == a.selected,
+        })
+        .collect();
+    let g = render_graph(&nodes, s.tick, width as u16, rows as u16);
+    if g.is_empty() {
+        return None;
+    }
+    let mut lines = vec![header(s, width)];
+    lines.extend(g);
+    if focused {
+        lines.push(clip_line(
+            Line::from(Span::styled(
+                format!("   {}", hint(width)),
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM),
+            )),
+            width,
+        ));
+    }
+    Some(lines)
+}
+
+fn activity_text(w: &Worker) -> Option<String> {
+    let (t, _) = activity(w);
+    Some(t).filter(|t| !t.is_empty())
 }
 
 /// The panel as lines (at most `max_rows`, never wider than `width`); empty when it is not shown.
@@ -340,6 +392,9 @@ pub fn panel_lines(s: &ChatState, width: usize, max_rows: usize) -> Vec<Line<'st
     }
     if a.collapsed || max_rows < 3 {
         return vec![single_line(s, width)];
+    }
+    if let Some(lines) = graph_lines(s, width, max_rows) {
+        return lines;
     }
     let n = a.workers.len();
     let avail = max_rows - 1; // header
@@ -540,6 +595,7 @@ mod tests {
 
     fn state(n: usize) -> ChatState {
         let mut s = ChatState::default();
+        s.agents.list_view = true;
         for i in 1..=n {
             s.agents.started(
                 &format!("a{i}"),
@@ -790,5 +846,44 @@ mod tests {
         // first running worker is a8 and it is within the window; a1 is not
         assert!(rows.iter().any(|r| r.contains("starting…")), "{rows:#?}");
         assert!(rows.last().unwrap().contains("more"));
+    }
+
+    fn graph_state(n: usize) -> ChatState {
+        let mut s = state(n);
+        s.agents.list_view = false;
+        for w in &mut s.agents.workers {
+            w.base_ms = 5_000; // not a fresh spawn: no draw-in animation
+        }
+        s
+    }
+
+    #[test]
+    fn graph_is_the_default_expanded_view() {
+        let mut s = graph_state(3);
+        let rows: Vec<String> = panel_lines(&s, 80, 8).iter().map(text).collect();
+        assert_eq!(rows.len(), 4, "{rows:#?}");
+        assert!(rows[0].contains("orchestrator"));
+        assert!(rows[1].contains('╭') && rows[2].contains("◉ main") && rows[3].contains('╰'));
+        assert!(rows.iter().all(|r| cw(r) <= 80));
+        // narrow terminals and the `v` toggle give the list back
+        let narrow: Vec<String> = panel_lines(&s, 40, 8).iter().map(text).collect();
+        assert!(narrow.iter().all(|r| !r.contains("◉ main")));
+        s.agents.list_view = true;
+        let list: Vec<String> = panel_lines(&s, 80, 8).iter().map(text).collect();
+        assert!(list[1].contains("├─") && !list.iter().any(|r| r.contains("◉ main")));
+    }
+
+    #[test]
+    fn graph_shows_selection_hint_and_collapses() {
+        let mut s = graph_state(10);
+        s.agents.focused = true;
+        s.agents.selected = 9;
+        let rows: Vec<String> = panel_lines(&s, 90, 8).iter().map(text).collect();
+        assert_eq!(rows.len(), 8, "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains('▸')), "{rows:#?}");
+        assert!(rows[6].contains("+") && rows[6].contains("more"));
+        assert!(rows[7].contains("v list/graph"));
+        s.agents.collapsed = true;
+        assert_eq!(panel_lines(&s, 90, 8).len(), 1);
     }
 }

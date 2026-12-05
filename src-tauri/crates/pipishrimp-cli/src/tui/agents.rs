@@ -143,6 +143,7 @@ fn est_lines(b: &Block) -> usize {
         | Block::Error(t) => t.matches('\n').count() + 1,
         Block::Tool { .. } => 2,
         Block::Agent { .. } => 1,
+        Block::Usage(_) => 5,
     }
 }
 
@@ -317,6 +318,8 @@ pub struct Agents {
     pub collapsed: bool,
     /// `/agents` hid the panel.
     pub hidden: bool,
+    /// `v` in the panel: plain list instead of the fan-out graph.
+    pub list_view: bool,
     /// Agent id whose live transcript fills the screen.
     pub view: Option<String>,
     /// Transcript overlay: lines scrolled up from the bottom (0 = follow), plus renderer feedback.
