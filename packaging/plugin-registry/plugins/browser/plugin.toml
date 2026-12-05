@@ -18,10 +18,11 @@ file = "commands/browse.md"
 
 # Microsoft's Playwright MCP server, pinned. Needs Node.js 20+ (npx) and Google Chrome.
 # Snapshots, screenshots and console logs go to {data_dir}, never into your project.
+# --no-webmcp: a page cannot register tools of its own for the agent (WebMCP).
 [[mcp_servers]]
 name    = "playwright"
 command = "npx"
-args    = ["-y", "@playwright/mcp@0.0.86", "--output-dir", "{data_dir}/output"]
+args    = ["-y", "@playwright/mcp@0.0.86", "--output-dir", "{data_dir}/output", "--no-webmcp"]
 timeout_secs = 120
 tools = [
   # read the page

@@ -52,7 +52,8 @@ Each manifest lists every tool the server offers with a claim the core clamps:
 
 In `ask` mode the medium and high tools prompt, and "Allow for this session" covers one tool for the rest of
 the session. The `chrome` plugin starts its server with JavaScript evaluation, performance, memory and
-emulation tools turned off, usage statistics off and sensitive network headers redacted.
+emulation tools turned off, usage statistics off and sensitive network headers redacted. The `browser` plugin
+starts Playwright MCP with `--no-webmcp`, so a page cannot register tools of its own for the agent.
 
 The skills (`web-browsing`, `your-chrome`) tell the model to treat page text as untrusted, never to type
 secrets it was not given, and to stop before anything that spends money, sends, posts or deletes.

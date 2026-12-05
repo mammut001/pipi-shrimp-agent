@@ -6,6 +6,7 @@ Browser automation for pipishrimp: the agent drives a real Chrome window through
 - Tools appear as `browser__playwright__browser_*` and go through the normal permission prompt.
   Reading tools (snapshot, find, screenshot, console, network) are read-only; clicking and typing ask
   in `ask` mode; running JavaScript and uploading files are high risk.
+- Pages cannot add tools of their own (`--no-webmcp`).
 - `/browse <task>` sends a browsing task; the `web-browsing` skill tells the model how to use the tools.
 - The browser is visible and keeps its profile (and your logins) per project folder.
 - Snapshots, screenshots and console logs are written to the plugin's data folder
