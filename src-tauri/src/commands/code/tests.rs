@@ -83,32 +83,6 @@ fn execute_bash_for_tool_returns_sanitized_structured_response() {
     let _ = std::fs::remove_dir_all(work_dir);
 }
 
-#[test]
-fn execute_bash_for_tool_rejects_dangerous_commands() {
-    let work_dir = std::env::temp_dir().join(format!("pipi-code-danger-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&work_dir).expect("temp dir should exist");
-
-    let error = execute_bash_for_tool(
-        "rm -rf /",
-        None,
-        Some(work_dir.to_string_lossy().as_ref()),
-        Some(5),
-        Some("dangerous-command"),
-        None,
-        None,
-    )
-    .expect_err("dangerous command should be blocked");
-
-    let message = error.to_string();
-    assert!(
-        message.contains("Command blocked for safety")
-            || message.contains("Dangerous command blocked"),
-        "unexpected error: {message}"
-    );
-
-    let _ = std::fs::remove_dir_all(work_dir);
-}
-
 #[tokio::test]
 async fn execute_python_session_times_out_on_no_sentinel() {
     let work_dir = std::env::temp_dir().join(format!("pipi-code-pysess-{}", Uuid::new_v4()));

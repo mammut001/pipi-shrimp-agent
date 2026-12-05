@@ -1,0 +1,265 @@
+//! Compact, human-readable summaries of tool calls and results.
+
+use unicode_width::UnicodeWidthChar;
+
+/// Truncate to `max` display columns, appending an ellipsis when cut.
+pub fn truncate(s: &str, max: usize) -> String {
+    let total: usize = s.chars().map(|c| c.width().unwrap_or(0)).sum();
+    if total <= max {
+        return s.to_string();
+    }
+    let mut w = 0;
+    let mut out = String::new();
+    for c in s.chars() {
+        let cw = c.width().unwrap_or(0);
+        if w + cw > max.saturating_sub(1) {
+            break;
+        }
+        out.push(c);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+fn first_line(s: &str) -> &str {
+    s.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+}
+
+fn str_field<'a>(v: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| v.get(*k).and_then(|x| x.as_str()))
+        .filter(|s| !s.is_empty())
+}
+
+/// `write_file notes.txt`, `execute_command: ls -la`, ... (single line, untruncated).
+pub fn summarize_tool(name: &str, args: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(args) else {
+        let one = args.split_whitespace().collect::<Vec<_>>().join(" ");
+        return if one.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name} {one}")
+        };
+    };
+    if let Some(cmd) = str_field(&v, &["command", "cmd", "script"]) {
+        return format!("{name}: {}", first_line(cmd));
+    }
+    if name == "edit_file" {
+        if let Some(p) = str_field(&v, &["path", "file_path"]) {
+            let n = v
+                .get("edits")
+                .and_then(|e| e.as_array())
+                .map_or(1, |a| a.len());
+            return format!("{name} {p} ({n} edit{})", if n == 1 { "" } else { "s" });
+        }
+    }
+    if let Some(p) = str_field(
+        &v,
+        &[
+            "path",
+            "file_path",
+            "filepath",
+            "file",
+            "filename",
+            "target_file",
+        ],
+    ) {
+        return format!("{name} {p}");
+    }
+    if let Some(q) = str_field(&v, &["query", "pattern", "url", "q", "text"]) {
+        return format!("{name}: {}", first_line(q));
+    }
+    if let Some(obj) = v.as_object() {
+        if let Some(s) = obj
+            .values()
+            .find_map(|x| x.as_str().filter(|s| !s.is_empty()))
+        {
+            return format!("{name}: {}", first_line(s));
+        }
+        if obj.is_empty() {
+            return name.to_string();
+        }
+    }
+    let compact = v.to_string();
+    format!("{name} {compact}")
+}
+
+/// Paths under `cwd` shown relative (`cwd/src/a.rs` -> `src/a.rs`, `cwd` -> `.`).
+pub fn relative_to_cwd(text: &str, cwd: Option<&str>) -> String {
+    match cwd
+        .map(|d| d.trim_end_matches('/'))
+        .filter(|d| !d.is_empty())
+    {
+        Some(dir) => text.replace(&format!("{dir}/"), "").replace(dir, "."),
+        None => text.to_string(),
+    }
+}
+
+/// First non-empty line of a tool result, for the collapsed preview. Paths under the current
+/// working directory are shown relative, and extra output lines are counted (`(+N lines)`).
+pub fn result_preview(content: &str, max: usize) -> String {
+    let cwd = std::env::current_dir().ok();
+    result_preview_in(content, max, cwd.as_deref().and_then(|p| p.to_str()))
+}
+
+/// `execute_command` results are JSON (`{"status":..,"stdout":..,"exit_code":..}`): show what a
+/// person wants to see (the output, or why it failed) instead of the raw object.
+fn command_result_text(content: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(content.trim()).ok()?;
+    let obj = v.as_object()?;
+    if !obj.contains_key("status") || !(obj.contains_key("stdout") || obj.contains_key("stderr")) {
+        return None;
+    }
+    let text = |k: &str| {
+        obj.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let (stdout, stderr) = (text("stdout"), text("stderr"));
+    let code = obj.get("exit_code").and_then(|c| c.as_i64());
+    let timed_out = obj
+        .get("timed_out")
+        .and_then(|t| t.as_bool())
+        .unwrap_or(false);
+    if timed_out {
+        return Some("timed out".into());
+    }
+    match code {
+        Some(c) if c != 0 => {
+            let why = if stderr.is_empty() { stdout } else { stderr };
+            Some(if why.is_empty() {
+                format!("exit {c}")
+            } else {
+                format!("exit {c}: {why}")
+            })
+        }
+        _ => Some(if stdout.is_empty() { stderr } else { stdout }),
+    }
+}
+
+pub fn result_preview_in(content: &str, max: usize, cwd: Option<&str>) -> String {
+    let unwrapped = command_result_text(content);
+    let content = unwrapped.as_deref().unwrap_or(content);
+    let mut lines = content.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(first) = lines.next() else {
+        return "(no output)".to_string();
+    };
+    let more = lines.count();
+    let first = relative_to_cwd(first, cwd);
+    let suffix = match more {
+        0 => String::new(),
+        1 => "  (+1 line)".to_string(),
+        n => format!("  (+{n} lines)"),
+    };
+    let room = max.saturating_sub(suffix.chars().count()).max(8);
+    format!("{}{}", truncate(&first, room), suffix)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn paths_under_the_cwd_are_shown_relative() {
+        let cwd = Some("/work/proj");
+        assert_eq!(
+            relative_to_cwd("list_files /work/proj/src/a.rs", cwd),
+            "list_files src/a.rs"
+        );
+        assert_eq!(
+            relative_to_cwd("list_files /work/proj", cwd),
+            "list_files ."
+        );
+        assert_eq!(
+            relative_to_cwd("read_file /etc/hosts", cwd),
+            "read_file /etc/hosts"
+        );
+        assert_eq!(relative_to_cwd("x /work/proj/", Some("/work/proj/")), "x ");
+        assert_eq!(relative_to_cwd("read_file /a/b", None), "read_file /a/b");
+    }
+
+    #[test]
+    fn command_results_show_the_output_not_the_json() {
+        let ok = r#"{"execution_id":"x","status":"succeeded","stdout":"1 4 9\n16\n","stderr":"","exit_code":0}"#;
+        assert_eq!(result_preview_in(ok, 80, None), "1 4 9  (+1 line)");
+        let empty = r#"{"status":"succeeded","stdout":"","stderr":"","exit_code":0}"#;
+        assert_eq!(result_preview_in(empty, 80, None), "(no output)");
+        let bad =
+            r#"{"status":"failed","stdout":"","stderr":"cat: nope: No such file\n","exit_code":1}"#;
+        assert_eq!(
+            result_preview_in(bad, 80, None),
+            "exit 1: cat: nope: No such file"
+        );
+        let silent_fail = r#"{"status":"failed","stdout":"","stderr":"","exit_code":2}"#;
+        assert_eq!(result_preview_in(silent_fail, 80, None), "exit 2");
+        let slow = r#"{"status":"failed","stdout":"","stderr":"","exit_code":-1,"timed_out":true}"#;
+        assert_eq!(result_preview_in(slow, 80, None), "timed out");
+        // other JSON and plain text are untouched
+        assert_eq!(result_preview_in(r#"{"a":1}"#, 80, None), r#"{"a":1}"#);
+        assert_eq!(result_preview_in("hello", 80, None), "hello");
+    }
+
+    use super::*;
+
+    #[test]
+    fn summaries() {
+        assert_eq!(
+            summarize_tool("write_file", r#"{"path":"notes.txt","content":"x"}"#),
+            "write_file notes.txt"
+        );
+        assert_eq!(
+            summarize_tool(
+                "edit_file",
+                r#"{"path":"a.rs","edits":[{"old_text":"a","new_text":"b"},{"old_text":"c","new_text":"d"}]}"#
+            ),
+            "edit_file a.rs (2 edits)"
+        );
+        assert_eq!(
+            summarize_tool(
+                "edit_file",
+                r#"{"path":"a.rs","old_text":"a","new_text":"b"}"#
+            ),
+            "edit_file a.rs (1 edit)"
+        );
+        assert_eq!(
+            summarize_tool("execute_command", r#"{"command":"ls -la\necho hi"}"#),
+            "execute_command: ls -la"
+        );
+        assert_eq!(
+            summarize_tool("search", r#"{"query":"foo"}"#),
+            "search: foo"
+        );
+        assert_eq!(summarize_tool("noop", "{}"), "noop");
+        assert_eq!(summarize_tool("x", r#"{"n":3}"#), r#"x {"n":3}"#);
+        assert_eq!(summarize_tool("x", "not json"), "x not json");
+    }
+
+    #[test]
+    fn previews_and_truncate() {
+        assert_eq!(
+            result_preview_in("\n\n  first\nsecond", 40, None),
+            "first  (+1 line)"
+        );
+        assert_eq!(result_preview_in("a\nb\nc", 40, None), "a  (+2 lines)");
+        assert_eq!(result_preview_in("", 40, None), "(no output)");
+        assert_eq!(
+            result_preview_in(
+                "Successfully wrote 6 bytes to /work/proj/notes.txt",
+                80,
+                Some("/work/proj")
+            ),
+            "Successfully wrote 6 bytes to notes.txt"
+        );
+        assert_eq!(
+            result_preview_in("cwd is /work/proj", 80, Some("/work/proj/")),
+            "cwd is ."
+        );
+        assert_eq!(truncate("abcdef", 4), "abc…");
+        assert_eq!(truncate("abcd", 4), "abcd");
+        assert_eq!(truncate("你好世界", 5), "你好…");
+    }
+}

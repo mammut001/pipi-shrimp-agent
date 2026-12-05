@@ -1,0 +1,212 @@
+# Installing and using the `pipishrimp` CLI
+
+`pipishrimp` is the terminal front end to the pipi-shrimp-agent core. It is a
+single Rust binary with no Tauri/desktop dependencies. The desktop app runs on
+top of it (it spawns the bundled `pipishrimp serve`), and both use the same
+database (see [Files, data and uninstall](#files-data-and-uninstall)).
+
+## Install
+
+### Manual download (macOS and Linux)
+
+1. Download `pipishrimp-<version>-<target>.tar.gz` and its `.sha256` from the
+   [releases page](https://github.com/mammut001/pipi-shrimp-agent/releases)
+   (tags starting with `cli-v`; the CLI release is not marked "Latest").
+   Targets: `aarch64-apple-darwin`, `x86_64-apple-darwin`,
+   `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`.
+2. Verify, extract and put the binary on your `PATH`. The archive is flat: the
+   `pipishrimp` binary sits at its root.
+
+```sh
+shasum -a 256 -c pipishrimp-<version>-<target>.tar.gz.sha256   # sha256sum -c on Linux
+tar -xzf pipishrimp-<version>-<target>.tar.gz
+install -m 755 pipishrimp ~/.local/bin/    # or any directory on your PATH
+pipishrimp --version
+```
+
+**macOS:** the binary is unsigned (ad-hoc signed only). A file downloaded with a
+browser carries the quarantine attribute and Gatekeeper will refuse it; clear it
+with `xattr -d com.apple.quarantine pipishrimp`. Downloads made with `curl` or
+`gh release download` are not quarantined.
+
+**Linux:** needs `libdbus-1-3` at runtime (`sudo apt install libdbus-1-3`). The
+API key is kept in the OS keychain (secret service). Without a secret-service
+daemon (typical on servers and containers) pipishrimp falls back to a `0600` file
+`secrets.toml` in the config dir. To avoid storing a key at all, set the
+provider's environment variable instead (for example `ANTHROPIC_API_KEY` or
+`OPENAI_API_KEY`; `pipishrimp doctor` names the right one).
+
+**Windows:** the release workflow does not build Windows binaries. Build from
+source.
+
+### From source
+
+```sh
+cd src-tauri && cargo install --path crates/pipishrimp-cli
+```
+
+On Linux install `libdbus-1-dev` and `pkg-config` first.
+
+### Homebrew
+
+```sh
+brew tap mammut001/tap
+brew trust mammut001/tap     # recent Homebrew refuses formulae from taps you have not trusted
+brew install pipishrimp
+```
+
+The formula lives in `mammut001/homebrew-tap` (macOS arm64 / x86_64, Linux arm64 / x86_64). If you also keep a
+`pipishrimp` built from source on your `PATH`, check which one comes first: a Homebrew-installed binary has a
+different code signature, so macOS asks again for permission to read the saved API key.
+
+Maintainer note, per release: every `cli-v*` release carries the rendered formula as the asset `pipishrimp.rb`
+(rendered from the template in `packaging/homebrew/`). To publish it:
+
+```sh
+gh release download cli-vX.Y.Z -R mammut001/pipi-shrimp-agent -p pipishrimp.rb
+cp pipishrimp.rb path/to/homebrew-tap/Formula/pipishrimp.rb
+cd path/to/homebrew-tap && git add -A && git commit -m "pipishrimp X.Y.Z" && git push
+```
+
+The released asset is rendered by the workflow that was current at the tag; re-render with
+`packaging/scripts/render-formula.sh` when the template changed since. See `packaging/homebrew/README.md`.
+
+## Usage
+
+```sh
+pipishrimp                 # interactive session in the current directory (needs a terminal)
+pipishrimp -c              # continue this folder's latest chat
+pipishrimp run "<prompt>"  # run one task non-interactively and exit
+pipishrimp research run    # improve-until-plateau loop (plan it with /research in the chat; docs/cli-research.md)
+pipishrimp doctor          # check config, keychain, provider reachability and database location
+pipishrimp serve           # serve the core protocol over stdio for other front ends
+pipishrimp --help          # authoritative list of commands and flags
+```
+
+Other commands: `login`, `logout`, `config` (`show`, `export`, `set`), `models`,
+`context`, `plugin`. `pipishrimp <command> --help` is the source of truth for
+the options of each command; this document may lag behind it.
+
+## Permission modes
+
+pipishrimp runs in **turbo mode by default**: every tool call (file writes,
+shell commands) is auto-approved and nothing prompts. Use it in a project
+folder you trust, or in a disposable sandbox or container.
+
+There is no sandbox around the agent: the old blocklists for system directories, the
+"dangerous command" refusals and the allowed-roots check are deleted from the
+engine, so commands and file paths run as written (the shell is yours). (The
+desktop app keeps path checks only for the commands its webview can call, such as
+the terminal folder and database export.) The
+one guard is that **destructive calls are confirmed every single time**, in
+every mode including turbo: `rm`/`rmdir`/`unlink`/`shred`, `find -delete`,
+`git clean`, `git reset --hard`, force pushes, `git branch -D`, discarding
+checkouts, `dd`, `rsync --remove-source-files`, scripting one-liners that call a deletion API
+(`shutil.rmtree`, `os.remove`, `fs.rmSync`, `FileUtils.rm_rf`, ...), and tools whose name says
+delete/remove/drop. The check is a best-effort scan of the command text (a false alarm costs one
+confirmation; deliberately obfuscated commands are not caught). The prompt is
+preceded by a `⚠ destructive` notice, offers no "allow for the session" option,
+and a session grant never covers these calls. Where nobody can answer
+(`pipishrimp run`, orchestrator workers without a client) they are refused.
+A bound project folder still confines file tools to that folder (the
+orchestrator relies on it to scope workers).
+
+`pipishrimp run --permission-mode <mode>` (and the `permissionMode` protocol
+field) can still restrict a run:
+
+| Mode | Behavior |
+| --- | --- |
+| `allow-all` (default) | Everything runs without asking. |
+| `allow-read-only` | Only read-only tools run; writes and commands are refused. |
+| `deny` | Every tool call is refused; the model can only answer in text. |
+| `ask` | Opt-in: risky tools prompt for approval (TUI/desktop only). |
+
+## Sessions
+
+Every chat is saved (the same database the desktop app uses). `pipishrimp -c` (`--continue`) picks up the
+most recent session of the folder you start it in and shows where the conversation stopped. In the chat:
+`/sessions` lists this folder's sessions (newest first, with their age), `/sessions all` lists every folder,
+`/resume <id>` switches to one (Tab completes ids), `/new` starts a fresh one. A new session is named after
+its first message; `/rename <title>` changes the name. `/delete <id>` removes a saved session and its messages
+for good: it describes what it will delete and only does so when you repeat the same command (the current
+session and running ones cannot be deleted).
+Opening and closing the chat leaves nothing behind: the session a chat created on its own is deleted again when
+nothing was sent, and the next chat in the same folder removes untouched `CLI session` leftovers of killed chats
+(older than an hour).
+
+## Goals
+
+`/goal <condition>` keeps the agent working until a condition holds. The agent checks the condition itself
+(it can run the tests or read a file) and ends every turn with `GOAL MET`, `GOAL NOT MET: <what remains>` or
+`GOAL BLOCKED: <what it needs from you>`; the CLI sends the next turn until it is met, blocked or 20 turns
+have passed. `/goal` shows the current goal, `/goal clear` drops it (Ctrl-C and errors drop it too). Headless:
+`pipishrimp run "<task>" --goal "<condition>"` exits 0 only when the goal was met. For unattended runs also
+pass `--accept "<command>"`: a failing acceptance command rejects the run, which a goal alone cannot do.
+
+## Usage and cost
+
+`/usage` (alias `/cost`) shows this session's tokens, the share served from the provider's prompt cache and an
+estimated cost (cache reads at a tenth of the input price). The status line shows the same in colour: input
+cyan, output green, cached magenta, cost yellow. `run` prints `(N% cached)` in its summary line.
+
+Cost estimates use a price table. A fresh CLI uses the table built into the release; `pipishrimp pricing status`
+shows which one is in use and how old it is, and `pipishrimp pricing update` fetches the current public model
+prices (no API key needed) and saves them in the data directory (the desktop app refreshes the same file). A
+failed update keeps the previous table; `PIPISHRIMP_PRICING_URL` points the update at a mirror.
+
+## Orchestrator mode
+
+`/orchestrate` turns orchestrator mode on and opens a panel: **Left/Right** switch the agent (`main`, `subs` =
+the default for all sub-agents, `explore`, `code`, `review`, `general`, then your own profiles), **Up/Down**
+choose its model from the list your key can use, **Enter** applies and saves at once, **Delete** goes back to
+inherit, typing filters the list, **Esc** closes. The choices are saved in the `[orchestrator]` config table
+and shared with `run --orchestrate` and the desktop app.
+
+Sub-agents can be named: `/orchestrate profile add tester review [model]` creates a profile (a name, one of
+the four roles, an optional model and an optional prompt: `/orchestrate profile prompt tester <text>`); the
+main agent is told which profiles exist and can start one with `spawn_agent profile=tester`. `profile list`,
+`rm`, `model` and `prompt` manage them.
+
+As soon as the mode is on, the agents panel (Ctrl-G to focus) draws a fan-out graph: a `main` node and a dim
+standby node for every role and profile with the model it will use; a node lights up when a worker starts
+and shows its state (running, done, failed, timed out, cancelled). Enter on a standby node opens the model
+panel on that slot, Enter on a running worker opens its transcript, `x` cancels it, `v` switches to a list.
+
+To watch a worker live: **Ctrl-G** focuses the panel, **Up/Down** select the worker, **Enter** opens its live
+transcript (newest output at the bottom, follows the tail until you scroll up with PageUp/PageDown; **End**
+follows again), **Esc** goes back, **x** cancels it. Mouse support is off by default because capturing the
+mouse stops your terminal's own text selection: `/mouse on` (saved in `config.toml`) lets you click a node in
+the panel (a worker opens its transcript, a standby node or `main` opens the model panel), click the
+transcript header or footer to go back, and scroll with the wheel. While it is on, hold Shift (Option in
+Terminal.app and iTerm2) and drag to select text; `/mouse off` restores plain selection.
+
+## Files, data and uninstall
+
+| What | Where |
+| --- | --- |
+| Binary | wherever you installed it (for example `~/.local/bin/pipishrimp`) |
+| Config dir | `<config_dir>/pipishrimp`: `config.toml`, the `secrets.toml` fallback (Linux without secret service), `pipishrimp-tui.log` |
+| Data dir | `<data_local_dir>/pipi-shrimp-agent`: `data.db` plus `data.db-wal` and `data.db-shm`, and `plugins/` |
+| Keychain item | service `com.pipishrimp.agent`, account `provider-api-key:<provider-id>` |
+
+`<config_dir>` is `~/Library/Application Support` on macOS and `~/.config` on
+Linux; `<data_local_dir>` is `~/Library/Application Support` on macOS and
+`~/.local/share` on Linux. `PIPI_SHRIMP_DATA_DIR` overrides the data dir and `PIPISHRIMP_CONFIG_DIR` the
+config dir (each is the directory itself).
+
+The data dir is **shared with the desktop app**: both open the same
+`data.db`, so chats made in one show up in the other. Do not run builds of very
+different ages against the same database. A build refuses a database written by
+a newer version (it tells you to update); older data is migrated in place and a
+backup is kept next to it.
+
+The keychain item is shared with the desktop app too, so `pipishrimp logout`
+also signs the desktop out.
+
+To uninstall:
+
+1. `pipishrimp logout --provider <id>` for each provider you logged in to
+   (deletes the keychain item or the `secrets.toml` entry).
+2. Delete the binary.
+3. Delete the config dir. Delete the data dir only if you also do not use the
+   desktop app, or accept losing its chats.

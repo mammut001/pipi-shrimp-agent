@@ -50,9 +50,12 @@ describe('toolExecutionPolicy', () => {
     expect(canAutoApproveTool('auto-edits', 'ssh_read_file')).toBe(false);
   });
 
-  it('auto-approves browser mutation tools in Agent mode when browser intent is explicit', () => {
+  it('auto-approves browser mutation tools in Danger (auto-edits) mode, not shell', () => {
     expect(canAutoApproveTool('auto-edits', 'browser_navigate', { browserIntent: true })).toBe(true);
-    expect(canAutoApproveTool('auto-edits', 'browser_navigate', { browserIntent: false })).toBe(false);
+    // Danger switched on the full tool surface: the browser no longer asks on every action.
+    expect(canAutoApproveTool('auto-edits', 'browser_navigate', { browserIntent: false })).toBe(true);
     expect(canAutoApproveTool('auto-edits', 'execute_command', { browserIntent: true })).toBe(false);
+    // Plan/Ask never auto-approve browser mutations.
+    expect(canAutoApproveTool('plan-only', 'browser_navigate', { browserIntent: false })).toBe(false);
   });
 });

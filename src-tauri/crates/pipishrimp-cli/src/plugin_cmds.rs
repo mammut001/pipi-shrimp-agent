@@ -1,0 +1,508 @@
+//! `pipishrimp plugin install|list|info|enable|disable|remove`.
+//! Exit codes: 0 ok, 1 failed or declined, 2 usage (including refusing to install
+//! without confirmation on a non-interactive stdin).
+
+use std::io::{BufRead, Write};
+use std::path::Path;
+
+use pipishrimp_plugins::install::{install, remove, set_enabled, Consent, InstallOptions};
+use pipishrimp_plugins::manifest::valid_plugin_name;
+use pipishrimp_plugins::{
+    inspect_all, LoadOptions, Paths, PluginRegistry, PluginStatus, ProblemKind,
+};
+
+/// Version used for `[compat]` checks.
+pub const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Slash commands a plugin may never provide (built-in TUI commands plus names
+/// reserved for the CLI's own features).
+pub const BUILTIN_SLASH_COMMANDS: &[&str] = &[
+    "sessions",
+    "resume",
+    "new",
+    "provider",
+    "retry",
+    "model",
+    "context",
+    "orchestrate",
+    "orchestrator",
+    "agents",
+    "compact",
+    "help",
+    "quit",
+    "exit",
+    "clear",
+    "config",
+    "login",
+    "logout",
+    "models",
+    "doctor",
+    "plugin",
+    "plugins",
+    "skills",
+];
+
+pub fn reserved_commands() -> Vec<String> {
+    BUILTIN_SLASH_COMMANDS
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// Registry for this process: honours `PIPISHRIMP_NO_PLUGINS` (set by `--no-plugins`).
+pub fn load_registry() -> PluginRegistry {
+    PluginRegistry::load(LoadOptions::new(CLI_VERSION, reserved_commands()))
+}
+
+/// Autocomplete entries for the TUI. A command another plugin also defines is only reachable as
+/// `/plugin:name`, so that is the name offered for it; otherwise the bare `/name`.
+pub fn tui_command_entries(reg: &PluginRegistry) -> Vec<crate::tui::commands::CommandEntry> {
+    use crate::tui::commands::{ArgKind, CommandEntry};
+    reg.commands()
+        .iter()
+        .map(|c| {
+            let name = if c.ambiguous {
+                &c.qualified_name
+            } else {
+                &c.name
+            };
+            let mut e = CommandEntry::plugin(&c.plugin, name, &c.description);
+            if let Some(hint) = &c.argument_hint {
+                e.argument_hint = Some(hint.clone());
+                e.arg_kind = ArgKind::Free;
+            }
+            e
+        })
+        .collect()
+}
+
+/// What the suggestion matcher needs from disk: installed and dismissed plugins, and the
+/// built-in command names (which are never "unknown").
+pub fn suggest_ctx(paths: &Paths) -> pipishrimp_plugins::suggest::SuggestCtx {
+    let mut c = pipishrimp_plugins::suggest::SuggestCtx::from_state(paths);
+    c.builtin = BUILTIN_SLASH_COMMANDS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    c
+}
+
+/// Stderr hint for headless `run "/review x"` when `/review` is an unknown command that an
+/// uninstalled plugin is known to provide. `None` when plugins are disabled, nothing matches or
+/// the plugin is already installed.
+pub fn headless_hint(prompt: &str) -> Option<String> {
+    if pipishrimp_plugins::truthy(
+        std::env::var(pipishrimp_plugins::DISABLE_ENV)
+            .ok()
+            .as_deref(),
+    ) {
+        return None;
+    }
+    let paths = Paths::from_env()?;
+    let ctx = suggest_ctx(&paths);
+    let h = pipishrimp_plugins::suggest::match_command(
+        prompt,
+        pipishrimp_plugins::suggest::embedded(),
+        &ctx,
+    )?;
+    let word = pipishrimp_plugins::suggest::command_word(prompt)?;
+    Some(pipishrimp_plugins::suggest::headless_hint(&word, &h.name))
+}
+
+/// [`suggest_ctx`] for this process; `None` when plugins are disabled (`--no-plugins`).
+pub fn process_suggest_ctx() -> Option<pipishrimp_plugins::suggest::SuggestCtx> {
+    if pipishrimp_plugins::truthy(
+        std::env::var(pipishrimp_plugins::DISABLE_ENV)
+            .ok()
+            .as_deref(),
+    ) {
+        return None;
+    }
+    Some(match Paths::from_env() {
+        Some(p) => suggest_ctx(&p),
+        None => pipishrimp_plugins::suggest::SuggestCtx {
+            builtin: BUILTIN_SLASH_COMMANDS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            ..Default::default()
+        },
+    })
+}
+
+/// Text for the TUI `/plugins` command: installed plugins with their state.
+pub fn plugins_summary() -> String {
+    let Some(paths) = Paths::from_env() else {
+        return "no config/data directory available".into();
+    };
+    plugins_summary_for(&paths)
+}
+
+pub fn plugins_summary_for(paths: &Paths) -> String {
+    let list = match inspect_all(paths, CLI_VERSION) {
+        Ok(l) => l,
+        Err(e) => return format!("{e:#}"),
+    };
+    if list.is_empty() {
+        return "no plugins installed. Browse the registry with `pipishrimp plugin search`, install with `pipishrimp plugin install <name>`".into();
+    }
+    let mut lines = vec![format!("{} plugin(s) installed:", list.len())];
+    for s in &list {
+        let state = match (&s.problem, s.enabled) {
+            (Some(p), _) => format!("problem: {}", p.message),
+            (None, true) => "enabled".into(),
+            (None, false) => "disabled".into(),
+        };
+        let provides = s
+            .manifest
+            .as_ref()
+            .map(|m| m.provides())
+            .unwrap_or_default();
+        let origin = if s.linked {
+            "linked".to_string()
+        } else if s.source.starts_with("registry:") {
+            "registry".into()
+        } else {
+            "local".into()
+        };
+        lines.push(format!(
+            "  {} {}  {state}  {provides}  ({origin})",
+            s.name, s.version
+        ));
+    }
+    lines.push(
+        "manage with `pipishrimp plugin ...` (search, install, update, enable, disable, remove)"
+            .into(),
+    );
+    lines.join("\n")
+}
+
+fn no_dirs(err: &mut dyn Write) -> i32 {
+    let _ = writeln!(err, "error: no config/data directory available (set PIPISHRIMP_CONFIG_DIR and PIPI_SHRIMP_DATA_DIR)");
+    1
+}
+
+pub fn install_cmd(
+    paths: &Paths,
+    src: &Path,
+    (link, force, yes): (bool, bool, bool),
+    stdin_is_terminal: bool,
+    stdin: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let consent = if yes {
+        Consent::Yes
+    } else if stdin_is_terminal {
+        Consent::Prompt(stdin)
+    } else {
+        Consent::NonInteractive
+    };
+    let refused = matches!(consent, Consent::NonInteractive);
+    let opts = InstallOptions {
+        link,
+        force,
+        cli_version: CLI_VERSION.into(),
+        reserved_commands: reserved_commands(),
+        consent,
+        extra: Default::default(),
+    };
+    match install(paths, src, opts, out) {
+        Ok(Some(r)) => {
+            let _ = writeln!(
+                out,
+                "installed {} {} -> {}",
+                r.name,
+                r.version,
+                r.dir.display()
+            );
+            let _ = writeln!(out, "sha256 {}", r.sha256);
+            let _ = writeln!(
+                out,
+                "enabled; changes apply the next time pipishrimp starts"
+            );
+            0
+        }
+        Ok(None) => {
+            let _ = writeln!(out, "cancelled; nothing was installed");
+            1
+        }
+        Err(e) => {
+            let _ = writeln!(err, "error: {e:#}");
+            if refused {
+                2
+            } else {
+                1
+            }
+        }
+    }
+}
+
+fn provides_of(s: &PluginStatus) -> String {
+    s.manifest
+        .as_ref()
+        .map(|m| m.provides())
+        .unwrap_or_else(|| "?".into())
+}
+
+pub fn list_cmd(paths: &Paths, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let list = match inspect_all(paths, CLI_VERSION) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = writeln!(err, "error: {e:#}");
+            return 1;
+        }
+    };
+    if list.is_empty() {
+        let _ = writeln!(
+            out,
+            "no plugins installed (try `pipishrimp plugin install <dir>`)"
+        );
+        return 0;
+    }
+    let rows: Vec<[String; 5]> = list
+        .iter()
+        .map(|s| {
+            let source = if s.linked {
+                format!("{} (linked)", s.source)
+            } else {
+                s.source.clone()
+            };
+            [
+                s.name.clone(),
+                s.version.clone(),
+                if s.enabled { "yes" } else { "no" }.into(),
+                provides_of(s),
+                source,
+            ]
+        })
+        .collect();
+    let head = ["NAME", "VERSION", "ENABLED", "PROVIDES", "SOURCE"];
+    let mut w = head.map(str::len);
+    for r in &rows {
+        for (i, c) in r.iter().enumerate() {
+            w[i] = w[i].max(c.chars().count());
+        }
+    }
+    let line = |cells: [&str; 5]| {
+        format!(
+            "{:<a$}  {:<b$}  {:<c$}  {:<d$}  {}",
+            cells[0],
+            cells[1],
+            cells[2],
+            cells[3],
+            cells[4],
+            a = w[0],
+            b = w[1],
+            c = w[2],
+            d = w[3]
+        )
+    };
+    let _ = writeln!(out, "{}", line(head));
+    for r in &rows {
+        let _ = writeln!(out, "{}", line([&r[0], &r[1], &r[2], &r[3], &r[4]]));
+    }
+    for s in &list {
+        if let Some(p) = &s.problem {
+            let _ = writeln!(out, "! {} {}: {}", s.name, s.version, p.message);
+        }
+    }
+    0
+}
+
+pub fn info_cmd(paths: &Paths, name: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let list = match inspect_all(paths, CLI_VERSION) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = writeln!(err, "error: {e:#}");
+            return 1;
+        }
+    };
+    let Some(s) = list.iter().find(|s| s.name == name) else {
+        let _ = writeln!(err, "error: plugin '{name}' is not installed");
+        return 1;
+    };
+    let _ = writeln!(
+        out,
+        "{} {}{}",
+        s.name,
+        s.version,
+        if s.enabled { "" } else { " (disabled)" }
+    );
+    let _ = writeln!(out, "  location: {}", s.dir.display());
+    let _ = writeln!(
+        out,
+        "  source:   {}{}",
+        s.source,
+        if s.linked { " (linked)" } else { "" }
+    );
+    let _ = writeln!(out, "  signature: {}", signature_status(paths, s));
+    match &s.problem {
+        Some(p) => {
+            let _ = writeln!(
+                out,
+                "  status:   problem ({}): {}",
+                kind_name(p.kind),
+                p.message
+            );
+        }
+        None => {
+            let _ = writeln!(out, "  status:   ok");
+        }
+    }
+    if let Some(m) = &s.manifest {
+        if !m.plugin.description.is_empty() {
+            let _ = writeln!(out, "  about:    {}", m.plugin.description);
+        }
+        if let Some(l) = &m.plugin.license {
+            let _ = writeln!(out, "  license:  {l}");
+        }
+        let _ = writeln!(out, "  provides: {}", m.provides());
+        for sk in &m.skills {
+            let _ = writeln!(out, "    skill:   {}", sk.path);
+        }
+        for c in &m.commands {
+            let _ = writeln!(out, "    command: /{} ({})", c.name, c.file);
+        }
+        crate::plugin_mcp_cmds::info_lines(paths, s, out);
+        let p = &m.permissions;
+        let list = |v: &[String]| {
+            if v.is_empty() {
+                "none".to_string()
+            } else {
+                v.join(", ")
+            }
+        };
+        let _ = writeln!(
+            out,
+            "  declared permissions (not enforced in this version):"
+        );
+        let _ = writeln!(
+            out,
+            "    read: {} | write: {} | network: {} | exec: {} | env: {}",
+            list(&p.fs_read),
+            list(&p.fs_write),
+            list(&p.network),
+            if p.exec { "yes" } else { "no" },
+            list(&p.env)
+        );
+    }
+    0
+}
+
+/// Signature status of an installed version, from the lock file (what was verified at install).
+pub fn signature_status(paths: &Paths, s: &PluginStatus) -> String {
+    if s.linked || !s.source.starts_with("registry:") {
+        return "n/a (not installed from a registry)".into();
+    }
+    let by = pipishrimp_plugins::state::load_lock(paths)
+        .ok()
+        .and_then(|l| {
+            l.find(&s.name, &s.version)
+                .and_then(|e| e.verified_by.clone())
+        });
+    match by {
+        Some(k) => format!("verified by trusted key '{k}' when it was installed"),
+        None => "not verified (installed without a verified signature)".into(),
+    }
+}
+
+fn kind_name(k: ProblemKind) -> &'static str {
+    match k {
+        ProblemKind::Missing => "missing",
+        ProblemKind::Checksum => "checksum",
+        ProblemKind::Invalid => "invalid",
+        ProblemKind::Compat => "compat",
+    }
+}
+
+pub fn enable_cmd(
+    paths: &Paths,
+    name: &str,
+    enabled: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    match set_enabled(paths, name, enabled) {
+        Ok(()) => {
+            let _ = writeln!(
+                out,
+                "{name}: {}",
+                if enabled { "enabled" } else { "disabled" }
+            );
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "error: {e:#}");
+            1
+        }
+    }
+}
+
+pub fn remove_cmd(paths: &Paths, name: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    if !valid_plugin_name(name) {
+        let _ = writeln!(err, "error: invalid plugin name '{name}'");
+        return 2;
+    }
+    match remove(paths, name) {
+        Ok(()) => {
+            let _ = writeln!(out, "removed {name}");
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "error: {e:#}");
+            1
+        }
+    }
+}
+
+/// Resolve default paths or print an error.
+pub fn paths_or_err(err: &mut dyn Write) -> Result<Paths, i32> {
+    Paths::from_env().ok_or_else(|| no_dirs(err))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugins_summary_lists_state() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: t.path().join("cfg"),
+            data_dir: t.path().join("data"),
+        };
+        let s = plugins_summary_for(&paths);
+        assert!(
+            s.contains("no plugins installed") && s.contains("plugin search"),
+            "{s}"
+        );
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pipishrimp-plugins/tests/fixtures/docs-skills");
+        let r = install(
+            &paths,
+            &fixture,
+            InstallOptions {
+                link: false,
+                force: false,
+                cli_version: CLI_VERSION.into(),
+                reserved_commands: reserved_commands(),
+                consent: Consent::Yes,
+                extra: Default::default(),
+            },
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(r.is_some());
+        let s = plugins_summary_for(&paths);
+        assert!(
+            s.contains("docs-skills 1.0.0")
+                && s.contains("enabled")
+                && s.contains("1 skill, 1 command")
+                && s.contains("(local)"),
+            "{s}"
+        );
+        set_enabled(&paths, "docs-skills", false).unwrap();
+        assert!(plugins_summary_for(&paths).contains("disabled"));
+    }
+}

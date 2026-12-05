@@ -37,9 +37,10 @@ Local files · shell · projects · documents
 - **Browser automation** — CDP-based browser control with persisted failure recovery and manual-takeover paths.
 - **Visual workflows** — multi-step execution with sequential, parallel, and conditional routing.
 - **Project memory** — SQLite-backed conversations plus workspace-level long-term context in `.pipi-shrimp/core.md`.
-- **Multi-agent collaboration** — team-style agents with task delegation, async inboxes, permissions, and transcripts.
+- **Orchestrator mode** — a strong main thread delegates reading and coding to cheaper async worker agents, with per-role tools, write locks and a cost report.
 - **Context compression** — microcompact, session memory, and full-summary layers for long-running sessions.
-- **AutoResearch** — conversational bootstrap plus iterative experiment workflows for research-oriented tasks.
+- **Research loop** — `pipishrimp research`: plan an experiment with the agent (`/research`), then it tries one change after another in git worktrees until the metric plateaus. See `docs/cli-research.md`.
+- **`pipishrimp` CLI** — the Rust core with a terminal UI and headless mode that the desktop app is a client of. See `docs/cli-install.md`.
 - **Document skills** — Typst-backed PDF/SVG rendering and built-in skills for common document workflows.
 - **Remote access** — Telegram integration for controlling the agent away from the desktop.
 
@@ -97,9 +98,15 @@ These are the parts that make an agent usable for real projects instead of only 
 ```bash
 git clone https://github.com/mammut001/pipi-shrimp-agent.git
 cd pipi-shrimp-agent
+tools/dev-install-cli.sh   # once, and after changing the CLI: builds, signs and links `pipishrimp`
 pnpm install
 pnpm run tauri:dev
 ```
+
+The desktop app uses the provider saved by the `pipishrimp` CLI (run `pipishrimp` once to set it up). A
+development build only talks to the installed, signed CLI (`tools/dev-install-cli.sh`, or `PIPISHRIMP_BIN`),
+never to an unsigned `target/debug` binary, so macOS asks for keychain access once instead of after every
+rebuild.
 
 ### Build
 
@@ -112,8 +119,8 @@ pnpm run tauri:build
 ```text
 src/
 ├── components/        UI and workflow surfaces
-├── pages/             Chat, Workflow, Skills, AutoResearch, Diagnostics
-├── services/          orchestration, memory, swarm, compact, workflows
+├── pages/             Chat, Workflow, Settings, Diagnostics
+├── services/          core client (pipishrimp serve), memory, compact, workflows
 ├── skills/            document and utility skills
 ├── tools/             local tool implementations
 └── store/             frontend state
@@ -133,7 +140,7 @@ The project is currently pushing deeper into three areas:
 
 1. **Agent reliability** — recovery, cancellation, persistence, provider compatibility.
 2. **Local computer use** — useful automation without turning the app into an unrestricted remote-control surface.
-3. **Research workflows** — AutoResearch bootstrap, experiment loops, and reproducible project context.
+3. **Research workflows** — the `pipishrimp research` loop and reproducible project context.
 
 ## Tech stack
 

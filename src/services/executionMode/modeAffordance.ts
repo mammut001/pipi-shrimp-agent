@@ -1,17 +1,16 @@
 /**
  * Danger / execution-mode defaults affordance.
  *
- * Pure copy + status metadata so the composer can explain:
- *  - new sessions default to Ask (no tools)
- *  - shell/writes need Danger
- *  - Danger enables tools but still confirms risky ops (not legacy Bypass)
+ * Pure copy + status metadata (trigger aria-description, Danger warning dialog):
+ *  - new sessions default to Danger, like the CLI
+ *  - Ask is chat only, Plan is read-only
+ *  - Danger enables tools but still confirms destructive ops
  *
  * Does not change permission/security policy — UI/copy only.
  */
 
 import type { TranslationKeys } from '@/i18n/types';
 import {
-  getDefaultExecutionMode,
   getExecutionMode,
   type ActiveExecutionModeId,
   type ExecutionModeId,
@@ -19,9 +18,9 @@ import {
 
 export type ExecutionModeAffordance = {
   modeId: ActiveExecutionModeId;
-  /** i18n key for the compact status hint under the mode control */
+  /** i18n key for the mode hint (trigger aria-description, Danger warning dialog) */
   hintKey: keyof TranslationKeys;
-  /** Stable test id for the rendered hint */
+  /** Stable test id for the hint */
   testId: string;
   /** True when this mode is the product default for new sessions */
   isDefault: boolean;
@@ -36,7 +35,7 @@ const AFFORDANCE_BY_MODE: Readonly<Record<ActiveExecutionModeId, Omit<ExecutionM
     ask: {
       hintKey: 'executionMode.affordance.ask',
       testId: 'execution-mode-affordance-ask',
-      isDefault: true,
+      isDefault: false,
       toolsActive: false,
       riskyApprovalsRemain: true,
     },
@@ -50,7 +49,7 @@ const AFFORDANCE_BY_MODE: Readonly<Record<ActiveExecutionModeId, Omit<ExecutionM
     danger: {
       hintKey: 'executionMode.affordance.danger',
       testId: 'execution-mode-affordance-danger',
-      isDefault: false,
+      isDefault: true,
       toolsActive: true,
       riskyApprovalsRemain: true,
     },
@@ -69,7 +68,7 @@ export function getExecutionModeAffordance(
     modeId: profile.id,
     ...base,
     // Keep isDefault aligned with registry so a future default change stays consistent.
-    isDefault: profile.isDefault || getDefaultExecutionMode().id === profile.id,
+    isDefault: profile.isDefault,
   };
 }
 
@@ -79,10 +78,10 @@ export function describeExecutionModeAffordance(
 ): string {
   const a = getExecutionModeAffordance(modeId);
   if (a.modeId === 'ask') {
-    return 'default Ask: no tools; switch to Danger for shell/tools';
+    return 'Ask: chat only, no tools';
   }
   if (a.modeId === 'plan') {
     return 'Plan: read-only tools; Danger needed for shell/writes';
   }
-  return 'Danger: tools/shell active; risky ops still confirm';
+  return 'Danger (default for new chats): tools/shell active; destructive ops still confirm';
 }

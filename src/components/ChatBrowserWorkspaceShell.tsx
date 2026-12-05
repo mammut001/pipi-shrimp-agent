@@ -2,7 +2,7 @@
  * ChatBrowserWorkspaceShell - Chat workspace with optional browser split layout
  *
  * This component wraps the chat experience and manages the browser dock layout.
- * Terminal dock, browser split, swarm float, chat panel, and preview shell live
+ * Terminal dock, browser split, chat panel, and preview shell live
  * in sibling modules (AG-15). See browser-docked-layout-design.md for design details.
  *
  * Layout modes:
@@ -19,7 +19,6 @@ import {
   SessionWorkspaceFileManagerPane,
   useSessionWorkspacePreview,
 } from './SessionWorkspacePreview';
-import { SwarmPanelDraggable } from './SwarmPanelDraggable';
 import { BrowserChatSplitLayout } from './BrowserChatSplitLayout';
 import { BrowserWorkspacePane } from './BrowserWorkspacePane';
 import { ChatWorkspacePanel } from './ChatWorkspacePanel';
@@ -212,9 +211,6 @@ export function ChatBrowserWorkspaceShell() {
       ) : (
         chatPanel
       )}
-
-      {/* Swarm Runtime Panel — floating overlay for swarm observability, draggable */}
-      <SwarmPanelDraggable />
 
       {/* Permission Modal — Ask mode tool confirmation (fixed overlay, always on top) */}
       {pendingPermission && (

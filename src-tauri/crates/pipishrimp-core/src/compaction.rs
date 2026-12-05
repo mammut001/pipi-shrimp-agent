@@ -1,0 +1,562 @@
+//! Context compaction: token estimation, context-window table, the persisted
+//! compaction marker, cut-point selection and the summarisation call.
+//!
+//! The store always keeps the original messages. A compaction is recorded as
+//! one extra `system`-role message (see [`CompactionMarker`]) saying "the
+//! first N stored messages are summarised by this text"; model requests are
+//! built from [`SessionContext::view`], which swaps that prefix for a single
+//! synthetic user message. See docs/design/core-protocol.md section 7.
+
+use crate::traits::*;
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+/// Prefix of the content of a persisted compaction marker message.
+pub const MARKER_PREFIX: &str = "__PIPI_COMPACTION__:";
+/// First line of the synthetic summary message sent to the model.
+pub const SUMMARY_HEADER: &str =
+    "[Conversation summary: earlier messages were compacted to save context]";
+/// Replacement for a dropped tool-result body.
+pub const TOOL_PLACEHOLDER: &str = "[tool output omitted to save context]";
+/// Upper bound on the stored/sent summary text.
+pub const MAX_SUMMARY_CHARS: usize = 24_000;
+/// Fallback context window for models not in the table.
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
+
+/// System prompt of the summarisation call.
+pub const SUMMARY_SYSTEM_PROMPT: &str = "You compress the earlier part of a coding-agent \
+conversation into a structured summary so the agent can continue the work without the original \
+messages. Be factual and specific; never invent details. Do not call tools. Keep the whole \
+summary under 1500 words.";
+
+#[derive(Debug, Clone)]
+pub struct CompactionConfig {
+    pub enabled: bool,
+    /// Compact when the estimate exceeds `window * threshold_ratio - reserve_tokens`.
+    pub threshold_ratio: f64,
+    /// Tokens kept free for the model's response.
+    pub reserve_tokens: u64,
+    /// Share of the window kept verbatim (most recent messages).
+    pub keep_recent_ratio: f64,
+}
+
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold_ratio: 0.8,
+            reserve_tokens: 8192,
+            keep_recent_ratio: 0.25,
+        }
+    }
+}
+
+impl CompactionConfig {
+    pub fn threshold(&self, window: u64) -> u64 {
+        ((window as f64 * self.threshold_ratio) as u64).saturating_sub(self.reserve_tokens)
+    }
+    /// The request must never exceed this (window minus the response reserve).
+    pub fn hard_limit(&self, window: u64) -> u64 {
+        window.saturating_sub(self.reserve_tokens)
+    }
+    pub fn keep_budget(&self, window: u64) -> u64 {
+        (window as f64 * self.keep_recent_ratio) as u64
+    }
+}
+
+// ---------------------------------------------------------------- estimation
+
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x3000..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF
+        | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x2FFFF)
+}
+
+/// chars/4 for most text, one token per CJK character.
+pub fn estimate_text_tokens(s: &str) -> u64 {
+    let (mut cjk, mut other) = (0u64, 0u64);
+    for c in s.chars() {
+        if is_cjk(c) {
+            cjk += 1;
+        } else {
+            other += 1;
+        }
+    }
+    cjk + other.div_ceil(4)
+}
+
+pub fn estimate_message_tokens(m: &ChatMessage) -> u64 {
+    let mut n = 4 + estimate_text_tokens(&m.content);
+    for c in &m.tool_calls {
+        n += 8 + estimate_text_tokens(&c.name) + estimate_text_tokens(&c.arguments);
+    }
+    n
+}
+
+pub fn estimate_messages_tokens(ms: &[ChatMessage]) -> u64 {
+    ms.iter().map(estimate_message_tokens).sum()
+}
+
+/// Tokens of everything but the messages: system prompt and tool specs.
+pub fn estimate_overhead_tokens(system: Option<&str>, tools: &[ToolSpec]) -> u64 {
+    let mut n = system.map_or(0, estimate_text_tokens);
+    for t in tools {
+        n += 8
+            + estimate_text_tokens(&t.name)
+            + estimate_text_tokens(&t.description)
+            + estimate_text_tokens(&t.input_schema.to_string());
+    }
+    n
+}
+
+/// Context window (tokens) of a model; conservative for unknown ones.
+pub fn context_window_for_model(model: Option<&str>) -> u64 {
+    let m = model.unwrap_or_default().to_ascii_lowercase();
+    let has = |s: &str| m.contains(s);
+    if has("claude") {
+        200_000
+    } else if has("gemini") || has("gpt-4.1") {
+        1_000_000
+    } else if has("gpt-5") {
+        400_000
+    } else if has("gpt-3.5") {
+        16_000
+    } else if [
+        "gpt-4o",
+        "gpt-4-turbo",
+        "deepseek",
+        "qwen",
+        "llama",
+        "kimi",
+        "moonshot",
+    ]
+    .iter()
+    .any(|k| has(k))
+    {
+        128_000
+    } else {
+        DEFAULT_CONTEXT_WINDOW
+    }
+}
+
+// -------------------------------------------------------------------- marker
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionMarker {
+    /// Number of stored (non-marker) messages, counted from the start of the
+    /// session, that `summary` covers.
+    pub summarized_messages: usize,
+    pub summary: String,
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+}
+
+impl CompactionMarker {
+    pub fn to_message(&self) -> ChatMessage {
+        let json = serde_json::to_string(self).unwrap_or_default();
+        ChatMessage {
+            role: Role::System,
+            ..ChatMessage::user(format!("{MARKER_PREFIX}{json}"))
+        }
+    }
+
+    pub fn parse(m: &ChatMessage) -> Option<Self> {
+        if m.role != Role::System {
+            return None;
+        }
+        serde_json::from_str(m.content.strip_prefix(MARKER_PREFIX)?).ok()
+    }
+
+    pub fn summary_message(&self) -> ChatMessage {
+        ChatMessage::user(format!("{SUMMARY_HEADER}\n\n{}", self.summary))
+    }
+}
+
+pub fn is_marker_message(m: &ChatMessage) -> bool {
+    m.role == Role::System && m.content.starts_with(MARKER_PREFIX)
+}
+
+/// Stored messages without compaction markers (what a UI should show).
+pub fn visible_messages(stored: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    stored
+        .into_iter()
+        .filter(|m| !is_marker_message(m))
+        .collect()
+}
+
+/// The session's messages plus the active compaction (last marker wins).
+#[derive(Debug, Clone, Default)]
+pub struct SessionContext {
+    /// Every stored message except markers.
+    pub raw: Vec<ChatMessage>,
+    pub marker: Option<CompactionMarker>,
+}
+
+impl SessionContext {
+    pub fn from_stored(stored: Vec<ChatMessage>) -> Self {
+        let mut marker = None;
+        let mut raw = Vec::with_capacity(stored.len());
+        for m in stored {
+            if is_marker_message(&m) {
+                if let Some(mk) = CompactionMarker::parse(&m) {
+                    marker = Some(mk);
+                }
+            } else {
+                raw.push(m);
+            }
+        }
+        Self { raw, marker }
+    }
+
+    /// Index into `raw` where the un-summarised tail starts.
+    pub fn live_start(&self) -> usize {
+        self.marker
+            .as_ref()
+            .map_or(0, |m| m.summarized_messages.min(self.raw.len()))
+    }
+
+    pub fn live(&self) -> &[ChatMessage] {
+        &self.raw[self.live_start()..]
+    }
+
+    /// The messages to send to the model. Tool results at raw index
+    /// `< trunc_upto` are replaced by [`TOOL_PLACEHOLDER`].
+    pub fn view(&self, trunc_upto: usize) -> Vec<ChatMessage> {
+        let start = self.live_start();
+        let mut out = Vec::with_capacity(self.raw.len() - start + 1);
+        if let Some(m) = &self.marker {
+            out.push(m.summary_message());
+        }
+        for (i, m) in self.raw.iter().enumerate().skip(start) {
+            if i < trunc_upto && m.role == Role::Tool && m.content.len() > TOOL_PLACEHOLDER.len() {
+                let mut t = m.clone();
+                t.content = TOOL_PLACEHOLDER.into();
+                out.push(t);
+            } else {
+                out.push(m.clone());
+            }
+        }
+        out
+    }
+}
+
+// ----------------------------------------------------------------- cut point
+
+/// Choose where the kept tail starts inside `live` (messages `[cut..]` stay
+/// verbatim, `[..cut]` get summarised). Never returns an index pointing at a
+/// tool result, so an assistant `tool_calls` message and its results are never
+/// separated. `None` when there is nothing to summarise.
+pub fn choose_cut(live: &[ChatMessage], keep_budget: u64) -> Option<usize> {
+    let len = live.len();
+    if len < 2 {
+        return None;
+    }
+    let mut acc = 0u64;
+    let mut idx = len;
+    while idx > 0 {
+        let t = estimate_message_tokens(&live[idx - 1]);
+        if acc + t > keep_budget && idx < len {
+            break;
+        }
+        acc += t;
+        idx -= 1;
+    }
+    // Move back (keep more) to the assistant message owning these tool results.
+    let mut b = idx;
+    while b > 0 && b < len && live[b].role == Role::Tool {
+        b -= 1;
+    }
+    if b >= 1 && b < len {
+        return Some(b);
+    }
+    // Otherwise forward (keep less) to the first non-tool message.
+    let mut f = idx.max(1);
+    while f < len && live[f].role == Role::Tool {
+        f += 1;
+    }
+    (f >= 1 && f < len).then_some(f)
+}
+
+// ------------------------------------------------------------ summarisation
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(max).collect();
+    format!("{head}...[truncated {} chars]", s.chars().count() - max)
+}
+
+/// Plain-text rendering of messages for the summariser.
+pub fn render_transcript(msgs: &[ChatMessage], per_msg_cap: usize) -> String {
+    let mut out = String::new();
+    for m in msgs {
+        match m.role {
+            Role::User => out.push_str(&format!(
+                "[user]\n{}\n\n",
+                truncate_chars(&m.content, per_msg_cap)
+            )),
+            Role::System => {}
+            Role::Assistant => {
+                out.push_str("[assistant]\n");
+                if !m.content.is_empty() {
+                    out.push_str(&truncate_chars(&m.content, per_msg_cap));
+                    out.push('\n');
+                }
+                for c in &m.tool_calls {
+                    out.push_str(&format!(
+                        "[tool_call {}] {}\n",
+                        c.name,
+                        truncate_chars(&c.arguments, per_msg_cap.min(600))
+                    ));
+                }
+                out.push('\n');
+            }
+            Role::Tool => out.push_str(&format!(
+                "[tool_result{}]\n{}\n\n",
+                if m.is_error { " (error)" } else { "" },
+                truncate_chars(&m.content, per_msg_cap.min(1500))
+            )),
+        }
+    }
+    out
+}
+
+/// Render so the transcript fits `max_chars`: shrink per-message caps, then
+/// drop the oldest part.
+fn fit_transcript(msgs: &[ChatMessage], max_chars: usize) -> String {
+    for cap in [4000usize, 1000, 300] {
+        let t = render_transcript(msgs, cap);
+        if t.len() <= max_chars {
+            return t;
+        }
+    }
+    let t = render_transcript(msgs, 300);
+    let mut start = t.len() - max_chars;
+    while !t.is_char_boundary(start) {
+        start += 1;
+    }
+    format!(
+        "[earlier part of the conversation omitted]\n{}",
+        &t[start..]
+    )
+}
+
+pub fn build_summary_prompt(
+    previous: Option<&str>,
+    to_summarize: &[ChatMessage],
+    instructions: Option<&str>,
+    window: u64,
+) -> String {
+    // Leave room for the instructions and the answer; ~3 chars per token to be safe.
+    let max_chars = ((window as f64 * 0.6) as usize).saturating_mul(3).max(2000);
+    let mut p = String::new();
+    p.push_str(
+        "Summarise the conversation below so work can continue without it. Use exactly these \
+sections (write \"none\" when empty):\n\
+## Goal and decisions\n## Files created or changed\n## Commands run and results\n\
+## Important findings and errors\n## Open TODOs and next steps\n## User preferences and constraints\n\n",
+    );
+    if let Some(i) = instructions.map(str::trim).filter(|i| !i.is_empty()) {
+        p.push_str(&format!("Extra focus requested by the user: {i}\n\n"));
+    }
+    if let Some(prev) = previous {
+        p.push_str(&format!(
+            "<previous-summary>\n{prev}\n</previous-summary>\n(Merge it with the new messages.)\n\n"
+        ));
+    }
+    p.push_str("<conversation>\n");
+    p.push_str(&fit_transcript(to_summarize, max_chars));
+    p.push_str("</conversation>");
+    p
+}
+
+#[derive(Debug)]
+pub enum CompactError {
+    Cancelled,
+    Failed(String),
+}
+
+impl std::fmt::Display for CompactError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CompactError::Cancelled => write!(f, "cancelled"),
+            CompactError::Failed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+pub struct CompactParams<'a> {
+    pub llm: &'a dyn LlmClient,
+    pub model: Option<String>,
+    pub provider: Option<pipishrimp_protocol::ProviderConfig>,
+    pub window: u64,
+    pub config: &'a CompactionConfig,
+    /// Tokens of system prompt + tool specs (for the before/after figures).
+    pub overhead_tokens: u64,
+    /// Keep at most this share of the current live tokens verbatim (manual
+    /// compaction summarises roughly the older half).
+    pub keep_cap_ratio: Option<f64>,
+    pub instructions: Option<String>,
+    pub cancel: CancellationToken,
+}
+
+/// Summarise the older part of `ctx`. `Ok(None)` = nothing old enough.
+/// The returned marker replaces `ctx.marker` (the caller persists it).
+pub async fn compact_context(
+    ctx: &SessionContext,
+    p: CompactParams<'_>,
+) -> Result<Option<CompactionMarker>, CompactError> {
+    let live = ctx.live();
+    let mut keep = p.config.keep_budget(p.window);
+    if let Some(r) = p.keep_cap_ratio {
+        keep = keep.min((estimate_messages_tokens(live) as f64 * r) as u64);
+    }
+    let Some(cut) = choose_cut(live, keep) else {
+        return Ok(None);
+    };
+    let before = p.overhead_tokens + estimate_messages_tokens(&ctx.view(0));
+    let prompt = build_summary_prompt(
+        ctx.marker.as_ref().map(|m| m.summary.as_str()),
+        &live[..cut],
+        p.instructions.as_deref(),
+        p.window,
+    );
+    let request = ChatRequest {
+        model: p.model,
+        system: Some(SUMMARY_SYSTEM_PROMPT.to_string()),
+        messages: vec![ChatMessage::user(prompt)],
+        tools: vec![],
+        provider: p.provider,
+    };
+    let mut stream = tokio::select! {
+        biased;
+        _ = p.cancel.cancelled() => return Err(CompactError::Cancelled),
+        r = p.llm.stream_chat(request) => r.map_err(|e| CompactError::Failed(format!("summary request failed: {e}")))?,
+    };
+    let mut text = String::new();
+    loop {
+        let item = tokio::select! {
+            biased;
+            _ = p.cancel.cancelled() => return Err(CompactError::Cancelled),
+            i = stream.next() => i,
+        };
+        match item {
+            None => break,
+            Some(Err(e)) => {
+                return Err(CompactError::Failed(format!("summary stream failed: {e}")))
+            }
+            Some(Ok(LlmChunk::Text(t))) => text.push_str(&t),
+            Some(Ok(_)) => {}
+        }
+    }
+    let summary = text.trim();
+    if summary.is_empty() {
+        return Err(CompactError::Failed(
+            "the model returned an empty summary".into(),
+        ));
+    }
+    let marker = CompactionMarker {
+        summarized_messages: ctx.live_start() + cut,
+        summary: truncate_chars(summary, MAX_SUMMARY_CHARS),
+        before_tokens: before,
+        after_tokens: 0,
+    };
+    let mut next = ctx.clone();
+    next.marker = Some(marker.clone());
+    let after = p.overhead_tokens + estimate_messages_tokens(&next.view(0));
+    Ok(Some(CompactionMarker {
+        after_tokens: after,
+        ..marker
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pipishrimp_protocol::ToolCall;
+
+    fn tc(id: &str) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            name: "t".into(),
+            arguments: "{}".into(),
+        }
+    }
+
+    #[test]
+    fn estimate_weights_cjk() {
+        assert_eq!(estimate_text_tokens("abcdefgh"), 2);
+        assert_eq!(estimate_text_tokens("你好世界"), 4);
+        assert_eq!(estimate_text_tokens(""), 0);
+    }
+
+    #[test]
+    fn window_table() {
+        assert_eq!(context_window_for_model(Some("claude-opus-4")), 200_000);
+        assert_eq!(
+            context_window_for_model(Some("mystery")),
+            DEFAULT_CONTEXT_WINDOW
+        );
+        assert_eq!(context_window_for_model(None), DEFAULT_CONTEXT_WINDOW);
+    }
+
+    #[test]
+    fn marker_roundtrip_and_view() {
+        let mk = CompactionMarker {
+            summarized_messages: 2,
+            summary: "S".into(),
+            before_tokens: 10,
+            after_tokens: 5,
+        };
+        let stored = vec![
+            ChatMessage::user("a"),
+            ChatMessage::assistant("b", vec![]),
+            mk.to_message(),
+            ChatMessage::user("c"),
+        ];
+        assert!(CompactionMarker::parse(&stored[2]) == Some(mk));
+        let ctx = SessionContext::from_stored(stored);
+        assert_eq!(ctx.raw.len(), 3);
+        let v = ctx.view(0);
+        assert_eq!(v.len(), 2);
+        assert!(v[0].content.contains(SUMMARY_HEADER) && v[0].content.ends_with('S'));
+        assert_eq!(v[1].content, "c");
+    }
+
+    #[test]
+    fn cut_never_splits_tool_call_from_results() {
+        let big = "x".repeat(400);
+        let msgs = vec![
+            ChatMessage::user(&big),
+            ChatMessage::assistant("", vec![tc("1"), tc("2")]),
+            ChatMessage::tool_result("1", &big, false),
+            ChatMessage::tool_result("2", &big, false),
+            ChatMessage::assistant("done", vec![]),
+        ];
+        for budget in 0..600 {
+            if let Some(c) = choose_cut(&msgs, budget) {
+                assert!(c >= 1 && c < msgs.len());
+                assert_ne!(msgs[c].role, Role::Tool, "budget {budget} cut {c}");
+            }
+        }
+        // Budget fitting only the tail results lands on the assistant call.
+        assert_eq!(choose_cut(&msgs, 210), Some(1));
+    }
+
+    #[test]
+    fn tool_truncation_in_view() {
+        let ctx = SessionContext {
+            raw: vec![
+                ChatMessage::user("q"),
+                ChatMessage::assistant("", vec![tc("1")]),
+                ChatMessage::tool_result("1", "y".repeat(500), false),
+            ],
+            marker: None,
+        };
+        assert_eq!(ctx.view(3)[2].content, TOOL_PLACEHOLDER);
+        assert_eq!(ctx.view(0)[2].content.len(), 500);
+    }
+}

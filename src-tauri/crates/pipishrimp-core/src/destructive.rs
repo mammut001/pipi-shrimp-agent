@@ -1,0 +1,514 @@
+//! Detection of destructive tool calls.
+//!
+//! The core has no path/command sandbox; instead a call that deletes or
+//! irreversibly rewrites things is **always confirmed by the user, every
+//! time**, whatever the permission mode (`allow-all` included) and whatever
+//! was granted earlier in the session. Where nobody can answer (headless
+//! runs, orchestrator workers) the call is refused.
+//!
+//! Detection is best-effort and deliberately conservative: a false positive
+//! costs one extra prompt, a false negative costs data. It covers file
+//! deletion, destructive git, disk/device writes, container/cluster deletes and
+//! tools that are *named* like deletions, plus well-known deletion calls inside
+//! scripting one-liners (`shutil.rmtree`, `fs.rmSync`, ...). It does not try to understand arbitrary
+//! scripts (`> file` truncation, `sed -i`, `mv` over a file, obfuscated commands).
+
+use pipishrimp_protocol::ToolCall;
+
+/// Words that mean "delete" when they are a whole token of a tool name.
+const NAME_VERBS: &[&str] = &[
+    "delete",
+    "del",
+    "remove",
+    "rm",
+    "unlink",
+    "trash",
+    "destroy",
+    "drop",
+    "purge",
+    "wipe",
+    "erase",
+    "truncate",
+    "rmdir",
+    "kill",
+    "rimraf",
+    "shred",
+    "prune",
+    "uninstall",
+    "terminate",
+    "nuke",
+    "obliterate",
+    "undeploy",
+];
+/// Verbs long enough to be recognised as the *start* of a joined token (`deletefile`).
+const PREFIX_VERBS: &[&str] = &[
+    "delete", "remove", "unlink", "trash", "destroy", "purge", "wipe", "erase", "truncate", "rmdir",
+];
+
+/// Lowercase `camelCase` / `PascalCase` words apart: `deleteFile` -> `delete_file`.
+fn split_camel(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    let mut prev_lower = false;
+    for c in s.chars() {
+        if c.is_ascii_uppercase() && prev_lower {
+            out.push('_');
+        }
+        prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
+/// Tool names whose purpose is deletion (MCP / plugin tools included).
+fn name_is_destructive(name: &str) -> bool {
+    // `<provider>__<tool>` -> look at the tool part.
+    let tool = split_camel(name.rsplit("__").next().unwrap_or(name));
+    let parts: Vec<&str> = tool
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|p| !p.is_empty())
+        .collect();
+    // `force_push`, `push-force`: rewrites remote history.
+    if parts.contains(&"force") && parts.contains(&"push") {
+        return true;
+    }
+    parts.iter().any(|part| {
+        NAME_VERBS.contains(part)
+            || PREFIX_VERBS
+                .iter()
+                .any(|v| part.starts_with(v) && part.len() > v.len())
+    })
+}
+
+/// Why `call` is destructive, or `None`.
+pub fn reason(call: &ToolCall) -> Option<String> {
+    if name_is_destructive(&call.name) {
+        return Some(format!("tool \"{}\" deletes data", call.name));
+    }
+    if call.name == "execute_command" {
+        let args: serde_json::Value = serde_json::from_str(&call.arguments).ok()?;
+        let command = args.get("command")?.as_str()?;
+        return command_reason(command);
+    }
+    None
+}
+
+const WRAPPERS: &[&str] = &[
+    "sudo",
+    "doas",
+    "command",
+    "env",
+    "nohup",
+    "time",
+    "nice",
+    "xargs",
+    "exec",
+    "builtin",
+    "timeout",
+    "setsid",
+    "stdbuf",
+    "ionice",
+    "caffeinate",
+    "watch",
+    "-exec",
+    "-execdir",
+    "!",
+    "if",
+    "elif",
+    "while",
+    "until",
+    "then",
+    "do",
+    "else",
+];
+/// Deletion calls of scripting languages (matched anywhere in the command text).
+const DELETE_APIS: &[&str] = &[
+    "shutil.rmtree",
+    "os.remove(",
+    "os.unlink(",
+    "os.rmdir(",
+    "os.removedirs(",
+    ".unlink(",
+    "rmSync(",
+    "unlinkSync(",
+    "rmdirSync(",
+    "fs.rm(",
+    "fs.unlink(",
+    "fs.rmdir(",
+    "FileUtils.rm",
+    "File.delete",
+    "Files.delete",
+    "rmtree(",
+];
+const RM_LIKE: &[&str] = &["rm", "rmdir", "unlink", "shred", "srm"];
+const GIT_SUBS: &[&str] = &[
+    "clean", "reset", "push", "branch", "checkout", "restore", "switch", "stash", "tag", "rm",
+];
+
+/// Analyse one simple command: `words[0]` is the program.
+fn analyze(words: &[&str]) -> Option<String> {
+    let first = words.first()?.trim_start_matches('\\');
+    let prog = first.rsplit('/').next().unwrap_or(first);
+    let rest = &words[1..];
+    let has = |f: &str| rest.contains(&f);
+    if RM_LIKE.contains(&prog) {
+        return Some(format!("`{prog}` deletes files"));
+    }
+    match prog {
+        "dd" | "truncate" | "mkfs" => return Some(format!("`{prog}` overwrites data")),
+        p if p.starts_with("mkfs.") => return Some(format!("`{p}` formats a device")),
+        "diskutil"
+            if rest
+                .iter()
+                .any(|w| w.to_ascii_lowercase().contains("erase") || *w == "partitionDisk") =>
+        {
+            return Some("`diskutil` erases a disk".into())
+        }
+        "find" if has("-delete") => return Some("`find -delete` deletes files".into()),
+        "find"
+            if rest
+                .iter()
+                .any(|w| RM_LIKE.contains(&w.rsplit('/').next().unwrap_or(w))) =>
+        {
+            return Some("`find -exec rm` deletes files".into())
+        }
+        "rsync" if rest.iter().any(|w| w.starts_with("--delete")) => {
+            return Some("`rsync --delete` removes files at the destination".into())
+        }
+        "rsync" if has("--remove-source-files") => {
+            return Some("`rsync --remove-source-files` deletes the source files".into())
+        }
+        "docker" | "podman" => {
+            let sub = rest
+                .iter()
+                .find(|w| !w.starts_with('-'))
+                .copied()
+                .unwrap_or("");
+            let obj_rm = matches!(sub, "volume" | "network" | "image" | "container" | "system")
+                && rest.iter().any(|w| matches!(*w, "rm" | "prune"));
+            if matches!(sub, "rm" | "rmi" | "prune") || obj_rm {
+                return Some(format!(
+                    "`{prog} {sub}` removes containers, images or volumes"
+                ));
+            }
+        }
+        "kubectl" | "oc" if has("delete") => {
+            return Some(format!("`{prog} delete` removes cluster resources"))
+        }
+        "git" => {
+            // `git -C dir clean ...`: the subcommand is the first word that names one.
+            let sub = rest
+                .iter()
+                .find(|w| GIT_SUBS.contains(*w))
+                .copied()
+                .unwrap_or("");
+            // Short flags can be combined: `-fu`, `-df`.
+            let short_has = |c: char| {
+                rest.iter().any(|w| {
+                    w.starts_with('-') && !w.starts_with("--") && w.len() > 1 && w[1..].contains(c)
+                })
+            };
+            let force = short_has('f')
+                || rest.iter().any(|w| {
+                    matches!(*w, "--delete" | "-D")
+                        || w.starts_with("--force")
+                        || w.starts_with('+')
+                });
+            // `git push origin :branch` deletes a remote branch.
+            let remote_delete = rest.iter().any(|w| w.starts_with(':') && w.len() > 1);
+            match sub {
+                "clean" => return Some("`git clean` deletes untracked files".into()),
+                "rm" => return Some("`git rm` deletes files".into()),
+                "reset" if has("--hard") => {
+                    return Some("`git reset --hard` discards uncommitted work".into())
+                }
+                "push" if force || remote_delete => {
+                    return Some("`git push` rewrites or deletes remote history".into())
+                }
+                "branch" if rest.iter().any(|w| matches!(*w, "-D" | "-d" | "--delete")) => {
+                    return Some("`git branch -d` deletes a branch".into())
+                }
+                "checkout" | "switch" if force || has("--discard-changes") => {
+                    return Some(format!("`git {sub} -f` discards working-tree changes"))
+                }
+                "checkout" if has(".") || has("--") => {
+                    return Some("`git checkout` discards working-tree changes".into())
+                }
+                // `git restore --staged` only unstages; anything else overwrites files.
+                "restore" if !has("--staged") || has("--worktree") => {
+                    return Some("`git restore` overwrites working-tree files".into())
+                }
+                "stash" if rest.iter().any(|w| matches!(*w, "drop" | "clear")) => {
+                    return Some("`git stash` drops stashed work".into())
+                }
+                "tag" if rest.iter().any(|w| matches!(*w, "-d" | "--delete")) => {
+                    return Some("`git tag -d` deletes a tag".into())
+                }
+                _ => {}
+            }
+        }
+        "mv" if has("/dev/null") => return Some("`mv` to /dev/null deletes files".into()),
+        _ => {}
+    }
+    None
+}
+
+/// Why the shell command is destructive, or `None`.
+pub fn command_reason(command: &str) -> Option<String> {
+    // Split into simple commands on every shell separator and quote, so that
+    // `a && rm x`, `$(rm x)`, `bash -c "rm x"` and `xargs rm` are all seen.
+    for segment in command.split(|c: char| {
+        matches!(
+            c,
+            ';' | '&' | '|' | '(' | ')' | '`' | '"' | '\'' | '\n' | '{' | '}'
+        )
+    }) {
+        let words: Vec<&str> = segment.split_whitespace().collect();
+        let mut i = 0;
+        let mut wrapped = false;
+        // Skip env assignments and wrappers.
+        while i < words.len() {
+            let w = words[i];
+            let base = w.rsplit('/').next().unwrap_or(w);
+            let is_assign = w.contains('=') && !w.starts_with('-') && !w.starts_with('=');
+            if is_assign || WRAPPERS.contains(&base) {
+                if !is_assign {
+                    wrapped = true;
+                }
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if i >= words.len() {
+            continue;
+        }
+        // After a wrapper with arguments (`sudo -u root git clean`, `timeout 5 rm x`,
+        // `xargs -I{} rm {}`) the real command can start at any later word.
+        let last = if wrapped { words.len() } else { i + 1 };
+        for start in i..last {
+            if let Some(r) = analyze(&words[start..]) {
+                return Some(r);
+            }
+        }
+        // Quotes split `find . -name '*.o' -delete`; the check below handles that.
+    }
+    // Quotes split `find . -name '*.o' -delete` into pieces; look at the whole line.
+    let toks: Vec<&str> = command.split_whitespace().collect();
+    if toks.iter().any(|t| t.rsplit('/').next() == Some("find")) && toks.contains(&"-delete") {
+        return Some("`find -delete` deletes files".into());
+    }
+    // `python -c "shutil.rmtree(..)"`, `node -e "fs.rmSync(..)"`, `ruby -e "FileUtils.rm_rf(..)"`:
+    // the deletion happens inside the interpreter, so look for the well-known calls. A false
+    // positive costs one confirmation.
+    if let Some(api) = DELETE_APIS.iter().find(|a| command.contains(**a)) {
+        return Some(format!("`{api}` deletes files"));
+    }
+    // `>|` forces a redirect over an existing file.
+    if command.contains(">|") {
+        return Some("redirection with `>|` overwrites a file".into());
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd(c: &str) -> Option<String> {
+        command_reason(c)
+    }
+
+    #[test]
+    fn flags_deletions() {
+        for c in [
+            "rm foo",
+            "rm -rf build",
+            "sudo rm -rf /tmp/x",
+            "cd x && rm -r y",
+            "echo hi; rmdir d",
+            "bash -c \"rm -rf x\"",
+            "ls | xargs rm",
+            "find . -name '*.o' -delete",
+            r"find . -name x -exec rm {} \;",
+            "FOO=1 /bin/rm a",
+            "git clean -fd",
+            "git reset --hard HEAD~1",
+            "git push --force origin main",
+            "git push origin +main",
+            "git push origin --delete old",
+            "git branch -D old",
+            "git checkout -- .",
+            "git stash drop",
+            "dd if=/dev/zero of=img",
+            "$(rm x)",
+            "unlink a",
+            "shred -u secret",
+            "xargs -I{} rm {}",
+            "ls | xargs -n1 rm -f",
+            "sudo -u root rm -rf /var/x",
+            "timeout 5 rm big.iso",
+            r"\rm file",
+            "git -C ../other clean -fdx",
+            "git rm old.txt",
+            "nice -n 5 rm -r build",
+            "git restore src/lib.rs",
+            "git checkout -f",
+            "git switch -f main",
+            "git push -fu origin main",
+            "git push origin :old-branch",
+            "if rm x; then echo ok; fi",
+            "while rm x; do :; done",
+            "sudo -u root git clean -fd",
+            "timeout 5 git push --force",
+            "nice -n 5 git clean -fd",
+            "docker rm -f web",
+            "docker system prune -af",
+            "docker volume rm data",
+            "kubectl delete pod web",
+            "rsync -a --delete src/ dst/",
+        ] {
+            assert!(cmd(c).is_some(), "{c} should be destructive");
+        }
+    }
+
+    #[test]
+    fn flags_deletions_hidden_behind_full_paths_and_interpreters() {
+        for c in [
+            r"find . -exec /bin/rm {} \;",
+            "find . -type f -exec /usr/bin/rm -f {} +",
+            "rsync -a --remove-source-files src/ dst/",
+            "python3 -c \"import shutil; shutil.rmtree('build')\"",
+            "python3 -c 'import os; os.remove(\"a\")'",
+            "python -c \"import pathlib; pathlib.Path('x').unlink()\"",
+            "node -e \"require('fs').rmSync('x',{recursive:true})\"",
+            "ruby -e 'FileUtils.rm_rf(\"x\")'",
+        ] {
+            assert!(cmd(c).is_some(), "{c}");
+        }
+    }
+
+    #[test]
+    fn interpreters_that_do_not_delete_are_left_alone() {
+        for c in [
+            "python3 -c \"print(1)\"",
+            "python3 script.py",
+            "node -e \"console.log(require('fs').readFileSync('a','utf8'))\"",
+            "rsync -a src/ dst/",
+            "find . -name '*.rs' -exec grep -l foo {} +",
+            "cargo test",
+        ] {
+            assert!(cmd(c).is_none(), "{c}");
+        }
+    }
+
+    #[test]
+    fn leaves_safe_commands_alone() {
+        for c in [
+            "ls -la",
+            "git status",
+            "git push origin main",
+            "git reset --soft HEAD~1",
+            "git checkout main",
+            "git branch feature",
+            "cargo build",
+            "cat rmfile.txt",
+            "echo format",
+            "grep -rn rm src",
+            "mkdir -p a/b",
+            "cp a b",
+            "git -C sub status",
+            "git log --oneline",
+            "xargs echo hi",
+            "sudo ls /root",
+            "timeout 5 cargo test",
+            "git commit -m \"clean up rm\"",
+            "git restore --staged src/lib.rs",
+            "git checkout main",
+            "git push -u origin feature",
+            "docker ps",
+            "docker run --rm alpine true",
+            "kubectl get pods",
+            "rsync -a src/ dst/",
+        ] {
+            assert!(
+                cmd(c).is_none(),
+                "{c} should not be destructive: {:?}",
+                cmd(c)
+            );
+        }
+    }
+
+    #[test]
+    fn flags_more_deletion_vocabulary_in_tool_names() {
+        for n in [
+            "rimraf",
+            "shred_file",
+            "prune_branches",
+            "uninstall_package",
+            "terminate_instance",
+            "nukeEnv",
+            "obliterate",
+            "undeploy",
+            "git_force_push",
+            "mcp__git__push-force",
+        ] {
+            let c = ToolCall {
+                id: "x".into(),
+                name: n.into(),
+                arguments: "{}".into(),
+            };
+            assert!(reason(&c).is_some(), "{n}");
+        }
+        for n in [
+            "read_file",
+            "write_file",
+            "list_files",
+            "push_branch",
+            "force_refresh",
+        ] {
+            let c = ToolCall {
+                id: "x".into(),
+                name: n.into(),
+                arguments: "{}".into(),
+            };
+            assert!(reason(&c).is_none(), "{n}");
+        }
+    }
+
+    #[test]
+    fn flags_deleting_tool_names() {
+        let t = |n: &str| ToolCall {
+            id: "1".into(),
+            name: n.into(),
+            arguments: "{}".into(),
+        };
+        assert!(reason(&t("delete_file")).is_some());
+        assert!(reason(&t("fs__remove_directory")).is_some());
+        assert!(reason(&t("db__drop_table")).is_some());
+        assert!(reason(&t("read_file")).is_none());
+        assert!(reason(&t("write_file")).is_none());
+        assert!(reason(&t("fs__format_text")).is_none());
+        // camelCase and joined words
+        assert!(reason(&t("fs__deleteFile")).is_some());
+        assert!(reason(&t("removeDirectory")).is_some());
+        assert!(reason(&t("db__dropTable")).is_some());
+        assert!(reason(&t("deletefile")).is_some());
+        assert!(reason(&t("kill_process")).is_some());
+        assert!(reason(&t("readFile")).is_none());
+    }
+
+    #[test]
+    fn execute_command_arguments_are_inspected() {
+        let c = ToolCall {
+            id: "1".into(),
+            name: "execute_command".into(),
+            arguments: serde_json::json!({"command": "rm -rf node_modules"}).to_string(),
+        };
+        assert!(reason(&c).is_some());
+        let ok = ToolCall {
+            arguments: serde_json::json!({"command": "ls"}).to_string(),
+            ..c
+        };
+        assert!(reason(&ok).is_none());
+    }
+}

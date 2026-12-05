@@ -1,5 +1,9 @@
-import { clearAll, getUnreadMessages } from '@/services/swarm/repository';
-import { notifyOnComplete, readAgentInbox } from '../workflowNotifier';
+import {
+  clearWorkflowInbox as clearAll,
+  getUnreadWorkflowMessages as getUnreadMessages,
+  notifyOnComplete,
+  readAgentInbox,
+} from '../workflowNotifier';
 import { MAX_UPSTREAM_CHARS, truncate } from '../workflowPromptBuilder';
 import type { WorkflowAgent } from '@/types/workflow';
 

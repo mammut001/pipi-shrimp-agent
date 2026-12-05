@@ -1,3 +1,4 @@
+import { ExtrasSettings } from '@/components/settings/ExtrasSettings';
 import type { ComponentProps, ReactNode } from 'react';
 import { t } from '@/i18n';
 import { TelegramSettings } from '@/components/settings/TelegramSettings';
@@ -82,6 +83,8 @@ export function SettingsSecondarySections({
 }: SettingsSecondarySectionsProps) {
   return (
     <>
+      <ExtrasSettings />
+
       {/* ====== Telegram Section ====== */}
       <TelegramSettings />
 

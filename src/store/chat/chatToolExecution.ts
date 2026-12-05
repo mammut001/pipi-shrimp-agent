@@ -98,9 +98,6 @@ export interface ToolBatchExecutionDeps {
   getCurrentAgentContext: typeof getCurrentAgentContext;
   runAgentBackground: typeof runAgentBackground;
   runAgentSync: typeof runAgentSync;
-  loadSwarmModule: () => Promise<typeof import('../../services/swarm')>;
-  loadInboxCoordinator: () => Promise<typeof import('../../services/swarm/inboxCoordinator')>;
-  loadSwarmStore: () => Promise<typeof import('../swarmStore')>;
   loadToolRuntimeMetadata: typeof loadToolRuntimeMetadata;
 }
 
@@ -121,9 +118,6 @@ const defaultDeps: ToolBatchExecutionDeps = {
   getCurrentAgentContext,
   runAgentBackground,
   runAgentSync,
-  loadSwarmModule: () => import('../../services/swarm'),
-  loadInboxCoordinator: () => import('../../services/swarm/inboxCoordinator'),
-  loadSwarmStore: () => import('../swarmStore'),
 };
 
 function buildGetCurrentWorkspaceResult(workDir: string | null): string {

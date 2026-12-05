@@ -4,6 +4,7 @@
 
 export {
   EXECUTION_MODES,
+  FAIL_CLOSED_EXECUTION_MODE_ID,
   getDefaultExecutionMode,
   getExecutionMode,
   isActiveExecutionModeId,
@@ -28,6 +29,7 @@ export {
   modeRequiresWarning,
   resolvePermissionMode,
   resolveSessionExecutionModeId,
+  resolveComposerExecutionModeId,
   executionModeFromPermissionMode,
   hydrateSessionModes,
 } from './guards';
@@ -45,3 +47,9 @@ export {
   type ExecutionModeAffordance,
 } from './modeAffordance';
 
+export {
+  consumePendingNewChatMode,
+  peekPendingNewChatMode,
+  setPendingNewChatMode,
+  subscribePendingNewChatMode,
+} from './pendingNewChatMode';

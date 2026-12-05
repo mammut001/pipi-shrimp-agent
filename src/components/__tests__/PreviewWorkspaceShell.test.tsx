@@ -92,6 +92,29 @@ describe('PreviewWorkspaceShell', () => {
     expect(pane.getAttribute('data-selected')).toBe('/tmp/proj/a.md');
   });
 
+  it('gives the chat column a flex-column wrapper so the chat panel is bounded by the screen', () => {
+    // jsdom does no layout: pin the classes. Without flex-col the chat panel takes its content
+    // height, its message list never scrolls and the composer is pushed below the visible area.
+    render(
+      React.createElement(PreviewWorkspaceShell, {
+        workspaceMode: 'preview',
+        canPreview: true,
+        onWorkspaceModeChange: jest.fn(),
+        workDir: null,
+        selectedFilePath: null,
+        selectedContent: '',
+        fileLoading: false,
+        fileError: null,
+        onRevealPath: jest.fn(async () => undefined),
+        chat: React.createElement('div', { 'data-testid': 'chat-slot' }, 'chat'),
+      }),
+    );
+    const wrapper = screen.getByTestId('chat-slot').parentElement as HTMLElement;
+    for (const cls of ['flex', 'flex-col', 'flex-1', 'min-h-0', 'min-w-0']) {
+      expect(wrapper.classList.contains(cls)).toBe(true);
+    }
+  });
+
   it('mode toggle notifies the parent', () => {
     const onChange = jest.fn();
     render(

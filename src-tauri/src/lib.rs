@@ -4,8 +4,6 @@
     dead_code,
 )]
 
-pub mod browser;
-mod claude;
 /**
  * Tauri AI Agent - Main entry point
  *
@@ -13,15 +11,13 @@ mod claude;
  * The actual binary entry point is in main.rs which calls run().
  */
 mod commands;
-mod database;
-mod errors;
-mod mcp;
-mod models;
-mod pricing;
-mod providers;
-mod services;
-mod tools;
-mod utils;
+pub mod core_bridge;
+pub mod event_sink;
+
+pub use pipishrimp_engine::{
+    browser, claude, code_exec, database, errors, events, file_ops, mcp, models, pricing, providers,
+    services, tools, utils,
+};
 
 use std::sync::Arc;
 use tauri::Manager;
@@ -44,11 +40,6 @@ pub struct StartupHealthState {
     pub database_error: Option<String>,
 }
 
-#[tauri::command]
-fn get_startup_health(state: tauri::State<'_, StartupHealthState>) -> StartupHealthState {
-    (*state).clone()
-}
-
 /**
  * Main entry point for the Tauri application
  */
@@ -56,8 +47,6 @@ fn get_startup_health(state: tauri::State<'_, StartupHealthState>) -> StartupHea
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_notification::init())
         .on_page_load(|webview, _payload| {
             if webview.label() == "main" {
@@ -67,6 +56,7 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            app.manage(core_bridge::CoreBridge::new(Arc::new(commands::core::TauriEmitter(app.handle().clone()))));
             // Initialize database — start in degraded mode if it fails instead of
             // panicking. The frontend can query startup health and surface diagnostics.
             let db_health = match init_database_with_error() {
@@ -124,12 +114,6 @@ pub fn run() {
             println!("🔧 Tool registry initialized with {} tools", tool_registry.len());
             app.manage(commands::tools::ToolRegistryState(Arc::new(Mutex::new(tool_registry))));
 
-            // Initialize Agent State
-            app.manage(commands::agent::AgentState {
-                agents: Arc::new(Mutex::new(std::collections::HashMap::new())),
-            });
-            println!("🤖 Agent state initialized");
-
             // Initialize MCP State
             let mcp_data_dir = dirs::data_local_dir()
                 .unwrap_or_else(|| std::path::PathBuf::from("."))
@@ -147,7 +131,6 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             // Chat commands
-            commands::start_session,
             commands::send_message,
             commands::get_session,
             commands::execute_tool,
@@ -155,7 +138,6 @@ pub fn run() {
             commands::execute_bash,
             commands::execute_python,
             commands::execute_python_session,
-            commands::close_python_session,
             commands::execute_node,
             // File operation commands
             commands::read_file,
@@ -163,12 +145,9 @@ pub fn run() {
             commands::path_exists,
             commands::create_directory,
             commands::list_files,
-            commands::analyze_project_structure,
-            commands::scan_memory_files,
             // Config commands
             commands::get_config,
             commands::set_config,
-            commands::delete_config,
             // Native OS keychain secret storage
             commands::secure_storage_save,
             commands::secure_storage_load,
@@ -177,7 +156,6 @@ pub fn run() {
             commands::web::connect_browser,
             commands::web::navigate_and_wait,
             commands::web::get_page_state,
-            commands::web::get_page_state_text,
             commands::web::get_semantic_tree,
             commands::web::browser_click,
             commands::web::browser_type,
@@ -187,22 +165,16 @@ pub fn run() {
             commands::web::browser_get_text,
             commands::web::browser_screenshot,
             commands::web::browser_extract_content,
-            commands::web::cdp_click,
-            commands::web::cdp_type,
-            commands::web::cdp_scroll,
             commands::web::launch_chrome_debug,
             commands::web::disconnect_browser,
             commands::web::get_browser_connection_state,
             commands::web::get_browser_observability_snapshot,
-            commands::web::get_browser_failure,
             commands::web::list_browser_failures,
             commands::web::retry_browser_action,
             commands::web::take_over_browser,
             commands::web::export_browser_benchmark_report,
             commands::web::resync_page,
             commands::web::cdp_execute_script,
-            commands::web::cdp_screenshot,
-            commands::web::cdp_extract_content,
             commands::web::get_page_observation_light,
             commands::web::browser_screenshot_options,
             commands::open_url,
@@ -210,7 +182,6 @@ pub fn run() {
             commands::claude_sdk::send_claude_sdk_chat,
             commands::claude_sdk::send_claude_sdk_chat_streaming,
             commands::claude_sdk::stop_subprocess,
-            commands::claude_sdk::test_connection,
             commands::fetch_available_models,
             commands::get_model_pricing_table,
             commands::refresh_model_pricing,
@@ -254,31 +225,22 @@ pub fn run() {
             commands::database_bridge::db_get_total_token_stats,
             // Reset token estimate
             commands::reset_token_estimate,
-            // Swarm snapshot persistence commands
-            commands::database_bridge::swarm_save_snapshot,
-            commands::database_bridge::swarm_load_snapshot,
-            commands::database_bridge::swarm_clear_snapshot,
             // Typst rendering commands
             commands::typst_render::render_typst_to_svg,
             commands::typst_render::render_typst_to_pdf,
-            commands::typst_render::get_font_count,
             // Project file helpers (roadmap panel, no workspace required)
             commands::project_file::get_project_root,
-            commands::project_file::read_project_file,
-            commands::project_file::write_project_file,
             // Workspace / Work Dir commands
             commands::open_folder_dialog,
             commands::init_pipi_shrimp,
             commands::get_next_output_dir,
             commands::canonicalize_artifact_path,
             commands::get_app_default_dir,
-            commands::get_app_autoresearch_dir,
             commands::get_app_memory_projects_dir,
             commands::delete_app_chat_dir,
             commands::list_pipi_shrimp_index,
             commands::delete_session_work_dir,
             commands::create_workflow_run_directory,
-            commands::delete_workflow_run_directory,
             commands::reveal_in_finder,
             commands::open_file_external,
             commands::open_file_with_app,
@@ -303,8 +265,6 @@ pub fn run() {
             commands::browser_navigate,
             commands::browser_reload,
             // Embedded webview commands (fallback/legacy)
-            commands::set_embedded_mode,
-            commands::get_embedded_mode,
             commands::capture_screenshot,
             commands::get_browser_dimensions,
             // Embedded surface commands (primary for real-browser-in-app experience)
@@ -318,9 +278,7 @@ pub fn run() {
             commands::reload_embedded_surface,
             commands::close_embedded_surface,
             // HTTP proxy command (bypass page CSP for LLM API calls)
-            commands::browser::proxy_http_request,
             // DevTools command (debug only)
-            commands::browser::open_devtools,
             // Telegram commands
             commands::telegram_connect,
             commands::telegram_disconnect,
@@ -341,8 +299,6 @@ pub fn run() {
             commands::telegram_delete_webhook,
             commands::telegram_get_webhook_info,
             // Compact commands (Layer 1: Microcompact)
-            commands::estimate_tokens,
-            commands::estimate_messages_tokens,
             commands::microcompact_clear_old_tool_results,
             commands::microcompact_by_count,
             commands::get_session_token_stats,
@@ -353,9 +309,7 @@ pub fn run() {
             commands::write_session_memory,
             commands::is_session_memory_empty,
             commands::session_memory_exists,
-            commands::get_session_memory_dir,
             commands::get_session_memory_path,
-            commands::get_session_memory_sections,
             commands::estimate_session_memory_tokens,
             commands::get_session_memory_info,
             // Tool pipeline commands
@@ -367,8 +321,6 @@ pub fn run() {
             commands::reset_test_barriers,
             commands::get_available_tools,
             // Multi-agent commands
-            commands::run_agent,
-            commands::get_agent_result,
             // Skill execution commands
             commands::execute_skill,
             // Search commands
@@ -401,11 +353,26 @@ pub fn run() {
             commands::mcp::mcp_update_server,
             commands::mcp::mcp_remove_server,
             commands::mcp::mcp_get_preset_templates,
-            // Startup health
-            get_startup_health,
+            // pipishrimp core sidecar
+            commands::core::core_start,
+            commands::core::core_request,
+            commands::core::core_respond,
+            commands::core::core_stop,
+            commands::core::cli_provider_config,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // Never leave the core sidecar behind when the app quits.
+            if let tauri::RunEvent::Exit = event {
+                if let Some(bridge) = app.try_state::<core_bridge::CoreBridge>() {
+                    let bridge = bridge.inner().clone();
+                    tauri::async_runtime::block_on(async move {
+                        let _ = bridge.stop().await;
+                    });
+                }
+            }
+        });
 
     // Clean up all PTY sessions on app exit
     commands::terminal::close_all_terminals();

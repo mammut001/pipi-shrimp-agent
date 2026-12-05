@@ -1,5 +1,4 @@
-import type { ApiConfig, AutoResearchLlmSettings } from '@/types/settings';
-import { DEFAULT_AUTORESEARCH_LLM_SETTINGS } from '@/types/settings';
+import type { ApiConfig } from '@/types/settings';
 import {
   getProviderDefaultApiFormat,
   getProviderDefaultBaseUrl,
@@ -85,61 +84,4 @@ export function resolvePreferredActiveConfigId(
   }
 
   return keyedNonStale[0]?.id ?? keyedAny[0]?.id ?? null;
-}
-
-function sanitizeAgainstConfigs(
-  settings: Partial<AutoResearchLlmSettings> | null | undefined,
-  configs: ApiConfig[],
-): AutoResearchLlmSettings {
-  const validIds = new Set(configs.map((config) => config.id));
-  const normalizeId = (value: string | null | undefined): string | null => (
-    value && validIds.has(value) ? value : null
-  );
-
-  return {
-    defaultConfigId: normalizeId(settings?.defaultConfigId),
-    agentConfigId: normalizeId(settings?.agentConfigId),
-    reflectionConfigId: normalizeId(settings?.reflectionConfigId),
-  };
-}
-
-export function settingsPointAtStaleAliyun(
-  settings: AutoResearchLlmSettings,
-  configs: ApiConfig[],
-): boolean {
-  const ids = [settings.defaultConfigId, settings.agentConfigId, settings.reflectionConfigId];
-  return ids.some((id) => {
-    if (!id) {
-      return false;
-    }
-    const config = configs.find((candidate) => candidate.id === id);
-    return Boolean(config && isStaleAliyunConfig(config));
-  });
-}
-
-export function resolveAutoResearchLlmSettingsOnBoot(input: {
-  configs: ApiConfig[];
-  stored: Partial<AutoResearchLlmSettings> | null | undefined;
-  activeConfigId: string | null;
-}): AutoResearchLlmSettings {
-  const sanitized = sanitizeAgainstConfigs(input.stored, input.configs);
-  const stale = settingsPointAtStaleAliyun(sanitized, input.configs);
-  const hasExplicitValid = Boolean(
-    sanitized.defaultConfigId || sanitized.agentConfigId || sanitized.reflectionConfigId,
-  );
-
-  if (hasExplicitValid && !stale) {
-    return sanitized;
-  }
-
-  const preferredId = resolvePreferredActiveConfigId(input.configs, input.activeConfigId);
-  if (!preferredId) {
-    return DEFAULT_AUTORESEARCH_LLM_SETTINGS;
-  }
-
-  return {
-    defaultConfigId: preferredId,
-    agentConfigId: preferredId,
-    reflectionConfigId: preferredId,
-  };
 }

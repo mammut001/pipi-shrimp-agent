@@ -16,7 +16,7 @@ import zhCN from '@/i18n/locales/zh-CN';
 describe('three-mode consistency', () => {
   it('keeps the product registry small and ordered', () => {
     expect(EXECUTION_MODES.map((mode) => mode.id)).toEqual(['ask', 'plan', 'danger']);
-    expect(EXECUTION_MODES.filter((mode) => mode.isDefault).map((mode) => mode.id)).toEqual(['ask']);
+    expect(EXECUTION_MODES.filter((mode) => mode.isDefault).map((mode) => mode.id)).toEqual(['danger']);
     expect(EXECUTION_MODES.filter((mode) => mode.requiresWarning).map((mode) => mode.id)).toEqual(['danger']);
   });
 

@@ -52,420 +52,6 @@ const zhCN: TranslationKeys = {
   // Artifacts
   'artifacts.singleFileGenerated': '已生成 {count} 个文件',
   'artifacts.multipleFilesGenerated': '已生成 {count} 个文件',
-
-  // AutoResearch
-  'autoresearch.selectExperimentForDetails': '点击左侧实验条目查看详情',
-  'autoresearch.experiment': '实验',
-  'autoresearch.experimentShort': '实验',
-  'autoresearch.hypothesis': '假设',
-  'autoresearch.change': '变更',
-  'autoresearch.result': '结果',
-  'autoresearch.reasoning': '推理',
-  'autoresearch.notAvailable': '暂无',
-  'autoresearch.emptyValue': '—',
-  'autoresearch.secondsShort': '秒',
-  'autoresearch.statusImproved': '已改善',
-  'autoresearch.statusNotImproved': '未改善',
-  'autoresearch.statusFailed': '失败',
-  'autoresearch.statusReflectionFailed': '反射失败',
-  'autoresearch.tabs.conversational': '引导式启动',
-  'autoresearch.tabs.advanced': '手动配置',
-  'autoresearch.tabs.guided': '引导式',
-  'autoresearch.tabs.manual': '手动配置',
-  'autoresearch.tabs.guidedSubtitle': '描述你的实验，让 Pipi 帮你准备配置。',
-  'autoresearch.tabs.manualSubtitle': '使用精确路径、目标、指标和运行限制。',
-  'autoresearch.bootstrap.kicker': '引导式启动',
-  'autoresearch.bootstrap.title': '从一段对话启动 AutoResearch',
-  'autoresearch.bootstrap.description': '先明确目标、收集论文、锁定基线、搭好工作目录，再把结果交给现有的 AutoResearch 循环继续执行。',
-  'autoresearch.bootstrap.emptyPrompt': '先写下你的研究目标，或者直接点一个快速开始模板。',
-  'autoresearch.bootstrap.readyTitle': '已经可以交接',
-  'autoresearch.bootstrap.started': 'AutoResearch 已启动',
-  'autoresearch.bootstrap.progressTitle': '启动进度',
-  'autoresearch.bootstrap.step.goal.title': '目标',
-  'autoresearch.bootstrap.step.goal.description': '明确这次研究要解决什么问题。',
-  'autoresearch.bootstrap.step.papers.title': '论文',
-  'autoresearch.bootstrap.step.papers.description': '收集并落地相关论文与来源。',
-  'autoresearch.bootstrap.step.baselines.title': 'Baseline',
-  'autoresearch.bootstrap.step.baselines.description': '锁定一个或多个对比基线。',
-  'autoresearch.bootstrap.step.metrics.title': '指标',
-  'autoresearch.bootstrap.step.metrics.description': '确定最核心的成功指标。',
-  'autoresearch.bootstrap.step.scaffold.title': '脚手架',
-  'autoresearch.bootstrap.step.scaffold.description': '创建初始工作目录和文件。',
-  'autoresearch.bootstrap.step.ready.title': '就绪',
-  'autoresearch.bootstrap.step.ready.description': '把结果交给现有的 AutoResearch 循环。',
-  'autoresearch.bootstrap.card.reproduce.title': '复现论文',
-  'autoresearch.bootstrap.card.reproduce.opener': '我想完整复现一篇论文。帮我确定目标、论文、基线、指标和起步脚手架。',
-  'autoresearch.bootstrap.card.baseline.title': '超越基线',
-  'autoresearch.bootstrap.card.baseline.opener': '我想在一个已知任务上超过基线。请帮我制定目标，保持对比公平，并搭好实验工作区。',
-  'autoresearch.bootstrap.card.ablation.title': '消融实验',
-  'autoresearch.bootstrap.card.ablation.opener': '我想围绕一个现有方法做消融实验。帮我锁定问题、指标和实验脚手架。',
-  'autoresearch.bootstrap.card.scratch.title': '从零开始',
-  'autoresearch.bootstrap.card.scratch.opener': '我想从零开始一个新的 AutoResearch 项目。请提出一个具体研究目标，并帮我搭好工作区。',
-  'autoresearch.bootstrap.referenceDocsTitle': '文献与参考文档',
-  'autoresearch.bootstrap.addReference': '添加参考文件',
-  'autoresearch.bootstrap.noReference': '暂未添加参考文件。拖入或选择 PDF/代码文件。',
-  'autoresearch.bootstrap.iterations': '迭代轮数:',
-  'autoresearch.bootstrap.start': '启动 AutoResearch',
-  'autoresearch.bootstrap.retry': '重试脚手架生成',
-  'autoresearch.bootstrap.backToRecipe': '返回配方配置',
-  'autoresearch.bootstrap.developerConsole': '开发者控制台',
-  'autoresearch.bootstrap.stop': '停止生成',
-  'autoresearch.bootstrap.inProgress': '脚手架生成中...',
-  'autoresearch.bootstrap.statusStopped': '已停止',
-  'autoresearch.bootstrap.statusFailed': '失败',
-  'autoresearch.bootstrap.statusFinished': '已完成',
-  'autoresearch.bootstrap.statusIncomplete': '未完成',
-  'autoresearch.bootstrap.statusNeedsConfirmation': '待确认',
-  'autoresearch.bootstrap.needsConfirmationTitle': '研究计划待确认',
-  'autoresearch.bootstrap.initializing': '正在初始化脚手架生成流程...',
-  'autoresearch.bootstrap.streamingLogs': '正在流式输出日志...',
-  'autoresearch.recipe.title': '配置研究配方',
-  'autoresearch.recipe.currentTemplate': '当前模板',
-  'autoresearch.recipe.confirmReset': '切换模板将覆盖您已编辑的配置。确定要重置配方吗？',
-  'autoresearch.recipe.researchGoal': '研究目标',
-  'autoresearch.recipe.references': '参考资料',
-  'autoresearch.recipe.baselineAndMetric': '基线与指标',
-  'autoresearch.recipe.workspace': '工作区',
-  'autoresearch.recipe.verification': '验证命令',
-  'autoresearch.recipe.outputContract': '输出要求',
-  'autoresearch.recipe.completed': '已完成',
-  'autoresearch.recipe.missing': '缺失',
-  'autoresearch.recipe.optional': '可选',
-  'autoresearch.recipe.edit': '编辑',
-  'autoresearch.recipe.collapse': '收起',
-  'autoresearch.recipe.previewPrompt': '预览启动 Prompt',
-  'autoresearch.recipe.startScaffolding': '开始生成脚手架',
-  'autoresearch.recipe.missingWorkspace': '缺少工作区',
-  'autoresearch.recipe.missingGoal': '缺少研究目标',
-  'autoresearch.recipe.missingMetric': '缺少主指标',
-  'autoresearch.recipe.ready': '已准备就绪',
-  'autoresearch.recipe.selectTemplateTitle': '选择启动模板',
-  'autoresearch.recipe.collapseTemplate': '收起模板选择',
-  'autoresearch.recipe.changeTemplate': '更换模板',
-  'autoresearch.recipe.requiredProgress': '必填项',
-  'autoresearch.recipe.recipeProgress': '配方项',
-  'autoresearch.recipe.targetMetric': '目标指标',
-  'autoresearch.recipe.workspaceRoot': '工作区目录',
-  'autoresearch.recipe.scaffoldFolder': '脚手架目录',
-  'autoresearch.recipe.todoItems': '待完成项',
-  'autoresearch.recipe.agentProfileTitle': '生成脚手架 Agent 配置',
-  'autoresearch.recipe.agentProfileDesc': '在受限工具集的后台会话中运行。',
-  'autoresearch.recipe.advancedTitle': '高级：Prompt 积木',
-  'autoresearch.recipe.advancedDesc': '通常不需要打开。用于手动微调最终启动 Prompt。',
-  'autoresearch.recipe.action.fillGoal': '先填写研究目标',
-  'autoresearch.recipe.action.fillMetric': '先填写主指标',
-  'autoresearch.recipe.action.selectWorkspace': '先选择工作区',
-  'autoresearch.recipe.goalPlaceholder': '简述实验的核心目标和范围...',
-  'autoresearch.recipe.goalLabel': '目标描述',
-  'autoresearch.recipe.taskType': '任务类型',
-  'autoresearch.recipe.taskType.reproduce': '复现论文',
-  'autoresearch.recipe.taskType.baseline': '超越基线',
-  'autoresearch.recipe.taskType.ablation': '消融实验',
-  'autoresearch.recipe.taskType.scratch': '从零开始',
-  'autoresearch.recipe.taskType.reproduceDesc': '引导 Agent 复现论文声称的指标。',
-  'autoresearch.recipe.taskType.baselineDesc': '指示 Agent 寻找方法超越目标基线得分。',
-  'autoresearch.recipe.taskType.ablationDesc': '隔离特定特征或参数以观察退化。',
-  'autoresearch.recipe.taskType.scratchDesc': '开始一个探索性的全新实现。',
-  'autoresearch.recipe.selectFiles': '选择并添加文件',
-  'autoresearch.recipe.noFiles': '暂未添加参考文件。',
-  'autoresearch.recipe.metricName': '主指标名称',
-  'autoresearch.recipe.metricPlaceholder': '例如 accuracy、loss、f1',
-  'autoresearch.recipe.direction': '优化方向',
-  'autoresearch.recipe.direction.higher': '最大化 (越大越好，例如准确率)',
-  'autoresearch.recipe.direction.lower': '最小化 (越小越好，例如损失/延迟)',
-  'autoresearch.recipe.baselineValue': '基线值 (可选)',
-  'autoresearch.recipe.baselinePlaceholder': '例如 0.85',
-  'autoresearch.recipe.successCriteria': '成功标准 (可选)',
-  'autoresearch.recipe.successPlaceholder': '例如 超越论文基线 0.88',
-  'autoresearch.recipe.targetProfileMode': '目标运行模式',
-  'autoresearch.recipe.localMode': '本地项目目录',
-  'autoresearch.recipe.remoteMode': 'SSH 远程连接',
-  'autoresearch.recipe.hostUser': '主机: {host}:{port} (用户: {user})',
-  'autoresearch.recipe.rootDir': '根目录路径',
-  'autoresearch.recipe.rootDirPlaceholder': '输入目录路径，例如 /path/to/workdir',
-  'autoresearch.recipe.rootDirEmpty': '⚠️ 目标目录路径不能为空',
-  'autoresearch.recipe.folderNameEmpty': '⚠️ 文件夹名称是必填项',
-  'autoresearch.recipe.scaffoldFolderLabel': '脚手架文件夹名称',
-  'autoresearch.recipe.scaffoldPlaceholder': '例如 experiment-run',
-  'autoresearch.recipe.addCommandPlaceholder': '例如 pytest tests/test_model.py',
-  'autoresearch.recipe.addButton': '添加',
-  'autoresearch.recipe.noCommands': '未指定验证命令。Agent 将自动发现测试文件。',
-  'autoresearch.recipe.output.metrics': '包含评估指标',
-  'autoresearch.recipe.output.artifacts': '包含创建/修改的产物',
-  'autoresearch.recipe.output.commands': '包含命令行执行记录',
-  'autoresearch.recipe.output.failure': '包含详细失败诊断信息',
-  'autoresearch.recipe.output.risks': '包含剩余风险 / 未来实验建议',
-  'autoresearch.recipe.output.metricsShort': '指标',
-  'autoresearch.recipe.output.artifactsShort': '产物',
-  'autoresearch.recipe.output.commandsShort': '命令记录',
-  'autoresearch.recipe.output.failureShort': '失败原因',
-  'autoresearch.recipe.output.risksShort': '剩余风险',
-  'autoresearch.recipe.copyPrompt': '复制 Prompt',
-  'autoresearch.recipe.copied': '已复制! ✓',
-  'autoresearch.recipe.close': '关闭',
-  'autoresearch.recipe.workspaceRootSummary': '工作区根目录',
-  'autoresearch.recipe.workspaceRootMissing': '未选择',
-  'autoresearch.recipe.templateDefault': '模板默认值',
-  'autoresearch.recipe.toConfirm': '待确认',
-  'autoresearch.recipe.notConfigured': '未配置',
-  'autoresearch.recipe.confirmGoal': '确认目标',
-  'autoresearch.recipe.noGoalSet': '尚未设置目标',
-  'autoresearch.recipe.defaultGoalOpener': '我想开始一个 AutoResearch 任务。请引导我设置目标、论文、基线和工作区脚手架。',
-  'autoresearch.recipe.confirmResearchGoal': '请确认研究目标',
-  'autoresearch.recipe.confirmResearchGoalFirst': '请先确认研究目标',
-  'autoresearch.recipe.selectWorkspaceFirst': '请先选择工作区',
-  'autoresearch.recipe.fillMetricFirst': '请先填写主指标',
-  'autoresearch.recipe.metricSummary': '主指标：{metric}，{direction}，当前基线：{baseline}',
-  'autoresearch.recipe.workspaceSummary': '工作区根目录：{rootDir} · 起步目录：{scaffoldDir}',
-  'autoresearch.recipe.outputSummary': '最终报告包含：{items}',
-  'autoresearch.recipe.referenceGuidance.reproduce': '推荐：添加论文 PDF、README 或仓库描述。',
-  'autoresearch.recipe.referenceGuidance.baseline': '推荐：添加基准日志、指标对比表格或论文链接。',
-  'autoresearch.recipe.referenceGuidance.ablation': '推荐：添加模型配置、实验日志或消融对比表格。',
-  'autoresearch.recipe.referenceGuidance.scratch': '可选：添加相关论文或已有代码以供参考。',
-  'autoresearch.manual.title': '手动启动 AutoResearch',
-  'autoresearch.manual.runtimeTarget': '运行目标',
-  'autoresearch.manual.localRun': '本机运行',
-  'autoresearch.manual.sshRun': 'SSH 远程运行',
-  'autoresearch.manual.workspace': 'AutoResearch 工作区',
-  'autoresearch.manual.targetProject': '目标项目目录',
-  'autoresearch.manual.metricsAndIterations': '指标与迭代',
-  'autoresearch.manual.envCheck': '运行环境检查',
-  'autoresearch.manual.launchConfirm': '启动确认',
-  'autoresearch.manual.testEnv': '测试运行环境',
-  'autoresearch.manual.passed': '已通过',
-  'autoresearch.manual.notTested': '未测试',
-  'autoresearch.manual.failed': '失败',
-  'autoresearch.manual.action.fillRuntime': '先填写运行目标',
-  'autoresearch.manual.action.fillWorkspace': '先填写工作区',
-  'autoresearch.manual.action.fillTargetProject': '先填写目标项目目录',
-  'autoresearch.manual.action.fillMetric': '先填写主指标',
-  'autoresearch.manual.action.testEnv': '先测试运行环境',
-  'autoresearch.manual.start': '开始 AutoResearch',
-  'autoresearch.manual.action.openProviderConfig': '打开模型配置',
-  'autoresearch.manual.workspaceHelper': 'AutoResearch 会在这里创建运行文件、日志和临时实验目录',
-  'autoresearch.manual.targetProjectHelper': 'AutoResearch 将在这个项目或实验目录上运行验证与改进',
-  'autoresearch.manual.advancedFields': '高级字段',
-  'autoresearch.manual.advancedFieldsHelper': '通常不需要修改。用于覆盖默认路径、调试参数或兼容旧配置。',
-  'autoresearch.manual.finalBlocker': '所有配置已填写，最后一步是测试运行环境。',
-  'autoresearch.manual.summaryRuntimeTarget': '运行目标',
-  'autoresearch.manual.summaryWorkspaceDir': '工作区目录',
-  'autoresearch.manual.summaryTargetProject': '目标项目',
-  'autoresearch.manual.summaryPrimaryMetric': '主要指标',
-  'autoresearch.manual.summaryModelApi': '模型 API',
-  'autoresearch.manual.summaryEnvCheck': '环境测试',
-  'autoresearch.manual.modelConfigured': '已配置 (Ready)',
-  'autoresearch.manual.modelNotConfigured': '未配置 (Missing)',
-  'autoresearch.manual.envCheckPassed': '已测试通过',
-  'autoresearch.manual.envCheckFailed': '测试失败',
-  'autoresearch.manual.envCheckNotTested': '未通过测试',
-  'autoresearch.manual.launchReadyHint': '查看配置总览确认无误后即可启动',
-  'autoresearch.manual.envCheckDesc': 'AutoResearch 需要测试您的环境路径是否可用，以及环境（Linux Target / local node）是否兼容。请点击下方按钮测试。',
-  'autoresearch.manual.primaryMetricLabel': '主要指标名称 (Primary Metric)',
-  'autoresearch.manual.directionLower': '目标越小越好',
-  'autoresearch.manual.directionHigher': '目标越大越好',
-  'autoresearch.manual.baselineOptional': '当前基线 (Baseline - 可选)',
-  'autoresearch.manual.maxIterationsLabel': '最大迭代轮数 (Max Iterations)',
-  'autoresearch.manual.localEnvNote': '本机运行支持 macOS 和 Linux 操作系统。如果您的系统是 Windows，本地运行需要将 Shell 配置文件设置为 WSL。',
-  'autoresearch.manual.hostLabel': '主机地址 (Host)',
-  'autoresearch.manual.userLabel': '用户名 (User)',
-  'autoresearch.manual.portLabel': '端口 (Port)',
-  'autoresearch.manual.passwordLabel': '密码',
-  'autoresearch.manual.keyPathLabel': '密钥路径 (Key Path)',
-  'autoresearch.reflectionParseFailed': '反射解析失败',
-  'autoresearch.reflectionReason': '反射原因',
-  'autoresearch.failedToResolveSessionFilePath': '无法解析 AutoResearch 会话文件路径：{message}',
-  'autoresearch.setupTitle': 'AutoResearch 设置',
-  'autoresearch.setupDescription': '在当前机器上本地运行循环，或通过 SSH 在远程机器上运行。在 Windows 上，本地运行需要将 Shell 配置为 WSL。密码认证需要 sshpass。',
-  'autoresearch.modeLocal': '本地',
-  'autoresearch.modeRemote': '远程 SSH（Linux）',
-  'autoresearch.hostPlaceholder': '例如 192.168.1.10 或 server.example.com',
-  'autoresearch.userPlaceholder': '例如 ubuntu / root / your-user',
-  'autoresearch.portPlaceholder': '22',
-  'autoresearch.authAgent': 'SSH Agent / ~/.ssh/config',
-  'autoresearch.authPassword': '密码',
-  'autoresearch.authKey': '密钥文件',
-  'autoresearch.authHelper': '支持通过 SSH Agent 自动代理或输入密钥、密码进行连接。密码不会被保存。',
-  'autoresearch.passwordPlaceholder': '密码（仅保存在内存中）',
-  'autoresearch.sshKeyPathPlaceholder': 'SSH 密钥路径（例如 ~/.ssh/id_rsa）',
-  'autoresearch.keyPathPlaceholder': '例如 ~/.ssh/id_rsa',
-  'autoresearch.authOptionAgent': '认证：Agent（~/.ssh/config）',
-  'autoresearch.authOptionPassword': '认证：密码',
-  'autoresearch.authOptionKey': '认证：私钥',
-  'autoresearch.passwordHintBefore': '仅保存在内存中（不保存到磁盘）。需要 ',
-  'autoresearch.sshpassHintCommand': 'brew install hudochenkov/sshpass/sshpass',
-  'autoresearch.localWorkDirPlaceholder': '本地工作目录（绝对路径）',
-  'autoresearch.chooseDirectory': '选择...',
-  'autoresearch.remoteWorkDirPlaceholder': '远程工作目录（默认：~/autoresearch）',
-  'autoresearch.experimentDirPlaceholder': '实验项目目录',
-  'autoresearch.testConnection': '测试连接',
-  'autoresearch.connectionTesting': '正在测试连接...',
-  'autoresearch.connectionTestRequired': '开始 AutoResearch 前，请先完成一次成功的连接测试。',
-  'autoresearch.connectionStatusNeedsTestTitle': '还需要先做一次连接测试',
-  'autoresearch.connectionStatusTestingTitle': '正在检查目标环境',
-  'autoresearch.connectionStatusTestingBody': '正在验证模型配置、工作目录和实验目录，请稍等。',
-  'autoresearch.connectionStatusSuccessTitle': '连接测试已通过',
-  'autoresearch.connectionStatusSuccessBody': '当前这组配置已经可以直接启动 AutoResearch。',
-  'autoresearch.connectionStatusErrorTitle': '连接测试未通过',
-  'autoresearch.connectionStatusErrorBody': '请先修复提示里的问题，再重新执行一次连接测试。',
-  'autoresearch.connectionStatusRawOutput': '查看原始输出',
-  'autoresearch.connection.detailsTitle': '环境检测详情',
-  'autoresearch.connection.osLabel': '操作系统 (OS)',
-  'autoresearch.connection.gitLabel': 'Git 仓库 (Git Repo)',
-  'autoresearch.connection.pwdLabel': '当前目录 (pwd)',
-  'autoresearch.connection.gitOk': '是 (Yes)',
-  'autoresearch.connection.gitMissingWarning': '还不是仓库',
-  'autoresearch.connection.gitNotInstalled': '未安装 Git',
-  'autoresearch.connection.gitUnknown': '未知',
-  'autoresearch.connection.gitWillInit': '开始运行时会在目标项目里自动 git init。环境检查不要求这里已经是仓库。',
-  'autoresearch.connection.experimentMissingWarning': '目标项目目录不存在。开始前请先创建，或改选一个已有文件夹。',
-  'autoresearch.metricNamePlaceholder': '指标名（例如 val_bpb）',
-  'autoresearch.lowerIsBetter': '越低越好',
-  'autoresearch.higherIsBetter': '越高越好',
-  'autoresearch.maxIterationsPlaceholder': '最大迭代次数（默认：50）',
-  'autoresearch.maxIterationsShortPlaceholder': 'max',
-  'autoresearch.prefillDefaults': '已使用 AutoResearch 默认配置预填。',
-  'autoresearch.prefillLastUsed': '已使用上次运行的配置预填。',
-  'autoresearch.resetToDefaults': '恢复默认值',
-  'autoresearch.start': '开始 AutoResearch',
-  'autoresearch.starting': '正在启动 AutoResearch...',
-  'autoresearch.validationHostRequired': 'SSH 主机地址不能为空。',
-  'autoresearch.validationUserRequired': 'SSH 用户不能为空。',
-  'autoresearch.validationPasswordRequired': '使用密码认证时必须填写 SSH 密码。',
-  'autoresearch.validationKeyPathRequired': '使用私钥认证时必须填写 SSH 密钥路径。',
-  'autoresearch.validationWorkdirRequired': '工作目录不能为空。',
-  'autoresearch.validationWorkdirAbsolute': '工作目录必须是绝对路径或以 ~ 开头。',
-  'autoresearch.validationExperimentDirRequired': '实验目录不能为空。',
-  'autoresearch.validationExperimentDirAbsolute': '目标项目目录必须是绝对路径或以 ~ 开头。',
-  'autoresearch.validationMetricRequired': '指标名不能为空。',
-  'autoresearch.validationBaselineNumber': 'Baseline 必须是数字。',
-  'autoresearch.card.runTarget': 'AutoResearch 应在哪里运行？',
-  'autoresearch.card.experimentGoal': '它应优化什么实验？',
-  'autoresearch.card.readiness': '就绪状态',
-  'autoresearch.card.setupChecklist': '设置检查清单',
-  'autoresearch.readiness.filled': '已填写',
-  'autoresearch.readiness.check': '待检查',
-  'autoresearch.readiness.missing': '缺失',
-  'autoresearch.readiness.helper': '开始运行时会检查路径和模型配置。',
-  'autoresearch.check.connectionTest': '连接测试',
-  'autoresearch.field.host': '主机',
-  'autoresearch.field.userAuth': '用户与认证',
-  'autoresearch.field.password': '密码',
-  'autoresearch.field.keyPath': '密钥路径',
-  'autoresearch.field.localWorkDir': '本地工作目录',
-  'autoresearch.field.remoteWorkDir': '远程工作目录',
-  'autoresearch.field.experimentDir': '实验目录',
-  'autoresearch.field.metricName': '指标名称',
-  'autoresearch.field.maxIterations': '最大迭代次数',
-  'autoresearch.field.baselineOptional': '基线（可选）',
-  'autoresearch.check.provider': '模型配置 / API',
-  'autoresearch.check.workdir': '工作目录',
-  'autoresearch.check.experimentDir': '实验目录',
-  'autoresearch.check.metric': '指标',
-  'autoresearch.check.sshConnection': 'SSH 连接',
-  'autoresearch.action.openSettings': '打开设置',
-  'autoresearch.mode.local': '本地',
-  'autoresearch.mode.ssh': 'SSH',
-  'autoresearch.headerSubtitle': '准备一次自动实验运行。',
-  'autoresearch.loadingBootstrap': '正在加载 AutoResearch 引导...',
-  'autoresearch.workdirHelper': 'AutoResearch 将运行产物存储在此目录。',
-  'autoresearch.experimentDirHelper': '必须包含 run_experiment.py 和 AUTORESEARCH.md。',
-  'autoresearch.metricHelper': '必须与 metrics.json 中写入的指标名匹配。',
-  'autoresearch.baselinePlaceholder': '例如 0.963284',
-  'autoresearch.baselineHelper': '可选。仅用作初始最佳分数。',
-  'autoresearch.summaryTitle': '启动前检查',
-  'autoresearch.summaryTarget': '目标',
-  'autoresearch.summaryWorkdir': '工作目录',
-  'autoresearch.summaryExperimentDir': '实验目录',
-  'autoresearch.summaryMetric': '指标',
-  'autoresearch.summaryIterations': '迭代次数',
-  'autoresearch.summaryDirectionMinimize': '最小化',
-  'autoresearch.summaryDirectionMaximize': '最大化',
-  'autoresearch.activeRun': '当前运行',
-  'autoresearch.viewActiveRun': '查看运行详情',
-  'autoresearch.browseHistory': '查看历史',
-  'autoresearch.runHistoryTitle': '运行历史',
-  'autoresearch.runHistoryHelper': '可以快速回到当前运行，或者根据更清楚的摘要挑选旧实验。',
-  'autoresearch.newRun': '新建运行',
-  'autoresearch.badgeActive': '当前',
-  'autoresearch.deleteConfirm': '您确定要删除此运行记录吗？此操作无法撤销。',
-  'autoresearch.batchDelete': '删除所选',
-  'autoresearch.batchDeleteConfirm': '您确定要删除选中的 {count} 个运行记录吗？此操作无法撤销。',
-  'autoresearch.selectedCount': '已选 {count} 项',
-  'autoresearch.exitSelect': '退出选择',
-  'autoresearch.labelIteration': '迭代',
-  'autoresearch.labelPhase': '阶段',
-  'autoresearch.labelUpdated': '更新时间',
-  'autoresearch.labelBest': '最佳',
-  'autoresearch.labelExperiment': '实验',
-  'autoresearch.preparing': '正在准备 AutoResearch…',
-  'autoresearch.preparingStepValidating': '验证配置',
-  'autoresearch.preparingStepChecking': '检查目标',
-  'autoresearch.preparingStepPreparing': '准备运行',
-  'autoresearch.loopStateIdle': '空闲',
-  'autoresearch.loopStateRunning': '运行中',
-  'autoresearch.loopStatePaused': '已暂停',
-  'autoresearch.loopStateStopped': '已停止',
-  'autoresearch.loopStateError': '出错',
-  'autoresearch.best': '最佳结果',
-  'autoresearch.consecutiveFailures': '{count} 次连续失败',
-  'autoresearch.setupAndStart': '配置并开始',
-  'autoresearch.pause': '暂停',
-  'autoresearch.stop': '停止',
-  'autoresearch.resume': '继续',
-  'autoresearch.acknowledge': '知道了',
-  'autoresearch.runProgress': '运行进度',
-  'autoresearch.iterationProgress': '迭代 {current} / {total}',
-  'autoresearch.phase.preflight': '预检中',
-  'autoresearch.phase.init': '初始化中',
-  'autoresearch.phase.read_context': '读取上下文中',
-  'autoresearch.phase.plan_hypothesis': '规划假设中',
-  'autoresearch.phase.edit_code': '编写代码中',
-  'autoresearch.phase.run_experiment': '执行实验中',
-  'autoresearch.phase.parse_metrics': '解析指标中',
-  'autoresearch.phase.reflect': '反思总结中',
-  'autoresearch.phase.decide_next': '决策下一步',
-  'autoresearch.phase.done': '已完成',
-  'autoresearch.phase.failed': '失败',
-  'autoresearch.newSession': '新会话',
-  'autoresearch.emptyIdle': '请先完成配置并启动实验会话。',
-  'autoresearch.emptyWaiting': '正在等待第一个实验结果...',
-  'autoresearch.terminalTitle': '实验终端',
-  'autoresearch.hideTerminal': '隐藏终端',
-  'autoresearch.showTerminal': '显示终端',
-  'autoresearch.detail.autoResearch': 'Auto Research',
-  'autoresearch.detail.demo': '演示',
-  'autoresearch.detail.fullReport': '完整报告',
-  'autoresearch.detail.open': '打开',
-  'autoresearch.detail.backToRuns': '返回运行列表',
-  'autoresearch.detail.backToDashboard': '返回仪表盘',
-  'autoresearch.detail.close': '关闭',
-  'autoresearch.detail.demoNotice': '当前没有可展示迭代的 AutoResearch 运行，因此显示演示预览。',
-  'autoresearch.detail.metricHistory': '指标历史',
-  'autoresearch.detail.iterationsTitle': '迭代',
-  'autoresearch.detail.iterationsSubtitle': '以紧凑方式展示每个候选运行的基准变化。',
-  'autoresearch.detail.noIterations': '还没有记录任何迭代。',
-  'autoresearch.detail.noParsedMetricPoints': '暂时没有可解析的指标点。',
-  'autoresearch.detail.baseline': '基线',
-  'autoresearch.detail.best': '最佳',
-  'autoresearch.detail.iterationAxis': '迭代',
-  'autoresearch.detail.keepBreakthrough': '保留 / 突破',
-  'autoresearch.detail.discard': '丢弃',
-  'autoresearch.detail.failedNoMetric': '失败 / 无指标',
-  'autoresearch.liveOutput.copy': '复制',
-  'autoresearch.liveOutput.copied': '已复制',
-  'autoresearch.debug.copyRawEvents': '复制事件',
-  'autoresearch.debug.copyRawConversation': '复制对话',
-  'autoresearch.liveOutput.download': '下载 .log',
-  'autoresearch.liveOutput.clear': '清空',
-  'autoresearch.liveOutput.cleared': '已清空（文件保留）',
-  'autoresearch.recentEvents.copyAll': '复制全部',
-  'autoresearch.recentEvents.copyOne': '复制此事件',
-  'autoresearch.model.unknownProvider': '未知提供商',
-  'autoresearch.model.unknownModel': '未知模型',
-  'autoresearch.model.unknownCompact': '未知提供商 · 未知模型',
-  'autoresearch.preflight.notGitRepoTitle': '实验目录不是 Git 仓库。',
-  'autoresearch.preflight.notGitRepoDescription': 'AutoResearch 需要 Git 来创建快照、检查差异并跟踪变更。',
-  'autoresearch.preflight.requiredFiles': '必需文件：',
   'screenshot.unavailable': '截图暂不可用。',
   'screenshot.invalid': '截图数据无效。',
 
@@ -473,9 +59,17 @@ const zhCN: TranslationKeys = {
   'nav.chat': '对话',
   'nav.workflow': '工作流',
   'nav.browser': '浏览器',
-  'nav.skill': '技能',
-  'nav.autoresearch': '自动研究',
   'nav.diagnostics': '诊断',
+  'cliProvider.title': '模型提供商(来自 pipishrimp 命令行)',
+  'cliProvider.notRead': '读不到 pipishrimp 的配置。',
+  'cliProvider.hint': '应用和命令行用同一份提供商、模型和密钥。要修改,运行 `pipishrimp login` 或在聊天里用 /provider。',
+  'cliProvider.refresh': '重新读取',
+  'cliProvider.advanced': '应用内独立提供商列表(仅在命令行没配置时使用)',
+  'extras.title': '可选功能',
+  'extras.hint': '默认关闭,用到哪个再打开。',
+  'extras.resume': '简历生成器',
+  'extras.resumeHint': '简历模板选择和 PDF 输出。',
+  'extras.openDiagnostics': '打开诊断',
   'nav.settings': '设置',
   'nav.newChat': '新建对话',
   'nav.sessions': '对话列表',
@@ -552,7 +146,7 @@ const zhCN: TranslationKeys = {
   'diagnostics.notAvailable': '暂无',
   'diagnostics.path': '数据路径',
   'diagnostics.title': '运行诊断',
-  'diagnostics.description': '集中查看 chat、workflow、swarm、telegram、browser 五类运行任务，并在这里执行筛选与取消。',
+  'diagnostics.description': '集中查看 chat、workflow、telegram、browser 四类运行任务，并在这里执行筛选与取消。',
   'diagnostics.sectionLabel': '运行诊断',
   'diagnostics.tasksPanelTitle': '任务面板',
   'diagnostics.tasksPanelDescription': '展示跨五类任务源的状态流转，并为支持取消的任务提供取消操作。',
@@ -570,7 +164,6 @@ const zhCN: TranslationKeys = {
   'diagnostics.table.actions': '操作',
   'diagnostics.taskKind.chat': '对话',
   'diagnostics.taskKind.workflow': '工作流',
-  'diagnostics.taskKind.swarm': 'Swarm',
   'diagnostics.taskKind.telegram': 'Telegram',
   'diagnostics.taskKind.browser': '浏览器',
   'diagnostics.taskState.created': '已创建',
@@ -661,7 +254,7 @@ const zhCN: TranslationKeys = {
   'runtime.planSaved': '计划已保存到文档：{filename}',
   'runtime.planNoOutputFolder': '计划已生成，但没有可用的输出目录，未能保存到文档。',
   'runtime.planSaveFailed': '计划已生成，但保存到文档失败。',
-  'chat.pipiOutputFolderTooltip': '应用自有的产出根目录，存放生成的文档、记忆、对话产出和 AutoResearch 产物。',
+  'chat.pipiOutputFolderTooltip': '应用自有的产出根目录，存放生成的文档、记忆和对话产出。',
   'chat.setPipiOutputFolder': '设置产出文件夹',
   'chat.noPipiOutputFolderHint': '当前没有设置产出文件夹——使用应用默认位置。',
   'chat.selectPipiOutputFolderDialog': '选择皮皮虾产出文件夹',
@@ -675,7 +268,6 @@ const zhCN: TranslationKeys = {
   'chat.imageAttachment': '图片附件',
   'chat.imagesAdded': '已添加图片',
   'chat.imagesAddFailed': '添加图片失败',
-  'chat.terminal': '终端',
   'chat.showTerminal': '显示终端',
   'chat.hideTerminal': '隐藏终端',
   'chat.enterHint': '回车发送',
@@ -748,15 +340,6 @@ const zhCN: TranslationKeys = {
   'session.deleteSession': '删除对话',
   'session.renameSession': '重命名对话',
 
-  // Swarm Memory
-  'swarm.memory.teamMemory': '团队记忆',
-  'swarm.memory.agentMemory': 'Agent 记忆',
-  'swarm.memory.initSuccess': '记忆已初始化',
-  'swarm.memory.initFailed': '记忆初始化失败',
-  'swarm.memory.extractionComplete': '记忆提取完成',
-  'swarm.memory.extractionFailed': '记忆提取失败',
-  'swarm.memory.noMemories': '尚无保存的记忆',
-
   // Workflow
   'workflow.title': '工作流',
   'workflow.newWorkflow': '新工作流',
@@ -794,11 +377,9 @@ const zhCN: TranslationKeys = {
   'executionMode.advancedSection': '高级',
   'executionMode.ask.label': '问答',
   'executionMode.ask.description': '仅聊天，不调用任何工具。需要读文件请切到规划，需要执行请切到危险。',
-  'executionMode.ask.defaultBadge': '默认',
-  'executionMode.affordance.ask': '默认 · 工具已禁用 — 需要 shell/工具请切到危险',
+  'executionMode.affordance.ask': '仅聊天 · 不调用工具',
   'executionMode.affordance.plan': '只读工具 · 写文件/shell 请切到危险',
-  'executionMode.affordance.danger': '工具/shell 已启用 · 风险操作仍会确认',
-  'executionMode.affordance.switchToDanger': '切换到危险',
+  'executionMode.affordance.danger': '工具/shell 已启用 · 删除类操作每次确认',
   'executionMode.upgrade.title': '这条请求需要调用工具',
   'executionMode.upgrade.body.browser': '当前是问答模式，无法操作浏览器或调用工具。切到规划可以只读调查，切到危险才能执行。',
   'executionMode.upgrade.body.workspace': '当前是问答模式，无法读取项目文件或调用工具。切到规划可以只读检查工作区，切到危险才能改动。',
@@ -809,7 +390,7 @@ const zhCN: TranslationKeys = {
   'executionMode.upgrade.cancel': '取消',
   'executionMode.upgrade.switchedToAgent': '已切换到规划模式，正在继续…',
   'executionMode.upgrade.switchedToBypass': '已切换到危险模式，正在继续…',
-  'executionMode.upgrade.hint': '规划只能只读检查。危险可以使用全部工具。风险操作仍会确认，破坏性操作会二次核对。',
+  'executionMode.upgrade.hint': '规划只能只读检查。危险可使用全部工具,不会逐个询问;删除类操作(rm、强制推送等)每次都会确认。',
   'executionMode.upgrade.switchedToPlan': '已切换到规划模式，正在继续…',
   'executionMode.upgrade.switchedToDanger': '已切换到危险模式，正在继续…',
   'executionMode.plan.label': '规划',
@@ -821,14 +402,14 @@ const zhCN: TranslationKeys = {
   'executionMode.bypass.label': '危险',
   'executionMode.bypass.description': '完整工具权限。风险操作仍需确认，破坏性操作会二次核对。',
   'executionMode.bypass.warningTitle': '启用危险模式？',
-  'executionMode.bypass.warningBody': '危险模式会为本会话启用 shell 与全部工具。新会话默认仍是问答（无工具）。风险操作仍会确认——这不是旧版「绕过」全自动通过——破坏性操作在执行前必须二次核对。',
+  'executionMode.bypass.warningBody': '危险模式会为本会话启用 shell 与全部工具,工具调用不再逐个询问。删除类操作(rm、强制推送、git clean 等)每次都会弹出确认。',
   'executionMode.bypass.warningConfirm': '启用危险模式',
   'executionMode.bypass.warningCancel': '取消',
   'executionMode.danger.label': '危险',
-  'executionMode.danger.description': '完整工具权限。风险操作仍需确认，破坏性操作会二次核对。',
+  'executionMode.danger.description': '完整工具权限,不逐个询问(含浏览器连接器)。删除类操作每次都会确认。',
   'executionMode.danger.badge': '危险',
   'executionMode.danger.warningTitle': '启用危险模式？',
-  'executionMode.danger.warningBody': '危险模式会为本会话启用 shell 与全部工具。新会话默认仍是问答（无工具）。风险操作仍会确认——这不是旧版「绕过」全自动通过——破坏性操作在执行前必须二次核对。',
+  'executionMode.danger.warningBody': '危险模式会为本会话启用 shell 与全部工具,工具调用不再逐个询问。删除类操作(rm、强制推送、git clean 等)每次都会弹出确认。',
   'executionMode.danger.warningConfirm': '启用危险模式',
   'executionMode.danger.warningCancel': '取消',
   'goal.label': '目标',
@@ -843,7 +424,7 @@ const zhCN: TranslationKeys = {
   'goal.clearSuccess': '会话目标已清除',
   'goal.active': '当前目标',
   'goal.panelTitle': '会话目标',
-  'goal.panelDescription': '为本次对话设定持久目标，并追踪每轮推进情况（类似 Codex /goal）。',
+  'goal.panelDescription': '为本次对话设定持久目标，每轮都会记录进展。',
   'goal.status.active': '进行中',
   'goal.status.paused': '已暂停',
   'goal.status.completed': '已完成',
@@ -940,6 +521,9 @@ const zhCN: TranslationKeys = {
   'workflow.retryMaxAttempts': '最大重试次数',
   'workflow.retryBackoffMs': '退避毫秒',
   'workflow.retryFallbackConfigs': '失败后切换的配置',
+  'workflow.retryFallbackHint': '传输失败会按顺序重试；验收命令失败时也会用勾选的配置换更强模型再试一次。',
+  'workflow.agentAcceptanceCommands': '节点验收命令（一行一条，覆盖实例级）',
+  'workflow.agentAcceptanceHint': '留空则使用实例级验收命令；节点级优先。',
   'workflow.routeMatch.includes': '包含匹配',
   'workflow.routeMatch.regex': '正则匹配',
   'workflow.role.writer': 'Writer',
@@ -969,6 +553,8 @@ const zhCN: TranslationKeys = {
   'workflow.goalPanel.goalEvaluator': '目标评估 Agent',
   'workflow.goalPanel.builtinEvaluator': '使用内置规则 / 内置 Prompt',
   'workflow.goalPanel.maxIterations': '最大循环次数',
+  'workflow.goalPanel.acceptanceCommands': '验收命令（一行一条）',
+  'workflow.goalPanel.acceptanceCommandsPlaceholder': '例如：pnpm exec tsc --noEmit\n一行一条，留空则只检查正文与交付块。',
   'workflow.goalPanel.projectGoalRequired': '请先填写项目目标后再启动 Workflow',
   'workflow.goalPanel.expandConfig': '展开配置',
   'workflow.goalPanel.collapseConfig': '收起配置',
@@ -1008,6 +594,7 @@ const zhCN: TranslationKeys = {
   'workflow.goalPreflight.topologyNote': '本次只会应用 Goal 和 Success Criteria，不会自动改工作流拓扑。',
   'workflow.goalPreflight.createSuggestedAgents': '按建议创建一个 A→B→C 预设工作流',
   'workflow.goalPreflight.asciiPreview': 'ASCII 预览',
+  'workflow.goalPreflight.acceptanceEmpty': '澄清未给出可机验命令，将只检查正文与交付块。',
   'workflow.goalPreflight.asciiAriaLabel': 'ASCII 预览',
   'workflow.goalPreflight.asciiEmpty': '暂无 ASCII 预览',
   'workflow.goalPreflight.risks': '风险',
@@ -1282,246 +869,15 @@ const zhCN: TranslationKeys = {
   'browserBridge.browseTaskDescription': '浏览网页内容',
 
   // Skill Page
-  'skill.title': '技能',
-  'skill.marketplace': '技能市场',
-  'skill.mySkills': '我的技能',
-  'skill.noSkills': '暂无技能',
-  'skill.install': '安装',
-  'skill.uninstall': '卸载',
-  'skill.backToChat': '返回聊天',
-  'skill.addCustomSkill': '添加自定义 Skill',
-  'skill.searchPlaceholder': '搜索 Skill...',
-  'skill.edit': '编辑',
-  'skill.delete': '删除',
-  'skill.notFound': '未找到',
-  'skill.tryOtherSearchTerms': '尝试其他搜索词',
-  'skill.editSkill': '编辑 Skill',
-  'skill.addCustomSkillModal': '添加自定义 Skill',
-  'skill.name': '名称',
-  'skill.namePlaceholder': '例如：PDF 分析器',
-  'skill.description': '描述',
-  'skill.descriptionPlaceholder': '例如：读取 PDF，提取文本、表格、元数据',
-  'skill.iconPreview': '图标预览',
-  'skill.iconPreviewHint': '鼠标悬停在技能卡片上可以看到编辑按钮',
-  'skill.cancel': '取消',
-  'skill.saveChanges': '保存修改',
-  'skill.addSkill': '添加 Skill',
 
   // Runtime skills page (src/pages/Skill.tsx)
-  'skill.runtime.subtitle': '仅展示成功加载了真实 SKILL.md 的技能。',
-  'skill.runtime.badge': '运行时',
-  'skill.runtime.filterPlaceholder': '筛选已加载的技能…',
-  'skill.runtime.discovering': '正在发现运行时技能…',
-  'skill.runtime.noMatch': '没有技能匹配该筛选条件。',
-  'skill.runtime.loadCustomLabel': '加载已安装/自定义技能',
-  'skill.runtime.load': '加载',
-  'skill.runtime.instructionsTitle': '真实运行时指令',
-  'skill.runtime.readOnlyPreview': '只读预览',
-  'skill.runtime.runThisSkill': '运行此技能',
-  'skill.runtime.runDescription': '任务会附加到真实的 SKILL.md 中，并发送到危险模式对话。风险操作仍需批准；破坏性操作会被模式机制二次确认。',
-  'skill.runtime.taskPlaceholder': '描述这个技能要完成的具体任务…',
-  'skill.runtime.startingRuntime': '正在启动运行时…',
-  'skill.runtime.runInDanger': '以危险模式运行',
-  'skill.runtime.noEditApiNote': '此页面不提供技能的删除/编辑接口。',
-  'skill.runtime.noSkillSelectedTitle': '未选择运行时技能',
-  'skill.runtime.noSkillSelectedDescription': '按名称加载已安装的技能，或检查内置 SKILL.md 目录是否可用。',
-  'skill.runtime.nameValidationError': '技能名称只能包含字母、数字、短横线或下划线。',
-  'skill.runtime.notFoundError': '未在运行时技能目录中找到技能 "{id}"。',
-  'skill.runtime.loadFailedError': '加载 {id} 失败',
-  'skill.runtime.defaultDescription': '从 SKILL.md 加载的运行时技能',
 
   // Skill Documentation Content
-  'skill.pdf.name': 'PDF 分析器',
-  'skill.pdf.description': '读取 PDF，提取文本、表格、元数据',
-  'skill.pdf.documentation': `# PDF 分析器
 
-智能 PDF 文档分析工具，可以：
-- 提取文本内容
-- 识别表格结构
-- 获取文档元数据
-- 处理多页文档
 
-## 快速开始
 
-选择 PDF 文件后，工具会自动分析文档结构并提取相关信息。
 
-## 功能特性
 
-- 支持扫描的 PDF（OCR）
-- 表格识别和提取
-- 元数据读取
-- 批量处理`,
-
-  'skill.docx.name': 'Word 文档',
-  'skill.docx.description': '创建和编辑 Word 文档',
-  'skill.docx.documentation': `# Word 文档处理器
-
-创建和编辑 Microsoft Word 文档（.docx）
-
-## 功能
-
-- 创建新文档
-- 添加段落、标题、列表
-- 插入表格和图片
-- 设置页面样式
-- 导出为 PDF
-
-## 使用示例
-
-工具支持：
-- 文本格式化（加粗、斜体、下划线）
-- 页面设置（页边距、纸张大小）
-- 页码和页眉页脚
-- 目录生成`,
-
-  'skill.xlsx.name': '数据统计',
-  'skill.xlsx.description': '处理 CSV/JSON/Excel，生成报告',
-  'skill.xlsx.documentation': `# 数据统计分析工具
-
-处理电子表格数据，支持 CSV、JSON 和 Excel 格式。
-
-## 功能
-
-- 导入多种数据格式
-- 数据清理和转换
-- 统计分析和汇总
-- 图表生成
-- 报告输出
-
-## 支持的操作
-
-- 数据透视表
-- 公式计算
-- 条件格式化
-- 数据验证
-- 自动排序和筛选`,
-
-  'skill.resume.name': '简历生成器',
-  'skill.resume.description': '基于 Typst 的专业简历生成，一键排版',
-  'skill.resume.documentation': `# 简历生成器
-
-利用先进的 Typst 排版引擎，将你的经历转化为专业级的 PDF 简历。
-
-## 功能特性
-- **自动排版**：只需提供文字，AI 自动处理间距和对齐
-- **Typst 引擎**：原生 Rust 渲染，速度极快且质量极高
-- **现代设计**：内置经典、专业的简历模板`,
-
-  'skill.skillCreator.name': 'Skill 创建器',
-  'skill.skillCreator.description': '创建和优化自定义 skills',
-  'skill.skillCreator.documentation': `# Skill 创建器
-
-开发和优化自定义 skills
-
-## 创建新 Skill
-
-1. 点击"添加自定义 Skill"按钮
-2. 输入 skill 名称和描述
-3. 选择图标
-4. 保存 skill
-
-## 编辑 Skill
-
-- 鼠标悬停在 skill 卡片上
-- 点击编辑按钮修改信息
-- 或点击删除按钮移除 skill
-
-## Skill 最佳实践
-
-- 命名清晰明了
-- 描述详细准确
-- 图标简洁易识别`,
-
-  'skill.autoresearch.name': 'AutoResearch',
-  'skill.autoresearch.description': '自动实验循环 — SSH 远程训练与指标驱动优化',
-  'skill.autoresearch.documentation': `# AutoResearch
-
-自主实验循环，用于 ML 训练迭代与超参数优化。
-
-## 功能
-
-- 通过 SSH 在远程 VPS 上执行训练命令
-- 根据指标变化自动进入下一轮实验
-- 记录实验日志，支持失败回滚（基于 git）
-- 在右侧面板实时查看实验状态与输出
-
-## 使用方式
-
-1. 点击 **在 Chat 中打开** 进入 Chat 视图
-2. 系统会打开 AutoResearch 面板并弹出配置弹窗
-3. 完成 SSH 与实验参数后启动循环
-
-## 架构
-
-- 循环引擎每轮构建系统提示词
-- Agent 使用 ssh_exec / ssh_upload_file 工具执行实验
-- 解析结果并记录；改进的实验提交，失败的回滚`,
-  'skill.autoresearch.openInChat': '在 Chat 中打开',
-  'skill.webResearch.name': '网页研究',
-  'skill.webResearch.description': '使用 PageState 导航、内容提取和带来源摘要来研究实时网站。',
-  'skill.webResearch.documentation': `# 网页研究
-
-使用具备 PageState 感知能力的浏览器工具链，在真实浏览器中研究某个主题。
-
-## 适用场景
-
-- 对比多个公开网站上的信息
-- 从搜索结果追到原始来源
-- 在保留来源 URL 的前提下总结页面内容
-
-## 推荐工具循环
-
-- browser_navigate
-- browser_get_page
-- browser_click / browser_type / browser_press_key
-- browser_wait
-- browser_extract_content 或 browser_get_text
-
-## 示例提示词
-
-- 研究 Tauri 2 当前版本的发布说明，并总结最重要的 3 个变化。
-- 找到 Chromiumoxide 截图能力的官方文档页面，并提取关键 API 细节。
-- 打开一个商品页，识别价格和配送文案，并连同来源 URL 一起汇报。
-
-## 校验流程
-
-1. 打开目标页面或搜索引擎。
-2. 每次发生有意义的 DOM 变化后，重新读取 browser_get_page。
-3. 只提取回答问题所需的页面内容。
-4. 返回简洁结论，并附上页面标题和 URL。
-`,
-  'skill.formFill.name': '表单填写',
-  'skill.formFill.description': '使用 backend_node_id 定位、验证读取和受保护提交流程来填写网页表单。',
-  'skill.formFill.documentation': `# 表单填写
-
-在执行高风险动作前重新检查 PageState，安全地填写结构化网页表单。
-
-## 适用场景
-
-- 结账和注册表单
-- 支持工单或申请表单
-- 输入后页面会变化的多步骤流程
-
-## 推荐工具循环
-
-- browser_get_page
-- browser_type
-- browser_click
-- browser_wait
-- 提交前再次调用 browser_get_page
-
-## 示例提示词
-
-- 打开结账演示页面，用测试卡号填充卡片字段，并在提交前停止。
-- 找到登录表单，输入提供的邮箱，并确认还有哪个字段为空。
-- 尽可能填写所有你能明确识别的必填字段，然后列出具体发生了哪些变化。
-
-## 护栏
-
-- 每次高风险点击前都确认当前页面状态。
-- 除非用户明确要求继续，否则在不可逆提交前停止。
-- 遇到不确定或缺失的字段时直接说明，不要猜测。
-`,
 
   // Typst Preview
   'typst.title': '文档预览',
@@ -1787,17 +1143,6 @@ const zhCN: TranslationKeys = {
   'mcp.dialog.authApiKey': 'API 密钥',
   'mcp.dialog.token': '令牌',
   'mcp.dialog.saveChanges': '保存修改',
-  'autoresearch.llmSettings.title': 'AutoResearch LLM 提供商',
-  'autoresearch.llmSettings.description': '为 AutoResearch 运行选择默认的提供商快照，仅在需要时再覆盖 Agent 和反思模型。',
-  'autoresearch.llmSettings.configureFirst': '请先配置一个提供商。',
-  'autoresearch.llmSettings.defaultProvider': '默认提供商',
-  'autoresearch.llmSettings.useActiveConfig': '使用设置中的当前配置',
-  'autoresearch.llmSettings.agentOverride': 'Agent 模型覆盖',
-  'autoresearch.llmSettings.useDefault': '使用 AutoResearch 默认值',
-  'autoresearch.llmSettings.reflectionOverride': '反思模型覆盖',
-  'autoresearch.llmSettings.selectedSnapshot': '当前选中的默认快照',
-  'autoresearch.llmSettings.supported': '支持',
-  'autoresearch.llmSettings.unsupported': '不支持',
   'rail.nav': '导航',
   'rail.showSidebar': '显示侧边栏',
   'rail.hideSidebar': '隐藏侧边栏',
@@ -1989,6 +1334,67 @@ const zhCN: TranslationKeys = {
   'browser.takeOver': '手动接管',
   'browser.copyDiagnostics': '复制诊断',
   'browser.failedAction': '失败动作',
+  'orch.eyebrow': '编排',
+  'orch.main': '主智能体',
+  'orch.mode.auto': '自动',
+  'orch.mode.on': '开',
+  'orch.mode.off': '关',
+  'orch.mode.autoTip': '自动：跟随 CLI/内核配置',
+  'orch.mode.onTip': '开：把任务委派给工作智能体',
+  'orch.mode.offTip': '关：从不委派',
+  'orch.cost.orchestrator': '主智能体',
+  'orch.cost.workers': '工作者',
+  'orch.cost.saved': '已节省',
+  'orch.counter': '{running} 运行中 / 共 {total}',
+  'orch.collapse': '收起编排图',
+  'orch.expand': '展开编排图',
+  'orch.empty': '智能体委派任务后，工作者会显示在这里。',
+  'orch.ghostLabel': '{name} 待命，模型 {model}',
+  'orch.inherit': '继承',
+  'orch.mainLabel': '主代理，模型 {model}。更改模型',
+  'orch.subs': '子代理',
+  'orch.subsModel': '子代理：{model}',
+  'orch.picker.title': '{name} 的模型',
+  'orch.picker.close': '关闭模型选择',
+  'orch.picker.filter': '筛选模型',
+  'orch.picker.typeId': '输入模型 ID',
+  'orch.picker.loading': '正在加载模型…',
+  'orch.picker.listFailed': '无法加载模型列表：{error}。仍可手动输入模型 ID。',
+  'orch.picker.save': '使用此 ID',
+  'orch.picker.none': '没有匹配的模型',
+  'orch.picker.use': '使用“{model}”',
+  'orch.picker.saving': '保存中…',
+  'orch.picker.saved': '已保存',
+  'orch.picker.saveFailed': '未保存：{error}',
+  'orch.nodeLabel': '{role}工作者，{status}：{task}',
+  'orch.role.explore': '探索',
+  'orch.role.code': '编码',
+  'orch.role.review': '审查',
+  'orch.role.general': '通用',
+  'orch.status.running': '运行中',
+  'orch.status.done': '完成',
+  'orch.status.failed': '失败',
+  'orch.status.cancelled': '已取消',
+  'orch.status.timed_out': '超时',
+  'orch.drawer.back': '返回图',
+  'orch.chip.running': '编排 · {n} 运行中',
+  'orch.chip.idle': '编排已开 · 空闲',
+  'orch.chip.open': '在侧边栏打开编排',
+  'orch.drawer.task': '任务',
+  'orch.drawer.now': '当前',
+  'orch.drawer.activity': '活动',
+  'orch.drawer.transcript': '记录',
+  'orch.drawer.summary': '摘要',
+  'orch.drawer.usage': '用量',
+  'orch.drawer.cancel': '取消工作者',
+  'orch.drawer.noNow': '暂无。',
+  'orch.drawer.noActivity': '暂无活动。',
+  'orch.drawer.noTranscript': '暂无输出。',
+  'orch.drawer.noSummary': '尚未完成。',
+  'orch.drawer.noUsage': '工作者完成后显示用量。',
+  'orch.usage.input': '输入',
+  'orch.usage.output': '输出',
+  'orch.usage.cached': '缓存',
 };
 
 

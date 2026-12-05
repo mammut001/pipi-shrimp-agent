@@ -1,0 +1,9 @@
+{
+  "_comment": "Built-in trust anchors for plugin package signatures (minisign public keys). The list is intentionally EMPTY until the project publishes its release key. To add it: replace the empty 'keys' array with one entry shaped like '_placeholder_release_key' (id, public_key_base64 = the second line of the .pub file written by `minisign -G`, comment). Only ever commit PUBLIC keys here, never a secret key.",
+  "_placeholder_release_key": {
+    "id": "pipishrimp-release",
+    "public_key_base64": "REPLACE_WITH_BASE64_PUBLIC_KEY_FROM_minisign.pub",
+    "comment": "pipishrimp plugin registry release key"
+  },
+  "keys": []
+}

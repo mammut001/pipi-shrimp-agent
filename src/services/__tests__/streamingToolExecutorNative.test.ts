@@ -11,10 +11,6 @@ jest.mock('@/services/agentConfig', () => ({
   resolveActiveAgentConfig: () => mockResolveActiveAgentConfig(),
 }));
 
-jest.mock('@/services/tools/autoresearchBootstrap', () => ({
-  AUTORESEARCH_BOOTSTRAP_TOOL_NAMES: ['pdf_read', 'paper_extract_meta'],
-}));
-
 jest.mock('@/services/tools/toolExecutionPolicy', () => {
   const actual = jest.requireActual('@/services/tools/toolExecutionPolicy') as Record<string, unknown>;
   return {
@@ -26,7 +22,6 @@ jest.mock('@/services/tools/toolExecutionPolicy', () => {
 import {
   executeLegacyChatTool,
   executeNativeBatch,
-  getBootstrapProviderContext,
   mapNativeBatchRawResult,
 } from '@/services/streamingToolExecutorNative';
 
@@ -40,24 +35,6 @@ describe('streamingToolExecutorNative', () => {
       model: 'm',
       baseUrl: 'https://example.test',
       apiFormat: 'openai',
-    });
-  });
-
-  describe('getBootstrapProviderContext', () => {
-    it('returns nulls when no active config', () => {
-      mockResolveActiveAgentConfig.mockReturnValue(null);
-      expect(getBootstrapProviderContext()).toEqual({
-        activeConfig: null,
-        provider: null,
-        providerCapabilities: null,
-      });
-    });
-
-    it('resolves provider hint + capabilities from active config', () => {
-      const ctx = getBootstrapProviderContext();
-      expect(ctx.activeConfig?.model).toBe('m');
-      expect(ctx.provider).toBeTruthy();
-      expect(ctx.providerCapabilities).toBeTruthy();
     });
   });
 
@@ -148,21 +125,5 @@ describe('streamingToolExecutorNative', () => {
       );
     });
 
-    it('injects bootstrap provider context for autoresearch tools', async () => {
-      mockInvoke.mockResolvedValue([
-        { id: 'p1', name: 'pdf_read', content: '{}', is_error: false },
-      ]);
-      await executeNativeBatch(
-        [{ id: 'p1', name: 'pdf_read', arguments: { path: '/x.pdf' } }],
-        'sess',
-        () => {},
-        30_000,
-      );
-      const call = mockInvoke.mock.calls.find((c) => c[0] === 'execute_tool_batch');
-      expect(call).toBeTruthy();
-      const payload = call![1] as { toolCalls: Array<{ apiKey?: string; model?: string }> };
-      expect(payload.toolCalls[0].apiKey).toBe('k');
-      expect(payload.toolCalls[0].model).toBe('m');
-    });
   });
 });

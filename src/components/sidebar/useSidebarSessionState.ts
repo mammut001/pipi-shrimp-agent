@@ -25,7 +25,7 @@ export interface SidebarSessionState {
   setSelectedSessions: Dispatch<SetStateAction<Set<string>>>;
   ungroupedSessions: ChatStore['sessions'];
   filteredSessions: ChatStore['sessions'] | null;
-  tokenUsageMap: Map<string, { input: number; output: number; total: number }>;
+  tokenUsageMap: Map<string, { input: number; output: number; cached: number; total: number }>;
   sessionCostMap: Map<string, number>;
 }
 
@@ -69,7 +69,7 @@ export function useSidebarSessionState({
   }, [sessions, searchQuery]);
 
   const tokenUsageMap = useMemo(() => {
-    const map = new Map<string, { input: number; output: number; total: number }>();
+    const map = new Map<string, { input: number; output: number; cached: number; total: number }>();
     for (const session of sessions) {
       map.set(session.id, getSessionTokenUsage(session));
     }
@@ -92,7 +92,7 @@ export function useSidebarSessionState({
       if (model && provider) {
         const pricing = getModelPricing(model, provider);
         if (pricing) {
-          map.set(session.id, calculateRequestCost(usage.input, usage.output, pricing));
+          map.set(session.id, calculateRequestCost(usage.input, usage.output, pricing, usage.cached));
         }
       }
     }

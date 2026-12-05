@@ -1,0 +1,51 @@
+name: CI CLI
+
+on:
+  pull_request:
+    # Draft PRs do not run CI (mark ready for review to run it).
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'src-tauri/crates/**'
+      - 'src-tauri/Cargo.toml'
+      - 'src-tauri/Cargo.lock'
+      - '.github/workflows/ci-cli.yml'
+
+concurrency:
+  group: ci-cli-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cli-crates:
+    name: CLI crates (fmt, clippy, test)
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Pinned so a new Rust release cannot turn CI red by adding lints; bump deliberately together
+      # with a local `rustup update` and a clean `cargo clippy` run.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
+      - name: System libraries (keyring needs libdbus on Linux)
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+          key: cli-crates
+      - name: Format
+        working-directory: src-tauri
+        run: cargo fmt -p pipishrimp-protocol -p pipishrimp-core -p pipishrimp-runtime -p pipishrimp-cli -p pipishrimp-plugins -- --check
+      - name: Clippy
+        working-directory: src-tauri
+        run: cargo clippy --no-deps -p pipishrimp-protocol -p pipishrimp-core -p pipishrimp-runtime -p pipishrimp-cli -p pipishrimp-plugins --all-targets -- -D warnings
+      - name: Test
+        working-directory: src-tauri
+        run: cargo test -p pipishrimp-protocol -p pipishrimp-core -p pipishrimp-runtime -p pipishrimp-cli -p pipishrimp-plugins
+      - name: CLI must not link desktop-only stacks
+        working-directory: src-tauri
+        run: |
+          if cargo tree -p pipishrimp-cli -e normal | grep -E 'typst|chromiumoxide|wasmi|fontdb'; then
+            echo "desktop-only crates leaked into the CLI dependency tree" >&2
+            exit 1
+          fi

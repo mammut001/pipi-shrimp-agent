@@ -1,0 +1,1209 @@
+//! `pipishrimp run`: headless client.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::time::{Duration, Instant};
+
+use pipishrimp_protocol::{
+    AgentRole, AgentStatus, ClientKind, CompletionState, Event, OrchestratorConfig,
+    PermissionDecision, PermissionMode, RiskLevel,
+};
+
+use crate::client::{turn_params, Client, EventRx};
+use crate::onboarding::resolve::Resolved;
+use crate::session;
+use crate::tui::agents::{cost_label, fmt_elapsed, fmt_usd, role_name, CostSplit};
+
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_FAILED: i32 = 1;
+pub const EXIT_USAGE: i32 = 2;
+
+pub struct RunOptions {
+    pub prompt: String,
+    pub json: bool,
+    pub accept: Vec<String>,
+    pub permission_mode: PermissionMode,
+    pub resolved: Option<Resolved>,
+    /// No progress notes on stderr (errors are still printed).
+    pub quiet: bool,
+    /// Extra notes: status updates and a result preview per tool call.
+    pub verbose: bool,
+    /// Project context (AGENTS.md / CLAUDE.md). Default: disabled.
+    pub context: crate::session::ContextLoader,
+    /// Orchestrator mode for this run (`--orchestrate`): sent as `TurnOverrides.orchestrator`.
+    pub orchestrator: Option<OrchestratorConfig>,
+    /// After the turn ends in orchestrator mode, how long to wait for a continuation turn
+    /// (the core re-engages the orchestrator when workers finish).
+    pub orchestrate_grace: Duration,
+    /// Cap on model rounds that call tools (`--max-rounds`); `None` keeps the core's default.
+    pub max_tool_rounds: Option<u32>,
+    /// `--goal`: keep sending turns until the agent reports this condition as met.
+    pub goal: Option<String>,
+}
+
+impl RunOptions {
+    pub fn new(prompt: impl Into<String>, permission_mode: PermissionMode) -> Self {
+        Self {
+            prompt: prompt.into(),
+            json: false,
+            accept: vec![],
+            permission_mode,
+            resolved: None,
+            quiet: false,
+            verbose: false,
+            context: Default::default(),
+            orchestrator: None,
+            orchestrate_grace: Duration::from_secs(3),
+            max_tool_rounds: None,
+            goal: None,
+        }
+    }
+}
+
+/// Decide a permission request without a human.
+pub fn auto_decision(mode: PermissionMode, risk: RiskLevel) -> PermissionDecision {
+    match mode {
+        PermissionMode::AllowAll => PermissionDecision::AllowOnce,
+        PermissionMode::AllowReadOnly if risk == RiskLevel::Low => PermissionDecision::AllowOnce,
+        _ => PermissionDecision::Deny,
+    }
+}
+
+/// One-line, human-readable summary of a tool call's JSON arguments.
+pub fn summarize_args(arguments: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return clip(arguments);
+    };
+    let Some(obj) = v.as_object() else {
+        return String::new();
+    };
+    const KEYS: [&str; 10] = [
+        "path",
+        "file_path",
+        "filePath",
+        "command",
+        "cmd",
+        "url",
+        "pattern",
+        "query",
+        "name",
+        "target",
+    ];
+    let pick = KEYS
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(|x| x.as_str()))
+        .or_else(|| obj.values().find_map(|x| x.as_str()));
+    pick.map(clip).unwrap_or_default()
+}
+
+fn clip(s: &str) -> String {
+    let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() > 60 {
+        format!("{}...", one.chars().take(57).collect::<String>())
+    } else {
+        one
+    }
+}
+
+/// Failed flag and one-line detail for a tool result. `execute_command` answers with a JSON
+/// envelope (`execution_id`, `stdout`, `stderr`, `exit_code`...): showing its first line is
+/// noise, and a non-zero exit arrives with `is_error == false`.
+fn tool_outcome(content: &str, is_error: bool) -> (bool, String) {
+    let envelope = serde_json::from_str::<serde_json::Value>(content)
+        .ok()
+        .filter(|v| v.get("exit_code").is_some());
+    let Some(v) = envelope else {
+        return (is_error, first_line(content));
+    };
+    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
+    let code = v["exit_code"].as_i64().unwrap_or(-1);
+    if code == 0 && !is_error {
+        let line = first_line(text("stdout"));
+        return (
+            false,
+            if line.is_empty() {
+                first_line(text("stderr"))
+            } else {
+                line
+            },
+        );
+    }
+    let line = [text("stderr"), text("stdout")]
+        .into_iter()
+        .map(first_line)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    (
+        true,
+        if line.is_empty() {
+            format!("exit {code}")
+        } else {
+            format!("exit {code}: {line}")
+        },
+    )
+}
+
+fn first_line(s: &str) -> String {
+    clip(s.lines().find(|l| !l.trim().is_empty()).unwrap_or(""))
+}
+
+/// `  ↳ a1 explore started`, or `  ↳ a1 tester (code) started` for a profile (stderr lifecycle line).
+pub fn worker_started_line(id: &str, role: AgentRole, profile: Option<&str>) -> String {
+    let name = match profile {
+        Some(p) => {
+            let p: String = p.chars().filter(|c| !c.is_control()).take(24).collect();
+            format!("{p} ({})", role_name(role))
+        }
+        None => role_name(role).to_string(),
+    };
+    format!("  \u{21b3} {id} {name} started")
+}
+
+/// `  ✓ a1 done 4.2s $0.001` (stderr lifecycle line).
+pub fn worker_finished_line(
+    id: &str,
+    status: AgentStatus,
+    elapsed_ms: u64,
+    cost: Option<f64>,
+) -> String {
+    let (mark, word) = match status {
+        AgentStatus::Done | AgentStatus::Running => ("\u{2713}", "done"),
+        AgentStatus::Failed => ("\u{2717}", "failed"),
+        AgentStatus::Cancelled => ("\u{2298}", "cancelled"),
+        AgentStatus::TimedOut => ("\u{23f1}", "timed out"),
+    };
+    let mut l = format!("  {mark} {id} {word} {}", fmt_elapsed(elapsed_ms, true));
+    if let Some(c) = cost {
+        l.push_str(&format!(" {}", fmt_usd(c)));
+    }
+    l
+}
+
+/// What to do once the orchestrator's turn is over and acceptance has settled:
+/// true = stop now; false = keep reading (workers still running, or `grace` armed).
+fn settle(orch: bool, running: usize, spawned: usize, grace: &mut bool) -> bool {
+    if !orch || spawned == 0 {
+        return true;
+    }
+    if running == 0 {
+        *grace = true; // the core may start a continuation turn for the finished workers
+    }
+    false
+}
+
+fn with_commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Writes stdout text and stderr notes while keeping them from running together.
+struct Reporter<'a, O: Write, E: Write> {
+    out: &'a mut O,
+    err: &'a mut E,
+    notes: bool,
+    /// Text written to stdout that has not been terminated by a newline yet.
+    open_line: bool,
+}
+
+impl<O: Write, E: Write> Reporter<'_, O, E> {
+    fn text(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        let _ = write!(self.out, "{s}");
+        let _ = self.out.flush();
+        self.open_line = !s.ends_with('\n');
+    }
+    fn close_line(&mut self) {
+        if self.open_line {
+            let _ = writeln!(self.out);
+            self.open_line = false;
+        }
+    }
+    fn note(&mut self, line: &str) {
+        if self.notes {
+            self.close_line();
+            let _ = writeln!(self.err, "{line}");
+        }
+    }
+    /// Errors are always printed, even with --quiet.
+    fn error(&mut self, line: &str) {
+        self.close_line();
+        let _ = writeln!(self.err, "{line}");
+    }
+}
+
+pub async fn run_headless<O: Write, E: Write>(
+    client: Client,
+    mut events: EventRx,
+    opts: RunOptions,
+    out: &mut O,
+    err: &mut E,
+) -> i32 {
+    let started = Instant::now();
+    let human = !opts.json;
+    let mut rep = Reporter {
+        out,
+        err,
+        notes: human && !opts.quiet,
+        open_line: false,
+    };
+    let sid = match session::start(
+        &client,
+        ClientKind::Headless,
+        vec![],
+        opts.resolved.as_ref(),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            rep.error(&format!("error: {e}"));
+            return EXIT_FAILED;
+        }
+    };
+    // Repo-supplied context is untrusted: say which files are being used.
+    if !opts.quiet {
+        for line in opts.context.notices() {
+            rep.error(&line);
+        }
+    }
+    // Plugins: say what was loaded wrong, expand `/command args` (unknown slash input stays plain text).
+    let plugins = opts.context.plugins();
+    if !opts.quiet {
+        for w in plugins.warnings() {
+            rep.error(&format!("plugin: {w}"));
+        }
+    }
+    let mut prompt = opts.prompt.clone();
+    if let Some(x) = plugins.expand_command(&prompt) {
+        if !opts.quiet {
+            rep.error(&x.notice);
+        }
+        prompt = x.prompt;
+    } else if !opts.quiet {
+        if let Some(tok) = prompt
+            .trim_start()
+            .strip_prefix('/')
+            .and_then(|r| r.split_whitespace().next())
+        {
+            if let Some((_, forms)) = plugins
+                .ambiguous_commands()
+                .into_iter()
+                .find(|(n, _)| n == tok)
+            {
+                rep.error(&format!(
+                    "command: /{tok} is defined by several plugins; use {} (sent as plain text)",
+                    forms.join(" or ")
+                ));
+            } else if let Some(h) = crate::plugin_cmds::headless_hint(&prompt) {
+                // Never installs anything here: the text is sent unchanged.
+                rep.error(&h);
+            }
+        }
+    }
+    if let Some(g) = &opts.goal {
+        prompt = crate::goal::first_prompt(Some(&prompt), g);
+    }
+    let orch = opts.orchestrator.as_ref().is_some_and(|c| c.enabled);
+    let build_params = |text: &str| {
+        let mut params = turn_params(&sid, text, Some(opts.permission_mode), opts.accept.clone());
+        params.overrides.system_prompt = opts.context.system_prompt();
+        params.overrides.max_tool_rounds = opts.max_tool_rounds;
+        crate::client::with_orchestrator(params, opts.orchestrator.clone())
+    };
+    if let Err(e) = client.turn_send(build_params(&prompt)).await {
+        rep.error(&format!("error: {e}"));
+        return EXIT_FAILED;
+    }
+
+    let mut state: Option<CompletionState> = None;
+    let mut failed = false;
+    let mut finished = false;
+    let mut usage: Option<(u64, u64, u64)> = None;
+    let mut pending: HashMap<String, (String, String)> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let (mut spawned, mut running) = (0usize, 0usize);
+    let mut grace = false;
+    let mut cost: Option<CostSplit> = None;
+    // `--goal`: the text of the turn in progress, the turns taken, and why the loop ended.
+    let mut reply = String::new();
+    let mut goal_turns = 1u32;
+    let mut goal_end: Option<crate::goal::Step> = None;
+    'turns: loop {
+        loop {
+            let next = if grace {
+                match tokio::time::timeout(opts.orchestrate_grace, events.recv()).await {
+                    Ok(e) => e,
+                    Err(_) => break, // no continuation turn came
+                }
+            } else {
+                events.recv().await
+            };
+            let Some(env) = next else { break };
+            if opts.json {
+                if let Ok(line) = serde_json::to_string(&env) {
+                    let _ = writeln!(rep.out, "{line}");
+                }
+            }
+            // A worker's own events flow under its own session id: not part of this run's output.
+            if env.session_id != sid {
+                continue;
+            }
+            if matches!(
+                env.event,
+                Event::TextDelta { .. } | Event::ToolCall { .. } | Event::ReasoningDelta { .. }
+            ) {
+                // A continuation turn started after the first one ended.
+                grace = false;
+                finished = false;
+            }
+            match env.event {
+                Event::AgentStarted {
+                    agent_id,
+                    role,
+                    profile,
+                    ..
+                } => {
+                    spawned += 1;
+                    running += 1;
+                    rep.note(&worker_started_line(&agent_id, role, profile.as_deref()));
+                }
+                Event::AgentFinished {
+                    agent_id,
+                    status,
+                    elapsed_ms,
+                    cost_usd,
+                    ..
+                } => {
+                    running = running.saturating_sub(1);
+                    rep.note(&worker_finished_line(
+                        &agent_id, status, elapsed_ms, cost_usd,
+                    ));
+                    if running == 0 && finished && orch {
+                        grace = true;
+                    }
+                }
+                Event::CostUpdate {
+                    orchestrator_usd,
+                    workers_usd,
+                    saved_estimate_usd,
+                } => {
+                    cost = Some(CostSplit {
+                        orchestrator_usd,
+                        workers_usd,
+                        saved_estimate_usd,
+                    });
+                }
+                Event::TextDelta { content } => {
+                    if opts.goal.is_some() {
+                        reply.push_str(&content);
+                    }
+                    if human {
+                        rep.text(&content);
+                    }
+                }
+                Event::ToolCall { tool } => {
+                    order.push(tool.id.clone());
+                    pending.insert(tool.id, (tool.name, summarize_args(&tool.arguments)));
+                }
+                Event::ToolResult {
+                    id,
+                    content,
+                    is_error,
+                } => {
+                    let (name, summary) = pending
+                        .remove(&id)
+                        .unwrap_or_else(|| ("tool".into(), String::new()));
+                    order.retain(|x| x != &id);
+                    let (failed, msg) = tool_outcome(&content, is_error);
+                    let mark = if failed { "\u{2717}" } else { "\u{2713}" };
+                    let mut line = format!("  {mark} {name}");
+                    if !summary.is_empty() {
+                        line.push_str(&format!(" {summary}"));
+                    }
+                    if failed {
+                        if !msg.is_empty() {
+                            line.push_str(&format!("  ({msg})"));
+                        }
+                    } else if opts.verbose && !msg.is_empty() {
+                        line.push_str(&format!("  -> {msg}"));
+                    }
+                    rep.note(&line);
+                }
+                // A plugin process failed (once per server per session): always shown.
+                Event::StatusUpdate { message }
+                    if message.starts_with(pipishrimp_plugins::NOTICE_PREFIX) =>
+                {
+                    rep.error(&format!("  ! {message}"));
+                }
+                Event::StatusUpdate { message } if opts.verbose => {
+                    rep.note(&format!("  . {message}"));
+                }
+                Event::PermissionRequest {
+                    request_id,
+                    risk,
+                    tool,
+                    ..
+                } => {
+                    let destructive = pipishrimp_core::destructive::reason(&tool);
+                    let d = if destructive.is_some() {
+                        PermissionDecision::Deny
+                    } else {
+                        auto_decision(opts.permission_mode, risk)
+                    };
+                    if let Some(why) = &destructive {
+                        rep.note(&format!(
+                        "  ! refused {}: {why}; destructive calls need an interactive confirmation (use the TUI)",
+                        tool.name
+                    ));
+                    } else if d == PermissionDecision::Deny {
+                        rep.note(&format!(
+                            "  ! denied {} (permission mode {:?})",
+                            tool.name, opts.permission_mode
+                        ));
+                    }
+                    if let Err(e) = client.permission_respond(&request_id, d).await {
+                        rep.error(&format!("error: {e}"));
+                        failed = true;
+                        break;
+                    }
+                }
+                Event::CompletionUpdate { state: s, detail } => {
+                    match s {
+                        CompletionState::Verifying => {
+                            rep.note("  . verifying acceptance commands...")
+                        }
+                        CompletionState::Stalled => rep.note("  . run looks stalled"),
+                        CompletionState::Rejected => {
+                            if let Some(d) = detail.as_deref().filter(|d| !d.trim().is_empty()) {
+                                rep.note(&format!(
+                                    "  \u{2717} acceptance failed: {}",
+                                    first_line(d)
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                    state = Some(s);
+                }
+                Event::Error { error } => {
+                    if human {
+                        rep.error(&format!("error: {error}"));
+                        let model = opts
+                            .resolved
+                            .as_ref()
+                            .map(|r| r.model.as_str())
+                            .unwrap_or("");
+                        if let Some(h) = crate::model_hint::model_error_hint(&error, model) {
+                            rep.error(&h);
+                        }
+                        if error.contains("exceeded max tool rounds") {
+                            rep.error("hint: raise the limit with --max-rounds N; a run that loops for no reason is better narrowed down.");
+                        }
+                    }
+                    failed = true;
+                    finished = true;
+                    break;
+                }
+                Event::TurnComplete { token_usage } => {
+                    finished = true;
+                    if let Some(u) = token_usage {
+                        // A goal run is several turns: report the total.
+                        let (i, o, c) = usage.unwrap_or((0, 0, 0));
+                        usage = Some((
+                            i + u.input_tokens,
+                            o + u.output_tokens,
+                            c + u.cache_read_tokens,
+                        ));
+                    }
+                    // Verification may still report after turn_complete; stop here only
+                    // when no acceptance gate was requested or it already settled.
+                    if (opts.accept.is_empty()
+                        || matches!(
+                            state,
+                            Some(CompletionState::Accepted | CompletionState::Rejected)
+                        ))
+                        && settle(orch, running, spawned, &mut grace)
+                    {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            if matches!(
+                state,
+                Some(CompletionState::Accepted | CompletionState::Rejected)
+            ) && finished
+                && settle(orch, running, spawned, &mut grace)
+            {
+                break;
+            }
+        }
+        // `--goal`: a finished turn that does not report the goal as met is followed by another.
+        let Some(goal) = opts.goal.as_deref().filter(|_| finished && !failed) else {
+            break 'turns;
+        };
+        let rejected = matches!(state, Some(CompletionState::Rejected));
+        let step = if rejected {
+            // Acceptance already gave up on this turn: the goal cannot be met.
+            crate::goal::Step::Blocked("the acceptance commands still fail".into())
+        } else {
+            crate::goal::next_step(goal, &reply, goal_turns)
+        };
+        match step {
+            crate::goal::Step::Continue(next_prompt) => {
+                goal_turns += 1;
+                rep.note(&format!(
+                    "  . goal not met yet; continuing (turn {goal_turns}/{})",
+                    crate::goal::MAX_TURNS
+                ));
+                reply.clear();
+                state = None;
+                finished = false;
+                grace = false;
+                if let Err(e) = client
+                    .turn_send_after_turn(build_params(&next_prompt))
+                    .await
+                {
+                    rep.error(&format!("error: {e}"));
+                    failed = true;
+                    break 'turns;
+                }
+            }
+            other => {
+                goal_end = Some(other);
+                break 'turns;
+            }
+        }
+    }
+    if human {
+        rep.close_line();
+    }
+    // Calls that never reported a result (e.g. cancelled).
+    for id in std::mem::take(&mut order) {
+        if let Some((name, summary)) = pending.remove(&id) {
+            rep.note(&format!("  - {name} {summary} (no result)"));
+        }
+    }
+    if failed || !finished {
+        if !finished && !failed {
+            rep.error("error: core closed before the turn completed");
+        }
+        return EXIT_FAILED;
+    }
+    let goal_label = match &goal_end {
+        Some(crate::goal::Step::Done) => Some((EXIT_OK, "goal met".to_string())),
+        Some(crate::goal::Step::Blocked(why)) => {
+            Some((EXIT_FAILED, format!("goal blocked: {}", first_line(why))))
+        }
+        Some(crate::goal::Step::OutOfTurns) => Some((
+            EXIT_FAILED,
+            format!("goal not met after {} turns", crate::goal::MAX_TURNS),
+        )),
+        _ => None,
+    };
+    let (code, label) = match state {
+        _ if goal_label.is_some() => goal_label.clone().unwrap(),
+        Some(CompletionState::Rejected) => (EXIT_FAILED, "rejected".to_string()),
+        Some(CompletionState::Accepted) => (EXIT_OK, "accepted".to_string()),
+        _ if !opts.accept.is_empty() => {
+            rep.error("error: acceptance was not confirmed");
+            return EXIT_FAILED;
+        }
+        _ => (EXIT_OK, "complete".to_string()),
+    };
+    let mut summary = format!(
+        "{} {label}",
+        if code == EXIT_OK {
+            "\u{2713}"
+        } else {
+            "\u{2717}"
+        }
+    );
+    if let Some((i, o, cached)) = usage {
+        summary.push_str(&format!(
+            " \u{b7} {} in / {} out tokens",
+            with_commas(i),
+            with_commas(o)
+        ));
+        if cached > 0 && i > 0 {
+            summary.push_str(&format!(" ({}% cached)", cached * 100 / i));
+        }
+    }
+    if let Some(c) = cost.as_ref().and_then(cost_label) {
+        summary.push_str(&format!(" \u{b7} {c}"));
+    }
+    summary.push_str(&format!(" \u{b7} {:.1}s", started.elapsed().as_secs_f64()));
+    rep.note(&summary);
+    code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock;
+    use pipishrimp_protocol::ToolCall;
+
+    async fn run(
+        script: Vec<Event>,
+        mode: PermissionMode,
+        accept: Vec<String>,
+        json: bool,
+    ) -> (i32, String, String, mock::Received) {
+        let (t, rec) = mock::spawn(script);
+        let (c, ev) = Client::connect(Box::new(t));
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let code = run_headless(
+            c,
+            ev,
+            RunOptions {
+                json,
+                accept,
+                ..RunOptions::new("go", mode)
+            },
+            &mut o,
+            &mut e,
+        )
+        .await;
+        (
+            code,
+            String::from_utf8(o).unwrap(),
+            String::from_utf8(e).unwrap(),
+            rec,
+        )
+    }
+
+    fn text(s: &str) -> Event {
+        Event::TextDelta { content: s.into() }
+    }
+
+    #[tokio::test]
+    async fn plain_text_complete() {
+        let (code, out, _, rec) = run(
+            vec![
+                text("hel"),
+                text("lo"),
+                Event::TurnComplete { token_usage: None },
+            ],
+            PermissionMode::Deny,
+            vec![],
+            false,
+        )
+        .await;
+        assert_eq!(code, 0);
+        assert_eq!(out, "hello\n");
+        let sent = rec.lock().unwrap();
+        let turn = sent.iter().find(|(m, _)| m == "turn.send").unwrap();
+        assert_eq!(turn.1["permissionMode"], "deny");
+    }
+
+    #[tokio::test]
+    async fn json_lines() {
+        let (code, out, _, _) = run(
+            vec![text("x"), Event::TurnComplete { token_usage: None }],
+            PermissionMode::Deny,
+            vec![],
+            true,
+        )
+        .await;
+        assert_eq!(code, 0);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(v["type"], "text_delta");
+        assert_eq!(v["seq"], 1);
+    }
+
+    #[tokio::test]
+    async fn acceptance_outcomes() {
+        let acc = |s| Event::CompletionUpdate {
+            state: s,
+            detail: None,
+        };
+        let done = || Event::TurnComplete { token_usage: None };
+        let (c, ..) = run(
+            vec![done(), acc(CompletionState::Accepted)],
+            PermissionMode::Deny,
+            vec!["true".into()],
+            false,
+        )
+        .await;
+        assert_eq!(c, 0);
+        let (c, ..) = run(
+            vec![acc(CompletionState::Rejected), done()],
+            PermissionMode::Deny,
+            vec!["false".into()],
+            false,
+        )
+        .await;
+        assert_eq!(c, 1);
+    }
+
+    #[tokio::test]
+    async fn error_event_is_exit_1() {
+        let (code, _, err, _) = run(
+            vec![Event::Error {
+                error: "boom".into(),
+            }],
+            PermissionMode::Deny,
+            vec![],
+            false,
+        )
+        .await;
+        assert_eq!(code, 1);
+        assert!(err.contains("boom"));
+    }
+
+    #[tokio::test]
+    async fn permission_policy_applied() {
+        let req = |risk| Event::PermissionRequest {
+            request_id: "p1".into(),
+            tool: ToolCall {
+                id: "c".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            },
+            risk,
+            suggested_scope: None,
+        };
+        let script = |r| vec![req(r), Event::TurnComplete { token_usage: None }];
+        let (code, _, _, rec) =
+            run(script(RiskLevel::High), PermissionMode::Deny, vec![], false).await;
+        assert_eq!(code, 0);
+        {
+            let sent = rec.lock().unwrap();
+            let p = sent
+                .iter()
+                .find(|(m, _)| m == "permission.respond")
+                .unwrap();
+            assert_eq!(p.1["decision"], "deny");
+        }
+        let (_, _, _, rec) = run(
+            script(RiskLevel::Low),
+            PermissionMode::AllowReadOnly,
+            vec![],
+            false,
+        )
+        .await;
+        let d = rec
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, _)| m == "permission.respond")
+            .unwrap()
+            .1["decision"]
+            .clone();
+        assert_eq!(d, "allow_once");
+    }
+
+    #[test]
+    fn auto_decisions() {
+        use PermissionMode::*;
+        assert_eq!(
+            auto_decision(AllowAll, RiskLevel::High),
+            PermissionDecision::AllowOnce
+        );
+        assert_eq!(
+            auto_decision(AllowReadOnly, RiskLevel::Medium),
+            PermissionDecision::Deny
+        );
+        assert_eq!(auto_decision(Ask, RiskLevel::Low), PermissionDecision::Deny);
+    }
+
+    fn call(id: &str, name: &str, args: &str) -> Event {
+        Event::ToolCall {
+            tool: ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments: args.into(),
+            },
+        }
+    }
+    fn result(id: &str, content: &str, is_error: bool) -> Event {
+        Event::ToolResult {
+            id: id.into(),
+            content: content.into(),
+            is_error,
+        }
+    }
+    fn usage(i: u64, o: u64) -> Event {
+        Event::TurnComplete {
+            token_usage: Some(pipishrimp_protocol::TokenUsage {
+                input_tokens: i,
+                output_tokens: o,
+                model: None,
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn notes_never_glue_to_text_and_tools_get_one_line() {
+        let (code, out, err, _) = run(
+            vec![
+                text("Writing the file"),
+                call("t1", "write_file", r#"{"path":"src/a.rs","content":"x"}"#),
+                result("t1", "ok", false),
+                call(
+                    "t2",
+                    "execute_command",
+                    r#"{"command":"cargo   test\n--all"}"#,
+                ),
+                result(
+                    "t2",
+                    "error: boom
+more",
+                    true,
+                ),
+                text("Done."),
+                usage(1234, 56),
+            ],
+            PermissionMode::AllowAll,
+            vec![],
+            false,
+        )
+        .await;
+        assert_eq!(code, 0);
+        assert_eq!(out, "Writing the file\nDone.\n");
+        let lines: Vec<&str> = err.lines().collect();
+        assert_eq!(lines[0], "  \u{2713} write_file src/a.rs");
+        assert_eq!(
+            lines[1],
+            "  \u{2717} execute_command cargo test --all  (error: boom)"
+        );
+        assert!(
+            lines[2].starts_with("\u{2713} complete \u{b7} 1,234 in / 56 out tokens \u{b7} "),
+            "{}",
+            lines[2]
+        );
+        assert!(lines[2].ends_with('s'));
+        assert!(!err.contains("[tool]") && !err.contains("[completion]"));
+    }
+
+    #[tokio::test]
+    async fn summary_reflects_acceptance() {
+        let acc = |s| Event::CompletionUpdate {
+            state: s,
+            detail: Some("tests failed\nx".into()),
+        };
+        let (c, _, err, _) = run(
+            vec![
+                Event::TurnComplete { token_usage: None },
+                acc(CompletionState::Verifying),
+                acc(CompletionState::Rejected),
+            ],
+            PermissionMode::Deny,
+            vec!["false".into()],
+            false,
+        )
+        .await;
+        assert_eq!(c, 1);
+        assert!(err.contains("verifying acceptance"));
+        assert!(err.contains("\u{2717} acceptance failed: tests failed"));
+        assert!(err.contains("\u{2717} rejected"));
+        let (c, _, err, _) = run(
+            vec![
+                Event::TurnComplete { token_usage: None },
+                acc(CompletionState::Accepted),
+            ],
+            PermissionMode::Deny,
+            vec!["true".into()],
+            false,
+        )
+        .await;
+        assert_eq!(c, 0);
+        assert!(err.contains("\u{2713} accepted"));
+    }
+
+    #[tokio::test]
+    async fn quiet_and_json_suppress_notes() {
+        let script = || {
+            vec![
+                call("t", "read_file", r#"{"path":"a"}"#),
+                result("t", "x", false),
+                text("hi"),
+                usage(1, 1),
+            ]
+        };
+        let (t, _) = mock::spawn(script());
+        let (c, ev) = Client::connect(Box::new(t));
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let opts = RunOptions {
+            quiet: true,
+            ..RunOptions::new("go", PermissionMode::AllowAll)
+        };
+        assert_eq!(run_headless(c, ev, opts, &mut o, &mut e).await, 0);
+        assert_eq!(String::from_utf8(o).unwrap(), "hi\n");
+        assert!(e.is_empty(), "{}", String::from_utf8_lossy(&e));
+        let (_, _, err, _) = run(script(), PermissionMode::AllowAll, vec![], true).await;
+        assert!(err.is_empty());
+    }
+
+    #[tokio::test]
+    async fn json_shape_is_one_envelope_per_line() {
+        let (_, out, _, _) = run(
+            vec![
+                call("t", "read_file", "{}"),
+                result("t", "x", false),
+                text("hi"),
+                usage(1, 2),
+            ],
+            PermissionMode::AllowAll,
+            vec![],
+            true,
+        )
+        .await;
+        let types: Vec<String> = out
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l).unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            types,
+            ["tool_call", "tool_result", "text_delta", "turn_complete"]
+        );
+    }
+
+    #[tokio::test]
+    async fn verbose_adds_result_preview() {
+        let (t, _) = mock::spawn(vec![
+            call("t", "read_file", r#"{"path":"a"}"#),
+            result("t", "line one\nline two", false),
+            usage(1, 1),
+        ]);
+        let (c, ev) = Client::connect(Box::new(t));
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let opts = RunOptions {
+            verbose: true,
+            ..RunOptions::new("go", PermissionMode::AllowAll)
+        };
+        run_headless(c, ev, opts, &mut o, &mut e).await;
+        assert!(String::from_utf8(e)
+            .unwrap()
+            .contains("read_file a  -> line one\n"));
+    }
+
+    #[test]
+    fn command_results_show_exit_status_not_the_envelope() {
+        let ok = r#"{"execution_id":"x","stdout":"\nhello\nworld","stderr":"","exit_code":0}"#;
+        assert_eq!(tool_outcome(ok, false), (false, "hello".into()));
+        let bad = r#"{"execution_id":"x","stdout":"","stderr":"npm ERR! missing script\nmore","exit_code":1}"#;
+        assert_eq!(
+            tool_outcome(bad, false),
+            (true, "exit 1: npm ERR! missing script".into())
+        );
+        let silent = r#"{"execution_id":"x","stdout":"","stderr":"","exit_code":2}"#;
+        assert_eq!(tool_outcome(silent, false), (true, "exit 2".into()));
+        assert_eq!(
+            tool_outcome("plain text", false),
+            (false, "plain text".into())
+        );
+        assert_eq!(tool_outcome("boom", true), (true, "boom".into()));
+    }
+
+    #[test]
+    fn arg_summaries() {
+        assert_eq!(
+            summarize_args(r#"{"path":"a/b.txt","content":"zzz"}"#),
+            "a/b.txt"
+        );
+        assert_eq!(summarize_args(r#"{"foo":1,"bar":"baz"}"#), "baz");
+        assert_eq!(summarize_args("not json"), "not json");
+        assert_eq!(summarize_args("{}"), "");
+        let long = format!(r#"{{"command":"{}"}}"#, "x".repeat(200));
+        assert_eq!(summarize_args(&long).chars().count(), 60);
+        assert_eq!(with_commas(1234567), "1,234,567");
+        assert_eq!(with_commas(12), "12");
+    }
+
+    fn started(id: &str, sid: &str) -> Event {
+        Event::AgentStarted {
+            agent_id: id.into(),
+            parent_session_id: "s1".into(),
+            agent_session_id: sid.into(),
+            role: AgentRole::Explore,
+            model: "m".into(),
+            task: "t".into(),
+            profile: None,
+        }
+    }
+
+    fn finished(id: &str, status: AgentStatus) -> Event {
+        Event::AgentFinished {
+            agent_id: id.into(),
+            status,
+            summary: "ok".into(),
+            usage: None,
+            cost_usd: Some(0.001),
+            elapsed_ms: 4200,
+        }
+    }
+
+    #[test]
+    fn lifecycle_lines_format() {
+        assert_eq!(
+            worker_started_line("a1", AgentRole::Explore, None),
+            "  \u{21b3} a1 explore started"
+        );
+        assert_eq!(
+            worker_finished_line("a1", AgentStatus::Done, 4200, Some(0.001)),
+            "  \u{2713} a1 done 4.2s $0.001"
+        );
+        assert_eq!(
+            worker_finished_line("a2", AgentStatus::Failed, 1000, None),
+            "  \u{2717} a2 failed 1.0s"
+        );
+        assert_eq!(
+            worker_finished_line("a3", AgentStatus::Cancelled, 1000, None),
+            "  \u{2298} a3 cancelled 1.0s"
+        );
+        assert_eq!(
+            worker_finished_line("a4", AgentStatus::TimedOut, 90_000, None),
+            "  \u{23f1} a4 timed out 1m30s"
+        );
+    }
+
+    async fn orchestrated(
+        script: Vec<(Option<String>, Event)>,
+        json: bool,
+    ) -> (i32, String, String, mock::Received) {
+        let (t, rec) = mock::spawn_sessions(script);
+        let (c, ev) = Client::connect(Box::new(t));
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let opts = RunOptions {
+            json,
+            orchestrator: Some(OrchestratorConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            orchestrate_grace: Duration::from_millis(300),
+            ..RunOptions::new("go", PermissionMode::AllowAll)
+        };
+        let code = run_headless(c, ev, opts, &mut o, &mut e).await;
+        (
+            code,
+            String::from_utf8(o).unwrap(),
+            String::from_utf8(e).unwrap(),
+            rec,
+        )
+    }
+
+    #[tokio::test]
+    async fn orchestrate_prints_worker_lines_waits_for_workers_and_shows_cost_split() {
+        let w = |e| (Some("w1".to_string()), e);
+        let o = |e| (None, e);
+        let (code, out, err, rec) = orchestrated(
+            vec![
+                o(started("a1", "w1")),
+                o(text("spawned\n")),
+                // the orchestrator's turn ends while the worker is still running...
+                o(Event::TurnComplete { token_usage: None }),
+                w(text("WORKER TEXT MUST NOT APPEAR")),
+                o(finished("a1", AgentStatus::Done)),
+                // ...and a continuation turn follows once the worker is done
+                o(Event::CostUpdate {
+                    orchestrator_usd: 0.42,
+                    workers_usd: 0.06,
+                    saved_estimate_usd: Some(0.31),
+                }),
+                o(text("synthesis")),
+                o(Event::TurnComplete { token_usage: None }),
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert_eq!(out, "spawned\nsynthesis\n");
+        assert!(err.contains("  \u{21b3} a1 explore started\n"), "{err}");
+        assert!(err.contains("  \u{2713} a1 done 4.2s $0.001\n"), "{err}");
+        assert!(
+            err.contains("orch $0.42 \u{b7} workers $0.06 \u{b7} saved \u{2248} $0.31"),
+            "{err}"
+        );
+        // the per-run override reached the core
+        let sent = rec.lock().unwrap().clone();
+        let turn = sent.iter().find(|(m, _)| m == "turn.send").unwrap();
+        assert_eq!(turn.1["orchestrator"]["enabled"], true);
+    }
+
+    #[tokio::test]
+    async fn orchestrate_without_continuation_ends_after_the_grace_period() {
+        let o = |e| (None, e);
+        let (code, out, err, _) = orchestrated(
+            vec![
+                o(started("a1", "w1")),
+                o(text("hi")),
+                o(finished("a1", AgentStatus::Failed)),
+                o(Event::TurnComplete { token_usage: None }),
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert_eq!(out, "hi\n");
+        assert!(err.contains("\u{2717} a1 failed 4.2s"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn orchestrate_json_prints_events_unchanged() {
+        let o = |e| (None, e);
+        let w = |e| (Some("w1".to_string()), e);
+        let (_, out, err, _) = orchestrated(
+            vec![
+                o(started("a1", "w1")),
+                w(text("inner")),
+                o(finished("a1", AgentStatus::Done)),
+                o(Event::TurnComplete { token_usage: None }),
+            ],
+            true,
+        )
+        .await;
+        let types: Vec<String> = out
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l).unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            types,
+            [
+                "agent_started",
+                "text_delta",
+                "agent_finished",
+                "turn_complete"
+            ]
+        );
+        assert!(
+            !err.contains("explore started"),
+            "no human lifecycle lines in --json mode: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_runs_are_unaffected_by_worker_events() {
+        // without --orchestrate a turn_complete ends the run at once
+        let (code, out, _, _) = run(
+            vec![text("x"), Event::TurnComplete { token_usage: None }],
+            PermissionMode::AllowAll,
+            vec![],
+            false,
+        )
+        .await;
+        assert_eq!((code, out.as_str()), (EXIT_OK, "x\n"));
+    }
+}

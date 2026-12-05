@@ -67,7 +67,7 @@ pub async fn execute_tool_batch(
     let results = crate::tools::scheduler::execute_tool_calls(
         &toolCalls,
         &registry,
-        Some(&window),
+        Some(&crate::event_sink::window_sink(window)),
         &sessionId,
     )
     .await;

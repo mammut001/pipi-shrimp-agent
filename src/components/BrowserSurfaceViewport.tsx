@@ -14,7 +14,6 @@
 import { useLayoutEffect, useRef, useCallback } from 'react';
 import { moveBrowserSurface } from '@/utils/browserCommands';
 import { useBrowserAgentStore } from '@/store';
-import { useAutoResearchStore } from '@/store/autoresearchStore';
 import { isBrowserInputBlocked } from '@/services/browser/browserMarqueeActive';
 import { isBrowserLockSurfaceWhileRunningEnabled } from '@/utils/browserFeatureFlags';
 
@@ -68,10 +67,9 @@ export function BrowserSurfaceViewport({
   const retryCountRef = useRef(0);
   const initialSyncRef = useRef(true);
   const { isWindowOpen, presentationMode } = useBrowserAgentStore();
-  const autoResearchSetupVisible = useAutoResearchStore((state) => state.showSetupModal);
 
   // This viewport is "active" only when isWindowOpen AND our mode matches presentationMode
-  const isActive = isWindowOpen && presentationMode === mode && !autoResearchSetupVisible;
+  const isActive = isWindowOpen && presentationMode === mode;
 
   const clearRetry = useCallback(() => {
     if (retryRef.current) {

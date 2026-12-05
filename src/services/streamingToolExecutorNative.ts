@@ -4,14 +4,6 @@
  */
 
 import { invoke } from '@tauri-apps/api/core';
-import { resolveActiveAgentConfig } from '@/services/agentConfig';
-import {
-  buildProviderExecutionCapabilities,
-  resolveProviderRequestHint,
-} from '@/services/llm/capabilities';
-import {
-  AUTORESEARCH_BOOTSTRAP_TOOL_NAMES,
-} from '@/services/tools/autoresearchBootstrap';
 import {
   DEFAULT_TOOL_EXECUTION_SOURCE,
   isLegacyChatOnlyTool,
@@ -23,29 +15,6 @@ import {
   type ToolRequest,
   type ToolResult,
 } from './streamingToolExecutorHelpers';
-
-const AUTORESEARCH_BOOTSTRAP_TOOL_SET = new Set<string>(AUTORESEARCH_BOOTSTRAP_TOOL_NAMES);
-
-export function getBootstrapProviderContext() {
-  const activeConfig = resolveActiveAgentConfig();
-  if (!activeConfig) {
-    return {
-      activeConfig: null,
-      provider: null,
-      providerCapabilities: null,
-    };
-  }
-
-  return {
-    activeConfig,
-    provider: resolveProviderRequestHint(activeConfig.provider, activeConfig.apiFormat),
-    providerCapabilities: buildProviderExecutionCapabilities({
-      provider: activeConfig.provider,
-      apiFormat: activeConfig.apiFormat,
-      model: activeConfig.model,
-    }),
-  };
-}
 
 /** Execute chat-scoped legacy tools outside the Rust registry. */
 export async function executeLegacyChatTool(
@@ -131,10 +100,6 @@ export async function executeNativeBatch(
     }
 
     if (registryRequests.length > 0) {
-      const { activeConfig, provider, providerCapabilities } = registryRequests.some((tool) => AUTORESEARCH_BOOTSTRAP_TOOL_SET.has(tool.name))
-        ? getBootstrapProviderContext()
-        : { activeConfig: null, provider: null, providerCapabilities: null };
-
       const rawResults = await Promise.race([
         invoke<any[]>('execute_tool_batch', {
           toolCalls: registryRequests.map((tool) => ({
@@ -145,12 +110,6 @@ export async function executeNativeBatch(
             source,
             allowedTools: allowedTools?.length ? allowedTools : null,
             approvalToken: tool.approvalToken ?? null,
-            apiKey: activeConfig?.apiKey ?? null,
-            model: activeConfig?.model ?? null,
-            baseUrl: activeConfig?.baseUrl || null,
-            provider,
-            apiFormat: activeConfig?.apiFormat || null,
-            providerCapabilities,
             executionMode: executionMode ?? null,
           })),
           sessionId,

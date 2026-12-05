@@ -1,0 +1,32 @@
+[plugin]
+name = "echo-provider"
+version = "1.0.0"
+description = "A tiny tool-provider plugin (one python3 script) used as a template and as a test fixture"
+license = "Apache-2.0"
+
+[compat]
+pipishrimp = ">=0.0.1"
+protocol = 1
+
+[[tool_providers]]
+name = "main"
+command = "./bin/provider.py"
+args = ["--workdir", "{workdir}"]
+env = { ECHO_GREETING = "hello from the manifest" }
+timeout_secs = 10
+may_create_sessions = true
+max_permission_mode = "ask"
+# What the manifest claims about each tool (the core clamps it; a tool that is not listed
+# here is treated as not read-only and high risk, whatever the provider says at runtime).
+tools = [
+  { name = "echo", read_only = true, risk = "low" },
+  { name = "slow", read_only = true, risk = "low" },
+  { name = "ask_model" },
+  { name = "probe" },
+  { name = "crash", risk = "medium" },
+  { name = "env", read_only = true, risk = "low" },
+]
+
+[permissions]
+fs_read = ["{workdir}"]
+env = ["ECHO_PASSTHROUGH"]

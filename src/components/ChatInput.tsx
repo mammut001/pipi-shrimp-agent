@@ -9,7 +9,7 @@
  * - Auto focus
  */
 
-import { useState, useRef, useEffect, useCallback } from 'react';
+import { useState, useRef, useEffect, useCallback, useSyncExternalStore } from 'react';
 import { useChatStore, useUIStore } from '@/store';
 import { resolveComposerSendStopAffordance } from '@/store/chat/chatSelectors';
 import { useMCPStore } from '@/store/mcpStore';
@@ -31,7 +31,13 @@ import { useSessionGoalComposerBindings } from './chatInput/useSessionGoalCompos
 import { useSessionFolderBindings } from './chatInput/useSessionFolderBindings';
 import { useChatInputSubmission } from './chatInput/useChatInputSubmission';
 import { t } from '@/i18n';
-import { resolveSessionExecutionModeId, type ExecutionModeId } from '@/services/executionMode';
+import {
+  peekPendingNewChatMode,
+  resolveComposerExecutionModeId,
+  setPendingNewChatMode,
+  subscribePendingNewChatMode,
+  type ExecutionModeId,
+} from '@/services/executionMode';
 import type { ImageAttachment } from '@/types/vision';
 import type { ComposerBlock } from './chatInput/blocks/types';
 import { canSendFromComposer } from './chatInput/blocks/promptBuilder';
@@ -74,7 +80,6 @@ export function ChatInput({
   const draftStorageKey = `chat_draft_${draftKey}`;
   const blockDraftStorageKey = `chat_blocks_draft_${draftKey}`;
   const {
-    isCompact,
     textareaMaxHeight,
     textareaMinHeight,
     rootClassName,
@@ -153,10 +158,27 @@ export function ChatInput({
 
   // Selected execution mode. Resolve from persisted id or legacy
   // permission_mode so the dropdown matches what chatActions will use.
-  const selectedExecutionModeId: ExecutionModeId = resolveSessionExecutionModeId(currentSession);
+  // Before any chat exists it shows the mode picked for the next chat, else the new-chat default.
+  const pendingNewChatMode = useSyncExternalStore(
+    subscribePendingNewChatMode,
+    peekPendingNewChatMode,
+    peekPendingNewChatMode,
+  );
+  const selectedExecutionModeId: ExecutionModeId = resolveComposerExecutionModeId(
+    currentSession,
+    pendingNewChatMode,
+  );
+  // A pick made for the next chat is meaningless once a chat is open: do not let it ambush a later one.
+  useEffect(() => {
+    if (currentSessionId && pendingNewChatMode) setPendingNewChatMode(null);
+  }, [currentSessionId, pendingNewChatMode]);
   const handleExecutionModeSelect = useCallback(
     (modeId: ExecutionModeId) => {
-      if (!currentSessionId) return;
+      if (!currentSessionId) {
+        // No chat yet: remember the choice for the one `startSession` creates next.
+        setPendingNewChatMode(modeId);
+        return;
+      }
       void updateSessionExecutionMode(currentSessionId, modeId);
     },
     [currentSessionId, updateSessionExecutionMode],
@@ -282,9 +304,6 @@ export function ChatInput({
             onClearProject={handleClearProject}
             onBindOutput={handleBindOutput}
             onClearOutput={handleClearOutput}
-            terminalPanelVisible={terminalPanelVisible}
-            onToggleTerminal={toggleTerminalPanel}
-            showTerminal={isTauri}
           />
         )}
 
@@ -316,7 +335,7 @@ export function ChatInput({
             onRemove={(id) => setAttachments((current) => current.filter((item) => item.id !== id))}
           />
 
-          <div className="relative flex items-end gap-2">
+          <div className="relative flex flex-col">
           {/* Text Input */}
           <textarea
             ref={textareaRef}
@@ -383,6 +402,9 @@ export function ChatInput({
               toggleSettings();
             }}
             onOpenFolder={handleOpenFolder}
+            showTerminal={isTauri && Boolean(currentSession)}
+            terminalPanelVisible={terminalPanelVisible}
+            onToggleTerminal={toggleTerminalPanel}
             showStopControl={showStopControl}
             sendStopAffordance={sendStopAffordance}
             isDisabled={isDisabled}
@@ -393,11 +415,6 @@ export function ChatInput({
           </div>
         </div>
 
-        {!isCompact && (
-          <p className="text-center text-[10px] text-gray-400 mt-2 uppercase tracking-tight font-bold">
-            {t('chat.enterHint')} <span className="text-gray-300 mx-1">/</span> {t('chat.newLineHint')}
-          </p>
-        )}
       </div>
     </div>
   );

@@ -25,10 +25,6 @@ jest.mock('@/services/tools/preToolUseHooks', () => ({
   runPreToolUseHooks: (...args: unknown[]) => mockRunPreToolUseHooks(...args),
 }));
 
-jest.mock('@/services/tools/autoresearchBootstrap', () => ({
-  AUTORESEARCH_BOOTSTRAP_TOOL_NAMES: ['pdf_read', 'paper_extract_meta', 'baseline_extract', 'arxiv_search'],
-}));
-
 import { StreamingToolExecutor } from '@/services/StreamingToolExecutor';
 import { t } from '@/i18n';
 import { partitionToolsByMetadata, invalidateToolRuntimeMetadataCache } from '@/services/tools/toolMetadata';
@@ -85,7 +81,6 @@ describe('StreamingToolExecutor.executeBatch', () => {
         return [
           { id: 'ssh-1', name: 'ssh_read_file', content: '{"content":"ssh-ok"}', is_error: false },
           { id: 'native-1', name: 'read_file', content: 'native-ok', is_error: false },
-          { id: 'native-2', name: 'paper_extract_meta', content: '{"paper":"ok"}', is_error: false },
         ];
       }
       throw new Error(`Unexpected command: ${command}`);
@@ -95,7 +90,6 @@ describe('StreamingToolExecutor.executeBatch', () => {
     const result = await executor.executeBatch([
       { id: 'ssh-1', name: 'ssh_read_file', arguments: { remotePath: '/tmp/x', remoteWorkDir: '/srv/work' } },
       { id: 'native-1', name: 'read_file', arguments: { path: '/tmp/a' } },
-      { id: 'native-2', name: 'paper_extract_meta', arguments: { text: 'paper body' } },
     ], {
       sessionId: 'session-1',
       workDir: '/tmp/workdir',
@@ -115,21 +109,12 @@ describe('StreamingToolExecutor.executeBatch', () => {
           name: 'read_file',
           workDir: '/tmp/workdir',
         }),
-        expect.objectContaining({
-          id: 'native-2',
-          name: 'paper_extract_meta',
-          apiKey: 'mini-secret',
-          model: 'MiniMax-M2.7',
-          provider: 'minimax',
-          apiFormat: 'openai',
-        }),
       ],
     }));
 
-    expect(result.results.map((item) => item.id)).toEqual(['ssh-1', 'native-1', 'native-2']);
+    expect(result.results.map((item) => item.id)).toEqual(['ssh-1', 'native-1']);
     expect(result.results[0]).toMatchObject({ content: '{"content":"ssh-ok"}', is_error: false });
     expect(result.results[1]).toMatchObject({ content: 'native-ok', is_error: false });
-    expect(result.results[2]).toMatchObject({ content: '{"paper":"ok"}', is_error: false });
   });
 
   it('writes structured failures into MCP tool content when execution cannot proceed', async () => {

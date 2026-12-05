@@ -1,0 +1,925 @@
+use std::io::Write;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use pipishrimp_cli::client::Client;
+use pipishrimp_cli::cmds;
+use pipishrimp_cli::headless::{run_headless, RunOptions, EXIT_FAILED, EXIT_OK, EXIT_USAGE};
+use pipishrimp_cli::launcher::default_launcher;
+use pipishrimp_cli::onboarding::resolve::{resolve, Overrides, ResolveError};
+use pipishrimp_cli::onboarding::{config, providers, secrets, state};
+use pipishrimp_cli::tui;
+use pipishrimp_protocol::PermissionMode;
+
+const HELP_EXAMPLES: &str = "\
+Examples:
+  pipishrimp                         open the interactive chat (first run walks you through setup)
+  pipishrimp -c                      continue this folder's latest chat (also: /sessions, /resume <id>)
+  pipishrimp login                   choose a provider and save its API key
+  pipishrimp login --provider groq   jump straight to the key step for one provider
+  pipishrimp run \"add a --version flag\" --accept \"cargo test\"
+  pipishrimp run \"make the flaky tests stable\" --goal \"npm test passes 3 times in a row\"
+                                     run a task headless; exit code 0 only if the command passes
+  pipishrimp run \"summarize README.md\" --quiet > summary.txt
+  pipishrimp run \"fix the bug\" --json | jq .type
+  pipishrimp config show             show provider, model, base URL and whether a key is stored
+  pipishrimp models                  list available models (newest first)
+  pipishrimp config set model <id>   switch model (e.g. after one is retired)
+  pipishrimp run \"audit the repo\" --orchestrate --worker-model <cheap-model>
+                                     delegate to parallel worker agents on a cheaper model
+  pipishrimp config set orchestrator on     persist orchestrator mode (also /orchestrate in the chat)
+  pipishrimp config set worker-model explore <id>   worker model per role (or `default`)
+  pipishrimp research run            improve-until-plateau loop in git worktrees (plan it with /research in the chat)
+  pipishrimp context                 list the AGENTS.md / CLAUDE.md files the agent would load here
+  pipishrimp plugin search [term]    browse the plugin registry (fetched only by plugin commands)
+  pipishrimp plugin install docs-skills   install from the registry (or ./my-plugin from a directory); asks first, --yes skips
+  pipishrimp plugin update --check   show which installed plugins have a newer version
+  pipishrimp plugin list             installed plugins; also: info|enable|disable|remove|update|refresh|pack
+  pipishrimp run \"/review the auth module\"   run a plugin slash command headless (--no-plugins disables)
+  pipishrimp doctor                  check config, keychain, provider reachability and storage
+  pipishrimp logout --provider groq  forget a saved key
+
+Exit codes for `run`: 0 ok/accepted, 1 failed/rejected, 2 usage error.
+Set PIPISHRIMP_VERBOSE=1 to see engine diagnostics on stderr.";
+
+#[derive(Parser)]
+#[command(
+    name = "pipishrimp",
+    version,
+    about = "pipishrimp agent CLI: chat with a coding agent in your terminal, or run tasks headless",
+    after_help = HELP_EXAMPLES
+)]
+struct Cli {
+    /// Do not load AGENTS.md / CLAUDE.md project context (also PIPISHRIMP_NO_CONTEXT_FILES=1)
+    #[arg(long, global = true)]
+    no_context_files: bool,
+    /// Do not load plugins (skills, slash commands) for this run (also PIPISHRIMP_NO_PLUGINS=1)
+    #[arg(long, global = true)]
+    no_plugins: bool,
+    /// Never use the network for plugins: registry index from the cache only (also PIPISHRIMP_OFFLINE=1)
+    #[arg(long, global = true)]
+    offline: bool,
+    /// Continue this folder's most recent chat session instead of starting a new one
+    #[arg(short = 'c', long = "continue")]
+    continue_session: bool,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum PermissionModeArg {
+    Ask,
+    Deny,
+    AllowReadOnly,
+    AllowAll,
+}
+
+impl From<PermissionModeArg> for PermissionMode {
+    fn from(m: PermissionModeArg) -> Self {
+        match m {
+            PermissionModeArg::Ask => PermissionMode::Ask,
+            PermissionModeArg::Deny => PermissionMode::Deny,
+            PermissionModeArg::AllowReadOnly => PermissionMode::AllowReadOnly,
+            PermissionModeArg::AllowAll => PermissionMode::AllowAll,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// Print provider, model, base URL and whether an API key is stored (never the key)
+    Show,
+    /// Print the active provider as JSON for GUI clients (INCLUDES the API key; stdout only)
+    Export,
+    /// Change a non-secret setting
+    Set {
+        #[command(subcommand)]
+        field: SetCmd,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum OnOff {
+    On,
+    Off,
+}
+
+#[derive(Subcommand)]
+enum SetCmd {
+    /// Turn orchestrator mode (parallel worker agents on cheaper models) on or off
+    Orchestrator {
+        #[arg(value_enum)]
+        state: OnOff,
+    },
+    /// Model for worker agents: `<explore|code|review|general|default> <model>` (`none` clears it)
+    WorkerModel { role: String, model: String },
+    /// Set the model id (checked against the provider's live list; warns, never blocks)
+    Model { id: String },
+    /// Set the provider id (resets the saved model and base URL)
+    Provider { id: String },
+}
+
+#[derive(Subcommand)]
+enum ResearchCmd {
+    /// Create `.pipishrimp/research/brief.json` to fill in (or plan it in the chat with /research)
+    Init {
+        /// Repository (default: current directory)
+        dir: Option<std::path::PathBuf>,
+    },
+    /// Run experiments until the metric plateaus; each in its own worktree, your checkout untouched
+    Run {
+        dir: Option<std::path::PathBuf>,
+        /// Override the brief's plateau patience
+        #[arg(long)]
+        patience: Option<u32>,
+        /// Override the brief's experiment cap
+        #[arg(long)]
+        max_experiments: Option<u32>,
+        /// Model for the experiment agents (a cheaper model keeps long runs affordable)
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Show the experiment log
+    Status { dir: Option<std::path::PathBuf> },
+}
+
+#[derive(Subcommand)]
+enum PluginCmd {
+    /// Install a plugin: `<name>[@version]` from the registry, or a local directory (always
+    /// shows what it provides and asks first)
+    Install {
+        /// Registry name (`docs-skills`, `docs-skills@1.0.0`) or a directory containing plugin.toml
+        source: String,
+        /// Symlink the directory instead of copying it (development only)
+        #[arg(long)]
+        link: bool,
+        /// Skip the confirmation question (the summary is still printed)
+        #[arg(short, long)]
+        yes: bool,
+        /// Overwrite an installed copy of the same version
+        #[arg(long)]
+        force: bool,
+    },
+    /// List installed plugins
+    List,
+    /// Show one plugin's manifest, status and declared permissions
+    Info { name: String },
+    /// Enable an installed plugin
+    Enable { name: String },
+    /// Disable a plugin without removing it
+    Disable { name: String },
+    /// Delete a plugin's files and state entry
+    Remove { name: String },
+    /// Search the registry (name, description, keywords)
+    Search { term: Option<String> },
+    /// Update installed registry plugins (asks only when the declared permissions changed)
+    Update {
+        /// Only this plugin
+        name: Option<String>,
+        /// Only print what would be updated
+        #[arg(long)]
+        check: bool,
+        /// Skip the permission-change question (the diff is still printed)
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Fetch the registry index now and update the local cache
+    Refresh,
+    /// Validate a plugin directory and write a deterministic .tar.gz plus its registry entry
+    Pack {
+        /// Directory containing plugin.toml
+        dir: std::path::PathBuf,
+        /// Output directory (default: current directory)
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+        /// Prefix for the entry's url (default: the bare file name)
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Also merge the entry into this index.json (created when missing)
+        #[arg(long)]
+        index: Option<std::path::PathBuf>,
+        /// Embed an existing minisign signature (`<archive>.minisig`) in the index entry
+        #[arg(long)]
+        signature: Option<std::path::PathBuf>,
+    },
+    /// Manage the minisign public keys whose signatures you trust
+    Trust {
+        #[command(subcommand)]
+        action: TrustCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum TrustCmd {
+    /// Trust a public key: `<id> <base64-key | path of a minisign .pub file>`
+    Add {
+        id: String,
+        key: String,
+        /// Free-form note shown in `trust list`
+        #[arg(long)]
+        comment: Option<String>,
+    },
+    /// List trusted keys (ids, fingerprints and comments only)
+    List,
+    /// Stop trusting a key from config.toml
+    Remove { id: String },
+}
+
+#[derive(Subcommand)]
+enum PricingCmd {
+    /// Which price table is in use and how old it is
+    Status,
+    /// Fetch the current model prices (public catalog, no key needed) and save them
+    Update,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run a task headless and exit (exit code reflects acceptance result)
+    Run {
+        /// The task; `-` reads it from stdin
+        prompt: String,
+        /// Print each event as one JSON line on stdout
+        #[arg(long)]
+        json: bool,
+        /// Command that must pass for the run to count as accepted (repeatable)
+        #[arg(long = "accept", value_name = "CMD")]
+        accept: Vec<String>,
+        #[arg(long, value_enum, default_value = "allow-all")]
+        permission_mode: PermissionModeArg,
+        /// Provider id (see `pipishrimp login`); overrides saved config
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        base_url: Option<String>,
+        /// No progress notes on stderr (only the answer on stdout; errors still print)
+        #[arg(short, long, conflicts_with = "verbose")]
+        quiet: bool,
+        /// Also show status updates, tool results and engine diagnostics on stderr
+        #[arg(short, long)]
+        verbose: bool,
+        /// Orchestrator mode: the model delegates to parallel worker agents (also on when
+        /// `config set orchestrator on` was run)
+        #[arg(long)]
+        orchestrate: bool,
+        /// Model for the worker agents of this run (needs --orchestrate)
+        #[arg(long, value_name = "MODEL", requires = "orchestrate")]
+        worker_model: Option<String>,
+        /// Most tool-using model rounds before the run is stopped (default 50)
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=1000))]
+        max_rounds: Option<u32>,
+        /// Keep going until this condition holds (the agent checks it itself and reports; at
+        /// most 20 turns). Combine with --accept for a hard command gate.
+        #[arg(long, value_name = "CONDITION")]
+        goal: Option<String>,
+    },
+    /// Choose a provider and store its API key
+    Login {
+        /// Jump straight to the API key step for this provider id
+        #[arg(long)]
+        provider: Option<String>,
+    },
+    /// Delete the saved API key (and config entry) for a provider
+    Logout {
+        /// Provider id; defaults to the configured provider
+        #[arg(long)]
+        provider: Option<String>,
+        /// Do not ask for confirmation
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Show settings (`config show`); with no subcommand, same as `login`
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigCmd>,
+    },
+    /// List the provider's available models (newest first, `*` = configured)
+    Models {
+        /// Provider id; defaults to the configured provider
+        #[arg(long)]
+        provider: Option<String>,
+    },
+    /// Check config, keychain, provider reachability and database location
+    Doctor,
+    /// The price table behind the cost estimates (`update` fetches the public OpenRouter catalog)
+    Pricing {
+        #[command(subcommand)]
+        action: PricingCmd,
+    },
+    /// List the project context files (AGENTS.md / CLAUDE.md) that would be loaded here
+    Context,
+    /// Install and manage plugins (skills and slash commands)
+    Plugin {
+        #[command(subcommand)]
+        action: PluginCmd,
+    },
+    /// Autonomous improve-until-plateau loop in git worktrees (plan it with /research in the chat)
+    Research {
+        #[command(subcommand)]
+        action: ResearchCmd,
+    },
+    /// Serve the core protocol over stdio for GUI clients
+    Serve,
+    /// Hidden: the chat UI against a scripted fake orchestrator core (no model, no network)
+    #[command(name = "__demo-orchestrator", hide = true)]
+    DemoOrchestrator,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    // Engine startup chatter (database paths, migrations) would corrupt the TUI
+    // and pollute `run` output. Set this before the runtime spawns any threads.
+    let verbose = std::env::var("PIPISHRIMP_VERBOSE")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+        || matches!(cli.command, Some(Command::Run { verbose: true, .. }));
+    if matches!(cli.command, Some(Command::DemoOrchestrator)) {
+        pipishrimp_cli::demo::prepare_env();
+    }
+    if cli.offline {
+        std::env::set_var(pipishrimp_plugins::fetch::ENV_OFFLINE, "1");
+    }
+    if cli.no_plugins {
+        // Also reaches a child core (`PIPISHRIMP_CORE_CMD` / `serve`) through the environment.
+        std::env::set_var(pipishrimp_plugins::DISABLE_ENV, "1");
+    }
+    if verbose {
+        std::env::set_var("PIPISHRIMP_VERBOSE", "1");
+    } else {
+        std::env::set_var("PIPISHRIMP_QUIET", "1");
+    }
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("error: could not start async runtime: {e}");
+            return ExitCode::from(EXIT_FAILED as u8);
+        }
+    };
+    let code = rt.block_on(real_main(cli));
+    // Plugin processes (MCP servers) never outlive the CLI, even if a task held them open.
+    pipishrimp_plugins::supervisor::shutdown_all();
+    ExitCode::from(code as u8)
+}
+
+async fn real_main(cli: Cli) -> i32 {
+    pipishrimp_cli::session::set_context_files_disabled(cli.no_context_files);
+    match cli.command {
+        None => {
+            use std::io::IsTerminal;
+            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                eprintln!(
+                    "interactive mode needs a terminal; use pipishrimp run with a task for scripts"
+                );
+                return EXIT_USAGE;
+            }
+            if cli.continue_session {
+                tui::app::request_continue();
+            }
+            let store: Arc<dyn secrets::SecretStore> = Arc::from(secrets::default_store());
+            report(async {
+                let launcher = default_launcher()?;
+                let registry = pipishrimp_cli::plugin_cmds::load_registry();
+                let extra = pipishrimp_cli::plugin_cmds::tui_command_entries(&registry);
+                tui::run_tui_with_commands(launcher.as_ref(), store, extra).await
+            })
+            .await
+        }
+        Some(Command::Login { provider }) => login(provider).await,
+        Some(Command::Config { action: None }) => login(None).await,
+        Some(Command::Config {
+            action: Some(ConfigCmd::Show),
+        }) => {
+            let store = secrets::default_store();
+            match config::config_path() {
+                Some(p) => cmds::config_show(
+                    &p,
+                    &|k| std::env::var(k).ok(),
+                    store.as_ref(),
+                    &mut std::io::stdout(),
+                ),
+                None => no_config_dir(),
+            }
+        }
+        Some(Command::Config {
+            action: Some(ConfigCmd::Export),
+        }) => {
+            let store = secrets::default_store();
+            let cfg = config::load().ok().flatten();
+            match pipishrimp_cli::onboarding::resolve::resolve(
+                &Overrides::default(),
+                cfg.as_ref(),
+                &|k| std::env::var(k).ok(),
+                store.as_ref(),
+            ) {
+                Ok(r) => {
+                    println!("{}", pipishrimp_cli::cmds::provider_export_json(&r));
+                    EXIT_OK
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    EXIT_FAILED
+                }
+            }
+        }
+        Some(Command::Config {
+            action: Some(ConfigCmd::Set { field }),
+        }) => {
+            let Some(p) = config::config_path() else {
+                return no_config_dir();
+            };
+            let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+            match field {
+                SetCmd::Orchestrator { state } => {
+                    let store = secrets::default_store();
+                    let on = matches!(state, OnOff::On);
+                    cmds::config_set_orchestrator(
+                        &p,
+                        &|k| std::env::var(k).ok(),
+                        store.as_ref(),
+                        on,
+                        &mut out,
+                        &mut err,
+                    )
+                    .await
+                }
+                SetCmd::WorkerModel { role, model } => {
+                    cmds::config_set_worker_model(&p, &role, &model, &mut out, &mut err)
+                }
+                SetCmd::Provider { id } => cmds::config_set_provider(&p, &id, &mut out, &mut err),
+                SetCmd::Model { id } => {
+                    let store = secrets::default_store();
+                    cmds::config_set_model(
+                        &p,
+                        &|k| std::env::var(k).ok(),
+                        store.as_ref(),
+                        &id,
+                        &mut out,
+                        &mut err,
+                    )
+                    .await
+                }
+            }
+        }
+        Some(Command::Models { provider }) => {
+            let store = secrets::default_store();
+            let Some(p) = config::config_path() else {
+                return no_config_dir();
+            };
+            cmds::models(
+                &p,
+                &|k| std::env::var(k).ok(),
+                store.as_ref(),
+                provider.as_deref(),
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+            )
+            .await
+        }
+        Some(Command::Logout { provider, yes }) => {
+            let store = secrets::default_store();
+            match config::config_path() {
+                Some(p) => cmds::logout(
+                    store.as_ref(),
+                    &p,
+                    provider.as_deref(),
+                    yes,
+                    &mut std::io::stdin().lock(),
+                    &mut std::io::stdout(),
+                ),
+                None => no_config_dir(),
+            }
+        }
+        Some(Command::Pricing { action }) => match action {
+            PricingCmd::Status => cmds::pricing_status(
+                &mut std::io::stdout(),
+                &pipishrimp_engine::pricing::pricing_file_path(),
+            ),
+            PricingCmd::Update => {
+                cmds::pricing_update(&mut std::io::stdout(), &mut std::io::stderr()).await
+            }
+        },
+        Some(Command::Doctor) => {
+            let store = secrets::default_store();
+            let Some(p) = config::config_path() else {
+                return no_config_dir();
+            };
+            let data = pipishrimp_engine::database::get_data_directory();
+            cmds::doctor(
+                &p,
+                &|k| std::env::var(k).ok(),
+                store.as_ref(),
+                &data,
+                &mut std::io::stdout(),
+            )
+            .await
+        }
+        Some(Command::Context) => cmds::context(
+            &pipishrimp_cli::session::ContextLoader::from_process(),
+            &mut std::io::stdout(),
+        ),
+        Some(Command::Plugin { action }) => plugin(action).await,
+        Some(Command::Research { action }) => research(action).await,
+        Some(Command::Serve) => {
+            // stdout carries the protocol; diagnostics go to stderr.
+            report(async {
+                pipishrimp_runtime::serve_engine(tokio::io::stdin(), tokio::io::stdout())
+                    .await
+                    .map_err(Into::into)
+            })
+            .await
+        }
+        Some(Command::DemoOrchestrator) => report(pipishrimp_cli::demo::run_demo()).await,
+        Some(Command::Run {
+            prompt,
+            json,
+            accept,
+            permission_mode,
+            provider,
+            model,
+            base_url,
+            quiet,
+            verbose,
+            orchestrate,
+            worker_model,
+            max_rounds,
+            goal,
+        }) => {
+            let prompt = if prompt == "-" {
+                let mut text = String::new();
+                match std::io::Read::read_to_string(&mut std::io::stdin(), &mut text) {
+                    Ok(_) => text,
+                    Err(e) => {
+                        eprintln!("error: could not read the prompt from stdin: {e}");
+                        return EXIT_USAGE;
+                    }
+                }
+            } else {
+                prompt
+            };
+            if prompt.trim().is_empty() {
+                eprintln!("error: prompt must not be empty");
+                EXIT_USAGE
+            } else {
+                run(
+                    prompt,
+                    json,
+                    accept,
+                    permission_mode.into(),
+                    Overrides {
+                        provider,
+                        model,
+                        base_url,
+                    },
+                    (quiet, verbose),
+                    (orchestrate, worker_model),
+                    (max_rounds, goal.filter(|g| !g.trim().is_empty())),
+                )
+                .await
+            }
+        }
+    }
+}
+
+async fn plugin(action: PluginCmd) -> i32 {
+    use pipishrimp_cli::plugin_cmds as pc;
+    use pipishrimp_cli::plugin_net as pn;
+    use std::io::IsTerminal;
+    let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+    let paths = match pc::paths_or_err(&mut err) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    let tty = std::io::stdin().is_terminal();
+    match action {
+        PluginCmd::Install {
+            source,
+            link,
+            yes,
+            force,
+        } => {
+            // An existing directory is a local install (phase 1); a bare name is the registry.
+            let path = std::path::Path::new(&source);
+            if path.is_dir() {
+                if pn::is_registry_spec(&source) && !source.contains('/') {
+                    let _ = writeln!(
+                        err,
+                        "note: ./{source} is a directory, installing it (not the registry plugin of the same name)"
+                    );
+                }
+                pc::install_cmd(
+                    &paths,
+                    path,
+                    (link, force, yes),
+                    tty,
+                    &mut std::io::stdin().lock(),
+                    &mut out,
+                    &mut err,
+                )
+            } else if pn::is_registry_spec(&source) {
+                if link {
+                    let _ = writeln!(err, "error: --link needs a local directory");
+                    return 2;
+                }
+                pn::install_registry_cmd(
+                    &paths,
+                    &source,
+                    (force, yes),
+                    tty,
+                    &mut std::io::stdin().lock(),
+                    &mut out,
+                    &mut err,
+                )
+                .await
+            } else {
+                let _ = writeln!(
+                    err,
+                    "error: '{source}' is not a directory and not a registry plugin name (use a name like `docs-skills[@version]` or a directory with plugin.toml)"
+                );
+                2
+            }
+        }
+        PluginCmd::List => pc::list_cmd(&paths, &mut out, &mut err),
+        PluginCmd::Info { name } => {
+            // Installed plugins are described from disk; the registry is consulted only for
+            // plugins that came from it (or are not installed at all).
+            let installed = pipishrimp_plugins::inspect_all(&paths, pc::CLI_VERSION)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|s| s.name == name);
+            match installed {
+                Some(s) => {
+                    let code = pc::info_cmd(&paths, &name, &mut out, &mut err);
+                    if s.source.starts_with("registry:") {
+                        pn::info_registry_cmd(&paths, &name, true, &mut out, &mut err).await;
+                    }
+                    code
+                }
+                None => pn::info_registry_cmd(&paths, &name, false, &mut out, &mut err).await,
+            }
+        }
+        PluginCmd::Enable { name } => pc::enable_cmd(&paths, &name, true, &mut out, &mut err),
+        PluginCmd::Disable { name } => pc::enable_cmd(&paths, &name, false, &mut out, &mut err),
+        PluginCmd::Remove { name } => pc::remove_cmd(&paths, &name, &mut out, &mut err),
+        PluginCmd::Search { term } => {
+            pn::search_cmd(&paths, term.as_deref(), &mut out, &mut err).await
+        }
+        PluginCmd::Update { name, check, yes } => {
+            pn::update_cmd(
+                &paths,
+                name.as_deref(),
+                (check, yes),
+                tty,
+                &mut std::io::stdin().lock(),
+                &mut out,
+                &mut err,
+            )
+            .await
+        }
+        PluginCmd::Refresh => pn::refresh_cmd(&paths, &mut out, &mut err).await,
+        PluginCmd::Pack {
+            dir,
+            out: out_dir,
+            base_url,
+            index,
+            signature,
+        } => pn::pack_cmd(
+            &dir,
+            out_dir.as_deref().unwrap_or(std::path::Path::new(".")),
+            base_url.as_deref(),
+            index.as_deref(),
+            signature.as_deref(),
+            &mut out,
+            &mut err,
+        ),
+        PluginCmd::Trust { action } => {
+            use pipishrimp_cli::plugin_trust as pt;
+            let Some(cfg_path) = config::config_path() else {
+                return no_config_dir();
+            };
+            match action {
+                TrustCmd::Add { id, key, comment } => {
+                    pt::trust_add(&cfg_path, &id, &key, comment.as_deref(), &mut out, &mut err)
+                }
+                TrustCmd::List => pt::trust_list(&cfg_path, &mut out, &mut err),
+                TrustCmd::Remove { id } => pt::trust_remove(&cfg_path, &id, &mut out, &mut err),
+            }
+        }
+    }
+}
+
+fn no_config_dir() -> i32 {
+    eprintln!("error: no config directory available (set PIPISHRIMP_CONFIG_DIR)");
+    EXIT_FAILED
+}
+
+async fn login(provider: Option<String>) -> i32 {
+    if let Some(id) = provider {
+        if providers::find(&id).is_none() {
+            let ids: Vec<&str> = providers::PROVIDERS.iter().map(|p| p.id).collect();
+            eprintln!(
+                "error: unknown provider '{id}'; choose one of: {}",
+                ids.join(", ")
+            );
+            return EXIT_USAGE;
+        }
+        state::set_start_provider(&id);
+    }
+    let store: Arc<dyn secrets::SecretStore> = Arc::from(secrets::default_store());
+    report(tui::run_login(store)).await
+}
+
+async fn research(action: ResearchCmd) -> i32 {
+    use pipishrimp_cli::research as r;
+    let dir_of = |d: Option<std::path::PathBuf>| d.unwrap_or_else(|| std::path::PathBuf::from("."));
+    report(async move {
+        match action {
+            ResearchCmd::Init { dir } => {
+                let repo = r::git::toplevel(&dir_of(dir))?;
+                r::git::exclude_state_dir(&repo)?;
+                std::fs::create_dir_all(r::state_dir(&repo))?;
+                let p = r::brief_path(&repo);
+                if p.exists() {
+                    println!("{} already exists", p.display());
+                } else {
+                    std::fs::write(&p, serde_json::to_string_pretty(&r::Brief::template())?)?;
+                    println!("wrote {}", p.display());
+                }
+                println!("Fill it in, or run `pipishrimp` here and use /research to plan it with the agent.\nThen: pipishrimp research run");
+                Ok(())
+            }
+            ResearchCmd::Status { dir } => {
+                let repo = r::git::toplevel(&dir_of(dir))?;
+                println!("{}", r::status_text(&repo).trim_end());
+                Ok(())
+            }
+            ResearchCmd::Run { dir, patience, max_experiments, model } => {
+                let repo = r::git::toplevel(&dir_of(dir))?;
+                let mut brief = r::load_brief(&repo)?;
+                if let Some(p) = patience {
+                    brief.patience = p;
+                }
+                if let Some(m) = max_experiments {
+                    brief.max_experiments = m;
+                }
+                if model.is_some() {
+                    brief.model = model;
+                }
+                brief.validate()?;
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let flag = cancel.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::signal::ctrl_c().await;
+                    eprintln!("\nstopping: the experiment in progress is discarded (Ctrl-C again to quit now)...");
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = tokio::signal::ctrl_c().await;
+                    r::kill_live_agents();
+                    std::process::exit(130);
+                });
+                // `kill` / a CI timeout: the agent runs in its own process group and would
+                // otherwise keep editing (and spending tokens) after this process is gone.
+                #[cfg(unix)]
+                tokio::spawn(async {
+                    use tokio::signal::unix::{signal, SignalKind};
+                    let (Ok(mut term), Ok(mut hup)) =
+                        (signal(SignalKind::terminate()), signal(SignalKind::hangup()))
+                    else {
+                        return;
+                    };
+                    let code = tokio::select! { _ = term.recv() => 143, _ = hup.recv() => 129 };
+                    r::kill_live_agents();
+                    std::process::exit(code);
+                });
+                let agent = r::ExeAgent {
+                    model: brief.model.clone(),
+                    timeout_secs: brief.agent_timeout_secs,
+                    cancel: cancel.clone(),
+                    exe: None,
+                };
+                let repo2 = repo.clone();
+                let summary = tokio::task::spawn_blocking(move || {
+                    r::run_loop(&repo2, &brief, &agent, &mut std::io::stdout(), &cancel)
+                })
+                .await??;
+                println!(
+                    "\nstopped: {}\nbaseline {} -> best {} after {} experiments",
+                    summary.stop, summary.baseline, summary.best, summary.experiments
+                );
+                match summary.best_branch {
+                    Some(b) => println!("best version is on branch {b}; review it and `git merge {b}` when happy"),
+                    None => println!("no experiment beat the baseline"),
+                }
+                Ok(())
+            }
+        }
+    })
+    .await
+}
+
+/// SIGINT/SIGTERM/SIGHUP end a headless run cleanly: tool processes live in their own process
+/// groups (so a timeout can kill them whole), which means neither Ctrl-C in a terminal nor a
+/// `kill` reaches them. Without this they outlive the CLI.
+fn exit_on_signal() {
+    #[cfg(unix)]
+    tokio::spawn(async {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) else {
+            return;
+        };
+        let code = tokio::select! {
+            _ = int.recv() => 130,
+            _ = term.recv() => 143,
+            _ = hup.recv() => 129,
+        };
+        pipishrimp_engine::tools::process_manager::kill_all();
+        pipishrimp_core::completion::acceptance::kill_running();
+        pipishrimp_plugins::supervisor::shutdown_all();
+        std::process::exit(code);
+    });
+}
+
+async fn report(f: impl std::future::Future<Output = anyhow::Result<()>>) -> i32 {
+    match f.await {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error: {e}");
+            EXIT_FAILED
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run(
+    prompt: String,
+    json: bool,
+    accept: Vec<String>,
+    permission_mode: PermissionMode,
+    ov: Overrides,
+    (quiet, verbose): (bool, bool),
+    (orchestrate, worker_model): (bool, Option<String>),
+    (max_rounds, goal): (Option<u32>, Option<String>),
+) -> i32 {
+    let store = secrets::default_store();
+    let cfg = config::load().ok().flatten();
+    let resolved = match resolve(
+        &ov,
+        cfg.as_ref(),
+        &|k| std::env::var(k).ok(),
+        store.as_ref(),
+    ) {
+        Ok(r) => r,
+        Err(e @ (ResolveError::NotConfigured(_) | ResolveError::Invalid(_))) => {
+            eprintln!("error: {e}");
+            return EXIT_USAGE;
+        }
+    };
+    exit_on_signal();
+    let launcher = match default_launcher() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return EXIT_FAILED;
+        }
+    };
+    let transport = match launcher.launch() {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: could not start core: {e}");
+            return EXIT_FAILED;
+        }
+    };
+    let (client, events) = Client::connect(transport);
+    let opts = RunOptions {
+        json,
+        accept,
+        resolved: Some(resolved),
+        quiet,
+        verbose,
+        context: pipishrimp_cli::session::ContextLoader::from_process(),
+        orchestrator: pipishrimp_cli::orchestrator::run_config(
+            cfg.as_ref().and_then(|c| c.orchestrator.as_ref()),
+            orchestrate,
+            worker_model.as_deref(),
+        ),
+        max_tool_rounds: max_rounds,
+        goal,
+        ..RunOptions::new(prompt, permission_mode)
+    };
+    run_headless(
+        client,
+        events,
+        opts,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )
+    .await
+}

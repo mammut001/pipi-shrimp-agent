@@ -1,13 +1,12 @@
 /**
  * App - Main application component
  *
- * Handles routing between Chat, Workflow, and Skill pages via uiStore.currentView.
+ * Handles routing between Chat and Workflow (plus optional extras) via uiStore.currentView.
  * Browser is no longer a full-page route - it's now a dockable workspace surface.
  * See browser-docked-layout-design.md for details.
  *
  * Layout model:
  * - 'workflow' -> renders Workflow page
- * - 'skill' -> renders Skill page
  * - 'chat' -> renders ChatBrowserWorkspaceShell (handles split layout)
  * - 'browser' -> DEPRECATED, redirects to 'chat' with dock mode
  */
@@ -15,12 +14,10 @@
 import { useEffect, lazy, Suspense } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useSettingsStore, useChatStore, useUIStore } from '@/store';
-import { useAutoResearchStore } from '@/store/autoresearchStore';
 import { setupBrowserObservabilityWiring } from '@/store/browserObservabilityWiring';
-import { useSwarmStore } from '@/store/swarmStore';
 import { initializeTelegramStore } from '@/store/telegramStore';
-import { setupTaskDiagnosticsWiring } from '@/services/taskDiagnosticsWiring';
 import { initModelPricingTable } from '@/services/modelPricingTable';
+import { refreshCliProvider, refreshCliProviderOnFocus } from '@/services/core/cliProvider';
 import { ChatBrowserWorkspaceShell } from '@/components/ChatBrowserWorkspaceShell';
 import { useKeyboardShortcuts, KeyboardShortcutsModal } from '@/components/KeyboardShortcutsModal';
 import { NewChatProjectPickerModal } from '@/components/NewChatProjectPickerModal';
@@ -28,12 +25,7 @@ import { NewChatProjectPickerModal } from '@/components/NewChatProjectPickerModa
 // Lazy-load heavy pages so they don't bloat the initial bundle
 const Settings = lazy(() => import('@/pages/Settings'));
 const Workflow = lazy(() => import('@/pages/Workflow'));
-const Skill = lazy(() => import('@/pages/Skill'));
 const Diagnostics = lazy(() => import('@/pages/Diagnostics'));
-const AutoResearch = lazy(() => import('@/pages/AutoResearch'));
-const AutoResearchSetupModal = lazy(() => import('@/components/AutoResearchSetupModal').then((module) => ({
-  default: module.AutoResearchSetupModal,
-})));
 
 function AppLoadingShell() {
   return (
@@ -80,8 +72,6 @@ export default function App() {
   const { init: initChat } = useChatStore();
   const settingsOpen = useUIStore((state) => state.settingsOpen);
   const currentView = useUIStore((state) => state.currentView);
-  const initSwarm = useSwarmStore((s) => s.init);
-  const showAutoResearchSetupModal = useAutoResearchStore((state) => state.showSetupModal);
 
   // Keyboard shortcuts handler
   const { showShortcuts, setShowShortcuts } = useKeyboardShortcuts();
@@ -92,7 +82,6 @@ export default function App() {
   useEffect(() => {
     let disposed = false;
     let cleanupBrowserObservability: (() => void) | null = null;
-    let cleanupTaskDiagnostics: (() => void) | null = null;
 
     const startBackgroundInitialization = () => {
       // Wrap in Promise.resolve().then() to safely handle functions that may
@@ -102,24 +91,9 @@ export default function App() {
         console.warn('Telegram background initialization failed:', error);
       });
 
-      Promise.resolve().then(() => initSwarm()).catch((error) => {
-        console.warn('Swarm background initialization failed:', error);
-      });
-
       Promise.resolve().then(() => initModelPricingTable()).catch((error) => {
         console.warn('Model pricing initialization failed:', error);
       });
-
-      try {
-        const cleanup = setupTaskDiagnosticsWiring();
-        if (disposed) {
-          cleanup();
-          return;
-        }
-        cleanupTaskDiagnostics = cleanup;
-      } catch (error) {
-        console.error('Task diagnostics wiring failed:', error);
-      }
 
       try {
         const cleanup = setupBrowserObservabilityWiring();
@@ -132,6 +106,12 @@ export default function App() {
         console.error('Browser observability wiring failed:', error);
       }
     };
+
+    // Use the provider saved by the pipishrimp CLI; re-read (gently) when the window regains
+    // focus, since the user may have run `pipishrimp login` in a terminal meanwhile.
+    void refreshCliProvider();
+    const onFocus = () => void refreshCliProviderOnFocus();
+    window.addEventListener('focus', onFocus);
 
     const init = async () => {
       try {
@@ -159,11 +139,11 @@ export default function App() {
     void init();
 
     return () => {
+      window.removeEventListener('focus', onFocus);
       disposed = true;
-      cleanupTaskDiagnostics?.();
       cleanupBrowserObservability?.();
     };
-  }, [getApiConfig, initChat, initSwarm]);
+  }, [getApiConfig, initChat]);
 
   // Render active page based on currentView
   // Note: 'browser' view is deprecated - browser is now a dock mode in chat view
@@ -171,12 +151,8 @@ export default function App() {
     switch (currentView) {
       case 'workflow':
         return <Workflow />;
-      case 'skill':
-        return <Skill />;
       case 'diagnostics':
         return <Diagnostics />;
-      case 'autoresearch':
-        return <AutoResearch />;
       case 'browser':
         return <DeprecatedBrowserViewFallback />;
       case 'chat':
@@ -187,23 +163,19 @@ export default function App() {
 
   return (
     <>
-      <Suspense fallback={<AppLoadingShell />}>
-        {renderMainContent()}
-        {settingsOpen && <Settings />}
-      </Suspense>
+      <Suspense fallback={<AppLoadingShell />}>{renderMainContent()}</Suspense>
+      {/* Own boundary: loading the Settings chunk must not blank the whole window. */}
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <Settings />
+        </Suspense>
+      )}
 
       {/* Keyboard shortcuts modal */}
       <KeyboardShortcutsModal
         isOpen={showShortcuts}
         onClose={() => setShowShortcuts(false)}
       />
-
-      {/* AutoResearch setup modal */}
-      {showAutoResearchSetupModal && (
-        <Suspense fallback={null}>
-          <AutoResearchSetupModal />
-        </Suspense>
-      )}
 
       {/* New chat project picker */}
       <NewChatProjectPickerModal />

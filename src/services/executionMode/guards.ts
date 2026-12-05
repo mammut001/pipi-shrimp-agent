@@ -7,6 +7,7 @@
  */
 
 import {
+  FAIL_CLOSED_EXECUTION_MODE_ID,
   getDefaultExecutionMode,
   getExecutionMode,
   isExecutionModeId,
@@ -78,7 +79,7 @@ type SessionModeSnapshot = {
  * Resolve the effective three-mode id for a session.
  *
  * If an executionMode is present, it is authoritative. Known historical ids
- * are migrated; unknown/corrupt values collapse to Ask and never inherit a
+ * are migrated; unknown/corrupt values collapse to Ask (fail closed) and never inherit a
  * more powerful legacy permissionMode by accident.
  */
 export function resolveSessionExecutionModeId(
@@ -88,12 +89,30 @@ export function resolveSessionExecutionModeId(
     if (isExecutionModeId(session.executionMode)) {
       return normalizeExecutionModeId(session.executionMode);
     }
-    return getDefaultExecutionMode().id;
+    return FAIL_CLOSED_EXECUTION_MODE_ID;
   }
   if (!session) {
-    return getDefaultExecutionMode().id;
+    // A caller that looked a session up by id and found nothing must NOT gain tools: fail closed.
+    // (The composer, which shows what a NEW chat will be, uses resolveComposerExecutionModeId.)
+    return FAIL_CLOSED_EXECUTION_MODE_ID;
   }
   return executionModeFromPermissionMode(session.permissionMode);
+}
+
+/**
+ * The mode the composer shows. With a session it is that session's mode; before any session exists
+ * it is the mode the user already picked for the next chat, else the new-chat default (Danger).
+ * Only the composer may use this: every other caller must use resolveSessionExecutionModeId.
+ */
+export function resolveComposerExecutionModeId(
+  session: SessionModeSnapshot,
+  pendingNewChatMode?: ExecutionModeId | null,
+): ActiveExecutionModeId {
+  if (session) return resolveSessionExecutionModeId(session);
+  if (pendingNewChatMode && isExecutionModeId(pendingNewChatMode)) {
+    return normalizeExecutionModeId(pendingNewChatMode);
+  }
+  return getDefaultExecutionMode().id;
 }
 
 /**
@@ -113,7 +132,7 @@ export function executionModeFromPermissionMode(
     case 'standard':
       return 'plan';
     default:
-      return getDefaultExecutionMode().id;
+      return FAIL_CLOSED_EXECUTION_MODE_ID;
   }
 }
 

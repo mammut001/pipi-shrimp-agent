@@ -89,6 +89,9 @@ export async function createTelegramTaskSession(
     buildSessionTitle(task.prompt),
     binding.defaultProjectId ?? currentSession?.projectId,
     currentSession?.model,
+    // Remote-created sessions never inherit the desktop's new-chat default
+    // (Danger); the Telegram run itself is driven by the headless runner.
+    'ask',
   );
 
   const withBindingMode = hydrateSessionModes({

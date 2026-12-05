@@ -8,20 +8,23 @@ import { mergeReasoningParts } from './chatHelpers';
 /**
  * Calculate total token usage for a session
  */
-export function getSessionTokenUsage(session: Session | null): { input: number; output: number; total: number } {
-  if (!session) return { input: 0, output: 0, total: 0 };
+export function getSessionTokenUsage(session: Session | null): { input: number; output: number; cached: number; total: number } {
+  if (!session) return { input: 0, output: 0, cached: 0, total: 0 };
 
   let input = 0;
   let output = 0;
+  let cached = 0;
 
   for (const message of session.messages) {
     if (message.token_usage) {
       input += message.token_usage.input_tokens;
       output += message.token_usage.output_tokens;
+      cached += message.token_usage.cache_read_tokens ?? 0;
     }
   }
 
-  return { input, output, total: input + output };
+  // cached is a subset of input: never part of total
+  return { input, output, cached, total: input + output };
 }
 
 /**

@@ -216,7 +216,6 @@ pnpm test src/path/to/file
 
 - Folder model: [`../concepts/folders-and-runs.md`](../concepts/folders-and-runs.md).
 - Mode and tool gating: [`../concepts/execution-modes.md`](../concepts/execution-modes.md).
-- AutoResearch runtime: [`../concepts/autoresearch-runtime.md`](../concepts/autoresearch-runtime.md).
 - Per-anchor split roadmap for the `>800` LOC files surfaced by
   the report: [`./refactor-plan.md`](./refactor-plan.md).
 - The script that produces the report:

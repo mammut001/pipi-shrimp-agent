@@ -3,6 +3,8 @@ import type { ResolvedAgentConfig } from '@/services/agentConfig';
 import { useChatStore, useSettingsStore } from '@/store';
 import { getSessionHandle } from './runtime/SessionRuntime';
 import type { RunChatTurnOptions } from './runtime/queryLoop';
+import { shouldUseCliCore, runChatTurnViaCliCore } from '@/services/core/cliCoreSeam';
+import { readDesktopPromptSuffix } from '@/services/core/desktopPromptSuffix';
 
 export { buildExhaustedMalformedToolCallError } from './runtime/queryLoop';
 export type { RunChatTurnOptions } from './runtime/queryLoop';
@@ -27,6 +29,17 @@ export function runChatTurn(
   options?: RunChatTurnOptions,
   pipiOutputDir?: string,
 ): AsyncGenerator<EngineEvent, void, unknown> {
+  if (shouldUseCliCore()) {
+    // The core keeps its own system prompt; only the desktop-owned parts are appended.
+    const systemPromptSuffix = readDesktopPromptSuffix(sessionId, pipiOutputDir);
+    return runChatTurnViaCliCore({
+      sessionId,
+      messages: initialMessages,
+      projectRoot,
+      options,
+      ...(systemPromptSuffix ? { systemPromptSuffix } : {}),
+    });
+  }
   const settings = useSettingsStore.getState().agentSettings;
   const resolvedPipiOutputDir = pipiOutputDir
     ?? useChatStore.getState().sessions.find((session) => session.id === sessionId)?.pipiOutputDir;

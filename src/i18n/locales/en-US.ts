@@ -52,420 +52,6 @@ const enUS: TranslationKeys = {
   // Artifacts
   'artifacts.singleFileGenerated': '{count} file generated',
   'artifacts.multipleFilesGenerated': '{count} files generated',
-
-  // AutoResearch
-  'autoresearch.selectExperimentForDetails': 'Select an experiment on the left to view details',
-  'autoresearch.experiment': 'Experiment',
-  'autoresearch.experimentShort': 'Exp',
-  'autoresearch.hypothesis': 'Hypothesis',
-  'autoresearch.change': 'Change',
-  'autoresearch.result': 'Result',
-  'autoresearch.reasoning': 'Reasoning',
-  'autoresearch.notAvailable': 'N/A',
-  'autoresearch.emptyValue': '—',
-  'autoresearch.secondsShort': 's',
-  'autoresearch.statusImproved': 'Improved',
-  'autoresearch.statusNotImproved': 'Not Improved',
-  'autoresearch.statusFailed': 'Failed',
-  'autoresearch.statusReflectionFailed': 'Reflection failed',
-  'autoresearch.tabs.conversational': 'Guided Bootstrap',
-  'autoresearch.tabs.advanced': 'Manual Setup',
-  'autoresearch.tabs.guided': 'Guided',
-  'autoresearch.tabs.manual': 'Manual',
-  'autoresearch.tabs.guidedSubtitle': 'Describe your experiment and let Pipi prepare the setup.',
-  'autoresearch.tabs.manualSubtitle': 'Use exact paths, target, metric, and run limits.',
-  'autoresearch.bootstrap.kicker': 'Guided Bootstrap',
-  'autoresearch.bootstrap.title': 'Bootstrap AutoResearch from a conversation',
-  'autoresearch.bootstrap.description': 'Clarify the goal, gather papers, lock baselines, scaffold the workdir, then hand off into the existing AutoResearch loop.',
-  'autoresearch.bootstrap.emptyPrompt': 'Start with a natural-language goal or pick a quick-start opener.',
-  'autoresearch.bootstrap.readyTitle': 'Ready to hand off',
-  'autoresearch.bootstrap.started': 'AutoResearch started',
-  'autoresearch.bootstrap.progressTitle': 'Bootstrap Progress',
-  'autoresearch.bootstrap.step.goal.title': 'Goal',
-  'autoresearch.bootstrap.step.goal.description': 'Clarify the research objective.',
-  'autoresearch.bootstrap.step.papers.title': 'Papers',
-  'autoresearch.bootstrap.step.papers.description': 'Collect and ground source papers.',
-  'autoresearch.bootstrap.step.baselines.title': 'Baselines',
-  'autoresearch.bootstrap.step.baselines.description': 'Lock one or more comparison baselines.',
-  'autoresearch.bootstrap.step.metrics.title': 'Metrics',
-  'autoresearch.bootstrap.step.metrics.description': 'Choose the primary success metric.',
-  'autoresearch.bootstrap.step.scaffold.title': 'Scaffold',
-  'autoresearch.bootstrap.step.scaffold.description': 'Create the starting workdir and files.',
-  'autoresearch.bootstrap.step.ready.title': 'Ready',
-  'autoresearch.bootstrap.step.ready.description': 'Handoff to the existing AutoResearch loop.',
-  'autoresearch.bootstrap.card.reproduce.title': 'Reproduce a paper',
-  'autoresearch.bootstrap.card.reproduce.opener': 'I want to reproduce a paper end-to-end. Help me choose the goal, papers, baselines, metric, and starter scaffold.',
-  'autoresearch.bootstrap.card.baseline.title': 'Beat a baseline',
-  'autoresearch.bootstrap.card.baseline.opener': 'I want to beat a baseline on a known task. Propose the goal, keep the comparison honest, and scaffold the experiment workspace.',
-  'autoresearch.bootstrap.card.ablation.title': 'Ablation study',
-  'autoresearch.bootstrap.card.ablation.opener': 'I want to run an ablation study on an existing method. Help me lock the question, metrics, and an experiment scaffold.',
-  'autoresearch.bootstrap.card.scratch.title': 'From scratch',
-  'autoresearch.bootstrap.card.scratch.opener': 'I want to start a new AutoResearch project from scratch. Propose a concrete research goal and bootstrap the workspace.',
-  'autoresearch.bootstrap.referenceDocsTitle': 'Literature & Reference Documents',
-  'autoresearch.bootstrap.addReference': 'Add Reference Files',
-  'autoresearch.bootstrap.noReference': 'No reference files attached yet. Drop or select PDF/code files.',
-  'autoresearch.bootstrap.iterations': 'Iterations:',
-  'autoresearch.bootstrap.start': 'Start AutoResearch',
-  'autoresearch.bootstrap.retry': 'Retry bootstrap',
-  'autoresearch.bootstrap.backToRecipe': 'Back to Recipe',
-  'autoresearch.bootstrap.developerConsole': 'Developer Console',
-  'autoresearch.bootstrap.stop': 'Stop bootstrap',
-  'autoresearch.bootstrap.inProgress': 'Bootstrap in progress...',
-  'autoresearch.bootstrap.statusStopped': 'Stopped',
-  'autoresearch.bootstrap.statusFailed': 'Failed',
-  'autoresearch.bootstrap.statusFinished': 'Finished',
-  'autoresearch.bootstrap.statusIncomplete': 'Incomplete',
-  'autoresearch.bootstrap.statusNeedsConfirmation': 'Needs Confirmation',
-  'autoresearch.bootstrap.needsConfirmationTitle': 'Plan Needs Confirmation',
-  'autoresearch.bootstrap.initializing': 'Initializing bootstrap process...',
-  'autoresearch.bootstrap.streamingLogs': 'Streaming logs...',
-  'autoresearch.recipe.title': 'Configure Research Recipe',
-  'autoresearch.recipe.currentTemplate': 'Current Template',
-  'autoresearch.recipe.confirmReset': 'Switching templates will overwrite your edited configurations. Are you sure you want to reset the recipe?',
-  'autoresearch.recipe.researchGoal': 'Research Goal',
-  'autoresearch.recipe.references': 'References',
-  'autoresearch.recipe.baselineAndMetric': 'Baseline & Metric',
-  'autoresearch.recipe.workspace': 'Workspace',
-  'autoresearch.recipe.verification': 'Verification',
-  'autoresearch.recipe.outputContract': 'Output Contract',
-  'autoresearch.recipe.completed': 'Completed',
-  'autoresearch.recipe.missing': 'Missing',
-  'autoresearch.recipe.optional': 'Optional',
-  'autoresearch.recipe.edit': 'Edit',
-  'autoresearch.recipe.collapse': 'Collapse',
-  'autoresearch.recipe.previewPrompt': 'Preview Start Prompt',
-  'autoresearch.recipe.startScaffolding': 'Start Scaffold Generation',
-  'autoresearch.recipe.missingWorkspace': 'Workspace is missing',
-  'autoresearch.recipe.missingGoal': 'Research Goal is missing',
-  'autoresearch.recipe.missingMetric': 'Primary metric is missing',
-  'autoresearch.recipe.ready': 'Ready',
-  'autoresearch.recipe.selectTemplateTitle': 'Select Template Preset',
-  'autoresearch.recipe.collapseTemplate': 'Collapse Template Selection',
-  'autoresearch.recipe.changeTemplate': 'Change Template',
-  'autoresearch.recipe.requiredProgress': 'Required Items',
-  'autoresearch.recipe.recipeProgress': 'Recipe Items',
-  'autoresearch.recipe.targetMetric': 'Target Metric',
-  'autoresearch.recipe.workspaceRoot': 'Workspace Root',
-  'autoresearch.recipe.scaffoldFolder': 'Scaffold Folder',
-  'autoresearch.recipe.todoItems': 'Todo Items',
-  'autoresearch.recipe.agentProfileTitle': 'Bootstrap Agent Profile',
-  'autoresearch.recipe.agentProfileDesc': 'Runs in headless session with restricted tool set.',
-  'autoresearch.recipe.advancedTitle': 'Advanced: Prompt Blocks',
-  'autoresearch.recipe.advancedDesc': 'Normally not needed. Used to manually tune the final start prompt.',
-  'autoresearch.recipe.action.fillGoal': 'First enter research goal',
-  'autoresearch.recipe.action.fillMetric': 'First enter primary metric',
-  'autoresearch.recipe.action.selectWorkspace': 'First select workspace',
-  'autoresearch.recipe.goalPlaceholder': 'Summarize the core target and scope of the experiment...',
-  'autoresearch.recipe.goalLabel': 'Goal Description',
-  'autoresearch.recipe.taskType': 'Task Type',
-  'autoresearch.recipe.taskType.reproduce': 'Reproduce paper',
-  'autoresearch.recipe.taskType.baseline': 'Beat baseline',
-  'autoresearch.recipe.taskType.ablation': 'Ablation',
-  'autoresearch.recipe.taskType.scratch': 'From scratch',
-  'autoresearch.recipe.taskType.reproduceDesc': 'Guide the agent to duplicate paper claimed metrics.',
-  'autoresearch.recipe.taskType.baselineDesc': 'Instruct the agent to search for methods to beat target scores.',
-  'autoresearch.recipe.taskType.ablationDesc': 'Isolate specific features/parameters to observe degradation.',
-  'autoresearch.recipe.taskType.scratchDesc': 'Start an exploratory greenfield implementation.',
-  'autoresearch.recipe.selectFiles': 'Select and Add Files',
-  'autoresearch.recipe.noFiles': 'No reference files attached yet.',
-  'autoresearch.recipe.metricName': 'Primary Metric Name',
-  'autoresearch.recipe.metricPlaceholder': 'e.g. accuracy, loss, f1',
-  'autoresearch.recipe.direction': 'Optimization Direction',
-  'autoresearch.recipe.direction.higher': 'Higher is Better (e.g. Accuracy)',
-  'autoresearch.recipe.direction.lower': 'Lower is Better (e.g. Loss/Latency)',
-  'autoresearch.recipe.baselineValue': 'Baseline Value (Optional)',
-  'autoresearch.recipe.baselinePlaceholder': 'e.g. 0.85',
-  'autoresearch.recipe.successCriteria': 'Success Criteria (Optional)',
-  'autoresearch.recipe.successPlaceholder': 'e.g. Beating paper baseline of 0.88',
-  'autoresearch.recipe.targetProfileMode': 'Target Profile Mode',
-  'autoresearch.recipe.localMode': 'Local Project Directory',
-  'autoresearch.recipe.remoteMode': 'SSH Remote Connection',
-  'autoresearch.recipe.hostUser': 'Host: {host}:{port} (User: {user})',
-  'autoresearch.recipe.rootDir': 'Root Directory Path',
-  'autoresearch.recipe.rootDirPlaceholder': 'Enter directory path, e.g. /path/to/workdir',
-  'autoresearch.recipe.rootDirEmpty': '⚠️ Target directory path cannot be empty',
-  'autoresearch.recipe.folderNameEmpty': '⚠️ Folder name is required',
-  'autoresearch.recipe.scaffoldFolderLabel': 'Scaffold Folder Name',
-  'autoresearch.recipe.scaffoldPlaceholder': 'e.g. experiment-run',
-  'autoresearch.recipe.addCommandPlaceholder': 'e.g. pytest tests/test_model.py',
-  'autoresearch.recipe.addButton': 'Add',
-  'autoresearch.recipe.noCommands': 'No verification commands specified. The agent will discover test files automatically.',
-  'autoresearch.recipe.output.metrics': 'Include Evaluation Metrics',
-  'autoresearch.recipe.output.artifacts': 'Include Created/Modified Artifacts',
-  'autoresearch.recipe.output.commands': 'Include Command Execution Log',
-  'autoresearch.recipe.output.failure': 'Include Detailed Failure Diagnostics',
-  'autoresearch.recipe.output.risks': 'Include Remaining Risks / Future Directives',
-  'autoresearch.recipe.output.metricsShort': 'metrics',
-  'autoresearch.recipe.output.artifactsShort': 'artifacts',
-  'autoresearch.recipe.output.commandsShort': 'commands',
-  'autoresearch.recipe.output.failureShort': 'failure reason',
-  'autoresearch.recipe.output.risksShort': 'remaining risks',
-  'autoresearch.recipe.copyPrompt': 'Copy Prompt',
-  'autoresearch.recipe.copied': 'Copied! ✓',
-  'autoresearch.recipe.close': 'Close',
-  'autoresearch.recipe.workspaceRootSummary': 'Workspace Root',
-  'autoresearch.recipe.workspaceRootMissing': 'Not Selected',
-  'autoresearch.recipe.templateDefault': 'Template Default',
-  'autoresearch.recipe.toConfirm': 'Confirm goal',
-  'autoresearch.recipe.notConfigured': 'Not Configured',
-  'autoresearch.recipe.confirmGoal': 'Confirm goal',
-  'autoresearch.recipe.noGoalSet': 'No goal set yet',
-  'autoresearch.recipe.defaultGoalOpener': 'I want to start an AutoResearch task. Please guide me through setting up goals, papers, baselines, and workspace scaffolding.',
-  'autoresearch.recipe.confirmResearchGoal': 'Confirm research goal',
-  'autoresearch.recipe.confirmResearchGoalFirst': 'Confirm research goal first',
-  'autoresearch.recipe.selectWorkspaceFirst': 'Select workspace first',
-  'autoresearch.recipe.fillMetricFirst': 'Fill primary metric first',
-  'autoresearch.recipe.metricSummary': 'Primary metric: {metric}, {direction}, current baseline {baseline}',
-  'autoresearch.recipe.workspaceSummary': 'Workspace root: {rootDir} · Scaffold directory: {scaffoldDir}',
-  'autoresearch.recipe.outputSummary': 'Final report contains: {items}',
-  'autoresearch.recipe.referenceGuidance.reproduce': 'Recommended: add paper PDF, README, or repository description.',
-  'autoresearch.recipe.referenceGuidance.baseline': 'Recommended: add baseline logs, metrics tables, or paper links.',
-  'autoresearch.recipe.referenceGuidance.ablation': 'Recommended: add model config, experiment logs, or ablation tables.',
-  'autoresearch.recipe.referenceGuidance.scratch': 'Optional: add relevant papers or existing code for inspiration.',
-  'autoresearch.manual.title': 'Manual Launch AutoResearch',
-  'autoresearch.manual.runtimeTarget': 'Runtime Target',
-  'autoresearch.manual.localRun': 'Local Run',
-  'autoresearch.manual.sshRun': 'SSH Remote Run',
-  'autoresearch.manual.workspace': 'AutoResearch Workspace',
-  'autoresearch.manual.targetProject': 'Target Project Directory',
-  'autoresearch.manual.metricsAndIterations': 'Metrics & Iterations',
-  'autoresearch.manual.envCheck': 'Environment Check',
-  'autoresearch.manual.launchConfirm': 'Launch Summary',
-  'autoresearch.manual.testEnv': 'Test Connection',
-  'autoresearch.manual.passed': 'Passed',
-  'autoresearch.manual.notTested': 'Not Tested',
-  'autoresearch.manual.failed': 'Failed',
-  'autoresearch.manual.action.fillRuntime': 'Fill Runtime Target first',
-  'autoresearch.manual.action.fillWorkspace': 'Fill Workspace first',
-  'autoresearch.manual.action.fillTargetProject': 'Fill Target Project first',
-  'autoresearch.manual.action.fillMetric': 'Fill Primary Metric first',
-  'autoresearch.manual.action.testEnv': 'Test Connection first',
-  'autoresearch.manual.start': 'Start AutoResearch',
-  'autoresearch.manual.action.openProviderConfig': 'Open Model Config',
-  'autoresearch.manual.workspaceHelper': 'AutoResearch will create run files, logs, and temporary experiment directories here.',
-  'autoresearch.manual.targetProjectHelper': 'AutoResearch will run verification and improvements on this project or experiment directory.',
-  'autoresearch.manual.advancedFields': 'Advanced Fields',
-  'autoresearch.manual.advancedFieldsHelper': 'Usually no need to modify. Used to override default paths, debug parameters, or maintain compatibility with older configurations.',
-  'autoresearch.manual.finalBlocker': 'All configurations filled, the final step is to test the runtime environment.',
-  'autoresearch.manual.summaryRuntimeTarget': 'Runtime Target',
-  'autoresearch.manual.summaryWorkspaceDir': 'Workspace Directory',
-  'autoresearch.manual.summaryTargetProject': 'Target Project',
-  'autoresearch.manual.summaryPrimaryMetric': 'Primary Metric',
-  'autoresearch.manual.summaryModelApi': 'Model API',
-  'autoresearch.manual.summaryEnvCheck': 'Environment Check',
-  'autoresearch.manual.modelConfigured': 'Configured (Ready)',
-  'autoresearch.manual.modelNotConfigured': 'Not Configured (Missing)',
-  'autoresearch.manual.envCheckPassed': 'Passed',
-  'autoresearch.manual.envCheckFailed': 'Failed',
-  'autoresearch.manual.envCheckNotTested': 'Not Tested',
-  'autoresearch.manual.launchReadyHint': 'Review summary and start when ready',
-  'autoresearch.manual.envCheckDesc': 'AutoResearch needs to verify that target paths are accessible and the runtime environment is compatible. Click below to test.',
-  'autoresearch.manual.primaryMetricLabel': 'Primary Metric Name',
-  'autoresearch.manual.directionLower': 'Lower is better',
-  'autoresearch.manual.directionHigher': 'Higher is better',
-  'autoresearch.manual.baselineOptional': 'Current Baseline (Optional)',
-  'autoresearch.manual.maxIterationsLabel': 'Max Iterations',
-  'autoresearch.manual.localEnvNote': 'Local execution supports macOS and Linux. On Windows, set Shell profile to WSL.',
-  'autoresearch.manual.hostLabel': 'Host',
-  'autoresearch.manual.userLabel': 'User',
-  'autoresearch.manual.portLabel': 'Port',
-  'autoresearch.manual.passwordLabel': 'Password',
-  'autoresearch.manual.keyPathLabel': 'Key Path',
-  'autoresearch.reflectionParseFailed': 'Reflection parse failed',
-  'autoresearch.reflectionReason': 'Reflection reason',
-  'autoresearch.failedToResolveSessionFilePath': 'Failed to resolve AutoResearch session file path: {message}',
-  'autoresearch.setupTitle': 'AutoResearch Setup',
-  'autoresearch.setupDescription': 'Run the loop locally on this machine or on a remote machine via SSH. On Windows, local runs require the WSL shell profile. Password auth requires sshpass.',
-  'autoresearch.modeLocal': 'Local',
-  'autoresearch.modeRemote': 'Remote SSH (Linux)',
-  'autoresearch.hostPlaceholder': 'e.g. 192.168.1.10 or server.example.com',
-  'autoresearch.userPlaceholder': 'e.g. ubuntu / root / your-user',
-  'autoresearch.portPlaceholder': '22',
-  'autoresearch.authAgent': 'SSH Agent / ~/.ssh/config',
-  'autoresearch.authPassword': 'Password',
-  'autoresearch.authKey': 'Key File',
-  'autoresearch.authHelper': 'Supports SSH Agent forwarding, passwords, or private key files. Passwords are never saved.',
-  'autoresearch.passwordPlaceholder': 'Password (kept in memory only)',
-  'autoresearch.sshKeyPathPlaceholder': 'SSH key path (e.g. ~/.ssh/id_rsa)',
-  'autoresearch.keyPathPlaceholder': 'e.g. ~/.ssh/id_rsa',
-  'autoresearch.authOptionAgent': 'Auth: Agent (~/.ssh/config)',
-  'autoresearch.authOptionPassword': 'Auth: Password',
-  'autoresearch.authOptionKey': 'Auth: Private key',
-  'autoresearch.passwordHintBefore': 'Kept in memory only (not saved to disk). Requires ',
-  'autoresearch.sshpassHintCommand': 'brew install hudochenkov/sshpass/sshpass',
-  'autoresearch.localWorkDirPlaceholder': 'Local work dir (absolute path)',
-  'autoresearch.chooseDirectory': 'Choose...',
-  'autoresearch.remoteWorkDirPlaceholder': 'Remote work dir (default: ~/autoresearch)',
-  'autoresearch.experimentDirPlaceholder': 'Experiment project directory',
-  'autoresearch.testConnection': 'Test connection',
-  'autoresearch.connectionTesting': 'Testing connection...',
-  'autoresearch.connectionTestRequired': 'Run a successful connection test before starting AutoResearch.',
-  'autoresearch.connectionStatusNeedsTestTitle': 'Connection test still needed',
-  'autoresearch.connectionStatusTestingTitle': 'Checking the target environment',
-  'autoresearch.connectionStatusTestingBody': 'We are verifying the provider, workdir, and experiment path now.',
-  'autoresearch.connectionStatusSuccessTitle': 'Connection test passed',
-  'autoresearch.connectionStatusSuccessBody': 'The current setup is ready to launch AutoResearch.',
-  'autoresearch.connectionStatusErrorTitle': 'Connection test failed',
-  'autoresearch.connectionStatusErrorBody': 'Fix the reported issue, then run the connection test again before starting.',
-  'autoresearch.connectionStatusRawOutput': 'Show raw output',
-  'autoresearch.connection.detailsTitle': 'Environment check details',
-  'autoresearch.connection.osLabel': 'OS',
-  'autoresearch.connection.gitLabel': 'Git repo',
-  'autoresearch.connection.pwdLabel': 'pwd',
-  'autoresearch.connection.gitOk': 'Yes',
-  'autoresearch.connection.gitMissingWarning': 'Not a repo yet',
-  'autoresearch.connection.gitNotInstalled': 'Git not installed',
-  'autoresearch.connection.gitUnknown': 'Unknown',
-  'autoresearch.connection.gitWillInit': 'Start will initialize Git in the target project. You do not need a repo for this check to pass.',
-  'autoresearch.connection.experimentMissingWarning': 'Target project directory was not found. Create it or pick an existing folder before Start.',
-  'autoresearch.metricNamePlaceholder': 'Metric name (e.g. val_bpb)',
-  'autoresearch.lowerIsBetter': 'Lower is better',
-  'autoresearch.higherIsBetter': 'Higher is better',
-  'autoresearch.maxIterationsPlaceholder': 'Max iterations (default: 50)',
-  'autoresearch.maxIterationsShortPlaceholder': 'max',
-  'autoresearch.prefillDefaults': 'Prefilled from AutoResearch defaults.',
-  'autoresearch.prefillLastUsed': 'Prefilled from your last run.',
-  'autoresearch.resetToDefaults': 'Reset to defaults',
-  'autoresearch.start': 'Start AutoResearch',
-  'autoresearch.starting': 'Starting AutoResearch...',
-  'autoresearch.validationHostRequired': 'SSH host is required.',
-  'autoresearch.validationUserRequired': 'SSH user is required.',
-  'autoresearch.validationPasswordRequired': 'SSH password is required for password auth.',
-  'autoresearch.validationKeyPathRequired': 'SSH key path is required for key auth.',
-  'autoresearch.validationWorkdirRequired': 'Workdir is required.',
-  'autoresearch.validationWorkdirAbsolute': 'AutoResearch workspace must be an absolute or home (~) path.',
-  'autoresearch.validationExperimentDirRequired': 'Experiment directory is required.',
-  'autoresearch.validationExperimentDirAbsolute': 'Target project must be an absolute or home (~) path.',
-  'autoresearch.validationMetricRequired': 'Metric name is required.',
-  'autoresearch.validationBaselineNumber': 'Baseline must be a number.',
-  'autoresearch.card.runTarget': 'Where should AutoResearch run?',
-  'autoresearch.card.experimentGoal': 'What experiment should it optimize?',
-  'autoresearch.card.readiness': 'Readiness',
-  'autoresearch.card.setupChecklist': 'Setup checklist',
-  'autoresearch.readiness.filled': 'Filled',
-  'autoresearch.readiness.check': 'Check',
-  'autoresearch.readiness.missing': 'Missing',
-  'autoresearch.readiness.helper': 'Paths and provider settings will be verified when you start the run.',
-  'autoresearch.check.connectionTest': 'Connection test',
-  'autoresearch.field.host': 'Host',
-  'autoresearch.field.userAuth': 'User & Auth',
-  'autoresearch.field.password': 'Password',
-  'autoresearch.field.keyPath': 'Key Path',
-  'autoresearch.field.localWorkDir': 'Local Work Directory',
-  'autoresearch.field.remoteWorkDir': 'Remote Work Directory',
-  'autoresearch.field.experimentDir': 'Experiment Directory',
-  'autoresearch.field.metricName': 'Metric Name',
-  'autoresearch.field.maxIterations': 'Max Iterations',
-  'autoresearch.field.baselineOptional': 'Baseline (optional)',
-  'autoresearch.check.provider': 'Provider / API',
-  'autoresearch.check.workdir': 'Work directory',
-  'autoresearch.check.experimentDir': 'Experiment directory',
-  'autoresearch.check.metric': 'Metric',
-  'autoresearch.check.sshConnection': 'SSH connection',
-  'autoresearch.action.openSettings': 'Open Settings',
-  'autoresearch.mode.local': 'Local',
-  'autoresearch.mode.ssh': 'SSH',
-  'autoresearch.headerSubtitle': 'Prepare an autonomous experiment run.',
-  'autoresearch.loadingBootstrap': 'Loading AutoResearch bootstrap...',
-  'autoresearch.workdirHelper': 'PiPi Output Folder for AutoResearch — stores run artifacts, logs, and metrics. Independent from the experiment repo.',
-  'autoresearch.experimentDirHelper': 'Project Folder / target repo — must contain run_experiment.py and AUTORESEARCH.md.',
-  'autoresearch.metricHelper': 'This must match the metric written by metrics.json.',
-  'autoresearch.baselinePlaceholder': 'e.g. 0.963284',
-  'autoresearch.baselineHelper': 'Optional. Used only as the initial best score.',
-  'autoresearch.summaryTitle': 'Review before start',
-  'autoresearch.summaryTarget': 'Target',
-  'autoresearch.summaryWorkdir': 'Workdir',
-  'autoresearch.summaryExperimentDir': 'Experiment dir',
-  'autoresearch.summaryMetric': 'Metric',
-  'autoresearch.summaryIterations': 'Iterations',
-  'autoresearch.summaryDirectionMinimize': 'minimize',
-  'autoresearch.summaryDirectionMaximize': 'maximize',
-  'autoresearch.activeRun': 'Active run',
-  'autoresearch.viewActiveRun': 'View active run',
-  'autoresearch.browseHistory': 'Browse history',
-  'autoresearch.runHistoryTitle': 'Run History',
-  'autoresearch.runHistoryHelper': 'Pick up the active run quickly, or jump back into an older experiment with a clearer summary.',
-  'autoresearch.newRun': 'New Run',
-  'autoresearch.badgeActive': 'Active',
-  'autoresearch.deleteConfirm': 'Are you sure you want to delete this run? This action cannot be undone.',
-  'autoresearch.batchDelete': 'Delete Selected',
-  'autoresearch.batchDeleteConfirm': 'Are you sure you want to delete {count} selected run(s)? This action cannot be undone.',
-  'autoresearch.selectedCount': '{count} selected',
-  'autoresearch.exitSelect': 'Exit Selection',
-  'autoresearch.labelIteration': 'Iteration',
-  'autoresearch.labelPhase': 'Phase',
-  'autoresearch.labelUpdated': 'Updated',
-  'autoresearch.labelBest': 'Best',
-  'autoresearch.labelExperiment': 'Experiment',
-  'autoresearch.preparing': 'Preparing AutoResearch…',
-  'autoresearch.preparingStepValidating': 'Validating config',
-  'autoresearch.preparingStepChecking': 'Checking target',
-  'autoresearch.preparingStepPreparing': 'Preparing run',
-  'autoresearch.loopStateIdle': 'Idle',
-  'autoresearch.loopStateRunning': 'Running',
-  'autoresearch.loopStatePaused': 'Paused',
-  'autoresearch.loopStateStopped': 'Stopped',
-  'autoresearch.loopStateError': 'Error',
-  'autoresearch.best': 'Best',
-  'autoresearch.consecutiveFailures': '{count} consecutive failure(s)',
-  'autoresearch.setupAndStart': 'Setup & Start',
-  'autoresearch.pause': 'Pause',
-  'autoresearch.stop': 'Stop',
-  'autoresearch.resume': 'Resume',
-  'autoresearch.acknowledge': 'Acknowledge',
-  'autoresearch.runProgress': 'Run Progress',
-  'autoresearch.iterationProgress': 'Iteration {current} / {total}',
-  'autoresearch.phase.preflight': 'Preflight',
-  'autoresearch.phase.init': 'Initializing',
-  'autoresearch.phase.read_context': 'Reading Context',
-  'autoresearch.phase.plan_hypothesis': 'Planning Hypothesis',
-  'autoresearch.phase.edit_code': 'Editing Code',
-  'autoresearch.phase.run_experiment': 'Running Experiment',
-  'autoresearch.phase.parse_metrics': 'Parsing Metrics',
-  'autoresearch.phase.reflect': 'Reflecting',
-  'autoresearch.phase.decide_next': 'Deciding Next Step',
-  'autoresearch.phase.done': 'Completed',
-  'autoresearch.phase.failed': 'Failed',
-  'autoresearch.newSession': 'New Session',
-  'autoresearch.emptyIdle': 'Configure and start an experiment session.',
-  'autoresearch.emptyWaiting': 'Waiting for first experiment...',
-  'autoresearch.terminalTitle': 'Experiment Terminal',
-  'autoresearch.hideTerminal': 'Hide terminal',
-  'autoresearch.showTerminal': 'Show terminal',
-  'autoresearch.detail.autoResearch': 'Auto Research',
-  'autoresearch.detail.demo': 'Demo',
-  'autoresearch.detail.fullReport': 'Full report',
-  'autoresearch.detail.open': 'Open',
-  'autoresearch.detail.backToRuns': 'Back to Runs',
-  'autoresearch.detail.backToDashboard': 'Back to Dashboard',
-  'autoresearch.detail.close': 'Close',
-  'autoresearch.detail.demoNotice': 'Demo preview is shown because no AutoResearch run with iterations is selected yet.',
-  'autoresearch.detail.metricHistory': 'Metric History',
-  'autoresearch.detail.iterationsTitle': 'Iterations',
-  'autoresearch.detail.iterationsSubtitle': 'Compact benchmark deltas for each candidate run.',
-  'autoresearch.detail.noIterations': 'No iterations recorded yet.',
-  'autoresearch.detail.noParsedMetricPoints': 'No parsed metric points yet.',
-  'autoresearch.detail.baseline': 'Baseline',
-  'autoresearch.detail.best': 'Best',
-  'autoresearch.detail.iterationAxis': 'iteration',
-  'autoresearch.detail.keepBreakthrough': 'keep / breakthrough',
-  'autoresearch.detail.discard': 'discard',
-  'autoresearch.detail.failedNoMetric': 'failed/no metric',
-  'autoresearch.liveOutput.copy': 'Copy',
-  'autoresearch.liveOutput.copied': 'Copied',
-  'autoresearch.debug.copyRawEvents': 'Copy events',
-  'autoresearch.debug.copyRawConversation': 'Copy conversation',
-  'autoresearch.liveOutput.download': 'Download .log',
-  'autoresearch.liveOutput.clear': 'Clear',
-  'autoresearch.liveOutput.cleared': 'Cleared (file kept)',
-  'autoresearch.recentEvents.copyAll': 'Copy All',
-  'autoresearch.recentEvents.copyOne': 'Copy event',
-  'autoresearch.model.unknownProvider': 'Unknown provider',
-  'autoresearch.model.unknownModel': 'Unknown model',
-  'autoresearch.model.unknownCompact': 'Unknown provider · Unknown model',
-  'autoresearch.preflight.notGitRepoTitle': 'Experiment directory is not a Git repository.',
-  'autoresearch.preflight.notGitRepoDescription': 'AutoResearch needs Git to create snapshots, inspect diffs, and track changes.',
-  'autoresearch.preflight.requiredFiles': 'Required files:',
   'screenshot.unavailable': 'Screenshot unavailable.',
   'screenshot.invalid': 'Screenshot data is invalid.',
 
@@ -473,9 +59,17 @@ const enUS: TranslationKeys = {
   'nav.chat': 'Chat',
   'nav.workflow': 'Workflow',
   'nav.browser': 'Browser',
-  'nav.skill': 'Skill',
-  'nav.autoresearch': 'AutoResearch',
   'nav.diagnostics': 'Diagnostics',
+  'cliProvider.title': 'Provider (from the pipishrimp CLI)',
+  'cliProvider.notRead': 'Could not read the pipishrimp config.',
+  'cliProvider.hint': 'The app uses the same provider, model and key as the CLI. Change it with `pipishrimp login` or /provider in the chat.',
+  'cliProvider.refresh': 'Reload',
+  'cliProvider.advanced': 'App-only provider list (used only when the CLI has none)',
+  'extras.title': 'Optional features',
+  'extras.hint': 'Off by default. Turn on only what you use.',
+  'extras.resume': 'Resume generator',
+  'extras.resumeHint': 'Template picker and PDF output for resumes.',
+  'extras.openDiagnostics': 'Open diagnostics',
   'nav.settings': 'Settings',
   'nav.newChat': 'New Chat',
   'nav.sessions': 'Sessions',
@@ -552,7 +146,7 @@ const enUS: TranslationKeys = {
   'diagnostics.notAvailable': 'Not available',
   'diagnostics.path': 'Data Path',
   'diagnostics.title': 'Diagnostics',
-  'diagnostics.description': 'Inspect runtime signals and review task activity across chat, workflow, swarm, telegram, and browser sources.',
+  'diagnostics.description': 'Inspect runtime signals and review task activity across chat, workflow, telegram, and browser sources.',
   'diagnostics.sectionLabel': 'Runtime Diagnostics',
   'diagnostics.tasksPanelTitle': 'Diagnostics Tasks Panel',
   'diagnostics.tasksPanelDescription': 'Track task state transitions across the five runtime task sources and cancel tasks that expose a cancellation action.',
@@ -570,7 +164,6 @@ const enUS: TranslationKeys = {
   'diagnostics.table.actions': 'Actions',
   'diagnostics.taskKind.chat': 'Chat',
   'diagnostics.taskKind.workflow': 'Workflow',
-  'diagnostics.taskKind.swarm': 'Swarm',
   'diagnostics.taskKind.telegram': 'Telegram',
   'diagnostics.taskKind.browser': 'Browser',
   'diagnostics.taskState.created': 'Created',
@@ -661,7 +254,7 @@ const enUS: TranslationKeys = {
   'runtime.planSaved': 'Plan saved to Docs: {filename}',
   'runtime.planNoOutputFolder': 'Plan generated, but there was no output folder to save it to Docs.',
   'runtime.planSaveFailed': 'Plan generated, but saving it to Docs failed.',
-  'chat.pipiOutputFolderTooltip': 'App-owned output root. Stores generated docs, memory, chat outputs, and AutoResearch artifacts.',
+  'chat.pipiOutputFolderTooltip': 'App-owned output root. Stores generated docs, memory, and chat outputs.',
   'chat.setPipiOutputFolder': 'Set output folder',
   'chat.noPipiOutputFolderHint': 'No output folder set — using the app-managed default location.',
   'chat.selectPipiOutputFolderDialog': 'Select PiPi Output Folder',
@@ -675,7 +268,6 @@ const enUS: TranslationKeys = {
   'chat.imageAttachment': 'Image attachment',
   'chat.imagesAdded': 'Images added',
   'chat.imagesAddFailed': 'Failed to add images',
-  'chat.terminal': 'Terminal',
   'chat.showTerminal': 'Show Terminal',
   'chat.hideTerminal': 'Hide Terminal',
   'chat.enterHint': 'Press Enter to send',
@@ -748,15 +340,6 @@ const enUS: TranslationKeys = {
   'session.deleteSession': 'Delete Session',
   'session.renameSession': 'Rename Session',
 
-  // Swarm Memory
-  'swarm.memory.teamMemory': 'Team Memory',
-  'swarm.memory.agentMemory': 'Agent Memory',
-  'swarm.memory.initSuccess': 'Memory initialized',
-  'swarm.memory.initFailed': 'Failed to initialize memory',
-  'swarm.memory.extractionComplete': 'Memory extraction complete',
-  'swarm.memory.extractionFailed': 'Memory extraction failed',
-  'swarm.memory.noMemories': 'No memories saved yet',
-
   // Workflow
   'workflow.title': 'Workflow',
   'workflow.newWorkflow': 'New Workflow',
@@ -794,11 +377,9 @@ const enUS: TranslationKeys = {
   'executionMode.advancedSection': 'Advanced',
   'executionMode.ask.label': 'Ask',
   'executionMode.ask.description': 'Chat only. No tool calls. Switch to Plan to inspect files, or Danger to execute.',
-  'executionMode.ask.defaultBadge': 'Default',
-  'executionMode.affordance.ask': 'Default · tools blocked — switch to Danger for shell/tools',
+  'executionMode.affordance.ask': 'Chat only · no tools',
   'executionMode.affordance.plan': 'Read-only tools · Danger needed for shell/writes',
-  'executionMode.affordance.danger': 'Tools/shell active · risky ops still confirm',
-  'executionMode.affordance.switchToDanger': 'Switch to Danger',
+  'executionMode.affordance.danger': 'Tools/shell active · deletions confirm every time',
   'executionMode.upgrade.title': 'This request needs tools',
   'executionMode.upgrade.body.browser': 'Ask mode cannot use the browser or run tools. Switch to Plan for read-only investigation, or Danger to execute.',
   'executionMode.upgrade.body.workspace': 'Ask mode cannot read project files or run tools. Switch to Plan to inspect the workspace, or Danger to make changes.',
@@ -809,7 +390,7 @@ const enUS: TranslationKeys = {
   'executionMode.upgrade.cancel': 'Cancel',
   'executionMode.upgrade.switchedToAgent': 'Switched to Plan mode. Continuing…',
   'executionMode.upgrade.switchedToBypass': 'Switched to Danger mode. Continuing…',
-  'executionMode.upgrade.hint': 'Plan can inspect read-only. Danger can execute with the full tool surface. Risky actions still need approval, and destructive actions are double-checked.',
+  'executionMode.upgrade.hint': 'Plan can inspect read-only. Danger can use every tool without asking per call; deleting operations (rm, force push...) are confirmed every time.',
   'executionMode.upgrade.switchedToPlan': 'Switched to Plan mode. Continuing…',
   'executionMode.upgrade.switchedToDanger': 'Switched to Danger mode. Continuing…',
   'executionMode.plan.label': 'Plan',
@@ -821,14 +402,14 @@ const enUS: TranslationKeys = {
   'executionMode.bypass.label': 'Danger',
   'executionMode.bypass.description': 'Full tool access with risky-action approvals and destructive-operation double-checks.',
   'executionMode.bypass.warningTitle': 'Enable Danger?',
-  'executionMode.bypass.warningBody': 'Danger enables shell and the full tool surface for this session. New sessions still default to Ask (no tools). Risky operations still need approval — this is not legacy Bypass auto-approve — and destructive actions must be double-checked before execution.',
+  'executionMode.bypass.warningBody': 'Danger enables shell and the full tool surface for this session, with no per-call prompts. Deleting operations (rm, force push, git clean...) are confirmed every single time.',
   'executionMode.bypass.warningConfirm': 'Enable Danger',
   'executionMode.bypass.warningCancel': 'Cancel',
   'executionMode.danger.label': 'Danger',
-  'executionMode.danger.description': 'Full tool access with risky-action approvals and destructive-operation double-checks.',
+  'executionMode.danger.description': 'Full tool access with no per-call prompts (browser connectors included). Deleting operations are confirmed every time.',
   'executionMode.danger.badge': 'Danger',
   'executionMode.danger.warningTitle': 'Enable Danger?',
-  'executionMode.danger.warningBody': 'Danger enables shell and the full tool surface for this session. New sessions still default to Ask (no tools). Risky operations still need approval — this is not legacy Bypass auto-approve — and destructive actions must be double-checked before execution.',
+  'executionMode.danger.warningBody': 'Danger enables shell and the full tool surface for this session, with no per-call prompts. Deleting operations (rm, force push, git clean...) are confirmed every single time.',
   'executionMode.danger.warningConfirm': 'Enable Danger',
   'executionMode.danger.warningCancel': 'Cancel',
   'goal.label': 'Goal',
@@ -843,7 +424,7 @@ const enUS: TranslationKeys = {
   'goal.clearSuccess': 'Session goal cleared',
   'goal.active': 'Current Goal',
   'goal.panelTitle': 'Session Goal',
-  'goal.panelDescription': 'Set a durable objective for this chat and trace progress each turn (Codex /goal-inspired).',
+  'goal.panelDescription': 'A lasting goal for this chat; progress is logged every turn.',
   'goal.status.active': 'Active',
   'goal.status.paused': 'Paused',
   'goal.status.completed': 'Completed',
@@ -940,6 +521,9 @@ const enUS: TranslationKeys = {
   'workflow.retryMaxAttempts': 'Max attempts',
   'workflow.retryBackoffMs': 'Backoff (ms)',
   'workflow.retryFallbackConfigs': 'Fallback configs',
+  'workflow.retryFallbackHint': 'Transport failures retry in order; acceptance failures also retry once on a checked stronger-model config.',
+  'workflow.agentAcceptanceCommands': 'Node acceptance commands (one per line, overrides instance)',
+  'workflow.agentAcceptanceHint': 'Empty means use instance-level commands; node-level wins.',
   'workflow.routeMatch.includes': 'Contains match',
   'workflow.routeMatch.regex': 'Regex match',
   'workflow.role.writer': 'Writer',
@@ -969,6 +553,8 @@ const enUS: TranslationKeys = {
   'workflow.goalPanel.goalEvaluator': 'Goal Evaluator Agent',
   'workflow.goalPanel.builtinEvaluator': 'Use built-in rules / built-in prompt',
   'workflow.goalPanel.maxIterations': 'Max Goal Iterations',
+  'workflow.goalPanel.acceptanceCommands': 'Acceptance commands (one per line)',
+  'workflow.goalPanel.acceptanceCommandsPlaceholder': 'e.g. pnpm exec tsc --noEmit\nOne per line; empty means text + delivery block only.',
   'workflow.goalPanel.projectGoalRequired': 'Set a project goal before running the workflow',
   'workflow.goalPanel.expandConfig': 'Expand Config',
   'workflow.goalPanel.collapseConfig': 'Collapse Config',
@@ -1008,6 +594,7 @@ const enUS: TranslationKeys = {
   'workflow.goalPreflight.topologyNote': 'This will only apply the Goal and Success Criteria — it will not change the workflow topology.',
   'workflow.goalPreflight.createSuggestedAgents': 'Create suggested A→B→C preset',
   'workflow.goalPreflight.asciiPreview': 'ASCII Preview',
+  'workflow.goalPreflight.acceptanceEmpty': 'No machine-checkable commands proposed; text + delivery block only.',
   'workflow.goalPreflight.asciiAriaLabel': 'ASCII preview',
   'workflow.goalPreflight.asciiEmpty': 'No ASCII preview',
   'workflow.goalPreflight.risks': 'Risks',
@@ -1282,246 +869,15 @@ const enUS: TranslationKeys = {
   'browserBridge.browseTaskDescription': 'Browse web content',
 
   // Skill Page
-  'skill.title': 'Skills',
-  'skill.marketplace': 'Marketplace',
-  'skill.mySkills': 'My Skills',
-  'skill.noSkills': 'No skills yet',
-  'skill.install': 'Install',
-  'skill.uninstall': 'Uninstall',
-  'skill.backToChat': 'Back to chat',
-  'skill.addCustomSkill': 'Add custom Skill',
-  'skill.searchPlaceholder': 'Search Skills...',
-  'skill.edit': 'Edit',
-  'skill.delete': 'Delete',
-  'skill.notFound': 'Not found',
-  'skill.tryOtherSearchTerms': 'Try other search terms',
-  'skill.editSkill': 'Edit Skill',
-  'skill.addCustomSkillModal': 'Add custom Skill',
-  'skill.name': 'Name',
-  'skill.namePlaceholder': 'e.g. PDF Analyzer',
-  'skill.description': 'Description',
-  'skill.descriptionPlaceholder': 'e.g. Read PDF, extract text, tables, metadata',
-  'skill.iconPreview': 'Icon preview',
-  'skill.iconPreviewHint': 'Hover over skill card to see edit button',
-  'skill.cancel': 'Cancel',
-  'skill.saveChanges': 'Save changes',
-  'skill.addSkill': 'Add Skill',
 
   // Runtime skills page (src/pages/Skill.tsx)
-  'skill.runtime.subtitle': 'Only skills that successfully load a real SKILL.md are shown.',
-  'skill.runtime.badge': 'Runtime',
-  'skill.runtime.filterPlaceholder': 'Filter loaded skills…',
-  'skill.runtime.discovering': 'Discovering runtime skills…',
-  'skill.runtime.noMatch': 'No loaded skills match this filter.',
-  'skill.runtime.loadCustomLabel': 'Load installed/custom skill',
-  'skill.runtime.load': 'Load',
-  'skill.runtime.instructionsTitle': 'Real runtime instructions',
-  'skill.runtime.readOnlyPreview': 'Read-only preview',
-  'skill.runtime.runThisSkill': 'Run this skill',
-  'skill.runtime.runDescription': 'The task is appended to the real SKILL.md and sent into a Danger-mode chat. Risky actions still keep approvals; destructive actions are double-checked by the mode harness.',
-  'skill.runtime.taskPlaceholder': 'Describe the concrete task for this skill…',
-  'skill.runtime.startingRuntime': 'Starting runtime…',
-  'skill.runtime.runInDanger': 'Run in Danger',
-  'skill.runtime.noEditApiNote': 'No Skill delete/edit API is exposed from this page.',
-  'skill.runtime.noSkillSelectedTitle': 'No runtime skill selected',
-  'skill.runtime.noSkillSelectedDescription': 'Load an installed skill by name, or check that the packaged SKILL.md directories are available.',
-  'skill.runtime.nameValidationError': 'Skill name can only contain letters, numbers, dash, or underscore.',
-  'skill.runtime.notFoundError': 'Skill "{id}" was not found in the runtime skill directories.',
-  'skill.runtime.loadFailedError': 'Failed to load {id}',
-  'skill.runtime.defaultDescription': 'Runtime skill loaded from SKILL.md',
 
   // Skill Documentation Content
-  'skill.pdf.name': 'PDF Analyzer',
-  'skill.pdf.description': 'Read PDF, extract text, tables, metadata',
-  'skill.pdf.documentation': `# PDF Analyzer
 
-Intelligent PDF document analysis tool that can:
-- Extract text content
-- Recognize table structures
-- Get document metadata
-- Process multi-page documents
 
-## Quick Start
 
-After selecting a PDF file, the tool will automatically analyze the document structure and extract relevant information.
 
-## Features
 
-- Support for scanned PDFs (OCR)
-- Table recognition and extraction
-- Metadata reading
-- Batch processing`,
-
-  'skill.resume.name': 'Resume Generator',
-  'skill.resume.description': 'Professional Typst-based resume generation with one-click layout',
-  'skill.resume.documentation': `# Resume Generator
-
-Leverage the powerful Typst typesetting engine to transform your experience into a professional-grade PDF resume.
-
-## Features
-- **Automatic Layout**: Provide text, and the AI handles spacing, alignment, and formatting automatically.
-- **Typst Engine**: Native Rust-based rendering for extreme speed and high fidelity.
-- **Modern Design**: Built-in classic and professional resume templates.`,
-
-  'skill.docx.name': 'Word Document',
-  'skill.docx.description': 'Create and edit Word documents',
-  'skill.docx.documentation': `# Word Document Processor
-
-Create and edit Microsoft Word documents (.docx)
-
-## Features
-
-- Create new documents
-- Add paragraphs, headings, lists
-- Insert tables and images
-- Set page styles
-- Export to PDF
-
-## Usage Examples
-
-The tool supports:
-- Text formatting (bold, italic, underline)
-- Page setup (margins, paper size)
-- Page numbers and headers/footers
-- Table of contents generation`,
-
-  'skill.xlsx.name': 'Data Statistics',
-  'skill.xlsx.description': 'Process CSV/JSON/Excel, generate reports',
-  'skill.xlsx.documentation': `# Data Statistics Analysis Tool
-
-Process spreadsheet data, supports CSV, JSON and Excel formats.
-
-## Features
-
-- Import multiple data formats
-- Data cleaning and transformation
-- Statistical analysis and summary
-- Chart generation
-- Report output
-
-## Supported Operations
-
-- Pivot tables
-- Formula calculations
-- Conditional formatting
-- Data validation
-- Auto sort and filter`,
-
-  'skill.skillCreator.name': 'Skill Creator',
-  'skill.skillCreator.description': 'Create and optimize custom skills',
-  'skill.skillCreator.documentation': `# Skill Creator
-
-Develop and optimize custom skills
-
-## Create New Skill
-
-1. Click "Add Custom Skill" button
-2. Enter skill name and description
-3. Select icon
-4. Save skill
-
-## Edit Skill
-
-- Hover over skill card
-- Click edit button to modify information
-- Or click delete button to remove skill
-
-## Skill Best Practices
-
-- Clear and explicit naming
-- Detailed and accurate description
-- Simple and recognizable icons`,
-
-  'skill.autoresearch.name': 'AutoResearch',
-  'skill.autoresearch.description': 'Autonomous experiment loop with SSH remote training & metric-driven optimization',
-  'skill.autoresearch.documentation': `# AutoResearch
-
-Autonomous experiment loop for iterative ML training and hyperparameter optimization.
-
-## Capabilities
-
-- Run training commands on a remote VPS via SSH
-- Automatically iterate based on metric improvements
-- Log experiments and support failure rollback (git-based)
-- Real-time status and live output in the right panel
-
-## How to Use
-
-1. Click **Open in Chat** to enter the Chat view
-2. The AutoResearch panel opens and a Setup modal appears
-3. Configure SSH connection and experiment parameters, then start the loop
-
-## Architecture
-
-- The loop engine builds a system prompt each iteration
-- The agent uses ssh_exec / ssh_upload_file tools to run experiments
-- Results are parsed and logged; improved experiments are committed, failures are rolled back`,
-  'skill.autoresearch.openInChat': 'Open in Chat',
-  'skill.webResearch.name': 'Web Research',
-  'skill.webResearch.description': 'Research live websites with PageState navigation, extraction, and source-backed summaries.',
-  'skill.webResearch.documentation': `# Web Research
-
-Research a topic in a live browser using the PageState-aware browser toolchain.
-
-## Best For
-
-- Comparing information across public websites
-- Following search results to the primary source
-- Summarizing page content with the source URL preserved
-
-## Preferred Tool Loop
-
-- browser_navigate
-- browser_get_page
-- browser_click / browser_type / browser_press_key
-- browser_wait
-- browser_extract_content or browser_get_text
-
-## Demo Prompts
-
-- Research the current release notes for Tauri 2 and summarize the top 3 changes.
-- Find the official documentation page for Chromiumoxide screenshot capture and extract the key API details.
-- Open a product page, identify the price and delivery text, and report both with the source URL.
-
-## Validation Flow
-
-1. Open the target page or a search engine.
-2. Re-read browser_get_page after each meaningful DOM change.
-3. Extract only the page needed to answer the question.
-4. Return a concise answer plus the title and URL.
-`,
-  'skill.formFill.name': 'Form Fill',
-  'skill.formFill.description': 'Fill web forms with backend_node_id targeting, verification reads, and guarded submission.',
-  'skill.formFill.documentation': `# Form Fill
-
-Fill structured browser forms while re-checking PageState before risky actions.
-
-## Best For
-
-- Checkout and signup forms
-- Support or application forms
-- Multi-step flows that change after typing
-
-## Preferred Tool Loop
-
-- browser_get_page
-- browser_type
-- browser_click
-- browser_wait
-- browser_get_page again before submit
-
-## Demo Prompts
-
-- Open the checkout demo, fill the card field with a test number, and stop before submission.
-- Find the login form, type the provided email, and confirm which field is still empty.
-- Fill every required field you can confidently identify, then list exactly what changed.
-
-## Guardrails
-
-- Confirm the current page state before each risky click.
-- Stop before irreversible submission unless the user explicitly asks to continue.
-- Report uncertain or missing fields instead of guessing.
-`,
 
   // Typst Preview
   'typst.title': 'Document Preview',
@@ -1787,17 +1143,6 @@ Fill structured browser forms while re-checking PageState before risky actions.
   'mcp.dialog.authApiKey': 'API Key',
   'mcp.dialog.token': 'Token',
   'mcp.dialog.saveChanges': 'Save Changes',
-  'autoresearch.llmSettings.title': 'AutoResearch LLM Provider',
-  'autoresearch.llmSettings.description': 'Pick the default provider snapshot for AutoResearch runs, then override agent and reflection only when needed.',
-  'autoresearch.llmSettings.configureFirst': 'Configure a provider first.',
-  'autoresearch.llmSettings.defaultProvider': 'Default provider',
-  'autoresearch.llmSettings.useActiveConfig': 'Use active Settings config',
-  'autoresearch.llmSettings.agentOverride': 'Agent model override',
-  'autoresearch.llmSettings.useDefault': 'Use AutoResearch default',
-  'autoresearch.llmSettings.reflectionOverride': 'Reflection model override',
-  'autoresearch.llmSettings.selectedSnapshot': 'Selected default snapshot',
-  'autoresearch.llmSettings.supported': 'supported',
-  'autoresearch.llmSettings.unsupported': 'unsupported',
   'rail.nav': 'Nav',
   'rail.showSidebar': 'Show sidebar panel',
   'rail.hideSidebar': 'Hide sidebar panel',
@@ -1989,6 +1334,67 @@ Fill structured browser forms while re-checking PageState before risky actions.
   'browser.takeOver': 'Take over browser',
   'browser.copyDiagnostics': 'Copy diagnostics',
   'browser.failedAction': 'Failed action',
+  'orch.eyebrow': 'Orchestrator',
+  'orch.main': 'main',
+  'orch.mode.auto': 'auto',
+  'orch.mode.on': 'on',
+  'orch.mode.off': 'off',
+  'orch.mode.autoTip': 'auto: follow the CLI/core config',
+  'orch.mode.onTip': 'on: delegate work to worker agents',
+  'orch.mode.offTip': 'off: never delegate',
+  'orch.cost.orchestrator': 'orchestrator',
+  'orch.cost.workers': 'workers',
+  'orch.cost.saved': 'saved',
+  'orch.counter': '{running} running / {total} total',
+  'orch.collapse': 'Collapse orchestrator graph',
+  'orch.expand': 'Expand orchestrator graph',
+  'orch.empty': 'Workers appear here when the agent delegates work.',
+  'orch.ghostLabel': '{name} standby, model {model}',
+  'orch.inherit': 'inherit',
+  'orch.mainLabel': 'Main agent, model {model}. Change model',
+  'orch.subs': 'sub-agents',
+  'orch.subsModel': 'sub-agents: {model}',
+  'orch.picker.title': 'Model for {name}',
+  'orch.picker.close': 'Close model picker',
+  'orch.picker.filter': 'Filter models',
+  'orch.picker.typeId': 'Type a model id',
+  'orch.picker.loading': 'Loading models…',
+  'orch.picker.listFailed': 'Could not load the model list: {error}. You can still type an id.',
+  'orch.picker.save': 'Use this id',
+  'orch.picker.none': 'No matching models',
+  'orch.picker.use': 'Use "{model}"',
+  'orch.picker.saving': 'Saving…',
+  'orch.picker.saved': 'Saved',
+  'orch.picker.saveFailed': 'Not saved: {error}',
+  'orch.nodeLabel': '{role} worker, {status}: {task}',
+  'orch.role.explore': 'explore',
+  'orch.role.code': 'code',
+  'orch.role.review': 'review',
+  'orch.role.general': 'general',
+  'orch.status.running': 'running',
+  'orch.status.done': 'done',
+  'orch.status.failed': 'failed',
+  'orch.status.cancelled': 'cancelled',
+  'orch.status.timed_out': 'timed out',
+  'orch.drawer.back': 'Back to graph',
+  'orch.chip.running': 'Orchestrator · {n} running',
+  'orch.chip.idle': 'Orchestrator on · idle',
+  'orch.chip.open': 'Open the orchestrator in the side panel',
+  'orch.drawer.task': 'Task',
+  'orch.drawer.now': 'Now',
+  'orch.drawer.activity': 'Activity',
+  'orch.drawer.transcript': 'Transcript',
+  'orch.drawer.summary': 'Summary',
+  'orch.drawer.usage': 'Usage',
+  'orch.drawer.cancel': 'Cancel worker',
+  'orch.drawer.noNow': 'Nothing yet.',
+  'orch.drawer.noActivity': 'No activity yet.',
+  'orch.drawer.noTranscript': 'No output yet.',
+  'orch.drawer.noSummary': 'Not finished yet.',
+  'orch.drawer.noUsage': 'Usage appears when the worker finishes.',
+  'orch.usage.input': 'input',
+  'orch.usage.output': 'output',
+  'orch.usage.cached': 'cached',
 };
 
 export default enUS;

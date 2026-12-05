@@ -1,0 +1,222 @@
+//! Resolve the effective provider settings for a run:
+//! flags > env > saved config / keychain > catalog defaults.
+
+use super::config::Config;
+use super::providers::{self, ProviderInfo};
+use super::secrets::{account_for, SecretStore};
+
+#[derive(Debug, Default, Clone)]
+pub struct Overrides {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub base_url: Option<String>,
+}
+
+pub struct Resolved {
+    pub provider: &'static ProviderInfo,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+}
+
+// Deliberately no Debug: must never print the key.
+impl std::fmt::Debug for Resolved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Resolved({} {} {})",
+            self.provider.id, self.base_url, self.model
+        )
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ResolveError {
+    /// Nothing configured: point the user at `pipishrimp login`.
+    NotConfigured(String),
+    Invalid(String),
+}
+
+impl std::fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotConfigured(m) | Self::Invalid(m) => f.write_str(m),
+        }
+    }
+}
+
+pub fn resolve(
+    ov: &Overrides,
+    cfg: Option<&Config>,
+    env: &dyn Fn(&str) -> Option<String>,
+    store: &dyn SecretStore,
+) -> Result<Resolved, ResolveError> {
+    let hint = "run `pipishrimp login` to configure a provider";
+    let id = ov
+        .provider
+        .clone()
+        .or_else(|| cfg.and_then(|c| c.provider.clone()))
+        .ok_or_else(|| ResolveError::NotConfigured(format!("no provider configured; {hint}")))?;
+    let provider = providers::find(&id)
+        .ok_or_else(|| ResolveError::Invalid(format!("unknown provider '{id}'")))?;
+    // Saved model/base URL only apply to the saved provider.
+    let saved = cfg.filter(|c| c.provider.as_deref() == Some(provider.id));
+    let base_url = ov
+        .base_url
+        .clone()
+        .or_else(|| saved.and_then(|c| c.base_url.clone()))
+        .unwrap_or_else(|| provider.base_url.to_string());
+    if base_url.is_empty() {
+        return Err(ResolveError::Invalid(format!(
+            "provider '{}' needs --base-url (or run `pipishrimp login`)",
+            provider.id
+        )));
+    }
+    let model = ov
+        .model
+        .clone()
+        .or_else(|| saved.and_then(|c| c.model.clone()))
+        .or_else(|| provider.models.first().map(|m| m.to_string()))
+        .ok_or_else(|| ResolveError::Invalid("no model configured; pass --model".into()))?;
+    let env_key = env(provider.env_var).filter(|k| !k.is_empty());
+    let stored = if env_key.is_some() {
+        None
+    } else {
+        match store.get(&account_for(provider.id)) {
+            Ok(v) => v,
+            Err(e) if super::secrets::is_keychain_timeout(&e) => {
+                return Err(ResolveError::Invalid(
+                    e.to_string()
+                        .replace("<PROVIDER>_API_KEY", provider.env_var),
+                ));
+            }
+            Err(_) => None,
+        }
+    };
+    let api_key = env_key.or(stored).ok_or_else(|| {
+        ResolveError::NotConfigured(format!(
+            "no API key for '{}': set {} or {hint}",
+            provider.id, provider.env_var
+        ))
+    })?;
+    Ok(Resolved {
+        provider,
+        base_url,
+        model,
+        api_key,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::onboarding::secrets::MemorySecretStore;
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    #[test]
+    fn nothing_configured() {
+        let r = resolve(
+            &Overrides::default(),
+            None,
+            &no_env,
+            &MemorySecretStore::default(),
+        );
+        assert!(matches!(r, Err(ResolveError::NotConfigured(m)) if m.contains("pipishrimp login")));
+    }
+
+    #[test]
+    fn keychain_timeout_is_reported_not_swallowed() {
+        use crate::onboarding::secrets::{KeychainTimeout, SecretStore};
+        struct Hung;
+        impl SecretStore for Hung {
+            fn get(&self, _: &str) -> anyhow::Result<Option<String>> {
+                Err(KeychainTimeout.into())
+            }
+            fn set(&self, _: &str, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn delete(&self, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        let ov = Overrides {
+            provider: Some("anthropic".into()),
+            ..Default::default()
+        };
+        match resolve(&ov, None, &no_env, &Hung) {
+            Err(ResolveError::Invalid(m)) => {
+                assert!(
+                    m.contains("macOS is waiting for permission")
+                        && m.contains("ANTHROPIC_API_KEY"),
+                    "{m}"
+                )
+            }
+            _ => panic!("expected Invalid"),
+        }
+        // env var bypasses the store entirely
+        let env = |k: &str| (k == "ANTHROPIC_API_KEY").then(|| "sk".to_string());
+        assert!(resolve(&ov, None, &env, &Hung).is_ok());
+    }
+
+    #[test]
+    fn env_only_with_flag_provider() {
+        let ov = Overrides {
+            provider: Some("openai".into()),
+            ..Default::default()
+        };
+        let env = |k: &str| (k == "OPENAI_API_KEY").then(|| "sk-env".to_string());
+        let r = resolve(&ov, None, &env, &MemorySecretStore::default()).unwrap();
+        assert_eq!(r.api_key, "sk-env");
+        assert_eq!(r.model, super::providers::find("openai").unwrap().models[0]);
+        assert_eq!(r.base_url, "https://api.openai.com/v1");
+    }
+
+    #[test]
+    fn saved_config_and_keychain() {
+        let store = MemorySecretStore::default();
+        store.set(&account_for("deepseek"), "sk-saved").unwrap();
+        let cfg = Config {
+            provider: Some("deepseek".into()),
+            base_url: None,
+            model: Some("deepseek-reasoner".into()),
+            mouse: false,
+            orchestrator: None,
+            plugins: None,
+        };
+        let r = resolve(&Overrides::default(), Some(&cfg), &no_env, &store).unwrap();
+        assert_eq!(
+            (r.model.as_str(), r.api_key.as_str()),
+            ("deepseek-reasoner", "sk-saved")
+        );
+        // Overriding the provider ignores saved model.
+        let ov = Overrides {
+            provider: Some("openai".into()),
+            ..Default::default()
+        };
+        let env = |k: &str| (k == "OPENAI_API_KEY").then(|| "x".to_string());
+        assert_eq!(
+            resolve(&ov, Some(&cfg), &env, &store).unwrap().model,
+            super::providers::find("openai").unwrap().models[0]
+        );
+    }
+
+    #[test]
+    fn compat_requires_base_url() {
+        let ov = Overrides {
+            provider: Some("openai-compatible".into()),
+            ..Default::default()
+        };
+        let env = |_: &str| Some("k".to_string());
+        let r = resolve(&ov, None, &env, &MemorySecretStore::default());
+        assert!(matches!(r, Err(ResolveError::Invalid(_))));
+        let ov = Overrides {
+            base_url: Some("https://x.test/v1".into()),
+            model: Some("m".into()),
+            ..ov
+        };
+        assert!(resolve(&ov, None, &env, &MemorySecretStore::default()).is_ok());
+    }
+}

@@ -1,0 +1,49 @@
+//! pipishrimp agent core. See docs/design/cli-core-split.md.
+//!
+//! * [`traits`]: capability traits (`LlmClient`, `ToolExecutor`, `SessionStore`,
+//!   `PermissionGate`) the CLI wires to real infrastructure.
+//! * [`runtime`]: `SessionRuntime`, the turn loop with events + replay buffer.
+//! * [`completion`]: contract / evaluator / stall / acceptance / ledger.
+//! * [`server`]: NDJSON JSON-RPC protocol server over any async reader/writer.
+//! * [`mock`]: scripted implementations for tests and dry runs.
+
+pub mod capability;
+pub mod compaction;
+pub mod completion;
+pub mod config;
+pub mod destructive;
+pub mod mock;
+pub mod orchestrator;
+pub mod pathrewrite;
+pub mod permission;
+pub mod run;
+pub mod runtime;
+pub mod scope;
+pub mod server;
+pub mod traits;
+
+pub use capability::{
+    browser_specs, capability_for_tool, CapabilityError, ClientCapabilityToolExecutor, ClientLink,
+    ProviderError, ProviderHandle, ProviderOptions, ProviderRegistry,
+};
+pub use compaction::CompactionConfig;
+pub use config::{
+    redact_value, CatalogError, ConfigStore, InMemoryConfigStore, ModelCatalog,
+    ProviderConfigListener, ServeOptions,
+};
+pub use orchestrator::{
+    ModelPrice, Orchestrator, OrchestratorToolExecutor, PricingProvider, StaticPricing,
+};
+pub use permission::{InteractiveGate, PolicyGate};
+pub use run::run_start;
+pub use runtime::{
+    CompactOutcome, RuntimeConfig, RuntimeDeps, RuntimeError, SessionRuntime, TurnOptions,
+    WeakRuntime,
+};
+pub use scope::{
+    clamp_mode, valid_plugin_name, Access, ConnectionRole, PluginLimits, PluginScope, SessionOwners,
+};
+pub use server::{
+    serve, serve_plugin, serve_runtime_with_options, serve_with_options, serve_with_runtime,
+};
+pub use traits::*;

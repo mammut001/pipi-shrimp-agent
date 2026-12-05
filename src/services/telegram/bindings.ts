@@ -28,9 +28,9 @@ function buildBootstrapBinding(message: TelegramMessage): TelegramBinding {
     allowedModes: ['task'],
     defaultProjectId: currentSession?.projectId,
     defaultWorkDir: currentSession?.workDir,
-    defaultPermissionMode: currentSession?.permissionMode === 'plan-only'
-      ? 'plan-only'
-      : 'standard',
+    // Independent of the desktop's current session: new desktop chats default to Danger, which must
+    // not loosen what a remote chat is bound to.
+    defaultPermissionMode: 'plan-only',
     createdAt: now,
     updatedAt: now,
   };
