@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 
 import { t } from '@/i18n';
 import { isRunning, useOrchestratorStore, type OrchestratorMode, type OrchSession, type OrchWorker } from '@/store/orchestratorStore';
-import { USAGE_CHIP, formatUsd } from './orchestratorTheme';
+import { ModelPicker } from './ModelPicker';
+import { USAGE_CHIP, formatUsd, truncate } from './orchestratorTheme';
 
 const MODES: OrchestratorMode[] = ['auto', 'on', 'off'];
 
@@ -14,24 +15,20 @@ function Pill({ tone, children, title }: { tone: string; children: React.ReactNo
   );
 }
 
-function WorkerModelInput() {
-  const workerModel = useOrchestratorStore((s) => s.workerModel);
-  const setWorkerModel = useOrchestratorStore((s) => s.setWorkerModel);
-  const [draft, setDraft] = useState(workerModel);
-  useEffect(() => setDraft(workerModel), [workerModel]);
-  const commit = () => {
-    if (draft !== workerModel) setWorkerModel(draft);
-  };
+function SubsModelButton({ open, onToggle }: { open: boolean; onToggle: () => void }) {
+  const model = useOrchestratorStore((s) => s.orchestratorConfig?.defaultWorkerModel) || null;
   return (
-    <input
-      value={draft}
-      onChange={(e) => setDraft(e.target.value)}
-      onBlur={commit}
-      onKeyDown={(e) => e.key === 'Enter' && commit()}
-      placeholder={t('orch.workerModelPlaceholder')}
-      aria-label={t('orch.workerModelPlaceholder')}
-      className="h-5 min-w-[6rem] flex-1 rounded-md bg-white px-1.5 text-[11px] text-[#2f251a] ring-1 ring-[#e9e9e7] outline-none focus:ring-[#c9c4bb]"
-    />
+    <button
+      type="button"
+      onClick={onToggle}
+      aria-expanded={open}
+      aria-haspopup="listbox"
+      title={model ?? undefined}
+      data-testid="orch-subs-model"
+      className="h-5 min-w-0 max-w-[11rem] truncate rounded-md bg-white px-1.5 text-[11px] text-[#57534e] ring-1 ring-[#e9e9e7] hover:bg-[#f6f5f2]"
+    >
+      {t('orch.subsModel', { model: model ? truncate(model, 20) : t('orch.inherit') })}
+    </button>
   );
 }
 
@@ -48,6 +45,8 @@ export function OrchestratorBar({
 }) {
   const mode = useOrchestratorStore((s) => s.mode);
   const setMode = useOrchestratorStore((s) => s.setMode);
+  const config = useOrchestratorStore((s) => s.orchestratorConfig);
+  const [subsOpen, setSubsOpen] = useState(false);
   const cost = session?.cost ?? null;
   const running = workers.filter(isRunning).length;
   return (
@@ -76,7 +75,10 @@ export function OrchestratorBar({
           </button>
         ))}
       </div>
-      {mode === 'on' && <WorkerModelInput />}
+      {mode === 'on' && <SubsModelButton open={subsOpen} onToggle={() => setSubsOpen((o) => !o)} />}
+      {mode === 'on' && subsOpen && (
+        <ModelPicker slot={{ kind: 'subs' }} name={t('orch.subs')} current={config?.defaultWorkerModel ?? null} onClose={() => setSubsOpen(false)} />
+      )}
       {(cost || workers.length > 0) && (
       <div className="flex w-full flex-wrap items-center gap-1.5">
         {cost && (

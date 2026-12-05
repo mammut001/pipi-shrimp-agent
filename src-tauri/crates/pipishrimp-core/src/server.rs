@@ -892,6 +892,9 @@ async fn dispatch(
                         Err(_) => redact_value(&v),
                     }
                 }
+                // The orchestrator config holds no secrets (models, role and profile names, prompts), and
+                // its profile names are user-chosen: a name like "token-counter" must not be masked.
+                Some(v) if g.key == CONFIG_KEY_ORCHESTRATOR => v,
                 Some(v) => redact_value(&v),
             };
             to_json(ConfigGetResult { key: g.key, value })

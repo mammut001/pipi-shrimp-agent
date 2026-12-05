@@ -112,17 +112,14 @@ describe('OrchestratorPanel', () => {
     expect(screen.getByText(/saved \$0\.1000/)).toBeTruthy();
   });
 
-  it('mode control calls setMode; model input only when on; empty state', () => {
+  it('mode control calls setMode; sub-agent model button only when on; empty state', () => {
     render(<OrchestratorPanel chatSessionId="chat" />);
-    expect(screen.queryByPlaceholderText('worker model')).toBeNull();
+    expect(screen.queryByTestId('orch-subs-model')).toBeNull();
     fireEvent.click(screen.getByText('on'));
     expect(useOrchestratorStore.getState().mode).toBe('on');
     expect(screen.getByTestId('orch-ghost-explore')).toBeTruthy();
     expect(screen.queryByTestId('orch-empty')).toBeNull();
-    const input = screen.getByPlaceholderText('worker model');
-    fireEvent.change(input, { target: { value: 'gpt-x' } });
-    fireEvent.keyDown(input, { key: 'Enter' });
-    expect(useOrchestratorStore.getState().workerModel).toBe('gpt-x');
+    expect(screen.getByTestId('orch-subs-model').textContent).toContain('inherit');
   });
 
   it('collapse hides the graph but keeps the bar', () => {

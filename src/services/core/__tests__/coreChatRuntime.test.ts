@@ -1,11 +1,13 @@
 import { CoreClient } from '../CoreClient';
 import {
   extractLastUserText,
+  mapCoreError,
   getCoreSessionId,
   resetCoreChatState,
   runCoreChatTurn,
   type CoreChatDeps,
 } from '../coreChatRuntime';
+import { CoreRpcError } from '../Transport';
 import { adaptCoreEvent } from '../coreEventAdapter';
 import type { EngineEvent } from '../../../core/types';
 import { useOrchestratorStore } from '../../../store/orchestratorStore';
@@ -221,5 +223,15 @@ describe('runCoreChatTurn orchestrator wiring', () => {
     expect(t.callsOf('turn.send')[1].params.orchestrator).toEqual({ enabled: true });
     await tick();
     expect(t.callsOf('agent.list')[0].params).toEqual({ sessionId: 'core-s1' });
+  });
+});
+
+describe('mapCoreError', () => {
+  it('turns provider and version errors into what to do', () => {
+    expect(mapCoreError(new CoreRpcError({ code: -32007, message: 'no provider' }))).toContain('pipishrimp login');
+    const m = mapCoreError(new CoreRpcError({ code: -32602, message: 'this core speaks protocol 1..1, the client needs 2..3: update the pipishrimp CLI / unset PIPISHRIMP_BIN' }));
+    expect(m).toContain('1..1');
+    expect(m).toContain('unset PIPISHRIMP_BIN');
+    expect(mapCoreError(new Error('x'))).toBe('x');
   });
 });

@@ -133,4 +133,14 @@ describe('CoreClient', () => {
     const events = await collect(stream);
     expect(events.map((e) => e.seq)).toEqual([1, 2, 3]);
   });
+  it('initialize sends the version range and keeps the result; listModels wraps models.list', async () => {
+    const { t, client } = setup();
+    t.handlers.initialize = () => ({ protocolVersion: 1, minProtocolVersion: 1, maxProtocolVersion: 1, schemaVersion: 8, coreVersion: '0.1.0', tools: [] });
+    t.handlers['models.list'] = (p) => ({ models: ['a', 'b'], provider: p?.providerId ?? 'anthropic' });
+    expect(await client.listModels()).toEqual({ models: ['a', 'b'], provider: 'anthropic' });
+    expect(await client.listModels('openai')).toEqual({ models: ['a', 'b'], provider: 'openai' });
+    expect(t.callsOf('initialize')[0].params).toMatchObject({ protocolVersion: 1, minProtocolVersion: 1 });
+    expect(t.callsOf('models.list').map((c) => c.params)).toEqual([undefined, { providerId: 'openai' }]);
+    expect(client.coreInfo).toMatchObject({ coreVersion: '0.1.0', schemaVersion: 8 });
+  });
 });

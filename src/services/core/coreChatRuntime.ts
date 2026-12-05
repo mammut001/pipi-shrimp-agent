@@ -144,6 +144,12 @@ export function mapCoreError(err: unknown): string {
     if (err.code === ERROR_CODES.SESSION_BUSY) {
       return 'A turn is already running for this session.';
     }
+    if (err.code === ERROR_CODES.PROVIDER_NOT_CONFIGURED) {
+      return 'No model provider is configured. Run "pipishrimp login" in a terminal (or set the provider in Settings), then try again.';
+    }
+    if (/speaks protocol/i.test(err.message)) {
+      return `The app and the pipishrimp CLI speak different protocol versions (${err.message}). Update the pipishrimp CLI, or unset PIPISHRIMP_BIN if it points at an old build.`;
+    }
     if (err.code === ERROR_CODES.INVALID_PARAMS) {
       return `Core rejected the request: ${err.message}`;
     }

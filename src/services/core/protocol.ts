@@ -5,6 +5,8 @@
  */
 
 export const PROTOCOL_VERSION = 1;
+/** The lowest protocol version this client still speaks. */
+export const MIN_PROTOCOL_VERSION = 1;
 
 export type ClientKind = 'tui' | 'headless' | 'desktop';
 export type PermissionMode = 'ask' | 'deny' | 'allow-read-only' | 'allow-all';
@@ -24,6 +26,8 @@ export const ERROR_CODES = {
   PERMISSION_DENIED: -32002,
   /** Client -> core error for capability.invoke: capability/tool unavailable. */
   CAPABILITY_UNAVAILABLE: -32003,
+  /** models.list: no provider / key configured. */
+  PROVIDER_NOT_CONFIGURED: -32007,
 } as const;
 
 export interface RpcErrorBody {

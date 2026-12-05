@@ -1,8 +1,11 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import { t } from '@/i18n';
-import { buildSlots, mergeSlots, orderedWorkers, showsGhosts, useOrchestratorStore, type OrchSession, type OrchWorker } from '@/store/orchestratorStore';
+import type { OrchestratorConfig } from '@/services/core/protocol';
+import { buildSlots, mergeSlots, orderedWorkers, showsGhosts, useOrchestratorStore, type OrchSession, type OrchWorker, type Slot } from '@/store/orchestratorStore';
 import { GhostNode } from './GhostNode';
+import { ModelPicker } from './ModelPicker';
+import type { SlotTarget } from './orchestratorConfigApi';
 import { centerScrollTop, computeLayout, GHOST_X, GRAPH_CAP, GRAPH_W as W, MAIN_X, WORKER_X } from './graphLayout';
 import { formatElapsed, roleTheme, statusTheme, truncate } from './orchestratorTheme';
 import { useElapsed } from './useElapsed';
@@ -12,6 +15,15 @@ function edgePath(y: number, mainY: number, toX: number, gap: number): string {
   const x1 = toX - gap;
   const mid = (x0 + x1) / 2;
   return `M${x0},${mainY} C${mid},${mainY} ${mid},${y} ${x1},${y}`;
+}
+
+function slotTarget(slot: Slot): SlotTarget {
+  return slot.profile ? { kind: 'profile', name: slot.profile } : { kind: 'role', role: slot.role };
+}
+
+/** The model set on this very slot (not the inherited one), so the picker marks what is actually stored. */
+function ownModel(config: OrchestratorConfig | null, slot: Slot): string | null {
+  return (slot.profile ? config?.workerProfiles?.[slot.profile]?.model : config?.workerModels?.[slot.role]) || null;
 }
 
 function WorkerNode({
@@ -87,6 +99,7 @@ export function OrchestratorGraph({ session }: { session: OrchSession | null }) 
   );
   const { ys, height, mainY } = useMemo(() => computeLayout(nodes.map((n) => n.kind)), [nodes]);
   const nodeY = (i: number) => ys[i];
+  const toggle = (key: string) => setOpenSlot((cur) => (cur === key ? null : key));
   const scrollRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
   // Re-centre on the main node only when the row set changes, never while the user scrolls.
@@ -132,7 +145,22 @@ export function OrchestratorGraph({ session }: { session: OrchSession | null }) 
             </g>
           );
         })}
-        <g transform={`translate(${MAIN_X},${mainY})`} data-testid="orch-main">
+        <g
+          transform={`translate(${MAIN_X},${mainY})`}
+          data-testid="orch-main"
+          role="button"
+          tabIndex={0}
+          aria-label={t('orch.mainLabel', { model: config?.orchestratorModel ? truncate(config.orchestratorModel, 28) : t('orch.inherit') })}
+          aria-expanded={openSlot === 'main'}
+          className="orch-node cursor-pointer"
+          onClick={() => toggle('main')}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              toggle('main');
+            }
+          }}
+        >
           <circle r={20} fill="#2f251a" />
           <text textAnchor="middle" dy="0.35em" fontSize={15} fill="#fff" aria-hidden>
             ◎
@@ -149,7 +177,7 @@ export function OrchestratorGraph({ session }: { session: OrchSession | null }) 
               x={GHOST_X}
               y={nodeY(i)}
               open={openSlot === n.slot.key}
-              onToggle={() => setOpenSlot((cur) => (cur === n.slot.key ? null : n.slot.key))}
+              onToggle={() => toggle(n.slot.key)}
             />
           ) : (
             <WorkerNode
@@ -162,15 +190,20 @@ export function OrchestratorGraph({ session }: { session: OrchSession | null }) 
           ),
         )}
       </svg>
+      {openSlot === 'main' && (
+        <div className="mt-1">
+          <ModelPicker key="main" slot={{ kind: 'main' }} name={t('orch.main')} current={config?.orchestratorModel ?? null} onClose={() => setOpenSlot(null)} />
+        </div>
+      )}
       {open && open.kind === 'ghost' && (
-        <div className="mt-1 rounded-md bg-[#f7f7f5] px-2 py-1 text-[11px] text-[#57534e]" data-testid="orch-slot-popover">
-          <p>
-            {t('orch.slotModel', {
-              name: truncate(open.slot.profile ?? t(`orch.role.${open.slot.role}` as 'orch.role.general'), 24),
-              model: open.slot.model ? truncate(open.slot.model, 40) : t('orch.inherit'),
-            })}
-          </p>
-          <p className="text-[#8a8178]">{t('orch.slotHint')}</p>
+        <div className="mt-1">
+          <ModelPicker
+            key={open.slot.key}
+            slot={slotTarget(open.slot)}
+            name={open.slot.profile ?? t(`orch.role.${open.slot.role}` as 'orch.role.general')}
+            current={ownModel(config, open.slot)}
+            onClose={() => setOpenSlot(null)}
+          />
         </div>
       )}
     </div>

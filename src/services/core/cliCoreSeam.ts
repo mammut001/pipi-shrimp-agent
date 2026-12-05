@@ -136,7 +136,7 @@ export async function* runChatTurnViaCliCore(
       ? 'allow-read-only'
       : undefined;
   const { useOrchestratorStore, buildOrchestratorOverride } = await import('../../store/orchestratorStore');
-  const { mode, workerModel } = useOrchestratorStore.getState();
+  const { mode } = useOrchestratorStore.getState();
   let persisted: Partial<OrchestratorConfig> | null = null;
   if (mode === 'on') {
     try {
@@ -146,7 +146,7 @@ export async function* runChatTurnViaCliCore(
       // no persisted config readable: fall back to the core defaults
     }
   }
-  const orchestrator = buildOrchestratorOverride(mode, workerModel, persisted);
+  const orchestrator = buildOrchestratorOverride(mode, '', persisted) // the persisted config is the one source of model choices;
   yield* runCoreChatTurn(deps, {
     sessionId: args.sessionId,
     messages: args.messages,

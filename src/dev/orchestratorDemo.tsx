@@ -1,6 +1,6 @@
 /**
  * Dev-only harness: a fake window (chat column + 340px right panel hosting the orchestrator section) in a plain browser (no Tauri),
- * driven by a scripted player. Open /?orchestratorDemo=1 (&t=<ms> &select=agent-3 &frozen=1 &idle=1 &w=<window px>).
+ * driven by a scripted player. Open /?orchestratorDemo=1 (&t=<ms> &select=agent-3 &frozen=1 &idle=1 &w=<window px> &models=error|slow).
  * Never imported by production code (src/main.tsx gates it on import.meta.env.DEV).
  */
 import React, { useEffect } from 'react';
@@ -10,6 +10,8 @@ import { AppErrorBoundary } from '@/components/AppErrorBoundary';
 import { OrchestratorChip, OrchestratorSection } from '@/components/orchestrator';
 import { ChatUsageFooter } from '@/components/ChatUsageFooter';
 import type { AgentRole, CoreEvent, CoreEventBody } from '@/services/core/protocol';
+import { applySlotModel, setOrchestratorConfigApi } from '@/components/orchestrator/orchestratorConfigApi';
+import type { OrchestratorConfig } from '@/services/core/protocol';
 import { useOrchestratorStore } from '@/store/orchestratorStore';
 
 const CHAT = 'demo-chat';
@@ -174,8 +176,28 @@ function Demo({ player, width }: { player: Player; width: number }) {
   );
 }
 
+const FAKE_MODELS = ['claude-opus-x', 'claude-sonnet-x', 'claude-haiku-x', 'claude-sonnet-x-20260101', 'gpt-x-large', 'gpt-x-mini', 'gemini-x-pro', 'a-very-long-model-identifier-that-must-be-truncated-in-the-list-2026-01-01'];
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Fake core API: an in-memory persisted config, small delays; ?models=error fails the list, ?models=slow takes 2s. */
+function installFakeApi(mode: string | null) {
+  let persisted: OrchestratorConfig = { ...PERSISTED, workerProfiles: { tester: { ...PERSISTED.workerProfiles.tester } } };
+  setOrchestratorConfigApi({
+    async loadModels() {
+      await wait(mode === 'slow' ? 2000 : 300);
+      return mode === 'error' ? { error: 'Core error (-32603): models endpoint returned 503' } : { models: FAKE_MODELS };
+    },
+    async saveSlotModel(slot, model) {
+      await wait(400);
+      persisted = applySlotModel(useOrchestratorStore.getState().orchestratorConfig ?? persisted, slot, model);
+      useOrchestratorStore.getState().setOrchestratorConfig(persisted);
+    },
+  });
+}
+
 export function mountOrchestratorDemo(root: HTMLElement) {
   const q = new URLSearchParams(location.search);
+  installFakeApi(q.get('models'));
   const player = new Player();
   player.reset();
   const t = Number(q.get('t'));

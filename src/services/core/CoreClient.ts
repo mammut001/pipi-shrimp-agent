@@ -1,6 +1,7 @@
 import {
   CAPABILITY_TOOL_GATE,
   ERROR_CODES,
+  MIN_PROTOCOL_VERSION,
   PROTOCOL_VERSION,
   isTerminalEvent,
   type AgentSummary,
@@ -14,6 +15,7 @@ import {
   type EventsReplayResult,
   type InitializeResult,
   type MethodMap,
+  type ModelsListResult,
   type PermissionDecision,
   type ProviderConfig,
   type RunStartParams,
@@ -179,6 +181,7 @@ export class CoreClient {
     await this.transport.start();
     const result = (await this.rawRequest('initialize', {
       protocolVersion: PROTOCOL_VERSION,
+      minProtocolVersion: MIN_PROTOCOL_VERSION,
       client: this.clientKind,
       capabilities: this.advertisedCapabilities(),
     })) as InitializeResult;
@@ -324,6 +327,10 @@ export class CoreClient {
   }
   getConfig(key: string): Promise<ConfigGetResult> {
     return this.request('config.get', { key });
+  }
+  /** Model ids the configured provider key can use (core fetches them; the key never reaches the client). */
+  listModels(providerId?: string): Promise<ModelsListResult> {
+    return this.request('models.list', providerId ? { providerId } : undefined);
   }
   async setProvider(provider: ProviderConfig): Promise<void> {
     await this.setConfig('provider', provider);

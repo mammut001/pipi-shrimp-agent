@@ -10,6 +10,7 @@ import {
   type OrchWorker,
 } from '@/store/orchestratorStore';
 import { OrchestratorPanel } from '../OrchestratorPanel';
+import { setOrchestratorConfigApi } from '../orchestratorConfigApi';
 
 jest.mock('@/i18n', () => ({
   t: (key: string, o?: Record<string, string | number>) => {
@@ -127,18 +128,19 @@ describe('ghost graph', () => {
     expect(screen.getByTestId('orch-graph').getAttribute('data-idle')).toBe('false');
   });
 
-  it('click and Enter on a ghost show the read-only assignment and the CLI hint', () => {
+  it('click and Enter on a ghost open the model picker (toggle), no read-only popover', () => {
+    setOrchestratorConfigApi({ loadModels: () => new Promise(() => undefined), saveSlotModel: jest.fn() });
     useOrchestratorStore.getState().setMode('on');
     useOrchestratorStore.getState().setOrchestratorConfig(cfg);
     render(<OrchestratorPanel chatSessionId="chat" />);
     fireEvent.click(screen.getByTestId('orch-ghost-tester'));
-    const pop = screen.getByTestId('orch-slot-popover');
-    expect(pop.textContent).toContain('tester: model claude-haiku-x');
-    expect(pop.textContent).toContain('/orchestrate');
-    fireEvent.keyDown(screen.getByTestId('orch-ghost-explore'), { key: 'Enter' });
-    expect(screen.getByTestId('orch-slot-popover').textContent).toContain('explore: model haiku-e');
-    fireEvent.keyDown(screen.getByTestId('orch-ghost-explore'), { key: 'Enter' });
+    expect(screen.getByTestId('orch-model-picker').textContent).toContain('Model for tester');
     expect(screen.queryByTestId('orch-slot-popover')).toBeNull();
+    fireEvent.keyDown(screen.getByTestId('orch-ghost-explore'), { key: 'Enter' });
+    expect(screen.getByTestId('orch-model-picker').textContent).toContain('Model for explore');
+    fireEvent.keyDown(screen.getByTestId('orch-ghost-explore'), { key: 'Enter' });
+    expect(screen.queryByTestId('orch-model-picker')).toBeNull();
+    setOrchestratorConfigApi();
   });
 });
 

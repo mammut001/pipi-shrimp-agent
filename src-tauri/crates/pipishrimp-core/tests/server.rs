@@ -675,6 +675,15 @@ async fn config_provider_is_redacted_and_notifies_listener() {
     .await;
     let x = c.call("config.get", json!({"key":"x"})).await;
     assert!(!x.to_string().contains("tok-1"));
+
+    // The orchestrator config is not masked: profile names are user-chosen ("token-counter").
+    let orch =
+        json!({"enabled":true,"workerProfiles":{"token-counter":{"role":"code","model":"m-1"}}});
+    c.call("config.set", json!({"key":"orchestrator","value":orch}))
+        .await;
+    let got = c.call("config.get", json!({"key":"orchestrator"})).await;
+    // (the core fills in defaults when it stores the config, so compare the profiles only)
+    assert_eq!(got["value"]["workerProfiles"], orch["workerProfiles"]);
 }
 
 #[tokio::test]
