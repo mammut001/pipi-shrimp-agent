@@ -1357,7 +1357,10 @@ export type TranslationKeys = {
   'orch.status.failed': string;
   'orch.status.cancelled': string;
   'orch.status.timed_out': string;
-  'orch.drawer.close': string;
+  'orch.drawer.back': string;
+  'orch.chip.running': string;
+  'orch.chip.idle': string;
+  'orch.chip.open': string;
   'orch.drawer.task': string;
   'orch.drawer.now': string;
   'orch.drawer.activity': string;

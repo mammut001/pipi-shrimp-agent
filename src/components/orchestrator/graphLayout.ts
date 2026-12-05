@@ -1,16 +1,22 @@
-/** Pure geometry for the orchestrator graph: variable row heights, main node centred, scroll centring. */
+/**
+ * Pure geometry for the orchestrator graph in the ~330px right panel: drawn 1:1 (never scaled up),
+ * variable row heights, main node centred, scroll centring.
+ */
 
-export const GRAPH_W = 600;
-export const LIVE_ROW = 88;
-export const GHOST_ROW = 40;
+/** viewBox width: the right panel is ~320-360px wide, so units are pixels. */
+export const GRAPH_W = 330;
+export const LIVE_ROW = 46;
+export const GHOST_ROW = 28;
 export const PAD_TOP = 4;
-export const PAD_BOTTOM = 8;
-/** Where the node centre sits inside a live row (ring above, three text lines below). */
-export const LIVE_CENTER = 32;
+export const PAD_BOTTOM = 4;
+/** Keeps the 'main' label (under its node) inside the box when there are very few rows. */
+export const MIN_HEIGHT = 84;
+/** Node centre sits mid-row (circle left, two text lines to its right). */
+export const LIVE_CENTER = LIVE_ROW / 2;
 export const GHOST_CENTER = GHOST_ROW / 2;
-export const MAIN_X = 70;
-export const WORKER_X = 440;
-export const GHOST_X = 400;
+export const MAIN_X = 28;
+export const WORKER_X = 150;
+export const GHOST_X = 150;
 /** Max height (px) of the scrolling strip. */
 export const GRAPH_CAP = 320;
 
@@ -24,14 +30,14 @@ export interface GraphLayout {
 }
 
 export function computeLayout(kinds: RowKind[]): GraphLayout {
+  const natural = PAD_TOP + PAD_BOTTOM + kinds.reduce((sum, k) => sum + (k === 'ghost' ? GHOST_ROW : LIVE_ROW), 0);
+  const height = Math.max(natural, MIN_HEIGHT);
   const ys: number[] = [];
-  let top = PAD_TOP;
+  let top = PAD_TOP + (height - natural) / 2;
   for (const k of kinds) {
-    const h = k === 'ghost' ? GHOST_ROW : LIVE_ROW;
     ys.push(top + (k === 'ghost' ? GHOST_CENTER : LIVE_CENTER));
-    top += h;
+    top += k === 'ghost' ? GHOST_ROW : LIVE_ROW;
   }
-  const height = top + PAD_BOTTOM;
   return { ys, height, mainY: height / 2 };
 }
 

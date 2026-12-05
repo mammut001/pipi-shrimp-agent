@@ -1,6 +1,6 @@
 /** @jest-environment jsdom */
 import { buildSlots, mergeSlots, type OrchWorker } from '@/store/orchestratorStore';
-import { centerScrollTop, computeLayout, GHOST_ROW, GRAPH_CAP, GRAPH_W, LIVE_ROW, PAD_BOTTOM, PAD_TOP } from '../graphLayout';
+import { centerScrollTop, computeLayout, GHOST_ROW, GRAPH_CAP, LIVE_ROW, MIN_HEIGHT, PAD_BOTTOM, PAD_TOP } from '../graphLayout';
 
 const worker = (over: Partial<OrchWorker>): OrchWorker => ({
   agentId: 'a1', agentSessionId: 'ws1', role: 'code', profile: null, model: 'm', task: 'Do it',
@@ -15,17 +15,23 @@ describe('computeLayout', () => {
     expect(l.ys[1] - l.ys[0]).toBeGreaterThan(GHOST_ROW);
     expect(l.mainY).toBe(l.height / 2);
   });
-  it('ghost rows are much shorter than live rows', () => {
-    expect(computeLayout(['ghost', 'ghost']).height).toBeLessThan(computeLayout(['live', 'live']).height / 2);
+  it('ghost rows are shorter than live rows', () => {
+    expect(GHOST_ROW).toBeLessThan(LIVE_ROW);
+    expect(computeLayout(['ghost', 'ghost', 'ghost']).height).toBeLessThan(computeLayout(['live', 'live', 'live']).height);
   });
-  it('idle graph with 6 slots fits the cap at a 732px wide strip', () => {
+  it('a lone row is padded to the minimum height and stays centred', () => {
+    const l = computeLayout(['live']);
+    expect(l.height).toBe(MIN_HEIGHT);
+    expect(l.ys[0]).toBe(l.mainY);
+  });
+  it('idle graph with 6 slots fits the cap at 1:1 (never scaled up)', () => {
     const nodes = mergeSlots(
       buildSlots({ enabled: true, workerProfiles: { a: { role: 'code' }, b: { role: 'review' } } } as never),
       [],
     );
     expect(nodes).toHaveLength(6);
     const l = computeLayout(nodes.map((n) => n.kind));
-    expect((l.height * 732) / GRAPH_W).toBeLessThanOrEqual(GRAPH_CAP);
+    expect(l.height).toBeLessThanOrEqual(GRAPH_CAP);
   });
   it('a live node replaces its ghost row in place and keeps order', () => {
     const slots = buildSlots({ enabled: true, workerProfiles: { tester: { role: 'review' } } } as never);

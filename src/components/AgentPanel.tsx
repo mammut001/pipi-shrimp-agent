@@ -13,6 +13,7 @@ import { useCdpStore } from '@/store/cdpStore';
 import { invoke } from '@tauri-apps/api/core';
 import { DocPanel } from './DocPanel';
 import { SessionGoalPanel } from './SessionGoalPanel';
+import { OrchestratorSection } from './orchestrator';
 import {
   type SyncedWorkspaceEntry,
   combineWorkingFiles,
@@ -253,6 +254,9 @@ export const AgentPanel: React.FC = () => {
       {/* Tab content: Main (original AgentPanel) */}
       {activeTab === 'main' && (
         <div className="flex-1 overflow-y-auto pb-6 scrollbar-hide hover:scrollbar-default transition-all pt-4">
+          {/* Orchestrator: only when mode is on, workers exist or the persisted config enables it */}
+          <OrchestratorSection chatSessionId={currentSessionId ?? ''} />
+
           {/* Progress Section */}
           <AgentPanelProgressSection
             taskProgress={taskProgress}

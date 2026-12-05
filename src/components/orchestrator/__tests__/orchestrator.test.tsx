@@ -2,7 +2,8 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 
 import { useOrchestratorStore, type OrchWorker } from '@/store/orchestratorStore';
-import { OrchestratorPanel } from '../OrchestratorPanel';
+import { OrchestratorPanel, OrchestratorSection } from '../OrchestratorPanel';
+import { OrchestratorChip } from '../OrchestratorChip';
 import { WorkerDrawer } from '../WorkerDrawer';
 import { formatUsd, roleTheme, statusTheme, truncate } from '../orchestratorTheme';
 
@@ -87,9 +88,10 @@ describe('OrchestratorPanel', () => {
     expect(screen.getByTestId('orch-glyph-a2').textContent).toBe('✕');
     fireEvent.click(n1);
     expect(useOrchestratorStore.getState().selected).toEqual({ coreSessionId: 'core', agentId: 'a1' });
-    fireEvent.keyDown(n2, { key: 'Enter' });
+    // the card now shows a1's details inline; go back to the graph to pick the other node
+    fireEvent.click(screen.getByText(/Back to graph/));
+    fireEvent.keyDown(screen.getByTestId('orch-node-a2'), { key: 'Enter' });
     expect(useOrchestratorStore.getState().selected?.agentId).toBe('a2');
-    expect(screen.getByTestId('orch-selected-ring')).toBeTruthy();
   });
 
   it('shows the profile name with the role as a dim chip, keeping the role colour', () => {
@@ -129,6 +131,56 @@ describe('OrchestratorPanel', () => {
     fireEvent.click(screen.getByLabelText('Collapse orchestrator graph'));
     expect(screen.queryByTestId('orch-graph')).toBeNull();
     expect(screen.getByTestId('orch-bar')).toBeTruthy();
+  });
+});
+
+describe('inline detail view', () => {
+  it('a node click swaps the graph for the details; Back and Esc return to the graph', () => {
+    seed([worker({})]);
+    render(<OrchestratorPanel chatSessionId="chat" />);
+    fireEvent.click(screen.getByTestId('orch-node-a1'));
+    expect(screen.getByTestId('worker-drawer')).toBeTruthy();
+    expect(screen.queryByTestId('orch-graph')).toBeNull();
+    fireEvent.click(screen.getByText(/Back to graph/));
+    expect(screen.getByTestId('orch-graph')).toBeTruthy();
+    expect(screen.queryByTestId('worker-drawer')).toBeNull();
+    fireEvent.click(screen.getByTestId('orch-node-a1'));
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.getByTestId('orch-graph')).toBeTruthy();
+  });
+});
+
+describe('OrchestratorSection and chip', () => {
+  it('render nothing with mode auto, no workers and no enabled config', () => {
+    const { container } = render(<><OrchestratorSection chatSessionId="chat" /><OrchestratorChip chatSessionId="chat" /></>);
+    expect(container.firstChild).toBeNull();
+  });
+  it('show with workers: chip counts running and opens the panel via onOpen', () => {
+    (window as any).innerWidth = 1400;
+    seed([worker({}), worker({ agentId: 'a2', status: 'done' })]);
+    const onOpen = jest.fn();
+    render(<><OrchestratorSection chatSessionId="chat" /><OrchestratorChip chatSessionId="chat" onOpen={onOpen} /></>);
+    expect(screen.getByTestId('orchestrator-panel')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('orch-chip'));
+    expect(onOpen).toHaveBeenCalled();
+    expect(screen.getByTestId('orch-chip').textContent).toBe('Orchestrator · 1 running');
+  });
+  it('narrow window: the right panel cannot show, so the chip expands the section inline', () => {
+    (window as any).innerWidth = 1000;
+    seed([worker({})]);
+    const onOpen = jest.fn();
+    render(<OrchestratorChip chatSessionId="chat" onOpen={onOpen} />);
+    fireEvent.click(screen.getByTestId('orch-chip'));
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(screen.getByTestId('orch-chip-inline')).toBeTruthy();
+    expect(screen.getByTestId('orchestrator-panel')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('orch-chip'));
+    expect(screen.queryByTestId('orch-chip-inline')).toBeNull();
+  });
+  it('mode on without workers: idle chip', () => {
+    useOrchestratorStore.getState().setMode('on');
+    render(<OrchestratorChip chatSessionId="chat" />);
+    expect(screen.getByTestId('orch-chip').textContent).toBe('Orchestrator on · idle');
   });
 });
 

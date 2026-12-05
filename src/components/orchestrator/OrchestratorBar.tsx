@@ -30,7 +30,7 @@ function WorkerModelInput() {
       onKeyDown={(e) => e.key === 'Enter' && commit()}
       placeholder={t('orch.workerModelPlaceholder')}
       aria-label={t('orch.workerModelPlaceholder')}
-      className="h-5 w-32 rounded-md bg-white px-1.5 text-[11px] text-[#2f251a] ring-1 ring-[#e9e9e7] outline-none focus:ring-[#c9c4bb]"
+      className="h-5 min-w-[6rem] flex-1 rounded-md bg-white px-1.5 text-[11px] text-[#2f251a] ring-1 ring-[#e9e9e7] outline-none focus:ring-[#c9c4bb]"
     />
   );
 }
@@ -51,7 +51,7 @@ export function OrchestratorBar({
   const cost = session?.cost ?? null;
   const running = workers.filter(isRunning).length;
   return (
-    <div className="flex min-h-[30px] flex-wrap items-center gap-2 px-3 py-1" data-testid="orch-bar">
+    <div className="flex min-h-[30px] flex-wrap items-center gap-x-2 gap-y-1 px-3 py-1.5" data-testid="orch-bar">
       <button
         type="button"
         onClick={onToggle}
@@ -77,7 +77,8 @@ export function OrchestratorBar({
         ))}
       </div>
       {mode === 'on' && <WorkerModelInput />}
-      <div className="ml-auto flex flex-wrap items-center gap-1.5">
+      {(cost || workers.length > 0) && (
+      <div className="flex w-full flex-wrap items-center gap-1.5">
         {cost && (
           <>
             <Pill tone={USAGE_CHIP.input} title={t('orch.cost.orchestrator')}>
@@ -99,6 +100,7 @@ export function OrchestratorBar({
           </span>
         )}
       </div>
+      )}
     </div>
   );
 }

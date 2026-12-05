@@ -1,2 +1,3 @@
-export { OrchestratorPanel } from './OrchestratorPanel';
+export { OrchestratorPanel, OrchestratorSection } from './OrchestratorPanel';
+export { OrchestratorChip } from './OrchestratorChip';
 export { WorkerDrawer } from './WorkerDrawer';

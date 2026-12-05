@@ -11,7 +11,7 @@ import { useChatStore, useSettingsStore, useUIStore } from '@/store';
 import { MAIN_LAYOUT_EDGE_TOGGLE_GUTTER_CLASS } from '@/layout/edgeToggleGutter';
 import { ChatMessage, ChatInput } from '@/components';
 import { SessionGoalTraceBar } from './SessionGoalTraceBar';
-import { OrchestratorPanel, WorkerDrawer } from './orchestrator';
+import { OrchestratorChip } from './orchestrator';
 import { ChatWorkspaceModeToggle } from './ChatWorkspaceModeToggle';
 import { ChatTerminalDock } from './ChatTerminalDock';
 import { workspacePreviewChrome } from './SessionWorkspacePreview';
@@ -53,6 +53,10 @@ export function ChatWorkspacePanel({
     retryLastMessage,
   } = useChatStore();
   const setAgentPanelTab = useUIStore((s) => s.setAgentPanelTab);
+  const openOrchestratorPanel = () => {
+    setAgentPanelTab('main');
+    if (!useUIStore.getState().rightPanelVisible) useUIStore.getState().toggleRightPanel();
+  };
 
   const currentSessionData = currentSession();
   const sessionTokenUsage = useMemo(
@@ -127,10 +131,8 @@ export function ChatWorkspacePanel({
         }}
         onExpandPanel={() => setAgentPanelTab('goal')}
       />
-      <OrchestratorPanel chatSessionId={currentSessionId ?? ''} />
       {/* Messages List — min-h-0 allows this to shrink when terminal panel is open */}
       <div className="relative flex-1 min-h-0 w-full">
-        <WorkerDrawer chatSessionId={currentSessionId ?? ''} />
         <div
           ref={scrollContainerRef}
           onScroll={handleScroll}
@@ -244,6 +246,8 @@ export function ChatWorkspacePanel({
           cost={sessionCost}
         />
       )}
+
+      <OrchestratorChip chatSessionId={currentSessionId ?? ''} onOpen={openOrchestratorPanel} />
 
       <ChatInput />
 

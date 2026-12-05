@@ -1,13 +1,13 @@
 /**
- * Dev-only harness: renders the orchestrator panel + worker drawer in a plain browser (no Tauri),
- * driven by a scripted player. Open /?orchestratorDemo=1 (&t=<ms> &select=w-1 &frozen=1 &idle=1).
+ * Dev-only harness: a fake window (chat column + 340px right panel hosting the orchestrator section) in a plain browser (no Tauri),
+ * driven by a scripted player. Open /?orchestratorDemo=1 (&t=<ms> &select=agent-3 &frozen=1 &idle=1 &w=<window px>).
  * Never imported by production code (src/main.tsx gates it on import.meta.env.DEV).
  */
 import React, { useEffect } from 'react';
 import ReactDOM from 'react-dom/client';
 
 import { AppErrorBoundary } from '@/components/AppErrorBoundary';
-import { OrchestratorPanel, WorkerDrawer } from '@/components/orchestrator';
+import { OrchestratorChip, OrchestratorSection } from '@/components/orchestrator';
 import { ChatUsageFooter } from '@/components/ChatUsageFooter';
 import type { AgentRole, CoreEvent, CoreEventBody } from '@/services/core/protocol';
 import { useOrchestratorStore } from '@/store/orchestratorStore';
@@ -144,7 +144,7 @@ const LOREM = [
   'Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo.',
 ];
 
-function Demo({ player }: { player: Player }) {
+function Demo({ player, width }: { player: Player; width: number }) {
   useEffect(() => {
     (window as unknown as { __demo: unknown }).__demo = {
       play: () => player.play(),
@@ -156,17 +156,19 @@ function Demo({ player }: { player: Player }) {
   }, [player]);
   return (
     <div className="flex min-h-screen items-center justify-center bg-[#f5f5f3] p-6">
-      <div className="flex h-[640px] w-[900px] flex-col overflow-hidden rounded-[18px] bg-white shadow-[0_8px_24px_rgba(15,23,42,0.045)] ring-1 ring-[#e9e9e7]">
-        <OrchestratorPanel chatSessionId={CHAT} />
-        <div className="relative min-h-0 w-full flex-1">
-          <WorkerDrawer chatSessionId={CHAT} />
-          <div className="h-full space-y-3 overflow-y-auto p-5 text-sm text-[#2f251a]">
+      <div style={{ width }} className="flex h-[640px] max-w-full overflow-hidden rounded-[18px] bg-white shadow-[0_8px_24px_rgba(15,23,42,0.045)] ring-1 ring-[#e9e9e7]">
+        <div className="flex min-w-0 flex-1 flex-col" data-testid="demo-chat-column">
+          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-5 text-sm text-[#2f251a]">
             {LOREM.map((l, i) => (
               <p key={i} className={i % 2 ? 'rounded-xl bg-[#f7f7f5] p-3' : 'ml-auto w-3/4 rounded-xl bg-[#eef6ff] p-3'}>{l}</p>
             ))}
           </div>
+          <ChatUsageFooter input={184_300} output={6_420} cached={121_000} cost={0.1844} />
+          <OrchestratorChip chatSessionId={CHAT} onOpen={() => undefined} />
         </div>
-        <ChatUsageFooter input={184_300} output={6_420} cached={121_000} cost={0.1844} />
+        <div className="w-[340px] shrink-0 overflow-y-auto border-l border-gray-200/60 bg-[#fbfbfd] pt-4" data-testid="demo-right-panel">
+          <OrchestratorSection chatSessionId={CHAT} />
+        </div>
       </div>
     </div>
   );
@@ -177,23 +179,24 @@ export function mountOrchestratorDemo(root: HTMLElement) {
   const player = new Player();
   player.reset();
   const t = Number(q.get('t'));
+  const width = Number(q.get('w')) > 0 ? Number(q.get('w')) : 900;
   const idle = q.get('idle') === '1'; // mode on, a persisted profile, no workers: the standby graph only
   if (idle) {
-    mountDemo(root, player);
+    mountDemo(root, player, width);
     return;
   }
   if (q.get('t') !== null && Number.isFinite(t)) player.seek(t);
   const sel = q.get('select');
   if (sel) player.select(sel);
   if (q.get('frozen') !== '1') player.play();
-  mountDemo(root, player);
+  mountDemo(root, player, width);
 }
 
-function mountDemo(root: HTMLElement, player: Player) {
+function mountDemo(root: HTMLElement, player: Player, width: number) {
   ReactDOM.createRoot(root).render(
     <React.StrictMode>
       <AppErrorBoundary>
-        <Demo player={player} />
+        <Demo player={player} width={width} />
       </AppErrorBoundary>
     </React.StrictMode>,
   );

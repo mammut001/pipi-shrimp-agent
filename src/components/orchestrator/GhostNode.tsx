@@ -19,8 +19,8 @@ export function GhostNode({
   const role = roleTheme(slot.role);
   const name = truncate(slot.profile ?? t(`orch.role.${slot.role}` as 'orch.role.general'), 24);
   const model = slot.model ? truncate(slot.model, 28) : t('orch.inherit');
-  const shortName = truncate(name, 14);
-  const shortModel = truncate(model, 20);
+  const shortName = truncate(name, 12);
+  const shortModel = truncate(model, 16);
   return (
     <g
       role="button"
@@ -44,7 +44,7 @@ export function GhostNode({
         </text>
         <text x={16} dy="0.35em" fontSize={10.5} fill="#8a8178">
           <tspan fontWeight={600}>{shortName}</tspan>
-          <tspan dx={8} fill="#a8a29e">{shortModel}</tspan>
+          <tspan dx={6} fill="#a8a29e">{shortModel}</tspan>
         </text>
       </g>
     </g>
