@@ -87,3 +87,36 @@ session and running ones cannot be deleted).
 Opening and closing the chat leaves nothing behind: the session a chat created on its own is deleted again when
 nothing was sent, and the next chat in the same folder removes untouched `CLI session` leftovers of killed chats
 (older than an hour).
+
+## Goals
+
+`/goal <condition>` keeps the agent working until a condition holds. The agent checks the condition itself
+(it can run the tests or read a file) and ends every turn with `GOAL MET`, `GOAL NOT MET: <what remains>` or
+`GOAL BLOCKED: <what it needs from you>`; the CLI sends the next turn until it is met, blocked or 20 turns
+have passed. `/goal` shows the current goal, `/goal clear` drops it (Ctrl-C and errors drop it too). Headless:
+`pipishrimp run "<task>" --goal "<condition>"` exits 0 only when the goal was met. For unattended runs also
+pass `--accept "<command>"`: a failing acceptance command rejects the run, which a goal alone cannot do.
+
+## Usage and cost
+
+`/usage` (alias `/cost`) shows this session's tokens, the share served from the provider's prompt cache and an
+estimated cost (cache reads at a tenth of the input price). The status line shows the same in colour: input
+cyan, output green, cached magenta, cost yellow. `run` prints `(N% cached)` in its summary line.
+
+## Orchestrator mode
+
+`/orchestrate` turns orchestrator mode on and opens a panel: **Left/Right** switch the agent (`main`, `subs` =
+the default for all sub-agents, `explore`, `code`, `review`, `general`, then your own profiles), **Up/Down**
+choose its model from the list your key can use, **Enter** applies and saves at once, **Delete** goes back to
+inherit, typing filters the list, **Esc** closes. The choices are saved in the `[orchestrator]` config table
+and shared with `run --orchestrate` and the desktop app.
+
+Sub-agents can be named: `/orchestrate profile add tester review [model]` creates a profile (a name, one of
+the four roles, an optional model and an optional prompt: `/orchestrate profile prompt tester <text>`); the
+main agent is told which profiles exist and can start one with `spawn_agent profile=tester`. `profile list`,
+`rm`, `model` and `prompt` manage them.
+
+As soon as the mode is on, the agents panel (Ctrl-G to focus) draws a fan-out graph: a `main` node and a dim
+standby node for every role and profile with the model it will use; a node lights up when a worker starts
+and shows its state (running, done, failed, timed out, cancelled). Enter on a standby node opens the model
+panel on that slot, Enter on a running worker opens its transcript, `x` cancels it, `v` switches to a list.
