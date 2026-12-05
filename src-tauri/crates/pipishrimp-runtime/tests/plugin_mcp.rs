@@ -462,6 +462,65 @@ async fn tamper_disabled_and_no_plugins_contribute_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugins_changed_while_running_apply_at_the_next_listing() {
+    // The desktop app keeps one core running while the user installs or disables plugins in a
+    // terminal: the next turn must see the change without a restart.
+    let rig = rig();
+    set_enabled(&rig.paths, "echo-mcp", false).unwrap();
+    let e = build(
+        &rig.paths,
+        &rig.work,
+        RestartPolicy::default(),
+        false,
+        inner_tools(),
+    );
+    let has_plugin = |t: &[ToolSpec]| t.iter().any(|t| t.name.starts_with("echo-mcp__"));
+    assert!(!has_plugin(&list(&e).await));
+
+    set_enabled(&rig.paths, "echo-mcp", true).unwrap();
+    assert!(has_plugin(&list(&e).await));
+    let call = |e: &Arc<PluginMcpToolExecutor>| {
+        let e = e.clone();
+        let c = ctx(&rig);
+        async move {
+            e.execute(
+                &tc("echo-mcp__tools__echo", serde_json::json!({"text": "hi"})),
+                &c,
+            )
+            .await
+        }
+    };
+    let r = call(&e).await.unwrap();
+    assert!(!r.is_error && r.content.contains("hi"), "{}", r.content);
+
+    // Unchanged files keep the running server (one start in the log).
+    assert!(has_plugin(&list(&e).await));
+    assert!(!call(&e).await.unwrap().is_error);
+    assert_eq!(starts_in_log(&rig), 1);
+
+    // Disabled again: the tools go away (the call reaches the inner executor, which does not
+    // know it) and the server is stopped, children included.
+    let pid: i32 = e
+        .execute(
+            &tc("echo-mcp__tools__spawn", serde_json::json!({})),
+            &ctx(&rig),
+        )
+        .await
+        .unwrap()
+        .content
+        .lines()
+        .find_map(|l| l.trim().parse().ok())
+        .expect("child pid in the output");
+    set_enabled(&rig.paths, "echo-mcp", false).unwrap();
+    assert!(!has_plugin(&list(&e).await));
+    assert!(call(&e).await.is_err());
+    assert!(
+        wait_dead(pid).await,
+        "the removed plugin's server kept running"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tampering_after_start_blocks_the_restart() {
     let rig = rig();
     list(&rig.exec).await;

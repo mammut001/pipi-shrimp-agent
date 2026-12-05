@@ -196,6 +196,8 @@ tools = [                               # what you claim about the server's tool
 - **When it runs.** Installing and `plugin info` / `doctor` never start anything. The first model turn of a session
   starts the servers of enabled plugins (the model needs their tool list) and `--no-plugins` starts none. Servers
   stop when the CLI exits (graceful, then the whole process group is killed, so children never outlive it).
+  A plugin installed, enabled, updated or removed while the core keeps running (the desktop app) takes effect at the
+  next turn: its servers start, or those of a removed or disabled plugin are stopped; unchanged servers keep running.
 - **Environment.** The server starts from an empty environment: only `PATH HOME LANG LC_ALL TERM TMPDIR`, the
   manifest's `env`, and the parent variables listed in `permissions.env` are passed. API keys, tokens and other
   secrets (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*PASSWORD*`, `AWS_*`, `ANTHROPIC_*`, `OPENAI_*`, ...) reach it only if the
@@ -273,6 +275,7 @@ tools = [                                 # what you claim about each tool (see 
   every enabled, checksum-verified provider and waits (at most `timeout_secs`, never more than 30 s) until it has
   finished its `initialize`. `--no-plugins`, a disabled, removed or tampered plugin start nothing; the checksum is
   verified again before every restart. Providers stop when the CLI exits (graceful, then the whole process group).
+  Unlike MCP servers, a provider installed while the core runs is picked up only after a restart.
 - **What the core enforces, from the manifest only** (nothing the program sends can widen it): it may create
   sessions only with `may_create_sessions`; the permission mode of its sessions is lowered to `max_permission_mode`
   (a request for `allow-all` becomes `ask`, so the call still prompts you; with `allow-read-only` a write is refused

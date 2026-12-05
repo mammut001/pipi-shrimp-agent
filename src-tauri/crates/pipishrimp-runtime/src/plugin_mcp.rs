@@ -786,11 +786,23 @@ struct Slot {
 struct State {
     slots: Vec<Arc<Slot>>,
     paths: Option<Paths>,
+    /// `plugins.toml` + `plugins.lock` when this state was loaded: a change (install, enable,
+    /// update, remove) reloads the plugin set at the next listing.
+    stamp: String,
+}
+
+/// What decides which plugins load; read at every listing (two small files).
+fn plugin_stamp(paths: Option<&Paths>) -> String {
+    let Some(p) = paths else {
+        return String::new();
+    };
+    let read = |f: PathBuf| std::fs::read_to_string(f).unwrap_or_default();
+    format!("{}\u{0}{}", read(p.state_file()), read(p.lock_file()))
 }
 
 #[derive(Clone)]
 struct Route {
-    slot: usize,
+    slot: Arc<Slot>,
     tool: String,
 }
 
@@ -814,7 +826,7 @@ struct Shared {
     plugin_opts: Option<LoadOptions>,
     default_work_dir: Option<String>,
     sup_opts: SupervisorOptions,
-    state: OnceLock<State>,
+    state: RwLock<Option<Arc<State>>>,
     rt: OnceLock<OwnedRt>,
     notices: Arc<Mutex<Vec<String>>>,
     table: RwLock<Table>,
@@ -833,34 +845,85 @@ impl Shared {
             .unwrap_or_else(|| ".".into())
     }
 
-    fn state(&self) -> &State {
-        self.state.get_or_init(|| {
-            let opts = self
-                .plugin_opts
-                .clone()
-                .unwrap_or_else(|| LoadOptions::new(env!("CARGO_PKG_VERSION"), Vec::new()));
-            let paths = opts.paths.clone().or_else(Paths::from_env);
-            let reg = PluginRegistry::load(opts);
-            let workdir = self.workdir();
-            let slots = reg
-                .mcp_servers()
-                .iter()
-                .map(|e| {
-                    let h = ServerHandle::new(
-                        e.clone(),
-                        workdir.clone(),
-                        paths.as_ref(),
-                        &self.sup_opts,
-                        self.notices.clone(),
-                    );
-                    Arc::new(Slot {
-                        entry: e.clone(),
-                        handles: Mutex::new(vec![h]),
-                    })
+    fn state(&self) -> Arc<State> {
+        if let Some(st) = self.state.read().unwrap().as_ref() {
+            return st.clone();
+        }
+        let mut guard = self.state.write().unwrap();
+        guard
+            .get_or_insert_with(|| Arc::new(self.load(None)))
+            .clone()
+    }
+
+    fn load_options(&self) -> LoadOptions {
+        self.plugin_opts
+            .clone()
+            .unwrap_or_else(|| LoadOptions::new(env!("CARGO_PKG_VERSION"), Vec::new()))
+    }
+
+    /// Load the enabled plugins' servers. Servers that `prev` already runs with the same
+    /// declaration are kept (with their processes and listings).
+    fn load(&self, prev: Option<&State>) -> State {
+        let opts = self.load_options();
+        let paths = opts.paths.clone().or_else(Paths::from_env);
+        let stamp = plugin_stamp(paths.as_ref());
+        let reg = PluginRegistry::load(opts);
+        let workdir = self.workdir();
+        let slots = reg
+            .mcp_servers()
+            .iter()
+            .map(|e| {
+                if let Some(old) = prev.and_then(|p| p.slots.iter().find(|s| &s.entry == e)) {
+                    return old.clone();
+                }
+                let h = ServerHandle::new(
+                    e.clone(),
+                    workdir.clone(),
+                    paths.as_ref(),
+                    &self.sup_opts,
+                    self.notices.clone(),
+                );
+                Arc::new(Slot {
+                    entry: e.clone(),
+                    handles: Mutex::new(vec![h]),
                 })
-                .collect();
-            State { slots, paths }
-        })
+            })
+            .collect();
+        State {
+            slots,
+            paths,
+            stamp,
+        }
+    }
+
+    /// Pick up plugins installed, enabled, updated or removed since the last listing (for
+    /// example from a terminal while the desktop app runs). Servers of plugins that are gone
+    /// are stopped.
+    fn refresh(&self) {
+        let cur = self.state();
+        if plugin_stamp(cur.paths.as_ref()) == cur.stamp {
+            return;
+        }
+        let mut guard = self.state.write().unwrap();
+        let Some(cur) = guard.clone() else { return };
+        if plugin_stamp(cur.paths.as_ref()) == cur.stamp {
+            return; // another session reloaded first
+        }
+        let next = Arc::new(self.load(Some(&cur)));
+        let gone: Vec<Arc<Supervisor>> = cur
+            .slots
+            .iter()
+            .filter(|s| !next.slots.iter().any(|n| Arc::ptr_eq(n, s)))
+            .flat_map(|s| s.handles.lock().unwrap().clone())
+            .filter_map(|h| h.sup.as_ref().ok().cloned())
+            .collect();
+        *guard = Some(next);
+        drop(guard);
+        if !gone.is_empty() {
+            self.rt().spawn(async move {
+                futures::future::join_all(gone.iter().map(|s| s.stop())).await;
+            });
+        }
     }
 
     fn handle(&self, slot: &Slot, workdir: &str) -> Arc<ServerHandle> {
@@ -902,7 +965,8 @@ impl Drop for Shared {
     fn drop(&mut self) {
         // Graceful stop (stdin closed, then the group is killed); the supervisors kill the
         // groups on drop anyway.
-        let (Some(state), Some(rt)) = (self.state.get(), self.rt.get()) else {
+        let state = self.state.read().unwrap().clone();
+        let (Some(state), Some(rt)) = (state, self.rt.get()) else {
             return;
         };
         let Some(rt) = rt.0.as_ref() else { return };
@@ -939,7 +1003,7 @@ impl PluginMcpToolExecutor {
                 plugin_opts: None,
                 default_work_dir: None,
                 sup_opts: SupervisorOptions::default(),
-                state: OnceLock::new(),
+                state: RwLock::new(None),
                 rt: OnceLock::new(),
                 notices: Arc::new(Mutex::new(Vec::new())),
                 table: RwLock::new(Table::default()),
@@ -1005,14 +1069,14 @@ impl PluginMcpToolExecutor {
             .map(|t| t.name)
             .collect();
         struct Item {
-            slot: usize,
+            slot: Arc<Slot>,
             plugin: String,
             server: String,
             raw: RawTool,
             decl: Option<McpToolDecl>,
         }
         let mut items: Vec<Item> = Vec::new();
-        for (i, slot) in st.slots.iter().enumerate() {
+        for slot in &st.slots {
             let Some(h) = slot.handles.lock().unwrap().first().cloned() else {
                 continue;
             };
@@ -1020,7 +1084,7 @@ impl PluginMcpToolExecutor {
             let Some(l) = listing.as_ref() else { continue };
             for t in &l.tools {
                 items.push(Item {
-                    slot: i,
+                    slot: slot.clone(),
                     plugin: slot.entry.plugin.clone(),
                     server: slot.entry.decl.name.clone(),
                     raw: t.clone(),
@@ -1101,6 +1165,7 @@ impl ToolExecutor for PluginMcpToolExecutor {
     }
 
     fn list_tools_for(&self, session_id: &str) -> Vec<ToolSpec> {
+        self.shared.refresh();
         self.ensure_listings();
         self.rebuild_table();
         let mut tools = self.inner.list_tools_for(session_id);
@@ -1157,8 +1222,7 @@ impl ToolExecutor for PluginMcpToolExecutor {
                 }
             }
         };
-        let st = self.shared.state();
-        let slot = st.slots[route.slot].clone();
+        let slot = route.slot.clone();
         let workdir = ctx
             .work_dir
             .clone()

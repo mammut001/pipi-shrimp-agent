@@ -219,7 +219,7 @@ pub fn install_cmd(
             let _ = writeln!(out, "sha256 {}", r.sha256);
             let _ = writeln!(
                 out,
-                "enabled; changes apply the next time pipishrimp starts"
+                "enabled; the desktop app picks it up with your next message (restart a running TUI)"
             );
             0
         }
