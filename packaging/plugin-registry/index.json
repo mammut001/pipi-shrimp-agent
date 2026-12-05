@@ -48,8 +48,7 @@
       ],
       "suggest": {
         "commands": [
-          "browse",
-          "browser"
+          "browse"
         ],
         "keywords": [
           "open the page",
@@ -66,8 +65,8 @@
         {
           "version": "1.0.0",
           "url": "packages/chrome-1.0.0.tar.gz",
-          "sha256": "82c78c5fdd28133bb5ff9301d4e2125625234635add3bc8d5edc6bec086b9dbd",
-          "size": 2147,
+          "sha256": "ff747f464eb1b85559537f3441917422c6c455a3ca48c4dda9030f3f4d45fe9c",
+          "size": 2412,
           "compat": {
             "pipishrimp": ">=0.1.0",
             "protocol": 1
@@ -76,7 +75,9 @@
             "skills": [
               "skills/your-chrome"
             ],
-            "commands": [],
+            "commands": [
+              "chrome"
+            ],
             "mcp_servers": [
               "devtools"
             ]

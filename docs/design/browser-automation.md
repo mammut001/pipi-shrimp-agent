@@ -74,7 +74,8 @@ desktop app, which showed it under the tool call.
 repository's `packaging/plugin-registry` on `main`, and checks its sha256. Installing from the branch's
 raw URL was tested the same way.
 
-No terminal is needed: typing `/browse` in the TUI or the desktop app without the plugin offers to install it
-(a first yes, then the CLI's summary of what the plugin provides and a second yes), then runs the command. In
+No terminal is needed: `/browse <task>` and `/chrome <task>` are in the `/` menu before their plugin is installed,
+and sending one in the TUI or the desktop app offers to install it (a first yes, then the CLI's summary of what the
+plugin provides and a second yes), then runs the command. In
 the desktop app the summary and the second yes are a native dialog owned by the shell. This was run in the
 desktop app through the dev bridge from an empty data directory: install, then the browser task, in one go.

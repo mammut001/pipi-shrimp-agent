@@ -1,31 +1,52 @@
 {
   "schema": 1,
-  "_comment": "Hints only: plugins the project plans to publish. Used to offer an install when an unknown slash command matches; installing still goes through the registry index. Keep this list short.",
+  "_comment": "Hints only: plugins published in the default registry (packaging/plugin-registry). Used to list their commands before they are installed and to offer an install when one is typed; installing still goes through the registry index. Keep this list short and in step with the registry (a test checks).",
   "plugins": [
     {
       "name": "docs-skills",
       "description": "Documentation writing skill and a /review prompt",
-      "suggest": { "commands": ["review"], "keywords": ["docx", "pdf", "xlsx"], "file_globs": ["*.docx", "*.pdf", "*.xlsx"] }
-    },
-    {
-      "name": "orchestrator",
-      "description": "Parallel worker agents (spawn_agent) as a plugin",
-      "suggest": { "commands": ["orchestrate", "agents"], "keywords": ["spawn agents", "parallel agents"], "file_globs": [] }
+      "suggest": {
+        "commands": [
+          "review"
+        ],
+        "keywords": [
+          "docx",
+          "pdf",
+          "xlsx"
+        ],
+        "file_globs": [
+          "*.docx",
+          "*.pdf",
+          "*.xlsx"
+        ]
+      }
     },
     {
       "name": "browser",
       "description": "Browser automation: a Chrome window the agent can read and click",
-      "suggest": { "commands": ["browse", "browser"], "keywords": ["open the page", "screenshot the site"], "file_globs": [] }
+      "suggest": {
+        "commands": [
+          "browse"
+        ],
+        "keywords": [
+          "open the page",
+          "screenshot the site"
+        ],
+        "file_globs": []
+      }
     },
     {
       "name": "chrome",
       "description": "Let the agent use your own Chrome, with your logins",
-      "suggest": { "commands": ["chrome"], "keywords": ["my chrome"], "file_globs": [] }
-    },
-    {
-      "name": "mcp-tools",
-      "description": "MCP server integration",
-      "suggest": { "commands": ["mcp"], "keywords": ["mcp server"], "file_globs": [] }
+      "suggest": {
+        "commands": [
+          "chrome"
+        ],
+        "keywords": [
+          "my chrome"
+        ],
+        "file_globs": []
+      }
     }
   ]
 }

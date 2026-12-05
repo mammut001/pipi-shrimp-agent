@@ -660,7 +660,7 @@ pub fn context(loader: &crate::session::ContextLoader, prompt: bool, out: &mut d
 
 /// `plugin commands`: `[{name, plugin, description, argumentHint}]`, `name` as it must be typed.
 pub fn plugin_commands(loader: &crate::session::ContextLoader, out: &mut dyn Write) -> i32 {
-    let list: Vec<serde_json::Value> = loader
+    let mut list: Vec<serde_json::Value> = loader
         .plugins()
         .commands()
         .iter()
@@ -673,6 +673,24 @@ pub fn plugin_commands(loader: &crate::session::ContextLoader, out: &mut dyn Wri
             })
         })
         .collect();
+    // Commands of published plugins that are not installed: sending one offers the install.
+    let taken: std::collections::HashSet<String> = loader
+        .plugins()
+        .commands()
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+    for (plugin, name, description) in crate::plugin_cmds::installable_commands() {
+        if !taken.contains(&name) {
+            list.push(serde_json::json!({
+                "name": name,
+                "plugin": plugin,
+                "description": crate::plugin_cmds::installable_description(&plugin, &description),
+                "argumentHint": null,
+                "installed": false,
+            }));
+        }
+    }
     let _ = writeln!(out, "{}", serde_json::Value::Array(list));
     0
 }

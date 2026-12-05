@@ -1062,6 +1062,10 @@ async fn handle_offer_effect(
                     chat.notice(format!("could not remember that choice: {e}"));
                 }
             }
+            // Its commands leave the menu with the "no".
+            let mut entries = crate::plugin_cmds::tui_command_entries(chat.context.plugins());
+            entries.extend(crate::plugin_cmds::tui_installable_entries());
+            chat.catalog.reset_plugin_entries(entries);
         }
         OfferEffect::Installed { input } => {
             // New commands and skills work now, without a restart: reload the registry, extend the

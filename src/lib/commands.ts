@@ -43,19 +43,24 @@ export function parseCommand(input: string): ParsedCommand | null {
   return { name: def?.name ?? word, arg: rest.join(' ').trim() };
 }
 
-/** A slash command of an enabled plugin, as `pipishrimp plugin commands` lists it. */
+/**
+ * A slash command of an enabled plugin, as `pipishrimp plugin commands` lists it. `installed:
+ * false` marks a command of a published plugin that is not installed yet: sending it offers the
+ * install (its description says so).
+ */
 export interface PluginCommand {
   name: string;
   plugin: string;
   description: string;
   argumentHint: string | null;
+  installed?: boolean;
 }
 
 export function pluginCommandDefs(list: PluginCommand[]): CommandDef[] {
   return list.map((c) => ({
     name: c.name,
     hint: c.argumentHint ?? undefined,
-    desc: `${c.description || 'plugin command'} (plugin ${c.plugin})`,
+    desc: c.installed === false ? c.description : `${c.description || 'plugin command'} (plugin ${c.plugin})`,
   }));
 }
 

@@ -20,7 +20,7 @@ of its own.
   | `config set model <id>` | `/model <id>` and the Settings model field (saved as the CLI default) |
   | `context`, `context --prompt` | `/context`, and the system prompt for a turn (the same context files the TUI loads) |
   | `plugin list` | `/plugins` |
-  | `plugin commands` | plugin slash commands for completion and `/help` |
+  | `plugin commands` | plugin slash commands for completion and `/help`, plus those of published plugins not installed yet (`installed: false`; sending one offers the install) |
   | `plugin expand </command args>` | a plugin slash command (e.g. `/browse`), expanded exactly as the TUI does; for an unknown command an uninstalled plugin provides, `{hint, plugin}` names it |
   | `pricing export` | the price table behind `/usage` and the status line cost |
 

@@ -41,9 +41,10 @@ pipishrimp (TUI / run)      PiPi Shrimp desktop
 - **Headless runs**: `pipishrimp run "…" --accept "cargo test"` exits 0 only if the check passes.
 - **Research loop**: `pipishrimp research` tries one change after another in git worktrees until the metric plateaus. See `docs/cli-research.md`.
 - **Plugins**: skills and slash commands (`pipishrimp plugin`). See `docs/cli-plugins.md`.
-- **Browser control**: `pipishrimp plugin install browser` gives the agent a Chrome window it can read and
-  click (Playwright MCP); the `chrome` plugin uses your own Chrome instead. Models that read images also see
-  the screenshots they take. See `docs/design/browser-automation.md`.
+- **Browser control**: `/browse <task>` gives the agent a Chrome window it can read and click (Playwright MCP);
+  `/chrome <task>` uses your own Chrome instead. The first use offers to install the plugin (or run
+  `pipishrimp plugin install browser`). Models that read images also see the screenshots they take. See
+  `docs/design/browser-automation.md`.
 
 ## Quick start
 

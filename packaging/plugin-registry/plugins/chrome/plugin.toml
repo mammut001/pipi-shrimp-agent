@@ -12,6 +12,10 @@ protocol   = 1
 [[skills]]
 path = "skills/your-chrome"
 
+[[commands]]
+name = "chrome"
+file = "commands/chrome.md"
+
 # Google's Chrome DevTools MCP server, pinned, attached to your running Chrome. Chrome asks you to
 # allow each connection. JavaScript evaluation, performance, memory and emulation tools are off.
 [[mcp_servers]]

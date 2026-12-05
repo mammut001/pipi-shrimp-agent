@@ -76,6 +76,42 @@ pub fn tui_command_entries(reg: &PluginRegistry) -> Vec<crate::tui::commands::Co
         .collect()
 }
 
+/// Commands of published plugins that are not installed yet: `(plugin, command, description)`.
+/// Typing one offers the install (TUI and desktop), so both list them with the installed ones.
+/// Empty with `--no-plugins`.
+pub fn installable_commands() -> Vec<(String, String, String)> {
+    let Some(ctx) = process_suggest_ctx() else {
+        return vec![];
+    };
+    pipishrimp_plugins::suggest::installable(pipishrimp_plugins::suggest::embedded(), &ctx)
+        .into_iter()
+        .map(|(h, c)| (h.name.clone(), c, h.description.clone()))
+        .collect()
+}
+
+/// The description shown for a command whose plugin is not installed yet.
+pub fn installable_description(plugin: &str, description: &str) -> String {
+    format!("{description} (\"{plugin}\" plugin, not installed: asks first)")
+}
+
+/// [`installable_commands`] as TUI autocomplete entries (they take the task as an argument).
+pub fn tui_installable_entries() -> Vec<crate::tui::commands::CommandEntry> {
+    use crate::tui::commands::{ArgKind, CommandEntry};
+    installable_commands()
+        .into_iter()
+        .map(|(plugin, name, description)| {
+            let mut e = CommandEntry::plugin(
+                &plugin,
+                &name,
+                &installable_description(&plugin, &description),
+            );
+            e.arg_kind = ArgKind::Free;
+            e.arg_required = true;
+            e
+        })
+        .collect()
+}
+
 /// What the suggestion matcher needs from disk: installed and dismissed plugins, and the
 /// built-in command names (which are never "unknown").
 pub fn suggest_ctx(paths: &Paths) -> pipishrimp_plugins::suggest::SuggestCtx {

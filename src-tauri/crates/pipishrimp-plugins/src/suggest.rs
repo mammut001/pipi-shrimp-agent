@@ -1,6 +1,7 @@
 //! Suggestions ("offer to download when needed"): a small table of hints baked into the binary,
-//! so suggesting needs no network. Only unknown slash commands trigger an offer in this version
-//! (`keywords` and `file_globs` are carried for later use).
+//! so suggesting needs no network. Clients list the suggested commands before their plugin is
+//! installed ([`installable`]), and typing one offers the install ([`match_command`]).
+//! `keywords` and `file_globs` are carried for later use.
 
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -94,6 +95,25 @@ pub fn match_command<'a>(input: &str, hints: &'a [Hint], ctx: &SuggestCtx) -> Op
     })
 }
 
+/// The suggested commands of every plugin that is neither installed nor dismissed, built-in names
+/// left out: `(hint, command)`, each command once. Typing one starts the offer, so clients list them
+/// next to the installed commands. Listing is not offering: `offered` does not apply.
+pub fn installable<'a>(hints: &'a [Hint], ctx: &SuggestCtx) -> Vec<(&'a Hint, String)> {
+    let mut out: Vec<(&Hint, String)> = Vec::new();
+    for h in hints {
+        if ctx.installed.contains(&h.name) || ctx.dismissed.contains(&h.name) {
+            continue;
+        }
+        for c in &h.suggest.commands {
+            let c = c.trim_start_matches('/').to_lowercase();
+            if !c.is_empty() && !ctx.builtin.contains(&c) && !out.iter().any(|(_, x)| *x == c) {
+                out.push((h, c));
+            }
+        }
+    }
+    out
+}
+
 /// The one-line offer text.
 pub fn offer_line(command: &str, plugin: &str) -> String {
     format!("/{command} comes from the \"{plugin}\" plugin (not installed). Install it? [y/N]")
@@ -124,10 +144,10 @@ mod tests {
     use crate::state::PluginState;
 
     #[test]
-    fn embedded_table_is_valid_and_covers_the_planned_plugins() {
+    fn embedded_table_is_valid_and_covers_the_published_plugins() {
         let h = embedded();
         let names: Vec<&str> = h.iter().map(|h| h.name.as_str()).collect();
-        for n in ["docs-skills", "orchestrator", "browser", "mcp-tools"] {
+        for n in ["docs-skills", "browser", "chrome"] {
             assert!(names.contains(&n), "{names:?}");
         }
         assert!(h.len() <= 8, "keep the list short");
@@ -136,6 +156,53 @@ mod tests {
         // the raw JSON also parses as a registry-style `suggest` per entry
         let v: serde_json::Value = serde_json::from_str(EMBEDDED).unwrap();
         assert_eq!(v["schema"], 1);
+    }
+
+    #[test]
+    fn every_hint_is_a_published_plugin_that_provides_its_commands() {
+        // Offering a plugin the default registry does not have, or a command it does not provide,
+        // would end in a failed install or "did not become available".
+        let index = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../packaging/plugin-registry/index.json");
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(index).unwrap()).unwrap();
+        for h in embedded() {
+            let entry = v["plugins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["name"] == h.name.as_str())
+                .unwrap_or_else(|| panic!("{} is not in the registry", h.name));
+            let provides = &entry["versions"][0]["provides"]["commands"];
+            for c in &h.suggest.commands {
+                assert!(
+                    provides.as_array().unwrap().iter().any(|p| p == c.as_str()),
+                    "{} does not provide /{c}",
+                    h.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn installable_lists_what_typing_would_offer() {
+        let hints = embedded();
+        let mut ctx = SuggestCtx {
+            builtin: ["review"].map(String::from).into(),
+            ..Default::default()
+        };
+        let names = |ctx: &SuggestCtx| {
+            installable(hints, ctx)
+                .into_iter()
+                .map(|(h, c)| format!("{}:{c}", h.name))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&ctx), ["browser:browse", "chrome:chrome"]);
+        ctx.builtin.clear();
+        ctx.installed.insert("browser".into());
+        ctx.dismissed.insert("chrome".into());
+        ctx.offered.insert("docs-skills".into());
+        assert_eq!(names(&ctx), ["docs-skills:review"]);
     }
 
     #[test]
@@ -160,9 +227,10 @@ mod tests {
             "qualified names are not suggested"
         );
         // built-ins are never unknown
-        assert_eq!(m("/orchestrate on", &ctx), None);
+        ctx.builtin.insert("browse".into());
+        assert_eq!(m("/browse example.com", &ctx), None);
         ctx.builtin.clear();
-        assert_eq!(m("/orchestrate on", &ctx), Some("orchestrator"));
+        assert_eq!(m("/chrome my inbox", &ctx), Some("chrome"));
         // installed, dismissed, offered: silent
         ctx.installed.insert("docs-skills".into());
         assert_eq!(m("/review", &ctx), None);

@@ -535,6 +535,55 @@ async fn plugin_expand_names_the_plugin_behind_an_unknown_command() {
     assert_eq!((code, o.trim()), (1, ""));
 }
 
+#[tokio::test]
+async fn plugin_commands_lists_published_commands_before_they_are_installed() {
+    // So `/browse` and `/chrome` can be found in the desktop's command menu; sending one offers
+    // the install.
+    let e = env();
+    let list = |e: &Env, no_plugins: bool| {
+        let mut c = e.cmd();
+        c.args(["plugin", "commands"]);
+        if no_plugins {
+            c.env("PIPISHRIMP_NO_PLUGINS", "1");
+        }
+        c
+    };
+    let (code, o, err) = out(list(&e, false)).await;
+    assert_eq!(code, 0, "{err}");
+    let v: Vec<serde_json::Value> = serde_json::from_str(o.trim()).unwrap();
+    let names: Vec<(&str, &str)> = v
+        .iter()
+        .map(|c| (c["plugin"].as_str().unwrap(), c["name"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("docs-skills", "review"),
+            ("browser", "browse"),
+            ("chrome", "chrome")
+        ]
+    );
+    assert!(v.iter().all(|c| c["installed"] == false));
+    assert!(
+        v[1]["description"]
+            .as_str()
+            .unwrap()
+            .ends_with("(\"browser\" plugin, not installed: asks first)"),
+        "{}",
+        v[1]
+    );
+    // A dismissed plugin is not listed, and nothing is with plugins off.
+    std::fs::write(
+        e.cfg.path().join("plugins.toml"),
+        "[suggestions]\ndismissed = [\"chrome\"]\n",
+    )
+    .unwrap();
+    let (_, o, _) = out(list(&e, false)).await;
+    assert!(!o.contains("\"chrome\""), "{o}");
+    let (_, o, _) = out(list(&e, true)).await;
+    assert_eq!(o.trim(), "[]");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn headless_hint_for_an_uninstalled_suggested_command() {
     let e = env();

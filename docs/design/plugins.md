@@ -415,11 +415,13 @@ without name or time) and prints sha256, size and the index entry; `--base-url` 
 entry into an `index.json` (versions added or replaced, an existing plugin's `suggest` kept, plugins and versions sorted,
 `updated` set to today, written atomically, an invalid existing index is never overwritten).
 
-**Suggestions.** `crates/pipishrimp-plugins/data/suggestions.json` (embedded with `include_str!`) holds hints for
-`docs-skills` (`review`), `orchestrator` (`orchestrate`, `agents`), `browser` (`browse`, `browser`) and `mcp-tools` (`mcp`),
-clearly marked as hints; suggesting needs no network. Only `commands` trigger an offer in this version (`keywords` and
-`file_globs` are carried but unused). A command that is a built-in is never "unknown", so the orchestrator hints stay dormant
-until it leaves the core. Offer flow in the TUI (`tui/offer.rs`, a pure state machine tested with a fake installer):
+**Suggestions.** `crates/pipishrimp-plugins/data/suggestions.json` (embedded with `include_str!`) holds hints for the
+plugins of the default registry: `docs-skills` (`review`), `browser` (`browse`) and `chrome` (`chrome`); a test checks that
+each one is in `packaging/plugin-registry/index.json` and provides its commands (an offer for a plugin the registry lacks
+ends in a failed install). Suggesting needs no network. Only `commands` are used in this version (`keywords` and
+`file_globs` are carried but unused): they are listed in the `/` menu (TUI) and in `plugin commands` (`installed: false`,
+desktop) before the plugin is installed, and typing one starts the offer. A dismissed plugin's commands leave the menu.
+Offer flow in the TUI (`tui/offer.rs`, a pure state machine tested with a fake installer):
 unknown `/cmd` matching an uninstalled plugin that is not in `plugins.toml` `[suggestions] dismissed` and was not offered this
 session -> one-line offer `[y/N]` -> `y`: background fetch of that index entry with a visible "fetching" notice -> consent
 summary (version, source, provides, permissions, "runs with your user permissions") and a second y/N -> `y`: background

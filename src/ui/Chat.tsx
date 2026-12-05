@@ -63,7 +63,7 @@ function Empty({ folder }: { folder: string | null }) {
     <div className="mt-24 text-center text-sm text-stone-500">
       <p className="text-base text-stone-800">What should we do{folder ? ` in ${folder}` : ''}?</p>
       <p className="mt-2">
-        Type <code>/</code> for commands, for example <code>/goal tests pass</code> or <code>/orchestrate</code>.
+        Type <code>/</code> for commands, for example <code>/browse find the release notes on example.com</code> or <code>/goal tests pass</code>.
       </p>
     </div>
   );

@@ -83,8 +83,10 @@ immediately (the plugin list, the `/` menu and the skills block of the system pr
 original input is run. `n`, Esc or Enter at the first question dismisses the offer and remembers it in
 `plugins.toml` (`[suggestions] dismissed = [...]`); each plugin is offered at most once per session.
 Nothing is fetched before the first `y` and nothing is installed without the second. Offline or an
-unreachable registry gives a one-line message. The built-in hints cover `docs-skills`, `orchestrator`,
-`browser` and `mcp-tools`. In headless mode `pipishrimp run "/review x"` prints
+unreachable registry gives a one-line message. The built-in hints cover the plugins published in the default
+registry: `docs-skills` (`/review`), `browser` (`/browse`) and `chrome` (`/chrome`). Their commands are in the `/`
+menu before they are installed, marked "not installed: asks first", so they can be found; the desktop app offers
+them the same way (a first yes, then the CLI's summary in a native dialog). In headless mode `pipishrimp run "/review x"` prints
 `hint: /review is provided by the "docs-skills" plugin: pipishrimp plugin install docs-skills` on stderr and
 sends the text unchanged. `/plugins` in the chat lists the installed plugins and their state.
 

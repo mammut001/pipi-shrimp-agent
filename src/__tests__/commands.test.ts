@@ -36,4 +36,17 @@ describe('plugin commands', () => {
     expect(helpText(extra)).toContain('/browse <task>');
     expect(helpText(extra)).toContain('(plugin browser)');
   });
+
+  it('a command of a plugin that is not installed yet is listed with what sending it does', () => {
+    const [def] = pluginCommandDefs([
+      {
+        name: 'chrome',
+        plugin: 'chrome',
+        description: 'Let the agent use your own Chrome ("chrome" plugin, not installed: asks first)',
+        argumentHint: null,
+        installed: false,
+      },
+    ]);
+    expect(def).toEqual({ name: 'chrome', hint: undefined, desc: 'Let the agent use your own Chrome ("chrome" plugin, not installed: asks first)' });
+  });
 });

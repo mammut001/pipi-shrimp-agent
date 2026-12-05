@@ -400,7 +400,8 @@ async fn real_main(cli: Cli) -> i32 {
             report(async {
                 let launcher = default_launcher()?;
                 let registry = pipishrimp_cli::plugin_cmds::load_registry();
-                let extra = pipishrimp_cli::plugin_cmds::tui_command_entries(&registry);
+                let mut extra = pipishrimp_cli::plugin_cmds::tui_command_entries(&registry);
+                extra.extend(pipishrimp_cli::plugin_cmds::tui_installable_entries());
                 tui::run_tui_with_commands(launcher.as_ref(), store, extra).await
             })
             .await
