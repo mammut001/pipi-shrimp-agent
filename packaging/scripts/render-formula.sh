@@ -25,6 +25,8 @@ sha256_of() {
 
 content="$(cat "$template")"
 content="${content//@VERSION@/$version}"
+# The template's own header ("do not publish as-is") must not end up in the published formula.
+content="$(printf '%s\n' "$content" | sed '/^# Template:/,/^# packaging\/scripts\/render-formula\.sh/d')"
 
 for target in aarch64-apple-darwin x86_64-apple-darwin \
               x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do

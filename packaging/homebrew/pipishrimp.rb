@@ -18,6 +18,8 @@ class Pipishrimp < Formula
   end
 
   on_linux do
+    depends_on "dbus"
+
     on_arm do
       url "@URL_AARCH64_UNKNOWN_LINUX_GNU@"
       sha256 "@SHA256_AARCH64_UNKNOWN_LINUX_GNU@"
@@ -26,10 +28,6 @@ class Pipishrimp < Formula
       url "@URL_X86_64_UNKNOWN_LINUX_GNU@"
       sha256 "@SHA256_X86_64_UNKNOWN_LINUX_GNU@"
     end
-  end
-
-  on_linux do
-    depends_on "dbus"
   end
 
   def install
