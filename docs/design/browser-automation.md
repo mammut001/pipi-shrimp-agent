@@ -11,7 +11,8 @@ in the TUI, in `pipishrimp run` and in the desktop app.
 
 Sources: `packaging/plugin-registry/plugins/{browser,chrome}`. Install with `pipishrimp plugin install browser`
 (or `chrome`). Both need Node.js (`npx`); the first start downloads the pinned package, and the turn shows
-"starting browser/playwright (the first start downloads it and can take a minute)" while it waits. Without Node.js the
+"starting browser/playwright (the first start downloads it and can take a minute)" while it waits (up to the
+plugin's `timeout_secs`, 120 s: the ~40 MB download is not cut off at the usual 30 s handshake limit). Without Node.js the
 transcript says so ("command 'npx' was not found on PATH: install Node.js 20 or newer"). The desktop app starts
 the core with the `PATH` of your login shell, so a Node.js from Homebrew, nvm or the installer is found even
 when the app was opened from the Finder or the Dock (which give apps only `/usr/bin:/bin:/usr/sbin:/sbin`).

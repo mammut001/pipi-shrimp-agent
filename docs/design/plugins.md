@@ -581,7 +581,8 @@ pass_env, cwd, timeout, log_path}` and `Supervisor::new(spec, SupervisorOptions 
 (`ClientCapabilityToolExecutor(PluginMcpToolExecutor(EngineToolExecutor))` in `engine_deps`, so the orchestrator
 wrapper sits on top). The registry is loaded on the first `list_tools_for` (nothing is read or started at CLI
 startup, `--version` is unchanged). Because `list_tools_for` is synchronous, the first one of a session blocks the
-calling thread (bounded by the server timeout, at most 30 s for the handshake) while the servers are started and
+calling thread (bounded by the server timeout: at most 120 s until the server has answered once in this process,
+because the first start of an `npx` server downloads it, then at most 30 s) while the servers are started and
 listed on a private one-thread tokio runtime that exists only when a plugin has MCP servers. Tool lists are cached
 per server and refreshed whenever the server was restarted. The engine's `MCPClientManager` is **not** used: it
 spawns its own child with a fixed command allow-list, no env scrubbing, process group or log capture, and it sends

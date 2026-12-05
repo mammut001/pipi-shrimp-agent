@@ -196,7 +196,9 @@ tools = [                               # what you claim about the server's tool
   updates, deleted with the plugin; pipishrimp 0.1.1+) are replaced in `args` and `env` values only. Other
   braces are left alone.
 - **When it runs.** Installing and `plugin info` / `doctor` never start anything. The first model turn of a session
-  starts the servers of enabled plugins (the model needs their tool list) and `--no-plugins` starts none. Servers
+  starts the servers of enabled plugins (the model needs their tool list; the turn waits up to the server's
+  `timeout_secs`, at most 120 s for its first start in the process, which may download it, and 30 s for a restart)
+  and `--no-plugins` starts none. Servers
   stop when the CLI exits (graceful, then the whole process group is killed, so children never outlive it; on
   Windows the process tree, with `taskkill /T`, and servers run with a hidden console of their own).
   A plugin installed, enabled, updated or removed while the core keeps running (the desktop app) takes effect at the

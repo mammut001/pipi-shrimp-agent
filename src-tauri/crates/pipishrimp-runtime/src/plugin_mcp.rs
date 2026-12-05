@@ -56,6 +56,23 @@ const MAX_LIST_PAGES: usize = 5;
 const MAX_JUNK_LINES: usize = 200;
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const INIT_TIMEOUT_CAP: Duration = Duration::from_secs(30);
+/// The same for a server that has not answered yet in this process: the first start of an
+/// `npx` server downloads it (Playwright MCP is about 40 MB).
+const FIRST_START_CAP: Duration = Duration::from_secs(120);
+
+/// How long a fresh process may take to answer the handshake, which is also how long a turn
+/// waits for its tool list: the server's `timeout_secs`, at most [`FIRST_START_CAP`] until it
+/// has answered once and [`INIT_TIMEOUT_CAP`] after that (restarts come from the package
+/// cache). Stopping a first start at 30 s on a slow network would throw the download away and
+/// fail the same way at every retry.
+fn handshake_limit(timeout_secs: u64, answered_before: bool) -> Duration {
+    let cap = if answered_before {
+        INIT_TIMEOUT_CAP
+    } else {
+        FIRST_START_CAP
+    };
+    Duration::from_secs(timeout_secs).min(cap)
+}
 
 // ------------------------------------------------------------ naming
 
@@ -610,7 +627,11 @@ impl ServerHandle {
     }
 
     fn init_timeout(&self) -> Duration {
-        Duration::from_secs(self.entry.decl.timeout_secs()).min(INIT_TIMEOUT_CAP)
+        handshake_limit(self.entry.decl.timeout_secs(), self.answered_before())
+    }
+
+    fn answered_before(&self) -> bool {
+        self.listing.lock().unwrap().is_some()
     }
 
     /// Not listed yet and able to start (a server that cannot start is reported, not "starting").
@@ -701,7 +722,12 @@ impl ServerHandle {
                     return Err(self.unavailable(msg));
                 }
                 Done::Timeout => {
-                    let msg = format!("MCP handshake timed out after {}s", init.as_secs());
+                    let mut msg = format!("MCP handshake timed out after {}s", init.as_secs());
+                    if !self.answered_before() {
+                        msg.push_str(
+                            " (its first start downloads it: check the network or the package registry)",
+                        );
+                    }
                     guard.fail(&msg);
                     return Err(self.unavailable(msg));
                 }
@@ -1282,6 +1308,17 @@ mod tests {
 
     fn t(p: &str, s: &str, n: &str) -> (String, String, String) {
         (p.into(), s.into(), n.into())
+    }
+
+    #[test]
+    fn a_first_start_may_take_longer_than_a_restart() {
+        let secs = |t: u64, answered: bool| handshake_limit(t, answered).as_secs();
+        // the browser plugins declare 120 s: a first start (download) gets it all
+        assert_eq!(secs(120, false), 120);
+        assert_eq!(secs(120, true), 30);
+        assert_eq!(secs(300, false), 120);
+        assert_eq!(secs(5, false), 5);
+        assert_eq!(secs(5, true), 5);
     }
 
     #[test]
