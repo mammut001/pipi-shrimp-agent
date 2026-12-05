@@ -48,6 +48,20 @@ describe('transcript', () => {
     expect(c.pending).toBeNull();
   });
 
+  it('a plugin server that cannot start stays in the transcript', () => {
+    let c = beginTurn(newChat('s1'), '/browse x');
+    const why = "plugin: MCP server 'browser/playwright' cannot be started: command 'npx' was not found on PATH";
+    c = applyEvent(c, ev(1, { type: 'status_update', message: 'thinking' }));
+    c = applyEvent(c, ev(2, { type: 'status_update', message: why }));
+    c = applyEvent(c, ev(3, { type: 'text_delta', content: 'No browser tools.' }));
+    c = applyEvent(c, ev(4, { type: 'turn_complete' }));
+    expect(c.blocks).toEqual([
+      { kind: 'user', text: '/browse x' },
+      { kind: 'notice', text: why },
+      { kind: 'assistant', text: 'No browser tools.' },
+    ]);
+  });
+
   it('an error ends the turn and drops the goal', () => {
     let c = { ...beginTurn(newChat('s1'), 'x'), goal: { condition: 'g', turns: 1 } };
     c = applyEvent(c, ev(1, { type: 'error', error: 'boom' }));

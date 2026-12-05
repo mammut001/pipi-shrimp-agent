@@ -9,6 +9,9 @@ of its own.
 - Binary resolution: `PIPISHRIMP_BIN`, then the bundled sidecar next to the app (`pnpm run build:sidecar`), then a
   development build. Commands that touch the keychain prefer the installed CLI, because macOS ties keychain access to
   the code signature.
+- The core gets `PATH` from the user's login shell (`core_bridge/login_path.rs`), as a terminal has it: an app
+  opened from the Finder or the Dock only gets `/usr/bin:/bin:/usr/sbin:/sbin`, where plugin MCP servers would not
+  find `npx` or `uvx`.
 - Besides the protocol, the shell runs a short allowlist of CLI subcommands (`cli_run` in `src-tauri/src/commands.rs`):
 
   | Command | Used for |

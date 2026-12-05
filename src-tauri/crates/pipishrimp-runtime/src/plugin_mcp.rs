@@ -628,7 +628,13 @@ impl ServerHandle {
             Ok(s) => s.take_failure_notice(),
             Err(_) => None,
         }
-        .unwrap_or_else(|| format!("MCP server '{}' has a problem: {message}", self.label()));
+        .unwrap_or_else(|| {
+            if message.starts_with("MCP server '") {
+                message.to_string()
+            } else {
+                format!("MCP server '{}' has a problem: {message}", self.label())
+            }
+        });
         if !self.notified.swap(true, Ordering::Relaxed) {
             self.notices
                 .lock()

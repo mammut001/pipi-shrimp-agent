@@ -80,6 +80,8 @@ export function newChat(sessionId: string, blocks: Block[] = []): Chat {
 }
 
 const DESTRUCTIVE = '⚠ destructive:';
+/** `pipishrimp_plugins::NOTICE_PREFIX`: a plugin process failed. */
+const PLUGIN_NOTICE = 'plugin: ';
 
 function appendText(blocks: Block[], kind: 'assistant' | 'reasoning', text: string): Block[] {
   const last = blocks[blocks.length - 1];
@@ -136,6 +138,9 @@ export function applyEvent(chat: Chat, e: CoreEvent): Chat {
       return notice(c, `tools cancelled: ${e.tools.map((t) => t.name).join(', ')}`);
     case 'status_update':
       if (e.message.startsWith(DESTRUCTIVE)) return { ...c, destructive: e.message.slice(DESTRUCTIVE.length).trim() };
+      // A plugin server that could not start (once per server per session): kept in the
+      // transcript, as headless `run` always prints it, or "no browser tools" has no reason.
+      if (e.message.startsWith(PLUGIN_NOTICE)) return { ...notice(c, e.message), status: e.message };
       return { ...c, status: e.message };
     case 'compaction':
       return notice(

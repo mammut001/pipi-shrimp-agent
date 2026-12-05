@@ -344,10 +344,24 @@ pub fn resolve_command_str(
             }
             Ok(fs::canonicalize(&p)?)
         }
-        CommandRef::Path(name) => find_on_path(name, path_var).ok_or_else(|| {
-            anyhow!("command '{name}' was not found on PATH (install it, or ship the server inside the package)")
+        CommandRef::Path(name) => find_on_path(name, path_var).ok_or_else(|| match install_hint(name) {
+            Some(hint) => anyhow!("command '{name}' was not found on PATH: {hint}"),
+            None => anyhow!("command '{name}' was not found on PATH (install it, or ship the server inside the package)"),
         }),
     }
+}
+
+/// What to install for a launcher that plugin servers commonly use (`npx` -> Node.js).
+fn install_hint(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "npx" | "node" | "npm" => "install Node.js 20 or newer (it provides npx), then restart",
+        "uvx" | "uv" => "install uv (https://docs.astral.sh/uv/), then restart",
+        "python3" | "python" => "install Python 3, then restart",
+        "docker" => "install Docker, then restart",
+        "bunx" | "bun" => "install Bun, then restart",
+        "deno" => "install Deno, then restart",
+        _ => return None,
+    })
 }
 
 /// File checks used by `Manifest::validate_files` (install and every load): packaged
@@ -636,6 +650,12 @@ env = ["HOME_OVERRIDE"]
         assert!(resolve_command(&decl("server"), &root, Some(&path)).is_ok());
         let e = resolve_command(&decl("server"), &root, None).unwrap_err();
         assert!(e.to_string().contains("not found on PATH"), "{e}");
+        // launchers people install themselves say what to install
+        let e = resolve_command(&decl("npx"), &root, Some(&path)).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "command 'npx' was not found on PATH: install Node.js 20 or newer (it provides npx), then restart"
+        );
         assert!(check_files(&[decl("bin/server")], &root).is_ok());
         assert!(check_files(&[decl("bin/missing")], &root).is_err());
         assert!(check_files(&[decl("npx")], &root).is_ok());

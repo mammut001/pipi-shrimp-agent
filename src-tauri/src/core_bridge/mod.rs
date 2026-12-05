@@ -4,6 +4,7 @@
 //! Tauri-free: events leave through the [`CoreEmitter`] trait so tests need no
 //! window. The Tauri commands live in `commands::core`.
 
+pub mod login_path;
 pub mod process;
 
 #[cfg(test)]

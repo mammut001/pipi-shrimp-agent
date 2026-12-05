@@ -13,6 +13,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            core_bridge::login_path::warm_up();
             let emitter = Arc::new(commands::TauriEmitter(app.handle().clone()));
             app.manage(core_bridge::CoreBridge::new(emitter));
             Ok(())

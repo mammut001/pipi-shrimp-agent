@@ -10,7 +10,10 @@ in the TUI, in `pipishrimp run` and in the desktop app.
 | `chrome` | Google [Chrome DevTools MCP](https://developer.chrome.com/docs/devtools/agents/use-cases/auto-connect) `chrome-devtools-mcp@1.15.0 --autoConnect` | The Chrome you already have open (144+), your tabs and logins | Tasks that need your real session. Chrome asks you to allow each connection |
 
 Sources: `packaging/plugin-registry/plugins/{browser,chrome}`. Install with `pipishrimp plugin install browser`
-(or `chrome`). Both need Node.js (`npx`); the first start downloads the pinned package.
+(or `chrome`). Both need Node.js (`npx`); the first start downloads the pinned package. Without Node.js the
+transcript says so ("command 'npx' was not found on PATH: install Node.js 20 or newer"). The desktop app starts
+the core with the `PATH` of your login shell, so a Node.js from Homebrew, nvm or the installer is found even
+when the app was opened from the Finder or the Dock (which give apps only `/usr/bin:/bin:/usr/sbin:/sbin`).
 
 ## Why not our own engine
 

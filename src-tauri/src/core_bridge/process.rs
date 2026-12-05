@@ -95,6 +95,10 @@ pub fn serve_command() -> Result<Command, String> {
     let bin = resolve_binary()?;
     let mut cmd = Command::new(bin);
     cmd.arg("serve");
+    // Plugin MCP servers (npx, uvx) are found the way a terminal finds them.
+    if let Some(path) = super::login_path::core_path() {
+        cmd.env("PATH", path);
+    }
     Ok(cmd)
 }
 
