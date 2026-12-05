@@ -23,6 +23,7 @@ pub fn run() {
             commands::core_respond,
             commands::core_stop,
             commands::cli_run,
+            commands::plugin_install,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

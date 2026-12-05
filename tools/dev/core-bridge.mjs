@@ -6,7 +6,9 @@
  *
  * Spawns `pipishrimp serve` (PIPISHRIMP_BIN, else src-tauri/target/debug/pipishrimp, else the one on
  * PATH) and relays JSON-RPC: POST /rpc and /respond, server-sent events on /events. POST /cli runs
- * the same allowlisted subcommands as the Tauri `cli_run` command (keep the two lists in step).
+ * the same allowlisted subcommands as the Tauri `cli_run` command (keep the two lists in step);
+ * POST /plugin-install stands in for the Tauri `plugin_install` command (the page asks instead of a
+ * native dialog).
  * Listens on 127.0.0.1 only.
  */
 import { spawn, execFile } from 'node:child_process';
@@ -30,6 +32,40 @@ export function allowed(args) {
     (a === 'plugin' && b === 'expand' && args.length === 3 && String(c).startsWith('/')) ||
     (a === 'pricing' && b === 'export' && args.length === 2)
   );
+}
+
+/** Same rules as `plugin_name_ok` / `summary_version` in src-tauri/src/commands.rs. */
+const pluginName = (s) => typeof s === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(s);
+const versionOk = (s) => typeof s === 'string' && /^[A-Za-z0-9.+-]{1,64}$/.test(s);
+
+function run(args, timeout) {
+  return new Promise((resolve) =>
+    execFile(BIN, args, { timeout }, (err, stdout, stderr) =>
+      resolve({ code: err ? (typeof err.code === 'number' ? err.code : -1) : 0, stdout, stderr }),
+    ),
+  );
+}
+
+/** `{name}`: the CLI's summary and version. `{name, version}`: install exactly that version. */
+async function pluginInstall(b) {
+  if (!pluginName(b.name)) return { ok: false, error: 'not a plugin name' };
+  if (b.version === undefined) {
+    const r = await run(['plugin', 'install', b.name], 120000);
+    const summary = r.stdout.trim();
+    const first = summary.split('\n')[0] ?? '';
+    const prefix = `Install plugin "${b.name}" `;
+    const version = first.startsWith(prefix) ? first.slice(prefix.length).trim() : '';
+    if (r.code !== 2 || !versionOk(version)) {
+      return { ok: false, error: r.stderr.trim().replace(/^error: /, '') || 'no install summary' };
+    }
+    return { ok: true, summary, version };
+  }
+  if (!versionOk(b.version)) return { installed: false, message: 'not a version' };
+  const r = await run(['plugin', 'install', `${b.name}@${b.version}`, '--yes'], 120000);
+  const line = r.stdout.split('\n').find((l) => l.startsWith('installed '));
+  return r.code === 0
+    ? { installed: true, message: line ?? 'installed' }
+    : { installed: false, message: r.stderr.trim() || r.stdout.trim() };
 }
 
 let core = null;
@@ -123,6 +159,8 @@ http
         );
         return;
       }
+      case '/plugin-install':
+        return json(await pluginInstall(b));
       default:
         res.statusCode = 404;
         return res.end();

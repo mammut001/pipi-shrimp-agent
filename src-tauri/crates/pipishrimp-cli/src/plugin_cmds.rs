@@ -87,10 +87,10 @@ pub fn suggest_ctx(paths: &Paths) -> pipishrimp_plugins::suggest::SuggestCtx {
     c
 }
 
-/// Stderr hint for headless `run "/review x"` when `/review` is an unknown command that an
-/// uninstalled plugin is known to provide. `None` when plugins are disabled, nothing matches or
-/// the plugin is already installed.
-pub fn headless_hint(prompt: &str) -> Option<String> {
+/// The uninstalled plugin that provides the unknown command in `prompt` (`/review x` ->
+/// `("docs-skills", "review")`). `None` when plugins are disabled, nothing matches, the plugin is
+/// installed or the user said no to it before.
+pub fn missing_plugin(prompt: &str) -> Option<(String, String)> {
     if pipishrimp_plugins::truthy(
         std::env::var(pipishrimp_plugins::DISABLE_ENV)
             .ok()
@@ -106,7 +106,14 @@ pub fn headless_hint(prompt: &str) -> Option<String> {
         &ctx,
     )?;
     let word = pipishrimp_plugins::suggest::command_word(prompt)?;
-    Some(pipishrimp_plugins::suggest::headless_hint(&word, &h.name))
+    Some((h.name.clone(), word))
+}
+
+/// Stderr hint for headless `run "/review x"` when `/review` is an unknown command that an
+/// uninstalled plugin is known to provide (see [`missing_plugin`]).
+pub fn headless_hint(prompt: &str) -> Option<String> {
+    let (plugin, word) = missing_plugin(prompt)?;
+    Some(pipishrimp_plugins::suggest::headless_hint(&word, &plugin))
 }
 
 /// [`suggest_ctx`] for this process; `None` when plugins are disabled (`--no-plugins`).

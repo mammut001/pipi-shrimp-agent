@@ -1,7 +1,7 @@
 /**
  * What the app needs from wherever it runs: a transport to `pipishrimp serve`, a way to run a few
- * read-mostly `pipishrimp` subcommands (the CLI owns the provider, key and default model) and a
- * folder picker.
+ * read-mostly `pipishrimp` subcommands (the CLI owns the provider, key and default model), a
+ * folder picker and a confirmed plugin install.
  *
  * Inside Tauri everything goes through the Rust shell. In a plain browser (`pnpm dev`) it goes
  * through the dev bridge (`node tools/dev/core-bridge.mjs`), which spawns the same CLI.
@@ -14,6 +14,12 @@ export interface CliResult {
   stderr: string;
 }
 
+export interface InstallResult {
+  installed: boolean;
+  /** `installed browser 1.0.0 -> ...`, `cancelled; nothing was installed` or the CLI's error. */
+  message: string;
+}
+
 export interface Host {
   transport: CoreTransport;
   /** Runs `pipishrimp <args>` (allowlisted on the other side), in `cwd` when given. */
@@ -21,6 +27,11 @@ export interface Host {
   pickFolder(): Promise<string | null>;
   /** Yes/no question (native dialog inside Tauri). */
   confirm(message: string): Promise<boolean>;
+  /**
+   * `pipishrimp plugin install <name>` after the user approves the CLI's summary of what it
+   * provides. Inside Tauri the shell asks (native dialog), so the webview cannot approve an install.
+   */
+  installPlugin(name: string): Promise<InstallResult>;
 }
 
 export const isTauri = (): boolean =>
@@ -47,9 +58,10 @@ export async function getHost(): Promise<Host> {
         const { ask } = await import('@tauri-apps/plugin-dialog');
         return ask(message, { kind: 'warning' });
       },
+      installPlugin: (name) => invoke<InstallResult>('plugin_install', { name }),
     };
   } else {
-    const { BridgeTransport, bridgeCli } = await import('./bridgeTransport');
+    const { BridgeTransport, bridgeCli, bridgeInstallPlugin } = await import('./bridgeTransport');
     host = {
       transport: new BridgeTransport(),
       cli: bridgeCli,
@@ -58,6 +70,7 @@ export async function getHost(): Promise<Host> {
         return p?.trim() || null;
       },
       confirm: async (message) => window.confirm(message),
+      installPlugin: bridgeInstallPlugin,
     };
   }
   return host;

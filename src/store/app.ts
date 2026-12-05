@@ -506,6 +506,28 @@ async function cliNotice(args: string[], cwd?: string): Promise<void> {
   say((r.ok ? r.stdout : r.stderr || r.stdout).trim() || '(nothing)');
 }
 
+/**
+ * An unknown command. When an uninstalled plugin provides it (the CLI names it), offer it the way
+ * the TUI does: ask, then the CLI's summary of what the plugin provides and a second yes, then
+ * install and run the command. Nothing is fetched before the first yes.
+ */
+async function offerPlugin(name: string, typed: string, folder: string | undefined, stdout: string): Promise<void> {
+  const miss = stdout.trim() ? (JSON.parse(stdout) as { hint?: string; plugin?: string }) : {};
+  if (!miss.plugin) return say(miss.hint ? `unknown command /${name}. ${miss.hint}` : `unknown command /${name} (try /help)`);
+  const plugin = miss.plugin;
+  if (!(await host!.confirm(`/${name} comes from the "${plugin}" plugin, which is not installed. Install it?`))) {
+    return say(`unknown command /${name}. ${miss.hint ?? ''}`.trim());
+  }
+  say(`fetching the "${plugin}" plugin…`);
+  const done = await host!.installPlugin(plugin);
+  say(done.message);
+  if (!done.installed) return;
+  void loadPluginCommands();
+  const again = await host!.cli(['plugin', 'expand', typed], folder);
+  if (!again.ok) return say(`the "${plugin}" plugin does not provide /${name}`);
+  return sendTurn(typed, (JSON.parse(again.stdout) as { prompt: string }).prompt);
+}
+
 export async function runCommand(name: string, arg: string, typed: string): Promise<void> {
   const s = get();
   const chat = currentChat(s);
@@ -581,11 +603,7 @@ export async function runCommand(name: string, arg: string, typed: string): Prom
         // A plugin command: the CLI expands it exactly like the TUI does (in this chat's folder).
         const folder = session?.projectFolder ?? s.draft?.folder ?? undefined;
         const r = await host!.cli(['plugin', 'expand', typed], folder);
-        if (!r.ok) {
-          // The CLI names the plugin that provides an unknown command, if one does.
-          const hint = r.stdout.trim() ? (JSON.parse(r.stdout) as { hint?: string }).hint : undefined;
-          return say(hint ? `unknown command /${name}. ${hint}` : `unknown command /${name} (try /help)`);
-        }
+        if (!r.ok) return offerPlugin(name, typed, folder, r.stdout);
         const x = JSON.parse(r.stdout) as { prompt: string; notice: string };
         return sendTurn(typed, x.prompt);
       }

@@ -530,6 +530,7 @@ async fn plugin_expand_names_the_plugin_behind_an_unknown_command() {
         v["hint"],
         "hint: /browse is provided by the \"browser\" plugin: pipishrimp plugin install browser"
     );
+    assert_eq!(v["plugin"], "browser", "the desktop offers to install it");
     let (code, o, _) = out(expand("/nothing special")).await;
     assert_eq!((code, o.trim()), (1, ""));
 }

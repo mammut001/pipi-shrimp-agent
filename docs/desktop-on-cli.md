@@ -18,8 +18,15 @@ of its own.
   | `context`, `context --prompt` | `/context`, and the system prompt for a turn (the same context files the TUI loads) |
   | `plugin list` | `/plugins` |
   | `plugin commands` | plugin slash commands for completion and `/help` |
-  | `plugin expand </command args>` | a plugin slash command (e.g. `/browse`), expanded exactly as the TUI does; for an unknown command an uninstalled plugin provides, `{hint}` says which one to install |
+  | `plugin expand </command args>` | a plugin slash command (e.g. `/browse`), expanded exactly as the TUI does; for an unknown command an uninstalled plugin provides, `{hint, plugin}` names it |
   | `pricing export` | the price table behind `/usage` and the status line cost |
+
+- One more shell command installs a plugin, the way the TUI offers one (`plugin_install`). Typing `/browse` without
+  the `browser` plugin asks "Install it?" (nothing is fetched before yes); the shell then runs
+  `plugin install browser`, which prints what the plugin provides and refuses without a terminal, shows that
+  summary in a native dialog, and on Install runs `plugin install browser@<version> --yes`, so exactly the version
+  shown is installed. The webview can ask for an install but cannot approve one. The command then runs; the core
+  picks up the plugin's tools with that turn.
 
 - Everything else goes through the core: sessions (`session.create/resume/list/messages/rename/delete/compact`),
   turns, permission answers, `models.list`, the orchestrator config (`config.get` / `config.set` key `orchestrator`)

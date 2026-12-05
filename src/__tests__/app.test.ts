@@ -9,6 +9,10 @@ import { FakeTransport, tick } from './fakeTransport';
 
 const cliCalls: Array<{ args: string[]; cwd?: string }> = [];
 let confirmAnswer = true;
+/** What the shell's install dialog answers, and the installs it was asked for. */
+let installAnswer = true;
+const installs: string[] = [];
+const installed = new Set<string>();
 const t = new FakeTransport();
 const host: Host = {
   transport: t,
@@ -25,14 +29,26 @@ const host: Host = {
     if (args[0] === 'plugin' && args[1] === 'expand') {
       return args[2].startsWith('/browse ')
         ? { ok: true, stdout: JSON.stringify({ prompt: `Use the browser tools to do this: ${args[2].slice(8)}`, notice: 'command: /browse (plugin browser)' }), stderr: '' }
-        : args[2].startsWith('/chrome')
-          ? { ok: false, stdout: JSON.stringify({ hint: 'hint: /chrome is provided by the "chrome" plugin: pipishrimp plugin install chrome' }), stderr: '' }
-          : { ok: false, stdout: '', stderr: '' };
+        : args[2].startsWith('/chrome') && installed.has('chrome')
+          ? { ok: true, stdout: JSON.stringify({ prompt: `In my Chrome: ${args[2].slice(8)}`, notice: 'command: /chrome (plugin chrome)' }), stderr: '' }
+          : args[2].startsWith('/chrome')
+            ? {
+                ok: false,
+                stdout: JSON.stringify({ hint: 'hint: /chrome is provided by the "chrome" plugin: pipishrimp plugin install chrome', plugin: 'chrome' }),
+                stderr: '',
+              }
+            : { ok: false, stdout: '', stderr: '' };
     }
     return { ok: true, stdout: 'ok', stderr: '' };
   },
   pickFolder: async () => '/work/app',
   confirm: async () => confirmAnswer,
+  async installPlugin(name) {
+    installs.push(name);
+    if (!installAnswer) return { installed: false, message: 'cancelled; nothing was installed' };
+    installed.add(name);
+    return { installed: true, message: `installed ${name} 1.0.0 -> /data/plugins/${name}/1.0.0` };
+  },
 };
 
 let seq = 0;
@@ -152,13 +168,35 @@ it('plugin commands are listed, expanded by the CLI in the chat folder and sent'
   expect(currentChat()!.blocks.some((b) => b.kind === 'user' && b.text === '/browse open example.com')).toBe(true);
 });
 
-it('an unknown command that a plugin provides says how to install it', async () => {
+it('an unknown command that a plugin provides offers to install it, like the TUI', async () => {
+  const texts = () => currentChat()!.blocks.map((b) => ('text' in b ? b.text : ''));
+  // "no" to the first question: nothing is fetched, the hint says how to install it later.
+  confirmAnswer = false;
   await submit('/chrome check my inbox');
   await settle();
+  confirmAnswer = true;
+  expect(installs).toEqual([]);
   expect(currentChat()!.blocks.at(-1)).toEqual({
     kind: 'notice',
     text: 'unknown command /chrome. hint: /chrome is provided by the "chrome" plugin: pipishrimp plugin install chrome',
   });
+  // "yes", then Cancel on the shell's summary dialog: nothing installed, no turn.
+  installAnswer = false;
+  const turns = t.callsOf('turn.send').length;
+  await submit('/chrome check my inbox');
+  await settle();
+  installAnswer = true;
+  expect(installs).toEqual(['chrome']);
+  expect(texts().slice(-2)).toEqual(['fetching the "chrome" plugin…', 'cancelled; nothing was installed']);
+  expect(t.callsOf('turn.send')).toHaveLength(turns);
+  // Both yes: installed, the command list reloads and the command runs.
+  const lists = cliCalls.filter((c) => c.args[1] === 'commands').length;
+  await submit('/chrome check my inbox');
+  await settle();
+  expect(installs).toEqual(['chrome', 'chrome']);
+  expect(texts()).toContain('installed chrome 1.0.0 -> /data/plugins/chrome/1.0.0');
+  expect(cliCalls.filter((c) => c.args[1] === 'commands').length).toBe(lists + 1);
+  expect(t.callsOf('turn.send').at(-1)!.params).toMatchObject({ text: 'In my Chrome: check my inbox' });
 });
 
 it('deleting asks first and leaves a draft in the same folder', async () => {

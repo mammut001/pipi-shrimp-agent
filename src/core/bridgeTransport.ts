@@ -5,7 +5,7 @@
  */
 import type { CoreExitInfo, CoreRequest, CoreWireEvent, RpcErrorBody } from './protocol';
 import { CoreRpcError, type CoreTransport } from './Transport';
-import type { CliResult } from './host';
+import type { CliResult, InstallResult } from './host';
 
 const BASE = (import.meta.env?.VITE_CORE_BRIDGE as string | undefined) ?? 'http://127.0.0.1:4317';
 
@@ -21,6 +21,20 @@ async function post<T>(path: string, body: unknown): Promise<T> {
 
 export function bridgeCli(args: string[], cwd?: string): Promise<CliResult> {
   return post<CliResult>('/cli', { args, cwd });
+}
+
+/**
+ * Development stand-in for the shell's `plugin_install`: the bridge returns the CLI's summary,
+ * the page asks, and the bridge installs the version that was shown.
+ */
+export async function bridgeInstallPlugin(name: string): Promise<InstallResult> {
+  const preview = await post<{ ok: boolean; summary?: string; version?: string; error?: string }>(
+    '/plugin-install',
+    { name },
+  );
+  if (!preview.ok || !preview.summary || !preview.version) throw new Error(preview.error || 'no install summary');
+  if (!window.confirm(preview.summary)) return { installed: false, message: 'cancelled; nothing was installed' };
+  return post<InstallResult>('/plugin-install', { name, version: preview.version });
 }
 
 type Listener<T> = (v: T) => void;

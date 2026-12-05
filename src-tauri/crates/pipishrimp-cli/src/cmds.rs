@@ -677,7 +677,8 @@ pub fn plugin_commands(loader: &crate::session::ContextLoader, out: &mut dyn Wri
     0
 }
 
-/// `plugin expand <input>`: `{prompt, notice}` for a plugin command, exit 1 for anything else.
+/// `plugin expand <input>`: `{prompt, notice}` for a plugin command, exit 1 for anything else
+/// (with `{hint, plugin}` when an uninstalled plugin provides the command).
 pub fn plugin_expand(
     loader: &crate::session::ContextLoader,
     input: &str,
@@ -692,10 +693,16 @@ pub fn plugin_expand(
             );
             0
         }
-        // Not a command; if an uninstalled plugin provides it, say which (as `run` does).
+        // Not a command; if an uninstalled plugin provides it, say which (as `run` does), so the
+        // desktop can offer to install it like the TUI does.
         None => {
-            if let Some(hint) = crate::plugin_cmds::headless_hint(input) {
-                let _ = writeln!(out, "{}", serde_json::json!({ "hint": hint }));
+            if let Some((plugin, word)) = crate::plugin_cmds::missing_plugin(input) {
+                let hint = pipishrimp_plugins::suggest::headless_hint(&word, &plugin);
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    serde_json::json!({ "hint": hint, "plugin": plugin })
+                );
             }
             1
         }
