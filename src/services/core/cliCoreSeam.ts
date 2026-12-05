@@ -20,7 +20,7 @@ import { useSettingsStore } from '../../store/settingsStore';
 import type { CoreClient } from './CoreClient';
 import type { CoreChatDeps } from './coreChatRuntime';
 import type { CorePermissionRequest } from './coreEventAdapter';
-import type { PermissionDecision, PermissionMode, ProviderConfig } from './protocol';
+import type { OrchestratorConfig, PermissionDecision, PermissionMode, ProviderConfig } from './protocol';
 
 export const CLI_CORE_LOCAL_STORAGE_KEY = 'pipishrimp.useCliCore';
 
@@ -68,6 +68,8 @@ export async function getSharedCoreClient(): Promise<CoreClient> {
     // Offer the browser tools to the core only where they exist (the Tauri webview).
     const capabilityRegistry = isTauriRuntime() ? createDesktopCapabilityRegistry() : undefined;
     sharedClient = new Client(new TauriCoreTransport(), { client: 'desktop', capabilityRegistry });
+    const { attachOrchestratorFeed } = await import('./orchestratorFeed');
+    attachOrchestratorFeed(sharedClient);
   }
   return sharedClient;
 }
@@ -133,12 +135,25 @@ export async function* runChatTurnViaCliCore(
     : args.options?.allowedTools?.length
       ? 'allow-read-only'
       : undefined;
+  const { useOrchestratorStore, buildOrchestratorOverride } = await import('../../store/orchestratorStore');
+  const { mode, workerModel } = useOrchestratorStore.getState();
+  let persisted: Partial<OrchestratorConfig> | null = null;
+  if (mode === 'on') {
+    try {
+      const v = (await client.getConfig('orchestrator')).value;
+      if (v && typeof v === 'object') persisted = v as Partial<OrchestratorConfig>;
+    } catch {
+      // no persisted config readable: fall back to the core defaults
+    }
+  }
+  const orchestrator = buildOrchestratorOverride(mode, workerModel, persisted);
   yield* runCoreChatTurn(deps, {
     sessionId: args.sessionId,
     messages: args.messages,
     projectRoot: args.projectRoot,
     signal: args.options?.signal,
     permissionMode,
+    orchestrator,
   });
 }
 

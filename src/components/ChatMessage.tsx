@@ -26,6 +26,7 @@ import { useUIStore } from '@/store';
 import { isExtraEnabled } from '@/store/extrasStore';
 import { isSafeMarkdownHref } from '@/utils/markdownSafety';
 import { rehypeSanitizeLite } from '@/utils/rehypeSanitizeLite';
+import { cacheLabel, usageText } from '@/utils/usageColors';
 
 // Lazy-loaded heavy components — split into separate chunks
 const LazyCodeBlock = lazy(() => import('./LazyCodeBlock'));
@@ -370,20 +371,23 @@ export const ChatMessage = memo(function ChatMessage({ message, isLatest = false
                   <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
                   </svg>
-                  <span>{t('chat.input')}: {message.token_usage.input_tokens.toLocaleString()}</span>
+                  <span className={usageText.input}>{t('chat.input')}: {message.token_usage.input_tokens.toLocaleString()}</span>
                 </span>
                 <span className="flex items-center gap-1">
                   <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 7h8m0 0v8m0-8l-8 8-4-4-6 6" />
                   </svg>
-                  <span>{t('chat.output')}: {message.token_usage.output_tokens.toLocaleString()}</span>
+                  <span className={usageText.output}>{t('chat.output')}: {message.token_usage.output_tokens.toLocaleString()}</span>
                 </span>
                 <span className="flex items-center gap-1">
                   <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 20l4-16m2 16l4-16M6 9h14M4 15h14" />
                   </svg>
-                  <span>{t('chat.total')}: {(message.token_usage.input_tokens + message.token_usage.output_tokens).toLocaleString()}</span>
+                  <span className={usageText.total}>{t('chat.total')}: {(message.token_usage.input_tokens + message.token_usage.output_tokens).toLocaleString()}</span>
                 </span>
+                {(message.token_usage.cache_read_tokens ?? 0) > 0 && (
+                  <span className={usageText.cached}>{cacheLabel('cached')}: {message.token_usage.cache_read_tokens!.toLocaleString()}</span>
+                )}
               </div>
             )}
           </div>

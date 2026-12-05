@@ -40,6 +40,7 @@ export interface Message {
   token_usage?: {                // Token usage for this message (assistant only)
     input_tokens: number;
     output_tokens: number;
+    cache_read_tokens?: number;
     model?: string;
   };
 }

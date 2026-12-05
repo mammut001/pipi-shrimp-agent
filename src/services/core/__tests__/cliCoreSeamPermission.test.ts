@@ -1,7 +1,13 @@
 const mockRunCoreChatTurn = jest.fn();
 
 jest.mock('../tauriTransport', () => ({ TauriCoreTransport: class {} }));
-jest.mock('../CoreClient', () => ({ CoreClient: class {} }));
+jest.mock('../CoreClient', () => ({
+  CoreClient: class {
+    onEvent() {
+      return () => undefined;
+    }
+  },
+}));
 jest.mock('../capabilities', () => ({ createDesktopCapabilityRegistry: () => undefined }));
 jest.mock('../coreChatRuntime', () => ({
   runCoreChatTurn: (...args: unknown[]) => mockRunCoreChatTurn(...args),

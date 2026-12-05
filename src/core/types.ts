@@ -18,6 +18,8 @@ export interface ToolExecutionResult {
 export interface TokenUsage {
   input_tokens: number;
   output_tokens: number;
+  /** Subset of input_tokens served from the prompt cache. */
+  cache_read_tokens?: number;
   model?: string;
 }
 

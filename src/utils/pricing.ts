@@ -20,16 +20,36 @@ export function calculateTokenCost(tokens: number, pricePerMillion: number): num
  * @param inputTokens - Number of input tokens
  * @param outputTokens - Number of output tokens
  * @param pricing - Model pricing configuration
+ * @param cacheReadTokens - Subset of inputTokens served from cache
  * @returns Total cost in USD
  */
 export function calculateRequestCost(
   inputTokens: number,
   outputTokens: number,
-  pricing: ModelPricing
+  pricing: ModelPricing,
+  cacheReadTokens = 0
 ): number {
-  const inputCost = calculateTokenCost(inputTokens, pricing.inputPrice);
+  const cached = Math.min(Math.max(cacheReadTokens, 0), Math.max(inputTokens, 0));
+  const inputCost = calculateTokenCost(inputTokens - cached, pricing.inputPrice)
+    + calculateTokenCost(cached, pricing.cacheReadPrice ?? 0.1 * pricing.inputPrice);
   const outputCost = calculateTokenCost(outputTokens, pricing.outputPrice);
   return inputCost + outputCost;
+}
+
+/** Share (0..1) of input tokens served from the prompt cache. */
+export function cacheShare(inputTokens: number, cacheReadTokens: number): number {
+  if (inputTokens <= 0 || cacheReadTokens <= 0) return 0;
+  return Math.min(1, cacheReadTokens / inputTokens);
+}
+
+/** USD saved by cache reads versus paying the full input price for them. */
+export function cacheSavings(
+  inputTokens: number,
+  cacheReadTokens: number,
+  pricing: ModelPricing
+): number {
+  const full = calculateRequestCost(inputTokens, 0, pricing);
+  return Math.max(0, full - calculateRequestCost(inputTokens, 0, pricing, cacheReadTokens));
 }
 
 /**

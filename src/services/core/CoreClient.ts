@@ -3,6 +3,7 @@ import {
   ERROR_CODES,
   PROTOCOL_VERSION,
   isTerminalEvent,
+  type AgentSummary,
   type ClientKind,
   type ConfigGetResult,
   type CoreEvent,
@@ -305,6 +306,12 @@ export class CoreClient {
   }
   listSessions(): Promise<SessionListResult> {
     return this.request('session.list', {});
+  }
+  listAgents(sessionId: string): Promise<{ agents: AgentSummary[] }> {
+    return this.request('agent.list', { sessionId });
+  }
+  cancelAgent(agentId: string): Promise<{ cancelled: boolean }> {
+    return this.request('agent.cancel', { agentId });
   }
   cancelTurn(sessionId: string, turnId?: string): Promise<TurnCancelResult> {
     return this.request('turn.cancel', { sessionId, turnId });

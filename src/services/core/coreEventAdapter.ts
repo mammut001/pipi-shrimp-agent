@@ -88,6 +88,9 @@ export function adaptCoreEvent(event: CoreEvent, hooks: AdapterHooks = {}): Engi
                 tokenUsage: {
                   input_tokens: event.tokenUsage.inputTokens,
                   output_tokens: event.tokenUsage.outputTokens,
+                  ...(event.tokenUsage.cacheReadTokens
+                    ? { cache_read_tokens: event.tokenUsage.cacheReadTokens }
+                    : {}),
                   ...(event.tokenUsage.model ? { model: event.tokenUsage.model } : {}),
                 },
               }

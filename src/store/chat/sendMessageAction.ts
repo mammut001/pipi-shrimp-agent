@@ -486,6 +486,9 @@ export function createSendMessageActionMethod(
           ? {
               input_tokens: tokenUsageResult.input_tokens,
               output_tokens: tokenUsageResult.output_tokens,
+              ...((tokenUsageResult.cache_read_tokens ?? 0) > 0
+                ? { cache_read_tokens: tokenUsageResult.cache_read_tokens }
+                : {}),
               model: tokenUsageResult.model || resolvedConfig!.model,
             }
           : undefined;

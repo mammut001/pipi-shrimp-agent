@@ -11,14 +11,15 @@ import { useChatStore, useSettingsStore, useUIStore } from '@/store';
 import { MAIN_LAYOUT_EDGE_TOGGLE_GUTTER_CLASS } from '@/layout/edgeToggleGutter';
 import { ChatMessage, ChatInput } from '@/components';
 import { SessionGoalTraceBar } from './SessionGoalTraceBar';
+import { OrchestratorPanel, WorkerDrawer } from './orchestrator';
 import { ChatWorkspaceModeToggle } from './ChatWorkspaceModeToggle';
 import { ChatTerminalDock } from './ChatTerminalDock';
 import { workspacePreviewChrome } from './SessionWorkspacePreview';
 import { t } from '@/i18n';
-import { calculateRequestCost, formatCostCompact } from '@/utils/pricing';
+import { ChatUsageFooter } from './ChatUsageFooter';
+import { calculateRequestCost } from '@/utils/pricing';
 import {
   getSessionTokenUsage,
-  formatTokenCount,
   processMessagesForDisplay,
 } from '@/utils/chat';
 import { getHiddenMessageCount, getVisibleMessageWindow } from './chat/messageWindowing';
@@ -74,6 +75,7 @@ export function ChatWorkspacePanel({
       sessionTokenUsage.input,
       sessionTokenUsage.output,
       pricing,
+      sessionTokenUsage.cached,
     );
   }, [currentSessionData?.messages, activeConfigId, apiConfigs, getModelPricing, sessionTokenUsage]);
 
@@ -125,8 +127,10 @@ export function ChatWorkspacePanel({
         }}
         onExpandPanel={() => setAgentPanelTab('goal')}
       />
+      <OrchestratorPanel chatSessionId={currentSessionId ?? ''} />
       {/* Messages List — min-h-0 allows this to shrink when terminal panel is open */}
       <div className="relative flex-1 min-h-0 w-full">
+        <WorkerDrawer chatSessionId={currentSessionId ?? ''} />
         <div
           ref={scrollContainerRef}
           onScroll={handleScroll}
@@ -231,15 +235,14 @@ export function ChatWorkspacePanel({
         </div>
       )}
 
-      {/* Session usage: one quiet line, like the CLI status bar */}
-      {hasMessages && sessionTokenUsage.total > 0 && (
-        <div className="px-4 py-1 text-center text-[11px] text-[#a09a90]">
-          {sessionCost > 0 && <span>{formatCostCompact(sessionCost)} · </span>}
-          <span>
-            {formatTokenCount(sessionTokenUsage.total)} {t('token.tokens')}
-          </span>
-          <span> ({t('chat.input')} {formatTokenCount(sessionTokenUsage.input)} / {t('chat.output')} {formatTokenCount(sessionTokenUsage.output)})</span>
-        </div>
+      {/* Session usage: coloured chips, one quiet line */}
+      {hasMessages && (
+        <ChatUsageFooter
+          input={sessionTokenUsage.input}
+          output={sessionTokenUsage.output}
+          cached={sessionTokenUsage.cached}
+          cost={sessionCost}
+        />
       )}
 
       <ChatInput />

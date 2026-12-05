@@ -245,3 +245,30 @@
   @apply px-3 py-1.5 text-xs font-medium rounded-lg transition-all duration-150 active:scale-[0.98];
 }
 
+
+/* Orchestrator graph animations (orch-*); all disabled for reduced motion. */
+@keyframes orch-pulse { 0%, 100% { transform: scale(1); opacity: 0.7; } 50% { transform: scale(1.18); opacity: 0.15; } }
+@keyframes orch-flow { to { stroke-dashoffset: -14; } }
+@keyframes orch-draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+@keyframes orch-pop { from { transform: scale(0.6); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+@keyframes orch-slide { from { transform: translateX(16px); opacity: 0; } to { transform: translateX(0); opacity: 1; } }
+@keyframes orch-breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+@keyframes orch-fade { from { opacity: 0; } to { opacity: 1; } }
+
+.orch-pulse { animation: orch-pulse 1.8s ease-in-out infinite; }
+.orch-flow { animation: orch-flow 0.8s linear infinite; }
+.orch-draw { stroke-dasharray: 1; animation: orch-draw 0.4s ease-out both; }
+.orch-pop { animation: orch-pop 0.3s ease-out both; }
+.orch-slide { animation: orch-slide 0.2s ease-out both; }
+.orch-breathe { animation: orch-breathe 1.6s ease-in-out infinite; }
+.orch-fade { animation: orch-fade 0.3s ease-out both; }
+
+@media (prefers-reduced-motion: reduce) {
+  .orch-pulse, .orch-flow, .orch-draw, .orch-pop, .orch-slide, .orch-breathe, .orch-fade {
+    animation: none;
+  }
+  .orch-draw { stroke-dasharray: none; }
+}
+
+.orch-node:focus:not(:focus-visible) { outline: none; }
+.orch-node:focus-visible { outline: 2px solid #2f251a; outline-offset: 2px; }

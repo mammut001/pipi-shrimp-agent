@@ -1,0 +1,157 @@
+/** @jest-environment jsdom */
+import { act, fireEvent, render, screen } from '@testing-library/react';
+
+import { useOrchestratorStore, type OrchWorker } from '@/store/orchestratorStore';
+import { OrchestratorPanel } from '../OrchestratorPanel';
+import { WorkerDrawer } from '../WorkerDrawer';
+import { formatUsd, roleTheme, statusTheme, truncate } from '../orchestratorTheme';
+
+jest.mock('@/i18n', () => ({
+  t: (key: string, o?: Record<string, string | number>) => {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    let s: string = (require('@/i18n/locales/en-US').default as Record<string, string>)[key] ?? key;
+    for (const [k, v] of Object.entries(o ?? {})) s = s.replace(`{${k}}`, String(v));
+    return s;
+  },
+}));
+
+const cancel = jest.fn(async () => undefined);
+jest.mock('@/services/core/orchestratorFeed', () => ({
+  cancelOrchestratorWorker: (id: string) => cancel(id),
+}));
+
+const worker = (over: Partial<OrchWorker>): OrchWorker => ({
+  agentId: 'a1',
+  agentSessionId: 'ws1',
+  role: 'code',
+  model: 'm',
+  task: 'Implement the thing',
+  status: 'running',
+  startedAtMs: Date.now(),
+  elapsedMs: null,
+  lastActivity: 'reading file',
+  activity: [{ kind: 'tool', summary: 'read x' }],
+  transcript: [
+    { kind: 'text', text: 'hello transcript' },
+    { kind: 'tool', id: 't1', name: 'read_file', args: '{"p":1}', result: 'res', isError: false },
+  ],
+  summary: null,
+  usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 50 },
+  costUsd: 0.01,
+  ...over,
+});
+
+function seed(workers: OrchWorker[], cost = null as null | { orchestratorUsd: number; workersUsd: number; savedEstimateUsd: number | null }) {
+  useOrchestratorStore.setState({
+    chatToCore: { chat: 'core' },
+    sessions: {
+      core: {
+        coreSessionId: 'core',
+        order: workers.map((w) => w.agentId),
+        workers: Object.fromEntries(workers.map((w) => [w.agentId, w])),
+        cost,
+      },
+    },
+  });
+}
+
+beforeEach(() => {
+  cancel.mockClear();
+  useOrchestratorStore.getState().reset();
+  useOrchestratorStore.getState().setMode('auto');
+});
+
+describe('theme', () => {
+  it('maps status, role and formats', () => {
+    expect(statusTheme('done').glyph).toBe('✓');
+    expect(statusTheme('failed').glyph).toBe('✕');
+    expect(statusTheme('timed_out').glyph).not.toBe(statusTheme('failed').glyph);
+    expect(roleTheme('explore').chip).toContain('sky');
+    expect(roleTheme('code').chip).toContain('violet');
+    expect(truncate('x'.repeat(40), 28)).toHaveLength(28);
+    expect(formatUsd(0.12345)).toBe('$0.1235');
+    expect(formatUsd(2.345)).toBe('$2.35');
+  });
+});
+
+describe('OrchestratorPanel', () => {
+  it('renders one node per worker with aria labels and glyphs, and selects on click/keyboard', () => {
+    seed([worker({}), worker({ agentId: 'a2', status: 'failed', role: 'review' })]);
+    render(<OrchestratorPanel chatSessionId="chat" />);
+    const n1 = screen.getByTestId('orch-node-a1');
+    const n2 = screen.getByTestId('orch-node-a2');
+    expect(n1.getAttribute('aria-label')).toContain('Implement the thing');
+    expect(n2.getAttribute('data-status')).toBe('failed');
+    expect(screen.getByTestId('orch-glyph-a2').textContent).toBe('✕');
+    fireEvent.click(n1);
+    expect(useOrchestratorStore.getState().selected).toEqual({ coreSessionId: 'core', agentId: 'a1' });
+    fireEvent.keyDown(n2, { key: 'Enter' });
+    expect(useOrchestratorStore.getState().selected?.agentId).toBe('a2');
+    expect(screen.getByTestId('orch-selected-ring')).toBeTruthy();
+  });
+
+  it('shows cost pills and counter; saved only when positive', () => {
+    seed([worker({})], { orchestratorUsd: 0.5, workersUsd: 0.25, savedEstimateUsd: 0 });
+    const { rerender } = render(<OrchestratorPanel chatSessionId="chat" />);
+    expect(screen.getByText(/0\.5000/)).toBeTruthy();
+    expect(screen.getByText('1 running / 1 total')).toBeTruthy();
+    expect(screen.queryByText(/saved/)).toBeNull();
+    seed([worker({})], { orchestratorUsd: 0.5, workersUsd: 0.25, savedEstimateUsd: 0.1 });
+    rerender(<OrchestratorPanel chatSessionId="chat" />);
+    expect(screen.getByText(/saved \$0\.1000/)).toBeTruthy();
+  });
+
+  it('mode control calls setMode; model input only when on; empty state', () => {
+    render(<OrchestratorPanel chatSessionId="chat" />);
+    expect(screen.queryByPlaceholderText('worker model')).toBeNull();
+    fireEvent.click(screen.getByText('on'));
+    expect(useOrchestratorStore.getState().mode).toBe('on');
+    expect(screen.getByTestId('orch-empty')).toBeTruthy();
+    const input = screen.getByPlaceholderText('worker model');
+    fireEvent.change(input, { target: { value: 'gpt-x' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(useOrchestratorStore.getState().workerModel).toBe('gpt-x');
+  });
+
+  it('collapse hides the graph but keeps the bar', () => {
+    seed([worker({})]);
+    render(<OrchestratorPanel chatSessionId="chat" />);
+    fireEvent.click(screen.getByLabelText('Collapse orchestrator graph'));
+    expect(screen.queryByTestId('orch-graph')).toBeNull();
+    expect(screen.getByTestId('orch-bar')).toBeTruthy();
+  });
+});
+
+describe('WorkerDrawer', () => {
+  const open = () => act(() => useOrchestratorStore.getState().select({ coreSessionId: 'core', agentId: 'a1' }));
+
+  it('renders null with no selection', () => {
+    seed([worker({})]);
+    const { container } = render(<WorkerDrawer chatSessionId="chat" />);
+    expect(container.firstChild).toBeNull();
+  });
+
+  it('running: shows task/transcript, cancels, closes on Escape', () => {
+    seed([worker({})]);
+    render(<WorkerDrawer chatSessionId="chat" />);
+    open();
+    expect(screen.getByText('Implement the thing')).toBeTruthy();
+    expect(screen.getByText('hello transcript')).toBeTruthy();
+    expect(screen.getByText('read_file', { exact: false })).toBeTruthy();
+    expect(screen.getByText(/cached 50 \(50%\)/)).toBeTruthy();
+    fireEvent.click(screen.getByText('Cancel worker'));
+    expect(cancel).toHaveBeenCalledWith('a1');
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(useOrchestratorStore.getState().selected).toBeNull();
+    expect(screen.queryByTestId('worker-drawer')).toBeNull();
+  });
+
+  it('finished: shows summary and no cancel button', () => {
+    seed([worker({ status: 'done', elapsedMs: 65000, summary: 'All finished' })]);
+    render(<WorkerDrawer chatSessionId="chat" />);
+    open();
+    expect(screen.getByTestId('drawer-summary').textContent).toBe('All finished');
+    expect(screen.queryByText('Cancel worker')).toBeNull();
+    expect(screen.getByText('1m 05s')).toBeTruthy();
+  });
+});

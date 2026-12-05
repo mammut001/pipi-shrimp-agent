@@ -8,6 +8,7 @@ import {
 } from '../coreChatRuntime';
 import { adaptCoreEvent } from '../coreEventAdapter';
 import type { EngineEvent } from '../../../core/types';
+import { useOrchestratorStore } from '../../../store/orchestratorStore';
 import { collect, ev, FakeTransport, tick } from './fakeTransport';
 
 const provider = { id: 'anthropic', style: 'anthropic', baseUrl: 'https://x', model: 'm', apiKey: 'sk-secret' };
@@ -199,5 +200,26 @@ describe('adapter + helpers', () => {
     expect(
       extractLastUserText([{ role: 'user', content: [{ type: 'text', text: 'a' }, { type: 'image' }, { text: 'b' }] }]),
     ).toBe('a\nb');
+  });
+});
+
+describe('runCoreChatTurn orchestrator wiring', () => {
+  const turn = [{ type: 'turn_complete', tokenUsage: { inputTokens: 1, outputTokens: 1, model: 'm' } }];
+
+  it('sends orchestrator only when defined and links the chat to the core session', async () => {
+    useOrchestratorStore.getState().reset();
+    const { t, deps } = setup();
+    t.handlers['agent.list'] = () => ({ agents: [] });
+    scriptTurn(t, turn);
+    await collect(runCoreChatTurn(deps, { sessionId: 'ts-1', text: 'a' }));
+    expect(t.callsOf('turn.send')[0].params).not.toHaveProperty('orchestrator');
+    expect(useOrchestratorStore.getState().chatToCore['ts-1']).toBe('core-s1');
+    expect(t.callsOf('agent.list')).toHaveLength(0);
+
+    scriptTurn(t, turn);
+    await collect(runCoreChatTurn(deps, { sessionId: 'ts-1', text: 'b', orchestrator: { enabled: true } }));
+    expect(t.callsOf('turn.send')[1].params.orchestrator).toEqual({ enabled: true });
+    await tick();
+    expect(t.callsOf('agent.list')[0].params).toEqual({ sessionId: 'core-s1' });
   });
 });

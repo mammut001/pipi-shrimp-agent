@@ -59,6 +59,41 @@ export interface TokenUsageWire {
   inputTokens: number;
   outputTokens: number;
   model?: string | null;
+  /** Part of `inputTokens` the provider served from its prompt cache (absent when 0). */
+  cacheReadTokens?: number;
+}
+
+// ---- Orchestrator mode (a main agent that spawns worker agents) ----
+
+export type AgentRole = 'explore' | 'code' | 'review' | 'general';
+export type AgentStatus = 'running' | 'done' | 'failed' | 'cancelled' | 'timed_out';
+export type AgentActivityKind = 'text' | 'tool' | 'status';
+
+export interface OrchestratorConfig {
+  enabled: boolean;
+  orchestratorModel?: string;
+  workerModels?: Partial<Record<AgentRole, string>>;
+  defaultWorkerModel?: string;
+  maxConcurrent?: number;
+  workerMaxToolRounds?: number;
+  workerTimeoutSecs?: number;
+  autoContinue?: boolean;
+}
+
+/** One item of `agent.list`. Note: `sessionId` here is the WORKER's session id. */
+export interface AgentSummary {
+  agentId: string;
+  parentSessionId: string;
+  sessionId: string;
+  role: AgentRole;
+  model: string;
+  task: string;
+  status: AgentStatus;
+  elapsedMs: number;
+  usage?: TokenUsageWire | null;
+  costUsd?: number | null;
+  lastActivity?: string | null;
+  summary?: string | null;
 }
 
 // ---- Requests / results ----
@@ -119,6 +154,11 @@ export interface TurnOverrides {
   toolGate?: boolean;
   /** Context window (tokens) for this turn's automatic compaction threshold. */
   contextWindow?: number;
+  /**
+   * Orchestrator mode for this turn. Absent = the core's persisted `orchestrator` config decides;
+   * `{ enabled: false }` forces it off.
+   */
+  orchestrator?: OrchestratorConfig;
 }
 
 /** See `PathRewrite` in pipishrimp-protocol: whole-component prefix mapping, `except` prefixes stay as-is. */
@@ -213,6 +253,8 @@ export interface MethodMap {
   'config.get': [{ key: string }, ConfigGetResult];
   'run.start': [RunStartParams, RunStartResult];
   'events.replay': [EventsReplayParams, EventsReplayResult];
+  'agent.list': [{ sessionId: string }, { agents: AgentSummary[] }];
+  'agent.cancel': [{ agentId: string }, { cancelled: boolean }];
 }
 export type CoreMethod = keyof MethodMap;
 
@@ -250,7 +292,35 @@ export type CoreEventBody =
       summarizedMessages: number;
     }
   | { type: 'turn_complete'; tokenUsage?: TokenUsageWire | null }
-  | { type: 'error'; error: string };
+  | { type: 'error'; error: string }
+  // Orchestrator mode. The envelope `sessionId` is the PARENT session for these four; a worker's
+  // own text/tool events flow under its `agentSessionId`. agent_activity, agent_finished and
+  // cost_update carry `turnId: null`, so only CoreClient.onEvent listeners see them.
+  | {
+      type: 'agent_started';
+      agentId: string;
+      parentSessionId: string;
+      agentSessionId: string;
+      role: AgentRole;
+      model: string;
+      task: string;
+    }
+  | { type: 'agent_activity'; agentId: string; kind: AgentActivityKind; summary: string }
+  | {
+      type: 'agent_finished';
+      agentId: string;
+      status: AgentStatus;
+      summary: string;
+      usage: TokenUsageWire | null;
+      costUsd: number | null;
+      elapsedMs: number;
+    }
+  | {
+      type: 'cost_update';
+      orchestratorUsd: number;
+      workersUsd: number;
+      savedEstimateUsd: number | null;
+    };
 
 export type CoreEvent = EventBase & CoreEventBody;
 export type CoreEventType = CoreEventBody['type'];

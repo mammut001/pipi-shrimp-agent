@@ -1,9 +1,12 @@
 import type { EngineEvent } from '../../core/types';
 import type { CoreClient } from './CoreClient';
 import { CoreRpcError } from './Transport';
+import { useOrchestratorStore } from '../../store/orchestratorStore';
+import { hydrateOrchestrator } from './orchestratorFeed';
 import { adaptCoreEvent, type CorePermissionRequest } from './coreEventAdapter';
 import {
   ERROR_CODES,
+  type OrchestratorConfig,
   type PermissionDecision,
   type PermissionMode,
   type ProviderConfig,
@@ -30,6 +33,8 @@ export interface CoreChatTurnInput {
   permissionMode?: PermissionMode;
   acceptCommands?: string[];
   signal?: AbortSignal;
+  /** Orchestrator override for this turn; omit to let the core's persisted config decide. */
+  orchestrator?: OrchestratorConfig;
 }
 
 interface SessionBinding {
@@ -82,11 +87,16 @@ export async function ensureProvider(deps: CoreChatDeps): Promise<void> {
 async function ensureSession(deps: CoreChatDeps, input: CoreChatTurnInput): Promise<SessionBinding> {
   const gen = deps.client.generation;
   const existing = bindings.get(input.sessionId);
-  if (existing && existing.generation === gen) return existing;
+  const link = useOrchestratorStore.getState().linkChat;
+  if (existing && existing.generation === gen) {
+    link(input.sessionId, existing.coreSessionId);
+    return existing;
+  }
   if (existing) {
     try {
       await deps.client.resumeSession(existing.coreSessionId);
       existing.generation = gen;
+      link(input.sessionId, existing.coreSessionId);
       return existing;
     } catch {
       // fall through: core lost the session, create a fresh one
@@ -102,6 +112,7 @@ async function ensureSession(deps: CoreChatDeps, input: CoreChatTurnInput): Prom
     activeTurnId: null,
   };
   bindings.set(input.sessionId, binding);
+  link(input.sessionId, binding.coreSessionId);
   return binding;
 }
 
@@ -163,6 +174,7 @@ export async function* runCoreChatTurn(
       executionMode: input.executionMode,
       permissionMode: input.permissionMode,
       acceptCommands: input.acceptCommands,
+      ...(input.orchestrator ? { orchestrator: input.orchestrator } : {}),
     });
   } catch (err) {
     yield { type: 'error', error: mapCoreError(err), sessionId: input.sessionId };
@@ -199,6 +211,11 @@ export async function* runCoreChatTurn(
     for await (const ev of stream) {
       const out = adaptCoreEvent(ev, { sessionId: input.sessionId, onPermissionRequest });
       for (const e of out) yield e;
+    }
+    const coreId = binding.coreSessionId;
+    const known = useOrchestratorStore.getState().sessions[coreId];
+    if (input.orchestrator?.enabled || (known && known.order.length > 0)) {
+      void hydrateOrchestrator(deps.client, coreId);
     }
   } finally {
     binding.activeTurnId = null;
