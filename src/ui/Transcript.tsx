@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 
-import { toolSummary, truncate } from '@/lib/format';
+import { toolResultText, toolSummary, truncate } from '@/lib/format';
 import type { Block } from '@/lib/transcript';
 import { Markdown } from './Markdown';
 
@@ -17,7 +17,7 @@ function ToolBlock({ b }: { b: Extract<Block, { kind: 'tool' }> }) {
         <pre className="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-stone-500">{b.args}</pre>
         {b.result !== null && (
           <pre className={`max-h-72 overflow-auto whitespace-pre-wrap font-mono text-[11px] ${b.isError ? 'text-red-700' : 'text-stone-700'}`}>
-            {b.result || '(no output)'}
+            {toolResultText(b.result) || '(no output)'}
           </pre>
         )}
       </div>

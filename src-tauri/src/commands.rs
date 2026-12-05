@@ -62,8 +62,9 @@ pub fn cli_allowed(args: &[String]) -> bool {
             | ["context"]
             | ["context", "--prompt"]
             | ["plugin", "list"]
+            | ["plugin", "commands"]
             | ["pricing", "export"]
-    )
+    ) || matches!(a.as_slice(), ["plugin", "expand", input] if input.starts_with('/'))
 }
 
 async fn run_cli(
@@ -131,6 +132,14 @@ mod tests {
         assert!(!cli_allowed(&v(&["config", "set", "provider", "x"])));
         assert!(!cli_allowed(&v(&["run", "rm -rf /"])));
         assert!(!cli_allowed(&v(&["logout"])));
+        assert!(cli_allowed(&v(&["plugin", "commands"])));
+        assert!(cli_allowed(&v(&[
+            "plugin",
+            "expand",
+            "/browse example.com"
+        ])));
+        assert!(!cli_allowed(&v(&["plugin", "expand", "--help"])));
+        assert!(!cli_allowed(&v(&["plugin", "remove", "browser"])));
         assert!(!cli_allowed(&v(&["config", "export", "--extra"])));
         assert!(!cli_allowed(&v(&[])));
     }

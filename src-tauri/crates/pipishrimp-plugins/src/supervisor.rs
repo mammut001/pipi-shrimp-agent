@@ -47,6 +47,12 @@ pub fn log_path(paths: &Paths, plugin: &str, name: &str) -> PathBuf {
         .join(format!("{name}.log"))
 }
 
+/// `<data dir>/plugins/<plugin>/data`: the `{data_dir}` placeholder. Kept across updates,
+/// removed with the plugin.
+pub fn data_dir(paths: &Paths, plugin: &str) -> PathBuf {
+    paths.plugin_dir(plugin).join("data")
+}
+
 /// Everything needed to start one plugin process.
 #[derive(Debug, Clone)]
 pub struct PluginProcessSpec {

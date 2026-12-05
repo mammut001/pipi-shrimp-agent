@@ -36,15 +36,28 @@ export function truncate(s: string, n: number): string {
 }
 
 /** One line for a tool call: `bash ls -la`, `read_file src/a.ts`, else the raw arguments. */
+/** `browser__playwright__browser_click` (a plugin's MCP tool) -> `browser_click`; built-ins unchanged. */
+export function shortToolName(name: string): string {
+  const parts = name.split('__');
+  return parts.length >= 3 ? parts[parts.length - 1] : name;
+}
+
 export function toolSummary(name: string, args: string): string {
+  const short = shortToolName(name);
   try {
     const v = JSON.parse(args) as Record<string, unknown>;
-    const first = ['command', 'cmd', 'path', 'file_path', 'pattern', 'url', 'query']
+    const first = ['command', 'cmd', 'path', 'file_path', 'pattern', 'url', 'query', 'element', 'text']
       .map((k) => v[k])
       .find((x) => typeof x === 'string');
-    if (typeof first === 'string') return `${name} ${first}`;
+    if (typeof first === 'string') return `${short} ${first}`;
   } catch {
     // not JSON
   }
-  return `${name} ${args}`;
+  return `${short} ${args}`;
+}
+
+/** A plugin tool's result without the untrusted-data wrapper the core adds for the model. */
+export function toolResultText(result: string): string {
+  const m = /^\[Output of plugin [^\n]*\]\n<plugin-tool-output>\n([\s\S]*)\n<\/plugin-tool-output>$/.exec(result);
+  return m ? m[1] : result;
 }

@@ -163,6 +163,13 @@ enum PluginCmd {
     },
     /// List installed plugins
     List,
+    /// The enabled plugins' slash commands as JSON (for GUI clients)
+    #[command(hide = true)]
+    Commands,
+    /// Expand `/command args` as the chat would and print `{prompt, notice}` as JSON (for GUI
+    /// clients); exit code 1 when the input is not a plugin command
+    #[command(hide = true)]
+    Expand { input: String },
     /// Show one plugin's manifest, status and declared permissions
     Info { name: String },
     /// Enable an installed plugin
@@ -667,6 +674,15 @@ async fn plugin(action: PluginCmd) -> i32 {
             }
         }
         PluginCmd::List => pc::list_cmd(&paths, &mut out, &mut err),
+        PluginCmd::Commands => cmds::plugin_commands(
+            &pipishrimp_cli::session::ContextLoader::from_process(),
+            &mut out,
+        ),
+        PluginCmd::Expand { input } => cmds::plugin_expand(
+            &pipishrimp_cli::session::ContextLoader::from_process(),
+            &input,
+            &mut out,
+        ),
         PluginCmd::Info { name } => {
             // Installed plugins are described from disk; the registry is consulted only for
             // plugins that came from it (or are not installed at all).

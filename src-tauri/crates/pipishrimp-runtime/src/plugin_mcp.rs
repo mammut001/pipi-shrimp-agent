@@ -27,9 +27,10 @@ use anyhow::Result;
 use async_trait::async_trait;
 use pipishrimp_core::{ToolContext, ToolExecutor, ToolOutput, ToolSpec};
 use pipishrimp_engine::mcp::protocol::JsonRpcRequest;
+use pipishrimp_plugins::mcp::Placeholders;
 use pipishrimp_plugins::mcp::{McpServerEntry, McpToolDecl, ToolRisk};
 use pipishrimp_plugins::supervisor::{
-    log_path, PluginProcess, PluginProcessSpec, ProcessGuard, ProcessState, Supervisor,
+    data_dir, log_path, PluginProcess, PluginProcessSpec, ProcessGuard, ProcessState, Supervisor,
     SupervisorOptions, MAX_LINE_BYTES,
 };
 use pipishrimp_plugins::{inspect_all, LoadOptions, Paths, PluginRegistry, NOTICE_PREFIX};
@@ -291,6 +292,16 @@ pub fn format_result(result: &Value, plugin: &str, server: &str, tool: &str) -> 
     )
 }
 
+/// The `{data_dir}` of a plugin, created on first use (best effort: a server that needs it
+/// reports its own error). Without a data directory (tests) a temp folder stands in.
+pub(crate) fn plugin_data_dir(paths: Option<&Paths>, plugin: &str) -> String {
+    let dir = paths
+        .map(|p| data_dir(p, plugin))
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("pipishrimp-{plugin}-data")));
+    let _ = std::fs::create_dir_all(&dir);
+    dir.to_string_lossy().into_owned()
+}
+
 // ------------------------------------------------------------ wire protocol
 
 #[derive(Debug)]
@@ -519,6 +530,12 @@ impl ServerHandle {
         notices: Arc<Mutex<Vec<String>>>,
     ) -> Arc<Self> {
         let plugin_dir = entry.root.to_string_lossy().into_owned();
+        let data = plugin_data_dir(paths, &entry.plugin);
+        let ph = Placeholders {
+            workdir: &workdir,
+            plugin_dir: &plugin_dir,
+            data_dir: &data,
+        };
         let sup = pipishrimp_plugins::mcp::resolve_command(
             &entry.decl,
             &entry.root,
@@ -537,8 +554,8 @@ impl ServerHandle {
                 plugin: entry.plugin.clone(),
                 name: entry.decl.name.clone(),
                 command,
-                args: entry.decl.resolved_args(&workdir, &plugin_dir),
-                env: entry.decl.resolved_env(&workdir, &plugin_dir),
+                args: entry.decl.resolved_args(&ph),
+                env: entry.decl.resolved_env(&ph),
                 pass_env: entry.permissions_env.clone(),
                 cwd: PathBuf::from(&workdir),
                 timeout: Duration::from_secs(entry.decl.timeout_secs()),
@@ -1159,6 +1176,25 @@ mod tests {
 
     fn t(p: &str, s: &str, n: &str) -> (String, String, String) {
         (p.into(), s.into(), n.into())
+    }
+
+    #[test]
+    fn data_dir_is_per_plugin_and_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+        };
+        let d = plugin_data_dir(Some(&paths), "browser");
+        assert_eq!(
+            PathBuf::from(&d),
+            tmp.path()
+                .join("data")
+                .join("plugins")
+                .join("browser")
+                .join("data")
+        );
+        assert!(PathBuf::from(&d).is_dir());
     }
 
     #[test]

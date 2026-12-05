@@ -41,6 +41,8 @@ pipishrimp (TUI / run)      PiPi Shrimp desktop
 - **Headless runs**: `pipishrimp run "…" --accept "cargo test"` exits 0 only if the check passes.
 - **Research loop**: `pipishrimp research` tries one change after another in git worktrees until the metric plateaus. See `docs/cli-research.md`.
 - **Plugins**: skills and slash commands (`pipishrimp plugin`). See `docs/cli-plugins.md`.
+- **Browser control**: `pipishrimp plugin install browser` gives the agent a Chrome window it can read and
+  click (Playwright MCP); the `chrome` plugin uses your own Chrome instead. See `docs/design/browser-automation.md`.
 
 ## Quick start
 
@@ -84,6 +86,7 @@ the right when orchestrator mode is on. The composer takes the CLI's slash comma
 | `/context`, `/plugins`, `/provider` | Same output as the CLI commands |
 | `/orchestrate on\|off`, `/agents` | Orchestrator mode and the agents panel |
 | `/retry` | Reconnect with the provider saved by the CLI |
+| `/browse <task>`, ... | Slash commands of installed plugins, expanded by the CLI |
 
 Provider keys never pass through the UI: set them with `pipishrimp login`.
 

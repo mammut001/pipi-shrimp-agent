@@ -1,0 +1,62 @@
+[plugin]
+name        = "browser"
+version     = "1.0.0"
+description = "Browser automation: a real Chrome window the agent can read and click (Playwright MCP)"
+authors     = ["pipishrimp contributors"]
+license     = "Apache-2.0"
+
+[compat]
+pipishrimp = ">=0.1.1"  # {data_dir}
+protocol   = 1
+
+[[skills]]
+path = "skills/web-browsing"
+
+[[commands]]
+name = "browse"
+file = "commands/browse.md"
+
+# Microsoft's Playwright MCP server, pinned. Needs Node.js 20+ (npx) and Google Chrome.
+# Snapshots, screenshots and console logs go to {data_dir}, never into your project.
+[[mcp_servers]]
+name    = "playwright"
+command = "npx"
+args    = ["-y", "@playwright/mcp@0.0.86", "--output-dir", "{data_dir}/output", "--image-responses", "omit"]
+timeout_secs = 120
+tools = [
+  # read the page
+  { name = "browser_snapshot", read_only = true, risk = "low" },
+  { name = "browser_find", read_only = true, risk = "low" },
+  { name = "browser_take_screenshot", read_only = true, risk = "low" },
+  { name = "browser_console_messages", read_only = true, risk = "low" },
+  { name = "browser_network_requests", read_only = true, risk = "low" },
+  { name = "browser_network_request", read_only = true, risk = "low" },
+  { name = "browser_wait_for", read_only = true, risk = "low" },
+  # act on the page
+  { name = "browser_navigate", risk = "medium" },
+  { name = "browser_navigate_back", risk = "medium" },
+  { name = "browser_click", risk = "medium" },
+  { name = "browser_hover", risk = "medium" },
+  { name = "browser_type", risk = "medium" },
+  { name = "browser_fill_form", risk = "medium" },
+  { name = "browser_select_option", risk = "medium" },
+  { name = "browser_press_key", risk = "medium" },
+  { name = "browser_drag", risk = "medium" },
+  { name = "browser_handle_dialog", risk = "medium" },
+  { name = "browser_tabs", risk = "medium" },
+  { name = "browser_resize", risk = "medium" },
+  { name = "browser_emulate_media", risk = "medium" },
+  { name = "browser_close", risk = "medium" },
+  # run code or hand over files
+  { name = "browser_evaluate", risk = "high" },
+  { name = "browser_run_code_unsafe", risk = "high" },
+  { name = "browser_file_upload", risk = "high" },
+  { name = "browser_drop", risk = "high" },
+]
+
+[permissions]
+fs_read  = ["{workdir}"]
+fs_write = ["{data_dir}"]
+network  = ["*"]
+exec     = true
+env      = ["HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"]

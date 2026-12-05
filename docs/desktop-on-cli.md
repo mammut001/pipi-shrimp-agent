@@ -17,6 +17,8 @@ of its own.
   | `config set model <id>` | `/model <id>` and the Settings model field (saved as the CLI default) |
   | `context`, `context --prompt` | `/context`, and the system prompt for a turn (the same context files the TUI loads) |
   | `plugin list` | `/plugins` |
+  | `plugin commands` | plugin slash commands for completion and `/help` |
+  | `plugin expand </command args>` | a plugin slash command (e.g. `/browse`), expanded exactly as the TUI does |
   | `pricing export` | the price table behind `/usage` and the status line cost |
 
 - Everything else goes through the core: sessions (`session.create/resume/list/messages/rename/delete/compact`),

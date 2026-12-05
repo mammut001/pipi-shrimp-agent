@@ -642,10 +642,17 @@ async fn starter_registry_installs_and_the_build_script_reproduces_it() {
         before, after,
         "the committed index is what the script produces"
     );
-    assert_eq!(
-        before["plugins"][0]["suggest"]["commands"][0], "review",
-        "hand-edited hints survive"
-    );
+    let hint = |name: &str| {
+        before["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap()["suggest"]["commands"][0]
+            .clone()
+    };
+    assert_eq!(hint("docs-skills"), "review", "hand-edited hints survive");
+    assert_eq!(hint("browser"), "browse", "hand-edited hints survive");
 
     // 3. changing a published version's contents without a version bump is refused
     std::fs::write(

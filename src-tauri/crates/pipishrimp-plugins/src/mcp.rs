@@ -239,24 +239,39 @@ pub fn validate_decls(servers: &[McpServerDecl]) -> Result<()> {
     Ok(())
 }
 
-/// Replace `{workdir}` and `{plugin_dir}` in one pass (substituted text is never re-expanded).
-/// Any other `{...}` stays literal.
-pub fn substitute(s: &str, workdir: &str, plugin_dir: &str) -> String {
+/// Values of the placeholders allowed in `args` and `env`.
+#[derive(Debug, Clone, Copy)]
+pub struct Placeholders<'a> {
+    /// `{workdir}`: the session's working directory.
+    pub workdir: &'a str,
+    /// `{plugin_dir}`: the installed package (read-only by convention).
+    pub plugin_dir: &'a str,
+    /// `{data_dir}`: `<data dir>/plugins/<plugin>/data`, the plugin's own writable directory.
+    /// It survives updates and is deleted with the plugin.
+    pub data_dir: &'a str,
+}
+
+/// Replace `{workdir}`, `{plugin_dir}` and `{data_dir}` in one pass (substituted text is never
+/// re-expanded). Any other `{...}` stays literal.
+pub fn substitute(s: &str, ph: &Placeholders<'_>) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
-    while let Some(i) = rest.find('{') {
+    'outer: while let Some(i) = rest.find('{') {
         out.push_str(&rest[..i]);
         let tail = &rest[i..];
-        if let Some(t) = tail.strip_prefix("{workdir}") {
-            out.push_str(workdir);
-            rest = t;
-        } else if let Some(t) = tail.strip_prefix("{plugin_dir}") {
-            out.push_str(plugin_dir);
-            rest = t;
-        } else {
-            out.push('{');
-            rest = &tail[1..];
+        for (key, value) in [
+            ("{workdir}", ph.workdir),
+            ("{plugin_dir}", ph.plugin_dir),
+            ("{data_dir}", ph.data_dir),
+        ] {
+            if let Some(t) = tail.strip_prefix(key) {
+                out.push_str(value);
+                rest = t;
+                continue 'outer;
+            }
         }
+        out.push('{');
+        rest = &tail[1..];
     }
     out.push_str(rest);
     out
@@ -264,18 +279,15 @@ pub fn substitute(s: &str, workdir: &str, plugin_dir: &str) -> String {
 
 impl McpServerDecl {
     /// Args with placeholders expanded.
-    pub fn resolved_args(&self, workdir: &str, plugin_dir: &str) -> Vec<String> {
-        self.args
-            .iter()
-            .map(|a| substitute(a, workdir, plugin_dir))
-            .collect()
+    pub fn resolved_args(&self, ph: &Placeholders<'_>) -> Vec<String> {
+        self.args.iter().map(|a| substitute(a, ph)).collect()
     }
 
     /// Env table with placeholders expanded.
-    pub fn resolved_env(&self, workdir: &str, plugin_dir: &str) -> BTreeMap<String, String> {
+    pub fn resolved_env(&self, ph: &Placeholders<'_>) -> BTreeMap<String, String> {
         self.env
             .iter()
-            .map(|(k, v)| (k.clone(), substitute(v, workdir, plugin_dir)))
+            .map(|(k, v)| (k.clone(), substitute(v, ph)))
             .collect()
     }
 }
@@ -482,8 +494,8 @@ env = ["HOME_OVERRIDE"]
         assert_eq!(s.command_ref(), CommandRef::Path("npx"));
         assert_eq!(s.timeout_secs(), 30);
         assert_eq!(s.tools[0].risk, Some(ToolRisk::Low));
-        assert_eq!(s.resolved_args("/w", "/p"), vec!["-y", "server", "/w"]);
-        assert_eq!(s.resolved_env("/w", "/p")["DIR"], "/p/data");
+        assert_eq!(s.resolved_args(&ph("/w", "/p")), vec!["-y", "server", "/w"]);
+        assert_eq!(s.resolved_env(&ph("/w", "/p"))["DIR"], "/p/data");
         assert_eq!(m.provides(), "1 MCP server");
     }
 
@@ -564,17 +576,28 @@ env = ["HOME_OVERRIDE"]
         assert!(err(&servers).contains("more than 8"));
     }
 
+    fn ph<'a>(w: &'a str, p: &'a str) -> Placeholders<'a> {
+        Placeholders {
+            workdir: w,
+            plugin_dir: p,
+            data_dir: "/d",
+        }
+    }
+
     #[test]
-    fn placeholders_are_single_pass_and_only_two() {
-        assert_eq!(substitute("{workdir}/x", "/w", "/p"), "/w/x");
-        assert_eq!(substitute("{plugin_dir}:{workdir}", "/w", "/p"), "/p:/w");
+    fn placeholders_are_single_pass_and_only_three() {
+        assert_eq!(substitute("{workdir}/x", &ph("/w", "/p")), "/w/x");
+        assert_eq!(
+            substitute("{plugin_dir}:{workdir}:{data_dir}", &ph("/w", "/p")),
+            "/p:/w:/d"
+        );
         // the substituted text is never expanded again
         assert_eq!(
-            substitute("{workdir}", "/a/{plugin_dir}", "/p"),
+            substitute("{workdir}", &ph("/a/{plugin_dir}", "/p")),
             "/a/{plugin_dir}"
         );
-        assert_eq!(substitute("{other} {", "/w", "/p"), "{other} {");
-        assert_eq!(substitute("{{workdir}}", "/w", "/p"), "{/w}");
+        assert_eq!(substitute("{other} {", &ph("/w", "/p")), "{other} {");
+        assert_eq!(substitute("{{workdir}}", &ph("/w", "/p")), "{/w}");
     }
 
     #[cfg(unix)]

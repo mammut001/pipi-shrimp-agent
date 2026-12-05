@@ -19,6 +19,14 @@ const host: Host = {
     }
     if (args[0] === 'context' && args[1] === '--prompt') return { ok: true, stdout: '<project-context>X</project-context>', stderr: '' };
     if (args[0] === 'pricing') return { ok: true, stdout: JSON.stringify({ models: { m1: { in: 1, out: 2 } } }), stderr: '' };
+    if (args[0] === 'plugin' && args[1] === 'commands') {
+      return { ok: true, stdout: JSON.stringify([{ name: 'browse', plugin: 'browser', description: 'Use the browser', argumentHint: '<task>' }]), stderr: '' };
+    }
+    if (args[0] === 'plugin' && args[1] === 'expand') {
+      return args[2].startsWith('/browse ')
+        ? { ok: true, stdout: JSON.stringify({ prompt: `Use the browser tools to do this: ${args[2].slice(8)}`, notice: 'command: /browse (plugin browser)' }), stderr: '' }
+        : { ok: false, stdout: '', stderr: '' };
+    }
     return { ok: true, stdout: 'ok', stderr: '' };
   },
   pickFolder: async () => '/work/app',
@@ -130,6 +138,16 @@ it('unknown commands say so instead of reaching the model', async () => {
   await submit('/frobnicate');
   expect(t.callsOf('turn.send')).toHaveLength(before);
   expect(currentChat()!.blocks.at(-1)).toEqual({ kind: 'notice', text: 'unknown command /frobnicate (try /help)' });
+});
+
+it('plugin commands are listed, expanded by the CLI in the chat folder and sent', async () => {
+  expect(useApp.getState().pluginCommands.map((c) => c.name)).toEqual(['browse']);
+  await submit('/browse open example.com');
+  await settle();
+  expect(cliCalls).toContainEqual({ args: ['plugin', 'expand', '/browse open example.com'], cwd: '/work/app' });
+  const send = t.callsOf('turn.send').at(-1)!.params;
+  expect(send.text).toBe('Use the browser tools to do this: open example.com');
+  expect(currentChat()!.blocks.some((b) => b.kind === 'user' && b.text === '/browse open example.com')).toBe(true);
 });
 
 it('deleting asks first and leaves a draft in the same folder', async () => {

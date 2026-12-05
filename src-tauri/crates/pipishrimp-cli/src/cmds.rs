@@ -658,6 +658,44 @@ pub fn context(loader: &crate::session::ContextLoader, prompt: bool, out: &mut d
     0
 }
 
+/// `plugin commands`: `[{name, plugin, description, argumentHint}]`, `name` as it must be typed.
+pub fn plugin_commands(loader: &crate::session::ContextLoader, out: &mut dyn Write) -> i32 {
+    let list: Vec<serde_json::Value> = loader
+        .plugins()
+        .commands()
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "name": if c.ambiguous { &c.qualified_name } else { &c.name },
+                "plugin": c.plugin,
+                "description": c.description,
+                "argumentHint": c.argument_hint,
+            })
+        })
+        .collect();
+    let _ = writeln!(out, "{}", serde_json::Value::Array(list));
+    0
+}
+
+/// `plugin expand <input>`: `{prompt, notice}` for a plugin command, exit 1 for anything else.
+pub fn plugin_expand(
+    loader: &crate::session::ContextLoader,
+    input: &str,
+    out: &mut dyn Write,
+) -> i32 {
+    match loader.plugins().expand_command(input) {
+        Some(x) => {
+            let _ = writeln!(
+                out,
+                "{}",
+                serde_json::json!({"prompt": x.prompt, "notice": x.notice})
+            );
+            0
+        }
+        None => 1,
+    }
+}
+
 /// Reads the schema version read-only: never creates, migrates or writes.
 fn doctor_database(c: &mut Check<'_>, db: &Path) {
     use pipishrimp_engine::database::{latest_schema_version, peek_schema_version};
@@ -1030,6 +1068,54 @@ mod tests {
         .unwrap();
         let (failed, s) = run(&paths);
         assert!(failed && s.contains("checksum mismatch"), "{s}");
+    }
+
+    #[test]
+    fn plugin_commands_and_expand_for_gui_clients() {
+        use pipishrimp_plugins::{install, Consent, InstallOptions, LoadOptions, Paths};
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: t.path().join("cfg"),
+            data_dir: t.path().join("data"),
+        };
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pipishrimp-plugins/tests/fixtures/docs-skills");
+        let o = InstallOptions {
+            link: false,
+            force: false,
+            cli_version: "0.0.6".into(),
+            reserved_commands: vec![],
+            consent: Consent::Yes,
+            extra: Default::default(),
+        };
+        install(&paths, &fixture, o, &mut Vec::new())
+            .unwrap()
+            .unwrap();
+        let mut lo = LoadOptions::new("0.0.6", vec![]);
+        lo.paths = Some(paths);
+        lo.workdir = Some("/w".into());
+        let mut l = crate::session::ContextLoader::default();
+        l.set_plugins(pipishrimp_plugins::PluginRegistry::load(lo));
+
+        let mut out = Vec::new();
+        assert_eq!(plugin_commands(&l, &mut out), 0);
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v[0]["name"], "review");
+        assert_eq!(v[0]["plugin"], "docs-skills");
+
+        let mut out = Vec::new();
+        assert_eq!(plugin_expand(&l, "/review the auth module", &mut out), 0);
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert!(
+            v["prompt"].as_str().unwrap().contains("the auth module"),
+            "{v}"
+        );
+        assert!(v["notice"].as_str().unwrap().contains("docs-skills"));
+
+        let mut out = Vec::new();
+        assert_eq!(plugin_expand(&l, "/nope x", &mut out), 1);
+        assert_eq!(plugin_expand(&l, "plain text", &mut out), 1);
+        assert!(out.is_empty());
     }
 
     #[test]

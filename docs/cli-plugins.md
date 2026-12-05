@@ -188,8 +188,10 @@ tools = [                               # what you claim about the server's tool
 - `command` is either a bare executable name (looked up on `PATH`, never through a shell) or a path **relative
   to the package** (contains a `/`, e.g. `./bin/server.py`). A packaged file must exist, be executable, and stay
   inside the package: no `..`, no absolute path, no symlinks. The process is exec'd directly with the given args.
-- `{workdir}` (the session's working directory) and `{plugin_dir}` (the installed package) are replaced in `args`
-  and `env` values only. Other braces are left alone.
+- `{workdir}` (the session's working directory), `{plugin_dir}` (the installed package) and `{data_dir}`
+  (`<data dir>/plugins/<name>/data`, the plugin's own writable folder: created on first start, kept across
+  updates, deleted with the plugin; pipishrimp 0.1.1+) are replaced in `args` and `env` values only. Other
+  braces are left alone.
 - **When it runs.** Installing and `plugin info` / `doctor` never start anything. The first model turn of a session
   starts the servers of enabled plugins (the model needs their tool list) and `--no-plugins` starts none. Servers
   stop when the CLI exits (graceful, then the whole process group is killed, so children never outlive it).
@@ -247,8 +249,8 @@ tools = [                                 # what you claim about each tool (see 
 ]
 ```
 
-- **Same rules as MCP servers.** Name, `args`, `env`, `timeout_secs` limits, the `{workdir}` / `{plugin_dir}`
-  placeholders, command resolution (a packaged file must exist, be executable and stay inside the package: no `..`,
+- **Same rules as MCP servers.** Name, `args`, `env`, `timeout_secs` limits, the `{workdir}` / `{plugin_dir}` /
+  `{data_dir}` placeholders, command resolution (a packaged file must exist, be executable and stay inside the package: no `..`,
   no absolute path, no symlinks; a bare name is looked up on `PATH`, never through a shell) and the scrubbed
   environment (`PATH HOME LANG LC_ALL TERM TMPDIR`, the manifest `env`, and `permissions.env`) are the ones of
   "MCP server plugins" above; the implementation is shared.

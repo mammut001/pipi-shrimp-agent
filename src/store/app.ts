@@ -15,7 +15,7 @@ import type {
   ProviderConfig,
   SessionSummary,
 } from '@/core/protocol';
-import { helpText, parseCommand } from '@/lib/commands';
+import { helpText, parseCommand, pluginCommandDefs, type PluginCommand } from '@/lib/commands';
 import { formatTokens, formatUsd } from '@/lib/format';
 import { firstPrompt, nextStep } from '@/lib/goal';
 import { buildPriceTable, estimateCost, priceOf, type PriceTable } from '@/lib/pricing';
@@ -52,6 +52,8 @@ export interface AppState {
   agentsOpen: boolean;
   settingsOpen: boolean;
   prices: PriceTable;
+  /** Slash commands of enabled plugins (`pipishrimp plugin commands`). */
+  pluginCommands: PluginCommand[];
 }
 
 const LAST_SESSION_KEY = 'pipishrimp.lastSession';
@@ -95,6 +97,7 @@ export const useApp = create<AppState>(() => ({
   agentsOpen: false,
   settingsOpen: false,
   prices: new Map(),
+  pluginCommands: [],
 }));
 
 const get = useApp.getState;
@@ -224,6 +227,16 @@ async function loadPrices(): Promise<void> {
   }
 }
 
+/** Plugin slash commands for completion and /help (expanded by the CLI when sent). */
+async function loadPluginCommands(): Promise<void> {
+  try {
+    const r = await host!.cli(['plugin', 'commands']);
+    if (r.ok) set({ pluginCommands: JSON.parse(r.stdout) as PluginCommand[] });
+  } catch {
+    // no list: plugin commands still work when typed
+  }
+}
+
 let booting: Promise<void> | null = null;
 
 /** Connect once (React's StrictMode mounts twice in development); `retry` connects again. */
@@ -247,6 +260,7 @@ async function connect(injected?: { host: Host }): Promise<void> {
     await refreshSessions();
     void loadOrchestratorConfig();
     void loadPrices();
+    void loadPluginCommands();
     const last = stored(LAST_SESSION_KEY);
     if (last && get().sessions.some((s) => s.sessionId === last)) await openSession(last);
     else startDraft(stored(LAST_FOLDER_KEY));
@@ -499,7 +513,7 @@ export async function runCommand(name: string, arg: string, typed: string): Prom
   try {
     switch (name) {
       case 'help':
-        return say(helpText());
+        return say(helpText(pluginCommandDefs(s.pluginCommands)));
       case 'new':
         return newSessionHere();
       case 'resume': {
@@ -540,6 +554,7 @@ export async function runCommand(name: string, arg: string, typed: string): Prom
         if (!session?.projectFolder && !s.draft?.folder) return say('this chat has no folder, so no context files are loaded');
         return cliNotice(['context'], session?.projectFolder ?? s.draft?.folder ?? undefined);
       case 'plugins':
+        void loadPluginCommands();
         return cliNotice(['plugin', 'list']);
       case 'orchestrate': {
         const cfg = useOrchestratorStore.getState().orchestratorConfig;
@@ -562,8 +577,14 @@ export async function runCommand(name: string, arg: string, typed: string): Prom
         return say('the provider and API key belong to the CLI: run `pipishrimp login` in a terminal, then /retry');
       case 'retry':
         return retry();
-      default:
-        return say(`unknown command /${name} (try /help)`);
+      default: {
+        // A plugin command: the CLI expands it exactly like the TUI does (in this chat's folder).
+        const folder = session?.projectFolder ?? s.draft?.folder ?? undefined;
+        const r = await host!.cli(['plugin', 'expand', typed], folder);
+        if (!r.ok) return say(`unknown command /${name} (try /help)`);
+        const x = JSON.parse(r.stdout) as { prompt: string; notice: string };
+        return sendTurn(typed, x.prompt);
+      }
     }
   } catch (err) {
     say(`/${name} failed: ${errorText(err)}`);

@@ -771,8 +771,14 @@ async fn build_script_picks_up_a_signature_next_to_the_archive() {
         );
         let idx: serde_json::Value =
             serde_json::from_slice(&std::fs::read(copy.join("index.json")).unwrap()).unwrap();
+        let docs = idx["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "docs-skills")
+            .unwrap();
         assert_eq!(
-            idx["plugins"][0]["versions"][0]["signature"].as_str(),
+            docs["versions"][0]["signature"].as_str(),
             Some(sig.as_str()),
             "{shell}"
         );

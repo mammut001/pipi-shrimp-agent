@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use crate::mcp::{
     command_line_of, command_ref_of, resolve_command_str, substitute, validate_process_fields,
-    CommandRef, McpToolDecl, ProcessFields, DEFAULT_TIMEOUT_SECS,
+    CommandRef, McpToolDecl, Placeholders, ProcessFields, DEFAULT_TIMEOUT_SECS,
 };
 
 /// One provider per plugin: the plugin name is the connection identity and the tool namespace
@@ -114,17 +114,14 @@ impl ToolProviderDecl {
         command_line_of(&self.command, &self.args)
     }
 
-    pub fn resolved_args(&self, workdir: &str, plugin_dir: &str) -> Vec<String> {
-        self.args
-            .iter()
-            .map(|a| substitute(a, workdir, plugin_dir))
-            .collect()
+    pub fn resolved_args(&self, ph: &Placeholders<'_>) -> Vec<String> {
+        self.args.iter().map(|a| substitute(a, ph)).collect()
     }
 
-    pub fn resolved_env(&self, workdir: &str, plugin_dir: &str) -> BTreeMap<String, String> {
+    pub fn resolved_env(&self, ph: &Placeholders<'_>) -> BTreeMap<String, String> {
         self.env
             .iter()
-            .map(|(k, v)| (k.clone(), substitute(v, workdir, plugin_dir)))
+            .map(|(k, v)| (k.clone(), substitute(v, ph)))
             .collect()
     }
 

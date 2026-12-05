@@ -1,4 +1,4 @@
-import { COMMANDS, completions, helpText, parseCommand } from '@/lib/commands';
+import { COMMANDS, completions, helpText, parseCommand, pluginCommandDefs } from '@/lib/commands';
 
 describe('slash commands', () => {
   it('parses names, aliases and arguments', () => {
@@ -26,5 +26,14 @@ describe('slash commands', () => {
   it('help lists every command', () => {
     const help = helpText();
     for (const c of COMMANDS) expect(help).toContain(`/${c.name}`);
+  });
+});
+
+describe('plugin commands', () => {
+  const extra = pluginCommandDefs([{ name: 'browse', plugin: 'browser', description: 'Do something in the browser', argumentHint: '<task>' }]);
+  it('complete and appear in /help', () => {
+    expect(completions('/bro', extra).map((c) => c.name)).toEqual(['browse']);
+    expect(helpText(extra)).toContain('/browse <task>');
+    expect(helpText(extra)).toContain('(plugin browser)');
   });
 });

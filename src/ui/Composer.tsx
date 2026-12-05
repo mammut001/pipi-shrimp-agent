@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 
-import { completions } from '@/lib/commands';
+import { completions, pluginCommandDefs } from '@/lib/commands';
+import { useApp } from '@/store/app';
 
 /**
  * The input line. Enter sends, Shift+Enter is a newline. A leading `/` opens the command list
@@ -18,7 +19,9 @@ export function Composer({
   const [text, setText] = useState('');
   const [active, setActive] = useState(0);
   const [dismissed, setDismissed] = useState(false);
-  const items = useMemo(() => (dismissed ? [] : completions(text)), [text, dismissed]);
+  const plugins = useApp((s) => s.pluginCommands);
+  const extra = useMemo(() => pluginCommandDefs(plugins), [plugins]);
+  const items = useMemo(() => (dismissed ? [] : completions(text, extra)), [text, dismissed, extra]);
 
   const complete = (i: number) => {
     const c = items[i];

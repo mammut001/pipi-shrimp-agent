@@ -14,8 +14,13 @@
     },
     {
       "name": "browser",
-      "description": "Browser automation tools",
+      "description": "Browser automation: a Chrome window the agent can read and click",
       "suggest": { "commands": ["browse", "browser"], "keywords": ["open the page", "screenshot the site"], "file_globs": [] }
+    },
+    {
+      "name": "chrome",
+      "description": "Let the agent use your own Chrome, with your logins",
+      "suggest": { "commands": ["chrome"], "keywords": ["my chrome"], "file_globs": [] }
     },
     {
       "name": "mcp-tools",

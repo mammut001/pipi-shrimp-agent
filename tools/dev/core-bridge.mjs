@@ -26,7 +26,8 @@ export function allowed(args) {
     (a === 'config' && b === 'export' && args.length === 2) ||
     (a === 'config' && b === 'set' && c === 'model' && args.length === 4) ||
     (a === 'context' && (args.length === 1 || (b === '--prompt' && args.length === 2))) ||
-    (a === 'plugin' && b === 'list' && args.length === 2) ||
+    (a === 'plugin' && (b === 'list' || b === 'commands') && args.length === 2) ||
+    (a === 'plugin' && b === 'expand' && args.length === 3 && String(c).startsWith('/')) ||
     (a === 'pricing' && b === 'export' && args.length === 2)
   );
 }

@@ -241,6 +241,12 @@ fn build_ctx(
     links: &HostLinks,
 ) -> Arc<ProviderCtx> {
     let plugin_dir = entry.root.to_string_lossy().into_owned();
+    let data = crate::plugin_mcp::plugin_data_dir(paths, &entry.plugin);
+    let ph = pipishrimp_plugins::mcp::Placeholders {
+        workdir,
+        plugin_dir: &plugin_dir,
+        data_dir: &data,
+    };
     let sup = entry
         .decl
         .resolve(&entry.root, same_path_var().as_deref(), &current_platform())
@@ -257,8 +263,8 @@ fn build_ctx(
                 plugin: entry.plugin.clone(),
                 name: entry.decl.name.clone(),
                 command,
-                args: entry.decl.resolved_args(workdir, &plugin_dir),
-                env: entry.decl.resolved_env(workdir, &plugin_dir),
+                args: entry.decl.resolved_args(&ph),
+                env: entry.decl.resolved_env(&ph),
                 pass_env: entry.permissions_env.clone(),
                 cwd: PathBuf::from(workdir),
                 timeout: Duration::from_secs(entry.decl.timeout_secs()),

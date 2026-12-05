@@ -1,0 +1,65 @@
+[plugin]
+name        = "chrome"
+version     = "1.0.0"
+description = "Let the agent use the Chrome you already have open, with your logins (Chrome DevTools MCP, Chrome 144+)"
+authors     = ["pipishrimp contributors"]
+license     = "Apache-2.0"
+
+[compat]
+pipishrimp = ">=0.1.0"
+protocol   = 1
+
+[[skills]]
+path = "skills/your-chrome"
+
+# Google's Chrome DevTools MCP server, pinned, attached to your running Chrome. Chrome asks you to
+# allow each connection. JavaScript evaluation, performance, memory and emulation tools are off.
+[[mcp_servers]]
+name    = "devtools"
+command = "npx"
+args    = [
+  "-y", "chrome-devtools-mcp@1.15.0", "--autoConnect",
+  "--no-usage-statistics", "--no-performance-crux", "--redactNetworkHeaders",
+  "--javascriptEvaluation=false", "--categoryPerformance=false", "--categoryMemory=false",
+  "--categoryEmulation=false",
+]
+timeout_secs = 120
+tools = [
+  # read
+  { name = "take_snapshot", read_only = true, risk = "low" },
+  { name = "take_screenshot", read_only = true, risk = "low" },
+  { name = "list_pages", read_only = true, risk = "low" },
+  { name = "select_page", read_only = true, risk = "low" },
+  { name = "wait_for", read_only = true, risk = "low" },
+  { name = "list_console_messages", read_only = true, risk = "low" },
+  { name = "get_console_message", read_only = true, risk = "low" },
+  { name = "list_network_requests", read_only = true, risk = "low" },
+  { name = "get_network_request", read_only = true, risk = "low" },
+  { name = "get_css_styles", read_only = true, risk = "low" },
+  # act
+  { name = "navigate_page", risk = "medium" },
+  { name = "new_page", risk = "medium" },
+  { name = "close_page", risk = "medium" },
+  { name = "click", risk = "medium" },
+  { name = "hover", risk = "medium" },
+  { name = "fill", risk = "medium" },
+  { name = "fill_form", risk = "medium" },
+  { name = "type_text", risk = "medium" },
+  { name = "press_key", risk = "medium" },
+  { name = "drag", risk = "medium" },
+  { name = "handle_dialog", risk = "medium" },
+  { name = "lighthouse_audit", risk = "medium" },
+  { name = "screencast_start", risk = "medium" },
+  { name = "screencast_stop", risk = "medium" },
+  # files and code
+  { name = "upload_file", risk = "high" },
+  { name = "evaluate_script", risk = "high" },
+  { name = "set_logpoints", risk = "high" },
+]
+
+[permissions]
+fs_read  = ["{workdir}"]
+fs_write = []
+network  = ["*"]
+exec     = true
+env      = ["HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"]

@@ -43,18 +43,36 @@ export function parseCommand(input: string): ParsedCommand | null {
   return { name: def?.name ?? word, arg: rest.join(' ').trim() };
 }
 
+/** A slash command of an enabled plugin, as `pipishrimp plugin commands` lists it. */
+export interface PluginCommand {
+  name: string;
+  plugin: string;
+  description: string;
+  argumentHint: string | null;
+}
+
+export function pluginCommandDefs(list: PluginCommand[]): CommandDef[] {
+  return list.map((c) => ({
+    name: c.name,
+    hint: c.argumentHint ?? undefined,
+    desc: `${c.description || 'plugin command'} (plugin ${c.plugin})`,
+  }));
+}
+
 /** Completion candidates for what is typed so far (only while the first word is being typed). */
-export function completions(input: string): CommandDef[] {
+export function completions(input: string, extra: CommandDef[] = []): CommandDef[] {
   if (!input.startsWith('/') || /\s/.test(input)) return [];
   const q = input.slice(1).toLowerCase();
-  const starts = COMMANDS.filter((c) => c.name.startsWith(q) || c.aliases?.some((a) => a.startsWith(q)));
-  const contains = COMMANDS.filter((c) => !starts.includes(c) && c.name.includes(q));
+  const all = [...COMMANDS, ...extra];
+  const starts = all.filter((c) => c.name.startsWith(q) || c.aliases?.some((a) => a.startsWith(q)));
+  const contains = all.filter((c) => !starts.includes(c) && c.name.includes(q));
   return [...starts, ...contains];
 }
 
-export function helpText(): string {
-  const w = Math.max(...COMMANDS.map((c) => `/${c.name}${c.hint ? ` ${c.hint}` : ''}`.length));
-  return COMMANDS.map((c) => {
+export function helpText(extra: CommandDef[] = []): string {
+  const all = [...COMMANDS, ...extra];
+  const w = Math.max(...all.map((c) => `/${c.name}${c.hint ? ` ${c.hint}` : ''}`.length));
+  return all.map((c) => {
     const head = `/${c.name}${c.hint ? ` ${c.hint}` : ''}`;
     return `${head.padEnd(w + 2)}${c.desc}`;
   }).join('\n');
