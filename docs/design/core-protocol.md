@@ -219,7 +219,7 @@ terminal event: `turn_complete` or `error`.
 | `compaction` | `beforeTokens`, `afterTokens`, `summarizedMessages` (token counts are estimates) | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"compaction","beforeTokens":9000,"afterTokens":2500,"summarizedMessages":14}` |
 | `turn_complete` | `tokenUsage?{inputTokens,outputTokens,model}` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"turn_complete","tokenUsage":{"inputTokens":10,"outputTokens":5,"model":"m"}}` |
 | `error` | `error` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"error","error":"boom"}` |
-| `agent_started` | `agentId`, `parentSessionId`, `agentSessionId`, `role`, `model`, `task` | `{"sessionId":"s1","turnId":"t1","seq":4,"type":"agent_started","agentId":"a1","parentSessionId":"s1","agentSessionId":"w1","role":"explore","model":"haiku","task":"find x"}` |
+| `agent_started` | `agentId`, `parentSessionId`, `agentSessionId`, `role`, `model`, `task`, `profile?` (omitted when none; the worker's display name is `profile` else `role`) | `{"sessionId":"s1","turnId":"t1","seq":4,"type":"agent_started","agentId":"a1","parentSessionId":"s1","agentSessionId":"w1","role":"explore","model":"haiku","task":"find x"}` |
 | `agent_activity` | `agentId`, `kind` (`text`/`tool`/`status`), `summary` (one line, <= 4/s per agent) | `{"sessionId":"s1","turnId":null,"seq":5,"type":"agent_activity","agentId":"a1","kind":"tool","summary":"read_file src/a.rs"}` |
 | `agent_finished` | `agentId`, `status` (`done`/`failed`/`cancelled`/`timed_out`), `summary`, `usage?`, `costUsd?`, `elapsedMs` | `{"sessionId":"s1","turnId":null,"seq":6,"type":"agent_finished","agentId":"a1","status":"done","summary":"Done: ...","usage":{"inputTokens":2000,"outputTokens":500,"model":"haiku"},"costUsd":0.0045,"elapsedMs":8200}` |
 | `cost_update` | `orchestratorUsd`, `workersUsd`, `savedEstimateUsd?` | `{"sessionId":"s1","turnId":null,"seq":7,"type":"cost_update","orchestratorUsd":0.04,"workersUsd":0.0045,"savedEstimateUsd":0.0405}` |
@@ -413,12 +413,19 @@ summaries. All of it is optional and additive; nothing changes unless it is enab
   `workerTimeoutSecs` (1..=86400, default 600), `autoContinue` (default true). Invalid values:
   `config.set` fails with `INVALID_PARAMS`; `workerModels` keys must be `explore|code|review|general`.
   `turn.send`/`run.start` with an invalid override fail with `INVALID_PARAMS`.
+* `workerProfiles{name: {role, model?, prompt?}}` (optional, omitted when empty): user-named workers.
+  Name `^[a-z][a-z0-9_-]{0,23}$`, not `explore|code|review|general`, at most 12 profiles; `prompt` <= 2000
+  chars without NUL; `model` <= 128 chars without whitespace/control characters. Violations fail with
+  `INVALID_PARAMS` (`config.set`, `turn.send`, `run.start`). `spawn_agent profile=<name>` takes the role from
+  the profile (a conflicting `role` is a tool error; an unknown name is a tool error listing the valid names),
+  appends the prompt to the worker system prompt under "Profile instructions (name)", and the orchestrator's
+  own prompt lists each profile as `name: role, first line of prompt`.
 * `orchestratorModel`, when set, is the model of the orchestrating thread and wins over the turn's
   `model`. Worker model: `spawn_agent.model` -> `workerModels[role]` -> `defaultWorkerModel` -> the
-  orchestrator model.
+  orchestrator model; with a profile, `profile.model` comes right after `spawn_agent.model`.
 
 ### Model-facing tools (orchestrator turns only, never in worker sessions)
-`spawn_agent {role, task, context?: string[], model?}` -> `{agentId, status: running|queued}` immediately;
+`spawn_agent {role?, profile?, task, context?: string[], model?}` (`role` or `profile` is required) -> `{agentId, status: running|queued}` immediately;
 `wait_agents {agentIds?, timeoutSecs?}` (blocks only that call, cancellable; returns `<agent-result>`
 blocks, default timeout 300 s); `agent_status {agentId?}`; `cancel_agent {agentId}`. They are listed as
 read-only/low-risk for the permission gate (`deny` mode still refuses them). They are exempt from
@@ -461,7 +468,7 @@ user turn (`RuntimeConfig::orchestrator_max_auto_continuations`), then a `status
 rest waits for the next user message. Never after a cancel.
 
 ### Methods
-* `agent.list {sessionId}` -> `{agents: AgentSummary[]}` (workers spawned by that session this process).
+* `agent.list {sessionId}` -> `{agents: AgentSummary[]}` (each with optional `profile`; workers spawned by that session this process).
 * `agent.cancel {agentId}` -> `{cancelled}`: the worker's turn ends, status `cancelled`.
 * `turn.cancel` on an orchestrator (also when it is idle and no `turnId` is given), session end and
   connection loss cancel ALL of its workers and suppress auto-continuation until the next user turn.
@@ -495,6 +502,9 @@ cost_update_saved | {"sessionId":"s1","turnId":null,"seq":9,"type":"cost_update"
 cost_update_unknown | {"sessionId":"s1","turnId":null,"seq":10,"type":"cost_update","orchestratorUsd":0.04,"workersUsd":0.0,"savedEstimateUsd":null}
 agent_list_result | {"agents":[{"agentId":"a1","parentSessionId":"s1","sessionId":"s1-a1","role":"code","model":"m","task":"t","status":"running","elapsedMs":10,"usage":null,"costUsd":null,"lastActivity":"edit_file a.rs","summary":null},{"agentId":"a2","parentSessionId":"s1","sessionId":"s1-a2","role":"review","model":"m","task":"t2","status":"timed_out","elapsedMs":600000,"usage":{"inputTokens":9,"outputTokens":1,"model":"m"},"costUsd":0.01,"lastActivity":null,"summary":"timed out"}]}
 turn_send_orchestrator | {"sessionId":"s1","text":"go","model":null,"executionMode":null,"permissionMode":null,"acceptCommands":[],"orchestrator":{"enabled":true,"orchestratorModel":"claude-opus-5-5","workerModels":{"explore":"claude-haiku-5-5","code":"claude-sonnet-5-5"},"defaultWorkerModel":"claude-sonnet-5-5","maxConcurrent":3,"workerMaxToolRounds":10,"workerTimeoutSecs":120,"autoContinue":false}}
+agent_started_profile | {"sessionId":"s1","turnId":"t1","seq":11,"type":"agent_started","agentId":"a5","parentSessionId":"s1","agentSessionId":"s1-a5","role":"code","model":"claude-sonnet-5-5","task":"write tests for auth","profile":"tester"}
+agent_list_profile | {"agents":[{"agentId":"a5","parentSessionId":"s1","sessionId":"s1-a5","role":"code","model":"m","task":"t","profile":"tester","status":"running","elapsedMs":10,"usage":null,"costUsd":null,"lastActivity":null,"summary":null}]}
+orchestrator_config_profiles | {"enabled":true,"maxConcurrent":4,"workerMaxToolRounds":25,"workerTimeoutSecs":600,"autoContinue":true,"workerProfiles":{"runner":{"role":"review"},"tester":{"role":"code","model":"claude-sonnet-5-5","prompt":"Write and run unit tests."}}}
 token_usage_plain | {"inputTokens":10,"outputTokens":5,"model":"m"}
 token_usage_cached | {"inputTokens":10,"outputTokens":5,"model":"m","cacheReadTokens":8}
 ```

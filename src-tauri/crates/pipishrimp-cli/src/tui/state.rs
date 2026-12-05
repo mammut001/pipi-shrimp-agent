@@ -88,6 +88,8 @@ pub enum Command {
         worker: bool,
         model: Option<String>,
     },
+    /// `/orchestrate profile ...`: named workers.
+    OrchestrateProfile(crate::orchestrator::ProfileCmd),
     /// `/agents` toggles the panel; `/agents list` prints the workers.
     Agents {
         list: bool,
@@ -249,6 +251,15 @@ pub fn parse_command(text: &str) -> Option<Command> {
             worker: role == "worker",
             model: it.next().map(str::to_string),
         },
+        ("orchestrate", Some("profile")) => {
+            let args = rest
+                .trim_start()
+                .strip_prefix(word)
+                .unwrap_or("")
+                .trim_start();
+            let args = args.strip_prefix("profile").unwrap_or("");
+            Command::OrchestrateProfile(crate::orchestrator::parse_profile(args))
+        }
         ("agents", None) => Command::Agents { list: false },
         ("agents", Some("list" | "ls")) => Command::Agents { list: true },
         ("compact", _) => {
@@ -482,8 +493,8 @@ impl ChatState {
                 self.turn_started = None;
                 self.cancel_requested = false;
             }
-            Event::AgentStarted { agent_id, agent_session_id, role, model, task, .. } => {
-                let text = self.agents.started(&agent_id, &agent_session_id, role, &model, &task);
+            Event::AgentStarted { agent_id, agent_session_id, role, model, task, profile, .. } => {
+                let text = self.agents.started_as(&agent_id, &agent_session_id, role, profile.as_deref(), &model, &task);
                 self.blocks.push(Block::Agent { status: None, text });
             }
             Event::AgentActivity { agent_id, kind, summary } => self.agents.activity(&agent_id, kind, &summary),
@@ -1240,6 +1251,7 @@ mod tests {
             role,
             model: "claude-haiku-5-5".into(),
             task: format!("task {id}"),
+            profile: None,
         }
     }
 
@@ -1449,6 +1461,48 @@ mod tests {
         assert_eq!(s.agents.view.as_deref(), Some("a1"));
         // Ctrl-C still works from the overlay
         assert_eq!(s.on_key(ctrl('c')), Action::Quit);
+    }
+
+    #[test]
+    fn orchestrate_profile_commands_parse() {
+        use crate::orchestrator::ProfileCmd;
+        assert_eq!(
+            parse_command("/orchestrate profile"),
+            Some(Command::OrchestrateProfile(ProfileCmd::List))
+        );
+        assert_eq!(
+            parse_command("/orchestrator profile add tester review m-1"),
+            Some(Command::OrchestrateProfile(ProfileCmd::Add {
+                name: "tester".into(),
+                role: "review".into(),
+                model: Some("m-1".into())
+            }))
+        );
+        assert_eq!(
+            parse_command("/orchestrate  profile  prompt tester  be   careful"),
+            Some(Command::OrchestrateProfile(ProfileCmd::Prompt {
+                name: "tester".into(),
+                text: Some("be   careful".into())
+            }))
+        );
+        assert!(matches!(
+            parse_command("/orchestrate profile nonsense"),
+            Some(Command::OrchestrateProfile(ProfileCmd::Bad(_)))
+        ));
+    }
+
+    #[test]
+    fn agent_started_with_a_profile_labels_the_worker() {
+        let mut s = st();
+        let mut ev = started("a1", "w1", pipishrimp_protocol::AgentRole::Review);
+        if let Event::AgentStarted { profile, .. } = &mut ev {
+            *profile = Some("tester".into());
+        }
+        s.apply_event(env(ev));
+        assert_eq!(s.agents.workers[0].label(), "tester");
+        assert!(
+            matches!(&s.blocks[0], Block::Agent { status: None, text } if text == "spawned tester (review) agent a1: task a1")
+        );
     }
 
     #[test]

@@ -96,6 +96,24 @@ fn orchestrator_events_match_documented_samples() {
                 role: AgentRole::Explore,
                 model: "claude-haiku-5-5".into(),
                 task: "find the auth entry points".into(),
+                profile: None,
+            },
+        ),
+    );
+    pin(
+        &d,
+        "agent_started_profile",
+        env(
+            11,
+            Some("t1"),
+            Event::AgentStarted {
+                agent_id: "a5".into(),
+                parent_session_id: "s1".into(),
+                agent_session_id: "s1-a5".into(),
+                role: AgentRole::Code,
+                model: "claude-sonnet-5-5".into(),
+                task: "write tests for auth".into(),
+                profile: Some("tester".into()),
             },
         ),
     );
@@ -216,6 +234,7 @@ fn agent_list_turn_send_and_usage_match_documented_samples() {
             role,
             model: "m".into(),
             task: if id == "a1" { "t" } else { "t2" }.into(),
+            profile: None,
             status,
             elapsed_ms,
             usage,
@@ -265,7 +284,56 @@ fn agent_list_turn_send_and_usage_match_documented_samples() {
         worker_max_tool_rounds: 10,
         worker_timeout_secs: 120,
         auto_continue: false,
+        worker_profiles: Default::default(),
     };
+    pin(
+        &d,
+        "agent_list_profile",
+        AgentListResult {
+            agents: vec![AgentSummary {
+                agent_id: "a5".into(),
+                parent_session_id: "s1".into(),
+                session_id: "s1-a5".into(),
+                role: AgentRole::Code,
+                model: "m".into(),
+                task: "t".into(),
+                profile: Some("tester".into()),
+                status: AgentStatus::Running,
+                elapsed_ms: 10,
+                usage: None,
+                cost_usd: None,
+                last_activity: None,
+                summary: None,
+            }],
+        },
+    );
+    pin(
+        &d,
+        "orchestrator_config_profiles",
+        OrchestratorConfig {
+            enabled: true,
+            worker_profiles: [
+                (
+                    "tester".to_string(),
+                    WorkerProfile {
+                        role: AgentRole::Code,
+                        model: Some("claude-sonnet-5-5".into()),
+                        prompt: Some("Write and run unit tests.".into()),
+                    },
+                ),
+                (
+                    "runner".to_string(),
+                    WorkerProfile {
+                        role: AgentRole::Review,
+                        model: None,
+                        prompt: None,
+                    },
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        },
+    );
     pin(
         &d,
         "turn_send_orchestrator",

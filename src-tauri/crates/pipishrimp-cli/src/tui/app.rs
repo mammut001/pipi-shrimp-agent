@@ -818,6 +818,9 @@ async fn handle_action(
                 let t = chat.orch_status_text();
                 chat.notice(t);
             }
+            Command::OrchestrateProfile(cmd) => {
+                orchestrate_profile(cmd, chat, client.as_ref()).await
+            }
             Command::OrchestrateModel { worker, model } => {
                 orchestrate_model(worker, model, chat, client.as_ref()).await
             }
@@ -1175,6 +1178,31 @@ async fn orchestrate_setup(chat: &mut ChatState, client: Option<&Client>, store:
     chat.orch_open();
 }
 
+/// `/orchestrate profile ...`: list, or change the named workers (saved at once, sent to the core).
+async fn orchestrate_profile(
+    cmd: crate::orchestrator::ProfileCmd,
+    chat: &mut ChatState,
+    client: Option<&Client>,
+) {
+    use crate::orchestrator::{apply_profile, profiles_text, ProfileCmd};
+    let mut settings = saved_orchestrator();
+    match &cmd {
+        ProfileCmd::List => chat.notice(format!("worker profiles:\n{}", profiles_text(&settings))),
+        ProfileCmd::Bad(usage) => chat.notice(usage.clone()),
+        _ => match apply_profile(&mut settings, &cmd) {
+            Ok(text) => {
+                let saved = push_orchestrator(chat, client, &settings).await;
+                chat.notice(format!(
+                    "{text}{}",
+                    if saved { "" } else { " (this session only)" }
+                ));
+                chat.orch_refresh_marks();
+            }
+            Err(e) => chat.notice(format!("/orchestrate profile: {e}")),
+        },
+    }
+}
+
 /// `/orchestrate main|worker [id]`: with an id set it; without, put the role in the input so the
 /// model popup (live list, built-in suggestions on failure) is the picker: Enter applies, Esc cancels.
 async fn orchestrate_model(
@@ -1398,5 +1426,94 @@ mod sweep_tests {
         let mut unknown = s("x", "CLI session", 0, 0);
         unknown.created_at = None;
         assert!(stale_empty_sessions(&[unknown], now, None, all).is_empty());
+    }
+
+    #[tokio::test]
+    async fn profile_commands_persist_validate_and_round_trip_to_the_wire_config() {
+        let dir = tempfile::tempdir().unwrap();
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
+        config::save(&config::Config {
+            provider: Some("anthropic".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut chat = ChatState::default();
+        let last = |c: &ChatState| match c.blocks.last() {
+            Some(super::super::state::Block::Notice(t)) => t.clone(),
+            other => format!("{other:?}"),
+        };
+        let run = |t: &str| super::super::state::parse_command(t).unwrap();
+        for line in [
+            "/orchestrate profile add tester review m-1",
+            "/orchestrate profile add runner code",
+            "/orchestrate profile prompt tester run the tests, then report briefly",
+            "/orchestrate profile model runner m-2",
+        ] {
+            let Command::OrchestrateProfile(cmd) = run(line) else {
+                panic!("{line}")
+            };
+            orchestrate_profile(cmd, &mut chat, None).await;
+            assert!(
+                !last(&chat).contains("usage") && !last(&chat).contains("profile:"),
+                "{line}: {}",
+                last(&chat)
+            );
+        }
+        // Saved, in the TOML file and in the wire config the core receives.
+        let toml = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(
+            toml.contains("[orchestrator.workerProfiles.tester]"),
+            "{toml}"
+        );
+        let wire = config::load_orchestrator();
+        wire.validate().unwrap();
+        assert_eq!(wire.worker_profiles["runner"].model.as_deref(), Some("m-2"));
+        assert_eq!(
+            wire.worker_profiles["tester"].prompt.as_deref(),
+            Some("run the tests, then report briefly")
+        );
+        assert_eq!(
+            chat.agents.cfg.worker_profiles.len(),
+            2,
+            "in-memory config follows"
+        );
+        assert_eq!(chat.arg_data.profiles.len(), 2, "completion follows");
+        // Invalid input: a notice that says why, nothing saved.
+        for (line, want) in [
+            ("/orchestrate profile add Bad code", "invalid name"),
+            ("/orchestrate profile add review code", "clashes"),
+            ("/orchestrate profile add x wizard", "unknown role"),
+            ("/orchestrate profile rm ghost", "profiles: runner, tester"),
+            ("/orchestrate profile add", "usage: /orchestrate profile"),
+        ] {
+            let Command::OrchestrateProfile(cmd) = run(line) else {
+                panic!("{line}")
+            };
+            orchestrate_profile(cmd, &mut chat, None).await;
+            assert!(last(&chat).contains(want), "{line}: {}", last(&chat));
+        }
+        assert_eq!(config::load_orchestrator().worker_profiles.len(), 2);
+        // list prints, rm removes
+        orchestrate_profile(crate::orchestrator::ProfileCmd::List, &mut chat, None).await;
+        assert!(
+            last(&chat).contains("profile tester: review, m-1"),
+            "{}",
+            last(&chat)
+        );
+        orchestrate_profile(
+            crate::orchestrator::ProfileCmd::Rm("tester".into()),
+            &mut chat,
+            None,
+        )
+        .await;
+        assert!(last(&chat).contains("removed"));
+        assert_eq!(
+            config::load_orchestrator()
+                .worker_profiles
+                .keys()
+                .collect::<Vec<_>>(),
+            ["runner"]
+        );
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
     }
 }

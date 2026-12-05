@@ -49,6 +49,8 @@ export interface OrchWorker {
   /** The worker's own session id (its text/tool events flow under it). */
   agentSessionId: string;
   role: AgentRole;
+  /** User-defined worker profile name, when spawned with one; the role still drives the colour. */
+  profile: string | null;
   model: string;
   task: string;
   status: AgentStatus;
@@ -124,6 +126,7 @@ export function reduceEvent(data: OrchestratorData, e: CoreEvent, nowMs: number)
         agentId: e.agentId,
         agentSessionId: e.agentSessionId,
         role: e.role,
+        profile: e.profile ?? null,
         model: e.model,
         task: e.task,
         status: 'running',
@@ -253,6 +256,7 @@ export function hydrateSession(
       agentId: a.agentId,
       agentSessionId: a.sessionId,
       role: a.role,
+      profile: a.profile ?? null,
       model: a.model,
       task: a.task,
       status: a.status,

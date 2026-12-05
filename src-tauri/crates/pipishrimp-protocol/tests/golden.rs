@@ -726,6 +726,7 @@ fn event_agent_started() {
             role: AgentRole::Explore,
             model: "claude-haiku-5-5".into(),
             task: "find the auth entry points".into(),
+            profile: None,
         }),
         json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"agent_started","agentId":"a1",
                "parentSessionId":"s1","agentSessionId":"s1-a1","role":"explore",
@@ -812,6 +813,7 @@ fn orchestrator_config_defaults_and_roundtrip() {
             worker_max_tool_rounds: 10,
             worker_timeout_secs: 120,
             auto_continue: false,
+            worker_profiles: Default::default(),
         },
         json!({"enabled":true,"orchestratorModel":"claude-opus-5-5",
                "workerModels":{"explore":"claude-haiku-5-5"},
@@ -830,6 +832,7 @@ fn agent_summary_roundtrip() {
             role: AgentRole::Code,
             model: "m".into(),
             task: "t".into(),
+            profile: None,
             status: AgentStatus::Running,
             elapsed_ms: 10,
             usage: None,
@@ -920,4 +923,59 @@ fn orchestrator_config_validation_and_config_key() {
     })
     .unwrap_err()
     .contains("wizard"));
+}
+
+#[test]
+fn worker_profile_validation_boundaries() {
+    let with = |name: &str, p: WorkerProfile| {
+        let mut c = OrchestratorConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        c.worker_profiles.insert(name.into(), p);
+        c.validate()
+    };
+    let plain = || WorkerProfile {
+        role: AgentRole::Code,
+        model: None,
+        prompt: None,
+    };
+    for ok in ["a", "tester", "run-ner_2", &"a".repeat(24)] {
+        assert!(with(ok, plain()).is_ok(), "{ok}");
+    }
+    for bad in [
+        "",
+        "A",
+        "1a",
+        "-a",
+        "a b",
+        "a.b",
+        "explore",
+        "general",
+        &"a".repeat(25),
+    ] {
+        assert!(with(bad, plain()).is_err(), "{bad:?}");
+    }
+    let m = |s: &str| WorkerProfile {
+        model: Some(s.into()),
+        ..plain()
+    };
+    assert!(with("t", m(&"m".repeat(128))).is_ok());
+    assert!(with("t", m(&"m".repeat(129))).is_err());
+    assert!(with("t", m("a b")).is_err() && with("t", m("a\tb")).is_err());
+    assert!(with("t", m("")).is_err());
+    let p = |s: &str| WorkerProfile {
+        prompt: Some(s.into()),
+        ..plain()
+    };
+    assert!(with("t", p(&"é".repeat(2000))).is_ok());
+    assert!(with("t", p(&"é".repeat(2001))).is_err());
+    assert!(with("t", p("a\0b")).is_err());
+    // old configs without the field still parse and serialise without it
+    let c: OrchestratorConfig = serde_json::from_value(json!({"enabled":true})).unwrap();
+    assert!(c.worker_profiles.is_empty());
+    assert!(serde_json::to_value(&c)
+        .unwrap()
+        .get("workerProfiles")
+        .is_none());
 }

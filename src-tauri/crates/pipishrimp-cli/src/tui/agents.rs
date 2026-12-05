@@ -257,6 +257,8 @@ pub struct Worker {
     pub id: String,
     pub session_id: String,
     pub role: AgentRole,
+    /// Name of the worker profile it was spawned with (display text, already cleaned).
+    pub profile: Option<String>,
     pub model: String,
     pub task: String,
     pub status: AgentStatus,
@@ -279,6 +281,7 @@ impl Worker {
             id: id.into(),
             session_id: session_id.into(),
             role,
+            profile: None,
             model: model.into(),
             task: task.into(),
             status: AgentStatus::Running,
@@ -296,6 +299,13 @@ impl Worker {
 
     pub fn running(&self) -> bool {
         is_running(self.status)
+    }
+
+    /// What the worker is called: its profile name, else its role.
+    pub fn label(&self) -> &str {
+        self.profile
+            .as_deref()
+            .unwrap_or_else(|| role_name(self.role))
     }
 
     pub fn elapsed_ms(&self) -> u64 {
@@ -382,13 +392,26 @@ impl Agents {
         id: &str,
         session_id: &str,
         role: AgentRole,
+        profile: Option<&str>,
         model: &str,
         task: &str,
     ) -> &mut Worker {
+        // The name comes from the core (untrusted text): no control characters, bounded.
+        let profile = profile
+            .map(|p| {
+                p.chars()
+                    .filter(|c| !c.is_control())
+                    .take(24)
+                    .collect::<String>()
+            })
+            .filter(|p| !p.is_empty());
         if let Some(i) = self.workers.iter().position(|w| w.id == id) {
             let w = &mut self.workers[i];
             if !session_id.is_empty() {
                 w.session_id = session_id.into();
+            }
+            if profile.is_some() {
+                w.profile = profile;
             }
             return w;
         }
@@ -398,12 +421,13 @@ impl Agents {
                 self.clamp_selection();
             }
         }
-        self.workers
-            .push(Worker::new(id, session_id, role, model, task));
+        let mut w = Worker::new(id, session_id, role, model, task);
+        w.profile = profile;
+        self.workers.push(w);
         self.workers.last_mut().expect("just pushed")
     }
 
-    /// `agent_started`. Returns the inline notice for the orchestrator transcript.
+    /// `agent_started` without a profile.
     pub fn started(
         &mut self,
         id: &str,
@@ -412,12 +436,28 @@ impl Agents {
         model: &str,
         task: &str,
     ) -> String {
-        self.upsert(id, session_id, role, model, task);
+        self.started_as(id, session_id, role, None, model, task)
+    }
+
+    /// `agent_started`. Returns the inline notice for the orchestrator transcript.
+    pub fn started_as(
+        &mut self,
+        id: &str,
+        session_id: &str,
+        role: AgentRole,
+        profile: Option<&str>,
+        model: &str,
+        task: &str,
+    ) -> String {
+        let w = self.upsert(id, session_id, role, profile, model, task);
+        let label = match &w.profile {
+            Some(p) => format!("{p} ({})", role_name(w.role)),
+            None => role_name(w.role).to_string(),
+        };
         // Revive the panel if the user had hidden it.
         self.hidden = false;
         format!(
-            "spawned {} agent {id}: {}",
-            role_name(role),
+            "spawned {label} agent {id}: {}",
             truncate(first_line(task), 400)
         )
     }
@@ -441,7 +481,7 @@ impl Agents {
         elapsed_ms: u64,
     ) -> String {
         // An end without a start (resumed session): keep a stub so the row exists.
-        let w = self.upsert(id, "", AgentRole::General, "?", "");
+        let w = self.upsert(id, "", AgentRole::General, None, "?", "");
         w.status = status;
         w.final_ms = Some(elapsed_ms);
         w.summary = Some(summary.to_string());
@@ -517,7 +557,14 @@ impl Agents {
     pub fn sync(&mut self, list: &[AgentSummary]) {
         for a in list {
             let known = self.find(&a.agent_id).is_some();
-            let w = self.upsert(&a.agent_id, &a.session_id, a.role, &a.model, &a.task);
+            let w = self.upsert(
+                &a.agent_id,
+                &a.session_id,
+                a.role,
+                a.profile.as_deref(),
+                &a.model,
+                &a.task,
+            );
             if !known {
                 w.base_ms = a.elapsed_ms;
             }
@@ -560,7 +607,7 @@ impl Agents {
             out.push_str(&format!(
                 "{}  {:<7} {:<9} {:>6}  {}  {}\n",
                 w.id,
-                role_name(w.role),
+                w.label(),
                 st,
                 fmt_elapsed(w.elapsed_ms(), false),
                 short_model(&w.model),
@@ -792,6 +839,7 @@ mod tests {
             role: AgentRole::Review,
             model: "m".into(),
             task: "t".into(),
+            profile: Some("tester\u{1b}[31m".into()),
             status: AgentStatus::Running,
             elapsed_ms: 5000,
             usage: None,
@@ -802,6 +850,8 @@ mod tests {
         a.sync(std::slice::from_ref(&s));
         assert_eq!(a.workers.len(), 1);
         assert!(a.find("a1").unwrap().elapsed_ms() >= 5000);
+        // The profile name is shown cleaned (no control characters) and replaces the role label.
+        assert_eq!(a.find("a1").unwrap().label(), "tester[31m");
         let done = AgentSummary {
             status: AgentStatus::Done,
             elapsed_ms: 7000,
@@ -814,5 +864,27 @@ mod tests {
             (w.status, w.elapsed_ms(), w.summary.as_deref()),
             (AgentStatus::Done, 7000, Some("ok"))
         );
+    }
+
+    #[test]
+    fn profile_name_labels_the_worker_and_the_spawn_notice() {
+        let mut a = Agents::default();
+        let n = a.started_as("a1", "w1", AgentRole::Review, Some("tester"), "m", "run it");
+        assert_eq!(n, "spawned tester (review) agent a1: run it");
+        let n = a.started("a2", "w2", AgentRole::Code, "m", "fix");
+        assert_eq!(n, "spawned code agent a2: fix");
+        assert_eq!(a.find("a1").unwrap().label(), "tester");
+        assert_eq!(a.find("a2").unwrap().label(), "code");
+        assert!(a.describe().contains("tester"), "{}", a.describe());
+        // An over-long name from the core is bounded.
+        a.started_as(
+            "a3",
+            "w3",
+            AgentRole::Code,
+            Some(&"x".repeat(100)),
+            "m",
+            "t",
+        );
+        assert_eq!(a.find("a3").unwrap().label().chars().count(), 24);
     }
 }

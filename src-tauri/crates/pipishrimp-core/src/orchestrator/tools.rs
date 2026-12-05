@@ -64,9 +64,10 @@ The worker starts with an EMPTY context and cannot see this conversation: make `
                     "task": {"type": "string", "description": "Self-contained instructions for the worker, including what its final report must contain."},
                     "context": {"type": "array", "items": {"type": "string"},
                                 "description": "Optional file paths the worker should read first."},
+                    "profile": {"type": "string", "description": "Optional name of a user-defined worker profile (see your instructions); it sets the role, so omit 'role' then."},
                     "model": {"type": "string", "description": "Optional model override; normally omit (the configured cheap worker model is used)."}
                 },
-                "required": ["role", "task"]
+                "required": ["task"]
             }),
         ),
         mk(
@@ -209,15 +210,30 @@ impl OrchestratorToolExecutor {
         let sid = ctx.session_id.as_str();
         match call.name.as_str() {
             TOOL_SPAWN => {
-                let Some(role) = args
-                    .get("role")
-                    .and_then(|v| v.as_str())
-                    .and_then(parse_role)
-                else {
-                    return ToolOutput::error(
-                        "spawn_agent: 'role' must be one of explore, code, review, general",
-                    );
+                let role =
+                    match args.get("role") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => match v.as_str().and_then(parse_role) {
+                            Some(r) => Some(r),
+                            None => return ToolOutput::error(
+                                "spawn_agent: 'role' must be one of explore, code, review, general",
+                            ),
+                        },
+                    };
+                let profile = match args.get("profile") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(p)) if !p.trim().is_empty() => Some(p.trim().to_string()),
+                    Some(_) => {
+                        return ToolOutput::error(
+                            "spawn_agent: 'profile' must be a non-empty string",
+                        )
+                    }
                 };
+                if role.is_none() && profile.is_none() {
+                    return ToolOutput::error(
+                        "spawn_agent: 'role' must be one of explore, code, review, general (or pass 'profile')",
+                    );
+                }
                 let task = args
                     .get("task")
                     .and_then(|v| v.as_str())
@@ -249,7 +265,7 @@ impl OrchestratorToolExecutor {
                     .map(|s| s.to_string());
                 match self
                     .hub
-                    .spawn(sid, &ctx.turn_id, ctx.work_dir.clone(), &ctx.cancel, SpawnArgs { role, task, context, model })
+                    .spawn(sid, &ctx.turn_id, ctx.work_dir.clone(), &ctx.cancel, SpawnArgs { role, profile, task, context, model })
                     .await
                 {
                     Ok((id, queued)) => ToolOutput::ok(
@@ -395,7 +411,8 @@ mod tests {
             .into_iter()
             .find(|s| s.name == TOOL_SPAWN)
             .unwrap();
-        assert_eq!(spawn.input_schema["required"], json!(["role", "task"]));
+        assert_eq!(spawn.input_schema["required"], json!(["task"]));
+        assert!(spawn.input_schema["properties"]["profile"].is_object());
         assert_eq!(
             spawn.input_schema["properties"]["role"]["enum"],
             json!(["explore", "code", "review", "general"])

@@ -129,7 +129,224 @@ pub fn choices_text(s: &OrchestratorSettings, session_model: Option<&str>) -> St
     for (role, m) in &s.worker_models {
         out.push_str(&format!("\n  worker {role}: {m} (your choice)"));
     }
+    if !s.worker_profiles.is_empty() {
+        out.push_str(&format!("\n{}", profiles_text(s)));
+    }
     out
+}
+
+/// `/orchestrate profile ...`
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProfileCmd {
+    List,
+    Add {
+        name: String,
+        role: String,
+        model: Option<String>,
+    },
+    Rm(String),
+    /// `model: None` removes the profile's own model (it inherits the role's).
+    Model {
+        name: String,
+        model: Option<String>,
+    },
+    /// `text: None` removes the profile prompt.
+    Prompt {
+        name: String,
+        text: Option<String>,
+    },
+    /// Unparsable: the usage text to show.
+    Bad(String),
+}
+
+pub const PROFILE_USAGE: &str = "usage: /orchestrate profile list | add <name> <role> [model] | rm <name> | model <name> <model|none> | prompt <name> <text|none>";
+
+fn split_word(s: &str) -> (&str, &str) {
+    let s = s.trim_start();
+    match s.find(char::is_whitespace) {
+        Some(i) => (&s[..i], s[i..].trim_start()),
+        None => (s, ""),
+    }
+}
+
+fn is_none_word(s: &str) -> bool {
+    matches!(s.to_lowercase().as_str(), "none" | "unset")
+}
+
+/// Parses what follows `/orchestrate profile`.
+pub fn parse_profile(args: &str) -> ProfileCmd {
+    let bad = || ProfileCmd::Bad(PROFILE_USAGE.to_string());
+    let (sub, r) = split_word(args);
+    let (name, r) = split_word(r);
+    let name = name.to_string();
+    match sub {
+        "" | "list" | "ls" if name.is_empty() => ProfileCmd::List,
+        "add" => {
+            let (role, r) = split_word(r);
+            let (model, extra) = split_word(r);
+            if name.is_empty() || role.is_empty() || !extra.is_empty() {
+                return bad();
+            }
+            ProfileCmd::Add {
+                name,
+                role: role.to_string(),
+                model: (!model.is_empty()).then(|| model.to_string()),
+            }
+        }
+        "rm" | "remove" | "delete" if !name.is_empty() && r.is_empty() => ProfileCmd::Rm(name),
+        "model" => {
+            let (model, extra) = split_word(r);
+            if name.is_empty() || model.is_empty() || !extra.is_empty() {
+                return bad();
+            }
+            ProfileCmd::Model {
+                name,
+                model: (!is_none_word(model)).then(|| model.to_string()),
+            }
+        }
+        "prompt" if !name.is_empty() && !r.is_empty() => ProfileCmd::Prompt {
+            name,
+            text: (!is_none_word(r)).then(|| r.to_string()),
+        },
+        _ => bad(),
+    }
+}
+
+fn parse_role(s: &str) -> Result<pipishrimp_protocol::AgentRole, String> {
+    use pipishrimp_protocol::AgentRole::*;
+    Ok(match s.to_lowercase().as_str() {
+        "explore" => Explore,
+        "code" => Code,
+        "review" => Review,
+        "general" => General,
+        other => {
+            return Err(format!(
+                "unknown role '{}'; use {}",
+                other.chars().take(40).collect::<String>(),
+                ROLES.join(", ")
+            ))
+        }
+    })
+}
+
+/// One line of a prompt for display: first line, control characters dropped, at most `max` chars.
+fn gist(prompt: &str, max: usize) -> String {
+    let line = prompt.lines().map(str::trim).find(|l| !l.is_empty());
+    let clean: String = line
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if clean.chars().count() > max {
+        format!("{}…", clean.chars().take(max - 1).collect::<String>())
+    } else {
+        clean
+    }
+}
+
+/// Applies a profile command to `s` and returns the confirming notice. On an error `s` is
+/// unchanged. Names, models and prompts go through the protocol's own validation.
+pub fn apply_profile(s: &mut OrchestratorSettings, cmd: &ProfileCmd) -> Result<String, String> {
+    use pipishrimp_protocol::{OrchestratorConfig, WorkerProfile};
+    let mut next = s.clone();
+    let known = |s: &OrchestratorSettings, n: &str| {
+        if s.worker_profiles.contains_key(n) {
+            return Ok(());
+        }
+        let names: Vec<&str> = s.worker_profiles.keys().map(String::as_str).collect();
+        Err(format!(
+            "unknown profile '{}'; profiles: {}",
+            n.chars().take(40).collect::<String>(),
+            if names.is_empty() {
+                "(none)".into()
+            } else {
+                names.join(", ")
+            }
+        ))
+    };
+    let text = match cmd {
+        ProfileCmd::List => return Ok(profiles_text(s)),
+        ProfileCmd::Bad(u) => return Err(u.clone()),
+        ProfileCmd::Add { name, role, model } => {
+            if s.worker_profiles.contains_key(name) {
+                return Err(format!(
+                    "profile '{name}' exists (change it with model/prompt, or rm it first)"
+                ));
+            }
+            let role = parse_role(role)?;
+            let model = match model {
+                Some(m) => Some(clean_model_id(m).ok_or("not a usable model id")?),
+                None => None,
+            };
+            next.worker_profiles.insert(
+                name.clone(),
+                WorkerProfile {
+                    role,
+                    model,
+                    prompt: None,
+                },
+            );
+            format!("profile '{name}' added: the main agent can spawn it with profile={name}")
+        }
+        ProfileCmd::Rm(name) => {
+            known(s, name)?;
+            next.worker_profiles.remove(name);
+            format!("profile '{name}' removed")
+        }
+        ProfileCmd::Model { name, model } => {
+            known(s, name)?;
+            let model = match model {
+                Some(m) => Some(clean_model_id(m).ok_or("not a usable model id")?),
+                None => None,
+            };
+            let said = model.clone().unwrap_or_else(|| "the role's model".into());
+            if let Some(p) = next.worker_profiles.get_mut(name) {
+                p.model = model;
+            }
+            format!("profile '{name}' uses {said}")
+        }
+        ProfileCmd::Prompt { name, text } => {
+            known(s, name)?;
+            if let Some(p) = next.worker_profiles.get_mut(name) {
+                p.prompt = text.clone();
+            }
+            match text {
+                Some(t) => format!("profile '{name}' prompt set: {}", gist(t, 60)),
+                None => format!("profile '{name}' prompt removed"),
+            }
+        }
+    };
+    OrchestratorConfig {
+        worker_profiles: next.worker_profiles.clone(),
+        ..Default::default()
+    }
+    .validate()?;
+    *s = next;
+    Ok(text)
+}
+
+/// Status lines of the profiles (a hint when there are none).
+pub fn profiles_text(s: &OrchestratorSettings) -> String {
+    if s.worker_profiles.is_empty() {
+        return "  no worker profiles (add one: /orchestrate profile add <name> <role> [model])"
+            .into();
+    }
+    s.worker_profiles
+        .iter()
+        .map(|(name, p)| {
+            let model = p.model.as_deref().unwrap_or("role's model");
+            let prompt = p
+                .prompt
+                .as_deref()
+                .map(|t| format!(", \"{}\"", gist(t, 50)))
+                .unwrap_or_default();
+            format!(
+                "  profile {name}: {}, {model}{prompt}",
+                crate::tui::agents::role_name(p.role)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The one-time invitation shown when orchestrator mode is switched on before the user ever chose
@@ -364,5 +581,193 @@ mod tests {
                 && t.contains("max concurrent:       3"),
             "{t}"
         );
+    }
+
+    fn add(name: &str, role: &str, model: Option<&str>) -> ProfileCmd {
+        ProfileCmd::Add {
+            name: name.into(),
+            role: role.into(),
+            model: model.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn profile_commands_parse() {
+        assert_eq!(parse_profile(""), ProfileCmd::List);
+        assert_eq!(parse_profile(" list "), ProfileCmd::List);
+        assert_eq!(
+            parse_profile("add tester review"),
+            add("tester", "review", None)
+        );
+        assert_eq!(
+            parse_profile("add runner code  m-1 "),
+            add("runner", "code", Some("m-1"))
+        );
+        assert_eq!(parse_profile("rm tester"), ProfileCmd::Rm("tester".into()));
+        assert_eq!(
+            parse_profile("model tester m-2"),
+            ProfileCmd::Model {
+                name: "tester".into(),
+                model: Some("m-2".into())
+            }
+        );
+        assert_eq!(
+            parse_profile("model tester NONE"),
+            ProfileCmd::Model {
+                name: "tester".into(),
+                model: None
+            }
+        );
+        // the prompt keeps its spaces; `none` clears it
+        assert_eq!(
+            parse_profile("prompt tester run   the tests, then report"),
+            ProfileCmd::Prompt {
+                name: "tester".into(),
+                text: Some("run   the tests, then report".into())
+            }
+        );
+        assert_eq!(
+            parse_profile("prompt tester none"),
+            ProfileCmd::Prompt {
+                name: "tester".into(),
+                text: None
+            }
+        );
+        for bad in [
+            "add",
+            "add tester",
+            "add a b c d",
+            "rm",
+            "rm a b",
+            "model a",
+            "model a b c",
+            "prompt a",
+            "prompt",
+            "frobnicate",
+            "list extra",
+        ] {
+            assert!(
+                matches!(parse_profile(bad), ProfileCmd::Bad(u) if u.starts_with("usage: /orchestrate profile")),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_edits_follow_the_protocol_rules_and_leave_settings_alone_on_error() {
+        let mut s = OrchestratorSettings::default();
+        assert!(apply_profile(&mut s, &add("tester", "REVIEW", Some("m-1")))
+            .unwrap()
+            .contains("profile=tester"));
+        let p = &s.worker_profiles["tester"];
+        assert_eq!(p.role, pipishrimp_protocol::AgentRole::Review);
+        assert_eq!(p.model.as_deref(), Some("m-1"));
+        let before = s.clone();
+        for (cmd, want) in [
+            (add("tester", "code", None), "exists"),
+            (add("Bad", "code", None), "invalid name"),
+            (add("1x", "code", None), "invalid name"),
+            (add("has space", "code", None), "invalid name"),
+            (add(&"a".repeat(25), "code", None), "invalid name"),
+            (add("explore", "code", None), "clashes with a role"),
+            (add("x", "wizard", None), "unknown role"),
+            (add("x", "code", Some("bad model")), "not a usable model"),
+            (ProfileCmd::Rm("nope".into()), "profiles: tester"),
+            (
+                ProfileCmd::Model {
+                    name: "nope".into(),
+                    model: None,
+                },
+                "unknown profile",
+            ),
+            (
+                ProfileCmd::Prompt {
+                    name: "tester".into(),
+                    text: Some("x".repeat(2001)),
+                },
+                "at most 2000",
+            ),
+            (
+                ProfileCmd::Prompt {
+                    name: "tester".into(),
+                    text: Some("a\0b".into()),
+                },
+                "no NUL",
+            ),
+        ] {
+            let e = apply_profile(&mut s, &cmd).unwrap_err();
+            assert!(e.contains(want), "{cmd:?}: {e}");
+            assert_eq!(s, before, "{cmd:?} must not change anything");
+        }
+        // at most 12 profiles
+        for i in 0..11 {
+            apply_profile(&mut s, &add(&format!("w{i}"), "code", None)).unwrap();
+        }
+        assert_eq!(s.worker_profiles.len(), 12);
+        assert!(apply_profile(&mut s, &add("w99", "code", None))
+            .unwrap_err()
+            .contains("at most 12"));
+        // model / prompt edits and removal
+        apply_profile(
+            &mut s,
+            &ProfileCmd::Model {
+                name: "tester".into(),
+                model: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(s.worker_profiles["tester"].model, None);
+        apply_profile(
+            &mut s,
+            &ProfileCmd::Prompt {
+                name: "tester".into(),
+                text: Some("run the tests".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            s.worker_profiles["tester"].prompt.as_deref(),
+            Some("run the tests")
+        );
+        apply_profile(&mut s, &ProfileCmd::Rm("tester".into())).unwrap();
+        assert!(!s.worker_profiles.contains_key("tester"));
+    }
+
+    #[test]
+    fn status_lists_profiles_with_role_model_and_prompt_gist() {
+        let mut s = OrchestratorSettings::default();
+        assert!(choices_text(&s, None).contains("worker model:"));
+        assert!(!choices_text(&s, None).contains("profile"));
+        assert!(profiles_text(&s).contains("/orchestrate profile add"));
+        apply_profile(&mut s, &add("tester", "review", Some("m-1"))).unwrap();
+        apply_profile(&mut s, &add("runner", "code", None)).unwrap();
+        apply_profile(
+            &mut s,
+            &ProfileCmd::Prompt {
+                name: "tester".into(),
+                text: Some(format!(
+                    "\u{1b}[31mrun the tests\nsecond line {}",
+                    "z".repeat(100)
+                )),
+            },
+        )
+        .unwrap();
+        let t = choices_text(&s, None);
+        assert!(t.contains("profile runner: code, role's model"), "{t}");
+        assert!(
+            t.contains("profile tester: review, m-1, \"[31mrun the tests\""),
+            "{t}"
+        );
+        assert!(!t.contains('\u{1b}') && !t.contains("second line"), "{t}");
+        // a long single line is clipped
+        apply_profile(
+            &mut s,
+            &ProfileCmd::Prompt {
+                name: "runner".into(),
+                text: Some("y".repeat(300)),
+            },
+        )
+        .unwrap();
+        assert!(profiles_text(&s).contains("yyy…\""));
     }
 }

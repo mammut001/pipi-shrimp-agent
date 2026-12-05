@@ -203,12 +203,13 @@ const BUILTIN_DEFS: &[Def] = &[
     Def {
         name: "orchestrate",
         aliases: &["orchestrator"],
-        hint: Some("[on|off|status|main|worker]"),
+        hint: Some("[on|off|status|main|worker|profile]"),
         required: false,
-        desc: "delegate work to parallel worker agents; main/worker pick their models",
+        desc: "delegate work to parallel worker agents; main/worker pick their models, profile names workers",
         arg: ArgDef::Fixed(&[
             ("worker", "choose the sub-agent (worker) model"),
             ("main", "choose the main agent model"),
+            ("profile", "named workers: list | add | rm | model | prompt"),
             ("off", "disable orchestrator mode"),
             ("status", "show the main and worker models"),
             ("on", "enable orchestrator mode"),
@@ -523,6 +524,8 @@ pub struct ArgData {
     pub worker_current: Option<String>,
     pub worker_suggested: Option<String>,
     pub main_current: Option<String>,
+    /// `(name, role)` of the saved worker profiles (`/orchestrate profile rm|model|prompt`).
+    pub profiles: Vec<(String, String)>,
 }
 
 /// Candidates of the `/orchestrate worker|main <model>` picker: the current choice first
@@ -561,24 +564,28 @@ pub fn arg_candidates(entry: &CommandEntry, data: &ArgData) -> Vec<(String, Stri
         ArgKind::None | ArgKind::Free => vec![],
         ArgKind::Fixed(v) => v.clone(),
         ArgKind::Sessions => data.sessions.clone(),
-        ArgKind::Models => {
-            let base = if data.models.is_empty() {
-                &data.model_fallback
-            } else {
-                &data.models
-            };
-            let mut out: Vec<(String, String)> = Vec::new();
-            if let Some(cur) = &data.current_model {
-                out.push((cur.clone(), "current".into()));
-            }
-            for m in base {
-                if !out.iter().any(|(v, _)| v == m) {
-                    out.push((m.clone(), String::new()));
-                }
-            }
-            out
+        ArgKind::Models => model_candidates(data),
+    }
+}
+
+/// Model ids to complete from: the current model first, then the live list (or the built-in
+/// suggestions while it is empty).
+pub fn model_candidates(data: &ArgData) -> Vec<(String, String)> {
+    let base = if data.models.is_empty() {
+        &data.model_fallback
+    } else {
+        &data.models
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    if let Some(cur) = &data.current_model {
+        out.push((cur.clone(), "current".into()));
+    }
+    for m in base {
+        if !out.iter().any(|(v, _)| v == m) {
+            out.push((m.clone(), String::new()));
         }
     }
+    out
 }
 
 /// Longest common prefix (by chars, case-sensitive).
@@ -776,7 +783,7 @@ mod tests {
             .starts_with("usage: /resume <id>"));
         assert!(cat
             .unknown_message("/orchestrate maybe")
-            .starts_with("usage: /orchestrate [on|off|status|main|worker]"));
+            .starts_with("usage: /orchestrate [on|off|status|main|worker|profile]"));
     }
 
     #[test]
@@ -840,7 +847,7 @@ mod tests {
         let orch = arg_candidates(cat.resolve("orchestrate").unwrap(), &data);
         assert_eq!(
             orch.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(),
-            ["worker", "main", "off", "status", "on"]
+            ["worker", "main", "profile", "off", "status", "on"]
         );
         assert_eq!(
             arg_candidates(cat.resolve("agents").unwrap(), &data)[0].0,

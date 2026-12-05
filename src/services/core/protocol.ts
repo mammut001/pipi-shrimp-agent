@@ -69,6 +69,13 @@ export type AgentRole = 'explore' | 'code' | 'review' | 'general';
 export type AgentStatus = 'running' | 'done' | 'failed' | 'cancelled' | 'timed_out';
 export type AgentActivityKind = 'text' | 'tool' | 'status';
 
+/** A named worker (`spawn_agent profile=<name>`): fixed role plus optional model and extra instructions. */
+export interface WorkerProfile {
+  role: AgentRole;
+  model?: string;
+  prompt?: string;
+}
+
 export interface OrchestratorConfig {
   enabled: boolean;
   orchestratorModel?: string;
@@ -78,6 +85,8 @@ export interface OrchestratorConfig {
   workerMaxToolRounds?: number;
   workerTimeoutSecs?: number;
   autoContinue?: boolean;
+  /** Name `^[a-z][a-z0-9_-]{0,23}$`, not a role name, at most 12. */
+  workerProfiles?: Record<string, WorkerProfile>;
 }
 
 /** One item of `agent.list`. Note: `sessionId` here is the WORKER's session id. */
@@ -88,6 +97,8 @@ export interface AgentSummary {
   role: AgentRole;
   model: string;
   task: string;
+  /** Worker profile name, when spawned with one. */
+  profile?: string;
   status: AgentStatus;
   elapsedMs: number;
   usage?: TokenUsageWire | null;
@@ -304,6 +315,7 @@ export type CoreEventBody =
       role: AgentRole;
       model: string;
       task: string;
+      profile?: string;
     }
   | { type: 'agent_activity'; agentId: string; kind: AgentActivityKind; summary: string }
   | {

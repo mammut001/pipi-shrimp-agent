@@ -1,5 +1,5 @@
-//! `/orchestrate` panel: tabs for the main agent, the sub-agents' default and the four worker
-//! roles; the model list of the selected tab below. While it is open it owns the keyboard (see
+//! `/orchestrate` panel: tabs for the main agent, the sub-agents' default, the four worker
+//! roles and one per worker profile; the model list of the selected tab below. While it is open it owns the keyboard (see
 //! `ChatState::orch_key`), so no key reaches the input box or the history. Every Enter saves the
 //! choice at once to the persisted `[orchestrator]` config (never the API key).
 
@@ -11,16 +11,21 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
+use pipishrimp_protocol::AgentRole;
+
 use super::commands::{clip, ArgData};
+use super::panel::role_color;
 use super::state::{Action, ChatState};
 use crate::onboarding::config::OrchestratorSettings;
 use crate::orchestrator;
 
 /// Tallest the panel gets (borders included).
 pub const MAX_H: u16 = 14;
-/// `main` -> orchestratorModel, `subs` -> defaultWorkerModel, the rest -> workerModels[role].
+/// `main` -> orchestratorModel, `subs` -> defaultWorkerModel, the next four ->
+/// workerModels[role]; every further tab is a worker profile (its own model).
 pub const TABS: [&str; 6] = ["main", "subs", "explore", "code", "review", "general"];
 const PAGE: usize = 7;
+const PROFILE_HINT: &str = "name your own workers: /orchestrate profile add <name> <role>";
 const FOOTER: &str = "←→ agent · ↑↓ model · Enter apply · Del inherit · Esc close";
 
 pub struct OrchPanel {
@@ -50,9 +55,33 @@ impl OrchPanel {
         }
     }
 
+    /// Number of tabs: the six fixed ones plus one per profile.
+    pub fn count(&self) -> usize {
+        TABS.len() + self.settings.worker_profiles.len()
+    }
+
+    /// The profile behind `tab` (`None` for the fixed tabs).
+    fn profile(&self, tab: usize) -> Option<(&String, &pipishrimp_protocol::WorkerProfile)> {
+        self.settings
+            .worker_profiles
+            .iter()
+            .nth(tab.checked_sub(TABS.len())?)
+    }
+
+    /// The tab's name: a fixed tab, or the profile name.
+    fn name(&self, tab: usize) -> &str {
+        match self.profile(tab) {
+            Some((n, _)) => n,
+            None => TABS[tab.min(TABS.len() - 1)],
+        }
+    }
+
     /// The model the tab was given by the user (`None` = inherit).
     pub fn assigned(&self, tab: usize) -> Option<String> {
         let s = &self.settings;
+        if let Some((_, p)) = self.profile(tab) {
+            return p.model.clone();
+        }
         match tab {
             0 => s.orchestrator_model.clone(),
             1 => s
@@ -72,6 +101,10 @@ impl OrchPanel {
     }
 
     fn tab_value(&self, tab: usize) -> String {
+        if let Some((_, p)) = self.profile(tab) {
+            let role = super::agents::role_name(p.role);
+            return format!("{role} · {}", p.model.as_deref().unwrap_or("inherit"));
+        }
         match (self.assigned(tab), self.suggested(tab)) {
             (Some(m), _) => m,
             (None, Some(m)) => format!("sugg:{m}"),
@@ -98,6 +131,12 @@ impl OrchPanel {
         let mut out = Vec::new();
         if f.is_empty() {
             let what = match self.tab {
+                t if self.profile(t).is_some() => {
+                    let role = self
+                        .profile(t)
+                        .map_or("", |(_, p)| super::agents::role_name(p.role));
+                    format!("{role} model")
+                }
                 0 => format!("session model ({})", session.unwrap_or("default")),
                 1 => "main model".to_string(),
                 _ => "subs default".to_string(),
@@ -143,16 +182,27 @@ impl OrchPanel {
     }
 
     fn switch(&mut self, to: usize, data: &ArgData, session: Option<&str>) {
-        self.tab = to % TABS.len();
+        self.tab = to % self.count();
         self.filter.clear();
         self.select_current(data, session);
     }
 
     /// Give the selected tab `id` (`None` = inherit) and save it. The new settings.
     fn apply(&mut self, id: Option<&str>) -> OrchestratorSettings {
-        let name = TABS[self.tab];
+        let name = self.name(self.tab).to_string();
+        let name = name.as_str();
         let mut s = self.settings.clone();
         match self.tab {
+            _ if self.profile(self.tab).is_some() => {
+                let cmd = orchestrator::ProfileCmd::Model {
+                    name: name.to_string(),
+                    model: id.map(str::to_string),
+                };
+                if let Err(e) = orchestrator::apply_profile(&mut s, &cmd) {
+                    self.status = Some(e);
+                    return self.settings.clone();
+                }
+            }
             0 => orchestrator::set_main_model(&mut s, id.unwrap_or("none")),
             1 => {
                 let _ = orchestrator::set_worker_model(&mut s, "default", id.unwrap_or("none"));
@@ -191,12 +241,17 @@ impl ChatState {
         };
         self.arg_data.worker_suggested = if s.worker_chosen() { None } else { worker };
         self.arg_data.main_current = s.orchestrator_model.clone().or_else(|| self.model.clone());
+        self.arg_data.profiles = s
+            .worker_profiles
+            .iter()
+            .map(|(n, p)| (n.clone(), super::agents::role_name(p.role).to_string()))
+            .collect();
     }
 
     /// `/orchestrate status` text: mode and where the main and worker models come from.
     pub fn orch_status_text(&self) -> String {
         format!(
-            "orchestrator mode {}\n{}\n  change: /orchestrate (panel), /orchestrate main|worker <id>",
+            "orchestrator mode {}\n{}\n  change: /orchestrate (panel), /orchestrate main|worker <id>, /orchestrate profile",
             if self.agents.enabled() { "on" } else { "off" },
             orchestrator::choices_text(&orchestrator::saved(), self.model.as_deref())
         )
@@ -236,7 +291,7 @@ impl ChatState {
                 p.sel = 0;
             }
             KeyCode::Left | KeyCode::BackTab => {
-                let t = (p.tab + TABS.len() - 1) % TABS.len();
+                let t = (p.tab + p.count() - 1) % p.count();
                 p.switch(t, &data, session);
             }
             KeyCode::Right | KeyCode::Tab => {
@@ -296,10 +351,11 @@ fn pad(s: &str, w: usize) -> String {
 
 /// The tab row and the (dim) value row, scrolled sideways so the selected tab is visible.
 fn tab_lines(p: &OrchPanel, w: usize) -> (Line<'static>, Line<'static>) {
-    let cells: Vec<(String, String)> = (0..TABS.len())
-        .map(|i| (format!(" {} ", TABS[i]), clip(&p.tab_value(i), 16)))
+    let cells: Vec<(String, String)> = (0..p.count())
+        .map(|i| (format!(" {} ", p.name(i)), clip(&p.tab_value(i), 22)))
         .collect();
-    let width = |i: usize| cw(&cells[i].0).max(cw(&cells[i].1) + 1);
+    // A cell never gets wider than the row, so a long profile name still shows (clipped).
+    let width = |i: usize| cw(&cells[i].0).max(cw(&cells[i].1) + 1).min(w.max(1));
     let mut start = 0;
     while start < p.tab && (start..=p.tab).map(|i| width(i) + 1).sum::<usize>() > w {
         start += 1;
@@ -311,11 +367,22 @@ fn tab_lines(p: &OrchPanel, w: usize) -> (Line<'static>, Line<'static>) {
         if used + cwid > w {
             break;
         }
-        let style = if i == p.tab {
-            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-        } else {
-            Style::default()
+        // Role tabs and profiles carry their role's colour (explore cyan, code magenta, ...).
+        let role = match (p.profile(i), i) {
+            (Some((_, pr)), _) => Some(pr.role),
+            (None, 2) => Some(AgentRole::Explore),
+            (None, 3) => Some(AgentRole::Code),
+            (None, 4) => Some(AgentRole::Review),
+            (None, 5) => Some(AgentRole::General),
+            _ => None,
         };
+        let mut style = Style::default();
+        if let Some(r) = role {
+            style = style.fg(role_color(r));
+        }
+        if i == p.tab {
+            style = style.add_modifier(Modifier::REVERSED | Modifier::BOLD);
+        }
         top.push(Span::styled(pad(&clip(label, cwid), cwid), style));
         vals.push(Span::styled(
             pad(&format!(" {value}"), cwid),
@@ -342,7 +409,10 @@ pub fn panel_lines(
     let dim = Style::default().add_modifier(Modifier::DIM);
     let (tabs, vals) = tab_lines(p, w);
     let footer = Line::from(Span::styled(clip(FOOTER, w), dim));
-    let name = TABS[p.tab];
+    let name = match p.profile(p.tab) {
+        Some((n, pr)) => format!("{n} ({})", super::agents::role_name(pr.role)),
+        None => p.name(p.tab).to_string(),
+    };
     let header_text = if !p.filter.is_empty() {
         format!("model for {name}  filter: {}", p.filter)
     } else {
@@ -366,7 +436,8 @@ pub fn panel_lines(
         _ => {}
     }
     let with_status = h >= 7;
-    let rows = h - 4 - usize::from(with_status);
+    let with_hint = h >= 8 && p.settings.worker_profiles.is_empty();
+    let rows = h - 4 - usize::from(with_status) - usize::from(with_hint);
     let entries = p.entries(data, session);
     let n = entries.len();
     let top = p.sel.saturating_sub(rows / 2).min(n.saturating_sub(rows));
@@ -396,11 +467,14 @@ pub fn panel_lines(
             dim,
         )));
     }
-    while out.len() < h - 1 - usize::from(with_status) {
+    while out.len() < h - 1 - usize::from(with_status) - usize::from(with_hint) {
         out.push(Line::raw(""));
     }
     if with_status {
         out.push(status.unwrap_or_else(|| Line::raw("")));
+    }
+    if with_hint {
+        out.push(Line::from(Span::styled(clip(PROFILE_HINT, w), dim)));
     }
     out.push(footer);
     out.truncate(h);
@@ -781,5 +855,164 @@ mod tests {
         let _d = temp_cfg();
         let s = chat(2);
         assert!(s.orch_status_text().contains("main agent model"));
+    }
+
+    fn with_profiles(list: &[(&str, &str)]) {
+        let mut o = orchestrator::saved();
+        for (n, r) in list {
+            let cmd = orchestrator::ProfileCmd::Add {
+                name: n.to_string(),
+                role: r.to_string(),
+                model: None,
+            };
+            orchestrator::apply_profile(&mut o, &cmd).unwrap();
+        }
+        assert!(config::save_orchestrator(o));
+    }
+
+    #[test]
+    fn profiles_get_their_own_tabs_and_models_persist_to_the_profile() {
+        let _d = temp_cfg();
+        with_profiles(&[("tester", "review"), ("runner", "code")]);
+        let mut s = chat(3);
+        assert_eq!(panel(&s).count(), 8);
+        // Profiles are listed by name after the six fixed tabs; Left from the first wraps to the last.
+        s.on_key(key(KeyCode::Left));
+        assert_eq!(panel(&s).tab, 7);
+        for _ in 0..2 {
+            s.on_key(key(KeyCode::Right));
+        }
+        assert_eq!(panel(&s).tab, 1);
+        for _ in 0..5 {
+            s.on_key(key(KeyCode::Right));
+        }
+        assert_eq!(panel(&s).tab, 6, "first profile (alphabetical): runner");
+        let (text, _) = dump(&s, 100, 24);
+        assert!(
+            text.contains("runner") && text.contains("code · inherit") && text.contains("tester"),
+            "{text}"
+        );
+        assert!(
+            text.contains("model for runner (code)") && text.contains("inherit · code model"),
+            "{text}"
+        );
+        // Down + Enter picks a model for the profile only.
+        s.on_key(key(KeyCode::Down));
+        assert!(matches!(s.on_key(key(KeyCode::Enter)), Action::OrchSync(_)));
+        let saved = orchestrator::saved();
+        assert_eq!(
+            saved.worker_profiles["runner"].model.as_deref(),
+            Some("model-00")
+        );
+        assert_eq!(saved.worker_profiles["tester"].model, None);
+        assert!(saved.worker_models.is_empty() && saved.default_worker_model.is_none());
+        assert_eq!(
+            config::load_orchestrator().worker_profiles["runner"]
+                .model
+                .as_deref(),
+            Some("model-00")
+        );
+        assert!(panel(&s)
+            .status
+            .as_deref()
+            .unwrap()
+            .contains("runner -> model-00 saved"));
+        let (text, _) = dump(&s, 100, 24);
+        assert!(
+            text.contains("code · model-00") && text.contains("✓ model-00"),
+            "{text}"
+        );
+        // A typed custom id works like on the other tabs; Delete inherits again.
+        s.on_key(key(KeyCode::Right));
+        for c in "my-id".chars() {
+            s.on_key(key(KeyCode::Char(c)));
+        }
+        s.on_key(key(KeyCode::Enter));
+        assert_eq!(
+            orchestrator::saved().worker_profiles["tester"]
+                .model
+                .as_deref(),
+            Some("my-id")
+        );
+        assert!(matches!(
+            s.on_key(key(KeyCode::Delete)),
+            Action::OrchSync(_)
+        ));
+        assert_eq!(orchestrator::saved().worker_profiles["tester"].model, None);
+        // The fixed tabs still write where they always did.
+        s.on_key(key(KeyCode::Right));
+        assert_eq!(panel(&s).tab, 0);
+        s.on_key(key(KeyCode::Down));
+        s.on_key(key(KeyCode::Enter));
+        assert_eq!(
+            orchestrator::saved().orchestrator_model.as_deref(),
+            Some("model-00")
+        );
+        assert_eq!(orchestrator::saved().worker_profiles.len(), 2);
+    }
+
+    #[test]
+    fn the_profile_hint_shows_only_without_profiles() {
+        let _d = temp_cfg();
+        let s = chat(3);
+        let (text, _) = dump(&s, 100, 24);
+        assert!(text.contains("/orchestrate profile add"), "{text}");
+        assert!(text.contains("Esc close"), "{text}");
+        with_profiles(&[("tester", "review")]);
+        let s = chat(3);
+        let (text, _) = dump(&s, 100, 24);
+        assert!(!text.contains("/orchestrate profile add"), "{text}");
+        assert!(
+            text.contains("Esc close") && text.contains("review · inherit"),
+            "{text}"
+        );
+        // Short panels drop the hint before anything else.
+        with_profiles(&[]);
+        let s = chat(3);
+        let (text, _) = dump(&s, 100, 12);
+        assert!(!text.contains("profile add"), "{text}");
+    }
+
+    #[test]
+    fn many_and_long_profile_names_stay_reachable_at_narrow_widths() {
+        let _d = temp_cfg();
+        let long = "a-very-long-profile-name";
+        with_profiles(&[(long, "explore"), ("b", "general"), ("c", "review")]);
+        let mut s = chat(5);
+        for _ in 0..6 {
+            s.on_key(key(KeyCode::Right));
+        }
+        assert_eq!(panel(&s).tab, 6, "{long} sorts first");
+        for w in 14..90u16 {
+            let (text, _) = dump(&s, w, 12);
+            assert!(
+                text.contains("a-very") || w < 20,
+                "selected profile tab visible at width {w}\n{text}"
+            );
+        }
+        // Walk every tab at a narrow width: the selected tab is always on screen.
+        for i in 0..panel(&s).count() {
+            let (text, _) = dump(&s, 30, 12);
+            let name = panel(&s)
+                .name(panel(&s).tab)
+                .chars()
+                .take(5)
+                .collect::<String>();
+            assert!(text.contains(&name), "tab {i} ({name}) at width 30\n{text}");
+            s.on_key(key(KeyCode::Right));
+        }
+        for w in 1..30u16 {
+            for h in 1..14u16 {
+                let _ = dump(&s, w, h);
+            }
+        }
+    }
+
+    #[test]
+    fn status_text_lists_profiles() {
+        let _d = temp_cfg();
+        with_profiles(&[("tester", "review")]);
+        let s = chat(1);
+        assert!(s.orch_status_text().contains("profile tester: review"));
     }
 }

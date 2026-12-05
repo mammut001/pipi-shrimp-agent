@@ -111,6 +111,14 @@ describe('hydrateSession', () => {
   });
 });
 
+describe('buildOrchestratorOverride profiles', () => {
+  it('an on override keeps the persisted workerProfiles intact', () => {
+    const workerProfiles = { tester: { role: 'code' as const, prompt: 'Run tests.' } };
+    const o = buildOrchestratorOverride('on', 'm', { maxConcurrent: 2, workerProfiles });
+    expect(o).toMatchObject({ enabled: true, maxConcurrent: 2, defaultWorkerModel: 'm', workerProfiles });
+  });
+});
+
 describe('buildOrchestratorOverride', () => {
   it('maps each mode', () => {
     expect(buildOrchestratorOverride('auto', 'x')).toBeUndefined();

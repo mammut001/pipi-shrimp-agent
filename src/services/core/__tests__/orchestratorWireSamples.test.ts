@@ -27,7 +27,7 @@ const run = (labels: string[], from = EMPTY) =>
 
 describe('orchestrator wire samples (shared with Rust golden_orchestrator.rs)', () => {
   it('has every documented sample', () => {
-    expect(Object.keys(raw)).toHaveLength(14);
+    expect(Object.keys(raw)).toHaveLength(17);
   });
 
   it('type-checks as the protocol types and adapts cleanly', () => {
@@ -105,6 +105,20 @@ describe('orchestrator wire samples (shared with Rust golden_orchestrator.rs)', 
     expect(d.sessions.s1.cost).toEqual({ orchestratorUsd: 0.04, workersUsd: 0.0045, savedEstimateUsd: 0.0405 });
     d = run(['cost_update_unknown'], d);
     expect(d.sessions.s1.cost).toEqual({ orchestratorUsd: 0.04, workersUsd: 0, savedEstimateUsd: null });
+  });
+
+  it('profile flows from agent_started and agent.list into the worker', () => {
+    expect(run(['agent_started_profile']).sessions.s1.workers.a5).toMatchObject({ role: 'code', profile: 'tester' });
+    expect(run(['agent_started']).sessions.s1.workers.a1.profile).toBeNull();
+    const d = hydrateSession(EMPTY, 's1', raw.agent_list_profile.agents, 5000);
+    expect(d.sessions.s1.workers.a5.profile).toBe('tester');
+    expect(hydrateSession(EMPTY, 's1', raw.agent_list_result.agents, 5000).sessions.s1.workers.a1.profile).toBeNull();
+  });
+
+  it('orchestrator_config_profiles keeps every profile field', () => {
+    const c = raw.orchestrator_config_profiles;
+    expect(Object.keys(c.workerProfiles)).toEqual(['runner', 'tester']);
+    expect(c.workerProfiles.tester).toEqual({ role: 'code', model: 'claude-sonnet-5-5', prompt: 'Write and run unit tests.' });
   });
 
   it('agent.list result hydrates workers, null fields included', () => {

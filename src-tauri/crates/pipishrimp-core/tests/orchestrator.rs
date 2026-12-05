@@ -8,7 +8,8 @@ use futures::stream::{self, StreamExt};
 use pipishrimp_core::mock::{call, MemoryStore, MockTools};
 use pipishrimp_core::*;
 use pipishrimp_protocol::{
-    AgentStatus, Event, OrchestratorConfig, PermissionMode, RiskLevel, TokenUsage,
+    AgentRole, AgentStatus, Event, OrchestratorConfig, PermissionMode, RiskLevel, TokenUsage,
+    WorkerProfile,
 };
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -1220,7 +1221,9 @@ async fn event_order_shapes_throttle_and_replay() {
             role,
             model,
             task,
+            profile,
         } => {
+            assert!(profile.is_none());
             assert_eq!(agent_id, "a1");
             assert_eq!(parent_session_id, &r.session);
             assert_ne!(agent_session_id, &r.session);
@@ -1450,6 +1453,240 @@ async fn invalid_orchestrator_options_are_rejected() {
     assert!(!r.rt.is_busy(&r.session));
 }
 
+// ---------------------------------------------------------- worker profiles
+
+fn profile(role: AgentRole, model: Option<&str>, prompt: Option<&str>) -> WorkerProfile {
+    WorkerProfile {
+        role,
+        model: model.map(Into::into),
+        prompt: prompt.map(Into::into),
+    }
+}
+
+fn profile_cfg() -> OrchestratorConfig {
+    let mut c = cfg();
+    c.worker_models.insert("code".into(), "wm-code".into());
+    c.worker_models.insert("review".into(), "wm-review".into());
+    c.worker_profiles.insert(
+        "tester".into(),
+        profile(
+            AgentRole::Code,
+            Some("prof-m"),
+            Some("Run the tests.\nSecond line"),
+        ),
+    );
+    c.worker_profiles
+        .insert("runner".into(), profile(AgentRole::Review, None, None));
+    c.worker_profiles.insert(
+        "scout".into(),
+        profile(AgentRole::Explore, None, Some("Be brief")),
+    );
+    c
+}
+
+async fn profile_rig(c: OrchestratorConfig) -> Rig {
+    let r = rig(script(vec![text("x")])).await;
+    let mut rx = r.send("go", opts(c)).await;
+    collect_turn(&mut rx, &r.session).await;
+    r
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn profile_spawn_resolves_role_model_prompt_and_reports_the_name() {
+    let r = profile_rig(profile_cfg()).await;
+    let sid = r.session.clone();
+    let run = |args: Value| r.exec(&sid, "spawn_agent", args);
+    // profile.model > workerModels[role]
+    assert!(!run(json!({"profile":"tester","task":"t1"})).await.is_error);
+    // no profile model -> workerModels[role]
+    assert!(!run(json!({"profile":"runner","task":"t2"})).await.is_error);
+    // no profile model, no workerModels entry -> defaultWorkerModel
+    assert!(!run(json!({"profile":"scout","task":"t3"})).await.is_error);
+    // explicit model argument still wins; a matching explicit role is fine
+    assert!(
+        !run(json!({"profile":"tester","role":"code","task":"t4","model":"arg-m"}))
+            .await
+            .is_error
+    );
+    // no profile: exactly as before
+    assert!(!run(json!({"role":"code","task":"t5"})).await.is_error);
+    let a = r.rt.agents(&sid);
+    let got: Vec<_> = a
+        .iter()
+        .map(|x| (x.role, x.profile.as_deref(), x.model.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (AgentRole::Code, Some("tester"), "prof-m"),
+            (AgentRole::Review, Some("runner"), "wm-review"),
+            (AgentRole::Explore, Some("scout"), "work-m"),
+            (AgentRole::Code, Some("tester"), "arg-m"),
+            (AgentRole::Code, None, "wm-code"),
+        ]
+    );
+    // the event carries the profile (and omits it without one)
+    let ev = r.rt.replay(&sid, 0).unwrap().events;
+    let started: Vec<_> = ev
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::AgentStarted { profile, role, .. } => Some((profile.clone(), *role)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started[0], (Some("tester".into()), AgentRole::Code));
+    assert_eq!(started[4], (None, AgentRole::Code));
+    // profile prompt is appended to the worker prompt and tool allowlists follow the role
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let reqs = r.worker_requests();
+    let sys = |marker: &str| {
+        reqs.iter()
+            .find(|q| first_user(q).contains(marker))
+            .and_then(|q| q.system.clone())
+            .unwrap()
+    };
+    let t = sys("t1");
+    assert!(t.contains("## Profile instructions (tester)\nRun the tests.\nSecond line"));
+    assert!(t.contains("CODE worker"));
+    assert!(sys("t2").contains("REVIEW worker") && !sys("t2").contains("Profile instructions"));
+    assert!(sys("t3").contains("Profile instructions (scout)\nBe brief"));
+    assert!(!sys("t5").contains("Profile instructions"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn profile_model_falls_back_to_the_orchestrator_model() {
+    let mut c = profile_cfg();
+    c.default_worker_model = None;
+    c.orchestrator_model = Some("big-m".into());
+    let r = profile_rig(c).await;
+    assert!(
+        !r.exec(
+            &r.session,
+            "spawn_agent",
+            json!({"profile":"scout","task":"t"})
+        )
+        .await
+        .is_error
+    );
+    assert_eq!(r.rt.agents(&r.session)[0].model, "big-m");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn profile_errors_are_tool_errors_and_spawn_nothing() {
+    let r = profile_rig(profile_cfg()).await;
+    let sid = r.session.clone();
+    let o = r
+        .exec(&sid, "spawn_agent", json!({"profile":"nope","task":"t"}))
+        .await;
+    assert!(o.is_error);
+    assert!(
+        o.content.contains("nope") && o.content.contains("runner, scout, tester"),
+        "{}",
+        o.content
+    );
+    let o = r
+        .exec(
+            &sid,
+            "spawn_agent",
+            json!({"profile":"tester","role":"explore","task":"t"}),
+        )
+        .await;
+    assert!(
+        o.is_error && o.content.contains("conflicts"),
+        "{}",
+        o.content
+    );
+    for bad in [json!({"profile":7,"task":"t"}), json!({"task":"t"})] {
+        assert!(r.exec(&sid, "spawn_agent", bad).await.is_error);
+    }
+    assert!(r.rt.agents(&sid).is_empty());
+    // no profiles configured at all: still a clear error
+    let r2 = profile_rig(cfg()).await;
+    let o = r2
+        .exec(
+            &r2.session,
+            "spawn_agent",
+            json!({"profile":"x","task":"t"}),
+        )
+        .await;
+    assert!(
+        o.is_error && o.content.contains("no profiles"),
+        "{}",
+        o.content
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_orchestrator_prompt_lists_profiles_only_when_there_are_some() {
+    let r = profile_rig(profile_cfg()).await;
+    let sys = r.orch_requests()[0].system.clone().unwrap();
+    assert!(sys.contains("profile=<name>"));
+    assert!(sys.contains("- tester: code, Run the tests."), "{sys}");
+    assert!(sys.contains("- runner: review, \n") && sys.contains("- scout: explore, Be brief"));
+    assert!(!sys.contains("Second line"));
+    let r2 = profile_rig(cfg()).await;
+    let sys = r2.orch_requests()[0].system.clone().unwrap();
+    assert!(sys.contains("## Orchestrator mode") && !sys.contains("profile=<name>"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invalid_worker_profiles_are_rejected_on_turn_send() {
+    let r = rig(script(vec![])).await;
+    for (name, p) in invalid_profiles() {
+        let mut c = cfg();
+        c.worker_profiles.insert(name.clone(), p);
+        let e = r.rt.send_turn(&r.session, "x", opts(c)).await.unwrap_err();
+        assert!(matches!(e, RuntimeError::InvalidOptions(_)), "{name:?}");
+    }
+    let mut c = cfg();
+    for i in 0..13 {
+        c.worker_profiles
+            .insert(format!("p{i}"), profile(AgentRole::Code, None, None));
+    }
+    let e = r.rt.send_turn(&r.session, "x", opts(c)).await.unwrap_err();
+    assert!(matches!(e, RuntimeError::InvalidOptions(_)));
+    // boundaries that are fine
+    let mut c = cfg();
+    for i in 0..12 {
+        c.worker_profiles.insert(
+            format!("p{i}"),
+            profile(
+                AgentRole::Code,
+                Some(&"m".repeat(128)),
+                Some(&"é".repeat(2000)),
+            ),
+        );
+    }
+    c.worker_profiles
+        .insert("a".to_string(), profile(AgentRole::Code, None, None));
+    c.worker_profiles.remove("p0");
+    assert!(c.validate().is_ok());
+    assert!(!r.rt.is_busy(&r.session));
+}
+
+fn invalid_profiles() -> Vec<(String, WorkerProfile)> {
+    let ok = || profile(AgentRole::Code, None, None);
+    let mut v = vec![];
+    for n in [
+        "", "Tester", "1x", "_x", "-x", "a b", "a.b", "é", "explore", "code", "review", "general",
+    ] {
+        v.push((n.to_string(), ok()));
+    }
+    v.push(("a".repeat(25), ok()));
+    v.push((
+        "t".into(),
+        profile(AgentRole::Code, None, Some(&"x".repeat(2001))),
+    ));
+    v.push(("t".into(), profile(AgentRole::Code, None, Some("a\0b"))));
+    v.push((
+        "t".into(),
+        profile(AgentRole::Code, Some(&"m".repeat(129)), None),
+    ));
+    v.push(("t".into(), profile(AgentRole::Code, Some("a b"), None)));
+    v.push(("t".into(), profile(AgentRole::Code, Some("a\nb"), None)));
+    v
+}
+
 // ------------------------------------------------------------ over the wire
 
 mod wire {
@@ -1608,6 +1845,100 @@ mod wire {
         // unknown session: empty list, not an error
         let l = c.call("agent.list", json!({"sessionId":"nope"})).await;
         assert_eq!(l["result"]["agents"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn worker_profiles_are_validated_over_the_wire_and_listed_in_agent_list() {
+        let r = rig(script(vec![
+            tools(&[(
+                "s1",
+                "spawn_agent",
+                json!({"profile":"tester","task":"GATE watch"}),
+            )]),
+            text("ok"),
+        ]))
+        .await;
+        let deps = RuntimeDeps {
+            llm: r.llm.clone(),
+            tools: r.tools.clone(),
+            store: r.store.clone(),
+            permissions: Arc::new(PolicyGate),
+        };
+        let (cio, sio) = duplex(1 << 16);
+        let (sr, sw) = tokio::io::split(sio);
+        tokio::spawn(serve_with_runtime(
+            sr,
+            sw,
+            SessionRuntime::new(deps, fast_config()),
+        ));
+        let (cr, cw) = tokio::io::split(cio);
+        let mut c = Client {
+            w: cw,
+            r: BufReader::new(cr).lines(),
+            next: 0,
+            stash: vec![],
+        };
+        c.call(
+            "initialize",
+            json!({"protocolVersion":1,"client":"headless","capabilities":[]}),
+        )
+        .await;
+        let sid = c.call("session.create", json!({})).await["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let p = |name: &str, prof: Value| json!({"enabled":true,"workerProfiles":{name:prof}});
+        let mut bad = vec![
+            p("Bad", json!({"role":"code"})),
+            p("review", json!({"role":"code"})),
+            p("t", json!({"role":"wizard"})),
+            p("t", json!({"role":"code","prompt":"x".repeat(2001)})),
+            p("t", json!({"role":"code","prompt":"a\u{0}b"})),
+            p("t", json!({"role":"code","model":"has space"})),
+            p("t", json!({"role":"code","model":"m".repeat(129)})),
+            p("a".repeat(25).as_str(), json!({"role":"code"})),
+        ];
+        let many: serde_json::Map<String, Value> = (0..13)
+            .map(|i| (format!("p{i}"), json!({"role":"code"})))
+            .collect();
+        bad.push(json!({"enabled":true,"workerProfiles":many}));
+        for b in &bad {
+            let e = c
+                .call("config.set", json!({"key":"orchestrator","value":b}))
+                .await;
+            assert_eq!(e["error"]["code"], error_code::INVALID_PARAMS, "set {b}");
+            let e = c
+                .call(
+                    "turn.send",
+                    json!({"sessionId":sid,"text":"go","orchestrator":b}),
+                )
+                .await;
+            assert_eq!(e["error"]["code"], error_code::INVALID_PARAMS, "turn {b}");
+        }
+        let good = json!({"enabled":true,"autoContinue":false,"defaultWorkerModel":"work-m",
+            "workerProfiles":{"tester":{"role":"code","prompt":"Run tests"}}});
+        let ok = c
+            .call("config.set", json!({"key":"orchestrator","value":good}))
+            .await;
+        assert!(ok.get("error").is_none(), "{ok}");
+        let g = c.call("config.get", json!({"key":"orchestrator"})).await;
+        assert_eq!(
+            g["result"]["value"]["workerProfiles"]["tester"]["role"],
+            "code"
+        );
+        let t = c
+            .call(
+                "turn.send",
+                json!({"sessionId":sid,"text":"go","permissionMode":"allow-all"}),
+            )
+            .await;
+        assert!(t.get("error").is_none(), "{t}");
+        let started = c.until_event("agent_started").await;
+        assert_eq!(started["params"]["profile"], "tester");
+        assert_eq!(started["params"]["role"], "code");
+        c.until_event("turn_complete").await;
+        let l = c.call("agent.list", json!({"sessionId":sid})).await;
+        assert_eq!(l["result"]["agents"][0]["profile"], "tester");
     }
 }
 

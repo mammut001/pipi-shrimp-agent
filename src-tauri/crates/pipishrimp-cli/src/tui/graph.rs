@@ -24,11 +24,15 @@ const MAIN_W: usize = 8;
 /// Branch cells between the trunk and the arrow.
 const CELLS: usize = 3;
 const ROLE_W: usize = 7;
+/// Longest name column when workers have profile names.
+const LABEL_MAX: usize = 12;
 /// A fresh worker's branch is drawn over roughly this long.
 const SPAWN_STEP_MS: u64 = 90;
 
 pub struct GraphNode {
     pub role: AgentRole,
+    /// Profile name, else the role name.
+    pub label: String,
     pub status: AgentStatus,
     pub cancelling: bool,
     pub task: String,
@@ -110,7 +114,7 @@ fn branch(n: &GraphNode, tick: u64, phase: u64) -> Vec<Span<'static>> {
         .collect()
 }
 
-fn cell(n: &GraphNode, tick: u64, room: usize) -> Vec<Span<'static>> {
+fn cell(n: &GraphNode, tick: u64, room: usize, lw: usize) -> Vec<Span<'static>> {
     let (g, gst) = glyph(n, tick);
     let bold = if n.selected {
         Modifier::BOLD
@@ -128,14 +132,14 @@ fn cell(n: &GraphNode, tick: u64, room: usize) -> Vec<Span<'static>> {
         ),
         Span::styled(format!("{g} "), gst),
         Span::styled(
-            format!("{:<w$} ", role_label(n.role), w = ROLE_W),
+            format!("{} ", pad(&truncate(&clean(&n.label), lw), lw)),
             Style::default()
                 .fg(role_color(n.role))
                 .add_modifier(Modifier::BOLD),
         ),
     ];
     // marker + glyph + space + role + space
-    let used = 1 + 2 + ROLE_W + 1;
+    let used = 1 + 2 + lw + 1;
     let rest = room.saturating_sub(used + ew + 1);
     let task = clean(&n.task);
     let act = n.activity.as_deref().map(clean).filter(|a| !a.is_empty());
@@ -159,8 +163,8 @@ fn cell(n: &GraphNode, tick: u64, room: usize) -> Vec<Span<'static>> {
     spans
 }
 
-fn role_label(r: AgentRole) -> &'static str {
-    super::agents::role_name(r)
+fn pad(s: &str, w: usize) -> String {
+    format!("{s}{}", " ".repeat(w.saturating_sub(cw(s))))
 }
 
 /// Fan-out graph as lines (at most `max_rows`, never wider than `width`). Empty when it does not
@@ -190,6 +194,12 @@ pub fn render_graph(
         dim()
     };
     let room = w.saturating_sub(MAIN_W + 1 + CELLS + 1 + 1);
+    let lw = workers
+        .iter()
+        .map(|x| cw(&clean(&x.label)))
+        .max()
+        .unwrap_or(0)
+        .clamp(ROLE_W, LABEL_MAX);
     let mut lines = Vec::new();
     for (k, node) in workers[start..start + slots].iter().enumerate() {
         let idx = start + k;
@@ -219,7 +229,7 @@ pub fn render_graph(
         spans.extend(branch(node, tick, idx as u64 * 3));
         spans.push(Span::raw(" "));
         if drawn_slots(node) > CELLS {
-            spans.extend(cell(node, tick, room));
+            spans.extend(cell(node, tick, room, lw));
         }
         lines.push(clip_line(Line::from(spans), w));
     }
@@ -246,6 +256,7 @@ mod tests {
     fn node(status: AgentStatus, task: &str) -> GraphNode {
         GraphNode {
             role: AgentRole::Explore,
+            label: "explore".into(),
             status,
             cancelling: false,
             task: task.into(),
@@ -352,12 +363,14 @@ mod tests {
         );
         let mut n = node(AgentStatus::Done, "t");
         n.role = AgentRole::Code;
+        n.label = "code".into();
         assert_eq!(
             glyph_colour(&render_graph(&[n], 0, 60, 3)[0], "code"),
             Some(Color::Magenta)
         );
         let mut n = node(AgentStatus::Done, "t");
         n.role = AgentRole::General;
+        n.label = "general".into();
         assert_eq!(
             glyph_colour(&render_graph(&[n], 0, 60, 3)[0], "general"),
             Some(Color::Gray)

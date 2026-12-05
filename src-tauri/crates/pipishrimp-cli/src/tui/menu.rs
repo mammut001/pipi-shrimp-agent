@@ -12,7 +12,8 @@ use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::commands::{
-    arg_candidates, clip, common_prefix, rank, role_candidates, ArgData, ArgKind, CommandCatalog,
+    arg_candidates, clip, common_prefix, model_candidates, rank, role_candidates, ArgData, ArgKind,
+    CommandCatalog,
 };
 use super::state::{Action, ChatState};
 
@@ -92,6 +93,58 @@ fn first_token_end(text: &str) -> usize {
     text.find(char::is_whitespace).unwrap_or(text.len())
 }
 
+/// What the word being typed in `/orchestrate profile ...` completes from: the byte offset of
+/// that word within `argtext` (which starts with `profile`), the kind, the candidates and, when
+/// there are none, a hint naming the expected argument.
+type ProfileStage = (usize, ArgKind, Vec<(String, String)>, Option<String>);
+
+fn profile_stage(argtext: &str, data: &ArgData) -> Option<ProfileStage> {
+    let start = argtext.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+    let done: Vec<&str> = argtext[..start].split_whitespace().collect();
+    let fixed = |v: Vec<(String, String)>| (start, ArgKind::Fixed(v.clone()), v, None);
+    let free = |hint: &str| (start, ArgKind::Free, vec![], Some(hint.to_string()));
+    let names = || -> Vec<(String, String)> { data.profiles.clone() };
+    let models = |none: bool| {
+        let mut v = model_candidates(data);
+        if none {
+            v.push(("none".into(), "use the role's model".into()));
+        }
+        (start, ArgKind::Models, v, None)
+    };
+    let pick_name = || {
+        if data.profiles.is_empty() {
+            free("(no profiles yet: add <name> <role> [model])")
+        } else {
+            fixed(names())
+        }
+    };
+    Some(match done.as_slice() {
+        ["profile"] => fixed(
+            [
+                ("list", "show the profiles"),
+                ("add", "add <name> <role> [model]"),
+                ("rm", "remove a profile"),
+                ("model", "set a profile's model"),
+                ("prompt", "set a profile's instructions"),
+            ]
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .to_vec(),
+        ),
+        ["profile", "add"] => free("add <name> <role> [model]  (name: a-z, 0-9, _ -)"),
+        ["profile", "add", _] => fixed(
+            crate::orchestrator::ROLES
+                .iter()
+                .map(|r| (r.to_string(), String::new()))
+                .collect(),
+        ),
+        ["profile", "add", _, _] => models(false),
+        ["profile", "rm" | "model" | "prompt"] => pick_name(),
+        ["profile", "model", _] => models(true),
+        ["profile", "prompt", _] => free("prompt <name> <instructions|none>"),
+        _ => return None,
+    })
+}
+
 /// Derive the menu for `text` with the cursor at byte `cursor`.
 pub fn compute(text: &str, cursor: usize, cat: &CommandCatalog, data: &ArgData) -> Option<Menu> {
     if !text.starts_with('/') || text.contains('\n') {
@@ -138,32 +191,39 @@ pub fn compute(text: &str, cursor: usize, cat: &CommandCatalog, data: &ArgData) 
     let arg_start = tok_end + (text.len() - tok_end - text[tok_end..].trim_start().len());
     let mut arg_start = arg_start;
     let mut argtext = &text[arg_start..];
-    // `/orchestrate main|worker <model>`: the second word completes from the model list.
-    let mut role_entry = None;
+    // `/orchestrate main|worker <model>` and `/orchestrate profile ...`: later words complete too.
     let mut role_worker = None;
+    let mut profile = None;
     if let Some(ws) = argtext.find(char::is_whitespace) {
-        if entry.name != "orchestrate" || !matches!(&argtext[..ws], "main" | "worker") {
+        if entry.name != "orchestrate" {
             return None;
         }
-        let first_word = argtext[..ws].to_string();
-        arg_start += ws + (argtext[ws..].len() - argtext[ws..].trim_start().len());
-        argtext = &text[arg_start..];
-        if argtext.contains(char::is_whitespace) {
-            return None;
+        match &argtext[..ws] {
+            "main" | "worker" => {
+                role_worker = Some(&argtext[..ws] == "worker");
+                arg_start += ws + (argtext[ws..].len() - argtext[ws..].trim_start().len());
+                argtext = &text[arg_start..];
+                if argtext.contains(char::is_whitespace) {
+                    return None;
+                }
+            }
+            "profile" => {
+                let st = profile_stage(argtext, data)?;
+                arg_start += st.0;
+                argtext = &text[arg_start..];
+                profile = Some(st);
+            }
+            _ => return None,
         }
-        let mut e = entry.clone();
-        e.arg_kind = ArgKind::Models;
-        role_entry = Some(e);
-        role_worker = Some(first_word == "worker");
     }
-    let entry = role_entry.as_ref().unwrap_or(entry);
+    let (arg_kind, cands, stage_hint) = match (&profile, role_worker) {
+        (Some((_, k, c, h)), _) => (k.clone(), c.clone(), h.clone()),
+        (None, Some(w)) => (ArgKind::Models, role_candidates(data, w), None),
+        (None, None) => (entry.arg_kind.clone(), arg_candidates(entry, data), None),
+    };
     let kind = Kind::Args {
         cmd: entry.name.clone(),
-        arg: entry.arg_kind.clone(),
-    };
-    let cands = match role_worker {
-        Some(w) => role_candidates(data, w),
-        None => arg_candidates(entry, data),
+        arg: arg_kind.clone(),
     };
     let ranked = rank(argtext, &cands);
     if !ranked.is_empty() {
@@ -192,7 +252,15 @@ pub fn compute(text: &str, cursor: usize, cat: &CommandCatalog, data: &ArgData) 
         });
     }
     if argtext.is_empty() {
-        if let Some(h) = &entry.argument_hint {
+        if let Some(h) = stage_hint {
+            return Some(Menu {
+                kind,
+                items: vec![],
+                range: (arg_start, text.len()),
+                hint: Some(format!("/orchestrate profile {h}")),
+            });
+        }
+        if let (Some(h), None) = (&entry.argument_hint, &profile) {
             let extra = match entry.arg_kind {
                 ArgKind::Sessions => " (run /sessions to list them)",
                 _ => "",
@@ -871,9 +939,12 @@ mod tests {
     fn orchestrate_agents_compact_and_resume_args() {
         let mut s = st();
         type_str(&mut s, "/orchestrate ");
-        assert_eq!(names(&s), ["worker", "main", "off", "status", "on"]);
+        assert_eq!(
+            names(&s),
+            ["worker", "main", "profile", "off", "status", "on"]
+        );
         type_str(&mut s, "of");
-        assert_eq!(names(&s), ["off"]);
+        assert_eq!(names(&s), ["off", "profile"], "prefix first, then fuzzy");
         assert_eq!(
             s.clone_input_run(),
             Action::Command(super::super::state::Command::Orchestrate(Some(false)))
@@ -1240,5 +1311,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn orchestrate_profile_completion_by_word() {
+        let mut s = st();
+        s.arg_data.profiles = vec![
+            ("tester".into(), "review".into()),
+            ("runner".into(), "code".into()),
+        ];
+        s.arg_data.models = vec!["m-1".into(), "m-2".into()];
+        type_str(&mut s, "/orchestrate profile ");
+        assert_eq!(names(&s), ["list", "add", "rm", "model", "prompt"]);
+        type_str(&mut s, "ad");
+        press(&mut s, key(KeyCode::Tab));
+        assert_eq!(s.input.text(), "/orchestrate profile add");
+        // the name is free text: a hint, no candidates
+        type_str(&mut s, " ");
+        let v = s.menu_view().unwrap();
+        assert!(v.menu.items.is_empty());
+        assert!(
+            v.menu.hint.as_deref().unwrap().contains("<name> <role>"),
+            "{:?}",
+            v.menu.hint
+        );
+        type_str(&mut s, "scout ");
+        assert_eq!(names(&s), ["explore", "code", "review", "general"]);
+        type_str(&mut s, "re");
+        assert_eq!(names(&s), ["review", "explore"], "prefix first, then fuzzy");
+        press(&mut s, key(KeyCode::Tab));
+        assert_eq!(s.input.text(), "/orchestrate profile add scout review");
+        type_str(&mut s, " ");
+        assert_eq!(names(&s), ["m-1", "m-2"], "live models after the role");
+        // profile names after rm / model / prompt, live models (plus none) after model <name>
+        for sub in ["rm", "model", "prompt"] {
+            s.input.set(&format!("/orchestrate profile {sub} "));
+            assert_eq!(names(&s), ["tester", "runner"], "{sub}");
+        }
+        s.input.set("/orchestrate profile model tester ");
+        assert_eq!(names(&s), ["m-1", "m-2", "none"]);
+        s.input.set("/orchestrate profile model tester m-2 ");
+        assert!(names(&s).is_empty());
+        s.input.set("/orchestrate profile rm tester ");
+        assert!(names(&s).is_empty(), "nothing after the name");
+        s.input.set("/orchestrate profile prompt tester ");
+        assert!(
+            s.menu_view().unwrap().menu.hint.is_some(),
+            "free text: hint only"
+        );
+        s.input
+            .set("/orchestrate profile prompt tester be careful ");
+        assert!(s.menu_view().is_none());
+        // no profiles yet: a hint instead of an empty list
+        s.arg_data.profiles.clear();
+        s.input.set("/orchestrate profile rm ");
+        let v = s.menu_view().unwrap();
+        assert!(v.menu.items.is_empty() && v.menu.hint.as_deref().unwrap().contains("no profiles"));
+        // existing second words are untouched
+        s.input.set("/orchestrate bogus ");
+        assert!(s.menu_view().is_none());
     }
 }

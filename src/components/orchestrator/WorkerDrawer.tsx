@@ -22,14 +22,19 @@ function DrawerBody({ coreSessionId, agentId }: { coreSessionId: string; agentId
   return (
     <aside
       role="complementary"
-      aria-label={t(`orch.role.${w.role}` as 'orch.role.general')}
+      aria-label={w.profile ?? t(`orch.role.${w.role}` as 'orch.role.general')}
       data-testid="worker-drawer"
       className="orch-slide absolute inset-y-0 right-0 z-10 flex w-[360px] max-w-full flex-col overflow-y-auto rounded-l-[18px] bg-white p-3 shadow-[0_8px_24px_rgba(15,23,42,0.045)] ring-1 ring-[#e9e9e7]"
     >
       <header className="mb-3 flex flex-wrap items-center gap-1.5">
         <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ${roleTheme(w.role).chip}`}>
-          {t(`orch.role.${w.role}` as 'orch.role.general')}
+          {w.profile ?? t(`orch.role.${w.role}` as 'orch.role.general')}
         </span>
+        {w.profile && (
+          <span className="rounded-full px-2 py-0.5 text-[11px] text-[#8a8178] ring-1 ring-[#e9e9e7]" data-testid="drawer-role">
+            {t(`orch.role.${w.role}` as 'orch.role.general')}
+          </span>
+        )}
         <span className="truncate text-[11px] text-[#8a8178]">{w.model}</span>
         <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ${st.badge}`} data-testid="drawer-status">
           {st.glyph} {t(`orch.status.${w.status}` as 'orch.status.done')}

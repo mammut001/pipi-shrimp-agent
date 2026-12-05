@@ -66,6 +66,7 @@ struct WState {
 pub(crate) struct Worker {
     id: String,
     role: AgentRole,
+    profile: Option<String>,
     model: String,
     task: String,
     session_id: String,
@@ -91,6 +92,7 @@ impl Worker {
             role: self.role,
             model: self.model.clone(),
             task: self.task.clone(),
+            profile: self.profile.clone(),
             status: s.status,
             elapsed_ms,
             usage: s.usage.clone(),
@@ -152,7 +154,9 @@ pub struct Orchestrator {
 }
 
 pub(crate) struct SpawnArgs {
-    pub role: AgentRole,
+    /// Explicit role argument; `None` only when `profile` supplies it.
+    pub role: Option<AgentRole>,
+    pub profile: Option<String>,
     pub task: String,
     pub context: Vec<String>,
     pub model: Option<String>,
@@ -479,7 +483,18 @@ impl Orchestrator {
     ) -> Result<(String, bool), String> {
         let rt = self.rt().ok_or("runtime is shutting down")?;
         // Reserve under the lock: caps, id, model, inherited options.
-        let (id, cfg, options, orch_model, base_system, sem, locks, model_str) = {
+        let (
+            id,
+            cfg,
+            options,
+            orch_model,
+            base_system,
+            sem,
+            locks,
+            model_str,
+            role,
+            profile_prompt,
+        ) = {
             let mut guard = self.state.lock().unwrap();
             let st = &mut *guard;
             let s = st
@@ -493,12 +508,49 @@ impl Orchestrator {
                     "spawn limit reached: at most {limit} workers (maxConcurrent x {SPAWN_FACTOR}) per user turn. Wait for the running workers (their results arrive automatically, or call wait_agents) and synthesize instead of spawning more."
                 ));
             }
+            let profile = match args.profile.as_deref() {
+                None => None,
+                Some(name) => Some(s.config.worker_profiles.get(name).ok_or_else(|| {
+                    let names: Vec<&str> = s
+                        .config
+                        .worker_profiles
+                        .keys()
+                        .map(|k| k.as_str())
+                        .collect();
+                    if names.is_empty() {
+                        format!(
+                            "spawn_agent: unknown profile '{name}' (no profiles are configured)"
+                        )
+                    } else {
+                        format!(
+                            "spawn_agent: unknown profile '{name}' (valid profiles: {})",
+                            names.join(", ")
+                        )
+                    }
+                })?),
+            };
+            let role = match (args.role, profile) {
+                (Some(r), Some(p)) if r != p.role => {
+                    return Err(format!(
+                        "spawn_agent: profile '{}' has role {}, which conflicts with the role argument {}; omit 'role' when using a profile",
+                        args.profile.as_deref().unwrap_or_default(),
+                        role_name(p.role),
+                        role_name(r)
+                    ))
+                }
+                (_, Some(p)) => p.role,
+                (Some(r), None) => r,
+                (None, None) => return Err("spawn_agent: 'role' is required (or pass 'profile')".into()),
+            };
+            let profile_model = profile.and_then(|p| p.model.clone());
+            let profile_prompt = profile.and_then(|p| p.prompt.clone());
             s.spawned_this_user_turn += 1;
             let model = args
                 .model
                 .clone()
                 .filter(|m| !m.trim().is_empty())
-                .or_else(|| s.config.worker_models.get(role_name(args.role)).cloned())
+                .or(profile_model)
+                .or_else(|| s.config.worker_models.get(role_name(role)).cloned())
                 .or_else(|| s.config.default_worker_model.clone())
                 .or_else(|| s.orch_model.clone());
             let cfg = s.config.clone();
@@ -509,12 +561,23 @@ impl Orchestrator {
             let locks = s.locks.clone();
             st.next_id += 1;
             let id = format!("a{}", st.next_id);
-            (id, cfg, options, orch_model, base_system, sem, locks, model)
+            (
+                id,
+                cfg,
+                options,
+                orch_model,
+                base_system,
+                sem,
+                locks,
+                model,
+                role,
+                profile_prompt,
+            )
         };
 
         let title = format!(
             "agent {id} ({}): {}",
-            role_name(args.role),
+            args.profile.as_deref().unwrap_or_else(|| role_name(role)),
             first_line(&args.task, 60)
         );
         let meta: SessionMeta = rt
@@ -526,7 +589,8 @@ impl Orchestrator {
         }
         let worker = Arc::new(Worker {
             id: id.clone(),
-            role: args.role,
+            role,
+            profile: args.profile.clone(),
             model: model_str
                 .clone()
                 .or(orch_model.clone())
@@ -564,9 +628,10 @@ impl Orchestrator {
                 agent_id: id.clone(),
                 parent_session_id: parent.to_string(),
                 agent_session_id: meta.id.clone(),
-                role: args.role,
+                role,
                 model: worker.model.clone(),
                 task: args.task.clone(),
+                profile: args.profile.clone(),
             },
         );
         // Take a slot now when one is free, so slots go out in spawn order; otherwise the
@@ -581,6 +646,7 @@ impl Orchestrator {
             options,
             base_system,
             model: model_str,
+            profile_prompt,
             context: args.context,
             sem,
             locks,
@@ -612,6 +678,7 @@ impl Orchestrator {
             options,
             base_system,
             model,
+            profile_prompt,
             context,
             sem,
             locks,
@@ -648,6 +715,7 @@ impl Orchestrator {
             system_prompt: Some(prompts::worker_system_prompt(
                 w.role,
                 base_system.as_deref(),
+                w.profile.as_deref().zip(profile_prompt.as_deref()),
             )),
             allowed_tools: role_allowlist(w.role),
             max_tool_rounds: Some(cfg.worker_max_tool_rounds),
@@ -920,6 +988,7 @@ struct WorkerJob {
     options: TurnOptions,
     base_system: Option<String>,
     model: Option<String>,
+    profile_prompt: Option<String>,
     context: Vec<String>,
     sem: Arc<Semaphore>,
     locks: Arc<LockRegistry>,

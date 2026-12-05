@@ -897,6 +897,11 @@ impl SessionRuntime {
         );
         let mut ctx = TurnCtx {
             orch,
+            orch_profiles: orch_cfg
+                .as_ref()
+                .filter(|_| orch)
+                .map(|c| c.worker_profiles.clone())
+                .unwrap_or_default(),
             orch_model: orch_cfg.and_then(|c| c.orchestrator_model).filter(|_| orch),
             continuation: options.continuation,
             rt: self.clone(),
@@ -1019,6 +1024,8 @@ struct TurnCtx {
     orch: bool,
     /// `OrchestratorConfig::orchestrator_model`, when set.
     orch_model: Option<String>,
+    /// User-defined worker profiles, listed to the orchestrator model.
+    orch_profiles: std::collections::BTreeMap<String, pipishrimp_protocol::WorkerProfile>,
     continuation: bool,
     rt: SessionRuntime,
     state: Arc<SessionState>,
@@ -1370,9 +1377,10 @@ impl TurnCtx {
                 .clone()
                 .or_else(|| self.rt.inner.config.system_prompt.clone());
             if self.orch {
+                let guide = orchestrator::prompts::orchestrator_guide(&self.orch_profiles);
                 system = Some(match system {
-                    Some(s) => format!("{s}\n\n{}", orchestrator::prompts::ORCHESTRATOR_GUIDE),
-                    None => orchestrator::prompts::ORCHESTRATOR_GUIDE.to_string(),
+                    Some(s) => format!("{s}\n\n{guide}"),
+                    None => guide,
                 });
             }
             if let Err(end) = self.prepare_context(&model, system.as_deref()).await {

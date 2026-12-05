@@ -25,6 +25,8 @@ use super::tools::truncate;
 /// Most rows the panel may take (header + workers + footer).
 pub const PANEL_MAX_ROWS: usize = 8;
 const ROLE_W: usize = 7;
+/// Longest name column when workers have profile names.
+const LABEL_MAX: usize = 12;
 /// Narrowest activity column worth showing next to the optional columns.
 const MIN_ACTIVITY: usize = 14;
 const MODEL_MAX: usize = 14;
@@ -190,6 +192,8 @@ fn header(s: &ChatState, width: usize) -> Line<'static> {
 }
 
 struct Cols {
+    /// Width of the name column: the role name, or a profile name (up to `LABEL_MAX`).
+    label: usize,
     model: usize,
     elapsed: usize,
     tokens: usize,
@@ -198,7 +202,13 @@ struct Cols {
 
 /// Which optional columns fit next to a usable activity column.
 fn plan_columns(ws: &[&Worker], width: usize) -> (Cols, usize) {
-    let fixed = 1 + 3 + 2 + ROLE_W + 1;
+    let label = ws
+        .iter()
+        .map(|w| cw(w.label()))
+        .max()
+        .unwrap_or(0)
+        .clamp(ROLE_W, LABEL_MAX);
+    let fixed = 1 + 3 + 2 + label + 1;
     let mut rem = width.saturating_sub(fixed);
     let max_of = |f: &dyn Fn(&Worker) -> String| ws.iter().map(|w| cw(&f(w))).max().unwrap_or(0);
     let want_elapsed = max_of(&|w| fmt_elapsed(w.elapsed_ms(), false)).max(3);
@@ -206,6 +216,7 @@ fn plan_columns(ws: &[&Worker], width: usize) -> (Cols, usize) {
     let want_model = max_of(&|w| truncate(&short_model(&w.model), MODEL_MAX)).min(MODEL_MAX);
     let want_tokens = max_of(&|w| w.usage.as_ref().map(fmt_usage).unwrap_or_default());
     let mut cols = Cols {
+        label,
         model: 0,
         elapsed: 0,
         tokens: 0,
@@ -284,7 +295,7 @@ fn worker_row(
         Span::styled(format!("{branch} "), dim()),
         Span::styled(format!("{glyph} "), gst),
         Span::styled(
-            pad_right(role_name(w.role), ROLE_W),
+            pad_right(&truncate(w.label(), cols.label), cols.label),
             Style::default()
                 .fg(role_color(w.role))
                 .add_modifier(Modifier::BOLD),
@@ -348,6 +359,7 @@ fn graph_lines(s: &ChatState, width: usize, max_rows: usize) -> Option<Vec<Line<
         .enumerate()
         .map(|(i, w)| GraphNode {
             role: w.role,
+            label: w.label().to_string(),
             status: w.status,
             cancelling: w.cancelling,
             task: first_line(&w.task).to_string(),
@@ -487,10 +499,17 @@ pub fn draw_worker_view(f: &mut Frame, s: &ChatState) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            role_name(w.role),
+            w.label().to_string(),
             Style::default()
                 .fg(role_color(w.role))
                 .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            w.profile
+                .as_ref()
+                .map(|_| format!(" ({})", role_name(w.role)))
+                .unwrap_or_default(),
+            dim(),
         ),
         Span::styled(format!(" · {}", w.model), dim()),
         Span::raw(" · "),

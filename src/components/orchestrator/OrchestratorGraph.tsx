@@ -33,7 +33,7 @@ function WorkerNode({
   const role = roleTheme(w.role);
   const elapsed = useElapsed(w);
   const running = w.status === 'running';
-  const roleLabel = t(`orch.role.${w.role}` as 'orch.role.general');
+  const roleLabel = w.profile ? truncate(w.profile, 24) : t(`orch.role.${w.role}` as 'orch.role.general');
   const statusLabel = t(`orch.status.${w.status}` as 'orch.status.done');
   return (
     <g
@@ -53,7 +53,7 @@ function WorkerNode({
         }
       }}
     >
-      <title>{w.task}</title>
+      <title>{w.profile ? `${w.profile} (${t(`orch.role.${w.role}` as 'orch.role.general')}): ${w.task}` : w.task}</title>
       <g transform={`translate(${WORKER_X},${y})`}>
         <g className="orch-pop" style={{ transformBox: 'fill-box', transformOrigin: 'center' }}>
           {selected && <circle r={25} fill="none" stroke="#2f251a" strokeWidth={2} data-testid="orch-selected-ring" />}

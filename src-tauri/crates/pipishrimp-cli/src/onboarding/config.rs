@@ -74,6 +74,10 @@ pub fn load_plugin_registry() -> Option<String> {
 /// maxConcurrent = 4              # optional
 /// [orchestrator.workerModels]    # optional, per role: explore/code/review/general
 /// explore = "..."
+/// [orchestrator.workerProfiles.tester]   # optional named workers
+/// role = "review"                # explore | code | review | general
+/// model = "..."                  # optional
+/// prompt = "..."                 # optional extra instructions
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -88,6 +92,9 @@ pub struct OrchestratorSettings {
     pub max_concurrent: Option<u32>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub worker_models: std::collections::BTreeMap<String, String>,
+    /// Named workers (`/orchestrate profile add`): name -> role, optional model and prompt.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub worker_profiles: std::collections::BTreeMap<String, pipishrimp_protocol::WorkerProfile>,
     /// The user picked a worker model themselves (so `default_worker_model` is theirs, not the
     /// suggested default stored by `/orchestrate on`). Not sent to the core.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -110,6 +117,7 @@ impl OrchestratorSettings {
             orchestrator_model: self.orchestrator_model.clone(),
             default_worker_model: self.default_worker_model.clone(),
             worker_models: self.worker_models.clone(),
+            worker_profiles: self.worker_profiles.clone(),
             ..Default::default()
         };
         if let Some(n) = self.max_concurrent {
@@ -288,5 +296,61 @@ mod tests {
                 .as_deref(),
             Some("/x/index.json")
         );
+    }
+
+    #[test]
+    fn worker_profiles_roundtrip_through_toml_and_reach_the_wire_config() {
+        use pipishrimp_protocol::{AgentRole, WorkerProfile};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        // an old file (no profiles) still loads and writes no profile table back
+        std::fs::write(&path, "[orchestrator]\nenabled = true\n").unwrap();
+        let mut cfg = load_from(&path).unwrap().unwrap();
+        assert!(cfg
+            .orchestrator
+            .as_ref()
+            .unwrap()
+            .worker_profiles
+            .is_empty());
+        save_to(&path, &cfg).unwrap();
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("workerProfiles"));
+
+        cfg.orchestrator.as_mut().unwrap().worker_profiles = [
+            (
+                "tester".to_string(),
+                WorkerProfile {
+                    role: AgentRole::Review,
+                    model: Some("m-1".into()),
+                    prompt: Some("run \"the\" tests\nthen report".into()),
+                },
+            ),
+            (
+                "runner".to_string(),
+                WorkerProfile {
+                    role: AgentRole::Code,
+                    model: None,
+                    prompt: None,
+                },
+            ),
+        ]
+        .into();
+        save_to(&path, &cfg).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("[orchestrator.workerProfiles.tester]")
+                && text.contains("role = \"review\""),
+            "{text}"
+        );
+        let back = load_from(&path).unwrap().unwrap();
+        assert_eq!(back, cfg);
+        let wire = back.orchestrator.unwrap().to_protocol();
+        wire.validate().unwrap();
+        assert_eq!(wire.worker_profiles.len(), 2);
+        assert_eq!(wire.worker_profiles["tester"].role, AgentRole::Review);
+        let json = serde_json::to_value(&wire).unwrap();
+        assert_eq!(json["workerProfiles"]["tester"]["model"], "m-1");
+        assert!(json["workerProfiles"]["runner"].get("model").is_none());
     }
 }

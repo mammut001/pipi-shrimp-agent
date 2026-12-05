@@ -371,6 +371,7 @@ async fn scenario(c: Arc<Ctx>, base: u64) {
                 role: plan.role,
                 model: plan.model.into(),
                 task: plan.task.into(),
+                profile: None,
             },
         )
         .await;

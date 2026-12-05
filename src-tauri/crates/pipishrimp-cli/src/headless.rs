@@ -147,9 +147,16 @@ fn first_line(s: &str) -> String {
     clip(s.lines().find(|l| !l.trim().is_empty()).unwrap_or(""))
 }
 
-/// `  ↳ a1 explore started` (stderr lifecycle line).
-pub fn worker_started_line(id: &str, role: AgentRole) -> String {
-    format!("  \u{21b3} {id} {} started", role_name(role))
+/// `  ↳ a1 explore started`, or `  ↳ a1 tester (code) started` for a profile (stderr lifecycle line).
+pub fn worker_started_line(id: &str, role: AgentRole, profile: Option<&str>) -> String {
+    let name = match profile {
+        Some(p) => {
+            let p: String = p.chars().filter(|c| !c.is_control()).take(24).collect();
+            format!("{p} ({})", role_name(role))
+        }
+        None => role_name(role).to_string(),
+    };
+    format!("  \u{21b3} {id} {name} started")
 }
 
 /// `  ✓ a1 done 4.2s $0.001` (stderr lifecycle line).
@@ -359,10 +366,15 @@ pub async fn run_headless<O: Write, E: Write>(
                 finished = false;
             }
             match env.event {
-                Event::AgentStarted { agent_id, role, .. } => {
+                Event::AgentStarted {
+                    agent_id,
+                    role,
+                    profile,
+                    ..
+                } => {
                     spawned += 1;
                     running += 1;
-                    rep.note(&worker_started_line(&agent_id, role));
+                    rep.note(&worker_started_line(&agent_id, role, profile.as_deref()));
                 }
                 Event::AgentFinished {
                     agent_id,
@@ -1024,6 +1036,7 @@ more",
             role: AgentRole::Explore,
             model: "m".into(),
             task: "t".into(),
+            profile: None,
         }
     }
 
@@ -1041,7 +1054,7 @@ more",
     #[test]
     fn lifecycle_lines_format() {
         assert_eq!(
-            worker_started_line("a1", AgentRole::Explore),
+            worker_started_line("a1", AgentRole::Explore, None),
             "  \u{21b3} a1 explore started"
         );
         assert_eq!(

@@ -1018,6 +1018,7 @@ mod tests {
             role: AgentRole::Explore,
             model: "m".into(),
             task: "find the auth code\nand more".into(),
+            profile: None,
         }));
         s.apply_event(env(Event::AgentFinished {
             agent_id: "a1".into(),
@@ -1037,6 +1038,43 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("and more"));
+    }
+
+    #[test]
+    fn profile_names_label_workers_in_graph_list_and_transcript_header() {
+        use pipishrimp_protocol::AgentRole;
+        let mut s = with_workers();
+        s.agents.started_as(
+            "a3",
+            "w3",
+            AgentRole::Review,
+            Some("integration-tester"),
+            "claude-haiku-5-5",
+            "run the suites",
+        );
+        // (a worker not seen spawning has no spawn animation to wait for)
+        s.agents.workers.iter_mut().for_each(|w| w.base_ms = 1);
+        // graph (default) and list view both show the name (clipped to the label column)
+        let graph = dump(&s, 100, 20);
+        assert!(graph.contains("integration…"), "{graph}");
+        s.agents.list_view = true;
+        let list = dump(&s, 100, 20);
+        assert!(list.contains("integration…"), "{list}");
+        // the transcript header: name, then the role dim next to it
+        s.agents.view = Some("a3".into());
+        let out = dump(&s, 100, 14);
+        let first = out.lines().next().unwrap();
+        assert!(
+            first.contains("◆ integration-tester (review) · claude-haiku-5-5"),
+            "{out}"
+        );
+        // workers without a profile keep the plain role label
+        s.agents.view = Some("a1".into());
+        assert!(dump(&s, 100, 14)
+            .lines()
+            .next()
+            .unwrap()
+            .contains("◆ explore · "));
     }
 
     #[test]

@@ -596,6 +596,9 @@ pub enum Event {
         role: AgentRole,
         model: String,
         task: String,
+        /// Name of the worker profile it was spawned with, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
     },
     /// Throttled one-line progress of a running worker (for the agents panel).
     AgentActivity {
@@ -682,6 +685,20 @@ pub struct OrchestratorConfig {
     /// react without the user typing (default true).
     #[serde(default = "default_true")]
     pub auto_continue: bool,
+    /// User-defined named workers (`spawn_agent profile=<name>`), e.g. "tester".
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub worker_profiles: std::collections::BTreeMap<String, WorkerProfile>,
+}
+
+/// A named worker: a fixed role plus an optional model and extra instructions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerProfile {
+    pub role: AgentRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
 }
 
 fn default_max_concurrent() -> u32 {
@@ -708,6 +725,7 @@ impl Default for OrchestratorConfig {
             worker_max_tool_rounds: default_worker_rounds(),
             worker_timeout_secs: default_worker_timeout(),
             auto_continue: true,
+            worker_profiles: Default::default(),
         }
     }
 }
@@ -716,6 +734,9 @@ impl OrchestratorConfig {
     pub const MAX_CONCURRENT_RANGE: std::ops::RangeInclusive<u32> = 1..=16;
     pub const MAX_TOOL_ROUNDS_RANGE: std::ops::RangeInclusive<u32> = 1..=200;
     pub const TIMEOUT_SECS_RANGE: std::ops::RangeInclusive<u64> = 1..=86_400;
+    pub const MAX_PROFILES: usize = 12;
+    pub const MAX_PROFILE_PROMPT_CHARS: usize = 2000;
+    pub const MAX_PROFILE_MODEL_CHARS: usize = 128;
 
     /// Reject nonsensical caps (`config.set "orchestrator"` returns the message as INVALID_PARAMS).
     pub fn validate(&self) -> Result<(), String> {
@@ -750,6 +771,55 @@ impl OrchestratorConfig {
                 "workerModels: unknown role '{k}' (expected explore, code, review or general)"
             ));
         }
+        self.validate_profiles()
+    }
+
+    fn validate_profiles(&self) -> Result<(), String> {
+        let roles = ["explore", "code", "review", "general"];
+        if self.worker_profiles.len() > Self::MAX_PROFILES {
+            return Err(format!(
+                "workerProfiles: at most {} profiles",
+                Self::MAX_PROFILES
+            ));
+        }
+        for (name, p) in &self.worker_profiles {
+            let b = name.as_bytes();
+            let ok_name = (1..=24).contains(&b.len())
+                && b[0].is_ascii_lowercase()
+                && b.iter().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-'
+                });
+            if !ok_name {
+                return Err(format!(
+                    "workerProfiles: invalid name '{}' (use a-z, 0-9, _ or -, starting with a letter, at most 24 characters)",
+                    name.chars().take(40).collect::<String>()
+                ));
+            }
+            if roles.contains(&name.as_str()) {
+                return Err(format!(
+                    "workerProfiles: name '{name}' clashes with a role name"
+                ));
+            }
+            if let Some(m) = &p.model {
+                if m.is_empty()
+                    || m.chars().count() > Self::MAX_PROFILE_MODEL_CHARS
+                    || m.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    return Err(format!(
+                        "workerProfiles.{name}.model: 1 to {} characters, no whitespace or control characters",
+                        Self::MAX_PROFILE_MODEL_CHARS
+                    ));
+                }
+            }
+            if let Some(t) = &p.prompt {
+                if t.chars().count() > Self::MAX_PROFILE_PROMPT_CHARS || t.contains('\0') {
+                    return Err(format!(
+                        "workerProfiles.{name}.prompt: at most {} characters, no NUL",
+                        Self::MAX_PROFILE_PROMPT_CHARS
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -764,6 +834,9 @@ pub struct AgentSummary {
     pub role: AgentRole,
     pub model: String,
     pub task: String,
+    /// Worker profile name, if spawned with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     pub status: AgentStatus,
     pub elapsed_ms: u64,
     #[serde(default)]

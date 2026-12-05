@@ -18,10 +18,10 @@ const BASE_NOW = Date.UTC(2026, 0, 1, 12, 0, 0);
 const TICK = 700;
 const END = 17000;
 
-interface Spec { id: string; role: AgentRole; model: string; task: string; start: number; end: number | null; status?: 'done' | 'failed' | 'timed_out' }
+interface Spec { id: string; role: AgentRole; profile?: string; model: string; task: string; start: number; end: number | null; status?: 'done' | 'failed' | 'timed_out' }
 const WORKERS: Spec[] = [
   { id: 'agent-1', role: 'explore', model: 'claude-haiku-4-5', task: 'Map the module layout of src/services and list the entry points', start: 0, end: 6000, status: 'done' },
-  { id: 'agent-2', role: 'review', model: 'claude-sonnet-4-5', task: 'Review the retry logic in CoreClient for race conditions', start: 0, end: 8000, status: 'failed' },
+  { id: 'agent-2', role: 'review', profile: 'tester', model: 'claude-sonnet-4-5', task: 'Review the retry logic in CoreClient for race conditions', start: 0, end: 8000, status: 'failed' },
   { id: 'agent-3', role: 'code', model: 'claude-sonnet-4-5', task: 'Implement the usage bar component and wire it into the footer', start: 0, end: null },
   { id: 'agent-4', role: 'general', model: 'claude-haiku-4-5', task: 'Summarize the changelog since the last release', start: 10000, end: 16000, status: 'timed_out' },
 ];
@@ -33,7 +33,7 @@ function buildTimeline(): CoreEvent[] {
   const items: Item[] = [];
   const add = (t: number, sessionId: string, body: CoreEventBody) => items.push({ t, sessionId, body });
   for (const w of WORKERS) {
-    add(w.start, CORE, { type: 'agent_started', agentId: w.id, parentSessionId: CORE, agentSessionId: sid(w.id), role: w.role, model: w.model, task: w.task });
+    add(w.start, CORE, { type: 'agent_started', agentId: w.id, parentSessionId: CORE, agentSessionId: sid(w.id), role: w.role, ...(w.profile ? { profile: w.profile } : {}), model: w.model, task: w.task });
     const last = w.end ?? END;
     let n = 0;
     for (let t = w.start + TICK; t < last; t += TICK, n++) {

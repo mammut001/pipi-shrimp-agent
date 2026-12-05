@@ -24,6 +24,7 @@ const worker = (over: Partial<OrchWorker>): OrchWorker => ({
   agentId: 'a1',
   agentSessionId: 'ws1',
   role: 'code',
+  profile: null,
   model: 'm',
   task: 'Implement the thing',
   status: 'running',
@@ -90,6 +91,13 @@ describe('OrchestratorPanel', () => {
     expect(screen.getByTestId('orch-selected-ring')).toBeTruthy();
   });
 
+  it('shows the profile name with the role as a dim chip, keeping the role colour', () => {
+    seed([worker({ profile: 'tester' }), worker({ agentId: 'a2' })]);
+    render(<OrchestratorPanel chatSessionId="chat" />);
+    expect(screen.getByTestId('orch-node-a1').getAttribute('aria-label')).toContain('tester worker');
+    expect(screen.getByTestId('orch-node-a2').getAttribute('aria-label')).not.toContain('tester');
+  });
+
   it('shows cost pills and counter; saved only when positive', () => {
     seed([worker({})], { orchestratorUsd: 0.5, workersUsd: 0.25, savedEstimateUsd: 0 });
     const { rerender } = render(<OrchestratorPanel chatSessionId="chat" />);
@@ -124,6 +132,14 @@ describe('OrchestratorPanel', () => {
 
 describe('WorkerDrawer', () => {
   const open = () => act(() => useOrchestratorStore.getState().select({ coreSessionId: 'core', agentId: 'a1' }));
+
+  it('shows the profile as the title with the role as a dim chip', () => {
+    seed([worker({ profile: 'tester' })]);
+    render(<WorkerDrawer chatSessionId="chat" />);
+    open();
+    expect(screen.getByTestId('worker-drawer').getAttribute('aria-label')).toBe('tester');
+    expect(screen.getByTestId('drawer-role')).toBeTruthy();
+  });
 
   it('renders null with no selection', () => {
     seed([worker({})]);
