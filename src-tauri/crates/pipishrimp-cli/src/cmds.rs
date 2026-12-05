@@ -713,39 +713,40 @@ pub async fn doctor(
         }
     }
 
-    // 2. keychain
-    let account = info
-        .map(|p| account_for(p.id))
-        .unwrap_or_else(|| account_for("anthropic"));
-    let stored = match store.get(&account) {
-        Ok(v) => {
-            c.pass("keychain access", "readable");
-            v.filter(|k| !k.is_empty())
-        }
-        Err(e) => {
-            let e = e.to_string().replace(
-                "<PROVIDER>_API_KEY",
-                info.map(|p| p.env_var).unwrap_or("<PROVIDER>_API_KEY"),
-            );
-            c.fail("keychain access", &e, "unlock the OS keychain / allow access, or set the provider's API key env var instead");
-            None
-        }
-    };
-
-    // 3. key present
+    // 2+3. api key. An env var wins and the keychain is never read then (a read can
+    // pop a macOS prompt); with no provider there is nothing to look up.
     let env_key = info.and_then(|p| env(p.env_var)).filter(|k| !k.is_empty());
-    let key = env_key.clone().or(stored.clone());
+    let mut key = env_key.clone();
     if let Some(p) = info {
-        match (&env_key, &stored) {
-            (Some(_), _) => c.pass("api key", &format!("from ${}", p.env_var)),
-            (None, Some(_)) => c.pass("api key", "saved in the OS keychain"),
-            _ => c.fail(
-                "api key",
-                "none found",
-                &format!("run `pipishrimp login` or export {}", p.env_var),
-            ),
+        if env_key.is_some() {
+            c.skip(
+                "keychain access",
+                "not needed, the key comes from the environment",
+            );
+            c.pass("api key", &format!("from ${}", p.env_var));
+        } else {
+            match store.get(&account_for(p.id)) {
+                Ok(v) => {
+                    c.pass("keychain access", "readable");
+                    key = v.filter(|k| !k.is_empty());
+                }
+                Err(e) => {
+                    let e = e.to_string().replace("<PROVIDER>_API_KEY", p.env_var);
+                    c.fail("keychain access", &e, "unlock the OS keychain / allow access, or set the provider's API key env var instead");
+                }
+            }
+            if key.is_some() {
+                c.pass("api key", "saved in the OS keychain");
+            } else {
+                c.fail(
+                    "api key",
+                    "none found",
+                    &format!("run `pipishrimp login` or export {}", p.env_var),
+                );
+            }
         }
     } else {
+        c.skip("keychain access", "no provider");
         c.skip("api key", "no provider");
     }
 
@@ -803,6 +804,19 @@ pub async fn doctor(
             c.pass(
                 "database location",
                 &format!("{} is writable", data_dir.display()),
+            );
+            // Not opened here: opening migrates. The schema check runs at first use.
+            let db = data_dir.join("data.db");
+            c.pass(
+                "database file",
+                &if db.exists() {
+                    format!(
+                        "{} exists; its schema is checked at first use",
+                        db.display()
+                    )
+                } else {
+                    format!("{} is created at first use", db.display())
+                },
             );
         }
         Err(e) => c.fail(
@@ -1167,6 +1181,47 @@ mod tests {
         assert_eq!(code, 0, "{t}");
         assert!(t.contains("all checks passed") && !t.contains(BAD));
         assert!(!t.contains("HIDDEN"));
+    }
+
+    #[tokio::test]
+    async fn doctor_env_key_never_reads_keychain() {
+        struct Panics;
+        impl SecretStore for Panics {
+            fn get(&self, _: &str) -> anyhow::Result<Option<String>> {
+                panic!("keychain read");
+            }
+            fn set(&self, _: &str, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn delete(&self, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&s)
+            .await;
+        let (d, p) = setup("openai", Some(&format!("{}/v1", s.uri())));
+        let env = |k: &str| (k == "OPENAI_API_KEY").then(|| "sk-ENVKEY-1".to_string());
+        let mut out = Vec::new();
+        doctor(&p, &env, &Panics, &d.path().join("data"), &mut out).await;
+        let t = String::from_utf8(out).unwrap();
+        assert!(
+            t.contains("from $OPENAI_API_KEY") && !t.contains("ENVKEY"),
+            "{t}"
+        );
+        // no provider configured: no keychain probe either
+        let d2 = tempfile::tempdir().unwrap();
+        let mut out = Vec::new();
+        doctor(
+            &d2.path().join("none.toml"),
+            &no_env,
+            &Panics,
+            d2.path(),
+            &mut out,
+        )
+        .await;
     }
 
     #[tokio::test]

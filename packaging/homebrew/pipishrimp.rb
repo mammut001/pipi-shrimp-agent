@@ -28,6 +28,10 @@ class Pipishrimp < Formula
     end
   end
 
+  on_linux do
+    depends_on "dbus"
+  end
+
   def install
     bin.install "pipishrimp"
   end
@@ -36,6 +40,10 @@ class Pipishrimp < Formula
     <<~EOS
       Reading PDFs (the agent's pdf_read tool, used by /research) needs poppler:
         brew install poppler
+      On Linux the OS keychain needs libdbus (installed with this formula) and a
+      secret-service daemon; without one the key is kept in a 0600 file in
+      ~/.config/pipishrimp/secrets.toml. Setting the provider's API key
+      environment variable (for example ANTHROPIC_API_KEY) avoids storing a key.
       The first run asks for a provider and API key; the key is stored in your OS keychain.
     EOS
   end

@@ -1,24 +1,43 @@
 # Installing and using the `pipishrimp` CLI
 
 `pipishrimp` is the terminal front end to the pipi-shrimp-agent core. It is a
-single Rust binary with no Tauri/desktop dependencies.
+single Rust binary with no Tauri/desktop dependencies. The desktop app runs on
+top of it (it spawns the bundled `pipishrimp serve`), and both use the same
+database (see [Files, data and uninstall](#files-data-and-uninstall)).
 
 ## Install
 
-### Homebrew (macOS and Linux)
+### Manual download (macOS and Linux)
+
+1. Download `pipishrimp-<version>-<target>.tar.gz` and its `.sha256` from the
+   [releases page](https://github.com/mammut001/pipi-shrimp-agent/releases)
+   (tags starting with `cli-v`; the CLI release is not marked "Latest").
+   Targets: `aarch64-apple-darwin`, `x86_64-apple-darwin`,
+   `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`.
+2. Verify, extract and put the binary on your `PATH`. The archive is flat: the
+   `pipishrimp` binary sits at its root.
 
 ```sh
-brew install mammut001/tap/pipishrimp
+shasum -a 256 -c pipishrimp-<version>-<target>.tar.gz.sha256   # sha256sum -c on Linux
+tar -xzf pipishrimp-<version>-<target>.tar.gz
+install -m 755 pipishrimp ~/.local/bin/    # or any directory on your PATH
 pipishrimp --version
 ```
 
-### Manual download
+**macOS:** the binary is unsigned (ad-hoc signed only). A file downloaded with a
+browser carries the quarantine attribute and Gatekeeper will refuse it; clear it
+with `xattr -d com.apple.quarantine pipishrimp`. Downloads made with `curl` or
+`gh release download` are not quarantined.
 
-Download `pipishrimp-<version>-<target>.tar.gz` from the
-[releases page](https://github.com/mammut001/pipi-shrimp-agent/releases)
-(look for tags starting with `cli-v`). Targets: `aarch64-apple-darwin`,
-`x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`.
-Verify against the `.sha256` file, extract, and put `pipishrimp` on your `PATH`.
+**Linux:** needs `libdbus-1-3` at runtime (`sudo apt install libdbus-1-3`). The
+API key is kept in the OS keychain (secret service). Without a secret-service
+daemon (typical on servers and containers) pipishrimp falls back to a `0600` file
+`secrets.toml` in the config dir. To avoid storing a key at all, set the
+provider's environment variable instead (for example `ANTHROPIC_API_KEY` or
+`OPENAI_API_KEY`; `pipishrimp doctor` names the right one).
+
+**Windows:** the release workflow does not build Windows binaries. Build from
+source.
 
 ### From source
 
@@ -26,20 +45,38 @@ Verify against the `.sha256` file, extract, and put `pipishrimp` on your `PATH`.
 cd src-tauri && cargo install --path crates/pipishrimp-cli
 ```
 
+On Linux install `libdbus-1-dev` and `pkg-config` first.
+
+### Homebrew (planned, not available yet)
+
+`brew install mammut001/tap/pipishrimp` does not work today: the tap
+`mammut001/homebrew-tap` exists but has no formula yet. Every `cli-v*` release
+carries the rendered formula as the asset `pipishrimp.rb`. Maintainer note, to
+publish it:
+
+```sh
+gh release download cli-vX.Y.Z -R mammut001/pipi-shrimp-agent -p pipishrimp.rb
+cp pipishrimp.rb path/to/homebrew-tap/Formula/pipishrimp.rb
+cd path/to/homebrew-tap && git add -A && git commit -m "pipishrimp X.Y.Z" && git push
+```
+
+See `packaging/homebrew/README.md` for details.
+
 ## Usage
 
 ```sh
-pipishrimp                 # interactive session in the current directory
+pipishrimp                 # interactive session in the current directory (needs a terminal)
 pipishrimp -c              # continue this folder's latest chat
 pipishrimp run "<prompt>"  # run one task non-interactively and exit
 pipishrimp research run    # improve-until-plateau loop (plan it with /research in the chat; docs/cli-research.md)
-pipishrimp doctor          # check config, keychain, provider, git and pdftotext
-pipishrimp serve           # run as a long-lived server for other front ends
+pipishrimp doctor          # check config, keychain, provider reachability and database location
+pipishrimp serve           # serve the core protocol over stdio for other front ends
 pipishrimp --help          # authoritative list of commands and flags
 ```
 
-Run `pipishrimp <command> --help` for the options of each command; the flags
-below reflect the intended design and `--help` is the source of truth.
+Other commands: `login`, `logout`, `config` (`show`, `export`, `set`), `models`,
+`context`, `plugin`. `pipishrimp <command> --help` is the source of truth for
+the options of each command; this document may lag behind it.
 
 ## Permission modes
 
@@ -128,3 +165,34 @@ mouse stops your terminal's own text selection: `/mouse on` (saved in `config.to
 the panel (a worker opens its transcript, a standby node or `main` opens the model panel), click the
 transcript header or footer to go back, and scroll with the wheel. While it is on, hold Shift (Option in
 Terminal.app and iTerm2) and drag to select text; `/mouse off` restores plain selection.
+
+## Files, data and uninstall
+
+| What | Where |
+| --- | --- |
+| Binary | wherever you installed it (for example `~/.local/bin/pipishrimp`) |
+| Config dir | `<config_dir>/pipishrimp`: `config.toml`, the `secrets.toml` fallback (Linux without secret service), `pipishrimp-tui.log` |
+| Data dir | `<data_local_dir>/pipi-shrimp-agent`: `data.db` plus `data.db-wal` and `data.db-shm`, and `plugins/` |
+| Keychain item | service `com.pipishrimp.agent`, account `provider-api-key:<provider-id>` |
+
+`<config_dir>` is `~/Library/Application Support` on macOS and `~/.config` on
+Linux; `<data_local_dir>` is `~/Library/Application Support` on macOS and
+`~/.local/share` on Linux. `PIPI_SHRIMP_DATA_DIR` overrides the data dir and `PIPISHRIMP_CONFIG_DIR` the
+config dir (each is the directory itself).
+
+The data dir is **shared with the desktop app**: both open the same
+`data.db`, so chats made in one show up in the other. Do not run builds of very
+different ages against the same database. A build refuses a database written by
+a newer version (it tells you to update); older data is migrated in place and a
+backup is kept next to it.
+
+The keychain item is shared with the desktop app too, so `pipishrimp logout`
+also signs the desktop out.
+
+To uninstall:
+
+1. `pipishrimp logout --provider <id>` for each provider you logged in to
+   (deletes the keychain item or the `secrets.toml` entry).
+2. Delete the binary.
+3. Delete the config dir. Delete the data dir only if you also do not use the
+   desktop app, or accept losing its chats.

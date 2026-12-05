@@ -1,4 +1,4 @@
-use super::schema::{checkpoint_database, current_schema_version};
+use super::schema::{checkpoint_database, current_schema_version, refuse_newer_schema};
 use super::{
     get_data_directory, get_db, get_db_path, init_database, path_with_suffix, storage_error,
 };
@@ -183,6 +183,11 @@ pub fn export_database_backup_file(
 
 pub fn restore_database_from_backup(backup_path: &Path) -> SqliteResult<()> {
     let validated_backup_path = validate_backup_path(backup_path)?;
+    // Refuse a backup from a newer build before the live files are touched.
+    refuse_newer_schema(&Connection::open_with_flags(
+        &validated_backup_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?)?;
     let db_path = get_db_path();
     let wal_path = path_with_suffix(&db_path, "-wal");
     let shm_path = path_with_suffix(&db_path, "-shm");

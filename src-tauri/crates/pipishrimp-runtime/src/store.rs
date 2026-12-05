@@ -14,7 +14,6 @@ use pipishrimp_engine::database::{self, DbMessage, DbSession};
 use pipishrimp_protocol::ToolCall;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
 
 const TOOL_RESULT_PREFIX: &str = "__TOOL_RESULT__:";
 
@@ -62,9 +61,7 @@ impl SqliteSessionStore {
         let mut inited = INIT.lock().map_err(|_| anyhow!("db init lock poisoned"))?;
         if !*inited {
             database::init_database_with_error().map_err(|e| anyhow!(e))?;
-            // Another process (the desktop app) may hold the write lock.
-            database::with_connection(|c| c.busy_timeout(Duration::from_secs(5)))
-                .map_err(|e| anyhow!("failed to set busy timeout: {e}"))?;
+            // init_database already set a 15s busy timeout on this connection.
             *inited = true;
         }
         Ok(Self)

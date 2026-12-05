@@ -29,192 +29,6 @@ fn database_has_user_tables(conn: &Connection) -> SqliteResult<bool> {
     Ok(table_count > 0)
 }
 
-/// Expected schema for the managed user tables. `init_database` consults
-/// this map to detect and drop columns that the running code does not
-/// recognise (the result of a prior v7+ prototype, a manual `ALTER TABLE
-/// ADD COLUMN`, etc.). Keep this in sync with the `apply_migration` arms.
-const EXPECTED_COLUMNS: &[(&str, &[&str])] = &[
-    (
-        "sessions",
-        &[
-            "id",
-            "title",
-            "created_at",
-            "updated_at",
-            "cwd",
-            "project_id",
-            "model",
-            "work_dir",
-            "working_files",
-            "permission_mode",
-            // Two-folder model columns (added in v7).
-            "project_dir",
-            "pipi_output_dir",
-            "execution_mode",
-        ],
-    ),
-    (
-        "messages",
-        &[
-            "id",
-            "session_id",
-            "role",
-            "content",
-            "reasoning",
-            "attachments",
-            "artifacts",
-            "tool_calls",
-            "token_usage",
-            "created_at",
-        ],
-    ),
-    (
-        "projects",
-        &[
-            "id",
-            "name",
-            "description",
-            "color",
-            "work_dir",
-            "created_at",
-            "updated_at",
-        ],
-    ),
-    (
-        "token_usage",
-        &[
-            "id",
-            "session_id",
-            "date",
-            "input_tokens",
-            "output_tokens",
-            "model",
-            "api_config_id",
-            "created_at",
-        ],
-    ),
-];
-
-/// SQLite supports `DROP COLUMN` from 3.35.0 (Mar 2021). Anything older
-/// silently ignores the syntax, so the reconciliation step would no-op
-/// on legacy system SQLite. This constant is the compile-time floor
-/// rusqlite ships with on this project; if a user has a newer SQLite
-/// via a system override, the feature is still detected at runtime by
-/// the version pragma below.
-const SQLITE_MIN_DROP_COLUMN_VERSION: &str = "3.35.0";
-
-/// Reconcile `sqlite_master` against `EXPECTED_COLUMNS`. Any column the
-/// running code does not know about is dropped (when SQLite is new
-/// enough) and the bookkeeping for `schema_version` is rewound so the
-/// post-init migration loop starts from a sane value.
-///
-/// Returns the highest `schema_version` the running code expects to see,
-/// which is the new "current" baseline for `init_database`'s migration
-/// loop. If the DB was ahead of the code (e.g. v7 from a prototype),
-/// we delete the `schema_version` rows above the latest known version
-/// and re-run any migrations between the rolled-back baseline and the
-/// latest known version, so the schema ends up consistent.
-pub(super) fn reconcile_schema(conn: &Connection) -> SqliteResult<bool> {
-    // Only attempt `DROP COLUMN` when SQLite is new enough. Older
-    // engines (rare in 2026, but possible) would raise a syntax error
-    // and abort the whole init. We surface the limitation as a warning
-    // instead and let the user re-init on a newer runtime.
-    let sqlite_version: String = conn
-        .query_row("SELECT sqlite_version()", [], |row| row.get(0))
-        .unwrap_or_else(|_| "0.0.0".to_string());
-    let can_drop_column = version_at_least(&sqlite_version, SQLITE_MIN_DROP_COLUMN_VERSION);
-
-    let mut changed = false;
-    if can_drop_column {
-        for (table, expected) in EXPECTED_COLUMNS {
-            // Skip silently if the table does not exist yet (first
-            // boot, or the migration has not been run for this table).
-            let table_exists: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                params![table],
-                |row| row.get(0),
-            )?;
-            if table_exists == 0 {
-                continue;
-            }
-
-            let mut stmt = conn.prepare(&format!("PRAGMA table_info(\"{}\")", table))?;
-            let columns: Vec<String> = stmt
-                .query_map([], |row| row.get::<_, String>(1))?
-                .filter_map(|r| r.ok())
-                .collect();
-
-            for actual in columns {
-                if !expected.contains(&actual.as_str()) {
-                    crate::engine_log!(
-                        "🧹 [db] Dropping unrecognised column {}.{} (added by a newer build or manual DDL)",
-                        table, actual
-                    );
-                    conn.execute(
-                        &format!("ALTER TABLE \"{}\" DROP COLUMN \"{}\"", table, actual),
-                        [],
-                    )?;
-                    changed = true;
-                }
-            }
-        }
-    } else {
-        crate::engine_log!(
-            "⚠️  [db] SQLite {} < {}; unrecognised columns will not be dropped automatically. \
-             Re-init on a newer runtime to clean up.",
-            sqlite_version,
-            SQLITE_MIN_DROP_COLUMN_VERSION
-        );
-    }
-
-    // Roll back schema_version rows that are ahead of the code. We do
-    // this even when no columns were dropped, because the bookkeeping
-    // has to match the schema the running code actually understands.
-    let latest_known: i64 = LATEST_SCHEMA_VERSION;
-    let ahead: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM schema_version WHERE version > ?1",
-            params![latest_known],
-            |row| row.get(0),
-        )
-        .unwrap_or(0);
-    if ahead > 0 {
-        crate::engine_log!(
-            "🧹 [db] Discarding {} schema_version row(s) > v{} (build is behind the DB)",
-            ahead,
-            latest_known
-        );
-        conn.execute(
-            "DELETE FROM schema_version WHERE version > ?1",
-            params![latest_known],
-        )?;
-        changed = true;
-    }
-
-    Ok(changed)
-}
-
-/// Tiny semver-ish `a.b.c` comparator: returns true if `actual` >=
-/// `required`. Intentionally simple because SQLite version strings are
-/// always `major.minor.patch` with no pre-release suffix.
-pub(super) fn version_at_least(actual: &str, required: &str) -> bool {
-    let parse =
-        |s: &str| -> Vec<u32> { s.split('.').filter_map(|p| p.parse::<u32>().ok()).collect() };
-    let a = parse(actual);
-    let r = parse(required);
-    for i in 0..a.len().max(r.len()) {
-        let av = a.get(i).copied().unwrap_or(0);
-        let rv = r.get(i).copied().unwrap_or(0);
-        if av > rv {
-            return true;
-        }
-        if av < rv {
-            return false;
-        }
-    }
-    true
-}
-
 /// The single source of truth for "which schema versions does this
 /// build know about". Both `init_database` and `reconcile_schema` read
 /// from this constant, so a future migration author only has to update
@@ -332,15 +146,14 @@ pub fn get_database_diagnostics() -> SqliteResult<DbDiagnostics> {
 /**
  * Apply a versioned migration to the database.
  *
- * All DDL for version N is applied inside a single transaction so either
- * every statement in a version succeeds or none do.
+ * Runs inside the single `BEGIN IMMEDIATE` transaction opened by
+ * `init_database`, so either every pending migration succeeds or none do.
  */
 fn apply_migration(conn: &Connection, version: i64) -> SqliteResult<()> {
     match version {
         1 => {
             conn.execute_batch(
                 "
-                BEGIN;
 
                 CREATE TABLE IF NOT EXISTS sessions (
                     id TEXT PRIMARY KEY,
@@ -398,11 +211,6 @@ fn apply_migration(conn: &Connection, version: i64) -> SqliteResult<()> {
                 CREATE INDEX IF NOT EXISTS idx_token_usage_session ON token_usage(session_id);
                 CREATE INDEX IF NOT EXISTS idx_token_usage_model   ON token_usage(model);
 
-                -- Idempotent column additions for databases created before version 1
-                -- was formalised (SQLite ignores duplicate column errors when wrapped
-                -- in the IGNORE keyword; we use a separate execute for each so a
-                -- pre-existing column doesn't abort the whole transaction).
-                COMMIT;
             ",
             )?;
 
@@ -444,13 +252,11 @@ fn apply_migration(conn: &Connection, version: i64) -> SqliteResult<()> {
         2 => {
             conn.execute_batch(
                 "
-                BEGIN;
                 CREATE TABLE IF NOT EXISTS swarm_snapshots (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     snapshot_json TEXT NOT NULL,
                     saved_at INTEGER NOT NULL
                 );
-                COMMIT;
             ",
             )?;
             conn.execute(
@@ -473,11 +279,9 @@ fn apply_migration(conn: &Connection, version: i64) -> SqliteResult<()> {
             // re-run (idempotent) alters but skip the index creation.
             conn.execute_batch(
                 "
-                BEGIN;
                 ALTER TABLE token_usage ADD COLUMN api_config_id TEXT;
                 CREATE INDEX IF NOT EXISTS idx_token_usage_api_config
                     ON token_usage(api_config_id);
-                COMMIT;
                 ",
             )?;
             conn.execute(
@@ -489,9 +293,7 @@ fn apply_migration(conn: &Connection, version: i64) -> SqliteResult<()> {
             // AUDIT-FIX [fix-7#1] — Same atomicity guarantee for V4.
             conn.execute_batch(
                 "
-                BEGIN;
                 ALTER TABLE messages ADD COLUMN token_usage TEXT;
-                COMMIT;
                 ",
             )?;
             conn.execute(
@@ -505,7 +307,6 @@ fn apply_migration(conn: &Connection, version: i64) -> SqliteResult<()> {
             // committed atomically.
             conn.execute_batch(
                 "
-                BEGIN;
                 CREATE TABLE IF NOT EXISTS telegram_bindings (
                     chat_id INTEGER PRIMARY KEY,
                     chat_type TEXT NOT NULL,
@@ -550,7 +351,6 @@ fn apply_migration(conn: &Connection, version: i64) -> SqliteResult<()> {
                     ON telegram_tasks(chat_id, created_at DESC);
                 INSERT INTO schema_version (version, applied_at)
                     VALUES (5, strftime('%s','now'));
-                COMMIT;
             ",
             )?;
         }
@@ -646,22 +446,34 @@ fn apply_migration(conn: &Connection, version: i64) -> SqliteResult<()> {
  * adding a new `version =>` arm to `apply_migration` and bumping
  * `LATEST_VERSION`.
  */
+pub(super) fn refuse_newer_schema(conn: &Connection) -> SqliteResult<()> {
+    let found = current_schema_version(conn);
+    if found > LATEST_SCHEMA_VERSION {
+        return Err(storage_error(format!(
+            "database was written by a newer pipishrimp (schema v{found}, this build supports up to v{LATEST_SCHEMA_VERSION}); update this app or CLI"
+        )));
+    }
+    Ok(())
+}
+
 pub fn init_database() -> SqliteResult<()> {
     let db_path = get_db_path();
     crate::engine_log!("📂 Database path: {:?}", db_path);
 
     let conn = Connection::open(&db_path)?;
+    // Another process (the desktop app or the CLI) may be initialising or
+    // writing at the same moment: wait for its lock instead of failing.
+    conn.busy_timeout(std::time::Duration::from_secs(15))?;
+
+    // A database written by a newer build is never touched: no WAL switch,
+    // no backup, no migration, nothing. Unknown columns/tables are ignored.
+    refuse_newer_schema(&conn)?;
 
     // Enforce FK(session_id) so late db_save_messages after db_delete_session
     // cannot resurrect orphan message rows (SQLite defaults foreign_keys=OFF).
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     ensure_wal_mode(&conn)?;
 
-    // Bootstrap the version-tracking table on first run. This must
-    // happen before `reconcile_schema` so it can find a real
-    // `schema_version` table to roll back when the DB is ahead of the
-    // code (a v7 prototype, a manual `INSERT INTO schema_version (7)`,
-    // etc.).
     conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS schema_version (
@@ -671,15 +483,8 @@ pub fn init_database() -> SqliteResult<()> {
     ",
     )?;
 
-    // Reconcile the on-disk schema against the columns this build knows
-    // about, and roll back bookkeeping rows for migrations the code
-    // does not ship. Returns true if anything was repaired — when that
-    // happens we want to back up *before* re-running migrations, so the
-    // backup reflects the pre-repair state.
-    let reconciled = reconcile_schema(&conn)?;
-
     let current_version = current_schema_version(&conn);
-    if (current_version < LATEST_SCHEMA_VERSION || reconciled) && database_has_user_tables(&conn)? {
+    if current_version < LATEST_SCHEMA_VERSION && database_has_user_tables(&conn)? {
         let backup_db_path = db_path.clone();
         let backup_version = current_version;
         let backup_path = std::thread::spawn(move || {
@@ -690,11 +495,26 @@ pub fn init_database() -> SqliteResult<()> {
         crate::engine_log!("🛟 Database backup created at {:?}", backup_path);
     }
 
-    let current_version = current_schema_version(&conn);
-
-    for v in (current_version + 1)..=(LATEST_SCHEMA_VERSION) {
-        crate::engine_log!("🚀 Applying database migration v{}", v);
-        apply_migration(&conn, v)?;
+    // All pending migrations run in one write transaction. IMMEDIATE takes
+    // the write lock up front (waiting on busy_timeout), so a second process
+    // starting at the same time blocks here, then re-reads the version and
+    // finds nothing left to do. The backup above cannot be part of it: it
+    // copies the database file.
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let migrated = (|| -> SqliteResult<()> {
+        refuse_newer_schema(&conn)?;
+        for v in (current_schema_version(&conn) + 1)..=LATEST_SCHEMA_VERSION {
+            crate::engine_log!("🚀 Applying database migration v{}", v);
+            apply_migration(&conn, v)?;
+        }
+        Ok(())
+    })();
+    match migrated {
+        Ok(()) => conn.execute_batch("COMMIT")?,
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e);
+        }
     }
 
     // Initialize swarm snapshot table (always, regardless of version)
@@ -721,7 +541,13 @@ pub fn init_database() -> SqliteResult<()> {
 /// instead of silently dropping every write.
 pub fn init_database_with_error() -> Result<(), String> {
     if let Err(e) = init_database() {
-        let msg = format!("Database init failed: {}", e);
+        // Our own messages travel as InvalidParameterName; show them without
+        // rusqlite's "Invalid parameter name:" prefix.
+        let detail = match e {
+            rusqlite::Error::InvalidParameterName(m) => m,
+            other => other.to_string(),
+        };
+        let msg = format!("Database init failed: {}", detail);
         eprintln!("❌ {}", msg);
         DB_INIT_FAILED.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = DB_INIT_ERROR.lock() {

@@ -718,3 +718,26 @@ async fn goal_that_never_gets_met_stops_after_the_turn_budget() {
     assert!(err.contains("goal not met after 20 turns"), "{err}");
     assert_eq!(server.received_requests().await.unwrap().len(), 20);
 }
+
+#[tokio::test]
+async fn interactive_mode_without_a_terminal_exits_usage() {
+    let home = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .env("HOME", home.path())
+        .env("PIPISHRIMP_CONFIG_DIR", home.path())
+        .env("PIPI_SHRIMP_DATA_DIR", home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(
+            "interactive mode needs a terminal; use pipishrimp run with a task for scripts"
+        ),
+        "{err}"
+    );
+}

@@ -1,4 +1,4 @@
-use super::schema::{reconcile_schema, version_at_least, LATEST_SCHEMA_VERSION};
+use super::schema::LATEST_SCHEMA_VERSION;
 use super::*;
 use once_cell::sync::Lazy;
 use std::sync::Mutex;
@@ -106,142 +106,165 @@ fn rotate_backups_keeps_only_latest_ten_entries() {
     });
 }
 
-#[test]
-fn version_at_least_handles_typical_semver_pairs() {
-    assert!(version_at_least("3.35.0", "3.35.0"));
-    assert!(version_at_least("3.36.0", "3.35.0"));
-    assert!(version_at_least("4.0.0", "3.99.99"));
-    assert!(!version_at_least("3.34.99", "3.35.0"));
-    assert!(version_at_least("3.40.1", "3.35.0"));
-    // Malformed strings should not panic; both should be treated
-    // as a no-upgrade floor so we err on the conservative side.
-    assert!(!version_at_least("3.34", "3.35.0"));
+const V7_SEED: &str = "
+    CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+    INSERT INTO schema_version (version, applied_at) VALUES (1,1),(2,2),(3,3),(4,4),(5,5),(6,6),(7,7);
+    CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL, cwd TEXT, project_id TEXT, model TEXT,
+        work_dir TEXT, working_files TEXT, permission_mode TEXT,
+        project_dir TEXT, pipi_output_dir TEXT);
+    INSERT INTO sessions (id, title, created_at, updated_at, permission_mode)
+        VALUES ('s1', 'Chat 1', 1, 1, 'plan-only');
+";
+
+fn column_names(conn: &Connection, table: &str) -> Vec<String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .expect("table_info");
+    let names = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .expect("query")
+        .filter_map(|r| r.ok())
+        .collect();
+    names
+}
+
+fn schema_rows(conn: &Connection) -> i64 {
+    conn.query_row("SELECT COUNT(*) FROM schema_version", [], |r| r.get(0))
+        .expect("count")
 }
 
 #[test]
-fn reconcile_schema_drops_unrecognised_columns_and_ahead_rows() {
-    with_temp_data_dir(|_| {
+fn newer_schema_database_is_refused_and_left_byte_identical() {
+    with_temp_data_dir(|dir| {
         let db_path = get_db_path();
-        let conn = Connection::open(&db_path).expect("open db");
-
-        // Bootstrap a schema that looks like a v8 prototype went
-        // through and was then downgraded: the official v1 columns
-        // are there, plus the rogue `goal_json` and `execution_mode`
-        // columns a v8 prototype added. We seed v8 bookkeeping so
-        // the test stays ahead of the current `LATEST_SCHEMA_VERSION`
-        // (7) regardless of future bumps.
-        conn.execute_batch(
-            "
-            CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
-            INSERT INTO schema_version (version, applied_at) VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8);
-
-            CREATE TABLE sessions (
-                id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL,
-                cwd TEXT,
-                project_id TEXT,
-                model TEXT,
-                work_dir TEXT,
-                working_files TEXT,
-                permission_mode TEXT,
-                goal_json TEXT,
-                execution_mode TEXT
-            );
-
-            CREATE TABLE messages (
-                id TEXT PRIMARY KEY,
-                session_id TEXT NOT NULL,
-                role TEXT NOT NULL,
-                content TEXT NOT NULL,
-                reasoning TEXT,
-                attachments TEXT,
-                artifacts TEXT,
-                tool_calls TEXT,
-                token_usage TEXT,
-                created_at INTEGER NOT NULL
-            );
-
-            INSERT INTO sessions (id, title, created_at, updated_at)
-                VALUES ('s1', 'Chat 1', 1, 1);
-            INSERT INTO messages (id, session_id, role, content, created_at)
-                VALUES ('m1', 's1', 'user', 'hi', 1);
-            ",
-        )
-        .expect("seed schema");
-
-        let changed = reconcile_schema(&conn).expect("reconcile");
-
-        assert!(changed, "reconcile should report a change");
-
-        // The rogue columns should be gone; the official ones stay.
-        let mut stmt = conn
-            .prepare("PRAGMA table_info(sessions)")
-            .expect("pragma table_info");
-        let columns: Vec<String> = stmt
-            .query_map([], |row| row.get::<_, String>(1))
-            .expect("query")
-            .filter_map(|r| r.ok())
-            .collect();
-        assert!(!columns.iter().any(|c| c == "goal_json"));
-        assert!(columns.iter().any(|c| c == "execution_mode"));
-        assert!(columns.iter().any(|c| c == "permission_mode"));
-
-        // The ahead-of-code schema_version row should be dropped.
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM schema_version WHERE version > ?1",
-                params![LATEST_SCHEMA_VERSION],
-                |row| row.get(0),
+        {
+            let conn = Connection::open(&db_path).expect("open");
+            conn.execute_batch(V7_SEED).expect("seed");
+            conn.execute_batch(
+                "INSERT INTO schema_version (version, applied_at) VALUES (8,8),(9,9);
+                 ALTER TABLE sessions ADD COLUMN from_the_future TEXT;",
             )
-            .expect("count ahead");
-        assert_eq!(count, 0, "ahead-of-code rows should be rolled back");
+            .expect("seed newer");
+        }
+        let before = fs::read(&db_path).expect("read before");
 
-        // User data is preserved by the reconciliation step.
-        let user_rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
-            .expect("count sessions");
-        assert_eq!(user_rows, 1, "reconcile must not delete user data");
-        let msg_rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
-            .expect("count messages");
-        assert_eq!(msg_rows, 1, "reconcile must not delete user data");
+        let err = init_database().expect_err("newer schema must be refused");
+        let text = err.to_string();
+        assert!(text.contains("newer pipishrimp"), "{text}");
+        assert!(
+            text.contains("schema v9") && text.contains("up to v8"),
+            "{text}"
+        );
+        let shown = init_database_with_error().expect_err("with_error also refuses");
+        assert!(shown.starts_with("Database init failed: database was written by a newer"));
 
-        // Sanity: the file we just created is the one we expected.
-        assert!(db_path.exists());
+        assert_eq!(before, fs::read(&db_path).expect("read after"));
+        assert!(
+            !dir.join("backups").exists(),
+            "no backup/rotation may happen"
+        );
+        let conn = Connection::open(&db_path).expect("reopen");
+        assert_eq!(schema_rows(&conn), 9);
+        assert!(column_names(&conn, "sessions").contains(&"from_the_future".to_string()));
     });
 }
 
 #[test]
-fn reconcile_schema_is_a_noop_when_schema_already_matches() {
+fn restoring_a_newer_backup_is_refused_before_touching_the_live_db() {
+    with_temp_data_dir(|dir| {
+        init_database().expect("init");
+        let db_path = get_db_path();
+        let backup = dir.join("backups").join("db-1-v9.sqlite");
+        fs::create_dir_all(backup.parent().unwrap()).expect("mkdir");
+        {
+            let conn = Connection::open(&backup).expect("open backup");
+            conn.execute_batch(
+                "CREATE TABLE schema_version (version INTEGER, applied_at INTEGER);
+                 INSERT INTO schema_version VALUES (9, 9);",
+            )
+            .expect("seed backup");
+        }
+        let err = restore_database_from_backup(&backup).expect_err("must refuse");
+        assert!(err.to_string().contains("newer pipishrimp"), "{err}");
+        assert!(db_path.exists());
+        assert!(get_db().expect("db").is_some(), "connection kept");
+    });
+}
+
+#[test]
+fn unknown_extra_column_survives_init() {
     with_temp_data_dir(|_| {
-        let conn = Connection::open(get_db_path()).expect("open db");
-        conn.execute_batch(
-            "
-            CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
-            INSERT INTO schema_version (version, applied_at) VALUES (1, 1), (6, 6), (7, 7);
+        {
+            let conn = Connection::open(get_db_path()).expect("open");
+            conn.execute_batch(V7_SEED).expect("seed");
+            conn.execute_batch("ALTER TABLE sessions ADD COLUMN goal_json TEXT;")
+                .expect("extra column");
+        }
+        init_database().expect("init");
+        let conn = Connection::open(get_db_path()).expect("reopen");
+        let cols = column_names(&conn, "sessions");
+        assert!(cols.contains(&"goal_json".to_string()));
+        assert!(cols.contains(&"execution_mode".to_string()), "v8 applied");
+        assert_eq!(schema_rows(&conn), 8);
+    });
+}
 
-            CREATE TABLE sessions (
-                id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL,
-                cwd TEXT,
-                project_id TEXT,
-                model TEXT,
-                work_dir TEXT,
-                working_files TEXT,
-                permission_mode TEXT,
-                project_dir TEXT,
-                pipi_output_dir TEXT
-            );
-            ",
-        )
-        .expect("seed schema");
+#[test]
+fn older_v7_database_migrates_to_latest_and_latest_reopens() {
+    with_temp_data_dir(|_| {
+        {
+            let conn = Connection::open(get_db_path()).expect("open");
+            conn.execute_batch(V7_SEED).expect("seed");
+        }
+        init_database().expect("migrate v7 -> v8");
+        init_database().expect("reopen at latest");
+        let conn = Connection::open(get_db_path()).expect("reopen");
+        assert_eq!(schema_rows(&conn), 8);
+        let mode: String = conn
+            .query_row(
+                "SELECT execution_mode FROM sessions WHERE id='s1'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("mode");
+        assert_eq!(mode, "plan");
+    });
+}
 
-        let changed = reconcile_schema(&conn).expect("reconcile");
-        assert!(!changed, "no drift should mean no change");
+#[test]
+fn two_threads_initialising_a_fresh_database_both_succeed() {
+    with_temp_data_dir(|_| {
+        let handles: Vec<_> = (0..2).map(|_| std::thread::spawn(init_database)).collect();
+        for h in handles {
+            h.join().expect("join").expect("init");
+        }
+        let conn = Connection::open(get_db_path()).expect("reopen");
+        assert_eq!(schema_rows(&conn), LATEST_SCHEMA_VERSION);
+        assert!(column_names(&conn, "sessions").contains(&"execution_mode".to_string()));
+    });
+}
+
+#[test]
+fn init_waits_for_a_foreign_write_lock_then_succeeds() {
+    with_temp_data_dir(|_| {
+        let db_path = get_db_path();
+        let holder = Connection::open(&db_path).expect("open");
+        holder
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+                 BEGIN IMMEDIATE;",
+            )
+            .expect("hold write lock");
+        let started = std::time::Instant::now();
+        let waiter = std::thread::spawn(init_database);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        holder.execute_batch("COMMIT").expect("release");
+        waiter.join().expect("join").expect("init after wait");
+        assert!(started.elapsed() >= std::time::Duration::from_secs(2));
+        assert_eq!(schema_rows(&holder), LATEST_SCHEMA_VERSION);
     });
 }
 

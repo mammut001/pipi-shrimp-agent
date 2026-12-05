@@ -220,7 +220,7 @@ fn plans() -> Vec<Plan> {
                 tool(1800, "edit_file", r#"{"path":"src/main.rs","edits":[{}]}"#, "edited src/main.rs"),
                 tool(2400, "execute_command", r#"{"command":"cargo check"}"#, "Finished dev profile"),
                 st(1500, K::Status, "verifying the flag prints the version"),
-                tool(2200, "execute_command", r#"{"command":"cargo run -- --version"}"#, "pipishrimp 0.0.6"),
+                tool(2200, "execute_command", r#"{"command":"cargo run -- --version"}"#, concat!("pipishrimp ", env!("CARGO_PKG_VERSION"))),
             ],
             status: AgentStatus::Done,
             summary: "已添加 --version 参数 (src/main.rs)。`cargo run -- --version` prints the package version and exits 0.",

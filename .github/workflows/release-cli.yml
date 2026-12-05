@@ -78,6 +78,20 @@ jobs:
           (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
           cat "dist/$name.tar.gz.sha256"
 
+      # Only targets that can run natively on their runner; the others are
+      # cross-built (x86_64 macOS on arm64) or emulated (aarch64 Linux).
+      - name: Smoke test
+        if: matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          v="${{ steps.ver.outputs.version }}"
+          name="pipishrimp-$v-${{ matrix.target }}"
+          mkdir -p smoke
+          tar -xzf "dist/$name.tar.gz" -C smoke
+          out="$(./smoke/pipishrimp --version)"
+          echo "$out"
+          case "$out" in *"$v"*) ;; *) echo "::error::expected version $v in: $out"; exit 1;; esac
+
       - uses: actions/upload-artifact@v4
         with:
           name: pipishrimp-${{ matrix.target }}
@@ -121,7 +135,7 @@ jobs:
         run: |
           tag="${GITHUB_REF_NAME}"
           if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --title "pipishrimp CLI ${tag#cli-v}" \
-              --notes "Install with Homebrew: \`brew install mammut001/tap/pipishrimp\`. See docs/cli-install.md."
+            gh release create "$tag" --title "pipishrimp CLI ${tag#cli-v}" --latest=false \
+              --notes "Download the tarball for your platform and verify it with the .sha256 file. See docs/cli-install.md."
           fi
           gh release upload "$tag" tarballs/*.tar.gz tarballs/*.sha256 out/pipishrimp.rb --clobber

@@ -358,6 +358,13 @@ async fn real_main(cli: Cli) -> i32 {
     pipishrimp_cli::session::set_context_files_disabled(cli.no_context_files);
     match cli.command {
         None => {
+            use std::io::IsTerminal;
+            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                eprintln!(
+                    "interactive mode needs a terminal; use pipishrimp run with a task for scripts"
+                );
+                return EXIT_USAGE;
+            }
             if cli.continue_session {
                 tui::app::request_continue();
             }
