@@ -10,8 +10,8 @@
         {
           "version": "1.0.0",
           "url": "packages/browser-1.0.0.tar.gz",
-          "sha256": "4ffa732a59eb265741774956ed6191eea0e689495e704f0a3ab78f70719dc6a3",
-          "size": 2961,
+          "sha256": "77b061553f319c590126675e4dcf3c833eafe65c0806adda8c59cfd6c03369fd",
+          "size": 2978,
           "compat": {
             "pipishrimp": ">=0.1.1",
             "protocol": 1
@@ -68,8 +68,8 @@
         {
           "version": "1.0.0",
           "url": "packages/chrome-1.0.0.tar.gz",
-          "sha256": "2b8dc01cddc51465a3ec831c945297974e0f36751d7df8093ff0566893ce5018",
-          "size": 2485,
+          "sha256": "fc04e1a72cbde7b699eb04b4a50dc10dd914179d47053624a7b402a54debf1dc",
+          "size": 2559,
           "compat": {
             "pipishrimp": ">=0.1.0",
             "protocol": 1

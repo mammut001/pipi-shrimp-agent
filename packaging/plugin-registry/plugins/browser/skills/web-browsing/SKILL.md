@@ -1,6 +1,6 @@
 ---
 name: web-browsing
-description: How to use the browser tools (browser__playwright__*) to read pages, click and fill forms
+description: Default for web tasks. How to use the browser__playwright__* tools (a Chrome window of their own) to read pages, click and fill forms
 ---
 
 # Using the browser

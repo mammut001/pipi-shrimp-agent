@@ -1,12 +1,14 @@
 ---
 name: your-chrome
-description: How to use the chrome__devtools__* tools, which act in the user's own Chrome with their logins
+description: The chrome__devtools__* tools act in the user's own Chrome, as them: use them when the user asks for their Chrome or the task needs their logins
 ---
 
 # Using the user's Chrome
 
 The `chrome__devtools__*` tools act in the Chrome window the user already has open, signed in as them.
-Treat it as their personal browser: every action is done as the user.
+Treat it as their personal browser: every action is done as the user. Use these tools when the user
+asks for their own Chrome (`/chrome`) or the task needs their logins; if the `browser__playwright__*` tools
+are there too, other web tasks go there.
 
 - Start with `list_pages`, or open a new tab with `new_page` instead of navigating away from a tab the
   user is working in. Both list the tabs as `<pageId>: <title> (<url>)`.
