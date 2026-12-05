@@ -23,7 +23,7 @@ pub fn core_path() -> Option<&'static str> {
         if cfg!(windows) {
             return None;
         }
-        let login = from_login_shell()?;
+        let login = from_login_shell(&user_shell())?;
         Some(merge(&login, &std::env::var("PATH").unwrap_or_default()))
     })
     .as_deref()
@@ -36,8 +36,8 @@ pub fn warm_up() {
     });
 }
 
-fn from_login_shell() -> Option<String> {
-    let shell = std::env::var("SHELL")
+fn user_shell() -> String {
+    std::env::var("SHELL")
         .ok()
         .filter(|s| s.starts_with('/'))
         .unwrap_or_else(|| {
@@ -47,10 +47,14 @@ fn from_login_shell() -> Option<String> {
                 "/bin/sh"
             }
             .to_string()
-        });
+        })
+}
+
+fn from_login_shell(shell: &str) -> Option<String> {
     // -i and -l: zsh reads .zprofile and .zshrc, bash .bash_profile (and .bashrc from it).
+    // `env` prints PATH colon-separated in any shell (fish would join "$PATH" with spaces).
     let mut child = Command::new(shell)
-        .args(["-ilc", &format!("printf '{MARK}%s{MARK}' \"$PATH\"")])
+        .args(["-ilc", &format!("echo {MARK}; /usr/bin/env; echo {MARK}")])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -70,12 +74,22 @@ fn from_login_shell() -> Option<String> {
     parse(&out?)
 }
 
-/// The value between the two marks (profiles may print their own text around it).
+/// The `PATH=` line of the `env` output between the two marks (profiles may print their own text
+/// around it).
 fn parse(out: &str) -> Option<String> {
-    let start = out.find(MARK)? + MARK.len();
-    let len = out[start..].find(MARK)?;
-    let path = out[start..start + len].trim();
-    (!path.is_empty()).then(|| path.to_string())
+    // Whole lines only: `env` itself prints `_=<last argument>`, which can be the mark.
+    let mut lines = out.lines().map(str::trim_end);
+    lines.by_ref().find(|l| *l == MARK)?;
+    let mut path = None;
+    for l in lines {
+        if l == MARK {
+            return path.filter(|p: &String| p.starts_with('/'));
+        }
+        if let Some(p) = l.strip_prefix("PATH=") {
+            path = Some(p.trim().to_string());
+        }
+    }
+    None
 }
 
 /// `login` entries first (a terminal's order), then the rest of `current`, without duplicates.
@@ -95,11 +109,14 @@ mod tests {
 
     #[test]
     fn the_path_is_read_between_the_marks() {
-        let out = format!("Welcome back!\n{MARK}/opt/homebrew/bin:/usr/bin{MARK}");
+        let out = format!(
+            "PATH=/from/the/profile\nWelcome back!\n{MARK}\n_={MARK}\nPATH=/opt/homebrew/bin:/usr/bin\n{MARK}\n"
+        );
         assert_eq!(parse(&out).as_deref(), Some("/opt/homebrew/bin:/usr/bin"));
         assert_eq!(parse("no marks here"), None);
-        assert_eq!(parse(&format!("{MARK}{MARK}")), None);
-        assert_eq!(parse(&format!("{MARK}/usr/bin")), None);
+        assert_eq!(parse(&format!("{MARK}\nHOME=/x\n{MARK}")), None);
+        assert_eq!(parse(&format!("{MARK}\nPATH=\n{MARK}")), None);
+        assert_eq!(parse(&format!("{MARK}\nPATH=/usr/bin")), None);
     }
 
     #[test]
@@ -116,10 +133,24 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_real_login_shell_answers() {
-        // Whatever shell this machine has: it must give a PATH that contains /bin or /usr/bin.
-        if let Some(p) = super::from_login_shell() {
-            assert!(p.split(':').any(|d| d == "/bin" || d == "/usr/bin"), "{p}");
+    fn real_login_shells_answer_with_a_colon_separated_path() {
+        // fish joins "$PATH" with spaces; reading `env` keeps the colons in every shell.
+        for shell in [
+            "/bin/sh",
+            "/bin/bash",
+            "/bin/zsh",
+            "/usr/bin/zsh",
+            "/usr/bin/fish",
+        ] {
+            if !std::path::Path::new(shell).exists() {
+                continue;
+            }
+            let p = super::from_login_shell(shell).unwrap_or_else(|| panic!("{shell}: no PATH"));
+            assert!(!p.contains(' '), "{shell}: {p}");
+            assert!(
+                p.split(':').any(|d| d == "/bin" || d == "/usr/bin"),
+                "{shell}: {p}"
+            );
         }
     }
 }
