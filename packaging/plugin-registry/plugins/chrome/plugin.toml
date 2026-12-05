@@ -18,11 +18,12 @@ file = "commands/chrome.md"
 
 # Google's Chrome DevTools MCP server, pinned, attached to your running Chrome. Chrome asks you to
 # allow each connection. JavaScript evaluation, performance, memory and emulation tools are off.
+# --prefer-offline: the pinned version comes from npm's cache after the first start (also offline).
 [[mcp_servers]]
 name    = "devtools"
 command = "npx"
 args    = [
-  "-y", "chrome-devtools-mcp@1.15.0", "--autoConnect",
+  "-y", "--prefer-offline", "chrome-devtools-mcp@1.15.0", "--autoConnect",
   "--no-usage-statistics", "--no-performance-crux", "--redactNetworkHeaders",
   "--javascriptEvaluation=false", "--categoryPerformance=false", "--categoryMemory=false",
   "--categoryEmulation=false",
