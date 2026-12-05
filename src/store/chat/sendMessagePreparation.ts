@@ -17,6 +17,7 @@ import { buildShellProfilePromptContext } from '@/utils/windowsShellProfile';
 import { getSessionProjectDir as resolveSessionProjectDir, resolveRealSessionPipiOutputDir } from '@/utils/sessionFolders';
 import { t } from '@/i18n';
 import { useSessionGoalStore } from '@/store/sessionGoalStore';
+import { setTurnPromptContext } from '@/services/core/turnPromptContext';
 import type { ChatActionFactoryDeps } from './chatActions';
 import { deriveSessionTitle, isDefaultSessionTitle } from '@/utils/sessionTitle';
 
@@ -220,6 +221,9 @@ export async function prepareSendMessageContext(
       console.debug('Memory recall failed:', error);
     }
   }
+
+  // With the core engine on, the desktop prompt below is unused: these two reach the core as a suffix.
+  setTurnPromptContext(activeSessionId, { memoryContext, coreMdContent });
 
   const { buildPrompt } = await import('../../services/prompt/promptBuilder');
   const shellProfileContext = buildShellProfilePromptContext({
