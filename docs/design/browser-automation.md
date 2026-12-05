@@ -26,9 +26,13 @@ desktop. It was removed in the 2026-12 desktop rewrite.
 - Playwright MCP's action replies are short (URL, title, a link to the snapshot file). The model reads the page
   with `browser_find` (search the snapshot, cheap) or `browser_snapshot` (with `depth` or a `target` ref on
   large pages). Plugin tool results are capped at 64 KiB.
-- Screenshots are not shown to the model yet: MCP image blocks are dropped by the core
-  (`pipishrimp-runtime/src/plugin_mcp.rs`, `format_result`). The `browser` plugin runs with
-  `--image-responses omit` and saves screenshots to a file.
+- Screenshots reach the model when it reads images. An MCP image block becomes an image on the tool
+  result (`pipishrimp-runtime/src/tool_image.rs` checks it: PNG, JPEG, GIF or WebP by its bytes, at most
+  ~2.6 MB and 8000 px a side, two per result; anything else is replaced by a note so a provider never
+  rejects the stored history). The engine sends it inside the Anthropic `tool_result`, or as one user
+  message right after the run of OpenAI tool messages; providers without image support (DeepSeek,
+  custom endpoints) get a one-line note instead. A request keeps the newest four images, each counted as
+  ~1.6k tokens for compaction. The desktop shows the screenshot under the tool call.
 - The `browser` plugin writes snapshots, screenshots and console logs to `{data_dir}/output`
   (`<data dir>/plugins/browser/data/output`), never into the project.
 
@@ -54,7 +58,10 @@ navigate, snapshot, type, click and find through the real Playwright MCP server 
 ran the same flow through the dev bridge with permission prompts. The `chrome` plugin's tool flow was run
 against a Chromium started with a debugging port (`--browserUrl`), not through `--autoConnect`.
 
+The screenshot path was checked the same way: `browser_take_screenshot` through the real server, with
+fake OpenAI and Anthropic providers that report the image they received (a 1280x720 PNG), and in the
+desktop app, which showed it under the tool call.
+
 ## Next
 
-- Pass screenshots to models that accept images (tool results with image parts in the engine's provider
-  adapters).
+- A config switch for custom OpenAI-compatible endpoints that do accept images (today they get the note).

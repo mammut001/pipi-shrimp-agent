@@ -451,13 +451,13 @@ impl ChatState {
                 result: None,
                 collapsed: true,
             }),
-            Event::ToolResult { id, content, is_error } if self.hidden_tool_ids.remove(&id) => {
+            Event::ToolResult { id, content, is_error, .. } if self.hidden_tool_ids.remove(&id) => {
                 // The `↳ spawned ...` notice covers success; a failed spawn must stay visible.
                 if is_error {
                     self.notice(format!("spawn_agent failed: {}", content.lines().next().unwrap_or("")));
                 }
             }
-            Event::ToolResult { id, content, is_error } => {
+            Event::ToolResult { id, content, is_error, .. } => {
                 let slot = self.blocks.iter_mut().rev().find_map(|b| match b {
                     Block::Tool { id: i, result, .. } if *i == id => Some(result),
                     _ => None,
@@ -1046,6 +1046,7 @@ mod tests {
             id: "c1".into(),
             content: "ok".into(),
             is_error: false,
+            images: vec![],
         }));
         assert!(
             matches!(&s.blocks[0], Block::Tool { result: Some((r, false)), collapsed: true, .. } if r == "ok")
@@ -1083,6 +1084,7 @@ mod tests {
             id: "c1".into(),
             content: "{\"agentId\":\"a1\"}".into(),
             is_error: false,
+            images: vec![],
         }));
         assert!(
             s.blocks.is_empty(),
@@ -1094,6 +1096,7 @@ mod tests {
             id: "c2".into(),
             content: "too many agents".into(),
             is_error: true,
+            images: vec![],
         }));
         assert!(
             matches!(s.blocks.last(), Some(Block::Notice(n)) if n.contains("spawn_agent failed") && n.contains("too many"))

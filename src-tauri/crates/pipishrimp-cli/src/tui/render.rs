@@ -1113,6 +1113,7 @@ mod tests {
             id: "c1".into(),
             content: "src/a.rs:1".into(),
             is_error: false,
+            images: vec![],
         }));
         // worker events never leak into the main transcript
         assert!(s.blocks.is_empty());

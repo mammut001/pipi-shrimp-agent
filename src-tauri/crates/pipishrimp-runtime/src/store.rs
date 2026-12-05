@@ -169,7 +169,9 @@ pub fn to_db_message(session_id: &str, m: &ChatMessage) -> DbMessage {
         role: role.to_string(),
         content,
         reasoning: None,
-        attachments: None,
+        // Tool screenshots, as `[{mimeType, data}]`.
+        attachments: (m.role == Role::Tool && !m.images.is_empty())
+            .then(|| serde_json::to_string(&m.images).unwrap_or_else(|_| "[]".to_string())),
         artifacts: None,
         tool_calls,
         token_usage: None,
@@ -213,7 +215,15 @@ pub fn from_db_message(m: DbMessage) -> ChatMessage {
         _ => {
             if let Some(rest) = m.content.strip_prefix(TOOL_RESULT_PREFIX) {
                 if let Some((id, out)) = rest.split_once(':') {
-                    return ChatMessage::tool_result(unescape_call_id(id), out, false);
+                    let images = m
+                        .attachments
+                        .as_deref()
+                        .and_then(|j| serde_json::from_str(j).ok())
+                        .unwrap_or_default();
+                    return ChatMessage {
+                        images,
+                        ..ChatMessage::tool_result(unescape_call_id(id), out, false)
+                    };
                 }
             }
             ChatMessage::user(m.content)
@@ -474,6 +484,34 @@ mod tests {
             assert_eq!(pair[1].tool_call_id.as_ref(), Some(call_id), "{pair:?}");
             assert_eq!(pair[1].content, "out: with:colons");
         }
+    }
+
+    #[tokio::test]
+    async fn tool_screenshots_survive_a_reload() {
+        let s = store();
+        s.create_session(meta("img-1")).await.unwrap();
+        let shot = pipishrimp_core::ToolImage {
+            mime_type: "image/png".into(),
+            data: "iVBORw0KGgo=".into(),
+        };
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "browser_take_screenshot".into(),
+            arguments: "{}".into(),
+        };
+        let msgs = vec![
+            ChatMessage::assistant("", vec![call]),
+            ChatMessage {
+                images: vec![shot.clone()],
+                ..ChatMessage::tool_result("c1", "[image attached]", false)
+            },
+            ChatMessage::user("thanks"),
+        ];
+        s.append_messages("img-1", &msgs).await.unwrap();
+        let back = s.load_messages("img-1").await.unwrap();
+        assert_eq!(back[1].images, vec![shot]);
+        assert_eq!(back[1].content, "[image attached]");
+        assert!(back[2].images.is_empty());
     }
 
     #[test]

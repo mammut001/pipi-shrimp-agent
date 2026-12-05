@@ -274,6 +274,7 @@ async fn run_worker(c: Arc<Ctx>, id: String, session: String, plan: Plan) {
                     id: call_id,
                     content: result.into(),
                     is_error: false,
+                    images: vec![],
                 },
             )
             .await;

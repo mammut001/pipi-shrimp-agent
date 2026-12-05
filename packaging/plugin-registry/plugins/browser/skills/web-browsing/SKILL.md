@@ -14,8 +14,10 @@ The `browser__playwright__*` tools drive a real Chrome window that the user can 
   elements with their `ref` and is much cheaper than a full snapshot.
 - Use `browser_snapshot` when you need the structure of the page. On large pages pass `depth` (3 or 4)
   or a `target` ref to read one region. A reply longer than 64 KiB is cut off.
-- You cannot see screenshots. `browser_take_screenshot` only saves a file; mention its path if the user
-  wants to look.
+- `browser_take_screenshot` shows you the page as an image if your model reads images (otherwise it only
+  saves a file). Use it when the look matters: layout, a chart, a picture, or a page that the snapshot
+  does not explain. It costs more than text and has no refs, so read and act with find and snapshot.
+  Skip `fullPage` on long pages: images over 8000 px a side are left out.
 
 ## Acting on a page
 

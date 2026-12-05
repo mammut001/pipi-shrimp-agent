@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
+pub use pipishrimp_protocol::ToolImage;
 use pipishrimp_protocol::{PermissionDecision, PermissionMode, RiskLevel, TokenUsage, ToolCall};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -32,6 +33,9 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_error: bool,
+    /// For `Role::Tool`: images the tool returned (screenshots), shown to vision models.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ToolImage>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -46,6 +50,7 @@ impl ChatMessage {
             tool_calls: vec![],
             tool_call_id: None,
             is_error: false,
+            images: vec![],
         }
     }
     pub fn assistant(text: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
@@ -55,6 +60,7 @@ impl ChatMessage {
             tool_calls,
             tool_call_id: None,
             is_error: false,
+            images: vec![],
         }
     }
     pub fn tool_result(id: impl Into<String>, content: impl Into<String>, is_error: bool) -> Self {
@@ -64,6 +70,7 @@ impl ChatMessage {
             tool_calls: vec![],
             tool_call_id: Some(id.into()),
             is_error,
+            images: vec![],
         }
     }
 }
@@ -138,6 +145,8 @@ pub struct ToolContext {
 pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,
+    /// Images that go with `content` (a screenshot); empty for most tools.
+    pub images: Vec<ToolImage>,
 }
 
 impl ToolOutput {
@@ -145,12 +154,14 @@ impl ToolOutput {
         Self {
             content: content.into(),
             is_error: false,
+            images: vec![],
         }
     }
     pub fn error(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
             is_error: true,
+            images: vec![],
         }
     }
 }
@@ -347,14 +358,16 @@ mod tests {
             ToolOutput::ok("fine"),
             ToolOutput {
                 content: "fine".into(),
-                is_error: false
+                is_error: false,
+                images: vec![],
             }
         );
         assert_eq!(
             ToolOutput::error("bad"),
             ToolOutput {
                 content: "bad".into(),
-                is_error: true
+                is_error: true,
+                images: vec![],
             }
         );
     }

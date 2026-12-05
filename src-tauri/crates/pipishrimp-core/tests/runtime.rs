@@ -43,6 +43,7 @@ async fn tool_loop_runs_until_no_tool_calls() {
             id,
             content,
             is_error,
+            ..
         } => {
             assert_eq!(id, "c1");
             assert_eq!(content, "echoed {\"x\":1}");
@@ -66,6 +67,45 @@ async fn tool_loop_runs_until_no_tool_calls() {
         vec![Role::User, Role::Assistant, Role::Tool, Role::Assistant]
     );
     assert_eq!(stored[3].content, "all done");
+}
+
+#[tokio::test]
+async fn a_tool_screenshot_reaches_the_client_the_store_and_the_next_request() {
+    let shot = ToolImage {
+        mime_type: "image/png".into(),
+        data: "iVBORw0KGgo=".into(),
+    };
+    let image = shot.clone();
+    let tools = MockTools::new().tool("screenshot", true, RiskLevel::Low, move |_| ToolOutput {
+        images: vec![image.clone()],
+        ..ToolOutput::ok("[image attached]")
+    });
+    let r = rig(
+        vec![
+            MockStep::tool("c1", "screenshot", "{}"),
+            MockStep::text("I can see it"),
+        ],
+        tools,
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "look", TurnOptions::default())
+        .await
+        .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    match &ev[1].event {
+        Event::ToolResult { images, .. } => assert_eq!(images, &vec![shot.clone()]),
+        e => panic!("{e:?}"),
+    }
+    let reqs = r.llm.requests();
+    let result = reqs[1]
+        .messages
+        .iter()
+        .find(|m| m.role == Role::Tool)
+        .unwrap();
+    assert_eq!(result.images, vec![shot.clone()]);
+    let stored = r.rt.history(&r.session).await.unwrap();
+    assert_eq!(stored[2].images, vec![shot]);
 }
 
 #[tokio::test]

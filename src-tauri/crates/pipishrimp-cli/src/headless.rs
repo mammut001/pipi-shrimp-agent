@@ -418,6 +418,7 @@ pub async fn run_headless<O: Write, E: Write>(
                     id,
                     content,
                     is_error,
+                    ..
                 } => {
                     let (name, summary) = pending
                         .remove(&id)
@@ -832,6 +833,7 @@ mod tests {
             id: id.into(),
             content: content.into(),
             is_error,
+            images: vec![],
         }
     }
     fn usage(i: u64, o: u64) -> Event {

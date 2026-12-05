@@ -21,7 +21,7 @@ file = "commands/browse.md"
 [[mcp_servers]]
 name    = "playwright"
 command = "npx"
-args    = ["-y", "@playwright/mcp@0.0.86", "--output-dir", "{data_dir}/output", "--image-responses", "omit"]
+args    = ["-y", "@playwright/mcp@0.0.86", "--output-dir", "{data_dir}/output"]
 timeout_secs = 120
 tools = [
   # read the page

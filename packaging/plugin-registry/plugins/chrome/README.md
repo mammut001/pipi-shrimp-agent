@@ -11,6 +11,7 @@ on. When the agent first connects, Chrome asks you to allow it.
   read-only; clicking and typing ask in `ask` mode; uploading files is high risk.
 - JavaScript evaluation, performance tracing, memory and device emulation tools are turned off.
 - Usage statistics and CrUX lookups are turned off; sensitive network headers are redacted.
+- Models that read images see the screenshots they take.
 - Everything the agent does happens as you, in your profile. Use it only for tasks you would do yourself.
 
 Requirements: Node.js 20.19+ (`npx`). Install: `pipishrimp plugin install chrome`.

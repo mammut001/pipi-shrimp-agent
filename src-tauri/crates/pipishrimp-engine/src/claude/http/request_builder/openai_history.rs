@@ -1,7 +1,7 @@
 use serde_json::{Map, Value};
 
 use super::super::provider_adapter::ProviderCapabilities;
-use crate::claude::message::Message;
+use crate::claude::message::{ImageAttachment, Message};
 
 pub(super) fn build_openai_user_content(message: &Message) -> Value {
     let mut content = Vec::new();
@@ -14,14 +14,7 @@ pub(super) fn build_openai_user_content(message: &Message) -> Value {
     }
 
     if let Some(attachments) = &message.attachments {
-        for attachment in attachments {
-            content.push(serde_json::json!({
-                "type": "image_url",
-                "image_url": {
-                    "url": format!("data:{};base64,{}", attachment.mime, attachment.data),
-                }
-            }));
-        }
+        content.extend(attachments.iter().map(openai_image_part));
     }
 
     if content.is_empty() {
@@ -29,6 +22,15 @@ pub(super) fn build_openai_user_content(message: &Message) -> Value {
     } else {
         Value::Array(content)
     }
+}
+
+pub(super) fn openai_image_part(attachment: &ImageAttachment) -> Value {
+    serde_json::json!({
+        "type": "image_url",
+        "image_url": {
+            "url": format!("data:{};base64,{}", attachment.mime, attachment.data),
+        }
+    })
 }
 
 pub(super) fn sanitize_openai_history_messages(

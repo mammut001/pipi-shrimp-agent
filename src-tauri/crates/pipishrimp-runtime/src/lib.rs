@@ -16,6 +16,7 @@ pub mod pricing;
 pub mod provider;
 pub mod serve;
 pub mod store;
+pub mod tool_image;
 pub mod tools;
 
 pub use llm::EngineLlmClient;

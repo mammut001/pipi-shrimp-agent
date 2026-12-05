@@ -819,6 +819,7 @@ async fn dispatch(
                     tool_calls: m.tool_calls,
                     tool_call_id: m.tool_call_id,
                     is_error: m.is_error,
+                    images: m.images,
                 })
                 .collect();
             to_json(pipishrimp_protocol::SessionMessagesResult { messages })

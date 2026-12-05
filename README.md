@@ -42,7 +42,8 @@ pipishrimp (TUI / run)      PiPi Shrimp desktop
 - **Research loop**: `pipishrimp research` tries one change after another in git worktrees until the metric plateaus. See `docs/cli-research.md`.
 - **Plugins**: skills and slash commands (`pipishrimp plugin`). See `docs/cli-plugins.md`.
 - **Browser control**: `pipishrimp plugin install browser` gives the agent a Chrome window it can read and
-  click (Playwright MCP); the `chrome` plugin uses your own Chrome instead. See `docs/design/browser-automation.md`.
+  click (Playwright MCP); the `chrome` plugin uses your own Chrome instead. Models that read images also see
+  the screenshots they take. See `docs/design/browser-automation.md`.
 
 ## Quick start
 

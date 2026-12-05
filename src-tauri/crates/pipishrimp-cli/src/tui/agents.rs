@@ -699,6 +699,7 @@ impl Agents {
                 id,
                 content,
                 is_error,
+                ..
             } => w.transcript.set_result(id, content.clone(), *is_error),
             Event::Error { error } => w.transcript.push_block(Block::Error(error.clone())),
             Event::StatusUpdate { message } => {
@@ -936,6 +937,7 @@ mod tests {
                 id: "c".into(),
                 content: "ok".into(),
                 is_error: false,
+                images: vec![],
             },
         );
         a.route_worker_event(

@@ -424,3 +424,132 @@ fn anthropic_body_keeps_budget_thinking_for_older_models() {
         Value::Null
     );
 }
+
+fn screenshot() -> crate::claude::message::ImageAttachment {
+    crate::claude::message::ImageAttachment {
+        id: "shot".to_string(),
+        source: "tool".to_string(),
+        mime: "image/png".to_string(),
+        bytes: 3,
+        width: None,
+        height: None,
+        encoding: "base64".to_string(),
+        data: "AAAA".to_string(),
+        origPath: None,
+        caption: None,
+        createdAt: 0,
+    }
+}
+
+/// assistant calls two tools; the first returns a screenshot; then the user speaks.
+fn tool_round_with_screenshot() -> Vec<Message> {
+    let call = |id: &str| ToolCall {
+        tool_call_id: id.to_string(),
+        name: "browser_take_screenshot".to_string(),
+        arguments: "{}".to_string(),
+    };
+    let result = |id: &str, images: bool| Message {
+        tool_call_id: Some(id.to_string()),
+        attachments: images.then(|| vec![screenshot()]),
+        ..sample_message("user", &format!("__TOOL_RESULT__:{id}:Took a screenshot"))
+    };
+    vec![
+        sample_message("user", "look at the page"),
+        Message {
+            tool_calls: Some(vec![call("t1"), call("t2")]),
+            ..sample_message("assistant", "")
+        },
+        result("t1", true),
+        result("t2", false),
+        sample_message("user", "and now?"),
+    ]
+}
+
+#[test]
+fn anthropic_tool_results_carry_their_images() {
+    let out = format_messages_for_anthropic(&tool_round_with_screenshot());
+    let block = &out[2]["content"][0];
+    assert_eq!(block["type"], "tool_result");
+    assert_eq!(block["tool_use_id"], "t1");
+    assert_eq!(block["content"][0]["text"], "Took a screenshot");
+    assert_eq!(block["content"][1]["type"], "image");
+    assert_eq!(block["content"][1]["source"]["data"], "AAAA");
+    assert_eq!(out[3]["content"][0]["content"], "Took a screenshot");
+}
+
+#[test]
+fn openai_tool_images_follow_the_tool_messages_as_one_user_message() {
+    let out = format_messages_for_openai(&tool_round_with_screenshot());
+    let roles: Vec<&str> = out.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    // Tool messages stay contiguous after the assistant's tool_calls.
+    assert_eq!(roles, ["user", "assistant", "tool", "tool", "user", "user"]);
+    assert_eq!(out[2]["content"], "Took a screenshot");
+    assert_eq!(out[4]["content"][1]["type"], "image_url");
+    assert_eq!(
+        out[4]["content"][1]["image_url"]["url"],
+        "data:image/png;base64,AAAA"
+    );
+    assert_eq!(out[5]["content"], "and now?");
+    // Also when the tool round is the end of the history.
+    let mut tail = tool_round_with_screenshot();
+    tail.pop();
+    let out = format_messages_for_openai(&tail);
+    assert_eq!(out.last().unwrap()["content"][1]["type"], "image_url");
+}
+
+#[test]
+fn models_without_vision_get_a_note_instead_of_tool_images() {
+    let deepseek = ResolvedProviderConfig::resolve(
+        "deepseek-chat",
+        "token",
+        Some("https://api.deepseek.com"),
+        Some(ProviderId::DeepSeek),
+    );
+    assert!(!deepseek.capabilities.supports_vision);
+    let body = build_openai_body(
+        &deepseek,
+        &tool_round_with_screenshot(),
+        None,
+        false,
+        false,
+        true,
+    );
+    let text = body.to_string();
+    assert!(!text.contains("image_url"));
+    assert!(text.contains("image not shown: this model does not accept images"));
+
+    let openai = ResolvedProviderConfig::resolve(
+        "gpt-4.1",
+        "token",
+        Some("https://api.openai.com/v1"),
+        Some(ProviderId::OpenAI),
+    );
+    let body = build_openai_body(
+        &openai,
+        &tool_round_with_screenshot(),
+        None,
+        false,
+        false,
+        true,
+    );
+    assert!(body.to_string().contains("data:image/png;base64,AAAA"));
+
+    let claude = ResolvedProviderConfig::resolve(
+        "claude-sonnet-4-5",
+        "token",
+        Some("https://api.anthropic.com"),
+        Some(ProviderId::Anthropic),
+    );
+    let body = build_anthropic_body(
+        &claude,
+        &tool_round_with_screenshot(),
+        None,
+        false,
+        false,
+        true,
+    );
+    assert_eq!(
+        body["messages"][2]["content"][0]["content"][1]["type"],
+        "image"
+    );
+}

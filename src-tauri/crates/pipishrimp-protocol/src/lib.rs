@@ -566,6 +566,14 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+/// An image a tool returned (a browser screenshot, ...): base64 `data` of `mimeType`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolImage {
+    pub mime_type: String,
+    pub data: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsage {
@@ -622,6 +630,9 @@ pub enum Event {
         id: String,
         content: String,
         is_error: bool,
+        /// Images the tool returned (screenshots); omitted when empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ToolImage>,
     },
     ToolsCancelled {
         tools: Vec<ToolRef>,
@@ -1035,8 +1046,8 @@ pub struct SessionRenameParams {
 }
 
 /// One stored message of `session.messages`. `role` is `user`, `assistant` or `tool` (system
-/// messages are not returned); `toolCalls` only on assistant messages, `toolCallId` / `isError`
-/// only on tool results.
+/// messages are not returned); `toolCalls` only on assistant messages, `toolCallId` / `isError` /
+/// `images` only on tool results.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryMessage {
@@ -1048,6 +1059,9 @@ pub struct HistoryMessage {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_error: bool,
+    /// Images a tool result carried (screenshots).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ToolImage>,
 }
 
 /// Result of `session.messages`: `{messages: HistoryMessage[]}`.

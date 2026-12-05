@@ -92,8 +92,8 @@ Orchestrator worker sessions (see section 8) are not listed here; use `agent.lis
 ### session.messages
 Params `{sessionId}`. The session's stored conversation, oldest first, for clients that show the
 whole transcript (the desktop app). Compaction markers and system messages are left out; `role` is
-`user`, `assistant` or `tool`; `toolCalls` only on assistant messages, `toolCallId` / `isError` only
-on tool results. Unknown session is `-32602`; a plugin connection may read only its own sessions.
+`user`, `assistant` or `tool`; `toolCalls` only on assistant messages, `toolCallId` / `isError` /
+`images` only on tool results. Unknown session is `-32602`; a plugin connection may read only its own sessions.
 ```json
 {"id":4,"method":"session.messages","params":{"sessionId":"s1"}}
 {"id":4,"result":{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"","toolCalls":[{"id":"c1","name":"echo","arguments":"{}"}]},{"role":"tool","content":"ok","toolCallId":"c1"},{"role":"assistant","content":"hello"}]}}
@@ -249,7 +249,7 @@ terminal event: `turn_complete` or `error`.
 | `text_delta` | `content` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"text_delta","content":"hi"}` |
 | `reasoning_delta` | `content` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"reasoning_delta","content":"hm"}` |
 | `tool_call` | `tool{id,name,arguments}` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"tool_call","tool":{"id":"c1","name":"bash","arguments":"{\"cmd\":\"ls\"}"}}` |
-| `tool_result` | `id`, `content`, `isError` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"tool_result","id":"c1","content":"ok","isError":true}` |
+| `tool_result` | `id`, `content`, `isError`, `images?[{mimeType,data}]` (base64 screenshots; omitted when none) | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"tool_result","id":"c1","content":"ok","isError":true}` |
 | `tools_cancelled` | `tools[{id,name}]`, `reason` (`user_cancel`/`ownership_lost`/`aborted`) | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"tools_cancelled","tools":[{"id":"c1","name":"bash"}],"reason":"user_cancel"}` |
 | `status_update` | `message` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"status_update","message":"working"}` |
 | `permission_request` | `requestId`, `tool`, `risk` (`low`/`medium`/`high`), `suggestedScope?` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"permission_request","requestId":"p1","tool":{"id":"c1","name":"bash","arguments":"{\"cmd\":\"ls\"}"},"risk":"high","suggestedScope":"bash"}` |

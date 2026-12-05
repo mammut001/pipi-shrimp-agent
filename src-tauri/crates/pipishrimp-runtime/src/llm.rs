@@ -16,7 +16,7 @@ use pipishrimp_engine::claude::http::executor::{
     build_streaming_http_client, send_streaming_request,
 };
 use pipishrimp_engine::claude::http::EXTRA_TOOLS;
-use pipishrimp_engine::claude::message::{Message, ToolCall as EngineToolCall};
+use pipishrimp_engine::claude::message::{ImageAttachment, Message, ToolCall as EngineToolCall};
 use pipishrimp_engine::events::EventSink;
 use pipishrimp_protocol::{TokenUsage, ToolCall};
 use std::sync::Arc;
@@ -113,12 +113,33 @@ fn convert_messages(request: &ChatRequest) -> (Vec<Message>, Option<String>) {
                 };
                 let mut msg = plain("user", format!("__TOOL_RESULT__:{id}:{body}"));
                 msg.tool_call_id = Some(id);
+                if !m.images.is_empty() {
+                    msg.attachments = Some(m.images.iter().map(attachment).collect());
+                }
                 out.push(msg);
             }
         }
     }
     let system = (!system.is_empty()).then(|| system.join("\n\n"));
     (out, system)
+}
+
+/// A tool's image in the engine's attachment shape (the engine leaves it out for models
+/// that cannot read images).
+fn attachment(img: &pipishrimp_core::ToolImage) -> ImageAttachment {
+    ImageAttachment {
+        id: String::new(),
+        source: "tool".into(),
+        mime: img.mime_type.clone(),
+        bytes: img.data.len() * 3 / 4,
+        width: None,
+        height: None,
+        encoding: "base64".into(),
+        data: img.data.clone(),
+        origPath: None,
+        caption: None,
+        createdAt: 0,
+    }
 }
 
 /// Known provider ids the engine can use as a hint; others are inferred.
@@ -677,6 +698,80 @@ mod tests {
             ..over
         };
         assert!(resolve_provider(None, Some(&bad)).is_err());
+    }
+
+    /// A screenshot from a tool, then the request as each provider style sends it.
+    async fn sent_with_screenshot(style: ProviderStyle, id: &str) -> serde_json::Value {
+        let server = MockServer::start().await;
+        let done_openai = sse(&[
+            r#"data: {"id":"1","model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+            "data: [DONE]",
+        ]);
+        let done_anthropic = sse(&[
+            r#"data: {"type":"message_start","message":{"id":"m","model":"test-model","usage":{"input_tokens":1,"output_tokens":0}}}"#,
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}"#,
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
+            r#"data: {"type":"message_stop"}"#,
+        ]);
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(done_openai)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(done_anthropic)
+            .mount(&server)
+            .await;
+        let c = client(style, id, format!("{}/v1", server.uri()));
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "browser_take_screenshot".into(),
+            arguments: "{}".into(),
+        };
+        let mut r = req();
+        r.messages = vec![
+            ChatMessage::user("what is on the page?"),
+            ChatMessage::assistant("", vec![call]),
+            ChatMessage {
+                images: vec![pipishrimp_core::ToolImage {
+                    mime_type: "image/png".into(),
+                    data: "iVBORw0KGgo=".into(),
+                }],
+                ..ChatMessage::tool_result("c1", "[image attached: image/png, 0 KB]", false)
+            },
+        ];
+        let mut s = c.stream_chat(r).await.unwrap();
+        while s.next().await.is_some() {}
+        let reqs = server.received_requests().await.unwrap();
+        serde_json::from_slice(&reqs[0].body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn tool_screenshots_reach_vision_models() {
+        let body = sent_with_screenshot(ProviderStyle::Anthropic, "anthropic").await;
+        let result = &body["messages"][2]["content"][0];
+        assert_eq!(result["type"], "tool_result");
+        assert_eq!(result["content"][1]["source"]["media_type"], "image/png");
+        assert_eq!(result["content"][1]["source"]["data"], "iVBORw0KGgo=");
+
+        let body = sent_with_screenshot(ProviderStyle::OpenAi, "openai").await;
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs[3]["role"], "tool");
+        assert_eq!(msgs[4]["role"], "user");
+        assert_eq!(
+            msgs[4]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+
+        // DeepSeek reads no images: the request stays valid and says so.
+        let body = sent_with_screenshot(ProviderStyle::OpenAi, "deepseek").await;
+        assert!(!body.to_string().contains("iVBORw0KGgo="));
+        assert!(body["messages"][3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("image not shown"));
     }
 
     #[test]

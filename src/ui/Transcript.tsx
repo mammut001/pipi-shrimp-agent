@@ -1,27 +1,47 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { toolResultText, toolSummary, truncate } from '@/lib/format';
 import type { Block } from '@/lib/transcript';
 import { Markdown } from './Markdown';
 
+/** A screenshot a tool returned: small until clicked. */
+function Shot({ src }: { src: string }) {
+  const [big, setBig] = useState(false);
+  return (
+    <img
+      src={src}
+      alt="tool screenshot"
+      onClick={() => setBig(!big)}
+      className={`rounded-md border border-stone-200 ${big ? 'w-full cursor-zoom-out' : 'max-h-40 cursor-zoom-in'}`}
+      data-testid="tool-image"
+    />
+  );
+}
+
 function ToolBlock({ b }: { b: Extract<Block, { kind: 'tool' }> }) {
   const state = b.result === null ? 'running' : b.isError ? 'error' : 'ok';
   const dot = state === 'running' ? 'bg-amber-400 animate-pulse' : state === 'error' ? 'bg-red-500' : 'bg-emerald-500';
+  const shots = b.images.filter((img) => img.mimeType.startsWith('image/'));
   return (
-    <details className="group rounded-md border border-stone-200 bg-stone-50 text-xs" data-testid="tool-block">
-      <summary className="flex cursor-pointer list-none items-center gap-2 px-2 py-1 font-mono text-stone-700">
-        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dot}`} />
-        <span className="truncate">{truncate(toolSummary(b.name, b.args), 160)}</span>
-      </summary>
-      <div className="space-y-1 border-t border-stone-200 px-2 py-1.5">
-        <pre className="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-stone-500">{b.args}</pre>
-        {b.result !== null && (
-          <pre className={`max-h-72 overflow-auto whitespace-pre-wrap font-mono text-[11px] ${b.isError ? 'text-red-700' : 'text-stone-700'}`}>
-            {toolResultText(b.result) || '(no output)'}
-          </pre>
-        )}
-      </div>
-    </details>
+    <div className="space-y-1">
+      <details className="group rounded-md border border-stone-200 bg-stone-50 text-xs" data-testid="tool-block">
+        <summary className="flex cursor-pointer list-none items-center gap-2 px-2 py-1 font-mono text-stone-700">
+          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dot}`} />
+          <span className="truncate">{truncate(toolSummary(b.name, b.args), 160)}</span>
+        </summary>
+        <div className="space-y-1 border-t border-stone-200 px-2 py-1.5">
+          <pre className="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-stone-500">{b.args}</pre>
+          {b.result !== null && (
+            <pre className={`max-h-72 overflow-auto whitespace-pre-wrap font-mono text-[11px] ${b.isError ? 'text-red-700' : 'text-stone-700'}`}>
+              {toolResultText(b.result) || '(no output)'}
+            </pre>
+          )}
+        </div>
+      </details>
+      {shots.map((img, i) => (
+        <Shot key={i} src={`data:${img.mimeType};base64,${img.data}`} />
+      ))}
+    </div>
   );
 }
 

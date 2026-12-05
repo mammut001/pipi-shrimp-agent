@@ -3695,6 +3695,7 @@ version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "futures",
  "pipishrimp-core",
  "pipishrimp-engine",

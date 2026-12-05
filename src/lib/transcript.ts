@@ -2,14 +2,23 @@
  * The chat transcript, built the way the CLI's TUI builds it (`tui/state.rs`): a list of blocks
  * fed by core events, plus the bits of turn state the UI shows. Pure functions only.
  */
-import type { AgentStatus, CoreEvent, HistoryMessage, RiskLevel, ToolCallInfo } from '@/core/protocol';
+import type { AgentStatus, CoreEvent, HistoryMessage, RiskLevel, ToolCallInfo, ToolImage } from '@/core/protocol';
 import { roleLabel } from './format';
 
 export type Block =
   | { kind: 'user'; text: string }
   | { kind: 'assistant'; text: string }
   | { kind: 'reasoning'; text: string }
-  | { kind: 'tool'; id: string; name: string; args: string; result: string | null; isError: boolean }
+  | {
+      kind: 'tool';
+      id: string;
+      name: string;
+      args: string;
+      result: string | null;
+      isError: boolean;
+      /** Screenshots the tool returned; the model saw them too (if it reads images). */
+      images: ToolImage[];
+    }
   | { kind: 'notice'; text: string }
   | { kind: 'error'; text: string }
   | { kind: 'agent'; status: AgentStatus | null; text: string };
@@ -103,7 +112,7 @@ export function applyEvent(chat: Chat, e: CoreEvent): Chat {
         ...c,
         blocks: [
           ...c.blocks,
-          { kind: 'tool', id: e.tool.id, name: e.tool.name, args: e.tool.arguments, result: null, isError: false },
+          { kind: 'tool', id: e.tool.id, name: e.tool.name, args: e.tool.arguments, result: null, isError: false, images: [] },
         ],
       };
     case 'tool_result': {
@@ -116,7 +125,7 @@ export function applyEvent(chat: Chat, e: CoreEvent): Chat {
       for (let i = blocks.length - 1; i >= 0; i--) {
         const b = blocks[i];
         if (b.kind === 'tool' && b.id === e.id) {
-          blocks[i] = { ...b, result: e.content, isError: e.isError };
+          blocks[i] = { ...b, result: e.content, isError: e.isError, images: e.images ?? [] };
           found = true;
           break;
         }
@@ -188,7 +197,9 @@ export function blocksFromHistory(messages: HistoryMessage[]): Block[] {
     if (m.role === 'tool') {
       const i = m.toolCallId ? toolAt.get(m.toolCallId) : undefined;
       const b = i === undefined ? undefined : blocks[i];
-      if (b && b.kind === 'tool') blocks[i as number] = { ...b, result: m.content, isError: !!m.isError };
+      if (b && b.kind === 'tool') {
+        blocks[i as number] = { ...b, result: m.content, isError: !!m.isError, images: m.images ?? [] };
+      }
       continue;
     }
     if (m.role === 'user') {
@@ -199,7 +210,7 @@ export function blocksFromHistory(messages: HistoryMessage[]): Block[] {
     for (const call of m.toolCalls ?? []) {
       if (call.name === 'spawn_agent') continue;
       toolAt.set(call.id, blocks.length);
-      blocks.push({ kind: 'tool', id: call.id, name: call.name, args: call.arguments, result: null, isError: false });
+      blocks.push({ kind: 'tool', id: call.id, name: call.name, args: call.arguments, result: null, isError: false, images: [] });
     }
   }
   return blocks;

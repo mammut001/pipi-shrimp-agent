@@ -1522,8 +1522,8 @@ impl TurnCtx {
                             Ok(()) => Ok(exec_call),
                         },
                     };
-                let (content, is_error) = match authorized {
-                    Err(msg) => (msg, true),
+                let (content, is_error, images) = match authorized {
+                    Err(msg) => (msg, true, vec![]),
                     Ok(exec_call) => {
                         if self.cancel.is_cancelled() {
                             return self.cancel_remaining(&calls[i..]).await;
@@ -1543,8 +1543,8 @@ impl TurnCtx {
                         self.flush_notices();
                         match out {
                             None => return self.cancel_remaining(&calls[i..]).await,
-                            Some(Ok(o)) => (o.content, o.is_error),
-                            Some(Err(e)) => (format!("tool execution failed: {e}"), true),
+                            Some(Ok(o)) => (o.content, o.is_error, o.images),
+                            Some(Err(e)) => (format!("tool execution failed: {e}"), true, vec![]),
                         }
                     }
                 };
@@ -1552,9 +1552,13 @@ impl TurnCtx {
                     id: call.id.clone(),
                     content: content.clone(),
                     is_error,
+                    images: images.clone(),
                 });
                 if let Err(e) = self
-                    .persist(ChatMessage::tool_result(&call.id, content, is_error))
+                    .persist(ChatMessage {
+                        images,
+                        ..ChatMessage::tool_result(&call.id, content, is_error)
+                    })
                     .await
                 {
                     return LoopEnd::Failed(e);

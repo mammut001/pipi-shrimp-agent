@@ -817,6 +817,7 @@ impl ClientCapabilityToolExecutor {
             Ok(r) => ToolOutput {
                 content: truncate_result(r.content),
                 is_error: r.is_error,
+                images: vec![],
             },
             Err(e) => ToolOutput::error(format!(
                 "Provider '{}' failed to run tool '{}': {e}",
@@ -865,6 +866,7 @@ impl ToolExecutor for ClientCapabilityToolExecutor {
                 Ok(r) => ToolOutput {
                     content: r.content,
                     is_error: r.is_error,
+                    images: vec![],
                 },
                 Err(e) => ToolOutput::error(format!(
                     "Client capability call '{}' failed: {e}",

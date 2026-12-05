@@ -28,7 +28,7 @@ describe('transcript', () => {
       { kind: 'user', text: 'hi' },
       { kind: 'reasoning', text: 'hm' },
       { kind: 'assistant', text: 'Hello' },
-      { kind: 'tool', id: 'c1', name: 'read_file', args: '{"path":"a"}', result: 'A', isError: false },
+      { kind: 'tool', id: 'c1', name: 'read_file', args: '{"path":"a"}', result: 'A', isError: false, images: [] },
       { kind: 'assistant', text: 'Done' },
     ]);
     expect(c.busy).toBe(false);
@@ -66,9 +66,24 @@ describe('transcript', () => {
     ]);
     expect(blocks).toEqual([
       { kind: 'user', text: 'hi' },
-      { kind: 'tool', id: 'c1', name: 'execute_command', args: '{"command":"ls"}', result: 'a.txt', isError: false },
+      { kind: 'tool', id: 'c1', name: 'execute_command', args: '{"command":"ls"}', result: 'a.txt', isError: false, images: [] },
       { kind: 'assistant', text: 'one file' },
     ]);
+  });
+
+  it('keeps the screenshots a tool returned, live and from history', () => {
+    const shot = { mimeType: 'image/png', data: 'iVBORw0KGgo=' };
+    let c = beginTurn(newChat('s1'), 'look');
+    c = applyEvent(c, ev(1, { type: 'tool_call', tool: { id: 'c1', name: 'browser__playwright__browser_take_screenshot', arguments: '{}' } }));
+    c = applyEvent(c, ev(2, { type: 'tool_result', id: 'c1', content: '[image attached]', isError: false, images: [shot] }));
+    expect(c.blocks[1]).toMatchObject({ kind: 'tool', result: '[image attached]', images: [shot] });
+
+    const blocks = blocksFromHistory([
+      { role: 'user', content: 'look' },
+      { role: 'assistant', content: '', toolCalls: [{ id: 'c1', name: 'shot', arguments: '{}' }] },
+      { role: 'tool', content: '[image attached]', toolCallId: 'c1', images: [shot] },
+    ]);
+    expect(blocks[1]).toMatchObject({ kind: 'tool', images: [shot] });
   });
 });
 

@@ -205,6 +205,8 @@ tools = [                               # what you claim about the server's tool
   that is not listed in `tools`, or not declared `read_only = true`, is not read-only; unlisted tools are high risk
   and any not-read-only tool is at least medium. Descriptions are cut to 1 KiB, schemas must be object schemas of at
   most 16 KiB (others are dropped), and results are capped at 64 KiB and shown to the model as untrusted data.
+  Image blocks (PNG, JPEG, GIF, WebP; at most two per result, ~2.6 MB and 8000 px a side) are passed to models
+  that read images and shown in the desktop app; other models get a note.
 - **Failures.** A crashed server is restarted on the next call, at most 3 times within 5 minutes; after that it is
   `failed` for the rest of the session: its tools answer with a clear error, and one notice is printed (stderr in
   `run`, the status line in the TUI). Per-call timeouts stop and restart the server. Cancelling a turn abandons the

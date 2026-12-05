@@ -150,6 +150,12 @@ export interface SessionResumeResult {
   lastSeq: number;
 }
 
+/** An image a tool returned (a browser screenshot): base64 `data` of `mimeType`. */
+export interface ToolImage {
+  mimeType: string;
+  data: string;
+}
+
 /** One stored message of `session.messages` (oldest first; system messages are not returned). */
 export interface HistoryMessage {
   role: 'user' | 'assistant' | 'tool';
@@ -157,6 +163,7 @@ export interface HistoryMessage {
   toolCalls?: ToolCallInfo[];
   toolCallId?: string;
   isError?: boolean;
+  images?: ToolImage[];
 }
 export interface SessionListResult {
   sessions: SessionSummary[];
@@ -304,7 +311,7 @@ export type CoreEventBody =
   | { type: 'text_delta'; content: string }
   | { type: 'reasoning_delta'; content: string }
   | { type: 'tool_call'; tool: ToolCallInfo }
-  | { type: 'tool_result'; id: string; content: string; isError: boolean }
+  | { type: 'tool_result'; id: string; content: string; isError: boolean; images?: ToolImage[] }
   | {
       type: 'tools_cancelled';
       tools: Array<{ id: string; name: string }>;
