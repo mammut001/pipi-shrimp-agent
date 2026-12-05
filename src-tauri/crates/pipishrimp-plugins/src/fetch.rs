@@ -16,8 +16,8 @@ use std::time::Duration;
 use crate::index::{IndexVersion, MAX_INDEX_BYTES};
 use crate::MAX_PACKAGE_BYTES;
 
-pub const DEFAULT_REGISTRY: &str =
-    "https://raw.githubusercontent.com/mammut001/pipishrimp-plugins/main/index.json";
+/// The registry in this repository (`packaging/plugin-registry`), served from `main`.
+pub const DEFAULT_REGISTRY: &str = "https://raw.githubusercontent.com/mammut001/pipi-shrimp-agent/main/packaging/plugin-registry/index.json";
 /// Overrides the registry location (https URL, file path or `file://` URL).
 pub const ENV_INDEX: &str = "PIPISHRIMP_PLUGIN_INDEX";
 /// `1`: use the cache only, never touch the network.
@@ -434,14 +434,6 @@ pub fn describe_registry_error(e: &FetchError, source: &RegistrySource) -> Strin
         "point pipishrimp at another registry with {ENV_INDEX}=<https url or file path> or `[plugins] registry = \"...\"` in config.toml"
     );
     match (e, source) {
-        (FetchError::NotFound(_) | FetchError::Network(_) | FetchError::Timeout, s)
-            if s.is_default() =>
-        {
-            format!(
-                "the plugin registry is not published yet ({}: {e}); {how}",
-                source.label()
-            )
-        }
         (FetchError::Offline(_), _) => format!("{e}; run `pipishrimp plugin refresh` when online"),
         (FetchError::Insecure(_), _) => e.to_string(),
         (FetchError::Local(m), _) => format!("cannot load the plugin registry: {m}; {how}"),
@@ -538,20 +530,15 @@ mod tests {
     }
 
     #[test]
-    fn default_registry_error_says_not_published() {
+    fn registry_errors_name_the_registry_and_the_way_out() {
         let d = RegistrySource::parse(DEFAULT_REGISTRY).unwrap();
-        let m = describe_registry_error(&FetchError::NotFound(DEFAULT_REGISTRY.into()), &d);
+        let m = describe_registry_error(&FetchError::Network("dns".into()), &d);
         assert!(
-            m.contains("not published yet") && m.contains(ENV_INDEX),
+            m.contains("pipi-shrimp-agent") && m.contains("dns") && m.contains(ENV_INDEX),
             "{m}"
         );
-        let m = describe_registry_error(&FetchError::Network("dns".into()), &d);
-        assert!(m.contains("not published yet"), "{m}");
         let other = RegistrySource::parse("https://other.example/i.json").unwrap();
         let m = describe_registry_error(&FetchError::NotFound("u".into()), &other);
-        assert!(
-            !m.contains("not published yet") && m.contains("other.example"),
-            "{m}"
-        );
+        assert!(m.contains("other.example") && m.contains(ENV_INDEX), "{m}");
     }
 }

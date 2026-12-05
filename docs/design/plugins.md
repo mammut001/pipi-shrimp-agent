@@ -165,7 +165,7 @@ Install "docs-skills" 1.2.0 from github.com/…/pipishrimp-plugins ?
 ## Installing and discovering
 
 Sources, in order of trust:
-1. **Registry index** (default): a JSON file in a GitHub repo (`pipishrimp-plugins`) mapping a plugin
+1. **Registry index** (default): a JSON file in a GitHub repo (as built: `packaging/plugin-registry` in this repo) mapping a plugin
    name to versions, tarball URLs, sha256 checksums, manifest summary and `suggest` triggers.
 2. **Git URL / tarball URL**: `pipishrimp plugin install https://github.com/user/repo` (warns that it
    is outside the registry).
@@ -357,8 +357,9 @@ is local (a remote index can never make the CLI read local files).
 
 **Registry location.** env `PIPISHRIMP_PLUGIN_INDEX` > `config.toml` `[plugins] registry` (additive; older files load,
 the table survives onboarding persist and logout like `[orchestrator]`) > the default constant
-`https://raw.githubusercontent.com/mammut001/pipishrimp-plugins/main/index.json` (not published yet: a 404 or network
-failure on the default says so and how to use another registry). Values: https URL, file path or `file://` URL.
+`https://raw.githubusercontent.com/mammut001/pipi-shrimp-agent/main/packaging/plugin-registry/index.json` (the registry
+in this repository, published by merging to `main`; a failure names the registry and how to use another one). Values:
+https URL, file path or `file://` URL.
 
 **Client and cache.** Fetching happens only inside `plugin search|install|update|refresh` and after an accepted offer;
 never at startup, never in the background. Cache: `<data dir>/plugins/.cache/index.json` (`{source, fetched_at, body}`),
@@ -432,8 +433,8 @@ text unchanged. `/plugins` lists installed plugins with state.
 **Not done yet.** Signatures were added afterwards (see "Signatures (as built)"; without a trusted key the index and packages are still
 checked by sha256 only, and the index itself is unauthenticated: whoever controls it controls what is offered); sandboxing of the declared permissions; MCP-server and
 tool-provider plugin kinds (phases 3-5); keyword and file-glob suggestions; `/plugins search` and in-chat update/remove;
-`plugin.*` protocol methods and the desktop UI; installs from a repository or tarball URL outside a registry; the real registry
-repository (`mammut001/pipishrimp-plugins` does not exist yet).
+`plugin.*` protocol methods and the desktop UI; installs from a repository or tarball URL outside a registry. (The registry itself now lives in this repository,
+`packaging/plugin-registry`, read from `main`.)
 
 Not built yet: registry/network install, `update`, suggestions, MCP and tool-provider plugins (phases 2-5).
 

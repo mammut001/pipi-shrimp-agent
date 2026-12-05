@@ -1,8 +1,8 @@
-# pipishrimp plugin registry (starter)
+# pipishrimp plugin registry
 
-This directory is the seed of the future `mammut001/pipishrimp-plugins` repository: a registry is
-nothing but a static `index.json` plus the package files it points at, so it can be hosted by
-GitHub (raw URLs), any static web server, or used straight from a directory on disk.
+This directory is the CLI's default plugin registry: a registry is nothing but a static `index.json`
+plus the package files it points at, so it can be hosted by GitHub (raw URLs), any static web
+server, or used straight from a directory on disk.
 
 ```
 index.json                       registry index (schema 1), rebuilt by tools/build-plugin-index.sh
@@ -10,10 +10,10 @@ packages/<name>-<version>.tar.gz packages built by `pipishrimp plugin pack` (det
 plugins/<name>/plugin.toml ...   plugin sources, one directory per plugin
 ```
 
-Nothing here is published anywhere: the default registry location baked into the CLI
-(`https://raw.githubusercontent.com/mammut001/pipishrimp-plugins/main/index.json`) does not exist
-yet. Until it does, `pipishrimp plugin search` says the registry is not published yet and how to
-point somewhere else.
+The CLI reads it from `main`
+(`https://raw.githubusercontent.com/mammut001/pipi-shrimp-agent/main/packaging/plugin-registry/index.json`),
+so merging a package and its index entry to `main` publishes it. Use a local copy to try changes
+before that.
 
 ## Try it locally
 
@@ -28,7 +28,7 @@ or set it permanently in `config.toml`:
 
 ```toml
 [plugins]
-registry = "/abs/path/to/pipishrimp-plugins/index.json"   # https URL, file path or file:// URL
+registry = "/abs/path/to/plugin-registry/index.json"   # https URL, file path or file:// URL
 ```
 
 ## Publish a plugin

@@ -65,7 +65,8 @@ The screenshot path was checked the same way: `browser_take_screenshot` through 
 fake OpenAI and Anthropic providers that report the image they received (a 1280x720 PNG), and in the
 desktop app, which showed it under the tool call.
 
-## Next
+## Install
 
-- Publish `packaging/plugin-registry` to the registry repo so `pipishrimp plugin install browser` works
-  without `PIPISHRIMP_PLUGIN_INDEX`.
+`pipishrimp plugin install browser` (or `chrome`) downloads the package from the default registry, this
+repository's `packaging/plugin-registry` on `main`, and checks its sha256. Installing from the branch's
+raw URL was tested the same way.

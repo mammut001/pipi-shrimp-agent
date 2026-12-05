@@ -45,9 +45,10 @@ A complete example package lives in
 
 ### Where the registry is
 
-In order: env `PIPISHRIMP_PLUGIN_INDEX`, then `config.toml`, then the built-in default
-(`https://raw.githubusercontent.com/mammut001/pipishrimp-plugins/main/index.json`, **not published yet**:
-until it is, registry commands print that the registry is not published yet and how to point somewhere else).
+In order: env `PIPISHRIMP_PLUGIN_INDEX`, then `config.toml`, then the built-in default: this repository's
+`packaging/plugin-registry` on `main`
+(`https://raw.githubusercontent.com/mammut001/pipi-shrimp-agent/main/packaging/plugin-registry/index.json`).
+A plugin is published by merging its package and index entry to `main`.
 
 ```toml
 # config.toml
