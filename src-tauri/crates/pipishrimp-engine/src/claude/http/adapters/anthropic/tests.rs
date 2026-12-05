@@ -74,4 +74,6 @@ fn streamed_usage_counts_cached_prompt_tokens() {
     // The real prompt size, not the 7-token estimate and not just the uncached 12.
     assert_eq!(ctx.usage.input_tokens, 9312);
     assert_eq!(ctx.usage.output_tokens, 40);
+    // ...and how much of it the cache served (billed at a fraction).
+    assert_eq!(ctx.usage.cache_read_tokens, 9000);
 }

@@ -509,6 +509,7 @@ mod tests {
                 input_tokens: 2_000_000,
                 output_tokens: 1_000_000,
                 model: None,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -755,6 +756,7 @@ mod tests {
             input_tokens: 2100,
             output_tokens: 300,
             model: None,
+            ..Default::default()
         };
         s.agents.finished(
             "a2",

@@ -79,6 +79,7 @@ impl StreamContext {
             usage: UsageInfo {
                 input_tokens: estimated_input,
                 output_tokens: 0,
+                ..Default::default()
             },
             model: String::new(),
             session_id,

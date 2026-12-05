@@ -132,6 +132,7 @@ fn event_turn_complete() {
                 input_tokens: 10,
                 output_tokens: 5,
                 model: Some("m".into()),
+                ..Default::default()
             }),
         }),
         json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"turn_complete",
@@ -769,6 +770,7 @@ fn event_agent_finished() {
                 input_tokens: 10,
                 output_tokens: 5,
                 model: Some("m".into()),
+                ..Default::default()
             }),
             cost_usd: Some(0.0012),
             elapsed_ms: 4200,

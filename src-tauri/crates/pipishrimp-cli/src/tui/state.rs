@@ -102,6 +102,9 @@ pub enum Action {
     Offer(super::offer::OfferEffect),
 }
 
+/// What a cache read costs relative to a normal input token (Anthropic: 10%).
+const CACHE_READ_PRICE_RATIO: f64 = 0.1;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct GoalState {
     pub text: String,
@@ -240,13 +243,16 @@ impl ChatState {
         self.blocks.push(Block::Notice(s.into()));
     }
 
-    /// Rough session cost from the token counts and the model's list price.
+    /// Rough session cost from the token counts and the model's list price. Tokens the provider
+    /// served from its prompt cache are billed at a tenth of the input price.
     pub fn estimated_cost(&self) -> Option<f64> {
         let (input, output) = self.price?;
-        let used = self.usage.input_tokens + self.usage.output_tokens;
-        (used > 0).then(|| {
-            self.usage.input_tokens as f64 / 1e6 * input
-                + self.usage.output_tokens as f64 / 1e6 * output
+        let u = &self.usage;
+        (u.input_tokens + u.output_tokens > 0).then(|| {
+            let cached = u.cache_read_tokens.min(u.input_tokens);
+            (u.input_tokens - cached) as f64 / 1e6 * input
+                + cached as f64 / 1e6 * input * CACHE_READ_PRICE_RATIO
+                + u.output_tokens as f64 / 1e6 * output
         })
     }
 
@@ -324,9 +330,21 @@ impl ChatState {
         if let Some(m) = u.model.as_ref().or(self.model.as_ref()) {
             out.push_str(&format!(" ({m})"));
         }
+        if u.cache_read_tokens > 0 && u.input_tokens > 0 {
+            out.push_str(&format!(
+                "\nprompt cache: {} of the input tokens ({}%) were read from the cache",
+                u.cache_read_tokens,
+                u.cache_read_tokens * 100 / u.input_tokens
+            ));
+        }
         match (self.estimated_cost(), self.price) {
             (Some(c), Some((pi, po))) => out.push_str(&format!(
-                "\nestimated cost: about ${c:.4} at ${pi}/M in, ${po}/M out (list price; prompt-cache discounts not applied)"
+                "\nestimated cost: about ${c:.4} at ${pi}/M in, ${po}/M out (list price{})",
+                if u.cache_read_tokens > 0 {
+                    ", cache reads at 10%"
+                } else {
+                    ""
+                }
             )),
             _ => out.push_str("\nestimated cost: unknown (no list price for this model)"),
         }
@@ -430,6 +448,7 @@ impl ChatState {
                 if let Some(u) = token_usage {
                     self.usage.input_tokens += u.input_tokens;
                     self.usage.output_tokens += u.output_tokens;
+                    self.usage.cache_read_tokens += u.cache_read_tokens;
                     if u.model.is_some() {
                         self.usage.model = u.model;
                     }
@@ -1075,6 +1094,7 @@ mod tests {
                 input_tokens: 10,
                 output_tokens: 5,
                 model: Some("m".into()),
+                ..Default::default()
             }),
         }));
         assert!(!s.busy);
@@ -1293,6 +1313,7 @@ mod tests {
                     input_tokens: 99,
                     output_tokens: 9,
                     model: None,
+                    ..Default::default()
                 }),
             },
         ));

@@ -320,7 +320,7 @@ pub async fn run_headless<O: Write, E: Write>(
     let mut state: Option<CompletionState> = None;
     let mut failed = false;
     let mut finished = false;
-    let mut usage: Option<(u64, u64)> = None;
+    let mut usage: Option<(u64, u64, u64)> = None;
     let mut pending: HashMap<String, (String, String)> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     let (mut spawned, mut running) = (0usize, 0usize);
@@ -505,8 +505,12 @@ pub async fn run_headless<O: Write, E: Write>(
                     finished = true;
                     if let Some(u) = token_usage {
                         // A goal run is several turns: report the total.
-                        let (i, o) = usage.unwrap_or((0, 0));
-                        usage = Some((i + u.input_tokens, o + u.output_tokens));
+                        let (i, o, c) = usage.unwrap_or((0, 0, 0));
+                        usage = Some((
+                            i + u.input_tokens,
+                            o + u.output_tokens,
+                            c + u.cache_read_tokens,
+                        ));
                     }
                     // Verification may still report after turn_complete; stop here only
                     // when no acceptance gate was requested or it already settled.
@@ -609,12 +613,15 @@ pub async fn run_headless<O: Write, E: Write>(
             "\u{2717}"
         }
     );
-    if let Some((i, o)) = usage {
+    if let Some((i, o, cached)) = usage {
         summary.push_str(&format!(
             " \u{b7} {} in / {} out tokens",
             with_commas(i),
             with_commas(o)
         ));
+        if cached > 0 && i > 0 {
+            summary.push_str(&format!(" ({}% cached)", cached * 100 / i));
+        }
     }
     if let Some(c) = cost.as_ref().and_then(cost_label) {
         summary.push_str(&format!(" \u{b7} {c}"));
@@ -818,6 +825,7 @@ mod tests {
                 input_tokens: i,
                 output_tokens: o,
                 model: None,
+                ..Default::default()
             }),
         }
     }

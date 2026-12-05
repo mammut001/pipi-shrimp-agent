@@ -141,6 +141,7 @@ impl ProviderAdapter for OpenAIAdapter {
                 .and_then(|usage| usage.get("completion_tokens"))
                 .and_then(|value| value.as_i64())
                 .unwrap_or(0) as i32,
+            ..Default::default()
         };
 
         let mut tool_calls = Vec::new();

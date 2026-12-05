@@ -592,6 +592,7 @@ mod tests {
             input_tokens: 1234,
             output_tokens: 340,
             model: None,
+            ..Default::default()
         };
         assert_eq!(fmt_usage(&u), "1.2k↑ 340↓");
     }
@@ -662,6 +663,7 @@ mod tests {
             input_tokens: 10,
             output_tokens: 2,
             model: None,
+            ..Default::default()
         };
         let n = a.finished(
             "a1",

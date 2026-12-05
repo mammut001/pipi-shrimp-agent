@@ -65,6 +65,7 @@ impl Plan {
             input_tokens: i,
             output_tokens: o,
             model: None,
+            ..Default::default()
         }));
         self
     }

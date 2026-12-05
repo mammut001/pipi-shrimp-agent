@@ -14,7 +14,7 @@ use crate::utils::{AppError, AppResult};
 use serde::{Deserialize, Serialize};
 use crate::events::SharedEventSink;
 
-use super::http::adapters::anthropic::prompt_tokens;
+use super::http::adapters::anthropic::{cache_read_tokens, prompt_tokens};
 use super::http::request_builder;
 use super::http::stream::split_think_content;
 use super::message::{Artifact, ChatResponse, Message, ToolCall, UsageInfo};
@@ -87,8 +87,7 @@ impl StreamContext {
             artifacts: Vec::new(),
             usage: UsageInfo {
                 input_tokens: estimated_input,
-                output_tokens: 0,
-            },
+                output_tokens: 0, ..Default::default() },
             model: String::new(),
             session_id,
             in_think_tag: false,
@@ -347,6 +346,7 @@ impl ProviderAdapter for AnthropicAdapter {
         let usage = UsageInfo {
             input_tokens: prompt_tokens(&body["usage"]),
             output_tokens: body["usage"]["output_tokens"].as_i64().unwrap_or(0) as i32,
+            cache_read_tokens: cache_read_tokens(&body["usage"]),
         };
 
         // Detect tool calls
@@ -433,6 +433,7 @@ impl ProviderAdapter for AnthropicAdapter {
             "message_start" => {
                 if let Some(usage) = json.pointer("/message/usage") {
                     ctx.usage.input_tokens = prompt_tokens(usage);
+                    ctx.usage.cache_read_tokens = cache_read_tokens(usage);
                 }
             }
             "message_delta" => {
@@ -440,6 +441,7 @@ impl ProviderAdapter for AnthropicAdapter {
                     let prompt = prompt_tokens(usage);
                     if prompt > 0 {
                         ctx.usage.input_tokens = prompt;
+                        ctx.usage.cache_read_tokens = cache_read_tokens(usage);
                     }
                     ctx.usage.output_tokens = usage["output_tokens"].as_i64().unwrap_or(0) as i32;
                     ctx.emit_usage();
@@ -590,8 +592,7 @@ impl ProviderAdapter for OpenAIAdapter {
                 .get("usage")
                 .and_then(|u| u.get("completion_tokens"))
                 .and_then(|v| v.as_i64())
-                .unwrap_or(0) as i32,
-        };
+                .unwrap_or(0) as i32, ..Default::default() };
 
         // Detect tool calls
         let mut tool_calls = Vec::new();

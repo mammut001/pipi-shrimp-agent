@@ -75,6 +75,7 @@ async fn usage_is_accumulated_in_turn_complete() {
             input_tokens: i,
             output_tokens: o,
             model: Some("m".into()),
+            ..Default::default()
         })
     };
     let steps = vec![

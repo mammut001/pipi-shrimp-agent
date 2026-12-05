@@ -590,6 +590,7 @@ mod tests {
             input_tokens: 1234,
             output_tokens: 340,
             model: None,
+            ..Default::default()
         };
         s.agents.finished(
             "a2",
@@ -684,6 +685,7 @@ mod tests {
             input_tokens: 123_456,
             output_tokens: 7_890,
             model: None,
+            ..Default::default()
         };
         s.agents.finished(
             "a2",
@@ -717,6 +719,7 @@ mod tests {
             input_tokens: 5000,
             output_tokens: 900,
             model: None,
+            ..Default::default()
         };
         s.agents.workers[0].usage = Some(u);
         s.agents.workers[0].cost_usd = Some(0.0123);

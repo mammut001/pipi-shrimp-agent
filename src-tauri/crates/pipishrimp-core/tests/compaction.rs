@@ -266,6 +266,7 @@ async fn provider_reported_usage_triggers_compaction() {
                 input_tokens: 5000,
                 output_tokens: 1,
                 model: None,
+                ..Default::default()
             }),
         ]),
         MockStep::text("SUMMARY-TEXT"),
@@ -296,6 +297,7 @@ async fn token_usage_events_are_unaffected_by_summarisation() {
                 input_tokens: 999,
                 output_tokens: 999,
                 model: None,
+                ..Default::default()
             }),
         ]),
         MockStep::Chunks(vec![
@@ -304,6 +306,7 @@ async fn token_usage_events_are_unaffected_by_summarisation() {
                 input_tokens: 7,
                 output_tokens: 3,
                 model: Some("m".into()),
+                ..Default::default()
             }),
         ]),
     ];
@@ -505,6 +508,7 @@ async fn the_kept_tail_is_sized_by_the_providers_count_not_the_estimate() {
                 input_tokens: 9000,
                 output_tokens: 1,
                 model: None,
+                ..Default::default()
             }),
         ]),
         MockStep::text("SUMMARY-TEXT"),

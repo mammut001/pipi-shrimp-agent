@@ -329,6 +329,7 @@ async fn run_worker(c: Arc<Ctx>, id: String, session: String, plan: Plan) {
                 input_tokens: plan.usage.0,
                 output_tokens: plan.usage.1,
                 model: Some(plan.model.into()),
+                ..Default::default()
             }),
             cost_usd: Some(plan.cost),
             elapsed_ms: t0.elapsed().as_millis() as u64,
@@ -399,6 +400,7 @@ async fn scenario(c: Arc<Ctx>, base: u64) {
         input_tokens: 3_100,
         output_tokens: 380,
         model: Some("claude-opus-5-5".into()),
+        ..Default::default()
     };
     emit(
         &c,
@@ -458,6 +460,7 @@ async fn scenario(c: Arc<Ctx>, base: u64) {
                 input_tokens: 5_200,
                 output_tokens: 610,
                 model: Some("claude-opus-5-5".into()),
+                ..Default::default()
             }),
         },
     )

@@ -72,10 +72,13 @@ pub struct Artifact {
 /**
  * Token usage information
  */
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UsageInfo {
     pub input_tokens: i32,
     pub output_tokens: i32,
+    /// Part of `input_tokens` the provider served from its prompt cache (billed at a fraction).
+    #[serde(default)]
+    pub cache_read_tokens: i32,
 }
 
 /**
@@ -281,6 +284,7 @@ mod tests {
             usage: UsageInfo {
                 input_tokens: 1,
                 output_tokens: 1,
+                ..Default::default()
             },
             tool_calls: vec![],
             finish_reason: None,

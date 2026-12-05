@@ -458,6 +458,7 @@ pub fn empty_response() -> ChatResponse {
         usage: UsageInfo {
             input_tokens: 0,
             output_tokens: 0,
+            ..Default::default()
         },
         tool_calls: Vec::new(),
         finish_reason: None,

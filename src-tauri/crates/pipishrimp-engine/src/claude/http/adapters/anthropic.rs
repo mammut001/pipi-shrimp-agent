@@ -95,6 +95,7 @@ impl ProviderAdapter for AnthropicAdapter {
         let usage = UsageInfo {
             input_tokens: prompt_tokens(&body["usage"]),
             output_tokens: body["usage"]["output_tokens"].as_i64().unwrap_or(0) as i32,
+            cache_read_tokens: cache_read_tokens(&body["usage"]),
         };
 
         let mut tool_calls = Vec::new();
@@ -149,6 +150,7 @@ impl ProviderAdapter for AnthropicAdapter {
             "message_start" => {
                 if let Some(usage) = json.pointer("/message/usage") {
                     ctx.usage.input_tokens = prompt_tokens(usage);
+                    ctx.usage.cache_read_tokens = cache_read_tokens(usage);
                 }
             }
             "content_block_delta" => {
@@ -203,6 +205,7 @@ impl ProviderAdapter for AnthropicAdapter {
                     let prompt = prompt_tokens(usage);
                     if prompt > 0 {
                         ctx.usage.input_tokens = prompt;
+                        ctx.usage.cache_read_tokens = cache_read_tokens(usage);
                     }
                     ctx.usage.output_tokens = usage["output_tokens"].as_i64().unwrap_or(0) as i32;
                     ctx.emit_usage();
@@ -264,6 +267,11 @@ impl ProviderAdapter for AnthropicAdapter {
 
 /// Everything the model read: with prompt caching `input_tokens` counts only the part after
 /// the last cache breakpoint, the cached part is reported separately.
+/// The part of the prompt served from the cache.
+pub(crate) fn cache_read_tokens(usage: &serde_json::Value) -> i32 {
+    usage["cache_read_input_tokens"].as_i64().unwrap_or(0) as i32
+}
+
 pub(crate) fn prompt_tokens(usage: &serde_json::Value) -> i32 {
     [
         "input_tokens",
