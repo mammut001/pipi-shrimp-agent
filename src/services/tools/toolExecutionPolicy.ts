@@ -152,6 +152,12 @@ export function canAutoApproveTool(
     return false;
   }
 
+  // Danger mode: the browser (Chrome connector) is part of the full tool surface the user
+  // switched on, so it does not ask on every action.
+  if (isBrowserMutationTool(toolName)) {
+    return true;
+  }
+
   if (isHighRiskToolName(toolName) || isSshTool(toolName)) {
     return false;
   }

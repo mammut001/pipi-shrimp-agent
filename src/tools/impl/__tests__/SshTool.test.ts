@@ -2,21 +2,9 @@ import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { useSettingsStore } from '@/store/settingsStore';
 
 const mockInvoke = jest.fn();
-const mockRunInTerminal = jest.fn();
-const mockGetCurrentRunDir = jest.fn();
-const mockReadTargetText = jest.fn();
 
 jest.mock('@tauri-apps/api/core', () => ({
   invoke: (...args: unknown[]) => mockInvoke(...args),
-}));
-
-jest.mock('@/services/autoresearch/terminalRunner', () => ({
-  runInTerminal: (...args: unknown[]) => mockRunInTerminal(...args),
-  getCurrentRunDir: () => mockGetCurrentRunDir(),
-}));
-
-jest.mock('@/services/autoresearch/runDir', () => ({
-  readTargetText: (...args: unknown[]) => mockReadTargetText(...args),
 }));
 
 import { runSshExec, runSshUpload } from '../SshTool';
@@ -25,11 +13,9 @@ describe('SshTool helpers', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     useSettingsStore.setState({ windowsShellProfile: 'auto' });
-    mockGetCurrentRunDir.mockReturnValue({ logsDir: '/tmp/autoresearch-logs' });
-    mockReadTargetText.mockResolvedValue('');
   });
 
-  it('uses the silent bash path by default even during an active AutoResearch run', async () => {
+  it('uses the silent bash path by default', async () => {
     useSettingsStore.setState({ windowsShellProfile: 'powershell' });
     mockInvoke.mockResolvedValue({
       stdout: 'ok\n',
@@ -47,7 +33,6 @@ describe('SshTool helpers', () => {
       exitCode: 0,
     });
 
-    expect(mockRunInTerminal).not.toHaveBeenCalled();
     expect(mockInvoke).toHaveBeenCalledWith('execute_bash', expect.objectContaining({
       args: expect.objectContaining({
         command: 'echo ok',
@@ -55,17 +40,6 @@ describe('SshTool helpers', () => {
         windowsShellProfile: 'powershell',
       }),
     }));
-  });
-
-  it('maps PTY allocation timeout to an explicit ssh_exec error when terminal=true', async () => {
-    mockRunInTerminal.mockRejectedValue(new Error('Timed out opening AutoResearch terminal session'));
-
-    await expect(runSshExec({
-      mode: 'local',
-      command: 'python3 run_experiment.py',
-      remoteWorkDir: '/tmp/work',
-      terminal: true,
-    })).rejects.toThrow('Failed to allocate PTY for ssh_exec terminal=true');
   });
 
   it('uploads inline content through a temporary local file and cleans it up', async () => {

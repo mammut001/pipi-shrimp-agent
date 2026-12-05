@@ -17,6 +17,19 @@ import type {
   WorkflowTranscriptManager,
 } from './transcript';
 import { runHeadlessAgentTurn } from '@/services/headless/agentRunner';
+import { shouldUseCliCore } from '@/services/core/cliCoreSeam';
+import {
+  buildWorkflowCompletionContract,
+  normalizeAcceptanceCommands,
+  shouldAttachWorkflowCompletionContract,
+} from '@/services/completion/contract';
+import { CompletionRejectedError, isCompletionRejectedError } from '@/services/completion/errors';
+import {
+  formatFileWriteHandoff,
+  recordFileWriteCall,
+  recordFileWriteResult,
+  type FileWriteCapture,
+} from './fileWriteHandoff';
 
 export type StreamChunkCallback = (agentId: string, chunk: string, fullContent: string) => void;
 
@@ -30,6 +43,31 @@ export interface AgentRunContext {
   noTools?: boolean;
   allowedTools?: string[];
   maxToolRounds?: number;
+  acceptanceCommands?: import('@/services/completion/contract').AcceptanceCommand[];
+  /** Persist completion ledger markdown to the run directory. */
+  persistCompletionLedger?: (markdown: string) => Promise<void> | void;
+  /** Switch the active model config before a stronger-model acceptance retry. */
+  resolveStrongerModelConfig?: (failedConfigId: string | undefined) => Promise<{
+    configId: string;
+    agentConfig: {
+      configId: string;
+      provider: string;
+      apiKey: string;
+      model: string;
+      baseUrl: string;
+      apiFormat: string;
+    };
+  } | null> | {
+    configId: string;
+    agentConfig: {
+      configId: string;
+      provider: string;
+      apiKey: string;
+      model: string;
+      baseUrl: string;
+      apiFormat: string;
+    };
+  } | null;
 }
 
 function assertNotAborted(signal?: AbortSignal): void {
@@ -200,8 +238,16 @@ async function invokeWithStreaming(
   const systemPrompt = buildSystemPrompt(agent, config.model, context.systemPromptOverride);
 
   let accumulatedContent = '';
+  const fileWrites: FileWriteCapture[] = [];
 
   try {
+    const noTools = context.noTools ?? (agent.role === 'goal-evaluator' ? true : undefined);
+    const allowedTools = context.allowedTools ?? (agent.role === 'goal-evaluator' ? [] : undefined);
+    const attachCompletion = shouldAttachWorkflowCompletionContract(agent, noTools);
+    const instanceCommands = normalizeAcceptanceCommands(context.acceptanceCommands);
+    const completion = attachCompletion
+      ? buildWorkflowCompletionContract(agent, { acceptanceCommands: instanceCommands })
+      : undefined;
     const result = await runHeadlessAgentTurn({
       sessionId,
       workDir: context.workDir,
@@ -210,8 +256,19 @@ async function invokeWithStreaming(
       permissionMode: 'bypass',
       signal: context.signal,
       timeoutMs: 300_000,
-      noTools: context.noTools ?? (agent.role === 'goal-evaluator' ? true : undefined),
-      allowedTools: context.allowedTools ?? (agent.role === 'goal-evaluator' ? [] : undefined),
+      noTools,
+      allowedTools,
+      completion,
+      completionWorkDir: context.workDir,
+      completionPermissionMode: 'bypass',
+      completionExecutionMode: 'bypass',
+      completionToolSource: 'headless_agent',
+      completionModelTrail: [
+        ...(config.configId ? [config.configId] : []),
+        ...(agent.retryPolicy?.fallbackConfigIds ?? []),
+      ],
+      completionRetryOnModelTrail: (agent.retryPolicy?.fallbackConfigIds ?? []).length > 0,
+      completionPersistLedger: context.persistCompletionLedger,
       maxToolRounds: context.maxToolRounds ?? (agent.execution?.maxRounds || 3),
       agentConfig: {
         configId: config.configId || 'workflow-config',
@@ -230,6 +287,7 @@ async function invokeWithStreaming(
         context.onStreamChunk?.(agent.id, chunk, accumulatedContent);
       },
       onToolCall: (call) => {
+        recordFileWriteCall(fileWrites, call);
         context.transcript.record(agent.id, {
           timestamp: Date.now(),
           type: 'tool_called',
@@ -239,6 +297,7 @@ async function invokeWithStreaming(
         });
       },
       onToolResult: (res) => {
+        recordFileWriteResult(fileWrites, res);
         context.transcript.record(agent.id, {
           timestamp: Date.now(),
           type: 'tool_result',
@@ -248,16 +307,37 @@ async function invokeWithStreaming(
       },
     });
 
-    const fullContent = result.finalText || accumulatedContent;
-    if (!fullContent.trim()) {
-      context.onStreamChunk?.(agent.id, '', fullContent);
+    const assistantText = result.finalText || accumulatedContent;
+    if (result.completion) {
+      context.transcript.record(agent.id, {
+        timestamp: Date.now(),
+        type: 'tool_result',
+        content: `Completion: ${result.completion.status} · repairs=${result.completion.repairs} · models=${(result.completion.modelTrail ?? []).join(' -> ') || config.configId || config.model} · tokens=${result.completion.tokenUsage?.input_tokens ?? 0}in/${result.completion.tokenUsage?.output_tokens ?? 0}out · cost_usd=${result.completion.estimatedCostUsd ?? 'unknown'}`,
+        toolName: 'completion_ledger',
+      });
     }
-    return fullContent;
+    if (assistantText.trim()) {
+      return assistantText;
+    }
+    const fileWriteHandoff = formatFileWriteHandoff(fileWrites);
+    if (fileWriteHandoff) {
+      context.onStreamChunk?.(agent.id, '', fileWriteHandoff);
+      return fileWriteHandoff;
+    }
+    context.onStreamChunk?.(agent.id, '', assistantText);
+    return assistantText;
   } catch (error) {
     if (
+      isCompletionRejectedError(error) ||
       (error instanceof DOMException && error.name === 'AbortError') ||
       (error instanceof Error && error.message.includes('timed out'))
     ) {
+      throw error;
+    }
+    // With the CLI core active every agent run already went through the core;
+    // a core/transport failure must surface, not silently re-run the agent via
+    // the legacy direct-invoke path.
+    if (shouldUseCliCore()) {
       throw error;
     }
 

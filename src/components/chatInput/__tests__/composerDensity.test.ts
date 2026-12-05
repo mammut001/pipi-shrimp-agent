@@ -19,4 +19,15 @@ describe('resolveComposerDensityStyles', () => {
     expect(styles.rootClassName).toContain('border-t');
     expect(styles.actionIconClassName).toBe('h-5 w-5');
   });
+
+  it.each(['default', 'compact'] as const)(
+    'keeps the textarea full-width and out of flex sizing (%s)',
+    (density) => {
+      const { textareaClassName, actionRowClassName } = resolveComposerDensityStyles(density);
+      expect(textareaClassName).toContain('w-full');
+      expect(textareaClassName).toContain('min-w-0');
+      expect(textareaClassName).not.toContain('flex-1');
+      expect(actionRowClassName).not.toMatch(/\bpr-/);
+    },
+  );
 });

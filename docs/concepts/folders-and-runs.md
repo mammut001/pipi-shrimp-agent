@@ -1,5 +1,8 @@
 # Folders and Runs
 
+> **Note:** the in-app AutoResearch described below was removed. Its replacement is the CLI loop `pipishrimp research`
+> (see [`../cli-research.md`](../cli-research.md)); the sections about it are kept as history.
+
 A single source of truth for every folder-shaped path the app talks about.
 Read this before changing the bootstrap UI, AutoResearch wiring, or any
 code that names a "workspace", "output dir", or "run".
@@ -199,6 +202,5 @@ Per-iteration outputs the loop creates: `metrics.json`, `diff.patch`,
 ## Cross-references
 
 - Two-folder model at the chat layer: `src/components/chatInput/SessionFolderChip.tsx` (file-level docstring).
-- AutoResearch flow: [`autoresearch-runtime.md`](./autoresearch-runtime.md).
 - Mode and tool gating: [`execution-modes.md`](./execution-modes.md).
 - Architecture governance (thresholds for "refactor plan required"): [`../architecture/complexity-governance.md`](../architecture/complexity-governance.md).

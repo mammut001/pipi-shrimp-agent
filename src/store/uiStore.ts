@@ -48,7 +48,7 @@ function safeLocalStorageSet(key: string, value: string): void {
   }
 }
 
-type CurrentView = 'chat' | 'workflow' | 'skill' | 'browser' | 'diagnostics' | 'autoresearch';
+type CurrentView = 'chat' | 'workflow' | 'browser' | 'diagnostics';
 
 const persistCurrentView = (view: PersistedCurrentView): void => {
   safeLocalStorageSet(CURRENT_VIEW_STORAGE_KEY, view);
@@ -95,7 +95,8 @@ export const useUIStore = create<UIState>((set) => ({
   selectedResumeTemplates: {},
 
   // Agentic UI State
-  rightPanelVisible: true,
+  // Quiet by default (CLI-like): the side panel opens on demand or when the browser starts.
+  rightPanelVisible: false,
   agentPanelTab: 'main' as const,
   agentInstructions: safeLocalStorageGet(AGENT_INSTRUCTIONS_STORAGE_KEY) || getDefaultAgentInstructions(),
   taskProgress: [],

@@ -1,0 +1,743 @@
+//! Drives the real `pipishrimp` binary against a wiremock model server:
+//! human-readable `run` output and silent engine startup.
+
+use std::process::Stdio;
+
+use tokio::process::Command;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn sse(lines: &[&str]) -> ResponseTemplate {
+    let body: String = lines.iter().map(|l| format!("{l}\n\n")).collect();
+    ResponseTemplate::new(200)
+        .insert_header("content-type", "text/event-stream")
+        .set_body_string(body)
+}
+
+fn tool_turn() -> ResponseTemplate {
+    sse(&[
+        r#"data: {"id":"1","model":"fake","choices":[{"index":0,"delta":{"role":"assistant","content":"Creating the file."}}]}"#,
+        r#"data: {"id":"1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"execute_command","arguments":"{\"command\":\"echo hi > out.txt\"}"}}]}}]}"#,
+        r#"data: {"id":"1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1200,"completion_tokens":5}}"#,
+        "data: [DONE]",
+    ])
+}
+
+fn final_turn() -> ResponseTemplate {
+    sse(&[
+        r#"data: {"id":"2","model":"fake","choices":[{"index":0,"delta":{"role":"assistant","content":"All done."}}]}"#,
+        r#"data: {"id":"2","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3}}"#,
+        "data: [DONE]",
+    ])
+}
+
+async fn run_bin(extra: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
+    let (c, o, e, _) = run_bin_ctx(extra, envs, None).await;
+    (c, o, e)
+}
+
+/// Like `run_bin`, optionally with an AGENTS.md in the work dir; also returns
+/// the request bodies the fake provider received.
+async fn run_bin_ctx(
+    extra: &[&str],
+    envs: &[(&str, &str)],
+    agents_md: Option<&str>,
+) -> (i32, String, String, Vec<String>) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(tool_turn())
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(final_turn())
+        .mount(&server)
+        .await;
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    if let Some(t) = agents_md {
+        std::fs::write(work.path().join("AGENTS.md"), t).unwrap();
+    }
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pipishrimp"));
+    cmd.arg("run")
+        .arg("make a file")
+        .args(extra)
+        .current_dir(work.path())
+        // No real ~/.config/pipishrimp/AGENTS.md leaks into the tests.
+        .env("HOME", data.path())
+        .env_remove("PIPISHRIMP_NO_CONTEXT_FILES")
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .env_remove("PIPISHRIMP_VERBOSE")
+        .env_remove("PIPISHRIMP_QUIET")
+        .stdin(Stdio::null());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let o = cmd.output().await.unwrap();
+    let bodies = server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect();
+    (
+        o.status.code().unwrap(),
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+        bodies,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn context_file_is_announced_and_injected() {
+    let (code, _, err, bodies) = run_bin_ctx(&[], &[], Some("Always say moo.")).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.lines()
+            .next()
+            .unwrap()
+            .starts_with("context: ./AGENTS.md (15 B)"),
+        "{err}"
+    );
+    assert!(!bodies.is_empty());
+    for b in &bodies {
+        assert!(
+            b.contains("<project-context path=") && b.contains("Always say moo."),
+            "{b}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn context_files_can_be_disabled_by_flag_and_env() {
+    for (extra, envs) in [
+        (vec!["--no-context-files"], vec![]),
+        (vec![], vec![("PIPISHRIMP_NO_CONTEXT_FILES", "1")]),
+    ] {
+        let (code, _, err, bodies) = run_bin_ctx(&extra, &envs, Some("Always say moo.")).await;
+        assert_eq!(code, 0, "{err}");
+        assert!(!err.contains("context:"), "{err}");
+        assert!(!bodies.is_empty());
+        assert!(bodies
+            .iter()
+            .all(|b| !b.contains("moo") && !b.contains("project-context")));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn human_output_is_clean_and_engine_is_quiet() {
+    let (code, out, err) = run_bin(&[], &[]).await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert_eq!(
+        out, "Creating the file.\nAll done.\n",
+        "stdout carries only assistant text"
+    );
+    assert!(
+        !err.contains("Database") && !err.contains("migration"),
+        "engine chatter leaked: {err}"
+    );
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(
+        lines[0], "  \u{2713} execute_command echo hi > out.txt",
+        "{err}"
+    );
+    assert!(
+        lines[1].starts_with("\u{2713} complete \u{b7} 1,220 in / 8 out tokens \u{b7} "),
+        "{err}"
+    );
+    assert_eq!(lines.len(), 2, "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quiet_prints_nothing_on_stderr() {
+    let (code, out, err) = run_bin(&["--quiet"], &[]).await;
+    assert_eq!(code, 0);
+    assert!(out.contains("All done."));
+    assert!(err.is_empty(), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verbose_env_restores_engine_messages() {
+    let (code, _, err) = run_bin(&[], &[("PIPISHRIMP_VERBOSE", "1")]).await;
+    assert_eq!(code, 0);
+    assert!(err.contains("Database"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn json_mode_keeps_stdout_pure_and_stderr_empty() {
+    let (code, out, err) = run_bin(&["--json"], &[]).await;
+    assert_eq!(code, 0);
+    assert!(err.is_empty(), "{err}");
+    for l in out.lines() {
+        let v: serde_json::Value = serde_json::from_str(l).unwrap();
+        assert!(v["type"].is_string() && v["seq"].is_number());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retired_model_error_gets_a_hint() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(404).set_body_string(
+            r#"{"error":{"message":"The model `fake-model` does not exist or was retired"}}"#,
+        ))
+        .mount(&server)
+        .await;
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args(["run", "hi"])
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains(
+            "hint: your configured model \"fake-model\" is unavailable. Run `pipishrimp models`"
+        ),
+        "{err}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn run_orchestrate_flag_is_accepted_end_to_end() {
+    let (code, out, err, _) = run_bin_ctx(
+        &["--orchestrate", "--worker-model", "cheap-fake"],
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("All done."), "{out}");
+    assert!(err.contains("complete"), "{err}");
+    // --worker-model needs --orchestrate
+    let (code, _, err) = run_bin(&["--worker-model", "x"], &[]).await;
+    assert_eq!(code, 2, "{err}");
+}
+
+#[tokio::test]
+async fn demo_command_is_hidden_and_config_set_orchestrator_roundtrips() {
+    let cfg = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        "provider = \"openai\"\nmodel = \"m\"\n",
+    )
+    .unwrap();
+    let bin = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pipishrimp"));
+        c.args(args)
+            .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+            .env("OPENAI_API_KEY", "sk-fake")
+            .stdin(Stdio::null());
+        c
+    };
+    let help = bin(&["--help"]).output().await.unwrap();
+    assert!(!String::from_utf8_lossy(&help.stdout).contains("__demo-orchestrator"));
+    let o = bin(&["config", "set", "worker-model", "explore", "cheap-1"])
+        .output()
+        .await
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = bin(&["config", "set", "orchestrator", "on"])
+        .output()
+        .await
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let show = bin(&["config", "show"]).output().await.unwrap();
+    let t = String::from_utf8_lossy(&show.stdout).into_owned();
+    assert!(
+        t.contains("orchestrator: on") && t.contains("explore=cheap-1"),
+        "{t}"
+    );
+    // the saved file keeps the provider and stays a plain TOML table
+    let file = std::fs::read_to_string(cfg.path().join("config.toml")).unwrap();
+    assert!(
+        file.contains("provider = \"openai\"") && file.contains("[orchestrator]"),
+        "{file}"
+    );
+    assert!(!file.to_lowercase().contains("sk-fake"));
+}
+
+/// Killing the CLI mid-command must not leave the command running: tool processes sit in their
+/// own process groups, so nothing but the CLI's signal handler can stop them.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn termination_signals_take_running_commands_down_with_the_cli() {
+    for (sig, expect) in [
+        (libc::SIGTERM, 143),
+        (libc::SIGINT, 130),
+        (libc::SIGHUP, 129),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(&[
+                r#"data: {"id":"1","model":"fake","choices":[{"index":0,"delta":{"role":"assistant","content":"Waiting."}}]}"#,
+                r#"data: {"id":"1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"execute_command","arguments":"{\"command\":\"echo $$ > pid.txt; exec sleep 600\"}"}}]}}]}"#,
+                r#"data: {"id":"1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+                "data: [DONE]",
+            ]))
+            .mount(&server)
+            .await;
+        let cfg = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        std::fs::write(
+            cfg.path().join("config.toml"),
+            format!(
+                "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+                server.uri()
+            ),
+        )
+        .unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+            .args(["run", "wait", "--no-plugins"])
+            .current_dir(work.path())
+            .env("HOME", data.path())
+            .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+            .env("PIPI_SHRIMP_DATA_DIR", data.path())
+            .env("OPENAI_API_KEY", "sk-fake")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid_file = work.path().join("pid.txt");
+        let mut tool_pid = None;
+        for _ in 0..200 {
+            if let Some(p) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|t| t.trim().parse::<i32>().ok())
+            {
+                tool_pid = Some(p);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let tool_pid = tool_pid.expect("the command never started");
+        unsafe { libc::kill(child.id().unwrap() as i32, sig) };
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+            .await
+            .expect("the CLI ignored the signal")
+            .unwrap();
+        assert_eq!(status.code(), Some(expect), "signal {sig}");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_ne!(
+            unsafe { libc::kill(tool_pid, 0) },
+            0,
+            "the command outlived the CLI (signal {sig})"
+        );
+    }
+}
+
+/// `run -` reads the task from stdin (the usual convention) instead of sending a literal "-".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn run_dash_reads_the_prompt_from_stdin() {
+    use tokio::io::AsyncWriteExt;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(final_turn())
+        .mount(&server)
+        .await;
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args(["run", "-", "--no-plugins", "-q"])
+        .current_dir(work.path())
+        .env("HOME", data.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(b"summarize the zebra report")
+        .await
+        .unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().await.unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let bodies: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect();
+    assert!(
+        bodies[0].contains("summarize the zebra report"),
+        "{}",
+        bodies[0]
+    );
+    assert!(!bodies[0].contains("\"content\":\"-\""), "{}", bodies[0]);
+}
+
+/// `--max-rounds` caps tool-using rounds, and a run that hits the cap fails with a hint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn max_rounds_stops_a_run_that_never_finishes() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(tool_turn())
+        .mount(&server)
+        .await;
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args([
+            "run",
+            "loop forever",
+            "--no-plugins",
+            "-q",
+            "--max-rounds",
+            "3",
+        ])
+        .current_dir(work.path())
+        .env("HOME", data.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("exceeded max tool rounds (3)"), "{err}");
+    assert!(err.contains("--max-rounds"), "{err}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+}
+
+/// Killing `research run` must not leave its agent running: the agent sits in its own process
+/// group (so a timeout can kill it whole), which a signal to the parent never reaches.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn research_run_takes_its_agent_down_with_it() {
+    let server = MockServer::start().await;
+    // The model never answers in time: the agent child stays alive, waiting.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(final_turn().set_delay(std::time::Duration::from_secs(60)))
+        .mount(&server)
+        .await;
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let sh = |c: &str| {
+        let ok = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(c)
+            .current_dir(repo.path())
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "{c}");
+    };
+    sh("git init -q -b main && git config user.email t@t && git config user.name t");
+    std::fs::write(repo.path().join("score.txt"), "10").unwrap();
+    std::fs::create_dir_all(repo.path().join(".pipishrimp/research")).unwrap();
+    std::fs::write(
+        repo.path().join(".pipishrimp/research/brief.json"),
+        r#"{"goal":"raise it","evalCmd":"echo METRIC: $(cat score.txt)","direction":"max","patience":2,"maxExperiments":3}"#,
+    )
+    .unwrap();
+    sh("git add -A && git commit -q -m init");
+
+    let mut parent = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args(["research", "run", "."])
+        .current_dir(repo.path())
+        .env("HOME", data.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let parent_pid = parent.id().unwrap();
+    // wait for the agent child to exist
+    let mut agent_pid = None;
+    for _ in 0..200 {
+        let out = std::process::Command::new("pgrep")
+            // only the agent (`run ... --quiet`), not the short-lived git children
+            .args(["-P", &parent_pid.to_string(), "-f", "--", "--quiet"])
+            .output()
+            .unwrap();
+        if let Some(p) = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .next()
+            .and_then(|p| p.parse::<i32>().ok())
+        {
+            agent_pid = Some(p);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let agent_pid = agent_pid.expect("the agent never started");
+    unsafe { libc::kill(parent_pid as i32, libc::SIGTERM) };
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), parent.wait())
+        .await
+        .expect("research run ignored SIGTERM")
+        .unwrap();
+    assert_eq!(status.code(), Some(143));
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_ne!(
+        unsafe { libc::kill(agent_pid, 0) },
+        0,
+        "the agent outlived research run"
+    );
+}
+
+/// A signal during acceptance verification must not leave the acceptance command (typically a
+/// long test suite) running: it sits in its own process group, out of the signal's reach.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn termination_during_acceptance_takes_the_acceptance_command_down() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(final_turn())
+        .mount(&server)
+        .await;
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args([
+            "run",
+            "go",
+            "--no-plugins",
+            "-q",
+            "--accept",
+            "echo $$ > accept.pid; exec sleep 600",
+        ])
+        .current_dir(work.path())
+        .env("HOME", data.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid_file = work.path().join("accept.pid");
+    let mut accept_pid = None;
+    for _ in 0..200 {
+        if let Some(p) = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|t| t.trim().parse::<i32>().ok())
+        {
+            accept_pid = Some(p);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let accept_pid = accept_pid.expect("the acceptance command never started");
+    unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) };
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+        .await
+        .expect("the CLI ignored the signal")
+        .unwrap();
+    assert_eq!(status.code(), Some(143));
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_ne!(
+        unsafe { libc::kill(accept_pid, 0) },
+        0,
+        "the acceptance command outlived the CLI"
+    );
+}
+
+fn reply_turn(text: &str) -> ResponseTemplate {
+    let chunk = format!(
+        r#"data: {{"id":"g","model":"fake","choices":[{{"index":0,"delta":{{"role":"assistant","content":{}}}}}]}}"#,
+        serde_json::to_string(text).unwrap()
+    );
+    sse(&[
+        &chunk,
+        r#"data: {"id":"g","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":10}}"#,
+        "data: [DONE]",
+    ])
+}
+
+async fn run_goal(server: &MockServer, goal: &str) -> (i32, String, String) {
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args(["run", "do the thing", "--no-plugins", "--goal", goal])
+        .current_dir(work.path())
+        .env("HOME", data.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// `--goal`: an unmet verdict is followed by another turn, a met one ends the run (exit 0) and the
+/// reported tokens are the total of all turns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn goal_keeps_going_until_the_agent_reports_it_met() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(reply_turn("half way\nGOAL NOT MET: tests still red"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(reply_turn("fixed\nGOAL MET"))
+        .mount(&server)
+        .await;
+    let (code, _out, err) = run_goal(&server, "tests pass").await;
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("goal not met yet; continuing (turn 2/"),
+        "{err}"
+    );
+    assert!(err.contains("goal met"), "{err}");
+    assert!(err.contains("200 in / 20 out tokens"), "{err}");
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 2);
+    // The second turn carries the goal and what the agent said remained.
+    let second = String::from_utf8_lossy(&reqs[1].body);
+    assert!(
+        second.contains("tests pass") && second.contains("tests still red"),
+        "{second}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn goal_blocked_stops_and_fails_with_the_reason() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(reply_turn("GOAL BLOCKED: I need the deploy key"))
+        .mount(&server)
+        .await;
+    let (code, _out, err) = run_goal(&server, "deployed").await;
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("goal blocked: I need the deploy key"), "{err}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn goal_that_never_gets_met_stops_after_the_turn_budget() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(reply_turn("no idea, carry on"))
+        .mount(&server)
+        .await;
+    let (code, _out, err) = run_goal(&server, "impossible").await;
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("goal not met after 20 turns"), "{err}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 20);
+}
+
+#[tokio::test]
+async fn interactive_mode_without_a_terminal_exits_usage() {
+    let home = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .env("HOME", home.path())
+        .env("PIPISHRIMP_CONFIG_DIR", home.path())
+        .env("PIPI_SHRIMP_DATA_DIR", home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(
+            "interactive mode needs a terminal; use pipishrimp run with a task for scripts"
+        ),
+        "{err}"
+    );
+}

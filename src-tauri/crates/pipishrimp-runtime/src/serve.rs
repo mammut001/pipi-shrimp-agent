@@ -1,0 +1,238 @@
+//! NDJSON protocol server wired to the real engine-backed runtime.
+//!
+//! `config.set {key:"provider", value:{id,style,baseUrl,model,apiKey}}` is
+//! intercepted here (the key never reaches the core or any log) and stored in
+//! the [`SharedProvider`] the LLM client reads. Every other line is forwarded
+//! untouched to `pipishrimp_core::serve` over an in-memory pipe, and its
+//! output is merged with our own replies onto the real writer.
+
+use crate::provider::{new_shared, ProviderConfig, SharedProvider};
+use crate::{EngineLlmClient, EngineToolExecutor, SqliteSessionStore};
+use pipishrimp_core::{
+    serve_with_runtime, ClientCapabilityToolExecutor, InteractiveGate, RuntimeConfig, RuntimeDeps,
+    SessionRuntime,
+};
+use pipishrimp_protocol::{error_code, method};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tokio::io::{duplex, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::Mutex;
+
+/// Build the production dependencies. The provider cell starts empty.
+pub fn engine_deps(
+    provider: SharedProvider,
+) -> anyhow::Result<(RuntimeDeps, Arc<InteractiveGate>)> {
+    let gate = Arc::new(InteractiveGate::new());
+    let deps = RuntimeDeps {
+        llm: Arc::new(EngineLlmClient::new(provider)),
+        tools: Arc::new(ClientCapabilityToolExecutor::new(Arc::new(
+            crate::PluginProviderHost::new(Arc::new(crate::PluginMcpToolExecutor::new(Arc::new(
+                EngineToolExecutor::new(),
+            )))),
+        ))),
+        store: Arc::new(SqliteSessionStore::open()?),
+        permissions: gate.clone(),
+    };
+    Ok((deps, gate))
+}
+
+/// If `line` is a `config.set` for the provider, handle it and return the
+/// JSON-RPC reply to send. `None` means "not ours, forward to the core".
+pub fn intercept_config_set(line: &str, provider: &SharedProvider) -> Option<Value> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    if v.get("method")?.as_str()? != method::CONFIG_SET {
+        return None;
+    }
+    let params = v.get("params")?;
+    if params.get("key")?.as_str()? != "provider" {
+        return None;
+    }
+    let id = v.get("id")?.clone();
+    let reply = match serde_json::from_value::<ProviderConfig>(
+        params.get("value").cloned().unwrap_or(Value::Null),
+    ) {
+        Ok(cfg) => {
+            *provider.write().unwrap() = Some(cfg);
+            json!({"jsonrpc": "2.0", "id": id, "result": {}})
+        }
+        Err(e) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": error_code::INVALID_PARAMS, "message": format!("invalid provider config: {e}")}
+        }),
+    };
+    Some(reply)
+}
+
+/// Serve one client connection with the real engine-backed core.
+pub async fn serve_engine<R, W>(reader: R, writer: W) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let provider = new_shared();
+    let (deps, _gate) =
+        engine_deps(provider.clone()).map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+    serve_with_deps(reader, writer, deps, provider).await
+}
+
+/// Same as [`serve_engine`] with caller-supplied deps (tests).
+pub async fn serve_with_deps<R, W>(
+    reader: R,
+    writer: W,
+    deps: RuntimeDeps,
+    provider: SharedProvider,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    // core <-> proxy pipe
+    let (proxy_end, core_end) = duplex(1 << 16);
+    let (core_r, core_w) = tokio::io::split(core_end);
+    // Orchestrator cost accounting prices tokens from the engine pricing table.
+    let runtime = SessionRuntime::new(deps, RuntimeConfig::default())
+        .with_pricing(std::sync::Arc::new(crate::EnginePricing::load()));
+    let core = tokio::spawn(serve_with_runtime(core_r, core_w, runtime));
+    let (from_core, mut to_core) = tokio::io::split(proxy_end);
+
+    let out = Arc::new(Mutex::new(writer));
+
+    let out_task = {
+        let out = out.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(from_core).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let mut w = out.lock().await;
+                if w.write_all(line.as_bytes()).await.is_err()
+                    || w.write_all(b"\n").await.is_err()
+                    || w.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+        })
+    };
+
+    let mut lines = BufReader::new(reader).lines();
+    while let Some(line) = lines.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(reply) = intercept_config_set(&line, &provider) {
+            let mut w = out.lock().await;
+            w.write_all(reply.to_string().as_bytes()).await?;
+            w.write_all(b"\n").await?;
+            w.flush().await?;
+            continue;
+        }
+        if to_core.write_all(line.as_bytes()).await.is_err()
+            || to_core.write_all(b"\n").await.is_err()
+        {
+            break;
+        }
+    }
+    // EOF: let the core wind down (it cancels running turns) and drain output.
+    let _ = to_core.shutdown().await;
+    drop(to_core);
+    let _ = core.await;
+    let _ = out_task.await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intercepts_only_provider_config_set() {
+        let p = new_shared();
+        let good = r#"{"jsonrpc":"2.0","id":3,"method":"config.set","params":{"key":"provider","value":{"id":"openai","style":"openai","baseUrl":"http://x/v1","model":"m","apiKey":"secret"}}}"#;
+        let reply = intercept_config_set(good, &p).unwrap();
+        assert_eq!(reply["id"], 3);
+        assert!(reply.get("error").is_none());
+        let cfg = p.read().unwrap().clone().unwrap();
+        assert_eq!(cfg.model, "m");
+        assert!(!format!("{cfg:?}").contains("secret"));
+
+        let other = r#"{"jsonrpc":"2.0","id":4,"method":"config.set","params":{"key":"theme","value":"dark"}}"#;
+        assert!(intercept_config_set(other, &p).is_none());
+        assert!(intercept_config_set(
+            r#"{"jsonrpc":"2.0","id":5,"method":"turn.send","params":{}}"#,
+            &p
+        )
+        .is_none());
+        assert!(intercept_config_set("not json", &p).is_none());
+
+        let bad = r#"{"jsonrpc":"2.0","id":6,"method":"config.set","params":{"key":"provider","value":{"id":"x"}}}"#;
+        let r = intercept_config_set(bad, &p).unwrap();
+        assert_eq!(r["error"]["code"], error_code::INVALID_PARAMS);
+    }
+
+    /// The proxy must carry `capability.invoke` up to the client and the
+    /// client's response back down to the core.
+    #[tokio::test]
+    async fn proxy_relays_capability_invoke_and_response() {
+        use pipishrimp_core::mock::{MemoryStore, MockLlm, MockStep, MockTools};
+        use pipishrimp_core::PolicyGate;
+        let deps = RuntimeDeps {
+            llm: Arc::new(MockLlm::new(vec![
+                MockStep::tool("c1", "browser_get_page", "{}"),
+                MockStep::text("done"),
+            ])),
+            tools: Arc::new(ClientCapabilityToolExecutor::new(
+                Arc::new(MockTools::new()),
+            )),
+            store: Arc::new(MemoryStore::new()),
+            permissions: Arc::new(PolicyGate),
+        };
+        let (client_io, server_io) = duplex(1 << 16);
+        let (sr, sw) = tokio::io::split(server_io);
+        tokio::spawn(serve_with_deps(sr, sw, deps, new_shared()));
+        let (cr, mut cw) = tokio::io::split(client_io);
+        let mut lines = BufReader::new(cr).lines();
+        async fn send(w: &mut (impl AsyncWriteExt + Unpin), v: Value) {
+            w.write_all(format!("{v}\n").as_bytes()).await.unwrap();
+        }
+        async fn next(
+            l: &mut tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        ) -> Value {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), l.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+        send(&mut cw, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"client":"desktop","capabilities":["browser"]}})).await;
+        let init = next(&mut lines).await;
+        assert!(init["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "browser_get_page"));
+        send(
+            &mut cw,
+            json!({"jsonrpc":"2.0","id":2,"method":"session.create","params":{}}),
+        )
+        .await;
+        let sid = next(&mut lines).await["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        send(&mut cw, json!({"jsonrpc":"2.0","id":3,"method":"turn.send","params":{"sessionId":sid,"text":"go","permissionMode":"allow-all"}})).await;
+        let mut result_content = None;
+        loop {
+            let m = next(&mut lines).await;
+            if m["method"] == "capability.invoke" {
+                assert_eq!(m["params"]["tool"], "browser_get_page");
+                send(&mut cw, json!({"jsonrpc":"2.0","id":m["id"],"result":{"content":"PAGE","isError":false}})).await;
+            } else if m["method"] == "event" && m["params"]["type"] == "tool_result" {
+                result_content = Some(m["params"]["content"].clone());
+            } else if m["method"] == "event" && m["params"]["type"] == "turn_complete" {
+                break;
+            }
+        }
+        assert_eq!(result_content, Some(json!("PAGE")));
+    }
+}

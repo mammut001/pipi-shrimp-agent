@@ -74,14 +74,9 @@ TESTING.md
 /.tauri-dev.log
 /build-stderr.log
 /build-stdout.log
-/F*autoresearch-loop-*
-/F*autoresearch-rundir-*
-/F*autoresearch-metrics-*
-/F*autoresearch-project-adapter-*
 /F*session.md
 
 # Project-local test temp dirs (created by jest integration tests)
-/src/services/autoresearch/__tests__/.tmp/
 /src/skills/resume/__tests__/.tmp/
 # /scripts used to be entirely ignored, which made `scripts/complexity-report.mjs`
 # invisible to `git ls-files` even though `npm run report:complexity` points at it.
@@ -100,3 +95,9 @@ docs/architecture/refactor-plan.md
 
 # Soak failure bundles (generated)
 /artifacts/soak/pipi-soak-failure-*
+
+# Local AI tooling cache
+.commandcode/
+
+# CLI sidecar binaries (built by tools/build-cli-sidecar.sh)
+src-tauri/binaries/

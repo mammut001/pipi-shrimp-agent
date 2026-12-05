@@ -16,7 +16,6 @@ describe('SessionFolderBar', () => {
   const onClearProject = jest.fn();
   const onBindOutput = jest.fn();
   const onClearOutput = jest.fn();
-  const onToggleTerminal = jest.fn();
 
   beforeEach(() => {
     jest.clearAllMocks();
@@ -45,55 +44,13 @@ describe('SessionFolderBar', () => {
         onClearProject={onClearProject}
         onBindOutput={onBindOutput}
         onClearOutput={onClearOutput}
-        showTerminal={false}
       />,
     );
 
     expect(screen.getByTestId('session-folder-bar')).toBeTruthy();
     expect(screen.getByTestId('project-folder-empty')).toBeTruthy();
-    expect(screen.getByTestId('pipi-output-folder-empty')).toBeTruthy();
-    expect(screen.queryByTestId('terminal-toggle-button')).toBeNull();
-  });
-
-  it('renders terminal button when showTerminal is true and calls onToggleTerminal on click', () => {
-    const { rerender } = render(
-      <SessionFolderBar
-        currentSession={{ id: 'session-1' }}
-        projectDir={null}
-        pipiOutputDir={null}
-        onBindProject={onBindProject}
-        onClearProject={onClearProject}
-        onBindOutput={onBindOutput}
-        onClearOutput={onClearOutput}
-        terminalPanelVisible={false}
-        onToggleTerminal={onToggleTerminal}
-        showTerminal={true}
-      />,
-    );
-
-    const termBtn = screen.getByTestId('terminal-toggle-button');
-    expect(termBtn).toBeTruthy();
-    expect(termBtn.getAttribute('title')).toBe('chat.showTerminal');
-
-    fireEvent.click(termBtn);
-    expect(onToggleTerminal).toHaveBeenCalledTimes(1);
-
-    rerender(
-      <SessionFolderBar
-        currentSession={{ id: 'session-1' }}
-        projectDir={null}
-        pipiOutputDir={null}
-        onBindProject={onBindProject}
-        onClearProject={onClearProject}
-        onBindOutput={onBindOutput}
-        onClearOutput={onClearOutput}
-        terminalPanelVisible={true}
-        onToggleTerminal={onToggleTerminal}
-        showTerminal={true}
-      />,
-    );
-
-    expect(screen.getByTestId('terminal-toggle-button').getAttribute('title')).toBe('chat.hideTerminal');
+    // The output folder defaults to a managed location and stays hidden until the user sets one.
+    expect(screen.queryByTestId('pipi-output-folder-empty')).toBeNull();
   });
 
   it('fires bind callbacks for empty chips', () => {
@@ -106,15 +63,11 @@ describe('SessionFolderBar', () => {
         onClearProject={onClearProject}
         onBindOutput={onBindOutput}
         onClearOutput={onClearOutput}
-        showTerminal={false}
       />,
     );
 
     fireEvent.click(screen.getByTestId('project-folder-empty'));
     expect(onBindProject).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(screen.getByTestId('pipi-output-folder-empty'));
-    expect(onBindOutput).toHaveBeenCalledTimes(1);
   });
 
   it('renders bound chips and fires bind / clear callbacks', () => {
@@ -127,7 +80,6 @@ describe('SessionFolderBar', () => {
         onClearProject={onClearProject}
         onBindOutput={onBindOutput}
         onClearOutput={onClearOutput}
-        showTerminal={false}
       />,
     );
 

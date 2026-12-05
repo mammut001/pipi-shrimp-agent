@@ -2,6 +2,7 @@ import { describe, expect, it } from '@jest/globals';
 
 import {
   EXECUTION_MODES,
+  FAIL_CLOSED_EXECUTION_MODE_ID,
   getAllowedToolsForMode,
   getDefaultExecutionMode,
   getExecutionMode,
@@ -11,6 +12,7 @@ import {
   isToolAllowedForMode,
   modeRequiresWarning,
   normalizeExecutionModeId,
+  resolveComposerExecutionModeId,
   resolvePermissionMode,
   resolveSessionExecutionModeId,
   executionModeFromPermissionMode,
@@ -21,11 +23,11 @@ describe('executionMode three-mode registry', () => {
     expect(EXECUTION_MODES.map((mode) => mode.id)).toEqual(['ask', 'plan', 'danger']);
   });
 
-  it('keeps Ask as default and Danger as the only warning/dangerous mode', () => {
-    expect(getDefaultExecutionMode().id).toBe('ask');
-    expect(isDefaultMode('ask')).toBe(true);
+  it('keeps Danger as the default for new sessions and the only warning/dangerous mode', () => {
+    expect(getDefaultExecutionMode().id).toBe('danger');
+    expect(isDefaultMode('ask')).toBe(false);
     expect(isDefaultMode('plan')).toBe(false);
-    expect(isDefaultMode('danger')).toBe(false);
+    expect(isDefaultMode('danger')).toBe(true);
     expect(modeRequiresWarning('danger')).toBe(true);
     expect(modeRequiresWarning('ask')).toBe(false);
     expect(modeRequiresWarning('plan')).toBe(false);
@@ -113,6 +115,37 @@ describe('executionMode persistence compatibility', () => {
   it('lets explicit executionMode win and fails corrupt ids closed', () => {
     expect(resolveSessionExecutionModeId({ executionMode: 'ask', permissionMode: 'bypass' })).toBe('ask');
     expect(resolveSessionExecutionModeId({ executionMode: 'garbage', permissionMode: 'bypass' })).toBe('ask');
+  });
+
+  it('fails closed to Ask (not the Danger default) for missing or corrupt persisted modes', () => {
+    expect(FAIL_CLOSED_EXECUTION_MODE_ID).toBe('ask');
+    expect(getDefaultExecutionMode().id).not.toBe(FAIL_CLOSED_EXECUTION_MODE_ID);
+    // Existing sessions with no saved mode keep resolving to Ask.
+    expect(resolveSessionExecutionModeId({})).toBe('ask');
+    expect(resolveSessionExecutionModeId({ permissionMode: undefined })).toBe('ask');
+    expect(resolveSessionExecutionModeId({ executionMode: undefined })).toBe('ask');
+    expect(resolveSessionExecutionModeId({ executionMode: 'not-a-mode' })).toBe('ask');
+    expect(hydrateSessionModes({})).toMatchObject({ executionMode: 'ask', permissionMode: 'plan-only' });
+    // Saved modes are untouched by the default flip.
+    expect(resolveSessionExecutionModeId({ executionMode: 'ask' })).toBe('ask');
+    expect(resolveSessionExecutionModeId({ executionMode: 'plan' })).toBe('plan');
+    expect(resolveSessionExecutionModeId({ executionMode: 'danger' })).toBe('danger');
+    // A caller that looked a session up and found nothing must NOT gain tools: fail closed.
+    expect(resolveSessionExecutionModeId(undefined)).toBe('ask');
+    expect(resolveSessionExecutionModeId(null)).toBe('ask');
+  });
+
+  it('only the composer resolver shows the new-chat default (or the mode picked for the next chat)', () => {
+    expect(resolveComposerExecutionModeId(undefined)).toBe('danger');
+    expect(resolveComposerExecutionModeId(null)).toBe('danger');
+    expect(resolveComposerExecutionModeId(null, 'ask')).toBe('ask');
+    expect(resolveComposerExecutionModeId(undefined, 'plan')).toBe('plan');
+    expect(resolveComposerExecutionModeId(null, 'bypass')).toBe('danger'); // legacy alias normalises
+    // an unknown pending value is ignored, never trusted
+    expect(resolveComposerExecutionModeId(null, 'nonsense' as never)).toBe('danger');
+    // with a session, the session wins over any pending pick
+    expect(resolveComposerExecutionModeId({ executionMode: 'plan' }, 'ask')).toBe('plan');
+    expect(resolveComposerExecutionModeId({}, 'danger')).toBe('ask'); // legacy row without a mode
   });
 
   it('hydrates executionMode and permissionMode in lockstep', () => {

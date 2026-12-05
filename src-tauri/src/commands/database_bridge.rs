@@ -1,12 +1,12 @@
 use crate::database::{
-    clear_swarm_snapshots, delete_message, delete_project, delete_session,
+    delete_message, delete_project, delete_session, visible_sessions,
     export_database_backup_file, find_telegram_task_by_source, get_all_projects, get_all_sessions,
     get_daily_token_stats, get_data_directory, get_database_diagnostics, get_messages_for_session,
     get_model_token_stats, get_monthly_token_stats, get_telegram_binding,
     get_telegram_runtime_state, get_telegram_task, get_total_token_stats, list_database_backups,
     list_telegram_bindings, list_telegram_tasks_by_statuses, list_telegram_tasks_for_chat,
-    load_swarm_snapshot, restore_database_from_backup, save_message, save_messages, save_project, save_session,
-    save_swarm_snapshot, save_telegram_binding, save_telegram_task, save_token_usage,
+    restore_database_from_backup, save_message, save_messages, save_project, save_session,
+    save_telegram_binding, save_telegram_task, save_token_usage,
     set_telegram_runtime_state, update_project, DailyTokenStats, DbBackupEntry, DbDiagnostics,
     DbMessage, DbProject, DbSession, DbTelegramBinding, DbTelegramTask, DbTokenUsage,
     ModelTokenStats,
@@ -84,7 +84,8 @@ pub fn db_save_session(session: DbSession) -> Result<(), String> {
 
 #[tauri::command]
 pub fn db_get_all_sessions() -> Result<Vec<DbSession>, String> {
-    get_all_sessions().map_err(|e| e.to_string())
+    // Research experiment sessions stay in the database but are not listed in the sidebar.
+    get_all_sessions().map(visible_sessions).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -267,31 +268,6 @@ pub fn db_get_model_token_stats(
 #[tauri::command]
 pub fn db_get_total_token_stats(api_config_id: Option<String>) -> Result<(i64, i64, i64), String> {
     get_total_token_stats(api_config_id.as_deref()).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn swarm_save_snapshot(snapshot: serde_json::Value) -> Result<(), String> {
-    let snapshot_json = serde_json::to_string(&snapshot).map_err(|e| e.to_string())?;
-    let saved_at = chrono::Utc::now().timestamp();
-    save_swarm_snapshot(&snapshot_json, saved_at).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn swarm_load_snapshot() -> Result<Option<serde_json::Value>, String> {
-    let result = load_swarm_snapshot().map_err(|e| e.to_string())?;
-    match result {
-        Some(json_str) => {
-            let value: serde_json::Value =
-                serde_json::from_str(&json_str).map_err(|e| e.to_string())?;
-            Ok(Some(value))
-        }
-        None => Ok(None),
-    }
-}
-
-#[tauri::command]
-pub fn swarm_clear_snapshot() -> Result<(), String> {
-    clear_swarm_snapshots().map_err(|e| e.to_string())
 }
 
 fn normalize_positive_limit(limit: Option<i64>) -> Option<usize> {

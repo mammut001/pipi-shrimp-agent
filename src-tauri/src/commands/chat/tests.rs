@@ -49,7 +49,8 @@ fn typst_path_sandbox() {
     // In-scope relative path should resolve under work_dir.
     let ok = resolve_typst_path("nested/out.pdf", Some(work_s.as_str()))
         .expect("in-scope typst path should resolve");
-    assert!(ok.starts_with(&work));
+    // macOS temp dirs are symlinks (/var -> /private/var): compare resolved paths.
+    assert!(ok.starts_with(work.canonicalize().expect("work dir resolves")));
 
     fs::remove_dir_all(&work).ok();
     fs::remove_dir_all(&outside).ok();

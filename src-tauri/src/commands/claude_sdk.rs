@@ -82,7 +82,7 @@ pub async fn send_claude_sdk_chat_streaming(
             base_url,
             systemPrompt,
             no_tools,
-            window,
+            crate::event_sink::window_sink(window),
             allow_browser_tools,
             sessionId,
             provider,

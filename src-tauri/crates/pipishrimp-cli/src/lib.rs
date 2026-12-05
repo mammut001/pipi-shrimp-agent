@@ -1,0 +1,22 @@
+//! Client side of the pipishrimp CLI: protocol client, headless runner, TUI.
+
+pub mod client;
+pub mod cmds;
+pub mod demo;
+pub mod goal;
+pub mod headless;
+pub mod launcher;
+#[cfg(test)]
+pub mod mock;
+pub mod model_hint;
+pub mod onboarding;
+pub mod orchestrator;
+pub mod plugin_cmds;
+pub mod plugin_mcp_cmds;
+pub mod plugin_net;
+pub mod plugin_trust;
+pub mod research;
+pub mod session;
+pub mod tui;
+
+pub use model_hint::model_error_hint;

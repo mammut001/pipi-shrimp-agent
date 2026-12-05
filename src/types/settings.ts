@@ -65,15 +65,11 @@ export interface BudgetSettings {
 /** Agent behavior settings */
 export interface AgentSettings {
   maxToolRounds: number;  // Maximum tool loop rounds (default: 17)
+  /** Route desktop chat turns through the pipishrimp CLI core (default off). */
+  useCliCore?: boolean;
 }
 
 export type WindowsShellProfile = 'auto' | 'powershell' | 'wsl';
-
-export interface AutoResearchLlmSettings {
-  defaultConfigId: string | null;
-  agentConfigId: string | null;
-  reflectionConfigId: string | null;
-}
 
 /** Default agent settings */
 export const DEFAULT_AGENT_SETTINGS: AgentSettings = {
@@ -81,12 +77,6 @@ export const DEFAULT_AGENT_SETTINGS: AgentSettings = {
 };
 
 export const DEFAULT_WINDOWS_SHELL_PROFILE: WindowsShellProfile = 'auto';
-
-export const DEFAULT_AUTORESEARCH_LLM_SETTINGS: AutoResearchLlmSettings = {
-  defaultConfigId: null,
-  agentConfigId: null,
-  reflectionConfigId: null,
-};
 
 /** Source of a model entry — for observability and debugging */
 export type ModelSource = 'remote' | 'user' | 'default';
@@ -114,9 +104,12 @@ export interface SettingsState {
   importedFiles: ImportedFile[];
   budgetSettings: BudgetSettings;    // Budget alert settings
   agentSettings: AgentSettings;      // Agent behavior settings
-  autoResearchLlmSettings: AutoResearchLlmSettings;
   visionSettings: VisionSettings;
   windowsShellProfile: WindowsShellProfile;
+  /** Provider read from the pipishrimp CLI (not persisted; wins over the app's own configs). */
+  cliConfig: ApiConfig | null;
+  /** Why the CLI provider could not be read (null when fine or not asked yet). */
+  cliConfigError: string | null;
   /** OpenRouter price table metadata (null until the backend table loads) */
   pricingTableMeta: RemotePricingMeta | null;
 
@@ -208,9 +201,11 @@ export interface SettingsState {
    * Update agent settings
    */
   updateAgentSettings: (settings: Partial<AgentSettings>) => void;
-  updateAutoResearchLlmSettings: (settings: Partial<AutoResearchLlmSettings>) => void;
   updateVisionSettings: (settings: Partial<VisionSettings>) => void;
   setWindowsShellProfile: (profile: WindowsShellProfile) => void;
+  setCliConfig: (config: ApiConfig | null, error?: string | null) => void;
+  /** Active config of the app's own list, ignoring the CLI provider (used by the settings form). */
+  getAppActiveConfig: () => ApiConfig | null;
 
   /**
    * Get pricing for a specific model (custom or default)

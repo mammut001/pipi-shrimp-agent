@@ -13,7 +13,7 @@ import { useCdpStore } from '@/store/cdpStore';
 import { invoke } from '@tauri-apps/api/core';
 import { DocPanel } from './DocPanel';
 import { SessionGoalPanel } from './SessionGoalPanel';
-import { useAutoResearchStore } from '@/store/autoresearchStore';
+import { OrchestratorSection } from './orchestrator';
 import {
   type SyncedWorkspaceEntry,
   combineWorkingFiles,
@@ -44,7 +44,6 @@ export const AgentPanel: React.FC = () => {
     agentPanelTab: activeTab,
     setAgentPanelTab: setActiveTab,
     currentArtifactId,
-    setCurrentView,
   } = useUIStore();
   const { importedFiles: globalImportedFiles, removeImportedFile, clearImportedFiles } = useSettingsStore();
   const { currentMessages, currentSessionId, sessions, removeSessionWorkingFile } = useChatStore();
@@ -174,17 +173,6 @@ export const AgentPanel: React.FC = () => {
     }
   }, [browserStatus, activeTab, setActiveTab]);
 
-  // AutoResearch skill: open the dedicated page (sidebar entry), not a right-panel tab.
-  useEffect(() => {
-    if (activeSkill === 'autoresearch') {
-      setCurrentView('autoresearch');
-      const arStore = useAutoResearchStore.getState();
-      if (arStore.loopState === 'idle') {
-        arStore.setShowSetupModal(true);
-      }
-    }
-  }, [activeSkill, setCurrentView]);
-
   React.useEffect(() => {
     setLocalInstructions(agentInstructions);
   }, [agentInstructions]);
@@ -266,6 +254,9 @@ export const AgentPanel: React.FC = () => {
       {/* Tab content: Main (original AgentPanel) */}
       {activeTab === 'main' && (
         <div className="flex-1 overflow-y-auto pb-6 scrollbar-hide hover:scrollbar-default transition-all pt-4">
+          {/* Orchestrator: only when mode is on, workers exist or the persisted config enables it */}
+          <OrchestratorSection chatSessionId={currentSessionId ?? ''} />
+
           {/* Progress Section */}
           <AgentPanelProgressSection
             taskProgress={taskProgress}

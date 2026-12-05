@@ -1,6 +1,5 @@
 import type { Dispatch, SetStateAction } from 'react';
-import type { ApiConfig, AutoResearchLlmSettings, ModelEntry, ModelPricing } from '@/types/settings';
-import { AutoResearchLlmSettingsSection } from '@/components/settings/AutoResearchLlmSettings';
+import type { ApiConfig, ModelEntry, ModelPricing } from '@/types/settings';
 import { ModelPricingSource } from '@/components/settings/ModelPricingSource';
 import {
   canFetchModels,
@@ -58,8 +57,6 @@ interface ApiConfigurationSettingsProps {
   isTesting: boolean;
   testResult: { success: boolean; message: string } | null;
   isFetchingModels: boolean;
-  autoResearchLlmSettings: AutoResearchLlmSettings;
-  updateAutoResearchLlmSettings: (settings: Partial<AutoResearchLlmSettings>) => void;
   currentProviderModelEntries: ModelEntry[];
   showPricingSection: boolean;
   setShowPricingSection: Dispatch<SetStateAction<boolean>>;
@@ -79,8 +76,6 @@ export function ApiConfigurationSettings({
   isTesting,
   testResult,
   isFetchingModels,
-  autoResearchLlmSettings,
-  updateAutoResearchLlmSettings,
   currentProviderModelEntries,
   showPricingSection,
   setShowPricingSection,
@@ -495,12 +490,6 @@ export function ApiConfigurationSettings({
             </div>
           </div>
 
-          <AutoResearchLlmSettingsSection
-            apiConfigs={apiConfigs}
-            activeConfigId={activeConfigId}
-            settings={autoResearchLlmSettings}
-            onUpdate={updateAutoResearchLlmSettings}
-          />
 
 
     </>

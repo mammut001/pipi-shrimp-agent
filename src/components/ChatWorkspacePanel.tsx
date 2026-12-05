@@ -11,14 +11,15 @@ import { useChatStore, useSettingsStore, useUIStore } from '@/store';
 import { MAIN_LAYOUT_EDGE_TOGGLE_GUTTER_CLASS } from '@/layout/edgeToggleGutter';
 import { ChatMessage, ChatInput } from '@/components';
 import { SessionGoalTraceBar } from './SessionGoalTraceBar';
+import { OrchestratorChip } from './orchestrator';
 import { ChatWorkspaceModeToggle } from './ChatWorkspaceModeToggle';
 import { ChatTerminalDock } from './ChatTerminalDock';
 import { workspacePreviewChrome } from './SessionWorkspacePreview';
 import { t } from '@/i18n';
-import { calculateRequestCost, formatCostCompact } from '@/utils/pricing';
+import { ChatUsageFooter } from './ChatUsageFooter';
+import { calculateRequestCost } from '@/utils/pricing';
 import {
   getSessionTokenUsage,
-  formatTokenCount,
   processMessagesForDisplay,
 } from '@/utils/chat';
 import { getHiddenMessageCount, getVisibleMessageWindow } from './chat/messageWindowing';
@@ -52,6 +53,10 @@ export function ChatWorkspacePanel({
     retryLastMessage,
   } = useChatStore();
   const setAgentPanelTab = useUIStore((s) => s.setAgentPanelTab);
+  const openOrchestratorPanel = () => {
+    setAgentPanelTab('main');
+    if (!useUIStore.getState().rightPanelVisible) useUIStore.getState().toggleRightPanel();
+  };
 
   const currentSessionData = currentSession();
   const sessionTokenUsage = useMemo(
@@ -74,6 +79,7 @@ export function ChatWorkspacePanel({
       sessionTokenUsage.input,
       sessionTokenUsage.output,
       pricing,
+      sessionTokenUsage.cached,
     );
   }, [currentSessionData?.messages, activeConfigId, apiConfigs, getModelPricing, sessionTokenUsage]);
 
@@ -231,68 +237,17 @@ export function ChatWorkspacePanel({
         </div>
       )}
 
-      {/* Session Token Stats */}
-      {hasMessages && sessionTokenUsage.total > 0 && (
-        <div className={`${workspacePreviewChrome.statusStrip} px-4 py-2.5`}>
-          <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-center gap-2">
-            {sessionCost > 0 && (
-              <span className={workspacePreviewChrome.statusBadge}>
-                <svg
-                  className="h-3 w-3 text-[#8a867f]"
-                  fill="none"
-                  viewBox="0 0 24 24"
-                  stroke="currentColor"
-                >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth={2}
-                    d="M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
-                  />
-                </svg>
-                <span>{t('token.cost')}</span>
-                <span className={workspacePreviewChrome.statusValue}>
-                  {formatCostCompact(sessionCost)}
-                </span>
-              </span>
-            )}
-            <span className={workspacePreviewChrome.statusBadge}>
-              <svg
-                className="h-3 w-3 text-[#8a867f]"
-                fill="none"
-                viewBox="0 0 24 24"
-                stroke="currentColor"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={2}
-                  d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"
-                />
-              </svg>
-              <span>{t('chat.sessionTokenUsage')}</span>
-              <span className={workspacePreviewChrome.statusValue}>
-                {formatTokenCount(sessionTokenUsage.total)}
-              </span>
-              <span>{t('token.tokens')}</span>
-            </span>
-
-            <span className={workspacePreviewChrome.statusBadge}>
-              <span>{t('chat.input')}</span>
-              <span className={workspacePreviewChrome.statusValue}>
-                {formatTokenCount(sessionTokenUsage.input)}
-              </span>
-            </span>
-
-            <span className={workspacePreviewChrome.statusBadge}>
-              <span>{t('chat.output')}</span>
-              <span className={workspacePreviewChrome.statusValue}>
-                {formatTokenCount(sessionTokenUsage.output)}
-              </span>
-            </span>
-          </div>
-        </div>
+      {/* Session usage: coloured chips, one quiet line */}
+      {hasMessages && (
+        <ChatUsageFooter
+          input={sessionTokenUsage.input}
+          output={sessionTokenUsage.output}
+          cached={sessionTokenUsage.cached}
+          cost={sessionCost}
+        />
       )}
+
+      <OrchestratorChip chatSessionId={currentSessionId ?? ''} onOpen={openOrchestratorPanel} />
 
       <ChatInput />
 

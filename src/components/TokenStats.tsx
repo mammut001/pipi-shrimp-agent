@@ -8,6 +8,8 @@ import { useState, useEffect, useCallback } from 'react';
 import { useChatStore, useSettingsStore } from '@/store';
 import { calculateRequestCost, formatCost } from '@/utils/pricing';
 import { t } from '@/i18n';
+import { UsageBar } from '@/components/UsageBar';
+import { usageText, usageTile } from '@/utils/usageColors';
 
 interface DailyStats {
   date: string;
@@ -30,6 +32,15 @@ interface DailyStatsWithCost extends DailyStats {
 interface ModelStatsWithCost extends ModelStats {
   cost: number;
   pricing: { inputPrice: number; outputPrice: number } | null;
+}
+
+function StatTile({ tile, text, value, label }: { tile: string; text: string; value: string; label: string }) {
+  return (
+    <div className={`rounded-xl p-2 text-center ring-1 ${tile}`}>
+      <div className={`text-xl font-bold ${text}`}>{value}</div>
+      <div className="text-xs text-gray-500">{label}</div>
+    </div>
+  );
 }
 
 export function TokenStats() {
@@ -142,6 +153,8 @@ export function TokenStats() {
     loadData();
   }, [loadData]);
 
+  const dailyMax = Math.max(0, ...dailyStats.map((r) => r.total_tokens));
+  const monthlyMax = Math.max(0, ...monthlyStats.map((r) => r.total_tokens));
   const formatNumber = (num: number) => {
     return num.toLocaleString();
   };
@@ -199,31 +212,18 @@ export function TokenStats() {
 
       {/* Total Stats Card */}
       <div className="px-4 py-3 bg-white border-b border-gray-200">
-        {/* Cost Summary */}
-        {totalStats.cost > 0 && (
-          <div className="mb-3 p-2 bg-green-50 rounded-lg border border-green-200">
-            <div className="text-center">
-              <div className="text-xl font-bold text-green-600">
-                💰 {formatCost(totalStats.cost)}
-              </div>
-               <div className="text-xs text-green-600">{t('token.totalCostLabel')}</div>
-            </div>
-          </div>
-        )}
-        <div className="grid grid-cols-3 gap-4">
-          <div className="text-center">
-            <div className="text-2xl font-bold text-blue-600">{formatNumber(totalStats.input)}</div>
-            <div className="text-xs text-gray-500">{t('token.totalInput')}</div>
-          </div>
-          <div className="text-center">
-            <div className="text-2xl font-bold text-green-600">{formatNumber(totalStats.output)}</div>
-            <div className="text-xs text-gray-500">{t('token.totalOutput')}</div>
-          </div>
-          <div className="text-center">
-            <div className="text-2xl font-bold text-purple-600">{formatNumber(totalStats.total)}</div>
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          {totalStats.cost > 0 && (
+            <StatTile tile={usageTile.cost} text={usageText.cost} value={formatCost(totalStats.cost)} label={t('token.totalCostLabel')} />
+          )}
+          <StatTile tile={usageTile.input} text={usageText.input} value={formatNumber(totalStats.input)} label={t('token.totalInput')} />
+          <StatTile tile={usageTile.output} text={usageText.output} value={formatNumber(totalStats.output)} label={t('token.totalOutput')} />
+          <div className="rounded-xl bg-gray-50 p-2 text-center ring-1 ring-gray-100">
+            <div className={`text-xl font-bold ${usageText.total}`}>{formatNumber(totalStats.total)}</div>
             <div className="text-xs text-gray-500">{t('token.total')}</div>
           </div>
         </div>
+        <UsageBar className="mt-3" input={totalStats.input} output={totalStats.output} />
       </div>
 
       {/* Tabs */}
@@ -298,9 +298,12 @@ export function TokenStats() {
                             {t('token.total')}: {formatNumber(stat.total_tokens)}
                           </div>
                         </div>
-                        <div className="flex gap-4 mt-2 text-xs text-gray-500">
-                          <span>{t('token.input')}: {formatNumber(stat.input_tokens)}</span>
-                          <span>{t('token.output')}: {formatNumber(stat.output_tokens)}</span>
+                        <div className="flex gap-4 mt-2 text-xs">
+                          <span className={usageText.input}>{t('token.input')}: {formatNumber(stat.input_tokens)}</span>
+                          <span className={usageText.output}>{t('token.output')}: {formatNumber(stat.output_tokens)}</span>
+                        </div>
+                        <div className="mt-2" style={{ width: `${dailyMax > 0 ? (stat.total_tokens / dailyMax) * 100 : 0}%` }}>
+                          <UsageBar input={stat.input_tokens} output={stat.output_tokens} />
                         </div>
                       </div>
                     ))}
@@ -327,9 +330,12 @@ export function TokenStats() {
                             {t('token.total')}: {formatNumber(stat.total_tokens)}
                           </div>
                         </div>
-                        <div className="flex gap-4 mt-2 text-xs text-gray-500">
-                          <span>{t('token.input')}: {formatNumber(stat.input_tokens)}</span>
-                          <span>{t('token.output')}: {formatNumber(stat.output_tokens)}</span>
+                        <div className="flex gap-4 mt-2 text-xs">
+                          <span className={usageText.input}>{t('token.input')}: {formatNumber(stat.input_tokens)}</span>
+                          <span className={usageText.output}>{t('token.output')}: {formatNumber(stat.output_tokens)}</span>
+                        </div>
+                        <div className="mt-2" style={{ width: `${monthlyMax > 0 ? (stat.total_tokens / monthlyMax) * 100 : 0}%` }}>
+                          <UsageBar input={stat.input_tokens} output={stat.output_tokens} />
                         </div>
                       </div>
                     ))}
@@ -354,7 +360,7 @@ export function TokenStats() {
                           <div className="flex items-center gap-2">
                             <div className="font-medium text-gray-900">{formatModelName(stat.model)}</div>
                             {stat.cost > 0 && (
-                              <span className="text-xs bg-green-100 text-green-700 px-2 py-0.5 rounded font-medium">
+                              <span className="text-xs bg-amber-100 text-amber-700 px-2 py-0.5 rounded font-medium">
                                 {formatCost(stat.cost)}
                               </span>
                             )}
@@ -363,9 +369,9 @@ export function TokenStats() {
                             {t('token.total')}: {formatNumber(stat.total_tokens)}
                           </div>
                         </div>
-                        <div className="flex gap-4 mt-2 text-xs text-gray-500">
-                          <span>{t('token.input')}: {formatNumber(stat.input_tokens)}</span>
-                          <span>{t('token.output')}: {formatNumber(stat.output_tokens)}</span>
+                        <div className="flex gap-4 mt-2 text-xs">
+                          <span className={usageText.input}>{t('token.input')}: {formatNumber(stat.input_tokens)}</span>
+                          <span className={usageText.output}>{t('token.output')}: {formatNumber(stat.output_tokens)}</span>
                         </div>
                         <div className="flex justify-between items-center mt-1">
                           <div className="text-xs text-gray-400">{stat.model}</div>

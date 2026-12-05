@@ -131,6 +131,11 @@ describe('chatHelpers — three-mode hydration', () => {
     expect(bypass).toMatchObject({ executionMode: 'danger', permissionMode: 'auto-edits' });
   });
 
+  it('keeps rows with no saved mode at all on Ask (the new-chat default does not apply to old sessions)', () => {
+    const session = dbToSession(makeDbSession({ execution_mode: null, permission_mode: null }), []);
+    expect(session).toMatchObject({ executionMode: 'ask', permissionMode: 'plan-only' });
+  });
+
   it('fails a corrupt explicit execution_mode closed to Ask even if permission_mode says bypass', () => {
     const session = dbToSession(
       makeDbSession({ execution_mode: 'multitask', permission_mode: 'bypass' }),

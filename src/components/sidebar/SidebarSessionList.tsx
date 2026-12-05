@@ -4,6 +4,7 @@ import { t } from '@/i18n';
 import type { Project, Session } from '@/types/chat';
 import { formatTokenCount } from '@/utils/chat';
 import { formatCostCompact } from '@/utils/pricing';
+import { usageText } from '@/utils/usageColors';
 
 const truncatePath = (path: string, maxLength: number = 20): string => {
   if (path.length <= maxLength) return path;
@@ -32,6 +33,7 @@ function activateOnKey(action: () => void) {
 interface TokenUsage {
   input: number;
   output: number;
+  cached?: number;
   total: number;
 }
 
@@ -222,14 +224,14 @@ export function SidebarSessionList({
                       {(tokenUsageMap.get(session.id)?.total ?? 0) > 0 && (
                         <p className="text-[10px] text-gray-400 truncate mt-0.5 flex items-center gap-1">
                           {sessionCostMap.has(session.id) ? (
-                            <span className="text-green-600 font-medium">
+                            <span className={`${usageText.cost} font-medium`}>
                               {formatCostCompact(sessionCostMap.get(session.id) ?? 0)}
                             </span>
                           ) : null}
                           <svg xmlns="http://www.w3.org/2000/svg" className="h-3 w-3" viewBox="0 0 20 20" fill="currentColor">
                             <path fillRule="evenodd" d="M11.3 1.046A1 1 0 0112 2v5h4a1 1 0 01.82 1.573l-7 10A1 1 0 018 18v-5H4a1 1 0 01-.82-1.573l7-10a1 1 0 011.12-.38z" clipRule="evenodd" />
                           </svg>
-                          <span>{formatTokenCount(tokenUsageMap.get(session.id)?.total ?? 0)} {t('token.tokens')}</span>
+                          <span className={usageText.input}>{formatTokenCount(tokenUsageMap.get(session.id)?.total ?? 0)} {t('token.tokens')}</span>
                         </p>
                       )}
                       {session.cwd && (

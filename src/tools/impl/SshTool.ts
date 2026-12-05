@@ -5,16 +5,11 @@ import {
   buildRemoteBashCommand,
   buildUploadCommand,
   ensureSshpassAvailable,
-  type ExecMode,
-  type SshAuthMode,
   shellEscapePath,
 } from '../../utils/remoteExec';
 import { useSettingsStore } from '@/store/settingsStore';
 import type { SshConfig } from '@/types/ssh';
-import { runInTerminal, getCurrentRunDir } from '@/services/autoresearch/terminalRunner';
-import { readTargetText } from '@/services/autoresearch/runDir';
 
-const SSH_EXEC_PTY_ALLOCATION_ERROR = 'Failed to allocate PTY for ssh_exec terminal=true';
 
 // ============== SSH Config (legacy shape — kept for callers) ==============
 
@@ -65,11 +60,6 @@ function toCfg(input: any): SshConfig {
     password: input.password ?? '',
     remoteWorkDir: input.remoteWorkDir ?? '',
   };
-}
-
-function labelForCommand(command: string): string {
-  const compact = command.replace(/\s+/g, ' ').trim();
-  return compact.length > 72 ? `${compact.slice(0, 72)}...` : compact || 'ssh_exec';
 }
 
 function buildLocalOrRemoteExecuteBashArgs(
@@ -157,38 +147,6 @@ export async function runSshExec(
   }
 
   const timeout = Math.min(input.timeout || 300, 600);
-  const activeRun = getCurrentRunDir();
-  const shouldUseTerminal = Boolean(options.forceTerminal ?? input.terminal ?? false);
-
-  if (shouldUseTerminal && activeRun) {
-    try {
-      const result = await runInTerminal({
-        cfg,
-        cmd: input.command,
-        cwd: input.remoteWorkDir || cfg.remoteWorkDir,
-        logsDir: activeRun.logsDir,
-        timeoutSecs: timeout,
-        label: labelForCommand(input.command),
-      });
-
-      const [stdout, stderr] = await Promise.all([
-        readTargetText(cfg, result.stdoutPath),
-        readTargetText(cfg, result.stderrPath),
-      ]);
-
-      return {
-        stdout: stdout || '',
-        stderr: stderr || '',
-        exitCode: result.exitCode,
-      };
-    } catch (error) {
-      if (error instanceof Error && error.message === 'Timed out opening AutoResearch terminal session') {
-        throw new Error(SSH_EXEC_PTY_ALLOCATION_ERROR);
-      }
-      throw error;
-    }
-  }
-
   const result = await invoke<RawBashResult>('execute_bash', {
     args: buildLocalOrRemoteExecuteBashArgs(cfg, input.command, timeout),
   });

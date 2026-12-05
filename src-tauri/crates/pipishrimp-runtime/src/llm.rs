@@ -1,0 +1,709 @@
+//! `LlmClient` over the engine's streaming HTTP client (both the Anthropic
+//! and the OpenAI endpoint styles).
+//!
+//! The engine streams by emitting `claude-token` / `claude-reasoning` events
+//! into an `EventSink` and returns the assembled `ChatResponse` (including
+//! complete tool calls) at the end. We run that in a task with an in-process
+//! sink that forwards deltas into a channel, then append the tool calls and
+//! usage as final chunks. Dropping the stream aborts the task (and thereby the
+//! HTTP request).
+
+use crate::provider::{ProviderConfig, ProviderStyle, SharedProvider};
+use anyhow::{anyhow, Result};
+use async_trait::async_trait;
+use pipishrimp_core::{ChatRequest, LlmChunk, LlmClient, LlmStream, Role};
+use pipishrimp_engine::claude::http::executor::{
+    build_streaming_http_client, send_streaming_request,
+};
+use pipishrimp_engine::claude::http::EXTRA_TOOLS;
+use pipishrimp_engine::claude::message::{Message, ToolCall as EngineToolCall};
+use pipishrimp_engine::events::EventSink;
+use pipishrimp_protocol::{TokenUsage, ToolCall};
+use std::sync::Arc;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+
+type Item = Result<LlmChunk>;
+
+#[derive(Debug)]
+struct ChannelSink {
+    tx: UnboundedSender<Item>,
+    request_id: String,
+}
+
+impl EventSink for ChannelSink {
+    fn emit_value(&self, event: &str, payload: serde_json::Value) {
+        if payload.get("session_id").and_then(|v| v.as_str()) != Some(self.request_id.as_str()) {
+            return;
+        }
+        let content = payload
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if content.is_empty() {
+            return;
+        }
+        let chunk = match event {
+            "claude-token" => LlmChunk::Text(content.to_string()),
+            "claude-reasoning" => LlmChunk::Reasoning(content.to_string()),
+            _ => return,
+        };
+        let _ = self.tx.send(Ok(chunk));
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub struct EngineLlmClient {
+    provider: SharedProvider,
+    http: reqwest::Client,
+}
+
+impl EngineLlmClient {
+    pub fn new(provider: SharedProvider) -> Self {
+        Self {
+            provider,
+            http: build_streaming_http_client(),
+        }
+    }
+}
+
+fn convert_messages(request: &ChatRequest) -> (Vec<Message>, Option<String>) {
+    let mut system: Vec<String> = request.system.iter().cloned().collect();
+    let mut out = Vec::new();
+    let plain = |role: &str, content: String| Message {
+        role: role.to_string(),
+        content,
+        attachments: None,
+        tool_calls: None,
+        tool_call_id: None,
+        reasoning: None,
+    };
+    for m in &request.messages {
+        match m.role {
+            Role::System => system.push(m.content.clone()),
+            Role::User => out.push(plain("user", m.content.clone())),
+            Role::Assistant => {
+                let mut msg = plain("assistant", m.content.clone());
+                if !m.tool_calls.is_empty() {
+                    msg.tool_calls = Some(
+                        m.tool_calls
+                            .iter()
+                            .map(|c| EngineToolCall {
+                                tool_call_id: c.id.clone(),
+                                name: c.name.clone(),
+                                arguments: c.arguments.clone(),
+                            })
+                            .collect(),
+                    );
+                }
+                out.push(msg);
+            }
+            Role::Tool => {
+                let id = m.tool_call_id.clone().unwrap_or_default();
+                let body = if m.is_error {
+                    format!("Error: {}", m.content)
+                } else {
+                    m.content.clone()
+                };
+                let mut msg = plain("user", format!("__TOOL_RESULT__:{id}:{body}"));
+                msg.tool_call_id = Some(id);
+                out.push(msg);
+            }
+        }
+    }
+    let system = (!system.is_empty()).then(|| system.join("\n\n"));
+    (out, system)
+}
+
+/// Known provider ids the engine can use as a hint; others are inferred.
+fn provider_hint(id: &str) -> Option<&str> {
+    matches!(
+        id,
+        "anthropic" | "openai" | "minimax" | "deepseek" | "gemini"
+    )
+    .then_some(id)
+}
+
+/// Effective provider for one request: the per-turn override (missing fields
+/// fall back to the global provider) or the global provider itself.
+fn resolve_provider(
+    global: Option<ProviderConfig>,
+    over: Option<&pipishrimp_protocol::ProviderConfig>,
+) -> Result<ProviderConfig> {
+    let Some(o) = over else {
+        return global.ok_or_else(|| {
+            anyhow!("no provider configured (client must send config.set provider)")
+        });
+    };
+    let style = match o.style.as_str() {
+        "anthropic" => ProviderStyle::Anthropic,
+        "openai" => ProviderStyle::OpenAi,
+        other => {
+            return Err(anyhow!(
+                "unsupported provider style `{other}` in turn override"
+            ))
+        }
+    };
+    let pick = |ov: &Option<String>, fallback: Option<&String>| {
+        ov.clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| fallback.cloned())
+    };
+    let base_url = pick(&o.base_url, global.as_ref().map(|g| &g.base_url));
+    let model = pick(&o.model, global.as_ref().map(|g| &g.model));
+    let api_key = pick(&o.api_key, global.as_ref().map(|g| &g.api_key));
+    match (base_url, model, api_key) {
+        (Some(base_url), Some(model), Some(api_key)) => Ok(ProviderConfig {
+            id: o.id.clone(),
+            style,
+            base_url,
+            model,
+            api_key,
+        }),
+        _ => Err(anyhow!(
+            "incomplete provider override (needs baseUrl, model and apiKey, directly or from the global provider)"
+        )),
+    }
+}
+
+#[async_trait]
+impl LlmClient for EngineLlmClient {
+    async fn stream_chat(&self, request: ChatRequest) -> Result<LlmStream> {
+        let global = self
+            .provider
+            .read()
+            .map_err(|_| anyhow!("provider lock poisoned"))?
+            .clone();
+        let cfg = resolve_provider(global, request.provider.as_ref())?;
+        let model = request
+            .model
+            .clone()
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| cfg.model.clone());
+        let (messages, system) = convert_messages(&request);
+        let allowed: Vec<String> = request.tools.iter().map(|t| t.name.clone()).collect();
+        let no_tools = allowed.is_empty();
+        // The engine only knows its built-in tool catalog and filters it by name. Tools the core
+        // defines itself (edit_file, spawn_agent, ...) must be handed over with their full spec,
+        // otherwise the model never sees them. Catalog tools of the same name keep winning.
+        let extra_tools: Vec<serde_json::Value> = request
+            .tools
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": t.input_schema,
+                })
+            })
+            .collect();
+
+        let request_id = format!("cli-llm-{}", uuid::Uuid::new_v4());
+        let (tx, rx) = unbounded_channel::<Item>();
+        let sink: Arc<dyn EventSink> = Arc::new(ChannelSink {
+            tx: tx.clone(),
+            request_id: request_id.clone(),
+        });
+        let http = self.http.clone();
+
+        let handle = tokio::spawn(EXTRA_TOOLS.scope(extra_tools, async move {
+            let mut malformed_retries = 0;
+            let res = loop {
+                let attempt = send_streaming_request(
+                    &http,
+                    &messages,
+                    &cfg.api_key,
+                    &model,
+                    Some(cfg.base_url.as_str()),
+                    system.as_deref(),
+                    no_tools,
+                    sink.clone(),
+                    false,
+                    &request_id,
+                    provider_hint(&cfg.id),
+                    Some(cfg.style.as_str()),
+                    None,
+                    None,
+                    Some(&allowed),
+                    None,
+                )
+                .await;
+                // A garbled tool call (bad JSON, missing name) is the model's slip, not a
+                // reason to abandon the run: ask again before giving up.
+                match &attempt {
+                    Err(e)
+                        if malformed_retries < 2
+                            && e.to_string().contains("malformed_tool_call") =>
+                    {
+                        malformed_retries += 1;
+                    }
+                    _ => break attempt,
+                }
+            };
+            match res {
+                // The stream ended with no finish reason at all: the connection dropped mid-reply.
+                // Handing the fragment on would report half an answer (or half a tool call) as done.
+                Ok(resp) if resp.truncated && resp.finish_reason.is_none() => {
+                    let _ = tx.send(Err(anyhow!(
+                        "the connection closed before the model finished its answer"
+                    )));
+                }
+                Ok(resp) => {
+                    for c in resp.tool_calls {
+                        let _ = tx.send(Ok(LlmChunk::ToolCall(ToolCall {
+                            id: c.tool_call_id,
+                            name: c.name,
+                            arguments: if c.arguments.trim().is_empty() {
+                                "{}".into()
+                            } else {
+                                c.arguments
+                            },
+                        })));
+                    }
+                    let _ = tx.send(Ok(LlmChunk::Usage(TokenUsage {
+                        input_tokens: resp.usage.input_tokens.max(0) as u64,
+                        output_tokens: resp.usage.output_tokens.max(0) as u64,
+                        cache_read_tokens: resp.usage.cache_read_tokens.max(0) as u64,
+                        model: Some(if resp.model.is_empty() {
+                            model
+                        } else {
+                            resp.model
+                        }),
+                    })));
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(anyhow!("{e}")));
+                }
+            }
+        }));
+
+        let guard = AbortOnDrop(handle);
+        Ok(Box::pin(futures::stream::unfold(
+            (rx, guard),
+            |(mut rx, guard)| async move { rx.recv().await.map(|item| (item, (rx, guard))) },
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::new_shared;
+    use futures::StreamExt;
+    use pipishrimp_core::{ChatMessage, ToolSpec};
+    use pipishrimp_protocol::RiskLevel;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn sse(lines: &[&str]) -> ResponseTemplate {
+        let mut body = String::new();
+        for l in lines {
+            body.push_str(l);
+            body.push_str("\n\n");
+        }
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(body)
+    }
+
+    fn client(style: ProviderStyle, id: &str, base: String) -> EngineLlmClient {
+        let p = new_shared();
+        *p.write().unwrap() = Some(ProviderConfig {
+            id: id.into(),
+            style,
+            base_url: base,
+            model: "test-model".into(),
+            api_key: "k-123".into(),
+        });
+        EngineLlmClient::new(p)
+    }
+
+    fn req() -> ChatRequest {
+        ChatRequest {
+            model: None,
+            system: Some("be brief".into()),
+            messages: vec![ChatMessage::user("hi")],
+            tools: vec![ToolSpec::new("read_file", true, RiskLevel::Low)],
+            provider: None,
+        }
+    }
+
+    async fn collect(c: &EngineLlmClient) -> Vec<LlmChunk> {
+        let mut s = c.stream_chat(req()).await.unwrap();
+        let mut v = vec![];
+        while let Some(i) = s.next().await {
+            v.push(i.unwrap());
+        }
+        v
+    }
+
+    fn text_of(chunks: &[LlmChunk]) -> String {
+        chunks
+            .iter()
+            .filter_map(|c| {
+                if let LlmChunk::Text(t) = c {
+                    Some(t.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn calls_of(chunks: &[LlmChunk]) -> Vec<ToolCall> {
+        chunks
+            .iter()
+            .filter_map(|c| {
+                if let LlmChunk::ToolCall(t) = c {
+                    Some(t.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Regression: tools the core defines itself (edit_file, spawn_agent, ...) are not in the
+    /// engine's built-in catalog. They must still reach the model with their full spec.
+    fn core_defined_request() -> ChatRequest {
+        let mut spawn = ToolSpec::new("spawn_agent", true, RiskLevel::Low);
+        spawn.description = "Spawn a worker".into();
+        spawn.input_schema = serde_json::json!({
+            "type": "object",
+            "properties": {"task": {"type": "string"}},
+            "required": ["task"]
+        });
+        ChatRequest {
+            model: None,
+            system: None,
+            messages: vec![ChatMessage::user("hi")],
+            tools: vec![ToolSpec::new("read_file", true, RiskLevel::Low), spawn],
+            provider: None,
+        }
+    }
+
+    async fn sent_tools(server: &MockServer) -> Vec<serde_json::Value> {
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        body["tools"].as_array().cloned().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_garbled_tool_call_is_retried_not_fatal() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse(&[
+                r#"data: {"type":"message_start","message":{"id":"m","model":"test-model","usage":{"input_tokens":1,"output_tokens":0}}}"#,
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"read_file","input":{}}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{not json"}}"#,
+                r#"data: {"type":"content_block_stop","index":0}"#,
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}"#,
+                r#"data: {"type":"message_stop"}"#,
+            ]))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse(&[
+                r#"data: {"type":"message_start","message":{"id":"m2","model":"test-model","usage":{"input_tokens":1,"output_tokens":0}}}"#,
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"second try"}}"#,
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#,
+                r#"data: {"type":"message_stop"}"#,
+            ]))
+            .mount(&server)
+            .await;
+        let c = client(
+            ProviderStyle::Anthropic,
+            "anthropic",
+            format!("{}/v1", server.uri()),
+        );
+        let mut s = c.stream_chat(core_defined_request()).await.unwrap();
+        let mut text = String::new();
+        while let Some(item) = s.next().await {
+            if let LlmChunk::Text(t) = item.expect("the garbled call must not surface as an error")
+            {
+                text.push_str(&t);
+            }
+        }
+        assert_eq!(text, "second try");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_ends_without_finishing_is_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse(&[
+                r#"data: {"type":"message_start","message":{"id":"m","model":"test-model","usage":{"input_tokens":1,"output_tokens":0}}}"#,
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"half an ans"}}"#,
+            ]))
+            .mount(&server)
+            .await;
+        let c = client(
+            ProviderStyle::Anthropic,
+            "anthropic",
+            format!("{}/v1", server.uri()),
+        );
+        let mut s = c.stream_chat(core_defined_request()).await.unwrap();
+        let mut failed = None;
+        while let Some(item) = s.next().await {
+            if let Err(e) = item {
+                failed = Some(e.to_string());
+            }
+        }
+        let message = failed.expect("a cut stream must surface as an error");
+        assert!(message.contains("connection closed"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_request_includes_core_defined_tools() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse(&[
+                r#"data: {"type":"message_start","message":{"id":"m","model":"test-model","usage":{"input_tokens":1,"output_tokens":0}}}"#,
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
+                r#"data: {"type":"message_stop"}"#,
+            ]))
+            .mount(&server)
+            .await;
+        let c = client(
+            ProviderStyle::Anthropic,
+            "anthropic",
+            format!("{}/v1", server.uri()),
+        );
+        let mut s = c.stream_chat(core_defined_request()).await.unwrap();
+        while s.next().await.is_some() {}
+        let tools = sent_tools(&server).await;
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(
+            names.contains(&"read_file") && names.contains(&"spawn_agent"),
+            "{names:?}"
+        );
+        let spawn = tools.iter().find(|t| t["name"] == "spawn_agent").unwrap();
+        assert_eq!(spawn["input_schema"]["required"][0], "task");
+        assert_eq!(
+            names.iter().filter(|n| **n == "read_file").count(),
+            1,
+            "no duplicates"
+        );
+        assert!(
+            !names.contains(&"write_file"),
+            "catalog tools not allowed stay filtered out: {names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_request_includes_core_defined_tools() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(&[
+                r#"data: {"id":"1","model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+                "data: [DONE]",
+            ]))
+            .mount(&server)
+            .await;
+        let c = client(
+            ProviderStyle::OpenAi,
+            "openai",
+            format!("{}/v1", server.uri()),
+        );
+        let mut s = c.stream_chat(core_defined_request()).await.unwrap();
+        while s.next().await.is_some() {}
+        let tools = sent_tools(&server).await;
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(
+            names.contains(&"read_file") && names.contains(&"spawn_agent"),
+            "{names:?}"
+        );
+        let spawn = tools
+            .iter()
+            .find(|t| t["function"]["name"] == "spawn_agent")
+            .unwrap();
+        assert_eq!(spawn["type"], "function");
+        assert_eq!(spawn["function"]["parameters"]["required"][0], "task");
+        assert!(!names.contains(&"write_file"), "{names:?}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_text_and_tool_call() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(header("x-api-key", "k-123"))
+            .respond_with(sse(&[
+                r#"data: {"type":"message_start","message":{"id":"m","model":"test-model","usage":{"input_tokens":11,"output_tokens":0}}}"#,
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}}"#,
+                r#"data: {"type":"content_block_stop","index":0}"#,
+                r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file","input":{}}}"#,
+                r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#,
+                r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"a.txt\"}"}}"#,
+                r#"data: {"type":"content_block_stop","index":1}"#,
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}"#,
+                r#"data: {"type":"message_stop"}"#,
+            ]))
+            .mount(&server)
+            .await;
+        let c = client(
+            ProviderStyle::Anthropic,
+            "anthropic",
+            format!("{}/v1", server.uri()),
+        );
+        let chunks = collect(&c).await;
+        assert_eq!(text_of(&chunks), "Hello");
+        let calls = calls_of(&chunks);
+        assert_eq!(calls.len(), 1, "{chunks:?}");
+        assert_eq!(calls[0].id, "toolu_1");
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&calls[0].arguments).unwrap()["path"],
+            "a.txt"
+        );
+        assert!(chunks
+            .iter()
+            .any(|c| matches!(c, LlmChunk::Usage(u) if u.output_tokens > 0)));
+    }
+
+    #[tokio::test]
+    async fn openai_text_and_tool_call() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("authorization", "Bearer k-123"))
+            .respond_with(sse(&[
+                r#"data: {"id":"1","model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","content":"Hi "}}]}"#,
+                r#"data: {"id":"1","choices":[{"index":0,"delta":{"content":"there"}}]}"#,
+                r#"data: {"id":"1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":""}}]}}]}"#,
+                r#"data: {"id":"1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":"}}]}}]}"#,
+                r#"data: {"id":"1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.txt\"}"}}]}}]}"#,
+                r#"data: {"id":"1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":3}}"#,
+                "data: [DONE]",
+            ]))
+            .mount(&server)
+            .await;
+        let c = client(
+            ProviderStyle::OpenAi,
+            "openai",
+            format!("{}/v1", server.uri()),
+        );
+        let chunks = collect(&c).await;
+        assert_eq!(text_of(&chunks), "Hi there");
+        let calls = calls_of(&chunks);
+        assert_eq!(calls.len(), 1, "{chunks:?}");
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&calls[0].arguments).unwrap()["path"],
+            "a.txt"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_error_surfaces_as_stream_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(401).set_body_string("{\"error\":{\"message\":\"bad key\"}}"),
+            )
+            .mount(&server)
+            .await;
+        let c = client(
+            ProviderStyle::OpenAi,
+            "openai",
+            format!("{}/v1", server.uri()),
+        );
+        let mut s = c.stream_chat(req()).await.unwrap();
+        let mut saw_err = false;
+        while let Some(i) = s.next().await {
+            if i.is_err() {
+                saw_err = true;
+            }
+        }
+        assert!(saw_err);
+    }
+
+    #[tokio::test]
+    async fn missing_provider_is_an_error() {
+        let c = EngineLlmClient::new(new_shared());
+        assert!(c.stream_chat(req()).await.is_err());
+    }
+
+    #[test]
+    fn provider_override_wins_and_falls_back_field_by_field() {
+        let global = ProviderConfig {
+            id: "g".into(),
+            style: ProviderStyle::Anthropic,
+            base_url: "http://global".into(),
+            model: "gm".into(),
+            api_key: "gk".into(),
+        };
+        let over = pipishrimp_protocol::ProviderConfig {
+            id: "agent".into(),
+            style: "openai".into(),
+            base_url: Some("http://agent/v1".into()),
+            model: None,
+            api_key: Some("ak".into()),
+        };
+        let got = resolve_provider(Some(global.clone()), Some(&over)).unwrap();
+        assert_eq!(got.style, ProviderStyle::OpenAi);
+        assert_eq!(got.base_url, "http://agent/v1");
+        assert_eq!(got.model, "gm"); // fell back
+        assert_eq!(got.api_key, "ak");
+        // no override: global as is; nothing at all: error
+        assert_eq!(resolve_provider(Some(global), None).unwrap().id, "g");
+        assert!(resolve_provider(None, None).is_err());
+        // incomplete override without a global provider
+        assert!(resolve_provider(None, Some(&over)).is_err());
+        // bad style
+        let bad = pipishrimp_protocol::ProviderConfig {
+            style: "weird".into(),
+            ..over
+        };
+        assert!(resolve_provider(None, Some(&bad)).is_err());
+    }
+
+    #[test]
+    fn tool_results_become_engine_tool_messages() {
+        let r = ChatRequest {
+            model: None,
+            system: None,
+            messages: vec![
+                ChatMessage::user("q"),
+                ChatMessage::assistant(
+                    "",
+                    vec![ToolCall {
+                        id: "c1".into(),
+                        name: "n".into(),
+                        arguments: "{}".into(),
+                    }],
+                ),
+                ChatMessage::tool_result("c1", "out", false),
+            ],
+            tools: vec![],
+            provider: None,
+        };
+        let (m, sys) = convert_messages(&r);
+        assert!(sys.is_none());
+        assert_eq!(m.len(), 3);
+        assert_eq!(m[2].tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(m[2].content, "__TOOL_RESULT__:c1:out");
+        assert_eq!(m[1].tool_calls.as_ref().unwrap()[0].tool_call_id, "c1");
+    }
+}

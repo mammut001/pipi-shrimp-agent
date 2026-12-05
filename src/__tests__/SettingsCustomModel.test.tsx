@@ -15,7 +15,6 @@ import type { ApiConfig } from '../types/settings';
 jest.mock('../components/settings/TelegramSettings', () => ({ TelegramSettings: () => <div data-testid="mock-telegram" /> }));
 jest.mock('../components/settings/MCPSettingsSection', () => ({ MCPSettingsSection: () => <div data-testid="mock-mcp" /> }));
 jest.mock('../components/settings/AgentBehaviorSettings', () => ({ AgentBehaviorSettings: () => <div data-testid="mock-agent-behavior" /> }));
-jest.mock('../components/settings/AutoResearchLlmSettings', () => ({ AutoResearchLlmSettingsSection: () => <div data-testid="mock-autoresearch" /> }));
 jest.mock('../components/settings/AppearanceSettings', () => ({ AppearanceSettings: () => <div data-testid="mock-appearance" /> }));
 jest.mock('../components/settings/DatabaseHealthSection', () => ({ DatabaseHealthSection: () => <div data-testid="mock-db-health" /> }));
 jest.mock('../components/settings/TerminalSettings', () => ({ TerminalSettings: () => <div data-testid="mock-terminal" /> }));

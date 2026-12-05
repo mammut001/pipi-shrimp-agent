@@ -6,6 +6,10 @@
  *  - Plan: read-only investigation and planning.
  *  - Danger: full agent/tool surface with explicit destructive-action discipline.
  *
+ * Danger is the default for NEW chats (same as the CLI). Corrupt or missing
+ * persisted values on existing sessions are a different case and fail closed
+ * to Ask (see FAIL_CLOSED_EXECUTION_MODE_ID).
+ *
  * Historical `debug`, `agent`, and `bypass` ids remain accepted only as
  * compatibility aliases so persisted sessions can be hydrated safely. They are
  * never exposed in the composer dropdown.
@@ -87,7 +91,7 @@ export const EXECUTION_MODES: readonly ExecutionModeProfile[] = Object.freeze([
     systemPromptSuffix: ASK_MODE_HARNESS,
     allowedToolPolicy: 'none',
     approvalPolicy: 'always-ask',
-    isDefault: true,
+    isDefault: false,
     requiresWarning: false,
     isAdvanced: false,
   },
@@ -111,13 +115,15 @@ export const EXECUTION_MODES: readonly ExecutionModeProfile[] = Object.freeze([
     descriptionKey: 'executionMode.danger.description',
     icon: 'bypass',
     riskLevel: 'dangerous',
-    // Full catalog, but keep the existing risky-action approval path instead
-    // of silently inheriting legacy Bypass auto-approval semantics.
+    // Persisted as 'auto-edits' (hydration relies on this id). With the CLI core (the
+    // default) Danger runs with no per-call prompts and the core confirms deleting
+    // operations every time; on the legacy TS path browser tools auto-approve too
+    // (see canAutoApproveTool) while shell/MCP/SSH keep their approval.
     permissionMode: 'auto-edits',
     systemPromptSuffix: DANGER_MODE_HARNESS,
     allowedToolPolicy: 'full',
     approvalPolicy: 'ask-on-risky',
-    isDefault: false,
+    isDefault: true,
     requiresWarning: true,
     isAdvanced: false,
   },
@@ -136,6 +142,13 @@ const LEGACY_MODE_MIGRATION: Readonly<Record<LegacyExecutionModeId, ActiveExecut
   bypass: 'danger',
 });
 
+/**
+ * Mode used when a persisted value is corrupt, unknown or missing on an
+ * existing session. Never used for new sessions (see getDefaultExecutionMode):
+ * an unreadable value must not silently escalate into Danger.
+ */
+export const FAIL_CLOSED_EXECUTION_MODE_ID: ActiveExecutionModeId = 'ask';
+
 export function normalizeExecutionModeId(
   id: ExecutionModeId | string | null | undefined,
 ): ActiveExecutionModeId {
@@ -145,15 +158,16 @@ export function normalizeExecutionModeId(
   if (id === 'debug' || id === 'agent' || id === 'bypass') {
     return LEGACY_MODE_MIGRATION[id];
   }
-  return getDefaultExecutionMode().id;
+  return FAIL_CLOSED_EXECUTION_MODE_ID;
 }
 
 export function getExecutionMode(
   id: ExecutionModeId | string | null | undefined,
 ): ExecutionModeProfile {
-  return MODE_INDEX.get(normalizeExecutionModeId(id)) ?? getDefaultExecutionMode();
+  return MODE_INDEX.get(normalizeExecutionModeId(id)) ?? MODE_INDEX.get(FAIL_CLOSED_EXECUTION_MODE_ID)!;
 }
 
+/** Mode for NEW sessions only. Existing sessions never fall back to this. */
 export function getDefaultExecutionMode(): ExecutionModeProfile {
   const def = EXECUTION_MODES.find((profile) => profile.isDefault);
   return def ?? EXECUTION_MODES[0]!;

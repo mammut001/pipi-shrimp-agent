@@ -62,6 +62,14 @@ export interface ComposerActionToolbarProps {
   /** Callback to reveal folder in Finder */
   onOpenFolder: () => void | Promise<void>;
 
+  // Terminal toggle
+  /** Whether to show the terminal toggle (desktop only) */
+  showTerminal?: boolean;
+  /** Whether the terminal panel is currently visible */
+  terminalPanelVisible?: boolean;
+  /** Callback to toggle the terminal panel */
+  onToggleTerminal?: () => void;
+
   // Send / Stop controls
   /** Whether the stop button should be shown instead of send */
   showStopControl: boolean;
@@ -80,7 +88,7 @@ export interface ComposerActionToolbarProps {
 /**
  * ComposerActionToolbar - Bottom action row for chat input:
  * execution mode dropdown, goal popover, MCP controls, image upload,
- * open-in-finder, and Send/Stop toggle button.
+ * open-in-finder, terminal toggle, and Send/Stop toggle button.
  */
 export function ComposerActionToolbar({
   density = 'default',
@@ -102,6 +110,9 @@ export function ComposerActionToolbar({
   onSaveGoal,
   onOpenSettings,
   onOpenFolder,
+  showTerminal = false,
+  terminalPanelVisible = false,
+  onToggleTerminal,
   showStopControl,
   sendStopAffordance,
   isDisabled,
@@ -115,8 +126,8 @@ export function ComposerActionToolbar({
   const isCompact = density === 'compact';
   const rowClass = actionRowClassName ?? (
     isCompact
-      ? 'flex items-center gap-0.5 pr-1 pb-1.5 flex-wrap'
-      : 'flex items-center gap-1 pr-2 pb-2 flex-wrap'
+      ? 'flex items-center gap-0.5 pb-1.5 flex-wrap'
+      : 'flex items-center gap-1 pb-2 flex-wrap'
   );
   const buttonClass = actionButtonClassName ?? (
     isCompact
@@ -215,6 +226,27 @@ export function ComposerActionToolbar({
         </svg>
       </button>
 
+      {/* Terminal toggle */}
+      {showTerminal && (
+        <button
+          onClick={onToggleTerminal}
+          type="button"
+          className={`${buttonClass} transition-colors ${
+            terminalPanelVisible
+              ? 'bg-gray-200 text-gray-800'
+              : 'hover:bg-gray-200 text-gray-500'
+          }`}
+          title={terminalPanelVisible ? t('chat.hideTerminal') : t('chat.showTerminal')}
+          aria-label={terminalPanelVisible ? t('chat.hideTerminal') : t('chat.showTerminal')}
+          aria-pressed={terminalPanelVisible}
+          data-testid="terminal-toggle-button"
+        >
+          <svg className={iconClass} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+          </svg>
+        </button>
+      )}
+
       {/* Busy hint when stop shown */}
       {showStopControl && resolvedAffordance.busyHintKey && (
         <span
@@ -234,7 +266,7 @@ export function ComposerActionToolbar({
           data-testid={resolvedAffordance.stopTestId}
           aria-label={t(resolvedAffordance.stopTitleKey)}
           title={t(resolvedAffordance.stopTitleKey)}
-          className={`${buttonClass} bg-red-600 hover:bg-red-700 text-white transition-colors`}
+          className={`${buttonClass} ml-auto bg-red-600 hover:bg-red-700 text-white transition-colors`}
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"
@@ -257,7 +289,7 @@ export function ComposerActionToolbar({
           data-testid={resolvedAffordance.sendTestId}
           aria-label={t('chat.send')}
           title={t('chat.send')}
-          className={`${buttonClass} bg-gray-900 hover:bg-gray-800 text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed`}
+          className={`${buttonClass} ml-auto bg-gray-900 hover:bg-gray-800 text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed`}
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"

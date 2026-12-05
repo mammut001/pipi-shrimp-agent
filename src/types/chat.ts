@@ -5,13 +5,15 @@
 
 import { ImportedFile } from './settings';
 import type { ImageAttachment } from './vision';
-import { getDefaultExecutionMode } from '@/services/executionMode';
+import { getDefaultExecutionMode, getExecutionMode, type ExecutionModeId } from '@/services/executionMode';
 
 export interface ChatSendOptions {
   allowBrowserTools?: boolean;
   attachments?: ImageAttachment[];
   /** Internal: auto-continue message triggered by session goal loop. */
   goalLoopContinuation?: boolean;
+  /** Internal: retry turn triggered by the completion gate (empty text / failed acceptance). */
+  completionRepairAttempt?: number;
 }
 
 // ============= Type Definitions =============
@@ -38,6 +40,7 @@ export interface Message {
   token_usage?: {                // Token usage for this message (assistant only)
     input_tokens: number;
     output_tokens: number;
+    cache_read_tokens?: number;
     model?: string;
   };
 }
@@ -94,8 +97,9 @@ export interface Session {
    * Chat execution mode (Ask / Plan / Danger). When present, this is the
    * source of truth for the composer; `permissionMode` is derived from it via
    * `resolvePermissionMode`. Historical Debug / Agent / Bypass ids hydrate
-   * into the three active modes. Older sessions without this field fall back
-   * to the default Ask mode and `permissionMode` is still honored.
+   * into the three active modes. Rows with a missing or corrupt value fail
+   * closed to Ask (never to the new-chat default, Danger) and `permissionMode` is
+   * still honored for legacy rows.
    */
   executionMode?: import('@/services/executionMode').ExecutionModeId;
 }
@@ -435,10 +439,19 @@ export const createMessage = (
 });
 
 /**
- * Helper function to create a new session
+ * Helper function to create a new session.
+ *
+ * New chats start in the registry default (Danger, like the CLI). Automated or
+ * remote paths that must not get tool access by accident pass an explicit
+ * `executionMode` (e.g. the Telegram mirror passes 'ask').
  */
-export const createSession = (title?: string, projectId?: string | null, model?: string): Session => {
-  const defaultMode = getDefaultExecutionMode();
+export const createSession = (
+  title?: string,
+  projectId?: string | null,
+  model?: string,
+  executionMode?: ExecutionModeId,
+): Session => {
+  const defaultMode = executionMode ? getExecutionMode(executionMode) : getDefaultExecutionMode();
   return {
     id: crypto.randomUUID(),
     title: title || 'Chat',

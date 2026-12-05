@@ -12,11 +12,6 @@ export function isSafeMarkdownHref(href: string | undefined): boolean {
   return !BLOCKED_HREF_SCHEMES.some((scheme) => normalized.startsWith(scheme));
 }
 
-/** Assistant chat markdown, rendered with rehype-raw. */
-export function sanitizeAssistantMarkdown(content: string): string {
-  return DOMPurify.sanitize(content);
-}
-
 /** Document-skill markdown preview. */
 export function sanitizeDocumentMarkdown(body: string): string {
   return DOMPurify.sanitize(body, { USE_PROFILES: { html: true } });

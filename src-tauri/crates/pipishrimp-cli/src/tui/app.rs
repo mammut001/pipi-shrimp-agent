@@ -1,0 +1,1528 @@
+//! TUI event loop (the only impure part): terminal, core connection, tasks.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use pipishrimp_protocol::{ClientKind, PermissionMode, SessionCreateParams};
+use ratatui::crossterm::event::{EnableBracketedPaste, Event as TermEvent, KeyEventKind};
+use ratatui::crossterm::execute;
+use tokio::sync::mpsc;
+
+use super::input::{self, History};
+use super::offer::{spawn_effect, AfterInstall, OfferEffect, OfferEvent};
+use super::render;
+use super::state::{Action, ChatState, Command};
+use super::term;
+use crate::client::ClientError;
+use crate::client::{turn_params, with_orchestrator, Client, EventRx};
+use crate::launcher::CoreLauncher;
+use crate::onboarding::resolve::{resolve, Overrides, ResolveError};
+use crate::onboarding::secrets::SecretStore;
+use crate::onboarding::state::{Action as OAction, OnboardState};
+use crate::onboarding::{self, config, validate};
+use crate::plugin_net::{BoxFut, OfferPlan, PluginInstaller, RegistryInstaller};
+use crate::session;
+
+enum Mode {
+    Chat,
+    Onboard(Box<OnboardState>),
+}
+
+/// What `handle_action` needs for plugin offers.
+struct Services {
+    installer: Arc<dyn PluginInstaller>,
+    offer_tx: mpsc::UnboundedSender<OfferEvent>,
+    int_tx: mpsc::UnboundedSender<Internal>,
+    /// pid of the running `research run` child, if any.
+    research: Arc<std::sync::Mutex<Option<u32>>>,
+}
+
+/// Installer used when there is no config/data directory (offers then explain why).
+struct NoInstaller;
+
+impl PluginInstaller for NoInstaller {
+    fn prepare(&self, _plugin: &str) -> BoxFut<Result<OfferPlan, String>> {
+        Box::pin(async {
+            Err("no config/data directory available (set PIPISHRIMP_CONFIG_DIR and PIPI_SHRIMP_DATA_DIR)".to_string())
+        })
+    }
+    fn install(&self, _plan: OfferPlan) -> BoxFut<Result<String, String>> {
+        Box::pin(async { Err("nothing to install".to_string()) })
+    }
+}
+
+/// Set by `pipishrimp -c` (via `request_continue`); consumed by the first connect.
+static CONTINUE_LATEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn request_continue() {
+    CONTINUE_LATEST.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+enum Internal {
+    Validation(Result<(), String>),
+    Models(Result<Vec<String>, String>),
+    Sessions(Vec<(String, String)>),
+    /// A line from the background research loop.
+    Note(String),
+}
+
+pub async fn run_tui(
+    launcher: &dyn CoreLauncher,
+    store: Arc<dyn SecretStore>,
+) -> anyhow::Result<()> {
+    run_tui_with_commands(launcher, store, vec![]).await
+}
+
+/// Like [`run_tui`], with extra slash commands (e.g. from plugins) added to the
+/// autocomplete catalog. They never shadow built-ins. Accepted plugin offers install from the
+/// registry configured for this process.
+pub async fn run_tui_with_commands(
+    launcher: &dyn CoreLauncher,
+    store: Arc<dyn SecretStore>,
+    extra: Vec<super::commands::CommandEntry>,
+) -> anyhow::Result<()> {
+    let installer: Arc<dyn PluginInstaller> = match RegistryInstaller::from_process() {
+        Some(i) => Arc::new(i),
+        None => Arc::new(NoInstaller),
+    };
+    run(launcher, store, false, extra, installer).await
+}
+
+/// Like [`run_tui_with_commands`] with an explicit installer (tests, demos).
+pub async fn run_tui_with_installer(
+    launcher: &dyn CoreLauncher,
+    store: Arc<dyn SecretStore>,
+    extra: Vec<super::commands::CommandEntry>,
+    installer: Arc<dyn PluginInstaller>,
+) -> anyhow::Result<()> {
+    run(launcher, store, false, extra, installer).await
+}
+
+/// `pipishrimp login` / `config`: onboarding only, then exit.
+pub async fn run_login(store: Arc<dyn SecretStore>) -> anyhow::Result<()> {
+    struct NoCore;
+    impl CoreLauncher for NoCore {
+        fn launch(&self) -> anyhow::Result<Box<dyn crate::client::Transport>> {
+            anyhow::bail!("login does not start a core")
+        }
+    }
+    run(&NoCore, store, true, vec![], Arc::new(NoInstaller)).await
+}
+
+async fn next_event(rx: &mut Option<EventRx>) -> Option<pipishrimp_protocol::EventEnvelope> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn try_resolve(
+    store: &dyn SecretStore,
+) -> Result<crate::onboarding::resolve::Resolved, ResolveError> {
+    let cfg = config::load().ok().flatten();
+    resolve(
+        &Overrides::default(),
+        cfg.as_ref(),
+        &|k| std::env::var(k).ok(),
+        store,
+    )
+}
+
+async fn run(
+    launcher: &dyn CoreLauncher,
+    store: Arc<dyn SecretStore>,
+    login_only: bool,
+    extra_commands: Vec<super::commands::CommandEntry>,
+    installer: Arc<dyn PluginInstaller>,
+) -> anyhow::Result<()> {
+    let mut chat = ChatState::default();
+    chat.catalog.extend(extra_commands);
+    chat.agents.cfg = config::load_orchestrator();
+    chat.mouse = !login_only && config::load_mouse();
+    if !login_only {
+        chat.context = session::ContextLoader::from_process();
+        // Repo-supplied context is untrusted: show what was loaded.
+        for line in chat.context.notices() {
+            chat.notice(line);
+        }
+    }
+    let hist_path = input::history_path();
+    if let Some(p) = &hist_path {
+        chat.history = History::from_entries(input::load_history(p));
+    }
+    let mut client: Option<Client> = None;
+    let mut events: Option<EventRx> = None;
+    let mut mode = Mode::Chat;
+
+    let first = try_resolve(store.as_ref());
+    match &first {
+        _ if login_only => mode = Mode::Onboard(Box::new(OnboardState::from_process_env())),
+        Err(ResolveError::NotConfigured(_)) => mode = Mode::Onboard(Box::new(OnboardState::from_process_env())),
+        Err(e) => chat.notice(format!("provider config problem: {e}\n  fix it, then type /retry (or /provider to reconfigure)")),
+        Ok(_) => {}
+    }
+    if let (Mode::Chat, Ok(r)) = (&mode, &first) {
+        connect(launcher, &mut chat, &mut client, &mut events, Some(r)).await;
+    }
+
+    let (key_tx, mut key_rx) = mpsc::unbounded_channel::<TermEvent>();
+    std::thread::spawn(move || loop {
+        use ratatui::crossterm::event;
+        if key_tx.is_closed() {
+            break;
+        }
+        if event::poll(Duration::from_millis(100)).unwrap_or(false) {
+            match event::read() {
+                Ok(e) => {
+                    if key_tx.send(e).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let (int_tx, mut int_rx) = mpsc::unbounded_channel::<Internal>();
+    let (offer_tx, mut offer_rx) = mpsc::unbounded_channel::<OfferEvent>();
+    let svc = Services {
+        installer,
+        offer_tx,
+        int_tx: int_tx.clone(),
+        research: Arc::new(std::sync::Mutex::new(None)),
+    };
+
+    let mut terminal = ratatui::init();
+    term::chain_panic_hook();
+    // Closing the terminal window (SIGHUP) or `kill` (SIGTERM) must not leave a running command
+    // behind: tools run in their own process groups, out of the signal's reach. Ctrl-C is a key
+    // press in raw mode and is handled by the event loop.
+    #[cfg(unix)]
+    {
+        let research = svc.research.clone();
+        tokio::spawn(async move {
+            use tokio::signal::unix::{signal, SignalKind};
+            let (Ok(mut term), Ok(mut hup)) = (
+                signal(SignalKind::terminate()),
+                signal(SignalKind::hangup()),
+            ) else {
+                return;
+            };
+            let code = tokio::select! { _ = term.recv() => 143, _ = hup.recv() => 129 };
+            term::restore_terminal();
+            if let Some(pid) = *research.lock().unwrap() {
+                // `research run` takes its own agent down on SIGTERM
+                unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+            }
+            pipishrimp_engine::tools::process_manager::kill_all();
+            pipishrimp_core::completion::acceptance::kill_running();
+            pipishrimp_plugins::supervisor::shutdown_all();
+            std::process::exit(code);
+        });
+    }
+    // Stray stderr writes (from the in-process core, panics in tasks, ...) must not
+    // corrupt the alternate screen; keep them in a log until we exit.
+    let _stderr_guard = term::log_path().and_then(|p| term::StderrGuard::redirect(&p));
+    let _ = terminal.clear();
+    let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+    term::set_mouse_capture(chat.mouse);
+    let mut ticker = tokio::time::interval(Duration::from_millis(200));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let result = async {
+        loop {
+            terminal.draw(|f| match &mode {
+                Mode::Chat => render::draw(f, &chat),
+                Mode::Onboard(o) => onboarding::render::draw(f, o),
+            })?;
+            tokio::select! {
+                Some(te) = key_rx.recv() => {
+                    match (&mut mode, te) {
+                        (Mode::Onboard(o), TermEvent::Key(k)) if k.kind != KeyEventKind::Release => {
+                            match o.on_key(k) {
+                                OAction::None => {}
+                                OAction::Cancel => {
+                                    if login_only { break; }
+                                    mode = Mode::Chat;
+                                }
+                                OAction::StartValidation => {
+                                    if let Some(out) = o.outcome() {
+                                        let tx = int_tx.clone();
+                                        tokio::spawn(async move {
+                                            let r = validate::validate_key(
+                                                out.provider.style, &out.config.base_url.clone()
+                                                    .unwrap_or_else(|| out.provider.base_url.to_string()),
+                                                &out.api_key).await;
+                                            let _ = tx.send(Internal::Validation(r));
+                                        });
+                                    }
+                                }
+                                OAction::Save => {
+                                    if let Some(out) = o.outcome() {
+                                        let r = onboarding::persist(&out, store.as_ref())
+                                            .map_err(|e| e.to_string());
+                                        o.saved_note = Some(format!(
+                                            "{} / {}", out.provider.name,
+                                            out.config.model.clone().unwrap_or_default()));
+                                        o.set_saved(r);
+                                    }
+                                }
+                                OAction::Finished => {
+                                    if login_only { break; }
+                                    mode = Mode::Chat;
+                                    match try_resolve(store.as_ref()) {
+                                        Ok(r) => {
+                                            connect(launcher, &mut chat, &mut client, &mut events, Some(&r)).await;
+                                        }
+                                        Err(e) => chat.notice(format!("{e}")),
+                                    }
+                                }
+                            }
+                        }
+                        (Mode::Onboard(o), TermEvent::Paste(t)) => o.on_paste(&t),
+                        (Mode::Chat, TermEvent::Paste(t)) => {
+                            chat.on_paste(&t);
+                            request_arg_data(&mut chat, client.as_ref(), &int_tx);
+                        }
+                        (Mode::Chat, TermEvent::Mouse(m)) => chat.on_mouse(m),
+                        (Mode::Chat, TermEvent::Key(k)) if k.kind != KeyEventKind::Release => {
+                            let action = chat.on_key(k);
+                            request_arg_data(&mut chat, client.as_ref(), &int_tx);
+                            if let (Action::Submit(text), Some(p)) = (&action, &hist_path) {
+                                input::append_history(p, text);
+                            }
+                            if action == Action::Redraw {
+                                let _ = terminal.clear();
+                            }
+                            if handle_action(action, &mut chat, &mut client, &mut events, &mut mode, launcher, store.as_ref(), &svc).await {
+                                break;
+                            }
+                            // A handler may have opened a picker (prefilled input): load its list.
+                            chat.sync_menu();
+                            request_arg_data(&mut chat, client.as_ref(), &int_tx);
+                        }
+                        _ => {}
+                    }
+                }
+                _ = ticker.tick() => {
+                    chat.tick = chat.tick.wrapping_add(1);
+                    // Pick up the live model list fetched in the background (no keypress needed).
+                    if let Mode::Onboard(o) = &mut mode {
+                        o.poll_models();
+                    }
+                }
+                Some(i) = int_rx.recv() => {
+                    match i {
+                        Internal::Models(r) => chat.set_models(r),
+                        Internal::Sessions(l) => chat.set_sessions(l),
+                        Internal::Note(line) => chat.notice(line),
+                        Internal::Validation(r) => {
+                            if let Mode::Onboard(o) = &mut mode {
+                                o.set_validation(r);
+                            }
+                        }
+                    }
+                }
+                Some(ev) = offer_rx.recv() => {
+                    let effect = chat.offer_event(ev);
+                    handle_offer_effect(effect, &mut chat, &client, &svc).await;
+                }
+                ev = next_event(&mut events) => {
+                    match ev {
+                        Some(env) => {
+                            chat.apply_event(env);
+                            // `/goal`: a finished turn that did not reach the goal gets another.
+                            if let Some(prompt) = chat.goal_after_turn() {
+                                let n = chat.goal.as_ref().map_or(0, |g| g.turns);
+                                let shown = format!(
+                                    "\u{21bb} goal not met yet; continuing (turn {n}/{})",
+                                    crate::goal::MAX_TURNS
+                                );
+                                send_user_turn(&mut chat, &client, &shown, &prompt).await;
+                            }
+                        }
+                        None => {
+                            events = None;
+                            client = None;
+                            chat.orch_panel = None;
+                            chat.busy = false;
+                            chat.notice("core connection closed");
+                        }
+                    }
+                }
+                else => break,
+            }
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    term::restore_terminal();
+    // An untouched session this chat created is not worth keeping.
+    if let Some(id) = chat.empty_new_session.take() {
+        chat.discard.push(id);
+    }
+    if let Some(c) = client.as_ref() {
+        flush_discards(c, &mut chat).await;
+    }
+    // A research run started with /research run must not outlive the chat: SIGINT makes it
+    // kill its agent and eval process groups and clean up its worktree, then exit.
+    #[cfg(unix)]
+    let running_research = *svc.research.lock().unwrap();
+    #[cfg(unix)]
+    if let Some(pid) = running_research {
+        unsafe { libc::kill(pid as i32, libc::SIGINT) };
+        for _ in 0..30 {
+            if unsafe { libc::kill(pid as i32, 0) } != 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    drop(_stderr_guard);
+    result
+}
+
+async fn connect(
+    launcher: &dyn CoreLauncher,
+    chat: &mut ChatState,
+    client: &mut Option<Client>,
+    events: &mut Option<EventRx>,
+    resolved: Option<&crate::onboarding::resolve::Resolved>,
+) {
+    let res: anyhow::Result<()> = async {
+        if client.is_none() {
+            let (c, e) = Client::connect(launcher.launch()?);
+            *client = Some(c);
+            *events = Some(e);
+        }
+        let c = client.as_ref().unwrap();
+        let sid = session::start(
+            c,
+            ClientKind::Tui,
+            vec!["permission.prompt".into()],
+            resolved,
+        )
+        .await?;
+        chat.model = resolved.map(|r| r.model.clone());
+        chat.price = chat.model.as_deref().and_then(price_of);
+        // Remembered in memory for the lazy `/model <prefix>` list (never printed or logged).
+        chat.model_source = resolved.map(|r| super::menu::ModelSource {
+            style: r.provider.style,
+            base_url: r.base_url.clone(),
+            api_key: r.api_key.clone(),
+        });
+        chat.models_fetch = super::menu::Fetch::Idle;
+        chat.arg_data.models.clear();
+        chat.orch_refresh_marks();
+        chat.arg_data.model_fallback = resolved
+            .map(|r| r.provider.models.iter().map(|m| m.to_string()).collect())
+            .unwrap_or_default();
+        if let Some(old) = chat.empty_new_session.take() {
+            chat.discard.push(old);
+        }
+        chat.empty_new_session = Some(sid.clone());
+        sweep_empty_sessions(c, Some(&sid)).await;
+        chat.reset_session(sid);
+        // `pipishrimp -c`: continue this folder's latest session (first connect only).
+        if CONTINUE_LATEST.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            continue_latest(c, chat).await;
+            flush_discards(c, chat).await;
+        }
+        // A saved `[orchestrator] enabled = true` applies to every new session.
+
+        if chat.agents.enabled() {
+            match c.config_set_orchestrator(&chat.agents.cfg).await {
+                Ok(()) => {}
+                Err(ClientError::Rpc(e))
+                    if e.code == pipishrimp_protocol::error_code::METHOD_NOT_FOUND =>
+                {
+                    chat.notice("this core does not support orchestrator mode");
+                }
+                Err(e) => chat.notice(format!("could not enable orchestrator mode: {e}")),
+            }
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = res {
+        *client = None;
+        *events = None;
+        chat.blocks.push(super::state::Block::Error(format!(
+            "could not start core: {e}"
+        )));
+    }
+}
+
+/// Start the lazy background fetches the completion menu asked for; never blocks.
+fn request_arg_data(
+    chat: &mut ChatState,
+    client: Option<&Client>,
+    tx: &mpsc::UnboundedSender<Internal>,
+) {
+    if let Some(src) = chat.take_models_request() {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let r = onboarding::models::fetch_models(src.style, &src.base_url, &src.api_key).await;
+            let _ = tx.send(Internal::Models(r));
+        });
+    }
+    if chat.take_sessions_request() {
+        match client.cloned() {
+            Some(c) => {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(list) = c.session_list().await {
+                        let rows = list
+                            .into_iter()
+                            .map(|s| (s.session_id, s.title.unwrap_or_default()))
+                            .collect();
+                        let _ = tx.send(Internal::Sessions(rows));
+                    }
+                });
+            }
+            None => chat.set_sessions(vec![]),
+        }
+    }
+}
+
+/// Send one user turn. `display` is what the transcript shows (what the user typed); `prompt` is
+/// what the model receives (differs when a plugin slash command was expanded).
+async fn send_user_turn(
+    chat: &mut ChatState,
+    client: &Option<Client>,
+    display: &str,
+    prompt: &str,
+) {
+    let (Some(c), Some(sid)) = (client.as_ref(), chat.session_id.clone()) else {
+        chat.notice("not connected to a core");
+        return;
+    };
+    if chat.context.refresh() {
+        chat.notice("context files changed:");
+        for line in chat.context.notices() {
+            chat.notice(line);
+        }
+    }
+    chat.begin_turn(display);
+    let mut params = turn_params(&sid, prompt, Some(PermissionMode::AllowAll), vec![]);
+    params.model = chat.model.clone();
+    params.overrides.system_prompt = chat.context.system_prompt();
+    let params = with_orchestrator(
+        params,
+        chat.agents.enabled().then(|| chat.agents.cfg.clone()),
+    );
+    if let Err(e) = c.turn_send_after_turn(params).await {
+        chat.busy = false;
+        chat.blocks.push(super::state::Block::Error(e.to_string()));
+    }
+}
+
+/// Sessions nobody ever wrote to: still the default title, never touched since creation, and old
+/// enough that no open chat is about to use them. Chats that were killed (closed terminal, SIGKILL)
+/// cannot clean up after themselves, so the next chat does it.
+pub(crate) fn stale_empty_sessions(
+    list: &[crate::client::SessionSummary],
+    now_ms: i64,
+    current: Option<&str>,
+    in_scope: impl Fn(&crate::client::SessionSummary) -> bool,
+) -> Vec<String> {
+    const MIN_AGE_MS: i64 = 60 * 60 * 1000;
+    list.iter()
+        .filter(|s| Some(s.session_id.as_str()) != current)
+        .filter(|s| in_scope(s))
+        .filter(|s| s.title.as_deref() == Some("CLI session"))
+        .filter(|s| match (s.created_at, s.updated_at) {
+            (Some(c), Some(u)) => c == u && now_ms - c > MIN_AGE_MS,
+            _ => false,
+        })
+        .take(50)
+        .map(|s| s.session_id.clone())
+        .collect()
+}
+
+async fn sweep_empty_sessions(c: &Client, current: Option<&str>) {
+    let Ok(list) = c.session_list().await else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    // Only this folder's: another folder's chat (or the desktop app) may still be about to use theirs.
+    for id in stale_empty_sessions(&list, now, current, in_this_folder) {
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(2), c.session_delete(&id)).await;
+    }
+}
+
+/// List price `(input, output)` USD per million tokens for a model id, from the bundled table.
+fn price_of(model: &str) -> Option<(f64, f64)> {
+    use pipishrimp_core::PricingProvider;
+    pipishrimp_runtime::pricing::EnginePricing::load()
+        .price(model)
+        .map(|p| (p.input_per_million, p.output_per_million))
+}
+
+/// Delete the empty sessions queued in `chat.discard` (best effort, never blocks for long).
+async fn flush_discards(c: &Client, chat: &mut ChatState) {
+    for id in chat.discard.drain(..).collect::<Vec<_>>() {
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(2), c.session_delete(&id)).await;
+    }
+}
+
+/// Same folder as the process working directory (symlinks resolved on both sides).
+fn in_this_folder(s: &crate::client::SessionSummary) -> bool {
+    let (Some(folder), Ok(cwd)) = (s.project_folder.as_deref(), std::env::current_dir()) else {
+        return false;
+    };
+    let norm = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    norm(std::path::Path::new(folder)) == norm(&cwd)
+}
+
+fn age(updated_ms: i64, now_ms: i64) -> String {
+    let s = ((now_ms - updated_ms) / 1000).max(0);
+    match s {
+        0..=89 => "just now".into(),
+        90..=5399 => format!("{} min ago", s / 60),
+        5400..=129_599 => format!("{} h ago", s / 3600),
+        _ => format!("{} d ago", s / 86_400),
+    }
+}
+
+/// Newest first; this folder's sessions unless `all`. `id  title  (age)`.
+pub(crate) fn session_lines(
+    list: &[crate::client::SessionSummary],
+    all: bool,
+    max: usize,
+) -> Vec<String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let mut v: Vec<&crate::client::SessionSummary> =
+        list.iter().filter(|s| all || in_this_folder(s)).collect();
+    v.sort_by_key(|s| std::cmp::Reverse(s.updated_at.unwrap_or(0)));
+    v.iter()
+        .take(max)
+        .map(|s| {
+            let title = s
+                .title
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| "(untitled)".into());
+            let when = s
+                .updated_at
+                .map(|u| format!("  ({})", age(u, now)))
+                .unwrap_or_default();
+            format!("{}  {title}{when}", s.session_id)
+        })
+        .collect()
+}
+
+/// Switch to a resumed session and show where the conversation stopped.
+fn apply_resume(chat: &mut ChatState, r: crate::client::ResumeInfo) {
+    if let Some(old) = chat.empty_new_session.take() {
+        chat.discard.push(old);
+    }
+    chat.reset_session(r.session_id.clone());
+    chat.notice(format!(
+        "resumed {} ({} messages)",
+        r.session_id, r.message_count
+    ));
+    for m in r.recent {
+        chat.blocks.push(if m.role == "user" {
+            super::state::Block::User(m.text)
+        } else {
+            super::state::Block::Assistant(m.text)
+        });
+    }
+}
+
+/// `pipishrimp -c`: pick up this folder's most recent session instead of a fresh one.
+async fn continue_latest(c: &Client, chat: &mut ChatState) {
+    let list = match c.session_list().await {
+        Ok(l) => l,
+        Err(e) => return chat.notice(format!("could not list sessions: {e}")),
+    };
+    let current = chat.session_id.clone();
+    let latest = list
+        .iter()
+        .filter(|s| in_this_folder(s) && Some(&s.session_id) != current.as_ref())
+        .max_by_key(|s| s.updated_at.unwrap_or(0));
+    match latest {
+        None => chat.notice("no earlier session for this folder; starting a new one"),
+        Some(s) => match c.session_resume(&s.session_id).await {
+            Ok(r) => apply_resume(chat, r),
+            Err(e) => chat.notice(format!("could not resume {}: {e}", s.session_id)),
+        },
+    }
+}
+
+/// `/research run|status|stop`: drive the loop as a child process so its output streams
+/// into the transcript while the chat stays usable.
+fn research_command(arg: &str, chat: &mut ChatState, svc: &Services) {
+    use crate::research as r;
+    let repo = match std::env::current_dir()
+        .map_err(anyhow::Error::from)
+        .and_then(|d| r::git::toplevel(&d))
+    {
+        Ok(p) => p,
+        Err(e) => return chat.notice(format!("research: {e}")),
+    };
+    match arg {
+        "status" => chat.notice(r::status_text(&repo).trim_end().to_string()),
+        "stop" => match *svc.research.lock().unwrap() {
+            #[cfg(unix)]
+            Some(pid) => {
+                // SIGINT = "finish the current experiment, then stop".
+                unsafe { libc::kill(pid as i32, libc::SIGINT) };
+                chat.notice("research: stopping (the experiment in progress is discarded)...");
+            }
+            _ => chat.notice("research: nothing is running"),
+        },
+        "run" => {
+            if svc.research.lock().unwrap().is_some() {
+                return chat.notice("research: already running (/research stop to end it)");
+            }
+            if let Err(e) = r::load_brief(&repo) {
+                return chat.notice(format!(
+                    "research: {e}\nrun /research (no argument) to plan one with the agent"
+                ));
+            }
+            let exe = match std::env::current_exe() {
+                Ok(e) => e,
+                Err(e) => return chat.notice(format!("research: {e}")),
+            };
+            let mut cmd = tokio::process::Command::new(exe);
+            cmd.args(["research", "run"])
+                .current_dir(&repo)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => return chat.notice(format!("research: could not start: {e}")),
+            };
+            *svc.research.lock().unwrap() = child.id();
+            chat.notice("research: started in the background (/research status, /research stop)");
+            let tx = svc.int_tx.clone();
+            let slot = svc.research.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, BufReader};
+                let out = child.stdout.take().map(|s| BufReader::new(s).lines());
+                let err = child.stderr.take().map(|s| BufReader::new(s).lines());
+                let tx2 = tx.clone();
+                let a = async move {
+                    if let Some(mut l) = out {
+                        while let Ok(Some(line)) = l.next_line().await {
+                            let _ = tx2.send(Internal::Note(format!("research: {line}")));
+                        }
+                    }
+                };
+                let tx3 = tx.clone();
+                let b = async move {
+                    if let Some(mut l) = err {
+                        while let Ok(Some(line)) = l.next_line().await {
+                            let _ = tx3.send(Internal::Note(format!("research: {line}")));
+                        }
+                    }
+                };
+                tokio::join!(a, b);
+                let code = child.wait().await.ok().and_then(|s| s.code());
+                *slot.lock().unwrap() = None;
+                let _ = tx.send(Internal::Note(format!(
+                    "research: finished (exit {})",
+                    code.map(|c| c.to_string())
+                        .unwrap_or_else(|| "signal".into())
+                )));
+            });
+        }
+        other => chat.notice(format!(
+            "research: unknown option `{other}` (run, status, stop)"
+        )),
+    }
+}
+
+/// Returns true to quit.
+#[allow(clippy::too_many_arguments)]
+async fn handle_action(
+    action: Action,
+    chat: &mut ChatState,
+    client: &mut Option<Client>,
+    events: &mut Option<EventRx>,
+    mode: &mut Mode,
+    launcher: &dyn CoreLauncher,
+    store: &dyn SecretStore,
+    svc: &Services,
+) -> bool {
+    match action {
+        Action::None | Action::Redraw => {}
+        Action::Quit | Action::Command(Command::Quit) => return true,
+        Action::Cancel => {
+            if chat.goal.take().is_some() {
+                chat.notice("goal dropped (cancelled)");
+            }
+            if let (Some(c), Some(sid)) = (client.clone(), chat.session_id.clone()) {
+                let tid = chat.turn_id.clone();
+                tokio::spawn(async move {
+                    let _ = c.turn_cancel(&sid, tid).await;
+                });
+            }
+        }
+        Action::CancelAgent(id) => {
+            if let Some(c) = client.clone() {
+                tokio::spawn(async move {
+                    let _ = c.agent_cancel(&id).await;
+                });
+            }
+        }
+        Action::Permission(id, d) => {
+            if let Some(c) = client.clone() {
+                tokio::spawn(async move {
+                    let _ = c.permission_respond(&id, d).await;
+                });
+            }
+        }
+        Action::Offer(effect) => handle_offer_effect(effect, chat, client, svc).await,
+        Action::OrchSync(s) => sync_orchestrator(chat, client.as_ref(), &s).await,
+        Action::Submit(text) => send_user_turn(chat, client, &text, &text).await,
+        Action::Command(cmd) => match cmd {
+            Command::Help => {
+                let t = super::state::help_text(&chat.catalog);
+                chat.notice(t);
+            }
+            Command::Context => {
+                chat.context.refresh();
+                let t = chat.context.describe();
+                chat.notice(t);
+            }
+            Command::Plugins => {
+                let t = crate::plugin_cmds::plugins_summary();
+                chat.notice(t);
+            }
+            Command::Research(None) => {
+                // The brief is written under .pipishrimp/: keep it out of `git status` from the start.
+                if let Ok(repo) = std::env::current_dir()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|d| crate::research::git::toplevel(&d))
+                {
+                    let _ = crate::research::git::exclude_state_dir(&repo);
+                }
+                send_user_turn(chat, client, "/research", crate::research::IDEATION_PROMPT).await;
+            }
+            Command::Research(Some(arg)) => research_command(&arg, chat, svc),
+            Command::Orchestrate(None) => orchestrate_setup(chat, client.as_ref(), store).await,
+            Command::Orchestrate(arg) => orchestrate(arg, chat, client.as_ref(), store, true).await,
+            Command::OrchestrateStatus => {
+                let t = chat.orch_status_text();
+                chat.notice(t);
+            }
+            Command::OrchestrateProfile(cmd) => {
+                orchestrate_profile(cmd, chat, client.as_ref()).await
+            }
+            Command::OrchestrateModel { worker, model } => {
+                orchestrate_model(worker, model, chat, client.as_ref()).await
+            }
+            Command::Agents { list } => {
+                if let (Some(c), Some(sid)) = (client.as_ref(), chat.session_id.clone()) {
+                    if let Ok(l) = c.agent_list(&sid).await {
+                        chat.agents.sync(&l);
+                    }
+                }
+                if chat.agents.workers.is_empty() && !chat.agents.enabled() {
+                    chat.notice(
+                        "no worker agents in this session (turn orchestrator mode on with /orchestrate on)",
+                    );
+                } else if chat.agents.workers.is_empty() && list {
+                    chat.notice("no worker agents yet; ask for something that can run in parallel");
+                } else if list {
+                    let t = chat.agents.describe();
+                    chat.notice(t);
+                } else {
+                    chat.agents.hidden = !chat.agents.hidden;
+                    chat.agents.collapsed = false;
+                    if chat.agents.hidden {
+                        chat.agents.focused = false;
+                        chat.notice("agents panel hidden (/agents shows it again)");
+                    }
+                }
+            }
+            Command::Provider => *mode = Mode::Onboard(Box::new(OnboardState::from_process_env())),
+            Command::Retry => {
+                if client.is_some() {
+                    chat.notice("already connected");
+                } else {
+                    match try_resolve(store) {
+                        Ok(r) => connect(launcher, chat, client, events, Some(&r)).await,
+                        Err(e) => chat.notice(format!("still not ready: {e}\n  fix it, then type /retry (or /provider to reconfigure)")),
+                    }
+                }
+            }
+            Command::Model(None) => chat.notice(format!(
+                "model: {}  (switch with /model <id>; `pipishrimp models` lists what your key can use)",
+                chat.model.as_deref().unwrap_or("(default)")
+            )),
+            Command::Model(Some(id)) => {
+                chat.price = price_of(&id);
+                chat.model = Some(id.clone());
+                // Non-secret setting only; the API key is never touched here.
+                let saved = match onboarding::config::load() {
+                    Ok(Some(mut cfg)) => {
+                        cfg.model = Some(id.clone());
+                        onboarding::config::save(&cfg).is_ok()
+                    }
+                    _ => false,
+                };
+                chat.notice(if saved {
+                    format!("model set to {id} (saved as your default)")
+                } else {
+                    format!("model set to {id} for this session")
+                });
+            }
+            Command::Unknown(t) => {
+                // A plugin slash command (`/review args` or `/plugin:review args`) expands to a
+                // prompt template that is sent as a normal turn; the transcript shows what was typed.
+                if let Some(exp) = chat.context.plugins().expand_command(&t) {
+                    if chat.busy {
+                        chat.notice("a turn is in progress (Ctrl-C to cancel)");
+                    } else {
+                        chat.notice(exp.notice);
+                        send_user_turn(chat, client, &t, &exp.prompt).await;
+                    }
+                } else {
+                    // An unknown command an uninstalled plugin is known to provide: offer it (once
+                    // per plugin and session, never when dismissed). Nothing is fetched yet.
+                    let offered = match crate::plugin_cmds::process_suggest_ctx() {
+                        Some(ctx) => chat.offer_for_unknown(&t, &ctx),
+                        None => false,
+                    };
+                    if !offered {
+                        let m = chat.catalog.unknown_message(&t);
+                        chat.notice(m);
+                    }
+                }
+            }
+            Command::Goal(None) => match &chat.goal {
+                Some(g) => chat.notice(format!(
+                    "goal: {} (turn {}/{}; /goal clear drops it)",
+                    g.text,
+                    g.turns,
+                    crate::goal::MAX_TURNS
+                )),
+                None => chat.notice("no goal set. /goal <condition> works until the condition holds."),
+            },
+            Command::Goal(Some(text)) => {
+                if chat.busy {
+                    chat.notice("a turn is in progress (Ctrl-C to cancel)");
+                } else {
+                    chat.goal = Some(super::state::GoalState { text: text.clone(), turns: 1 });
+                    let prompt = crate::goal::first_prompt(None, &text);
+                    send_user_turn(chat, client, &format!("/goal {text}"), &prompt).await;
+                }
+            }
+            Command::GoalClear => {
+                let had = chat.goal.take().is_some();
+                chat.notice(if had { "goal cleared (the current turn, if any, finishes)" } else { "no goal set" });
+            }
+            Command::Usage => {
+                let r = chat.usage_report();
+                chat.blocks.push(super::state::Block::Usage(r));
+            }
+            Command::Mouse(None) => {
+                let t = chat.mouse_text();
+                chat.notice(t);
+            }
+            Command::Mouse(Some(on)) => {
+                term::set_mouse_capture(on);
+                let t = chat.set_mouse(on);
+                chat.notice(t);
+            }
+            Command::Quit => return true,
+            other => {
+                let Some(c) = client.clone() else {
+                    chat.notice("not connected to a core");
+                    return false;
+                };
+                match other {
+                    Command::Sessions | Command::SessionsAll => match c.session_list().await {
+                        Ok(list) if list.is_empty() => chat.notice("no sessions"),
+                        Ok(list) => {
+                            chat.set_sessions(
+                                list.iter().map(|s| (s.session_id.clone(), s.title.clone().unwrap_or_default())).collect(),
+                            );
+                            let all = matches!(other, Command::SessionsAll);
+                            let shown = session_lines(&list, all, 15);
+                            if shown.is_empty() {
+                                chat.notice("no sessions for this folder (/sessions all lists every folder)");
+                            }
+                            for line in shown {
+                                chat.notice(line);
+                            }
+                        }
+                        Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
+                    },
+                    Command::Compact(focus) => match chat.session_id.clone() {
+                        _ if chat.busy => chat.notice("cannot compact while a turn is running"),
+                        None => chat.notice("no active session"),
+                        Some(sid) => {
+                            chat.notice("compacting context...");
+                            match c.session_compact(&sid, focus).await {
+                                // The `compaction` event already added the notice.
+                                Ok(r) if r.compacted => {}
+                                Ok(r) => chat.notice(format!(
+                                    "nothing compacted: {}",
+                                    r.reason.unwrap_or_default()
+                                )),
+                                Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
+                            }
+                        }
+                    },
+                    Command::Resume(id) => {
+                        match c.session_resume(&id).await {
+                            Ok(r) => apply_resume(chat, r),
+                            Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
+                        }
+                        flush_discards(&c, chat).await;
+                    }
+                    Command::Rename(title) => match chat.session_id.clone() {
+                        None => chat.notice("no active session"),
+                        Some(sid) => match c.session_rename(&sid, &title).await {
+                            Ok(()) => chat.notice(format!("session renamed to \"{title}\"")),
+                            Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
+                        },
+                    },
+                    Command::Delete(id) => {
+                        if chat.session_id.as_deref() == Some(id.as_str()) {
+                            chat.notice("this is the current session: /new first, then delete it");
+                        } else if chat.pending_delete.as_deref() != Some(id.as_str()) {
+                            let label = match c.session_list().await {
+                                Ok(l) => l
+                                    .into_iter()
+                                    .find(|s| s.session_id == id)
+                                    .map(|s| s.title.unwrap_or_default()),
+                                Err(_) => None,
+                            };
+                            match label {
+                                None => chat.notice(format!("no session {id}")),
+                                Some(t) => {
+                                    chat.pending_delete = Some(id.clone());
+                                    chat.notice(format!(
+                                        "/delete {id} removes \"{t}\" and its messages for good. Run the same command again to confirm."
+                                    ));
+                                }
+                            }
+                        } else {
+                            chat.pending_delete = None;
+                            match c.session_delete(&id).await {
+                                Ok(()) => chat.notice(format!("deleted {id}")),
+                                Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
+                            }
+                        }
+                    }
+                    Command::New => {
+                        let params = SessionCreateParams { model: chat.model.clone(), ..Default::default() };
+                        match c.session_create(params).await {
+                            Ok(r) => {
+                                if let Some(old) = chat.empty_new_session.take() {
+                                    chat.discard.push(old);
+                                }
+                                chat.empty_new_session = Some(r.session_id.clone());
+                                chat.reset_session(r.session_id);
+                                flush_discards(&c, chat).await;
+                            }
+                            Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        },
+    }
+    let _ = store;
+    false
+}
+
+/// Carry out what the offer state machine asked for.
+async fn handle_offer_effect(
+    effect: OfferEffect,
+    chat: &mut ChatState,
+    client: &Option<Client>,
+    svc: &Services,
+) {
+    match &effect {
+        OfferEffect::None => {}
+        OfferEffect::Fetch { .. } | OfferEffect::Install(_) => {
+            spawn_effect(&effect, &svc.installer, &svc.offer_tx)
+        }
+        OfferEffect::Dismiss { plugin } => {
+            if let Some(paths) = pipishrimp_plugins::Paths::from_env() {
+                if let Err(e) = pipishrimp_plugins::suggest::dismiss(&paths, plugin) {
+                    chat.notice(format!("could not remember that choice: {e}"));
+                }
+            }
+        }
+        OfferEffect::Installed { input } => {
+            // New commands and skills work now, without a restart: reload the registry, extend the
+            // autocomplete catalog (the next turn's system prompt picks up the skills block), and
+            // run what the user originally typed.
+            let reg = crate::plugin_cmds::load_registry();
+            match chat.after_install(reg, input) {
+                AfterInstall::Run { notice, prompt } => {
+                    chat.notice(notice);
+                    send_user_turn(chat, client, input, &prompt).await;
+                }
+                AfterInstall::Busy(cmd) => chat.notice(format!(
+                    "plugin installed; a turn is in progress, run {cmd} again when it finishes"
+                )),
+                AfterInstall::Missing(cmd) => chat.notice(format!(
+                    "plugin installed, but {cmd} did not become available (see /plugins)"
+                )),
+            }
+        }
+    }
+}
+
+/// `/orchestrate [on|off]`: switch the mode for this and future sessions.
+async fn orchestrate(
+    arg: Option<bool>,
+    chat: &mut ChatState,
+    client: Option<&Client>,
+    store: &dyn SecretStore,
+    with_hint: bool,
+) {
+    let on = arg.unwrap_or(!chat.agents.enabled());
+    // Keep whatever else the user saved under [orchestrator].
+    let mut settings = config::load()
+        .ok()
+        .flatten()
+        .and_then(|c| c.orchestrator)
+        .unwrap_or_default();
+    settings.enabled = on;
+    let mut suggested = None;
+    if on && settings.default_worker_model.is_none() {
+        if let Ok(r) = try_resolve(store) {
+            if r.provider.id == "anthropic" {
+                let fetch = validate::fetch_models(r.provider.style, &r.base_url, &r.api_key);
+                if let Ok(Ok(list)) = tokio::time::timeout(Duration::from_secs(4), fetch).await {
+                    suggested =
+                        crate::orchestrator::apply_suggestion(&mut settings, r.provider.id, &list);
+                }
+            }
+        }
+    }
+    let hint = if on && with_hint {
+        crate::orchestrator::take_worker_hint(&mut settings)
+    } else {
+        None
+    };
+    let saved = push_orchestrator(chat, client, &settings).await;
+    let workers = match (&suggested, &settings.default_worker_model) {
+        (Some(m), _) => {
+            format!("workers on {m} (suggested, the cheapest-looking model your key lists)")
+        }
+        (None, Some(m)) => format!("workers on {m}"),
+        (None, None) => "workers use the same model (choose one with /orchestrate worker)".into(),
+    };
+    chat.notice(if on {
+        format!(
+            "orchestrator mode on: the model delegates work to parallel agents; {workers}{}{}",
+            if saved { "" } else { " (this session only)" },
+            hint.map(|h| format!("\n{h}")).unwrap_or_default()
+        )
+    } else {
+        format!(
+            "orchestrator mode off{}",
+            if saved { "" } else { " (this session only)" }
+        )
+    });
+}
+
+/// Updates the in-memory config, tells the core and saves `settings` (never the API key).
+/// Returns whether the file was written.
+async fn push_orchestrator(
+    chat: &mut ChatState,
+    client: Option<&Client>,
+    settings: &config::OrchestratorSettings,
+) -> bool {
+    sync_orchestrator(chat, client, settings).await;
+    config::save_orchestrator(settings.clone())
+}
+
+/// Updates the in-memory config and tells the core (no file write).
+async fn sync_orchestrator(
+    chat: &mut ChatState,
+    client: Option<&Client>,
+    settings: &config::OrchestratorSettings,
+) {
+    chat.agents.cfg = settings.to_protocol();
+    chat.agents.clamp_selection();
+    if let Some(c) = client {
+        match c.config_set_orchestrator(&chat.agents.cfg).await {
+            Ok(()) => {}
+            Err(ClientError::Rpc(e))
+                if e.code == pipishrimp_protocol::error_code::METHOD_NOT_FOUND =>
+            {
+                chat.notice("this core does not support orchestrator mode yet");
+            }
+            Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
+        }
+    }
+}
+
+fn saved_orchestrator() -> config::OrchestratorSettings {
+    crate::orchestrator::saved()
+}
+
+/// Bare `/orchestrate`: turns the mode on (never off), then opens the model panel.
+/// Not while a turn is running.
+async fn orchestrate_setup(chat: &mut ChatState, client: Option<&Client>, store: &dyn SecretStore) {
+    if chat.busy {
+        chat.notice("a turn is in progress (Ctrl-C to cancel)");
+        return;
+    }
+    if !chat.agents.enabled() {
+        // The panel is the invitation: no separate one-time tip on this path.
+        orchestrate(Some(true), chat, client, store, false).await;
+    }
+    chat.orch_open();
+}
+
+/// `/orchestrate profile ...`: list, or change the named workers (saved at once, sent to the core).
+async fn orchestrate_profile(
+    cmd: crate::orchestrator::ProfileCmd,
+    chat: &mut ChatState,
+    client: Option<&Client>,
+) {
+    use crate::orchestrator::{apply_profile, profiles_text, ProfileCmd};
+    let mut settings = saved_orchestrator();
+    match &cmd {
+        ProfileCmd::List => chat.notice(format!("worker profiles:\n{}", profiles_text(&settings))),
+        ProfileCmd::Bad(usage) => chat.notice(usage.clone()),
+        _ => match apply_profile(&mut settings, &cmd) {
+            Ok(text) => {
+                let saved = push_orchestrator(chat, client, &settings).await;
+                chat.notice(format!(
+                    "{text}{}",
+                    if saved { "" } else { " (this session only)" }
+                ));
+                chat.orch_refresh_marks();
+            }
+            Err(e) => chat.notice(format!("/orchestrate profile: {e}")),
+        },
+    }
+}
+
+/// `/orchestrate main|worker [id]`: with an id set it; without, put the role in the input so the
+/// model popup (live list, built-in suggestions on failure) is the picker: Enter applies, Esc cancels.
+async fn orchestrate_model(
+    worker: bool,
+    model: Option<String>,
+    chat: &mut ChatState,
+    client: Option<&Client>,
+) {
+    let role = if worker { "worker" } else { "main" };
+    let Some(id) = model else {
+        chat.orch_refresh_marks();
+        chat.input.set(&format!("/orchestrate {role} "));
+        chat.notice(format!(
+            "pick the {} model: Up/Down choose, Enter applies, Esc cancels{}",
+            if worker {
+                "sub-agent (worker)"
+            } else {
+                "main agent"
+            },
+            if chat.model_source.is_some() {
+                " (your key's models load in the background; built-in suggestions until then)"
+            } else {
+                " (no key to list models with: built-in suggestions; type any id)"
+            }
+        ));
+        return;
+    };
+    let mut settings = saved_orchestrator();
+    match crate::orchestrator::choose_model(&mut settings, worker, &id) {
+        Ok(text) => {
+            let saved = push_orchestrator(chat, client, &settings).await;
+            chat.notice(format!(
+                "{text}{}",
+                if saved { "" } else { " (this session only)" }
+            ));
+            chat.orch_refresh_marks();
+        }
+        Err(e) => chat.notice(format!("/orchestrate {role}: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bare_orchestrate_turns_on_never_off_and_opens_the_panel() {
+        use crate::onboarding::secrets::MemorySecretStore;
+        let dir = tempfile::tempdir().unwrap();
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
+        // A suggested default is already stored, so no model list is fetched (no network).
+        config::save(&config::Config {
+            provider: Some("anthropic".into()),
+            orchestrator: Some(config::OrchestratorSettings {
+                default_worker_model: Some("haiku-s".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        let store = MemorySecretStore::default();
+        // A running turn: notice only, nothing opens or changes.
+        let mut chat = ChatState {
+            busy: true,
+            ..Default::default()
+        };
+        orchestrate_setup(&mut chat, None, &store).await;
+        assert!(!chat.agents.enabled() && chat.orch_panel.is_none());
+        assert!(format!("{:?}", chat.blocks).contains("a turn is in progress"));
+        // Idle and off: it turns on and the panel opens, the input untouched.
+        chat.busy = false;
+        orchestrate_setup(&mut chat, None, &store).await;
+        assert!(chat.agents.enabled() && saved_orchestrator().enabled);
+        assert!(chat.orch_panel.is_some() && chat.input.is_empty());
+        assert!(!saved_orchestrator().worker_hint_shown);
+        // Already on: it never switches off, it just opens the panel again.
+        chat.orch_panel = None;
+        orchestrate_setup(&mut chat, None, &store).await;
+        assert!(chat.agents.enabled() && saved_orchestrator().enabled);
+        assert!(chat.orch_panel.is_some());
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
+    }
+
+    #[tokio::test]
+    async fn orchestrate_model_choices_persist_and_the_hint_shows_once() {
+        // Temp config dir (thread-local); the keychain is never touched: no store is used.
+        let dir = tempfile::tempdir().unwrap();
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
+        config::save(&config::Config {
+            provider: Some("anthropic".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut chat = ChatState::default();
+        let last = |c: &ChatState| match c.blocks.last() {
+            Some(super::super::state::Block::Notice(n)) => n.clone(),
+            _ => String::new(),
+        };
+        // No id: the role goes into the input so the model popup is the picker.
+        orchestrate_model(true, None, &mut chat, None).await;
+        assert_eq!(chat.input.text(), "/orchestrate worker ");
+        assert!(saved_orchestrator().default_worker_model.is_none());
+        // An id applies, persists and names role and model.
+        orchestrate_model(true, Some("cheap-1".into()), &mut chat, None).await;
+        assert!(last(&chat).contains("worker") && last(&chat).contains("cheap-1"));
+        orchestrate_model(false, Some("big-1".into()), &mut chat, None).await;
+        assert!(last(&chat).contains("main agent") && last(&chat).contains("big-1"));
+        orchestrate_model(false, Some("bad id".into()), &mut chat, None).await;
+        let s = saved_orchestrator();
+        assert_eq!(s.default_worker_model.as_deref(), Some("cheap-1"));
+        assert_eq!(s.orchestrator_model.as_deref(), Some("big-1"));
+        assert!(s.worker_model_chosen);
+        let wire = config::load_orchestrator();
+        assert_eq!(wire.default_worker_model.as_deref(), Some("cheap-1"));
+        assert_eq!(wire.orchestrator_model.as_deref(), Some("big-1"));
+        assert!(chat.orch_status_text().contains("cheap-1 (your choice)"));
+        // The API-key related config fields are untouched.
+        assert_eq!(
+            config::load().unwrap().unwrap().provider.as_deref(),
+            Some("anthropic")
+        );
+        // One-time hint: shown by the first take, recorded in the config, then never again.
+        let mut fresh = saved_orchestrator();
+        fresh.worker_model_chosen = false;
+        fresh.default_worker_model = None;
+        fresh.orchestrator_model = None;
+        assert!(crate::orchestrator::take_worker_hint(&mut fresh).is_some());
+        assert!(config::save_orchestrator(fresh));
+        assert!(saved_orchestrator().worker_hint_shown);
+        let mut again = saved_orchestrator();
+        assert!(crate::orchestrator::take_worker_hint(&mut again).is_none());
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
+    }
+    use crate::client::SessionSummary;
+
+    fn s(id: &str, title: Option<&str>, updated: i64, folder: Option<&str>) -> SessionSummary {
+        SessionSummary {
+            session_id: id.into(),
+            title: title.map(Into::into),
+            created_at: None,
+            updated_at: Some(updated),
+            project_folder: folder.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn ages_read_naturally() {
+        assert_eq!(age(1000, 1000), "just now");
+        assert_eq!(age(0, 5 * 60 * 1000), "5 min ago");
+        assert_eq!(age(0, 3 * 3600 * 1000), "3 h ago");
+        assert_eq!(age(0, 3 * 86_400 * 1000), "3 d ago");
+        assert_eq!(age(5000, 1000), "just now", "future timestamps clamp");
+    }
+
+    #[test]
+    fn sessions_are_filtered_to_this_folder_newest_first() {
+        let here = std::env::current_dir().unwrap();
+        let here = here.to_string_lossy().to_string();
+        let list = vec![
+            s("a", Some("old"), 1_000, Some(&here)),
+            s(
+                "b",
+                Some("other folder"),
+                9_000,
+                Some("/definitely/not/here"),
+            ),
+            s("c", None, 5_000, Some(&here)),
+            s("d", Some("no folder"), 7_000, None),
+        ];
+        let mine = session_lines(&list, false, 15);
+        assert_eq!(mine.len(), 2);
+        assert!(mine[0].starts_with("c  (untitled)"), "{mine:?}");
+        assert!(mine[1].starts_with("a  old"), "{mine:?}");
+        let all = session_lines(&list, true, 15);
+        assert_eq!(all.len(), 4);
+        assert!(all[0].starts_with("b  other folder"), "{all:?}");
+        assert_eq!(session_lines(&list, true, 2).len(), 2, "capped");
+    }
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+    use crate::client::SessionSummary;
+
+    const HOUR: i64 = 60 * 60 * 1000;
+
+    fn s(id: &str, title: &str, created: i64, updated: i64) -> SessionSummary {
+        SessionSummary {
+            session_id: id.into(),
+            title: Some(title.into()),
+            created_at: Some(created),
+            updated_at: Some(updated),
+            project_folder: None,
+        }
+    }
+
+    #[test]
+    fn only_old_untouched_default_titled_sessions_are_swept() {
+        let now = 10 * HOUR;
+        let list = vec![
+            s("old-empty", "CLI session", HOUR, HOUR),
+            s(
+                "recent-empty",
+                "CLI session",
+                now - 5 * 60 * 1000,
+                now - 5 * 60 * 1000,
+            ),
+            s("used", "CLI session", HOUR, HOUR + 1),
+            s("named", "My project", HOUR, HOUR),
+            s("current", "CLI session", HOUR, HOUR),
+        ];
+        let all = |_: &SessionSummary| true;
+        assert_eq!(
+            stale_empty_sessions(&list, now, Some("current"), all),
+            vec!["old-empty"]
+        );
+        // sessions outside the scope (another folder) are left alone
+        assert!(stale_empty_sessions(&list, now, Some("current"), |_| false).is_empty());
+        // unknown timestamps are never swept
+        let mut unknown = s("x", "CLI session", 0, 0);
+        unknown.created_at = None;
+        assert!(stale_empty_sessions(&[unknown], now, None, all).is_empty());
+    }
+
+    #[tokio::test]
+    async fn profile_commands_persist_validate_and_round_trip_to_the_wire_config() {
+        let dir = tempfile::tempdir().unwrap();
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
+        config::save(&config::Config {
+            provider: Some("anthropic".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut chat = ChatState::default();
+        let last = |c: &ChatState| match c.blocks.last() {
+            Some(super::super::state::Block::Notice(t)) => t.clone(),
+            other => format!("{other:?}"),
+        };
+        let run = |t: &str| super::super::state::parse_command(t).unwrap();
+        for line in [
+            "/orchestrate profile add tester review m-1",
+            "/orchestrate profile add runner code",
+            "/orchestrate profile prompt tester run the tests, then report briefly",
+            "/orchestrate profile model runner m-2",
+        ] {
+            let Command::OrchestrateProfile(cmd) = run(line) else {
+                panic!("{line}")
+            };
+            orchestrate_profile(cmd, &mut chat, None).await;
+            assert!(
+                !last(&chat).contains("usage") && !last(&chat).contains("profile:"),
+                "{line}: {}",
+                last(&chat)
+            );
+        }
+        // Saved, in the TOML file and in the wire config the core receives.
+        let toml = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(
+            toml.contains("[orchestrator.workerProfiles.tester]"),
+            "{toml}"
+        );
+        let wire = config::load_orchestrator();
+        wire.validate().unwrap();
+        assert_eq!(wire.worker_profiles["runner"].model.as_deref(), Some("m-2"));
+        assert_eq!(
+            wire.worker_profiles["tester"].prompt.as_deref(),
+            Some("run the tests, then report briefly")
+        );
+        assert_eq!(
+            chat.agents.cfg.worker_profiles.len(),
+            2,
+            "in-memory config follows"
+        );
+        assert_eq!(chat.arg_data.profiles.len(), 2, "completion follows");
+        // Invalid input: a notice that says why, nothing saved.
+        for (line, want) in [
+            ("/orchestrate profile add Bad code", "invalid name"),
+            ("/orchestrate profile add review code", "clashes"),
+            ("/orchestrate profile add x wizard", "unknown role"),
+            ("/orchestrate profile rm ghost", "profiles: runner, tester"),
+            ("/orchestrate profile add", "usage: /orchestrate profile"),
+        ] {
+            let Command::OrchestrateProfile(cmd) = run(line) else {
+                panic!("{line}")
+            };
+            orchestrate_profile(cmd, &mut chat, None).await;
+            assert!(last(&chat).contains(want), "{line}: {}", last(&chat));
+        }
+        assert_eq!(config::load_orchestrator().worker_profiles.len(), 2);
+        // list prints, rm removes
+        orchestrate_profile(crate::orchestrator::ProfileCmd::List, &mut chat, None).await;
+        assert!(
+            last(&chat).contains("profile tester: review, m-1"),
+            "{}",
+            last(&chat)
+        );
+        orchestrate_profile(
+            crate::orchestrator::ProfileCmd::Rm("tester".into()),
+            &mut chat,
+            None,
+        )
+        .await;
+        assert!(last(&chat).contains("removed"));
+        assert_eq!(
+            config::load_orchestrator()
+                .worker_profiles
+                .keys()
+                .collect::<Vec<_>>(),
+            ["runner"]
+        );
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
+    }
+}

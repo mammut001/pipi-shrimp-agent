@@ -1,0 +1,1746 @@
+//! `SessionRuntime`: the turn loop (model call -> tool calls -> permission ->
+//! execute -> feed results -> repeat), cancellation, per-session single-owner
+//! lock, and sequenced event emission with a replay buffer.
+//!
+//! Every turn ends with exactly one terminal event: `turn_complete` (normal
+//! end, or cancelled) or `error` (model failure, tool-round budget exceeded,
+//! completion rejected).
+
+use crate::capability::{CapabilityError, ClientLink};
+use crate::compaction::{
+    self, compact_context, CompactError, CompactParams, CompactionConfig, CompactionMarker,
+    SessionContext,
+};
+use crate::completion::acceptance::AcceptanceRunDeps;
+use crate::completion::{
+    append_completion_ledger_entry, build_completion_repair_message, build_stall_nudge,
+    detect_stall, estimate_cost_usd, evaluate_completion, parse_delivery_report,
+    run_acceptance_commands, CompletionContract, CompletionLedger, CompletionLedgerEntry,
+    StallSignalInput,
+};
+use crate::orchestrator::{self, Orchestrator, OrchestratorToolExecutor};
+use crate::traits::*;
+use futures::StreamExt;
+use pipishrimp_protocol::{
+    CancelReason, CompletionState, Event, EventEnvelope, OrchestratorConfig, PathRewrite,
+    PermissionDecision, PermissionMode, RiskLevel, SessionCreateParams, TokenUsage, ToolCall,
+    ToolRef,
+};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+/// `status_update` message emitted just before `turn_complete` for a cancelled turn.
+pub const TURN_CANCELLED_MESSAGE: &str = "turn cancelled";
+
+#[derive(Debug, thiserror::Error)]
+pub enum RuntimeError {
+    #[error("session not found: {0}")]
+    SessionNotFound(String),
+    #[error("session {0} already has a running turn")]
+    SessionBusy(String),
+    #[error("storage error: {0}")]
+    Store(#[from] anyhow::Error),
+    #[error("compaction failed: {0}")]
+    Compaction(String),
+    #[error("invalid options: {0}")]
+    InvalidOptions(String),
+    #[error("session limit reached ({0} live sessions)")]
+    SessionLimit(u32),
+}
+
+#[derive(Clone)]
+pub struct RuntimeDeps {
+    pub llm: Arc<dyn LlmClient>,
+    pub tools: Arc<dyn ToolExecutor>,
+    pub store: Arc<dyn SessionStore>,
+    pub permissions: Arc<dyn PermissionGate>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeConfig {
+    /// Max model->tools rounds inside one model loop (TS `maxToolRounds`).
+    pub max_tool_rounds: u32,
+    /// Events kept per session for `replay`.
+    pub replay_capacity: usize,
+    pub broadcast_capacity: usize,
+    /// Used when a turn does not specify a permission mode.
+    pub default_permission_mode: PermissionMode,
+    pub system_prompt: Option<String>,
+    /// Per-million-token USD pricing for the completion ledger estimate.
+    pub input_per_million: Option<f64>,
+    pub output_per_million: Option<f64>,
+    /// How long the client gets to answer one `tool.gate` request before the
+    /// call is denied (fail closed).
+    pub tool_gate_timeout: Duration,
+    /// Context window (tokens) for every model; `None` = per-model table.
+    pub context_window: Option<u64>,
+    pub compaction: CompactionConfig,
+    /// Orchestrator: automatic continuation turns allowed per user turn (loop guard).
+    pub orchestrator_max_auto_continuations: u32,
+    /// Orchestrator: delay batching near-simultaneous worker finishes into one continuation.
+    pub orchestrator_continue_debounce: Duration,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            max_tool_rounds: 50,
+            replay_capacity: 4096,
+            broadcast_capacity: 4096,
+            default_permission_mode: PermissionMode::AllowAll,
+            system_prompt: None,
+            input_per_million: None,
+            output_per_million: None,
+            tool_gate_timeout: DEFAULT_TOOL_GATE_TIMEOUT,
+            context_window: None,
+            compaction: CompactionConfig::default(),
+            orchestrator_max_auto_continuations: orchestrator::DEFAULT_MAX_AUTO_CONTINUATIONS,
+            orchestrator_continue_debounce: orchestrator::DEFAULT_CONTINUE_DEBOUNCE,
+        }
+    }
+}
+
+/// Default time a client gets to answer one `tool.gate` request.
+pub const DEFAULT_TOOL_GATE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Default)]
+pub struct TurnOptions {
+    pub model: Option<String>,
+    pub permission_mode: Option<PermissionMode>,
+    /// When set, the turn is verified (and possibly repaired) before it ends.
+    pub completion: Option<CompletionContract>,
+    /// Replaces [`RuntimeConfig::system_prompt`] for this turn.
+    pub system_prompt: Option<String>,
+    /// Tool allowlist: `None` = all tools, `Some([])` = no tools.
+    pub allowed_tools: Option<Vec<String>>,
+    /// Overrides [`RuntimeConfig::max_tool_rounds`] for this turn.
+    pub max_tool_rounds: Option<u32>,
+    /// LLM provider for this turn only (see `TurnOverrides::provider`).
+    pub provider: Option<pipishrimp_protocol::ProviderConfig>,
+    /// Path prefix rewrites applied to tool arguments before gating/execution.
+    pub path_rewrites: Vec<PathRewrite>,
+    /// Ask the client (`tool.gate`) before every tool call; denies and fails closed.
+    pub tool_gate: bool,
+    /// Context window (tokens) for this turn's compaction threshold.
+    pub context_window: Option<u64>,
+    /// Orchestrator mode for this turn (`enabled: true` turns `spawn_agent` & co. on).
+    pub orchestrator: Option<OrchestratorConfig>,
+    /// Internal: an automatic continuation turn that delivers queued worker results
+    /// (no user text). Clients leave this `false`.
+    pub continuation: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Replay {
+    pub events: Vec<EventEnvelope>,
+    /// True when events between `after_seq` and the oldest buffered one were
+    /// dropped; the client should reload the session from the store.
+    pub truncated: bool,
+}
+
+// ------------------------------------------------------------------- events
+
+struct EventLog {
+    next_seq: u64,
+    buf: VecDeque<EventEnvelope>,
+    cap: usize,
+}
+
+struct ActiveTurn {
+    turn_id: String,
+    cancel: CancellationToken,
+}
+
+struct SessionState {
+    id: String,
+    meta: Mutex<SessionMeta>,
+    log: Mutex<EventLog>,
+    active: Mutex<Option<ActiveTurn>>,
+    /// Tool names granted with `allow_session`.
+    grants: Mutex<HashSet<String>>,
+    ledger: Mutex<CompletionLedger>,
+    /// Token usage of the most recent turn (also set when it failed).
+    last_usage: Mutex<TokenUsage>,
+}
+
+#[derive(Clone)]
+struct Emitter {
+    state: Arc<SessionState>,
+    tx: broadcast::Sender<EventEnvelope>,
+    turn_id: Option<String>,
+}
+
+impl Emitter {
+    fn emit(&self, event: Event) -> u64 {
+        let mut log = self.state.log.lock().unwrap();
+        let seq = log.next_seq;
+        log.next_seq += 1;
+        let env = EventEnvelope {
+            session_id: self.state.id.clone(),
+            turn_id: self.turn_id.clone(),
+            seq,
+            event,
+        };
+        if log.buf.len() >= log.cap {
+            log.buf.pop_front();
+        }
+        log.buf.push_back(env.clone());
+        // Sent under the lock so broadcast order equals seq order.
+        let _ = self.tx.send(env);
+        seq
+    }
+}
+
+struct Inner {
+    deps: RuntimeDeps,
+    config: RuntimeConfig,
+    sessions: Mutex<HashMap<String, Arc<SessionState>>>,
+    tx: broadcast::Sender<EventEnvelope>,
+    /// The connected client, for `tool.gate`. `None` = nobody to ask.
+    client: RwLock<Option<Arc<ClientLink>>>,
+    hub: Arc<Orchestrator>,
+    /// Sessions created by plugin connections (all others are the primary client's).
+    owners: Arc<crate::scope::SessionOwners>,
+}
+
+/// Non-owning handle (the orchestrator hub lives inside the runtime).
+#[derive(Clone)]
+pub struct WeakRuntime(std::sync::Weak<Inner>);
+
+impl WeakRuntime {
+    pub fn upgrade(&self) -> Option<SessionRuntime> {
+        self.0.upgrade().map(|inner| SessionRuntime { inner })
+    }
+}
+
+/// Cheap to clone (shared state).
+#[derive(Clone)]
+pub struct SessionRuntime {
+    inner: Arc<Inner>,
+}
+
+/// Clears the session's active-turn slot when the turn task ends (even on panic).
+struct ActiveGuard(Arc<SessionState>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        *self.0.active.lock().unwrap() = None;
+    }
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+impl SessionRuntime {
+    pub fn new(mut deps: RuntimeDeps, config: RuntimeConfig) -> Self {
+        let (tx, _) = broadcast::channel(config.broadcast_capacity.max(16));
+        let hub = Orchestrator::new(
+            config.orchestrator_max_auto_continuations,
+            config.orchestrator_continue_debounce,
+        );
+        deps.tools = Arc::new(OrchestratorToolExecutor::new(deps.tools, hub.clone()));
+        let owners = Arc::new(crate::scope::SessionOwners::default());
+        if let Some(reg) = deps.tools.provider_registry() {
+            reg.bind_owners(owners.clone());
+        }
+        let rt = Self {
+            inner: Arc::new(Inner {
+                deps,
+                config,
+                sessions: Mutex::new(HashMap::new()),
+                tx,
+                client: RwLock::new(None),
+                hub: hub.clone(),
+                owners,
+            }),
+        };
+        hub.bind(rt.downgrade());
+        rt.inner.deps.tools.bind_runtime(rt.downgrade());
+        rt
+    }
+
+    pub fn downgrade(&self) -> WeakRuntime {
+        WeakRuntime(Arc::downgrade(&self.inner))
+    }
+
+    /// Price table for orchestrator cost accounting (unknown models cost `None`).
+    pub fn with_pricing(self, pricing: Arc<dyn orchestrator::PricingProvider>) -> Self {
+        self.inner.hub.set_pricing(pricing);
+        self
+    }
+
+    /// Workers spawned by an orchestrator session (`agent.list`).
+    pub fn agents(&self, session_id: &str) -> Vec<pipishrimp_protocol::AgentSummary> {
+        self.inner.hub.list(session_id)
+    }
+
+    /// Cancel one worker (`agent.cancel`). False when unknown or already finished.
+    pub fn cancel_agent(&self, agent_id: &str) -> bool {
+        self.inner.hub.cancel_agent(agent_id, None)
+    }
+
+    /// Emit an event under `session_id` (replay buffer + broadcast).
+    pub(crate) fn emit_to(&self, session_id: &str, turn_id: Option<String>, event: Event) {
+        let state = self.inner.sessions.lock().unwrap().get(session_id).cloned();
+        if let Some(state) = state {
+            Emitter {
+                state,
+                tx: self.inner.tx.clone(),
+                turn_id,
+            }
+            .emit(event);
+        }
+    }
+
+    pub(crate) fn last_turn_usage(&self, session_id: &str) -> TokenUsage {
+        self.inner
+            .sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map(|s| s.last_usage.lock().unwrap().clone())
+            .unwrap_or_default()
+    }
+
+    /// Create a worker session. The parent link is persisted through the
+    /// `SessionStore` (the SQLite store encodes it in the title, see its docs).
+    pub(crate) async fn create_child_session(
+        &self,
+        parent: &str,
+        title: String,
+        project_folder: Option<String>,
+        model: Option<String>,
+    ) -> Result<SessionMeta, RuntimeError> {
+        let now = now_ms();
+        let meta = SessionMeta {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: Some(title),
+            project_folder,
+            model,
+            created_at: now,
+            updated_at: now,
+            parent_session_id: Some(parent.to_string()),
+        };
+        self.inner.deps.store.create_session(meta.clone()).await?;
+        self.inner
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(meta.id.clone(), self.new_state(meta.clone()));
+        // Workers belong to whoever owns the orchestrator session.
+        self.inner.owners.inherit(&meta.id, parent);
+        Ok(meta)
+    }
+
+    /// Set (or clear) the client connection used for `tool.gate` requests.
+    /// The protocol server calls this after `initialize` and when the client leaves.
+    pub fn attach_client(&self, link: Option<Arc<ClientLink>>) {
+        *self.inner.client.write().unwrap() = link;
+    }
+
+    /// Whether the attached client advertised `capability` (and is still connected).
+    pub fn client_has(&self, capability: &str) -> bool {
+        self.inner
+            .client
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|l| l.has(capability))
+    }
+
+    pub fn deps(&self) -> &RuntimeDeps {
+        &self.inner.deps
+    }
+
+    pub fn config(&self) -> &RuntimeConfig {
+        &self.inner.config
+    }
+
+    /// All events of all sessions, in emission order.
+    pub fn subscribe(&self) -> broadcast::Receiver<EventEnvelope> {
+        self.inner.tx.subscribe()
+    }
+
+    fn new_state(&self, meta: SessionMeta) -> Arc<SessionState> {
+        Arc::new(SessionState {
+            id: meta.id.clone(),
+            meta: Mutex::new(meta),
+            log: Mutex::new(EventLog {
+                next_seq: 1,
+                buf: VecDeque::new(),
+                cap: self.inner.config.replay_capacity.max(1),
+            }),
+            active: Mutex::new(None),
+            grants: Mutex::new(HashSet::new()),
+            ledger: Mutex::new(CompletionLedger::default()),
+            last_usage: Mutex::new(TokenUsage::default()),
+        })
+    }
+
+    async fn ensure_state(&self, id: &str) -> Result<Arc<SessionState>, RuntimeError> {
+        if let Some(s) = self.inner.sessions.lock().unwrap().get(id) {
+            return Ok(s.clone());
+        }
+        let meta = self
+            .inner
+            .deps
+            .store
+            .get_session(id)
+            .await?
+            .ok_or_else(|| RuntimeError::SessionNotFound(id.to_string()))?;
+        let mut map = self.inner.sessions.lock().unwrap();
+        Ok(map
+            .entry(id.to_string())
+            .or_insert_with(|| self.new_state(meta))
+            .clone())
+    }
+
+    // ------------------------------------------------------------ sessions
+
+    pub async fn create_session(
+        &self,
+        params: SessionCreateParams,
+    ) -> Result<SessionMeta, RuntimeError> {
+        self.create_session_inner(params, None).await
+    }
+
+    /// Create a session owned by a plugin connection (`session.create` over a
+    /// plugin role). Fails with `SessionLimit` when `max_sessions` live
+    /// sessions of `conn` already exist.
+    pub async fn create_session_for_plugin(
+        &self,
+        params: SessionCreateParams,
+        plugin: &str,
+        conn: u64,
+        max_sessions: u32,
+    ) -> Result<SessionMeta, RuntimeError> {
+        self.create_session_inner(params, Some((plugin, conn, max_sessions)))
+            .await
+    }
+
+    async fn create_session_inner(
+        &self,
+        params: SessionCreateParams,
+        owner: Option<(&str, u64, u32)>,
+    ) -> Result<SessionMeta, RuntimeError> {
+        let now = now_ms();
+        let meta = SessionMeta {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: params.title,
+            project_folder: params.project_folder,
+            model: params.model,
+            created_at: now,
+            updated_at: now,
+            parent_session_id: None,
+        };
+        // Reserve the slot first so concurrent creates cannot exceed the cap.
+        if let Some((plugin, conn, max)) = owner {
+            self.inner
+                .owners
+                .register(&meta.id, plugin, conn, max)
+                .map_err(|_| RuntimeError::SessionLimit(max))?;
+        }
+        if let Err(e) = self.inner.deps.store.create_session(meta.clone()).await {
+            self.inner.owners.forget(&meta.id);
+            return Err(e.into());
+        }
+        self.inner
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(meta.id.clone(), self.new_state(meta.clone()));
+        Ok(meta)
+    }
+
+    /// Session ownership registry (plugin-created sessions).
+    pub fn owners(&self) -> &Arc<crate::scope::SessionOwners> {
+        &self.inner.owners
+    }
+
+    /// Summary of `meta` with the plugin tags (`createdBy`, `detached`).
+    pub fn summarize(&self, meta: SessionMeta) -> pipishrimp_protocol::SessionSummary {
+        let tag = self.inner.owners.tag(&meta.id);
+        let mut s: pipishrimp_protocol::SessionSummary = meta.into();
+        if let Some((plugin, detached)) = tag {
+            s.created_by = Some(plugin);
+            s.detached = detached;
+        }
+        s
+    }
+
+    /// Re-adopt a detached session of `plugin` for `conn`. `Ok(false)` when it
+    /// is not a detached session of that plugin.
+    pub fn adopt_session(
+        &self,
+        session_id: &str,
+        plugin: &str,
+        conn: u64,
+        max_sessions: u32,
+    ) -> Result<bool, RuntimeError> {
+        self.inner
+            .owners
+            .adopt(session_id, plugin, conn, max_sessions)
+            .map_err(|_| RuntimeError::SessionLimit(max_sessions))
+    }
+
+    /// Number of sessions driven by `conn` that currently run a turn.
+    pub fn running_turns_of(&self, conn: u64) -> usize {
+        self.inner
+            .owners
+            .sessions_of(conn)
+            .iter()
+            .filter(|s| self.is_busy(s))
+            .count()
+    }
+
+    /// A plugin connection ended: cancel the turns of its sessions (and their
+    /// workers) and mark the sessions detached. They stay resumable by the same
+    /// plugin.
+    pub fn detach_connection(&self, conn: u64) {
+        for sid in self.inner.owners.detach_conn(conn) {
+            self.cancel_turn(&sid, None);
+        }
+    }
+
+    /// Attach an additional named tool provider reachable over `link`
+    /// (global tools). Returns a handle that detaches on drop. The tools show
+    /// up as `<name>__<tool>`; see [`crate::capability::ProviderRegistry::attach`].
+    pub fn attach_provider(
+        &self,
+        name: &str,
+        link: Arc<ClientLink>,
+        specs: &[pipishrimp_protocol::ProviderToolSpec],
+    ) -> Result<crate::capability::ProviderHandle, crate::capability::ProviderError> {
+        self.attach_provider_with(name, link, specs, Default::default())
+    }
+
+    /// [`attach_provider`](Self::attach_provider) with options (session scoping).
+    pub fn attach_provider_with(
+        &self,
+        name: &str,
+        link: Arc<ClientLink>,
+        specs: &[pipishrimp_protocol::ProviderToolSpec],
+        options: crate::capability::ProviderOptions,
+    ) -> Result<crate::capability::ProviderHandle, crate::capability::ProviderError> {
+        self.inner
+            .deps
+            .tools
+            .provider_registry()
+            .ok_or(crate::capability::ProviderError::Unsupported)?
+            .attach(name, link, specs, options)
+    }
+
+    /// Returns the session meta, its stored message count and the last event
+    /// seq (0 when nothing was emitted since this process started).
+    pub async fn resume_session(
+        &self,
+        id: &str,
+    ) -> Result<(SessionMeta, usize, u64), RuntimeError> {
+        let state = self.ensure_state(id).await?;
+        let count =
+            compaction::visible_messages(self.inner.deps.store.load_messages(id).await?).len();
+        let last_seq = state.log.lock().unwrap().next_seq - 1;
+        let meta = state.meta.lock().unwrap().clone();
+        Ok((meta, count, last_seq))
+    }
+
+    /// The last `n` user/assistant messages with text, oldest first, each cut to `max_chars`.
+    pub async fn recent_messages(
+        &self,
+        id: &str,
+        n: usize,
+        max_chars: usize,
+    ) -> Result<Vec<(Role, String)>, RuntimeError> {
+        let all = compaction::visible_messages(self.inner.deps.store.load_messages(id).await?);
+        let mut out: Vec<(Role, String)> = all
+            .into_iter()
+            .rev()
+            .filter(|m| {
+                matches!(m.role, Role::User | Role::Assistant) && !m.content.trim().is_empty()
+            })
+            .take(n)
+            .map(|m| {
+                let mut text: String = m.content.trim().chars().take(max_chars).collect();
+                if m.content.trim().chars().count() > max_chars {
+                    text.push('…');
+                }
+                (m.role, text)
+            })
+            .collect();
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Rename a session (the title is trimmed and must not be empty).
+    pub async fn rename_session(&self, id: &str, title: &str) -> Result<(), RuntimeError> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(RuntimeError::InvalidOptions(
+                "title must not be empty".into(),
+            ));
+        }
+        let state = self.ensure_state(id).await?;
+        self.inner.deps.store.rename_session(id, title).await?;
+        state.meta.lock().unwrap().title = Some(title.to_string());
+        Ok(())
+    }
+
+    /// Delete a session, its messages and its orchestrator worker sessions for good.
+    /// `SessionBusy` while a turn of the session (or one of its workers) is running.
+    pub async fn delete_session(&self, id: &str) -> Result<(), RuntimeError> {
+        let state = self.ensure_state(id).await?;
+        if state.active.lock().unwrap().is_some() {
+            return Err(RuntimeError::SessionBusy(id.to_string()));
+        }
+        let store = &self.inner.deps.store;
+        let workers: Vec<String> = store
+            .list_sessions()
+            .await?
+            .into_iter()
+            .filter(|s| s.parent_session_id.as_deref() == Some(id))
+            .map(|s| s.id)
+            .collect();
+        if let Some(busy) = workers.iter().find(|w| self.is_busy(w)) {
+            return Err(RuntimeError::SessionBusy(busy.clone()));
+        }
+        for w in &workers {
+            store.delete_session(w).await?;
+            self.inner.sessions.lock().unwrap().remove(w);
+        }
+        store.delete_session(id).await?;
+        self.inner.sessions.lock().unwrap().remove(id);
+        Ok(())
+    }
+
+    pub async fn list_sessions(&self) -> Result<Vec<SessionMeta>, RuntimeError> {
+        Ok(self.inner.deps.store.list_sessions().await?)
+    }
+
+    pub fn is_busy(&self, session_id: &str) -> bool {
+        self.inner
+            .sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map(|s| s.active.lock().unwrap().is_some())
+            .unwrap_or(false)
+    }
+
+    // -------------------------------------------------------------- events
+
+    /// Events with `seq > after_seq` still in the replay buffer.
+    pub fn replay(&self, session_id: &str, after_seq: u64) -> Result<Replay, RuntimeError> {
+        let state = self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| RuntimeError::SessionNotFound(session_id.to_string()))?;
+        let log = state.log.lock().unwrap();
+        let events: Vec<_> = log
+            .buf
+            .iter()
+            .filter(|e| e.seq > after_seq)
+            .cloned()
+            .collect();
+        let truncated = match log.buf.front() {
+            Some(first) => first.seq > after_seq + 1,
+            None => false,
+        };
+        Ok(Replay { events, truncated })
+    }
+
+    pub fn completion_ledger(&self, session_id: &str) -> Option<CompletionLedger> {
+        let state = self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned()?;
+        let l = state.ledger.lock().unwrap().clone();
+        Some(l)
+    }
+
+    // --------------------------------------------------------------- turns
+
+    /// Start a turn. Fails with `SessionBusy` if the session already has one
+    /// (single owner per session). Returns the new turn id immediately; follow
+    /// progress via [`subscribe`](Self::subscribe).
+    ///
+    /// Boxed (not `async fn`) because a finished turn may start a continuation
+    /// turn, which would make the future type recursive.
+    pub fn send_turn<'a>(
+        &'a self,
+        session_id: &'a str,
+        text: &'a str,
+        options: TurnOptions,
+    ) -> futures::future::BoxFuture<'a, Result<String, RuntimeError>> {
+        Box::pin(self.send_turn_inner(session_id, text, options))
+    }
+
+    async fn send_turn_inner(
+        &self,
+        session_id: &str,
+        text: &str,
+        options: TurnOptions,
+    ) -> Result<String, RuntimeError> {
+        if let Some(cfg) = options.orchestrator.as_ref().filter(|c| c.enabled) {
+            cfg.validate().map_err(RuntimeError::InvalidOptions)?;
+        }
+        let state = self.ensure_state(session_id).await?;
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let cancel = CancellationToken::new();
+        {
+            let mut active = state.active.lock().unwrap();
+            if active.is_some() {
+                return Err(RuntimeError::SessionBusy(session_id.to_string()));
+            }
+            *active = Some(ActiveTurn {
+                turn_id: turn_id.clone(),
+                cancel: cancel.clone(),
+            });
+        }
+        let guard = ActiveGuard(state.clone());
+        let runtime = self.clone();
+        let text = text.to_string();
+        let tid = turn_id.clone();
+        let sid = session_id.to_string();
+        tokio::spawn(async move {
+            runtime.run_turn(state, tid, text, options, cancel).await;
+            // Free the turn slot first so a continuation turn can start.
+            drop(guard);
+            runtime.inner.hub.maybe_continue(&sid).await;
+        });
+        Ok(turn_id)
+    }
+
+    /// Manual compaction (`session.compact`). Holds the session's turn slot
+    /// while it runs, so it fails with `SessionBusy` during a turn and no turn
+    /// can start meanwhile.
+    pub async fn compact_session(
+        &self,
+        session_id: &str,
+        instructions: Option<String>,
+    ) -> Result<CompactOutcome, RuntimeError> {
+        let state = self.ensure_state(session_id).await?;
+        let cancel = CancellationToken::new();
+        {
+            let mut active = state.active.lock().unwrap();
+            if active.is_some() {
+                return Err(RuntimeError::SessionBusy(session_id.to_string()));
+            }
+            *active = Some(ActiveTurn {
+                turn_id: String::new(),
+                cancel: cancel.clone(),
+            });
+        }
+        let _guard = ActiveGuard(state.clone());
+        let emitter = Emitter {
+            state: state.clone(),
+            tx: self.inner.tx.clone(),
+            turn_id: None,
+        };
+        let store = &self.inner.deps.store;
+        let ctx = SessionContext::from_stored(store.load_messages(session_id).await?);
+        let model = state.meta.lock().unwrap().model.clone();
+        let window = self.window_for(None, None, model.as_deref());
+        let system = self.inner.config.system_prompt.clone();
+        let overhead = compaction::estimate_overhead_tokens(
+            system.as_deref(),
+            &self.inner.deps.tools.list_tools(),
+        );
+        let before = overhead + compaction::estimate_messages_tokens(&ctx.view(0));
+        let none = |reason: &str| CompactOutcome {
+            compacted: false,
+            before_tokens: before,
+            after_tokens: before,
+            summarized_messages: 0,
+            reason: Some(reason.to_string()),
+        };
+        let res = compact_context(
+            &ctx,
+            CompactParams {
+                llm: self.inner.deps.llm.as_ref(),
+                model,
+                provider: None,
+                window,
+                config: &self.inner.config.compaction,
+                overhead_tokens: overhead,
+                keep_cap_ratio: Some(0.5),
+                instructions,
+                cancel,
+            },
+        )
+        .await;
+        match res {
+            Ok(None) => Ok(none("nothing old enough to compact")),
+            Err(CompactError::Cancelled) => Ok(none("cancelled")),
+            Err(CompactError::Failed(e)) => Err(RuntimeError::Compaction(e)),
+            Ok(Some(marker)) => {
+                store
+                    .append_messages(session_id, std::slice::from_ref(&marker.to_message()))
+                    .await?;
+                let summarized = marker.summarized_messages - ctx.live_start();
+                emit_compaction(&emitter, &marker, summarized);
+                Ok(CompactOutcome {
+                    compacted: true,
+                    before_tokens: marker.before_tokens,
+                    after_tokens: marker.after_tokens,
+                    summarized_messages: summarized,
+                    reason: None,
+                })
+            }
+        }
+    }
+
+    /// Effective context window: turn override, config override, model table.
+    fn window_for(
+        &self,
+        turn: Option<u64>,
+        provider_model: Option<&str>,
+        model: Option<&str>,
+    ) -> u64 {
+        turn.or(self.inner.config.context_window)
+            .unwrap_or_else(|| compaction::context_window_for_model(provider_model.or(model)))
+            .max(1)
+    }
+
+    /// Cancel the running turn. With `turn_id`, only if it is the active one.
+    /// Returns whether a turn was signalled.
+    pub fn cancel_turn(&self, session_id: &str, turn_id: Option<&str>) -> bool {
+        let Some(state) = self.inner.sessions.lock().unwrap().get(session_id).cloned() else {
+            return false;
+        };
+        let signalled = {
+            let active = state.active.lock().unwrap();
+            match active.as_ref() {
+                Some(t) if turn_id.is_none_or(|id| id == t.turn_id) => {
+                    t.cancel.cancel();
+                    true
+                }
+                _ => false,
+            }
+        };
+        // Cancelling an orchestrator (its turn, or the idle session when no turn id is
+        // given) cancels all of its workers and stops automatic continuation.
+        let workers = if signalled || turn_id.is_none() {
+            self.inner.hub.cancel_session(session_id, true)
+        } else {
+            0
+        };
+        signalled || workers > 0
+    }
+
+    pub fn cancel_all(&self) {
+        self.inner.hub.cancel_all();
+        let states: Vec<_> = self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for s in states {
+            if let Some(t) = s.active.lock().unwrap().as_ref() {
+                t.cancel.cancel();
+            }
+        }
+    }
+
+    pub fn respond_permission(&self, request_id: &str, decision: PermissionDecision) -> bool {
+        self.inner.deps.permissions.respond(request_id, decision)
+    }
+
+    async fn run_turn(
+        &self,
+        state: Arc<SessionState>,
+        turn_id: String,
+        text: String,
+        options: TurnOptions,
+        cancel: CancellationToken,
+    ) {
+        let emitter = Emitter {
+            state: state.clone(),
+            tx: self.inner.tx.clone(),
+            turn_id: Some(turn_id),
+        };
+        let sid = state.id.clone();
+        let session_model = state.meta.lock().unwrap().model.clone();
+        let orch_cfg = options.orchestrator.clone().filter(|c| c.enabled);
+        // Model of the orchestrating thread (also the price basis for the savings estimate).
+        let resolved_model = orch_cfg
+            .as_ref()
+            .and_then(|c| c.orchestrator_model.clone())
+            .or_else(|| options.model.clone())
+            .or(session_model)
+            .or_else(|| options.provider.as_ref().and_then(|p| p.model.clone()));
+        let orch = self.inner.hub.begin_turn(
+            &sid,
+            &options,
+            resolved_model.clone(),
+            options
+                .system_prompt
+                .clone()
+                .or_else(|| self.inner.config.system_prompt.clone()),
+        );
+        let specs = filter_specs(
+            self.inner.deps.tools.list_tools_for(&sid),
+            options.allowed_tools.as_deref(),
+        );
+        let mut ctx = TurnCtx {
+            orch,
+            orch_profiles: orch_cfg
+                .as_ref()
+                .filter(|_| orch)
+                .map(|c| c.worker_profiles.clone())
+                .unwrap_or_default(),
+            orch_model: orch_cfg.and_then(|c| c.orchestrator_model).filter(|_| orch),
+            continuation: options.continuation,
+            rt: self.clone(),
+            state,
+            emitter: emitter.clone(),
+            cancel,
+            options,
+            ctx: SessionContext::default(),
+            trunc_upto: 0,
+            last_prompt: None,
+            summary_failed: false,
+            specs,
+            usage: TokenUsage::default(),
+            tool_names: Vec::new(),
+            tool_rounds: 0,
+        };
+        ctx.flush_notices();
+        let outcome = ctx.drive(text).await;
+        let usage = TokenUsage {
+            input_tokens: ctx.usage.input_tokens,
+            output_tokens: ctx.usage.output_tokens,
+            model: ctx.usage.model.clone(),
+            cache_read_tokens: ctx.usage.cache_read_tokens,
+        };
+        *ctx.state.last_usage.lock().unwrap() = usage.clone();
+        if orch {
+            self.inner
+                .hub
+                .record_orchestrator_turn(&sid, &usage, resolved_model.as_deref());
+        }
+        match outcome {
+            Outcome::Done => {
+                emitter.emit(Event::TurnComplete {
+                    token_usage: Some(usage),
+                });
+            }
+            Outcome::Cancelled => {
+                emitter.emit(Event::StatusUpdate {
+                    message: TURN_CANCELLED_MESSAGE.into(),
+                });
+                emitter.emit(Event::TurnComplete {
+                    token_usage: Some(usage),
+                });
+            }
+            Outcome::Failed(error) => {
+                emitter.emit(Event::Error { error });
+            }
+        }
+    }
+}
+
+/// Result of a manual compaction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompactOutcome {
+    pub compacted: bool,
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+    pub summarized_messages: usize,
+    pub reason: Option<String>,
+}
+
+fn emit_compaction(emitter: &Emitter, marker: &CompactionMarker, summarized: usize) {
+    emitter.emit(Event::Compaction {
+        before_tokens: marker.before_tokens,
+        after_tokens: marker.after_tokens,
+        summarized_messages: summarized as u64,
+    });
+    emitter.emit(Event::StatusUpdate {
+        message: format!(
+            "context compacted: ~{} -> ~{} tokens ({} messages summarised)",
+            marker.before_tokens, marker.after_tokens, summarized
+        ),
+    });
+}
+
+/// Model-visible refusal in the same JSON shape the desktop's legacy runner
+/// uses for a blocked tool (`error_kind: "tool_disabled"`).
+fn tool_disabled_result(tool: &str, message: &str, cause: Option<&str>) -> String {
+    let q = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        "{{\"error\":true,\"error_kind\":\"tool_disabled\",\"tool\":{},\"message\":{},\"cause\":{}}}",
+        q(tool),
+        q(message),
+        q(cause.unwrap_or(message)),
+    )
+}
+
+/// Apply a turn's tool allowlist to the advertised tool specs. Orchestrator
+/// tools are exempt: they only appear when orchestrator mode is on for the turn.
+fn filter_specs(specs: Vec<ToolSpec>, allowed: Option<&[String]>) -> Vec<ToolSpec> {
+    match allowed {
+        None => specs,
+        Some(list) => specs
+            .into_iter()
+            .filter(|s| {
+                orchestrator::tools::is_orchestrator_tool(&s.name)
+                    || list.iter().any(|n| n == &s.name)
+            })
+            .collect(),
+    }
+}
+
+// --------------------------------------------------------------- turn driver
+
+enum Outcome {
+    Done,
+    Cancelled,
+    Failed(String),
+}
+
+enum LoopEnd {
+    /// Final assistant text (no tool calls requested).
+    Final(String),
+    Cancelled,
+    Failed(String),
+}
+
+struct TurnCtx {
+    /// Orchestrator mode is active for this turn.
+    orch: bool,
+    /// `OrchestratorConfig::orchestrator_model`, when set.
+    orch_model: Option<String>,
+    /// User-defined worker profiles, listed to the orchestrator model.
+    orch_profiles: std::collections::BTreeMap<String, pipishrimp_protocol::WorkerProfile>,
+    continuation: bool,
+    rt: SessionRuntime,
+    state: Arc<SessionState>,
+    emitter: Emitter,
+    cancel: CancellationToken,
+    options: TurnOptions,
+    /// Stored messages + active compaction.
+    ctx: SessionContext,
+    /// Tool results at raw index below this are sent as placeholders.
+    trunc_upto: usize,
+    /// Provider-reported prompt tokens of the last call and the raw length then.
+    last_prompt: Option<(u64, usize)>,
+    /// A summary call failed this turn: do not retry it every round.
+    summary_failed: bool,
+    specs: Vec<ToolSpec>,
+    usage: TokenUsage,
+    tool_names: Vec<String>,
+    tool_rounds: u32,
+}
+
+impl TurnCtx {
+    fn deps(&self) -> &RuntimeDeps {
+        &self.rt.inner.deps
+    }
+
+    async fn persist(&mut self, msg: ChatMessage) -> Result<(), String> {
+        self.ctx.raw.push(msg.clone());
+        self.deps()
+            .store
+            .append_messages(&self.state.id, std::slice::from_ref(&msg))
+            .await
+            .map_err(|e| format!("failed to persist message: {e}"))
+    }
+
+    /// Estimated size of the next request (heuristic, raised to the
+    /// provider-reported size of the previous call plus what was added since).
+    fn estimate_request(&self, overhead: u64) -> u64 {
+        let heuristic =
+            overhead + compaction::estimate_messages_tokens(&self.ctx.view(self.trunc_upto));
+        match self.last_prompt {
+            Some((real, raw_len)) if raw_len <= self.ctx.raw.len() => {
+                heuristic.max(real + compaction::estimate_messages_tokens(&self.ctx.raw[raw_len..]))
+            }
+            _ => heuristic,
+        }
+    }
+
+    /// Keep the next request inside the context window: compact (summarise the
+    /// older part) when over the threshold; if that fails or is not enough,
+    /// drop old tool-result bodies; if the request still cannot fit, fail.
+    async fn prepare_context(
+        &mut self,
+        model: &Option<String>,
+        system: Option<&str>,
+    ) -> Result<(), LoopEnd> {
+        let cfg = self.rt.inner.config.compaction.clone();
+        if !cfg.enabled {
+            return Ok(());
+        }
+        let provider_model = self.options.provider.as_ref().and_then(|p| p.model.clone());
+        let window = self.rt.window_for(
+            self.options.context_window,
+            provider_model.as_deref(),
+            model.as_deref(),
+        );
+        let threshold = cfg.threshold(window);
+        let overhead = compaction::estimate_overhead_tokens(system, &self.specs);
+        let est_now = self.estimate_request(overhead);
+        if est_now <= threshold {
+            return Ok(());
+        }
+
+        // The kept tail is sized with the chars/4 estimate, which undercounts dense text (hex,
+        // base64, minified code) by 2-3x: the tail then really holds far more than its budget and
+        // the next compaction follows within a few rounds. Shrink the budget by how far off the
+        // estimate is, as measured by the provider's own count.
+        let heuristic =
+            overhead + compaction::estimate_messages_tokens(&self.ctx.view(self.trunc_upto));
+        let scale = (est_now as f64 / heuristic.max(1) as f64).clamp(1.0, 4.0);
+        let mut cfg = cfg;
+        cfg.keep_recent_ratio /= scale;
+
+        let res = if self.summary_failed {
+            Ok(None)
+        } else {
+            compact_context(
+                &self.ctx,
+                CompactParams {
+                    llm: self.deps().llm.as_ref(),
+                    model: model.clone().or(provider_model),
+                    provider: self.options.provider.clone(),
+                    window,
+                    config: &cfg,
+                    overhead_tokens: overhead,
+                    keep_cap_ratio: None,
+                    instructions: None,
+                    cancel: self.cancel.clone(),
+                },
+            )
+            .await
+        };
+        match res {
+            Err(CompactError::Cancelled) => return Err(LoopEnd::Cancelled),
+            Err(CompactError::Failed(e)) => {
+                self.summary_failed = true;
+                self.emitter.emit(Event::StatusUpdate {
+                    message: format!(
+                        "context compaction failed ({e}); dropping old tool output instead"
+                    ),
+                });
+            }
+            Ok(None) => {}
+            Ok(Some(marker)) => {
+                let summarized = marker.summarized_messages - self.ctx.live_start();
+                self.deps()
+                    .store
+                    .append_messages(&self.state.id, std::slice::from_ref(&marker.to_message()))
+                    .await
+                    .map_err(|e| LoopEnd::Failed(format!("failed to persist compaction: {e}")))?;
+                emit_compaction(&self.emitter, &marker, summarized);
+                self.ctx.marker = Some(marker);
+                self.last_prompt = None;
+            }
+        }
+
+        let mut est = self.estimate_request(overhead);
+        if est > threshold {
+            est = self.truncate_old_tool_results(est, threshold);
+        }
+        let hard = cfg.hard_limit(window);
+        if est > hard {
+            return Err(LoopEnd::Failed(format!(
+                "context window exceeded: the conversation needs about {est} tokens but the model allows {hard} \
+(window {window}); compaction could not make it fit. Start a new session or raise the context window."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Replace the oldest tool-result bodies (never the latest round) with a
+    /// placeholder until the estimate is at most `target`. Returns the new estimate.
+    fn truncate_old_tool_results(&mut self, mut est: u64, target: u64) -> u64 {
+        let limit = self
+            .ctx
+            .raw
+            .iter()
+            .rposition(|m| m.role == Role::Assistant)
+            .unwrap_or(0);
+        let placeholder = compaction::estimate_text_tokens(compaction::TOOL_PLACEHOLDER) + 4;
+        let start = self.ctx.live_start().max(self.trunc_upto);
+        let mut changed = false;
+        for i in start..limit {
+            if est <= target {
+                break;
+            }
+            let m = &self.ctx.raw[i];
+            if m.role == Role::Tool {
+                let t = compaction::estimate_message_tokens(m);
+                if t > placeholder {
+                    est = est.saturating_sub(t - placeholder);
+                }
+            }
+            self.trunc_upto = i + 1;
+            changed = true;
+        }
+        if changed {
+            // The provider-reported size no longer describes this request.
+            self.last_prompt = None;
+        }
+        est
+    }
+
+    async fn drive(&mut self, text: String) -> Outcome {
+        match self.deps().store.load_messages(&self.state.id).await {
+            Ok(h) => self.ctx = SessionContext::from_stored(h),
+            Err(e) => return Outcome::Failed(format!("failed to load session: {e}")),
+        }
+        // Turn boundary: deliver finished worker results (delimited, marked as data).
+        let mut text = text;
+        if self.orch {
+            match self.rt.inner.hub.take_results_message(&self.state.id) {
+                Some((block, n)) => {
+                    self.emitter.emit(Event::StatusUpdate {
+                        message: format!("{n} agent result(s) delivered to the orchestrator"),
+                    });
+                    text = if text.trim().is_empty() {
+                        block
+                    } else {
+                        format!("{block}\n\n{text}")
+                    };
+                }
+                None if self.continuation => return Outcome::Done,
+                None => {}
+            }
+        }
+        if let Err(e) = self.persist(ChatMessage::user(text)).await {
+            return Outcome::Failed(e);
+        }
+
+        let mut repairs = 0u32;
+        loop {
+            let final_text = match self.model_loop().await {
+                LoopEnd::Final(t) => t,
+                LoopEnd::Cancelled => return Outcome::Cancelled,
+                LoopEnd::Failed(e) => return Outcome::Failed(e),
+            };
+            let Some(contract) = self.options.completion.clone() else {
+                return Outcome::Done;
+            };
+
+            self.emitter.emit(Event::CompletionUpdate {
+                state: CompletionState::Verifying,
+                detail: None,
+            });
+            let work_dir = self.state.meta.lock().unwrap().project_folder.clone();
+            let acceptance = run_acceptance_commands(
+                &contract.acceptance_commands,
+                &AcceptanceRunDeps {
+                    work_dir,
+                    cancel: Some(self.cancel.clone()),
+                },
+            )
+            .await;
+            if self.cancel.is_cancelled() {
+                return Outcome::Cancelled;
+            }
+            let eval = evaluate_completion(&contract, &final_text, &acceptance);
+            if eval.pass {
+                self.record_ledger("pass", repairs, vec![], &contract);
+                self.emitter.emit(Event::CompletionUpdate {
+                    state: CompletionState::Accepted,
+                    detail: None,
+                });
+                return Outcome::Done;
+            }
+
+            let files_changed = parse_delivery_report(&final_text)
+                .map(|r| r.files_changed)
+                .unwrap_or_default();
+            let stall = detect_stall(&StallSignalInput {
+                tool_names: self.tool_names.clone(),
+                files_changed,
+                tool_rounds_used: self.tool_rounds,
+                tool_rounds_max: self
+                    .options
+                    .max_tool_rounds
+                    .unwrap_or(self.rt.inner.config.max_tool_rounds),
+            });
+            let mut reasons = eval.reasons.clone();
+            reasons.extend(stall.reasons.iter().cloned());
+            if stall.stalled {
+                self.emitter.emit(Event::CompletionUpdate {
+                    state: CompletionState::Stalled,
+                    detail: Some(stall.reasons.join("; ")),
+                });
+            }
+
+            if repairs < contract.max_repair_turns {
+                repairs += 1;
+                let mut shown = eval.clone();
+                if stall.stalled {
+                    shown.detail =
+                        format!("{}\n{}", shown.detail, build_stall_nudge(&stall.reasons))
+                            .trim()
+                            .to_string();
+                }
+                let msg =
+                    build_completion_repair_message(&shown, repairs, contract.max_repair_turns);
+                self.emitter.emit(Event::CompletionUpdate {
+                    state: CompletionState::Running,
+                    detail: Some(format!(
+                        "repair {repairs}/{}: {}",
+                        contract.max_repair_turns,
+                        eval.reasons.join("; ")
+                    )),
+                });
+                if let Err(e) = self.persist(ChatMessage::user(msg)).await {
+                    return Outcome::Failed(e);
+                }
+                continue;
+            }
+
+            self.record_ledger("failed", repairs, reasons.clone(), &contract);
+            let err = crate::completion::CompletionRejected {
+                reasons: reasons.clone(),
+                command_outputs: vec![],
+                stalled: stall.stalled,
+            };
+            self.emitter.emit(Event::CompletionUpdate {
+                state: CompletionState::Rejected,
+                detail: Some(reasons.join("; ")),
+            });
+            return Outcome::Failed(err.to_string());
+        }
+    }
+
+    fn record_ledger(
+        &self,
+        status: &str,
+        repairs: u32,
+        reasons: Vec<String>,
+        contract: &CompletionContract,
+    ) {
+        let cfg = &self.rt.inner.config;
+        let entry = CompletionLedgerEntry {
+            status: status.into(),
+            repairs,
+            reasons,
+            model_trail: self.usage.model.clone().into_iter().collect(),
+            input_tokens: self.usage.input_tokens,
+            output_tokens: self.usage.output_tokens,
+            estimated_cost_usd: estimate_cost_usd(
+                self.usage.input_tokens,
+                self.usage.output_tokens,
+                cfg.input_per_million,
+                cfg.output_per_million,
+            ),
+            acceptance_commands: contract
+                .acceptance_commands
+                .iter()
+                .map(|c| c.command.clone())
+                .collect(),
+            timestamp: now_ms(),
+        };
+        let mut ledger = self.state.ledger.lock().unwrap();
+        let current = std::mem::take(&mut *ledger);
+        *ledger = append_completion_ledger_entry(current, entry);
+    }
+
+    /// Model call -> tools -> model call ... until the model stops requesting tools.
+    async fn model_loop(&mut self) -> LoopEnd {
+        let max_rounds = self
+            .options
+            .max_tool_rounds
+            .unwrap_or(self.rt.inner.config.max_tool_rounds);
+        let mut rounds_here = 0u32;
+        loop {
+            if rounds_here >= max_rounds {
+                return LoopEnd::Failed(format!("exceeded max tool rounds ({max_rounds})"));
+            }
+            let model = self
+                .orch_model
+                .clone()
+                .or_else(|| self.options.model.clone())
+                .or_else(|| self.state.meta.lock().unwrap().model.clone());
+            let mut system = self
+                .options
+                .system_prompt
+                .clone()
+                .or_else(|| self.rt.inner.config.system_prompt.clone());
+            if self.orch {
+                let guide = orchestrator::prompts::orchestrator_guide(&self.orch_profiles);
+                system = Some(match system {
+                    Some(s) => format!("{s}\n\n{guide}"),
+                    None => guide,
+                });
+            }
+            if let Err(end) = self.prepare_context(&model, system.as_deref()).await {
+                return end;
+            }
+            let request = ChatRequest {
+                model,
+                system,
+                messages: self.ctx.view(self.trunc_upto),
+                tools: self.specs.clone(),
+                provider: self.options.provider.clone(),
+            };
+            let prompt_raw_len = self.ctx.raw.len();
+            let llm = self.deps().llm.clone();
+            let stream = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return LoopEnd::Cancelled,
+                r = llm.stream_chat(request) => match r {
+                    Ok(s) => s,
+                    Err(e) => return LoopEnd::Failed(format!("model request failed: {e}")),
+                },
+            };
+            let mut stream = stream;
+
+            let mut text = String::new();
+            let mut calls: Vec<ToolCall> = Vec::new();
+            let mut cancelled = false;
+            loop {
+                let item = tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => { cancelled = true; break; }
+                    item = stream.next() => item,
+                };
+                match item {
+                    None => break,
+                    Some(Err(e)) => return LoopEnd::Failed(format!("model stream failed: {e}")),
+                    Some(Ok(LlmChunk::Text(t))) => {
+                        text.push_str(&t);
+                        self.emitter.emit(Event::TextDelta { content: t });
+                    }
+                    Some(Ok(LlmChunk::Reasoning(t))) => {
+                        self.emitter.emit(Event::ReasoningDelta { content: t });
+                    }
+                    Some(Ok(LlmChunk::ToolCall(c))) => {
+                        // Observers see the call as it will run (after path rewrites).
+                        self.emitter.emit(Event::ToolCall {
+                            tool: self.rewritten(&c),
+                        });
+                        calls.push(c);
+                    }
+                    Some(Ok(LlmChunk::Usage(u))) => {
+                        if u.input_tokens > 0 {
+                            self.last_prompt = Some((u.input_tokens, prompt_raw_len));
+                        }
+                        self.usage.input_tokens += u.input_tokens;
+                        self.usage.output_tokens += u.output_tokens;
+                        self.usage.cache_read_tokens += u.cache_read_tokens;
+                        if u.model.is_some() {
+                            self.usage.model = u.model;
+                        }
+                    }
+                }
+            }
+            drop(stream);
+
+            if cancelled {
+                // Keep the partial text for context; announced-but-unrun calls are dropped.
+                if !calls.is_empty() {
+                    self.emitter.emit(Event::ToolsCancelled {
+                        tools: calls
+                            .iter()
+                            .map(|c| ToolRef {
+                                id: c.id.clone(),
+                                name: c.name.clone(),
+                            })
+                            .collect(),
+                        reason: CancelReason::UserCancel,
+                    });
+                }
+                if !text.is_empty() {
+                    let _ = self.persist(ChatMessage::assistant(text, vec![])).await;
+                }
+                return LoopEnd::Cancelled;
+            }
+
+            if let Err(e) = self
+                .persist(ChatMessage::assistant(text.clone(), calls.clone()))
+                .await
+            {
+                return LoopEnd::Failed(e);
+            }
+            if calls.is_empty() {
+                return LoopEnd::Final(text);
+            }
+            rounds_here += 1;
+            self.tool_rounds += 1;
+
+            for (i, call) in calls.iter().enumerate() {
+                self.tool_names.push(call.name.clone());
+                if self.cancel.is_cancelled() {
+                    return self.cancel_remaining(&calls[i..]).await;
+                }
+                // Path rewrites first, then the client's gate, then permissions:
+                // every later check (and the engine's path_security) sees the
+                // rewritten call; the stored history keeps the model's original.
+                let authorized: Result<ToolCall, String> =
+                    match self.gate(self.rewritten(call)).await {
+                        // A gate/permission wait that ended because of cancellation is not a denial.
+                        Err(_) if self.cancel.is_cancelled() => {
+                            return self.cancel_remaining(&calls[i..]).await
+                        }
+                        Err(msg) => Err(msg),
+                        Ok(exec_call) => match self.authorize(&exec_call).await {
+                            Err(_) if self.cancel.is_cancelled() => {
+                                return self.cancel_remaining(&calls[i..]).await
+                            }
+                            Err(msg) => Err(msg),
+                            Ok(()) => Ok(exec_call),
+                        },
+                    };
+                let (content, is_error) = match authorized {
+                    Err(msg) => (msg, true),
+                    Ok(exec_call) => {
+                        if self.cancel.is_cancelled() {
+                            return self.cancel_remaining(&calls[i..]).await;
+                        }
+                        let tctx = ToolContext {
+                            session_id: self.state.id.clone(),
+                            turn_id: self.emitter.turn_id.clone().unwrap_or_default(),
+                            work_dir: self.state.meta.lock().unwrap().project_folder.clone(),
+                            cancel: self.cancel.clone(),
+                        };
+                        let tools = self.deps().tools.clone();
+                        let out = tokio::select! {
+                            biased;
+                            _ = self.cancel.cancelled() => None,
+                            r = tools.execute(&exec_call, &tctx) => Some(r),
+                        };
+                        self.flush_notices();
+                        match out {
+                            None => return self.cancel_remaining(&calls[i..]).await,
+                            Some(Ok(o)) => (o.content, o.is_error),
+                            Some(Err(e)) => (format!("tool execution failed: {e}"), true),
+                        }
+                    }
+                };
+                self.emitter.emit(Event::ToolResult {
+                    id: call.id.clone(),
+                    content: content.clone(),
+                    is_error,
+                });
+                if let Err(e) = self
+                    .persist(ChatMessage::tool_result(&call.id, content, is_error))
+                    .await
+                {
+                    return LoopEnd::Failed(e);
+                }
+            }
+        }
+    }
+
+    /// Surface the executor's one-line notices (a failed plugin process, ...) as
+    /// `status_update` events.
+    fn flush_notices(&self) {
+        for message in self.deps().tools.take_notices() {
+            self.emitter.emit(Event::StatusUpdate { message });
+        }
+    }
+
+    /// Emit `tools_cancelled` and write synthetic results so the stored
+    /// history stays valid (every tool call answered).
+    async fn cancel_remaining(&mut self, remaining: &[ToolCall]) -> LoopEnd {
+        self.emitter.emit(Event::ToolsCancelled {
+            tools: remaining
+                .iter()
+                .map(|c| ToolRef {
+                    id: c.id.clone(),
+                    name: c.name.clone(),
+                })
+                .collect(),
+            reason: CancelReason::UserCancel,
+        });
+        for c in remaining {
+            let _ = self
+                .persist(ChatMessage::tool_result(&c.id, "Cancelled by user.", true))
+                .await;
+        }
+        LoopEnd::Cancelled
+    }
+
+    /// The call with this turn's `pathRewrites` applied (a clone when none apply).
+    fn rewritten(&self, call: &ToolCall) -> ToolCall {
+        match crate::pathrewrite::rewrite_arguments_str(
+            &call.arguments,
+            &self.options.path_rewrites,
+        ) {
+            Some(arguments) => ToolCall {
+                arguments,
+                ..call.clone()
+            },
+            None => call.clone(),
+        }
+    }
+
+    /// Ask the client whether `call` may run now (`tool.gate`). Returns the call
+    /// to execute (the client may return replacement arguments) or the
+    /// model-visible denial. FAIL CLOSED: no client, no `tool_gate` capability,
+    /// disconnect, timeout, RPC error or a malformed answer all deny.
+    async fn gate(&self, call: ToolCall) -> Result<ToolCall, String> {
+        if !self.options.tool_gate {
+            return Ok(call);
+        }
+        let link = self.rt.inner.client.read().unwrap().clone();
+        let Some(link) = link.filter(|l| l.has(pipishrimp_protocol::capability::TOOL_GATE)) else {
+            return Err(tool_disabled_result(
+                &call.name,
+                "Tool execution gate is unavailable (the client does not provide `tool_gate`); the call was refused.",
+                None,
+            ));
+        };
+        let arguments = serde_json::from_str(&call.arguments)
+            .unwrap_or_else(|_| serde_json::Value::String(call.arguments.clone()));
+        let tctx = ToolContext {
+            session_id: self.state.id.clone(),
+            turn_id: self.emitter.turn_id.clone().unwrap_or_default(),
+            work_dir: None,
+            cancel: self.cancel.clone(),
+        };
+        let timeout = self.rt.inner.config.tool_gate_timeout;
+        match link.tool_gate(&call, arguments, &tctx, timeout).await {
+            Ok(r) if r.allow => match r.arguments {
+                Some(v @ serde_json::Value::Object(_)) => Ok(ToolCall {
+                    arguments: v.to_string(),
+                    ..call
+                }),
+                _ => Ok(call),
+            },
+            Ok(r) => {
+                let reason = r
+                    .reason
+                    .unwrap_or_else(|| format!("Tool \"{}\" is blocked.", call.name));
+                Err(tool_disabled_result(
+                    &call.name,
+                    &reason,
+                    r.cause.as_deref(),
+                ))
+            }
+            Err(CapabilityError::Cancelled) => Err("Cancelled by user.".to_string()),
+            Err(e) => Err(tool_disabled_result(
+                &call.name,
+                &format!("Tool execution gate failed ({e}); the call was refused."),
+                None,
+            )),
+        }
+    }
+
+    /// Permission check. `Err` carries the message fed back to the model.
+    async fn authorize(&mut self, call: &ToolCall) -> Result<(), String> {
+        // The model may hallucinate a tool outside this turn's allowlist.
+        if let Some(allowed) = &self.options.allowed_tools {
+            let exempt = self.orch && orchestrator::tools::is_orchestrator_tool(&call.name);
+            if !exempt && !allowed.iter().any(|n| n == &call.name) {
+                return Err(format!(
+                    "Tool '{}' is disabled for this run. Allowed tools: {}",
+                    call.name,
+                    if allowed.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        allowed.join(", ")
+                    }
+                ));
+            }
+        }
+        let (read_only, risk) = self
+            .specs
+            .iter()
+            .find(|s| s.name == call.name)
+            .map(|s| (s.read_only, s.risk))
+            .unwrap_or((false, RiskLevel::High));
+        let mode = self
+            .options
+            .permission_mode
+            .unwrap_or(self.rt.inner.config.default_permission_mode);
+        // `deny` refuses every call: no read-only shortcut, no session grants.
+        if mode == PermissionMode::Deny {
+            return Err(format!(
+                "Permission denied: the user or policy refused to run tool '{}'.",
+                call.name
+            ));
+        }
+        // Destructive calls (deletions, force pushes, ...) are confirmed every
+        // single time: no session grant, no read-only shortcut, and `allow-all`
+        // does not skip it. With nobody to answer, the gate denies.
+        let destructive = crate::destructive::reason(call);
+        // Worker sessions have nobody to ask (their prompts would hang until the worker's
+        // timeout), so a destructive call there is refused outright.
+        if let Some(why) = &destructive {
+            let is_worker = self.state.meta.lock().unwrap().parent_session_id.is_some();
+            if is_worker {
+                return Err(format!(
+                    "Refused: {why}. Worker agents cannot delete or discard data; report what should be removed instead."
+                ));
+            }
+        }
+        if destructive.is_none() {
+            if self.state.grants.lock().unwrap().contains(&call.name) {
+                return Ok(());
+            }
+            if read_only && risk == RiskLevel::Low {
+                return Ok(());
+            }
+        }
+        let risk = if destructive.is_some() {
+            RiskLevel::High
+        } else {
+            risk
+        };
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let emitter = self.emitter.clone();
+        let announced_call = call.clone();
+        let rid = request_id.clone();
+        let warn = destructive.clone();
+        let announce: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(why) = &warn {
+                emitter.emit(Event::StatusUpdate {
+                    message: format!("⚠ destructive: {why} — confirmation required every time"),
+                });
+            }
+            emitter.emit(Event::PermissionRequest {
+                request_id: rid.clone(),
+                tool: announced_call.clone(),
+                risk,
+                // No "allow for the session" scope for destructive calls.
+                suggested_scope: warn.is_none().then(|| announced_call.name.clone()),
+            });
+        });
+        let query = PermissionQuery {
+            session_id: self.state.id.clone(),
+            request_id,
+            tool: call.clone(),
+            read_only,
+            risk,
+            mode,
+            destructive: destructive.clone(),
+            announce,
+        };
+        let gate = self.deps().permissions.clone();
+        match gate.decide(&query, &self.cancel).await {
+            PermissionDecision::AllowOnce => Ok(()),
+            PermissionDecision::AllowSession => {
+                // A session grant never covers destructive calls.
+                if destructive.is_none() {
+                    self.state.grants.lock().unwrap().insert(call.name.clone());
+                }
+                Ok(())
+            }
+            PermissionDecision::Deny => Err(format!(
+                "Permission denied: the user or policy refused to run tool '{}'.",
+                call.name
+            )),
+        }
+    }
+}

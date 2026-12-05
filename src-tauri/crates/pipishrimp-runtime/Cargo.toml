@@ -1,0 +1,26 @@
+[package]
+name = "pipishrimp-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Engine-backed implementations of the pipishrimp-core traits (LLM, tools, SQLite store)"
+
+[dependencies]
+pipishrimp-protocol = { path = "../pipishrimp-protocol" }
+pipishrimp-core = { path = "../pipishrimp-core" }
+pipishrimp-plugins = { path = "../pipishrimp-plugins" }
+pipishrimp-engine = { path = "../pipishrimp-engine", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.0", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+async-trait = "0.1"
+anyhow = "1.0"
+sha2 = "0.10"
+futures = "0.3"
+uuid = { version = "1.0", features = ["v4"] }
+reqwest = { version = "0.11", features = ["json", "stream", "rustls-tls"] }
+
+[dev-dependencies]
+tempfile = "3"
+wiremock = "0.6"

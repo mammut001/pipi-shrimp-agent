@@ -24,6 +24,7 @@ import {
   type ProviderName,
 } from '@/shared/providers';
 import { ApiConfigurationSettings } from '@/components/settings/ApiConfigurationSettings';
+import { CliProviderBanner } from '@/components/settings/CliProviderBanner';
 import type { Locale } from '@/i18n/types';
 import { t, getCurrentLocale, setLocale, convertToOldLanguageCode } from '@/i18n';
 import {
@@ -54,13 +55,14 @@ const TokenStats = lazy(() => import('@/components/TokenStats').then((module) =>
 export function Settings() {
   const {
     apiConfigs, activeConfigId, theme, availableModelEntries,
-    agentSettings, autoResearchLlmSettings, windowsShellProfile,
+    agentSettings, windowsShellProfile,
     addApiConfig, updateApiConfig, removeApiConfig, fetchAvailableModels,
-    setActiveConfig, getActiveConfig, setTheme, setLanguage,
-    updateAgentSettings, updateAutoResearchLlmSettings, setWindowsShellProfile,
+    setActiveConfig, getAppActiveConfig, setTheme, setLanguage,
+    updateAgentSettings, setWindowsShellProfile,
   } = useSettingsStore();
 
   const { addNotification, toggleSettings, showApiKey, toggleShowApiKey } = useUIStore();
+  const cliConfig = useSettingsStore((s) => s.cliConfig);
 
   // Currently editing config ID (null = adding new)
   const [editingConfigId, setEditingConfigId] = useState<string | null>(null);
@@ -91,7 +93,8 @@ export function Settings() {
   const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [hydratedConfigId, setHydratedConfigId] = useState<string | null>(null);
-  const resolvedActiveConfigId = getActiveConfig()?.id ?? null;
+  // The edit form works on the app's own list; the CLI provider is shown by the banner.
+  const resolvedActiveConfigId = getAppActiveConfig()?.id ?? null;
 
   useEffect(() => {
     setOtherSettings({ theme, language: getCurrentLocale() });
@@ -100,14 +103,14 @@ export function Settings() {
 
   useEffect(() => {
     if (apiConfigs.length === 0) return;
-    const active = getActiveConfig();
+    const active = getAppActiveConfig();
     if (!active || hydratedConfigId === active.id) return;
 
     setEditingConfigId(active.id);
     setFormData(settingsFormDataFromConfig(active));
     setShowPricingSection(!!active.pricing);
     setHydratedConfigId(active.id);
-  }, [apiConfigs, activeConfigId, hydratedConfigId, getActiveConfig]);
+  }, [apiConfigs, activeConfigId, hydratedConfigId, getAppActiveConfig]);
 
   const getEditingConfig = () => (
     editingConfigId ? apiConfigs.find((config) => config.id === editingConfigId) || null : null
@@ -408,30 +411,60 @@ export function Settings() {
   return (
     <SettingsModalShell onClose={handleClose}>
       <div className="p-5 space-y-5">
-        <ApiConfigurationSettings
-          apiConfigs={apiConfigs}
-          showApiKey={showApiKey}
-          toggleShowApiKey={toggleShowApiKey}
-          editingConfigId={editingConfigId}
-          resolvedActiveConfigId={resolvedActiveConfigId}
-          activeConfigId={activeConfigId}
-          formData={formData}
-          errors={errors}
-          isSaving={isSaving}
-          isTesting={isTesting}
-          testResult={testResult}
-          isFetchingModels={isFetchingModels}
-          autoResearchLlmSettings={autoResearchLlmSettings}
-          updateAutoResearchLlmSettings={updateAutoResearchLlmSettings}
-          currentProviderModelEntries={currentProviderModelEntries}
-          showPricingSection={showPricingSection}
-          setShowPricingSection={setShowPricingSection}
-          actions={{
-            handleAddNew, handleSelectConfig, handleActivate, handleDeleteConfig,
-            handleChange, handleRefreshModels, handlePricingChange, useDefaultPricing,
-            clearCustomPricing, getCurrentPricingDisplay, handleTestConnection, handleSaveConfig,
-          }}
-        />
+        <CliProviderBanner />
+
+        {cliConfig ? (
+          <details className="group rounded-xl border border-slate-200 p-3">
+            <summary className="cursor-pointer text-xs font-medium text-slate-500">{t('cliProvider.advanced')}</summary>
+            <div className="mt-3">
+          <ApiConfigurationSettings
+            apiConfigs={apiConfigs}
+            showApiKey={showApiKey}
+            toggleShowApiKey={toggleShowApiKey}
+            editingConfigId={editingConfigId}
+            resolvedActiveConfigId={resolvedActiveConfigId}
+            activeConfigId={activeConfigId}
+            formData={formData}
+            errors={errors}
+            isSaving={isSaving}
+            isTesting={isTesting}
+            testResult={testResult}
+            isFetchingModels={isFetchingModels}
+            currentProviderModelEntries={currentProviderModelEntries}
+            showPricingSection={showPricingSection}
+            setShowPricingSection={setShowPricingSection}
+            actions={{
+              handleAddNew, handleSelectConfig, handleActivate, handleDeleteConfig,
+              handleChange, handleRefreshModels, handlePricingChange, useDefaultPricing,
+              clearCustomPricing, getCurrentPricingDisplay, handleTestConnection, handleSaveConfig,
+            }}
+          />
+            </div>
+          </details>
+        ) : (
+          <ApiConfigurationSettings
+            apiConfigs={apiConfigs}
+            showApiKey={showApiKey}
+            toggleShowApiKey={toggleShowApiKey}
+            editingConfigId={editingConfigId}
+            resolvedActiveConfigId={resolvedActiveConfigId}
+            activeConfigId={activeConfigId}
+            formData={formData}
+            errors={errors}
+            isSaving={isSaving}
+            isTesting={isTesting}
+            testResult={testResult}
+            isFetchingModels={isFetchingModels}
+            currentProviderModelEntries={currentProviderModelEntries}
+            showPricingSection={showPricingSection}
+            setShowPricingSection={setShowPricingSection}
+            actions={{
+              handleAddNew, handleSelectConfig, handleActivate, handleDeleteConfig,
+              handleChange, handleRefreshModels, handlePricingChange, useDefaultPricing,
+              clearCustomPricing, getCurrentPricingDisplay, handleTestConnection, handleSaveConfig,
+            }}
+          />
+        )}
 
         <SettingsSecondarySections
           agentSettings={agentSettings}

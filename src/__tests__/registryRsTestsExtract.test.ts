@@ -16,16 +16,15 @@ const loc = (rel: string) => {
   return src.split('\n').length - (src.endsWith('\n') ? 1 : 0);
 };
 
-const REGISTRY_RS = 'src-tauri/src/tools/registry.rs';
-const TESTS_RS = 'src-tauri/src/tools/registry/tests.rs';
-const BUILTIN_FS_RS = 'src-tauri/src/tools/registry/builtin_fs.rs';
-const BUILTIN_SEARCH_RS = 'src-tauri/src/tools/registry/builtin_search.rs';
-const BUILTIN_COMMAND_RS = 'src-tauri/src/tools/registry/builtin_command.rs';
-const BUILTIN_BOOTSTRAP_RS = 'src-tauri/src/tools/registry/builtin_bootstrap.rs';
+const REGISTRY_RS = 'src-tauri/crates/pipishrimp-engine/src/tools/registry.rs';
+const TESTS_RS = 'src-tauri/crates/pipishrimp-engine/src/tools/registry/tests.rs';
+const BUILTIN_FS_RS = 'src-tauri/crates/pipishrimp-engine/src/tools/registry/builtin_fs.rs';
+const BUILTIN_SEARCH_RS = 'src-tauri/crates/pipishrimp-engine/src/tools/registry/builtin_search.rs';
+const BUILTIN_COMMAND_RS = 'src-tauri/crates/pipishrimp-engine/src/tools/registry/builtin_command.rs';
+const BUILTIN_BOOTSTRAP_RS = 'src-tauri/crates/pipishrimp-engine/src/tools/registry/builtin_bootstrap.rs';
 
 const TESTS = [
-  'bootstrap_llm_tool_requires_provider_context',
-  'scaffold_generate_executes_through_contextual_registry_path',
+  'paper_tools_run_through_the_contextual_registry_path',
   'registry_registers_glob_and_grep_tools',
   'execute_with_context_consumes_approval_once_with_matching_session',
   'modern_single_tool_path_still_executes_read_file',
@@ -48,7 +47,7 @@ describe('AG-25 registry extraction guards', () => {
     expect(src).not.toMatch(/fn make_request\b/);
   });
 
-  it('tests.rs keeps the original imports, helper and all 7 tests in order', () => {
+  it('tests.rs keeps the original imports, helper and all 6 tests in order', () => {
     const tests = read(TESTS_RS);
     expect(tests).toMatch(/^use super::\*;$/m);
     expect(tests).toMatch(/^use uuid::Uuid;$/m);
@@ -82,7 +81,7 @@ describe('AG-25 registry extraction guards', () => {
       expect(src).toContain(`mod ${name};`);
     }
     expect(src).toMatch(
-      /builtin_fs::register_filesystem_tools\(registry\);\s*builtin_search::register_search_files\(registry\);\s*builtin_command::register_command_tools\(registry\);\s*builtin_search::register_glob_and_grep\(registry\);\s*builtin_bootstrap::register_bootstrap_tools\(registry\);\s*\/\/ --- test_barrier_tool/,
+      /builtin_fs::register_filesystem_tools\(registry\);\s*builtin_edit::register_edit_tool\(registry\);\s*builtin_search::register_search_files\(registry\);\s*builtin_command::register_command_tools\(registry\);\s*builtin_search::register_glob_and_grep\(registry\);\s*builtin_bootstrap::register_bootstrap_tools\(registry\);\s*\/\/ --- test_barrier_tool/,
     );
 
     const registered = (source: string) =>
@@ -99,8 +98,7 @@ describe('AG-25 registry extraction guards', () => {
       [...bootstrap.matchAll(/register_bootstrap_tool\(\s*registry,\s*"([^"]+)"/g)]
         .map((match) => match[1]),
     ).toEqual([
-      'pdf_read', 'paper_extract_meta', 'baseline_extract', 'arxiv_search',
-      'scaffold_generate', 'git_init_workdir', 'bootstrap_finalize',
+      'pdf_read', 'arxiv_search',
     ]);
 
     expect(src.match(/\.await\b/g)).toHaveLength(1);

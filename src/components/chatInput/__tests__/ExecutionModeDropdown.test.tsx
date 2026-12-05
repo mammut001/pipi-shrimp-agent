@@ -21,22 +21,23 @@ describe('ExecutionModeDropdown three-mode surface', () => {
     expect(EXECUTION_MODES.map((mode) => mode.id)).toEqual(['ask', 'plan', 'danger']);
   });
 
-  it('renders Ask as the default selected label', () => {
+  it('renders the selected mode label on the trigger', () => {
     const html = render('ask');
     expect(html).toContain('data-testid="mode-test-trigger"');
     expect(html).toContain('executionMode.ask.label');
   });
 
-  it('shows Ask defaults affordance hint (no tools until Danger)', () => {
-    const html = render('ask');
-    expect(html).toContain('data-testid="execution-mode-affordance-ask"');
-    expect(html).toContain('executionMode.affordance.ask');
-  });
-
-  it('shows Danger tools-active affordance and keeps risky-approval copy', () => {
-    const html = render('danger');
-    expect(html).toContain('data-testid="execution-mode-affordance-danger"');
-    expect(html).toContain('executionMode.affordance.danger');
+  it('keeps the mode hint only as trigger aria-description/title, not as a visible row', () => {
+    for (const [modeId, hintKey] of [
+      ['ask', 'executionMode.affordance.ask'],
+      ['plan', 'executionMode.affordance.plan'],
+      ['danger', 'executionMode.affordance.danger'],
+    ] as const) {
+      const html = render(modeId);
+      expect(html).toContain(`aria-description="${hintKey}"`);
+      expect(html).not.toContain(`data-testid="execution-mode-affordance-${modeId}"`);
+      expect(html).not.toContain('mode-test-wrap');
+    }
   });
 
   it('renders Danger via i18n instead of the legacy Bypass product name', () => {
@@ -60,29 +61,19 @@ describe('ExecutionModeDropdown three-mode surface', () => {
     expect(html).not.toContain('Bypass');
   });
 
-  it('Ask render contains switch-to-danger test id and i18n key', () => {
-    const html = render('ask');
-    expect(html).toContain('data-testid="mode-test-switch-to-danger"');
-    expect(html).toContain('executionMode.affordance.switchToDanger');
+  it('no mode renders a switch-to-danger link or a Default badge', () => {
+    for (const modeId of ['ask', 'plan', 'danger']) {
+      const html = render(modeId);
+      expect(html).not.toContain('switch-to-danger');
+      expect(html).not.toContain('switchToDanger');
+      expect(html).not.toContain('defaultBadge');
+      expect(html).not.toContain('mode-test-default-badge');
+    }
   });
 
-  it('Danger render does NOT contain switch-to-danger button', () => {
-    const html = render('danger');
-    expect(html).not.toContain('mode-test-switch-to-danger');
-    expect(html).not.toContain('executionMode.affordance.switchToDanger');
-  });
-
-  it('Plan render also shows switch-to-danger button', () => {
-    const html = render('plan');
-    expect(html).toContain('data-testid="mode-test-switch-to-danger"');
-    expect(html).toContain('executionMode.affordance.switchToDanger');
-  });
-
-  it('honors disabled state and disables switch-to-danger', () => {
+  it('honors disabled state on the trigger', () => {
     const html = render('ask', { disabled: true });
-    expect(html).toContain('data-testid="mode-test-switch-to-danger"');
-    const disabledMatches = html.match(/disabled=""/g);
-    expect(disabledMatches?.length).toBe(2);
+    expect(html.match(/disabled=""/g)?.length).toBe(1);
   });
 });
 

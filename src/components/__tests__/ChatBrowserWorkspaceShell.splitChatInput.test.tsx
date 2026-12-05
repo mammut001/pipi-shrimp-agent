@@ -51,10 +51,6 @@ jest.mock('../TerminalPanel', () => ({
   TerminalPanel: () => null,
 }));
 
-jest.mock('../SwarmPanel', () => ({
-  SwarmPanel: () => null,
-}));
-
 jest.mock('../SessionGoalTraceBar', () => ({
   SessionGoalTraceBar: () => null,
 }));
