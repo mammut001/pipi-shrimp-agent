@@ -183,6 +183,14 @@ pub trait ToolExecutor: Send + Sync {
         Vec::new()
     }
 
+    /// Plugin servers that the next [`list_tools_for`](Self::list_tools_for) has to start before
+    /// it can list their tools (`browser/playwright`). A first start can take a while (`npx`
+    /// downloads the package), so the runtime shows them as a status first. Wrappers must delegate
+    /// to their inner executor.
+    fn starting(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Called by the protocol server with the current client connection after
     /// `initialize` (and with `None` when it ends). Executors that route calls
     /// back to the client (see [`crate::capability`]) keep it; others ignore it.

@@ -156,6 +156,10 @@ impl ToolExecutor for OrchestratorToolExecutor {
         self.inner.take_notices()
     }
 
+    fn starting(&self) -> Vec<String> {
+        self.inner.starting()
+    }
+
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> anyhow::Result<ToolOutput> {
         if is_orchestrator_tool(&call.name) {
             return Ok(self.orchestrator_call(call, ctx).await);

@@ -613,6 +613,12 @@ impl ServerHandle {
         Duration::from_secs(self.entry.decl.timeout_secs()).min(INIT_TIMEOUT_CAP)
     }
 
+    /// Not listed yet and able to start (a server that cannot start is reported, not "starting").
+    fn is_starting(&self) -> bool {
+        matches!(&self.sup, Ok(s) if s.status().state != ProcessState::Failed)
+            && self.listing.lock().unwrap().is_none()
+    }
+
     fn needs_listing(&self) -> bool {
         match &self.sup {
             Err(_) => !self.notified.load(Ordering::Relaxed),
@@ -1183,6 +1189,19 @@ impl ToolExecutor for PluginMcpToolExecutor {
         let mut n = self.inner.take_notices();
         n.append(&mut self.shared.notices.lock().unwrap());
         n
+    }
+
+    fn starting(&self) -> Vec<String> {
+        let mut v = self.inner.starting();
+        self.shared.refresh();
+        for slot in &self.shared.state().slots {
+            if let Some(h) = slot.handles.lock().unwrap().first() {
+                if h.is_starting() {
+                    v.push(h.label());
+                }
+            }
+        }
+        v
     }
 
     fn attach_client(&self, link: Option<Arc<pipishrimp_core::ClientLink>>) {

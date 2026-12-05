@@ -841,6 +841,10 @@ impl ToolExecutor for ClientCapabilityToolExecutor {
         self.inner.take_notices()
     }
 
+    fn starting(&self) -> Vec<String> {
+        self.inner.starting()
+    }
+
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> anyhow::Result<ToolOutput> {
         let Some(cap) = capability_for_tool(&call.name) else {
             // Provider tools never shadow what `inner` serves.

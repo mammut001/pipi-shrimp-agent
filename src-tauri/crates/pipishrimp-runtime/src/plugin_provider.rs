@@ -783,6 +783,10 @@ impl ToolExecutor for PluginProviderHost {
         n
     }
 
+    fn starting(&self) -> Vec<String> {
+        self.inner.starting()
+    }
+
     fn attach_client(&self, link: Option<Arc<pipishrimp_core::ClientLink>>) {
         self.inner.attach_client(link);
     }

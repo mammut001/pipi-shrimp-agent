@@ -901,6 +901,16 @@ impl SessionRuntime {
                 .clone()
                 .or_else(|| self.inner.config.system_prompt.clone()),
         );
+        // Listing starts plugin servers that are not running yet; say so, it can take a while.
+        let starting = self.inner.deps.tools.starting();
+        if !starting.is_empty() {
+            emitter.emit(Event::StatusUpdate {
+                message: format!(
+                    "starting {} (the first start downloads it and can take a minute)",
+                    starting.join(", ")
+                ),
+            });
+        }
         let specs = filter_specs(
             self.inner.deps.tools.list_tools_for(&sid),
             options.allowed_tools.as_deref(),

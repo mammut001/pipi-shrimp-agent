@@ -808,3 +808,39 @@ async fn a_failed_server_gives_one_status_update_and_model_readable_errors() {
         second.status
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_start_of_a_server_is_announced() {
+    // A first start can take a minute (`npx` downloads the package): the turn says so before it
+    // waits, and only then.
+    let rig = rig();
+    assert_eq!(rig.exec.starting(), vec!["echo-mcp/tools".to_string()]);
+    let first = turn_calling(
+        &rig,
+        "echo-mcp__tools__echo",
+        r#"{"text":"x"}"#,
+        PermissionDecision::AllowOnce,
+    )
+    .await;
+    assert!(
+        first
+            .status
+            .iter()
+            .any(|m| m.starts_with("starting echo-mcp/tools (the first start downloads it")),
+        "{:?}",
+        first.status
+    );
+    assert!(rig.exec.starting().is_empty());
+    let second = turn_calling(
+        &rig,
+        "echo-mcp__tools__echo",
+        r#"{"text":"y"}"#,
+        PermissionDecision::AllowOnce,
+    )
+    .await;
+    assert!(
+        !second.status.iter().any(|m| m.starts_with("starting ")),
+        "{:?}",
+        second.status
+    );
+}
