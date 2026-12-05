@@ -1,0 +1,102 @@
+import * as fs from 'fs';
+import * as path from 'path';
+
+import type { CoreEvent } from '@/core/protocol';
+import { applyEvent, beginTurn, blocksFromHistory, newChat, turnReply } from '@/lib/transcript';
+import { reduceEvent, type OrchestratorData } from '@/store/orchestrator';
+
+const ev = (seq: number, body: Record<string, unknown>, sessionId = 's1', turnId: string | null = 't1') =>
+  ({ sessionId, turnId, seq, ...body }) as CoreEvent;
+
+describe('transcript', () => {
+  it('builds blocks from a turn like the TUI', () => {
+    let c = beginTurn(newChat('s1'), 'hi');
+    for (const e of [
+      ev(1, { type: 'reasoning_delta', content: 'hm' }),
+      ev(2, { type: 'text_delta', content: 'Hel' }),
+      ev(3, { type: 'text_delta', content: 'lo' }),
+      ev(4, { type: 'tool_call', tool: { id: 'c1', name: 'read_file', arguments: '{"path":"a"}' } }),
+      ev(5, { type: 'status_update', message: 'running read_file' }),
+      ev(6, { type: 'tool_result', id: 'c1', content: 'A', isError: false }),
+      ev(7, { type: 'text_delta', content: 'Done' }),
+      ev(8, { type: 'turn_complete', tokenUsage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 40, model: 'm' } }),
+    ]) {
+      c = applyEvent(c, e);
+    }
+    expect(c.blocks).toEqual([
+      { kind: 'user', text: 'hi' },
+      { kind: 'reasoning', text: 'hm' },
+      { kind: 'assistant', text: 'Hello' },
+      { kind: 'tool', id: 'c1', name: 'read_file', args: '{"path":"a"}', result: 'A', isError: false },
+      { kind: 'assistant', text: 'Done' },
+    ]);
+    expect(c.busy).toBe(false);
+    expect(c.usage).toEqual({ input: 100, output: 20, cached: 40, model: 'm' });
+    expect(turnReply(c)).toBe('Hello\nDone');
+  });
+
+  it('ignores other sessions and keeps the destructive notice for the permission card', () => {
+    let c = beginTurn(newChat('s1'), 'rm it');
+    c = applyEvent(c, ev(1, { type: 'text_delta', content: 'x' }, 'other'));
+    expect(c.blocks).toHaveLength(1);
+    c = applyEvent(c, ev(2, { type: 'status_update', message: '⚠ destructive: `rm` deletes files' }));
+    c = applyEvent(c, ev(3, { type: 'permission_request', requestId: 'p1', tool: { id: 'c1', name: 'execute_command', arguments: '{}' }, risk: 'high' }));
+    expect(c.pending).toMatchObject({ requestId: 'p1', destructive: '`rm` deletes files' });
+    expect(c.status).toBeNull();
+    c = applyEvent(c, ev(4, { type: 'turn_complete' }));
+    expect(c.pending).toBeNull();
+  });
+
+  it('an error ends the turn and drops the goal', () => {
+    let c = { ...beginTurn(newChat('s1'), 'x'), goal: { condition: 'g', turns: 1 } };
+    c = applyEvent(c, ev(1, { type: 'error', error: 'boom' }));
+    expect(c.busy).toBe(false);
+    expect(c.goal).toBeNull();
+    expect(c.blocks.slice(-2).map((b) => b.kind)).toEqual(['error', 'notice']);
+  });
+
+  it('rebuilds a stored conversation (session.messages)', () => {
+    const blocks = blocksFromHistory([
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: '', toolCalls: [{ id: 'c1', name: 'execute_command', arguments: '{"command":"ls"}' }, { id: 'c2', name: 'spawn_agent', arguments: '{}' }] },
+      { role: 'tool', content: 'a.txt', toolCallId: 'c1' },
+      { role: 'tool', content: 'spawned', toolCallId: 'c2' },
+      { role: 'assistant', content: 'one file' },
+    ]);
+    expect(blocks).toEqual([
+      { kind: 'user', text: 'hi' },
+      { kind: 'tool', id: 'c1', name: 'execute_command', args: '{"command":"ls"}', result: 'a.txt', isError: false },
+      { kind: 'assistant', text: 'one file' },
+    ]);
+  });
+});
+
+describe('a real orchestrated run (core capture, tools/gen-orchestrator-wire.sh)', () => {
+  const events: CoreEvent[] = fs
+    .readFileSync(path.join(__dirname, 'fixtures/orchestrator-wire.jsonl'), 'utf8')
+    .split('\n')
+    .filter((l) => l.trim())
+    .map((l) => JSON.parse(l) as CoreEvent);
+  const parent = events.find((e) => e.type === 'agent_started')!.sessionId;
+
+  it('the main transcript shows agent lines instead of spawn_agent calls', () => {
+    let c = beginTurn(newChat(parent), 'build it');
+    for (const e of events) c = applyEvent(c, e);
+    expect(c.blocks.some((b) => b.kind === 'tool' && b.name === 'spawn_agent')).toBe(false);
+    const agents = c.blocks.filter((b) => b.kind === 'agent');
+    expect(agents.filter((b) => b.kind === 'agent' && b.status === null)).toHaveLength(3);
+    expect(agents.filter((b) => b.kind === 'agent' && b.status !== null)).toHaveLength(3);
+    expect(c.hiddenToolIds).toEqual([]);
+  });
+
+  it('every worker gets its own transcript and final status', () => {
+    let data: OrchestratorData = { sessions: {}, workerIndex: {} };
+    for (const e of events) data = reduceEvent(data, e, 1000);
+    const s = data.sessions[parent];
+    expect(s.order).toEqual(['a1', 'a2', 'a3']);
+    expect(s.workers.a1).toMatchObject({ role: 'general', model: 'fake-model', status: 'done' });
+    expect(s.workers.a3.status).toBe('failed');
+    expect(s.workers.a1.transcript.map((i) => i.kind)).toEqual(['text', 'tool', 'text']);
+    expect(s.cost).not.toBeNull();
+  });
+});

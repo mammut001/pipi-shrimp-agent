@@ -3,16 +3,7 @@ name = "pipishrimp-engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Tauri-independent infrastructure shared by the desktop app and the pipishrimp CLI: providers, database, mcp, tools, models"
-
-[features]
-# Desktop-only stacks. The desktop app keeps everything (default); the CLI depends on
-# the engine with `default-features = false`.
-default = ["browser", "typst"]
-# Chrome CDP automation (src/browser, services/browser, browser chat tools).
-browser = ["dep:chromiumoxide", "dep:image"]
-# Typst document rendering (utils/typst).
-typst = ["dep:typst", "dep:typst-svg", "dep:typst-pdf", "dep:comemo", "dep:fontdb"]
+description = "Infrastructure behind the pipishrimp CLI core: providers, database, mcp, tools, models"
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
@@ -38,15 +29,6 @@ jsonschema = { version = "0.18", default-features = false }
 base64 = "0.22"
 libc = "0.2"
 keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
-
-# optional: see [features]
-fontdb = { version = "0.14", optional = true }
-typst = { version = "0.11", optional = true }
-typst-svg = { version = "0.11", optional = true }
-typst-pdf = { version = "0.11", optional = true }
-comemo = { version = "0.4", optional = true }
-chromiumoxide = { version = "0.5", features = ["tokio"], optional = true }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"], optional = true }
 
 [dev-dependencies]
 wiremock = "0.6"

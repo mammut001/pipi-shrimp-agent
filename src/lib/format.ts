@@ -1,0 +1,50 @@
+import type { AgentRole } from '@/core/protocol';
+
+export const roleLabel = (role: AgentRole): string => role;
+
+/** 1234 -> "1.2k", 2_500_000 -> "2.5M". */
+export function formatTokens(n: number): string {
+  if (n < 1000) return String(n);
+  if (n < 1_000_000) return `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k`;
+  return `${(n / 1_000_000).toFixed(1)}M`;
+}
+
+export function formatUsd(v: number): string {
+  if (v === 0) return '$0';
+  if (v < 0.01) return `$${v.toFixed(4)}`;
+  return `$${v.toFixed(2)}`;
+}
+
+/** "just now", "5m", "3h", "2d" like the CLI's `/sessions`. */
+export function age(updatedMs: number, nowMs: number = Date.now()): string {
+  const s = Math.max(0, Math.floor((nowMs - updatedMs) / 1000));
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h`;
+  return `${Math.floor(s / 86400)}d`;
+}
+
+/** Last path component ("/a/b/app" -> "app"); "No folder" for none. */
+export function folderName(folder: string | null | undefined): string {
+  if (!folder) return 'No folder';
+  const parts = folder.replace(/[\\/]+$/, '').split(/[\\/]/);
+  return parts[parts.length - 1] || folder;
+}
+
+export function truncate(s: string, n: number): string {
+  return s.length > n ? `${s.slice(0, n - 1)}…` : s;
+}
+
+/** One line for a tool call: `bash ls -la`, `read_file src/a.ts`, else the raw arguments. */
+export function toolSummary(name: string, args: string): string {
+  try {
+    const v = JSON.parse(args) as Record<string, unknown>;
+    const first = ['command', 'cmd', 'path', 'file_path', 'pattern', 'url', 'query']
+      .map((k) => v[k])
+      .find((x) => typeof x === 'string');
+    if (typeof first === 'string') return `${name} ${first}`;
+  } catch {
+    // not JSON
+  }
+  return `${name} ${args}`;
+}

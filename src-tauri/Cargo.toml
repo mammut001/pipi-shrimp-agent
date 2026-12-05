@@ -1,7 +1,7 @@
 [package]
 name = "pipi-shrimp-agent"
 version = "0.0.6"
-description = "PiPi Shrimp Agent - AI Assistant"
+description = "PiPi Shrimp desktop app: a window on the pipishrimp CLI core"
 authors = ["you"]
 edition = "2021"
 license = "Apache-2.0"
@@ -10,30 +10,10 @@ license = "Apache-2.0"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-pipishrimp-engine = { path = "crates/pipishrimp-engine" }
-tauri = { version = "2", features = ["devtools", "unstable"] }
+tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
-tauri-plugin-notification = "2"
-serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.0", features = ["full"] }
-uuid = { version = "1.0", features = ["v4", "serde"] }
-chrono = { version = "0.4", features = ["serde"] }
-anyhow = "1.0"
-async-trait = "0.1"
-tracing = "0.1"
-dirs = "5.0"
-open = "5.0"
-reqwest = { version = "0.11", features = ["json", "stream", "rustls-tls"] }
-once_cell = "1.19"
-regex = "1.10"
-typst = "0.11"
-glob = "0.3"
-urlencoding = "2.1"
-base64 = "0.22"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-portable-pty = "0.9"
-keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 
 [dev-dependencies]
 

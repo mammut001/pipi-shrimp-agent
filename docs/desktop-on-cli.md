@@ -1,49 +1,59 @@
 # The desktop app runs on top of the pipishrimp CLI
 
-The `pipishrimp` CLI is a standalone product (released as `cli-v*`, usable without the desktop app). The desktop
-app is a **display and control layer** on top of it:
+The `pipishrimp` CLI is the product (released as `cli-v*`, usable without the desktop app). The desktop app is a
+**display and control layer** on top of it. It has no agent loop, no tools, no provider code and no database access
+of its own.
 
-- It spawns the bundled `pipishrimp serve` (Tauri `externalBin`, built by `pnpm run build:sidecar`) and talks to it
-  with JSON-RPC over stdio (`docs/design/core-protocol.md`, TypeScript client `src/services/core/CoreClient.ts`).
-- Chat turns, headless/workflow runs and the orchestrator run in the core when the flag `useCliCore` is on, which is
-  the default inside the Tauri app (`src/services/core/cliCoreSeam.ts`).
-- The CLI is the single source of truth for the provider and key (`pipishrimp config export`), the orchestrator
-  settings (`config.get` / `config.set` key `orchestrator`) and the model list (`models.list`: the core fetches it
-  with the key it already holds; a webview cannot call provider APIs).
-- The desktop offers capabilities TO the core (browser tools through the capability registry) and shows what the
-  core emits (orchestrator workers, costs, usage).
+- The Tauri shell (`src-tauri/src`, under 1k lines) spawns `pipishrimp serve` and relays JSON-RPC over stdio
+  (`docs/design/core-protocol.md`). The TypeScript client is `src/core/CoreClient.ts`.
+- Binary resolution: `PIPISHRIMP_BIN`, then the bundled sidecar next to the app (`pnpm run build:sidecar`), then a
+  development build. Commands that touch the keychain prefer the installed CLI, because macOS ties keychain access to
+  the code signature.
+- Besides the protocol, the shell runs a short allowlist of CLI subcommands (`cli_run` in `src-tauri/src/commands.rs`):
+
+  | Command | Used for |
+  | --- | --- |
+  | `config export` | provider, model and key, handed to the core with `config.set provider` |
+  | `config set model <id>` | `/model <id>` and the Settings model field (saved as the CLI default) |
+  | `context`, `context --prompt` | `/context`, and the system prompt for a turn (the same context files the TUI loads) |
+  | `plugin list` | `/plugins` |
+  | `pricing export` | the price table behind `/usage` and the status line cost |
+
+- Everything else goes through the core: sessions (`session.create/resume/list/messages/rename/delete/compact`),
+  turns, permission answers, `models.list`, the orchestrator config (`config.get` / `config.set` key `orchestrator`)
+  and worker agents (`agent.list` / `agent.cancel`).
+
+## What lives where
+
+| Concern | Owner | Desktop does |
+| --- | --- | --- |
+| Provider and API key | CLI (`pipishrimp login`) | reads it with `config export`; never shows or stores the key |
+| Default model | CLI config | `/model` writes it back with `config set model` |
+| Sessions and history | core (SQLite) | lists them, replays them with `session.messages` |
+| Context files | CLI (`AGENTS.md`, `CLAUDE.md`) | sends `context --prompt` as the turn's system prompt |
+| Permissions | core | shows the question; destructive calls get no "allow for this session" |
+| Goal loop | same rules as `goal.rs` | `/goal` re-prompts until `GOAL MET`, `GOAL BLOCKED` or 20 turns |
+| Orchestrator | core | `/orchestrate on|off` flips the shared `orchestrator.enabled`; the agents panel shows workers |
+| Prices | engine price table | `pricing export`, used only for display |
+
+The only desktop-local settings are the permission mode for new turns and the last folder/session
+(`localStorage`).
 
 ## Shared state
 
 | What | Where | Rule |
 | --- | --- | --- |
-| SQLite database | `<data_local_dir>/pipi-shrimp-agent/data.db` (or `$PIPI_SHRIMP_DATA_DIR`) | shared by the CLI, the sidecar and the desktop (in-process). A build refuses a database written by a **newer** schema (never destructive); older data is migrated in place inside one `BEGIN IMMEDIATE` transaction after a consistent backup. |
-| Keychain item | service `com.pipishrimp.agent`, account `provider-api-key:<id>` | shared; `pipishrimp logout` also signs the desktop out |
-| Config | `<config_dir>/pipishrimp/config.toml` | the CLI's; the desktop edits only the `orchestrator` key, through the core |
+| SQLite database | `<data_local_dir>/pipi-shrimp-agent/data.db` (or `$PIPI_SHRIMP_DATA_DIR`) | owned by the core; the desktop never opens it |
+| Keychain item | service `com.pipishrimp.agent`, account `provider-api-key:<id>` | the CLI's; `pipishrimp logout` also signs the desktop out |
+| Config | `<config_dir>/pipishrimp/config.toml` | the CLI's; the desktop writes `model` (via the CLI) and the `orchestrator` key (via the core) |
 
 ## Protocol handshake
 
 `initialize` negotiates a version range (client `protocolVersion` + optional `minProtocolVersion`); the result has
 `minProtocolVersion`, `maxProtocolVersion`, `schemaVersion` and `coreVersion`. A mismatch names both ranges.
 
-## What is still NOT display-only (audit of 2026-12-05)
+## Removed in the 2026-12 rewrite
 
-Roughly 7-9k lines of TypeScript and about 2.5k lines of desktop Rust commands duplicate what the core does. With the
-core flag on they are mostly unreachable, but they are not gone:
-
-| Area | Size | State | Needed to retire it |
-| --- | --- | --- | --- |
-| Legacy chat engine (`src/core`: QueryEngine/queryLoop/SessionRuntime) and its tool executor (`chatToolExecution` etc.) | ~5k LOC | dead when the flag is on | make the flag impossible to switch off silently, then delete; ~16-20 tests to rewrite |
-| Telegram (`src/services/telegram`, `commands/telegram.rs`) | ~1.3k + ~1k | runs the legacy loop (it passes `resolveWorkDir`/`pipiOutputDir`, which force the legacy path) | resolve the folder before the turn and pass `projectFolder`; probably no protocol change |
-| Session-goal completion gate (`sendMessageAction`, `services/sessionGoal`) | ~270 LOC | TypeScript runs the acceptance commands and repairs | use the core's `acceptCommands` / `run.start` |
-| One-shot LLM helpers (memory recall/extraction, compaction, goal evaluator, browser-result summary) | small | direct provider calls with a key from the settings store | a new `llm.complete` RPC (text-only turn, no session) |
-| Native browser agent (`nativeBrowserAgent`, `browserAgent*`) | ~2k LOC | its own step loop with direct provider calls | rewrite as a core turn with the browser capability tools, or keep the UI and send its LLM calls through `llm.complete` |
-| TS sub-agents (`multiagent/subagent.ts`, the `Agent` tool) | ~200 LOC | legacy | the core's `spawn_agent` orchestrator replaces it; delete |
-
-The desktop builds a system prompt (memory context, project `core.md`, goal, mode) in `sendMessagePreparation.ts`.
-The persona, the output folder, the session goal, the recalled memories and `core.md` all reach the core as
-`systemPromptSuffix` (`src/services/core/desktopPromptSuffix.ts`, `turnPromptContext.ts`). Unit-tested only, not yet
-run inside the real desktop app.
-
-Unverified: whether a desktop chat and its core session both show up in the sidebar (both are rows of the shared
-database), and whether anything in the core-on path still reaches the legacy tool executor at runtime.
+The desktop used to carry its own chat engine, tools, browser automation, workflows, Telegram, memory, document
+skills, i18n and a Settings app. None of that had a CLI counterpart or it duplicated the core, so it was deleted.
+The engine's desktop-only `browser` (Chrome CDP) and `typst` features had no other user and were removed with it.

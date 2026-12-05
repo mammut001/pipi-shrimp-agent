@@ -10,10 +10,10 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "withGlobalTauri": true,
+    "withGlobalTauri": false,
     "windows": [
       {
-        "title": "pipi-shrimp-agent",
+        "title": "PiPi Shrimp",
         "width": 1440,
         "height": 900,
         "minWidth": 960,
@@ -26,7 +26,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' https: wss: ipc: tauri:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: https://asset.localhost; font-src 'self' data:; frame-src http: https:; media-src 'self' blob: asset: https://asset.localhost;"
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:"
     }
   },
   "bundle": {
@@ -67,11 +67,8 @@
     "shortDescription": "",
     "longDescription": "",
     "copyright": "",
-    "externalBin": ["binaries/pipishrimp"]
-  },
-  "plugins": {
-    "shell": {
-      "open": true
-    }
+    "externalBin": [
+      "binaries/pipishrimp"
+    ]
   }
 }
