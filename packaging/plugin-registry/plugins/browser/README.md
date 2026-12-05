@@ -10,8 +10,8 @@ Browser automation for pipishrimp: the agent drives a real Chrome window through
 - The browser is visible and keeps its profile (and your logins) per project folder.
 - Snapshots, screenshots and console logs are written to the plugin's data folder
   (`<data dir>/plugins/browser/data/output`), not to your project.
-- Models that read images (Claude, GPT, Gemini, MiniMax) also see the screenshots they take; others get
-  the file path only.
+- Models that read images (Claude, GPT, Gemini, MiniMax, vision models on OpenRouter) also see the
+  screenshots they take; others get the file path only.
 
 Requirements: Node.js 20+ (`npx`) and Google Chrome. The first start downloads the pinned
 `@playwright/mcp` package; to do that ahead of time run `npx -y @playwright/mcp@0.0.86 --version`.

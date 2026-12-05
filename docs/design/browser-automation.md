@@ -30,9 +30,12 @@ desktop. It was removed in the 2026-12 desktop rewrite.
   result (`pipishrimp-runtime/src/tool_image.rs` checks it: PNG, JPEG, GIF or WebP by its bytes, at most
   ~2.6 MB and 8000 px a side, two per result; anything else is replaced by a note so a provider never
   rejects the stored history). The engine sends it inside the Anthropic `tool_result`, or as one user
-  message right after the run of OpenAI tool messages; providers without image support (DeepSeek,
-  custom endpoints) get a one-line note instead. A request keeps the newest four images, each counted as
-  ~1.6k tokens for compaction. The desktop shows the screenshot under the tool call.
+  message right after the run of OpenAI tool messages. Providers without image support (DeepSeek) get a
+  one-line note instead. Custom OpenAI-compatible endpoints (OpenRouter, proxies) get images for model
+  families known to read them (Claude, GPT-4o/4.1/5, Gemini, Pixtral, `*-vl`, `*4v`); if an endpoint
+  still rejects a request over images, it is retried once without them and that endpoint and model get
+  no images for the rest of the process. A request keeps the newest four images, each counted as ~1.6k
+  tokens for compaction. The desktop shows the screenshot under the tool call.
 - The `browser` plugin writes snapshots, screenshots and console logs to `{data_dir}/output`
   (`<data dir>/plugins/browser/data/output`), never into the project.
 
@@ -64,4 +67,5 @@ desktop app, which showed it under the tool call.
 
 ## Next
 
-- A config switch for custom OpenAI-compatible endpoints that do accept images (today they get the note).
+- Publish `packaging/plugin-registry` to the registry repo so `pipishrimp plugin install browser` works
+  without `PIPISHRIMP_PLUGIN_INDEX`.
