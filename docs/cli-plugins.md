@@ -197,11 +197,14 @@ tools = [                               # what you claim about the server's tool
   braces are left alone.
 - **When it runs.** Installing and `plugin info` / `doctor` never start anything. The first model turn of a session
   starts the servers of enabled plugins (the model needs their tool list) and `--no-plugins` starts none. Servers
-  stop when the CLI exits (graceful, then the whole process group is killed, so children never outlive it).
+  stop when the CLI exits (graceful, then the whole process group is killed, so children never outlive it; on
+  Windows the process tree, with `taskkill /T`, and servers run with a hidden console of their own).
   A plugin installed, enabled, updated or removed while the core keeps running (the desktop app) takes effect at the
   next turn: its servers start, or those of a removed or disabled plugin are stopped; unchanged servers keep running.
 - **Environment.** The server starts from an empty environment: only `PATH HOME LANG LC_ALL TERM TMPDIR`, the
-  manifest's `env`, and the parent variables listed in `permissions.env` are passed. API keys, tokens and other
+  manifest's `env`, and the parent variables listed in `permissions.env` are passed. On Windows also the system and
+  profile folders Node.js and the programs it starts need (`SYSTEMROOT`, `COMSPEC`, `PATHEXT`, `TEMP`, `TMP`,
+  `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `PROGRAMDATA`, `PROGRAMFILES`, ...). API keys, tokens and other
   secrets (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*PASSWORD*`, `AWS_*`, `ANTHROPIC_*`, `OPENAI_*`, ...) reach it only if the
   plugin lists them in `permissions.env`, which `doctor` flags. The working directory is the session directory.
 - **Tools.** Each tool appears to the model as `<plugin>__<server>__<tool>` (letters, digits, `_` and `-`, at most
@@ -259,7 +262,8 @@ tools = [                                 # what you claim about each tool (see 
 
 - **Same rules as MCP servers.** Name, `args`, `env`, `timeout_secs` limits, the `{workdir}` / `{plugin_dir}` /
   `{data_dir}` placeholders, command resolution (a packaged file must exist, be executable and stay inside the package: no `..`,
-  no absolute path, no symlinks; a bare name is looked up on `PATH`, never through a shell) and the scrubbed
+  no absolute path, no symlinks; a bare name is looked up on `PATH`, never through a shell; on Windows `npx` finds
+  `npx.cmd`, which runs through `cmd.exe`) and the scrubbed
   environment (`PATH HOME LANG LC_ALL TERM TMPDIR`, the manifest `env`, and `permissions.env`) are the ones of
   "MCP server plugins" above; the implementation is shared.
 - **One provider per plugin.** The plugin's **name is the tool namespace**: the model sees `<plugin>__<tool>`. So a

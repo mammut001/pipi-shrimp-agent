@@ -2,12 +2,17 @@
 //!
 //! One [`Supervisor`] manages one plugin process (an MCP server or a tool provider):
 //!
-//! * **Never a shell**: the executable is exec'd directly with an argument vector.
+//! * **Never a shell**: the executable is exec'd directly with an argument vector. (On Windows
+//!   a `.cmd` launcher such as `npx.cmd` runs through `cmd.exe`, the only way to start one; the
+//!   standard library escapes the arguments.)
 //! * **Scrubbed environment**: the child starts from an *empty* environment and gets only
-//!   `PATH HOME LANG LC_ALL TERM TMPDIR`, the manifest's `env` table and the parent variables
-//!   the manifest lists in `permissions.env` (see [`scrubbed_env`]).
+//!   `PATH HOME LANG LC_ALL TERM TMPDIR` (plus [`WINDOWS_BASE_ENV`] on Windows), the manifest's
+//!   `env` table and the parent variables the manifest lists in `permissions.env` (see
+//!   [`scrubbed_env`]).
 //! * **Own process group** (unix): stop, drop and [`shutdown_all`] kill the whole group, so
 //!   grandchildren never outlive the server (same technique as the acceptance-command runner).
+//!   On Windows the process gets a hidden console of its own (no window, no Ctrl+C from the
+//!   CLI's terminal) and stop / drop / [`shutdown_all`] end its whole tree with `taskkill /T`.
 //! * **Lazy**: nothing starts until the first [`Supervisor::acquire`].
 //! * **Logs**: stderr is appended to `<data dir>/plugins/<plugin>/logs/<name>.log`, rotated at
 //!   1 MiB keeping 2 old files.
@@ -33,6 +38,27 @@ use crate::state::Paths;
 
 /// Parent variables every plugin process receives (when set).
 pub const BASE_ENV: &[&str] = &["PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR"];
+/// And on Windows these: Node.js cannot open a socket without `SYSTEMROOT`, npm keeps its cache
+/// under the profile folders, and Playwright looks for Chrome under the program folders.
+pub const WINDOWS_BASE_ENV: &[&str] = &[
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+];
+/// `CREATE_NO_WINDOW`: a console process with a hidden console of its own.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const LOG_MAX_BYTES: u64 = 1024 * 1024;
 /// Rotated files kept next to the live log (`name.log.1`, `name.log.2`).
 pub const LOG_KEEP: usize = 2;
@@ -166,8 +192,17 @@ pub fn scrubbed_env(
     spec: &PluginProcessSpec,
     parent: &dyn Fn(&str) -> Option<String>,
 ) -> BTreeMap<String, String> {
+    scrubbed_env_for(spec, parent, cfg!(windows))
+}
+
+fn scrubbed_env_for(
+    spec: &PluginProcessSpec,
+    parent: &dyn Fn(&str) -> Option<String>,
+    windows: bool,
+) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
-    for k in BASE_ENV {
+    let windows_base: &[&str] = if windows { WINDOWS_BASE_ENV } else { &[] };
+    for k in BASE_ENV.iter().chain(windows_base) {
         if is_secret_name(k) {
             continue;
         }
@@ -280,7 +315,20 @@ fn kill_group(pid: u32) {
         libc::kill(-(pid as i32), libc::SIGKILL);
     }
 }
-#[cfg(not(unix))]
+/// The process and everything it started (`npx.cmd` -> cmd.exe -> Node.js -> the browser).
+/// Called while our handle on the child is open, so its pid cannot have been reused.
+#[cfg(windows)]
+fn kill_group(pid: u32) {
+    use std::os::windows::process::CommandExt as _;
+    let _ = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+#[cfg(not(any(unix, windows)))]
 fn kill_group(_pid: u32) {}
 
 fn forget_group(pid: u32) {
@@ -338,6 +386,10 @@ impl PluginProcess {
         // Own process group, so everything the server starts dies with it.
         #[cfg(unix)]
         cmd.process_group(0);
+        // Windows: no console window (the desktop app has none to lend) and no Ctrl+C from the
+        // terminal the CLI runs in.
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
         let mut child = cmd.spawn()?;
         let pid = child.id();
         if let Some(p) = pid {
@@ -872,6 +924,72 @@ mod tests {
         assert_eq!(env["LOG_LEVEL"], "warn");
         assert!(!env.contains_key("ANTHROPIC_API_KEY"));
         assert!(!env.contains_key("NOT_SET") && !env.contains_key("bad name"));
+    }
+
+    #[test]
+    fn windows_children_also_get_what_node_needs() {
+        let t = tempfile::tempdir().unwrap();
+        let s = spec(t.path(), "true");
+        let parent = |k: &str| match k {
+            "SYSTEMROOT" | "LOCALAPPDATA" | "PROGRAMFILES(X86)" => Some(format!("C:\\{k}")),
+            "PATH" => Some("C:\\Windows".to_string()),
+            "GITHUB_TOKEN" => Some("ghp_1".to_string()),
+            _ => None,
+        };
+        let env = scrubbed_env_for(&s, &parent, true);
+        let keys: Vec<&str> = env.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            ["LOCALAPPDATA", "PATH", "PROGRAMFILES(X86)", "SYSTEMROOT"]
+        );
+        assert!(scrubbed_env_for(&s, &parent, false).keys().eq(["PATH"]));
+        for k in WINDOWS_BASE_ENV {
+            assert!(!crate::mcp::is_secret_name(k), "{k}");
+        }
+    }
+
+    /// `npx` on Windows is `npx.cmd`, next to an extensionless Git Bash script of the same name.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_cmd_launcher_is_found_and_started_like_npx() {
+        let _serial = SERIAL.lock().await;
+        let t = tempfile::tempdir().unwrap();
+        let bin = t.path().join("node dir");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("fake"), "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::write(
+            bin.join("fake.cmd"),
+            "@echo off\r\necho args=%*\r\necho root=%SYSTEMROOT%\r\nset /p line=\r\necho got=%line%\r\n",
+        )
+        .unwrap();
+        let path = std::env::join_paths([&bin]).unwrap();
+        let command = crate::mcp::find_on_path("fake", Some(&path)).unwrap();
+        assert_eq!(command, bin.join("fake.cmd"));
+        let mut s = spec(t.path(), "");
+        s.command = command;
+        s.args = vec![
+            "-y".into(),
+            "@scope/pkg@1.0.0".into(),
+            "C:\\a b\\data/output".into(),
+        ];
+        let mut p = PluginProcess::spawn(&s, &|k| std::env::var(k).ok()).unwrap();
+        let args = p.recv_line(4096).await.unwrap().unwrap();
+        assert_eq!(
+            args.trim(),
+            "args=-y @scope/pkg@1.0.0 \"C:\\a b\\data/output\""
+        );
+        let root = p.recv_line(4096).await.unwrap().unwrap();
+        assert!(
+            root.trim().len() > "root=".len() && !root.contains('%'),
+            "{root}"
+        );
+        // stdin reaches what the launcher runs (`set /p` wants a CRLF line)
+        p.send_line("hello\r").await.unwrap();
+        assert_eq!(
+            p.recv_line(4096).await.unwrap().unwrap().trim(),
+            "got=hello"
+        );
+        p.stop(Duration::from_secs(2)).await;
     }
 
     #[cfg(unix)]

@@ -305,12 +305,34 @@ fn is_executable(p: &Path) -> bool {
 }
 
 /// Find `name` in a PATH-style list. `None` when absent or not executable.
+///
+/// On Windows a bare name is looked up the way a terminal does (`npx` finds `npx.cmd`), see
+/// [`windows_names`].
 pub fn find_on_path(name: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
     let path_var = path_var?;
+    let names = if cfg!(windows) {
+        windows_names(name)
+    } else {
+        vec![name.to_string()]
+    };
     std::env::split_paths(path_var)
         .filter(|d| !d.as_os_str().is_empty() && d.is_absolute())
-        .map(|d| d.join(name))
+        .flat_map(|d| names.iter().map(move |n| d.join(n)))
         .find(|c| is_executable(c))
+}
+
+/// The files Windows can start for a command name, in the order a terminal tries them in each
+/// directory: `npx` -> `npx.com`, `npx.exe`, `npx.bat`, `npx.cmd`. Never the bare name: the
+/// extensionless `npx` that Node.js installs next to `npx.cmd` is a script for Git Bash, which
+/// Windows cannot start. A `.bat` / `.cmd` runs through `cmd.exe`, with the arguments escaped by
+/// the standard library.
+fn windows_names(name: &str) -> Vec<String> {
+    const RUNNABLE: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
+    let lower = name.to_ascii_lowercase();
+    if RUNNABLE.iter().any(|e| lower.ends_with(e)) {
+        return vec![name.to_string()];
+    }
+    RUNNABLE.iter().map(|e| format!("{name}{e}")).collect()
 }
 
 /// Resolve the executable of a server: a packaged file (must exist, be a regular
@@ -659,5 +681,16 @@ env = ["HOME_OVERRIDE"]
         assert!(check_files(&[decl("bin/server")], &root).is_ok());
         assert!(check_files(&[decl("bin/missing")], &root).is_err());
         assert!(check_files(&[decl("npx")], &root).is_ok());
+    }
+
+    #[test]
+    fn windows_looks_for_what_it_can_start() {
+        assert_eq!(
+            windows_names("npx"),
+            ["npx.com", "npx.exe", "npx.bat", "npx.cmd"]
+        );
+        assert_eq!(windows_names("npx.cmd"), ["npx.cmd"]);
+        assert_eq!(windows_names("Server.EXE"), ["Server.EXE"]);
+        assert_eq!(windows_names("server.js")[3], "server.js.cmd");
     }
 }

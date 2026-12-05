@@ -81,6 +81,7 @@ async fn run_cli(
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
+    crate::core_bridge::process::no_console_window(&mut cmd);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }

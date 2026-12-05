@@ -12,6 +12,8 @@ of its own.
 - The core gets `PATH` from the user's login shell (`core_bridge/login_path.rs`), as a terminal has it: an app
   opened from the Finder or the Dock only gets `/usr/bin:/bin:/usr/sbin:/sbin`, where plugin MCP servers would not
   find `npx` or `uvx`.
+- On Windows the core and the CLI subcommands start without a console window (`CREATE_NO_WINDOW`); what the core
+  starts shares that hidden console.
 - Besides the protocol, the shell runs a short allowlist of CLI subcommands (`cli_run` in `src-tauri/src/commands.rs`):
 
   | Command | Used for |

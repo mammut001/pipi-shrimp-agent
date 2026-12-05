@@ -275,7 +275,8 @@ plugins installed (measured in CI: `--version` time and idle RSS are the budget)
 - Whether to accept Claude Code / pi style packages directly (skills are compatible as `SKILL.md`;
   extensions are not).
 - Signing keys and who holds them.
-- Windows support for tool providers (process groups and PATH lookup are unix-only today).
+- Windows support for tool providers beyond what MCP servers have (PATHEXT lookup, Windows base variables, tree kill
+  with `taskkill /T`): tested as a Windows build under Wine, not on Windows itself.
 - Whether `plugin` or `ext` is the better command name (this doc uses `plugin`).
 
 ## Phase 1 as built
@@ -560,7 +561,10 @@ pass_env, cwd, timeout, log_path}` and `Supervisor::new(spec, SupervisorOptions 
 - exec directly, never a shell; environment cleared then `PATH HOME LANG LC_ALL TERM TMPDIR` + manifest `env` + the
   parent variables listed in `permissions.env` (`scrubbed_env`, unit-tested including a real child's `env` output);
   cwd = session work dir; own process group (unix), killed as a whole on `stop`, drop and `shutdown_all()` (called
-  by the CLI before exit);
+  by the CLI before exit); on Windows `WINDOWS_BASE_ENV` is added, the child gets a hidden console of its own
+  (`CREATE_NO_WINDOW`: no window from the desktop app, no Ctrl+C from the CLI's terminal) and the kill is
+  `taskkill /PID <pid> /T /F` while our handle keeps the pid from being reused; a bare command is looked up with
+  `.com .exe .bat .cmd` (`npx` -> `npx.cmd`, never the extensionless Git Bash script next to it);
 - stderr appended to `<data dir>/plugins/<plugin>/logs/<name>.log` (`RotatingLog`: 1 MiB, 2 old files) and kept as a
   short tail for error messages;
 - lazy: nothing starts before `acquire()`. `acquire()` returns a `ProcessGuard` (exclusive use of the live process
@@ -607,7 +611,8 @@ and `tools/call`; server-to-client requests are answered with "method not found"
   line per server: command resolves / file present, executable, inside the package; warns when `permissions.env` asks
   for credential-like variables; never starts anything).
 
-**Limits.** The supervisor is unix-first (process groups, `ps` in tests); Windows has no group kill. A server is started
+**Limits.** The supervisor is unix-first (process groups, `ps` in tests); on Windows the tree kill and the `.cmd`
+launcher path are covered by a Windows build of the unit tests run under Wine, not by CI. A server is started
 per working directory it is called with (normally one). `plugin enable/disable` and plugin changes take effect on
 the next CLI start. Only the `tools` capability is used (no resources, prompts, sampling or list-changed
 notifications). A server whose first start fails transiently is retried by later turns until the restart budget is
@@ -677,7 +682,7 @@ counts providers in PROVIDES.
 
 **Registry.** Installable from a registry, see "Provider plugins from a registry (as built)" below.
 
-**Limits.** Unix-first (process groups; Windows has no group kill). The provider process is started once per CLI run
+**Limits.** Unix-first (see the MCP limits for Windows). The provider process is started once per CLI run
 with the CLI's working directory (`ensure_started` has no per-session work dir, unlike MCP's per-workdir handles).
 The provider connection and the turns its sessions run use the private runtime, not the main one. A provider's output
 line is capped at 4 MiB (longer: the provider is treated as crashed); request lines over 1 MiB are refused by the core.

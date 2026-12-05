@@ -108,4 +108,15 @@ pub(crate) fn configure(cmd: &mut Command) {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    no_console_window(cmd);
+}
+
+/// Windows: the CLI is a console program, and a window app that starts one gets a console
+/// window for it. Hide it; what the core starts (plugin servers, commands) shares the hidden
+/// console instead of opening windows of its own.
+pub(crate) fn no_console_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    #[cfg(not(windows))]
+    let _ = cmd;
 }

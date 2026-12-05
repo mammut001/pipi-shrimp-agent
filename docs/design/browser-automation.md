@@ -15,6 +15,9 @@ Sources: `packaging/plugin-registry/plugins/{browser,chrome}`. Install with `pip
 transcript says so ("command 'npx' was not found on PATH: install Node.js 20 or newer"). The desktop app starts
 the core with the `PATH` of your login shell, so a Node.js from Homebrew, nvm or the installer is found even
 when the app was opened from the Finder or the Dock (which give apps only `/usr/bin:/bin:/usr/sbin:/sbin`).
+On Windows `npx` is `npx.cmd`: the plugin runtime looks a command up with `.com .exe .bat .cmd` (the extensionless
+`npx` Node.js installs next to it is a Git Bash script Windows cannot start) and passes the system variables Node.js
+needs (`SYSTEMROOT`, `APPDATA`, `LOCALAPPDATA`, `PROGRAMFILES`, ...), without a console window.
 
 ## Why not our own engine
 
