@@ -43,9 +43,36 @@ export const USAGE_CHIP = {
 export const statusTheme = (s: AgentStatus): StatusTheme => STATUS_THEME[s] ?? STATUS_THEME.cancelled;
 export const roleTheme = (r: AgentRole): RoleTheme => ROLE_THEME[r] ?? ROLE_THEME.general;
 
+/** CJK, fullwidth forms and emoji take two columns, everything else one. */
+function cellWidth(cp: number): number {
+  return (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2e80 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    cp >= 0x1f300
+    ? 2
+    : 1;
+}
+
+/**
+ * Collapse whitespace and cut to `max` columns (not characters): a Chinese task description must not
+ * run past the SVG as twice the width of the same number of letters. Cuts on code points, adds an ellipsis.
+ */
 export function truncate(text: string, max: number): string {
-  const s = text.replace(/\s+/g, ' ').trim();
-  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+  const cps = Array.from(text.replace(/\s+/g, ' ').trim());
+  const total = cps.reduce((n, c) => n + cellWidth(c.codePointAt(0) ?? 0), 0);
+  if (total <= max) return cps.join('');
+  let used = 0;
+  let out = '';
+  for (const c of cps) {
+    const w = cellWidth(c.codePointAt(0) ?? 0);
+    if (used + w > max - 1) break;
+    out += c;
+    used += w;
+  }
+  return `${out}…`;
 }
 
 /** 4 decimals under 1 USD, else 2. */

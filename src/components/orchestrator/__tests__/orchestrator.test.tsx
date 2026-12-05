@@ -72,6 +72,13 @@ describe('theme', () => {
     expect(roleTheme('explore').chip).toContain('sky');
     expect(roleTheme('code').chip).toContain('violet');
     expect(truncate('x'.repeat(40), 28)).toHaveLength(28);
+    // columns, not characters: Chinese characters take two
+    const zh = truncate('在当前目录创建一个脚本并运行它然后把结果写进说明文件里面', 28);
+    expect(zh.endsWith('…')).toBe(true);
+    expect(Array.from(zh).length - 1).toBeLessThanOrEqual(13); // 13 hanzi = 26 columns + the ellipsis
+    expect(truncate('在当前目录', 28)).toBe('在当前目录');
+    // never splits an emoji
+    expect(truncate('\u{1F600}'.repeat(20), 9)).toMatch(/^(\u{1F600}){4}…$/u);
     expect(formatUsd(0.12345)).toBe('$0.1235');
     expect(formatUsd(2.345)).toBe('$2.35');
   });
