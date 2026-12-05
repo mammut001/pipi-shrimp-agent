@@ -259,6 +259,9 @@ pub fn status_line(s: &ChatState) -> String {
             out.push_str(&format!(" | ≈{}", fmt_usd(c)));
         }
     }
+    if let Some(g) = &s.goal {
+        out.push_str(&format!(" | goal {}/{}", g.turns, crate::goal::MAX_TURNS));
+    }
     let running = s.agents.running_count();
     if running > 0 {
         out.push_str(&format!(" | ⟡ {running} running"));

@@ -77,6 +77,12 @@ pub enum Command {
     Plugins,
     /// `/research` shapes a brief with the agent; `/research run|status|stop` drives the loop.
     Research(Option<String>),
+    /// `/goal <condition>` works until the condition holds; `/goal` shows it.
+    Goal(Option<String>),
+    /// `/goal clear` drops the goal.
+    GoalClear,
+    /// `/usage` shows what this session has used so far.
+    Usage,
     Quit,
     Unknown(String),
 }
@@ -96,6 +102,12 @@ pub enum Action {
     Offer(super::offer::OfferEffect),
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct GoalState {
+    pub text: String,
+    pub turns: u32,
+}
+
 #[derive(Default)]
 pub struct ChatState {
     pub blocks: Vec<Block>,
@@ -112,6 +124,12 @@ pub struct ChatState {
     /// Empty sessions waiting to be deleted by the async side.
     pub discard: Vec<String>,
     pub busy: bool,
+    /// `/goal` in progress: the condition and how many turns it has taken.
+    pub goal: Option<GoalState>,
+    /// Set by `turn_complete`, taken by the app loop to decide on the next goal turn.
+    pub finished_turn: bool,
+    /// The next turn is sent by the goal loop, not typed: keep it out of the input history.
+    pub auto_turn: bool,
     pub cancel_requested: bool,
     pub completion: Option<CompletionState>,
     pub model: Option<String>,
@@ -204,6 +222,13 @@ pub fn parse_command(text: &str) -> Option<Command> {
             let focus = rest.trim_start().strip_prefix(word).unwrap_or("").trim();
             Command::Compact((!focus.is_empty()).then(|| focus.to_string()))
         }
+        ("goal", None) => Command::Goal(None),
+        ("goal", Some("clear" | "off" | "stop" | "cancel")) => Command::GoalClear,
+        ("goal", Some(_)) => {
+            let cond = rest.trim_start().strip_prefix(word).unwrap_or("").trim();
+            Command::Goal(Some(cond.to_string()))
+        }
+        ("usage", _) => Command::Usage,
         ("help", _) => Command::Help,
         ("quit", _) => Command::Quit,
         _ => Command::Unknown(t.to_string()),
@@ -233,7 +258,79 @@ impl ChatState {
         self.completion = None;
         self.scroll.set(0);
         self.turn_started = Some(Instant::now());
-        self.history.push(text);
+        if !std::mem::take(&mut self.auto_turn) {
+            self.history.push(text);
+        }
+    }
+
+    /// After a finished turn: decide whether the goal needs another one. Returns the prompt to
+    /// send, or `None` (goal met, blocked, out of turns, or no goal).
+    pub fn goal_after_turn(&mut self) -> Option<String> {
+        if !std::mem::take(&mut self.finished_turn) {
+            return None;
+        }
+        let goal = self.goal.clone()?;
+        let reply = self
+            .blocks
+            .iter()
+            .rev()
+            .take_while(|b| !matches!(b, Block::User(_)))
+            .find_map(|b| match b {
+                Block::Assistant(t) => Some(t.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        use crate::goal::{next_step, Step, MAX_TURNS};
+        match next_step(&goal.text, &reply, goal.turns) {
+            Step::Done => {
+                self.notice(format!(
+                    "\u{2713} goal met after {} turn(s): {}",
+                    goal.turns, goal.text
+                ));
+                self.goal = None;
+                None
+            }
+            Step::Blocked(why) => {
+                self.notice(format!(
+                    "goal blocked: {why}  (answer it, then /goal again)"
+                ));
+                self.goal = None;
+                None
+            }
+            Step::OutOfTurns => {
+                self.notice(format!("goal not met after {MAX_TURNS} turns; stopped (/goal <condition> to try again)"));
+                self.goal = None;
+                None
+            }
+            Step::Continue(prompt) => {
+                let turns = goal.turns + 1;
+                self.goal = Some(GoalState {
+                    text: goal.text,
+                    turns,
+                });
+                self.auto_turn = true;
+                Some(prompt)
+            }
+        }
+    }
+
+    /// Text of `/usage`.
+    pub fn usage_text(&self) -> String {
+        let u = &self.usage;
+        let mut out = format!(
+            "usage this session: {} in / {} out tokens",
+            u.input_tokens, u.output_tokens
+        );
+        if let Some(m) = u.model.as_ref().or(self.model.as_ref()) {
+            out.push_str(&format!(" ({m})"));
+        }
+        match (self.estimated_cost(), self.price) {
+            (Some(c), Some((pi, po))) => out.push_str(&format!(
+                "\nestimated cost: about ${c:.4} at ${pi}/M in, ${po}/M out (list price; prompt-cache discounts not applied)"
+            )),
+            _ => out.push_str("\nestimated cost: unknown (no list price for this model)"),
+        }
+        out
     }
 
     pub fn elapsed_secs(&self) -> u64 {
@@ -247,6 +344,7 @@ impl ChatState {
         self.pending = None;
         self.usage = TokenUsage::default();
         self.agents.reset();
+        self.goal = None;
         self.completion = None;
         self.scroll.set(0);
         self.last_total.set(0);
@@ -325,6 +423,7 @@ impl ChatState {
             }
             Event::TurnComplete { token_usage } => {
                 self.busy = false;
+                self.finished_turn = true;
                 self.turn_started = None;
                 self.cancel_requested = false;
                 self.pending = None;
@@ -344,6 +443,9 @@ impl ChatState {
                 self.blocks.push(Block::Error(error));
                 if let Some(h) = hint {
                     self.blocks.push(Block::Notice(h));
+                }
+                if self.goal.take().is_some() {
+                    self.notice("goal stopped by the error (/goal <condition> to resume)");
                 }
                 self.busy = false;
                 self.turn_started = None;
@@ -1358,5 +1460,104 @@ mod tests {
         // Ctrl-G on a folded panel expands it
         s.on_key(ctrl('g'));
         assert!(!s.agents.collapsed && s.agents.focused);
+    }
+
+    #[test]
+    fn goal_commands_parse() {
+        assert_eq!(parse_command("/goal"), Some(Command::Goal(None)));
+        assert_eq!(parse_command("/goal clear"), Some(Command::GoalClear));
+        assert_eq!(parse_command("/goal off"), Some(Command::GoalClear));
+        assert_eq!(
+            parse_command("/goal  all tests pass  and clippy is clean "),
+            Some(Command::Goal(Some(
+                "all tests pass  and clippy is clean".into()
+            )))
+        );
+        assert_eq!(parse_command("/usage"), Some(Command::Usage));
+        assert_eq!(parse_command("/cost"), Some(Command::Usage));
+    }
+
+    fn finish_turn(s: &mut ChatState, reply: &str) {
+        s.begin_turn("x");
+        s.apply_event(env(Event::TextDelta {
+            content: reply.into(),
+        }));
+        s.apply_event(env(Event::TurnComplete { token_usage: None }));
+    }
+
+    #[test]
+    fn goal_loop_continues_then_stops_when_met() {
+        let mut s = ChatState {
+            session_id: Some("s1".into()),
+            ..Default::default()
+        };
+        s.goal = Some(GoalState {
+            text: "tests pass".into(),
+            turns: 1,
+        });
+        finish_turn(&mut s, "worked\nGOAL NOT MET: 1 red test");
+        let next = s.goal_after_turn().expect("another turn");
+        assert!(next.contains("tests pass") && next.contains("1 red test"));
+        assert_eq!(s.goal.as_ref().unwrap().turns, 2);
+        // the automatic turn stays out of the input history
+        let before = s.history.entries().len();
+        s.begin_turn("auto");
+        assert_eq!(s.history.entries().len(), before);
+        s.apply_event(env(Event::TextDelta {
+            content: "fixed\nGOAL MET".into(),
+        }));
+        s.apply_event(env(Event::TurnComplete { token_usage: None }));
+        assert!(s.goal_after_turn().is_none());
+        assert!(s.goal.is_none());
+        assert!(
+            matches!(s.blocks.last(), Some(Block::Notice(t)) if t.contains("goal met after 2"))
+        );
+        // asking again without a new turn does nothing
+        assert!(s.goal_after_turn().is_none());
+    }
+
+    #[test]
+    fn goal_ends_on_block_error_and_when_there_is_none() {
+        let mut s = ChatState {
+            session_id: Some("s1".into()),
+            ..Default::default()
+        };
+        finish_turn(&mut s, "GOAL NOT MET: x");
+        assert!(s.goal_after_turn().is_none(), "no goal, no loop");
+        s.goal = Some(GoalState {
+            text: "g".into(),
+            turns: 1,
+        });
+        finish_turn(&mut s, "GOAL BLOCKED: need a key");
+        assert!(s.goal_after_turn().is_none() && s.goal.is_none());
+        s.goal = Some(GoalState {
+            text: "g".into(),
+            turns: 1,
+        });
+        s.begin_turn("x");
+        s.apply_event(env(Event::Error {
+            error: "boom".into(),
+        }));
+        assert!(s.goal.is_none());
+        s.goal = Some(GoalState {
+            text: "g".into(),
+            turns: crate::goal::MAX_TURNS,
+        });
+        finish_turn(&mut s, "GOAL NOT MET: still");
+        assert!(s.goal_after_turn().is_none() && s.goal.is_none());
+    }
+
+    #[test]
+    fn usage_text_reports_tokens_and_cost() {
+        let mut s = ChatState::default();
+        s.usage.input_tokens = 1_000_000;
+        s.usage.output_tokens = 100_000;
+        assert!(s.usage_text().contains("cost: unknown"));
+        s.price = Some((3.0, 15.0));
+        let t = s.usage_text();
+        assert!(
+            t.contains("1000000 in / 100000 out") && t.contains("$4.5000"),
+            "{t}"
+        );
     }
 }

@@ -324,7 +324,18 @@ async fn run(
                 }
                 ev = next_event(&mut events) => {
                     match ev {
-                        Some(env) => chat.apply_event(env),
+                        Some(env) => {
+                            chat.apply_event(env);
+                            // `/goal`: a finished turn that did not reach the goal gets another.
+                            if let Some(prompt) = chat.goal_after_turn() {
+                                let n = chat.goal.as_ref().map_or(0, |g| g.turns);
+                                let shown = format!(
+                                    "\u{21bb} goal not met yet; continuing (turn {n}/{})",
+                                    crate::goal::MAX_TURNS
+                                );
+                                send_user_turn(&mut chat, &client, &shown, &prompt).await;
+                            }
+                        }
                         None => {
                             events = None;
                             client = None;
@@ -744,6 +755,9 @@ async fn handle_action(
         Action::None | Action::Redraw => {}
         Action::Quit | Action::Command(Command::Quit) => return true,
         Action::Cancel => {
+            if chat.goal.take().is_some() {
+                chat.notice("goal dropped (cancelled)");
+            }
             if let (Some(c), Some(sid)) = (client.clone(), chat.session_id.clone()) {
                 let tid = chat.turn_id.clone();
                 tokio::spawn(async move {
@@ -871,6 +885,32 @@ async fn handle_action(
                         chat.notice(m);
                     }
                 }
+            }
+            Command::Goal(None) => match &chat.goal {
+                Some(g) => chat.notice(format!(
+                    "goal: {} (turn {}/{}; /goal clear drops it)",
+                    g.text,
+                    g.turns,
+                    crate::goal::MAX_TURNS
+                )),
+                None => chat.notice("no goal set. /goal <condition> works until the condition holds."),
+            },
+            Command::Goal(Some(text)) => {
+                if chat.busy {
+                    chat.notice("a turn is in progress (Ctrl-C to cancel)");
+                } else {
+                    chat.goal = Some(super::state::GoalState { text: text.clone(), turns: 1 });
+                    let prompt = crate::goal::first_prompt(None, &text);
+                    send_user_turn(chat, client, &format!("/goal {text}"), &prompt).await;
+                }
+            }
+            Command::GoalClear => {
+                let had = chat.goal.take().is_some();
+                chat.notice(if had { "goal cleared (the current turn, if any, finishes)" } else { "no goal set" });
+            }
+            Command::Usage => {
+                let t = chat.usage_text();
+                chat.notice(t);
             }
             Command::Quit => return true,
             other => {

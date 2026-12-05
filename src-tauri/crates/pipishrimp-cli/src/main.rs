@@ -19,6 +19,7 @@ Examples:
   pipishrimp login                   choose a provider and save its API key
   pipishrimp login --provider groq   jump straight to the key step for one provider
   pipishrimp run \"add a --version flag\" --accept \"cargo test\"
+  pipishrimp run \"make the flaky tests stable\" --goal \"npm test passes 3 times in a row\"
                                      run a task headless; exit code 0 only if the command passes
   pipishrimp run \"summarize README.md\" --quiet > summary.txt
   pipishrimp run \"fix the bug\" --json | jq .type
@@ -262,6 +263,10 @@ enum Command {
         /// Most tool-using model rounds before the run is stopped (default 50)
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=1000))]
         max_rounds: Option<u32>,
+        /// Keep going until this condition holds (the agent checks it itself and reports; at
+        /// most 20 turns). Combine with --accept for a hard command gate.
+        #[arg(long, value_name = "CONDITION")]
+        goal: Option<String>,
     },
     /// Choose a provider and store its API key
     Login {
@@ -514,6 +519,7 @@ async fn real_main(cli: Cli) -> i32 {
             orchestrate,
             worker_model,
             max_rounds,
+            goal,
         }) => {
             let prompt = if prompt == "-" {
                 let mut text = String::new();
@@ -543,7 +549,7 @@ async fn real_main(cli: Cli) -> i32 {
                     },
                     (quiet, verbose),
                     (orchestrate, worker_model),
-                    max_rounds,
+                    (max_rounds, goal.filter(|g| !g.trim().is_empty())),
                 )
                 .await
             }
@@ -831,7 +837,7 @@ async fn run(
     ov: Overrides,
     (quiet, verbose): (bool, bool),
     (orchestrate, worker_model): (bool, Option<String>),
-    max_rounds: Option<u32>,
+    (max_rounds, goal): (Option<u32>, Option<String>),
 ) -> i32 {
     let store = secrets::default_store();
     let cfg = config::load().ok().flatten();
@@ -876,6 +882,7 @@ async fn run(
             worker_model.as_deref(),
         ),
         max_tool_rounds: max_rounds,
+        goal,
         ..RunOptions::new(prompt, permission_mode)
     };
     run_headless(

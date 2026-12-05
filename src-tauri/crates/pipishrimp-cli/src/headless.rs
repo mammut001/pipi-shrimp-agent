@@ -37,6 +37,8 @@ pub struct RunOptions {
     pub orchestrate_grace: Duration,
     /// Cap on model rounds that call tools (`--max-rounds`); `None` keeps the core's default.
     pub max_tool_rounds: Option<u32>,
+    /// `--goal`: keep sending turns until the agent reports this condition as met.
+    pub goal: Option<String>,
 }
 
 impl RunOptions {
@@ -53,6 +55,7 @@ impl RunOptions {
             orchestrator: None,
             orchestrate_grace: Duration::from_secs(3),
             max_tool_rounds: None,
+            goal: None,
         }
     }
 }
@@ -299,17 +302,17 @@ pub async fn run_headless<O: Write, E: Write>(
             }
         }
     }
-    let mut params = turn_params(
-        &sid,
-        &prompt,
-        Some(opts.permission_mode),
-        opts.accept.clone(),
-    );
-    params.overrides.system_prompt = opts.context.system_prompt();
-    params.overrides.max_tool_rounds = opts.max_tool_rounds;
+    if let Some(g) = &opts.goal {
+        prompt = crate::goal::first_prompt(Some(&prompt), g);
+    }
     let orch = opts.orchestrator.as_ref().is_some_and(|c| c.enabled);
-    let params = crate::client::with_orchestrator(params, opts.orchestrator.clone());
-    if let Err(e) = client.turn_send(params).await {
+    let build_params = |text: &str| {
+        let mut params = turn_params(&sid, text, Some(opts.permission_mode), opts.accept.clone());
+        params.overrides.system_prompt = opts.context.system_prompt();
+        params.overrides.max_tool_rounds = opts.max_tool_rounds;
+        crate::client::with_orchestrator(params, opts.orchestrator.clone())
+    };
+    if let Err(e) = client.turn_send(build_params(&prompt)).await {
         rep.error(&format!("error: {e}"));
         return EXIT_FAILED;
     }
@@ -323,194 +326,243 @@ pub async fn run_headless<O: Write, E: Write>(
     let (mut spawned, mut running) = (0usize, 0usize);
     let mut grace = false;
     let mut cost: Option<CostSplit> = None;
-    loop {
-        let next = if grace {
-            match tokio::time::timeout(opts.orchestrate_grace, events.recv()).await {
-                Ok(e) => e,
-                Err(_) => break, // no continuation turn came
-            }
-        } else {
-            events.recv().await
-        };
-        let Some(env) = next else { break };
-        if opts.json {
-            if let Ok(line) = serde_json::to_string(&env) {
-                let _ = writeln!(rep.out, "{line}");
-            }
-        }
-        // A worker's own events flow under its own session id: not part of this run's output.
-        if env.session_id != sid {
-            continue;
-        }
-        if matches!(
-            env.event,
-            Event::TextDelta { .. } | Event::ToolCall { .. } | Event::ReasoningDelta { .. }
-        ) {
-            // A continuation turn started after the first one ended.
-            grace = false;
-            finished = false;
-        }
-        match env.event {
-            Event::AgentStarted { agent_id, role, .. } => {
-                spawned += 1;
-                running += 1;
-                rep.note(&worker_started_line(&agent_id, role));
-            }
-            Event::AgentFinished {
-                agent_id,
-                status,
-                elapsed_ms,
-                cost_usd,
-                ..
-            } => {
-                running = running.saturating_sub(1);
-                rep.note(&worker_finished_line(
-                    &agent_id, status, elapsed_ms, cost_usd,
-                ));
-                if running == 0 && finished && orch {
-                    grace = true;
+    // `--goal`: the text of the turn in progress, the turns taken, and why the loop ended.
+    let mut reply = String::new();
+    let mut goal_turns = 1u32;
+    let mut goal_end: Option<crate::goal::Step> = None;
+    'turns: loop {
+        loop {
+            let next = if grace {
+                match tokio::time::timeout(opts.orchestrate_grace, events.recv()).await {
+                    Ok(e) => e,
+                    Err(_) => break, // no continuation turn came
+                }
+            } else {
+                events.recv().await
+            };
+            let Some(env) = next else { break };
+            if opts.json {
+                if let Ok(line) = serde_json::to_string(&env) {
+                    let _ = writeln!(rep.out, "{line}");
                 }
             }
-            Event::CostUpdate {
-                orchestrator_usd,
-                workers_usd,
-                saved_estimate_usd,
-            } => {
-                cost = Some(CostSplit {
+            // A worker's own events flow under its own session id: not part of this run's output.
+            if env.session_id != sid {
+                continue;
+            }
+            if matches!(
+                env.event,
+                Event::TextDelta { .. } | Event::ToolCall { .. } | Event::ReasoningDelta { .. }
+            ) {
+                // A continuation turn started after the first one ended.
+                grace = false;
+                finished = false;
+            }
+            match env.event {
+                Event::AgentStarted { agent_id, role, .. } => {
+                    spawned += 1;
+                    running += 1;
+                    rep.note(&worker_started_line(&agent_id, role));
+                }
+                Event::AgentFinished {
+                    agent_id,
+                    status,
+                    elapsed_ms,
+                    cost_usd,
+                    ..
+                } => {
+                    running = running.saturating_sub(1);
+                    rep.note(&worker_finished_line(
+                        &agent_id, status, elapsed_ms, cost_usd,
+                    ));
+                    if running == 0 && finished && orch {
+                        grace = true;
+                    }
+                }
+                Event::CostUpdate {
                     orchestrator_usd,
                     workers_usd,
                     saved_estimate_usd,
-                });
-            }
-            Event::TextDelta { content } => {
-                if human {
-                    rep.text(&content);
+                } => {
+                    cost = Some(CostSplit {
+                        orchestrator_usd,
+                        workers_usd,
+                        saved_estimate_usd,
+                    });
                 }
-            }
-            Event::ToolCall { tool } => {
-                order.push(tool.id.clone());
-                pending.insert(tool.id, (tool.name, summarize_args(&tool.arguments)));
-            }
-            Event::ToolResult {
-                id,
-                content,
-                is_error,
-            } => {
-                let (name, summary) = pending
-                    .remove(&id)
-                    .unwrap_or_else(|| ("tool".into(), String::new()));
-                order.retain(|x| x != &id);
-                let (failed, msg) = tool_outcome(&content, is_error);
-                let mark = if failed { "\u{2717}" } else { "\u{2713}" };
-                let mut line = format!("  {mark} {name}");
-                if !summary.is_empty() {
-                    line.push_str(&format!(" {summary}"));
-                }
-                if failed {
-                    if !msg.is_empty() {
-                        line.push_str(&format!("  ({msg})"));
+                Event::TextDelta { content } => {
+                    if opts.goal.is_some() {
+                        reply.push_str(&content);
                     }
-                } else if opts.verbose && !msg.is_empty() {
-                    line.push_str(&format!("  -> {msg}"));
+                    if human {
+                        rep.text(&content);
+                    }
                 }
-                rep.note(&line);
-            }
-            // A plugin process failed (once per server per session): always shown.
-            Event::StatusUpdate { message }
-                if message.starts_with(pipishrimp_plugins::NOTICE_PREFIX) =>
-            {
-                rep.error(&format!("  ! {message}"));
-            }
-            Event::StatusUpdate { message } if opts.verbose => {
-                rep.note(&format!("  . {message}"));
-            }
-            Event::PermissionRequest {
-                request_id,
-                risk,
-                tool,
-                ..
-            } => {
-                let destructive = pipishrimp_core::destructive::reason(&tool);
-                let d = if destructive.is_some() {
-                    PermissionDecision::Deny
-                } else {
-                    auto_decision(opts.permission_mode, risk)
-                };
-                if let Some(why) = &destructive {
-                    rep.note(&format!(
+                Event::ToolCall { tool } => {
+                    order.push(tool.id.clone());
+                    pending.insert(tool.id, (tool.name, summarize_args(&tool.arguments)));
+                }
+                Event::ToolResult {
+                    id,
+                    content,
+                    is_error,
+                } => {
+                    let (name, summary) = pending
+                        .remove(&id)
+                        .unwrap_or_else(|| ("tool".into(), String::new()));
+                    order.retain(|x| x != &id);
+                    let (failed, msg) = tool_outcome(&content, is_error);
+                    let mark = if failed { "\u{2717}" } else { "\u{2713}" };
+                    let mut line = format!("  {mark} {name}");
+                    if !summary.is_empty() {
+                        line.push_str(&format!(" {summary}"));
+                    }
+                    if failed {
+                        if !msg.is_empty() {
+                            line.push_str(&format!("  ({msg})"));
+                        }
+                    } else if opts.verbose && !msg.is_empty() {
+                        line.push_str(&format!("  -> {msg}"));
+                    }
+                    rep.note(&line);
+                }
+                // A plugin process failed (once per server per session): always shown.
+                Event::StatusUpdate { message }
+                    if message.starts_with(pipishrimp_plugins::NOTICE_PREFIX) =>
+                {
+                    rep.error(&format!("  ! {message}"));
+                }
+                Event::StatusUpdate { message } if opts.verbose => {
+                    rep.note(&format!("  . {message}"));
+                }
+                Event::PermissionRequest {
+                    request_id,
+                    risk,
+                    tool,
+                    ..
+                } => {
+                    let destructive = pipishrimp_core::destructive::reason(&tool);
+                    let d = if destructive.is_some() {
+                        PermissionDecision::Deny
+                    } else {
+                        auto_decision(opts.permission_mode, risk)
+                    };
+                    if let Some(why) = &destructive {
+                        rep.note(&format!(
                         "  ! refused {}: {why}; destructive calls need an interactive confirmation (use the TUI)",
                         tool.name
                     ));
-                } else if d == PermissionDecision::Deny {
-                    rep.note(&format!(
-                        "  ! denied {} (permission mode {:?})",
-                        tool.name, opts.permission_mode
-                    ));
+                    } else if d == PermissionDecision::Deny {
+                        rep.note(&format!(
+                            "  ! denied {} (permission mode {:?})",
+                            tool.name, opts.permission_mode
+                        ));
+                    }
+                    if let Err(e) = client.permission_respond(&request_id, d).await {
+                        rep.error(&format!("error: {e}"));
+                        failed = true;
+                        break;
+                    }
                 }
-                if let Err(e) = client.permission_respond(&request_id, d).await {
-                    rep.error(&format!("error: {e}"));
-                    failed = true;
-                    break;
+                Event::CompletionUpdate { state: s, detail } => {
+                    match s {
+                        CompletionState::Verifying => {
+                            rep.note("  . verifying acceptance commands...")
+                        }
+                        CompletionState::Stalled => rep.note("  . run looks stalled"),
+                        CompletionState::Rejected => {
+                            if let Some(d) = detail.as_deref().filter(|d| !d.trim().is_empty()) {
+                                rep.note(&format!(
+                                    "  \u{2717} acceptance failed: {}",
+                                    first_line(d)
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                    state = Some(s);
                 }
-            }
-            Event::CompletionUpdate { state: s, detail } => {
-                match s {
-                    CompletionState::Verifying => rep.note("  . verifying acceptance commands..."),
-                    CompletionState::Stalled => rep.note("  . run looks stalled"),
-                    CompletionState::Rejected => {
-                        if let Some(d) = detail.as_deref().filter(|d| !d.trim().is_empty()) {
-                            rep.note(&format!("  \u{2717} acceptance failed: {}", first_line(d)));
+                Event::Error { error } => {
+                    if human {
+                        rep.error(&format!("error: {error}"));
+                        let model = opts
+                            .resolved
+                            .as_ref()
+                            .map(|r| r.model.as_str())
+                            .unwrap_or("");
+                        if let Some(h) = crate::model_hint::model_error_hint(&error, model) {
+                            rep.error(&h);
+                        }
+                        if error.contains("exceeded max tool rounds") {
+                            rep.error("hint: raise the limit with --max-rounds N; a run that loops for no reason is better narrowed down.");
                         }
                     }
-                    _ => {}
-                }
-                state = Some(s);
-            }
-            Event::Error { error } => {
-                if human {
-                    rep.error(&format!("error: {error}"));
-                    let model = opts
-                        .resolved
-                        .as_ref()
-                        .map(|r| r.model.as_str())
-                        .unwrap_or("");
-                    if let Some(h) = crate::model_hint::model_error_hint(&error, model) {
-                        rep.error(&h);
-                    }
-                    if error.contains("exceeded max tool rounds") {
-                        rep.error("hint: raise the limit with --max-rounds N; a run that loops for no reason is better narrowed down.");
-                    }
-                }
-                failed = true;
-                finished = true;
-                break;
-            }
-            Event::TurnComplete { token_usage } => {
-                finished = true;
-                if let Some(u) = token_usage {
-                    usage = Some((u.input_tokens, u.output_tokens));
-                }
-                // Verification may still report after turn_complete; stop here only
-                // when no acceptance gate was requested or it already settled.
-                if (opts.accept.is_empty()
-                    || matches!(
-                        state,
-                        Some(CompletionState::Accepted | CompletionState::Rejected)
-                    ))
-                    && settle(orch, running, spawned, &mut grace)
-                {
+                    failed = true;
+                    finished = true;
                     break;
                 }
+                Event::TurnComplete { token_usage } => {
+                    finished = true;
+                    if let Some(u) = token_usage {
+                        // A goal run is several turns: report the total.
+                        let (i, o) = usage.unwrap_or((0, 0));
+                        usage = Some((i + u.input_tokens, o + u.output_tokens));
+                    }
+                    // Verification may still report after turn_complete; stop here only
+                    // when no acceptance gate was requested or it already settled.
+                    if (opts.accept.is_empty()
+                        || matches!(
+                            state,
+                            Some(CompletionState::Accepted | CompletionState::Rejected)
+                        ))
+                        && settle(orch, running, spawned, &mut grace)
+                    {
+                        break;
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+            if matches!(
+                state,
+                Some(CompletionState::Accepted | CompletionState::Rejected)
+            ) && finished
+                && settle(orch, running, spawned, &mut grace)
+            {
+                break;
+            }
         }
-        if matches!(
-            state,
-            Some(CompletionState::Accepted | CompletionState::Rejected)
-        ) && finished
-            && settle(orch, running, spawned, &mut grace)
-        {
-            break;
+        // `--goal`: a finished turn that does not report the goal as met is followed by another.
+        let Some(goal) = opts.goal.as_deref().filter(|_| finished && !failed) else {
+            break 'turns;
+        };
+        let rejected = matches!(state, Some(CompletionState::Rejected));
+        let step = if rejected {
+            // Acceptance already gave up on this turn: the goal cannot be met.
+            crate::goal::Step::Blocked("the acceptance commands still fail".into())
+        } else {
+            crate::goal::next_step(goal, &reply, goal_turns)
+        };
+        match step {
+            crate::goal::Step::Continue(next_prompt) => {
+                goal_turns += 1;
+                rep.note(&format!(
+                    "  . goal not met yet; continuing (turn {goal_turns}/{})",
+                    crate::goal::MAX_TURNS
+                ));
+                reply.clear();
+                state = None;
+                finished = false;
+                grace = false;
+                if let Err(e) = client.turn_send(build_params(&next_prompt)).await {
+                    rep.error(&format!("error: {e}"));
+                    failed = true;
+                    break 'turns;
+                }
+            }
+            other => {
+                goal_end = Some(other);
+                break 'turns;
+            }
         }
     }
     if human {
@@ -528,14 +580,26 @@ pub async fn run_headless<O: Write, E: Write>(
         }
         return EXIT_FAILED;
     }
+    let goal_label = match &goal_end {
+        Some(crate::goal::Step::Done) => Some((EXIT_OK, "goal met".to_string())),
+        Some(crate::goal::Step::Blocked(why)) => {
+            Some((EXIT_FAILED, format!("goal blocked: {}", first_line(why))))
+        }
+        Some(crate::goal::Step::OutOfTurns) => Some((
+            EXIT_FAILED,
+            format!("goal not met after {} turns", crate::goal::MAX_TURNS),
+        )),
+        _ => None,
+    };
     let (code, label) = match state {
-        Some(CompletionState::Rejected) => (EXIT_FAILED, "rejected"),
-        Some(CompletionState::Accepted) => (EXIT_OK, "accepted"),
+        _ if goal_label.is_some() => goal_label.clone().unwrap(),
+        Some(CompletionState::Rejected) => (EXIT_FAILED, "rejected".to_string()),
+        Some(CompletionState::Accepted) => (EXIT_OK, "accepted".to_string()),
         _ if !opts.accept.is_empty() => {
             rep.error("error: acceptance was not confirmed");
             return EXIT_FAILED;
         }
-        _ => (EXIT_OK, "complete"),
+        _ => (EXIT_OK, "complete".to_string()),
     };
     let mut summary = format!(
         "{} {label}",

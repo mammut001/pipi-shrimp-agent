@@ -614,3 +614,107 @@ async fn termination_during_acceptance_takes_the_acceptance_command_down() {
         "the acceptance command outlived the CLI"
     );
 }
+
+fn reply_turn(text: &str) -> ResponseTemplate {
+    let chunk = format!(
+        r#"data: {{"id":"g","model":"fake","choices":[{{"index":0,"delta":{{"role":"assistant","content":{}}}}}]}}"#,
+        serde_json::to_string(text).unwrap()
+    );
+    sse(&[
+        &chunk,
+        r#"data: {"id":"g","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":10}}"#,
+        "data: [DONE]",
+    ])
+}
+
+async fn run_goal(server: &MockServer, goal: &str) -> (i32, String, String) {
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args(["run", "do the thing", "--no-plugins", "--goal", goal])
+        .current_dir(work.path())
+        .env("HOME", data.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// `--goal`: an unmet verdict is followed by another turn, a met one ends the run (exit 0) and the
+/// reported tokens are the total of all turns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn goal_keeps_going_until_the_agent_reports_it_met() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(reply_turn("half way\nGOAL NOT MET: tests still red"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(reply_turn("fixed\nGOAL MET"))
+        .mount(&server)
+        .await;
+    let (code, _out, err) = run_goal(&server, "tests pass").await;
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("goal not met yet; continuing (turn 2/"),
+        "{err}"
+    );
+    assert!(err.contains("goal met"), "{err}");
+    assert!(err.contains("200 in / 20 out tokens"), "{err}");
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 2);
+    // The second turn carries the goal and what the agent said remained.
+    let second = String::from_utf8_lossy(&reqs[1].body);
+    assert!(
+        second.contains("tests pass") && second.contains("tests still red"),
+        "{second}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn goal_blocked_stops_and_fails_with_the_reason() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(reply_turn("GOAL BLOCKED: I need the deploy key"))
+        .mount(&server)
+        .await;
+    let (code, _out, err) = run_goal(&server, "deployed").await;
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("goal blocked: I need the deploy key"), "{err}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn goal_that_never_gets_met_stops_after_the_turn_budget() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(reply_turn("no idea, carry on"))
+        .mount(&server)
+        .await;
+    let (code, _out, err) = run_goal(&server, "impossible").await;
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("goal not met after 20 turns"), "{err}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 20);
+}
