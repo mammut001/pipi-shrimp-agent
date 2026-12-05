@@ -656,3 +656,104 @@ fn visible_sessions_drops_only_the_hidden_ones_and_keeps_order() {
     let ids: Vec<String> = visible_sessions(all).into_iter().map(|s| s.id).collect();
     assert_eq!(ids, ["a", "c"]);
 }
+
+#[test]
+fn backup_contains_rows_that_only_live_in_the_wal() {
+    with_temp_data_dir(|temp_dir| {
+        let db_path = temp_dir.join("data.db");
+        let writer = Connection::open(&db_path).expect("open");
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);
+                 INSERT INTO t (v) VALUES ('only-in-wal');",
+            )
+            .expect("write");
+        // An open read transaction keeps a checkpoint from moving the rows.
+        let reader = Connection::open(&db_path).expect("reader");
+        reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM t;")
+            .expect("reader txn");
+        let wal_len = fs::metadata(path_with_suffix(&db_path, "-wal"))
+            .expect("wal")
+            .len();
+        assert!(wal_len > 0, "the rows must still be in the WAL");
+
+        let backup_path = backup_before_migration(&db_path, 8).expect("backup");
+
+        let copy =
+            Connection::open_with_flags(&backup_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("open backup alone");
+        let v: String = copy
+            .query_row("SELECT v FROM t", [], |r| r.get(0))
+            .expect("row in backup");
+        assert_eq!(v, "only-in-wal");
+        drop(reader);
+    });
+}
+
+#[test]
+fn two_backups_of_one_version_get_different_names() {
+    with_temp_data_dir(|temp_dir| {
+        let db_path = temp_dir.join("data.db");
+        fs::write(&db_path, b"not sqlite").expect("write source db");
+        let a = backup_before_migration(&db_path, 7).expect("first");
+        let b = backup_before_migration(&db_path, 7).expect("second");
+        assert_ne!(a, b);
+        assert!(a.exists() && b.exists());
+        assert_eq!(list_database_backups().expect("list").len(), 2);
+    });
+}
+
+#[test]
+fn peek_schema_version_is_read_only() {
+    with_temp_data_dir(|temp_dir| {
+        let db_path = temp_dir.join("data.db");
+        assert_eq!(peek_schema_version(&db_path).expect("missing"), None);
+        assert!(!db_path.exists(), "peek must not create the database");
+
+        {
+            let conn = Connection::open(&db_path).expect("open");
+            conn.execute_batch(V7_SEED).expect("seed");
+            conn.execute_batch("INSERT INTO schema_version (version, applied_at) VALUES (8,8);")
+                .expect("v8");
+        }
+        let before = fs::read(&db_path).expect("read");
+        assert_eq!(peek_schema_version(&db_path).expect("v8"), Some(8));
+        assert_eq!(fs::read(&db_path).expect("read"), before, "byte-identical");
+        assert!(!path_with_suffix(&db_path, "-wal").exists());
+
+        Connection::open(&db_path)
+            .expect("open")
+            .execute_batch("INSERT INTO schema_version (version, applied_at) VALUES (99,99);")
+            .expect("newer");
+        assert_eq!(peek_schema_version(&db_path).expect("newer"), Some(99));
+        assert!(99 > latest_schema_version());
+
+        // A WAL database with no -wal/-shm left behind is still readable and
+        // peeking creates nothing.
+        let walp = temp_dir.join("wal.db");
+        {
+            let conn = Connection::open(&walp).expect("open");
+            conn.pragma_update(None, "journal_mode", "WAL")
+                .expect("wal");
+            conn.execute_batch(
+                "CREATE TABLE schema_version (version INTEGER, applied_at INTEGER);
+                 INSERT INTO schema_version VALUES (5,5);",
+            )
+            .expect("seed");
+        }
+        let _ = fs::remove_file(path_with_suffix(&walp, "-wal"));
+        let _ = fs::remove_file(path_with_suffix(&walp, "-shm"));
+        assert_eq!(peek_schema_version(&walp).expect("wal"), Some(5));
+        assert!(!path_with_suffix(&walp, "-wal").exists());
+        assert!(!path_with_suffix(&walp, "-shm").exists());
+
+        let empty = temp_dir.join("empty.db");
+        Connection::open(&empty)
+            .expect("open")
+            .execute_batch("CREATE TABLE x (a INTEGER);")
+            .expect("x");
+        assert_eq!(peek_schema_version(&empty).expect("no table"), None);
+    });
+}

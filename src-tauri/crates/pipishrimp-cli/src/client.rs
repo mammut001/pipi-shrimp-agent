@@ -11,7 +11,7 @@ use pipishrimp_protocol::{
     ClientKind, EventEnvelope, InitializeParams, InitializeResult, OrchestratorConfig,
     PermissionDecision, PermissionMode, PermissionRespondParams, RequestId, RpcError,
     SessionCreateParams, SessionRef, TurnCancelParams, TurnSendParams, TurnSendResult,
-    PROTOCOL_VERSION,
+    MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -234,6 +234,7 @@ impl Client {
     ) -> Result<InitializeResult, ClientError> {
         let p = InitializeParams {
             protocol_version: PROTOCOL_VERSION,
+            min_protocol_version: Some(MIN_PROTOCOL_VERSION),
             client,
             capabilities,
         };

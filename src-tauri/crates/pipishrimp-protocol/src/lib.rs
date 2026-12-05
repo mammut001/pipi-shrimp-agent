@@ -10,7 +10,23 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Highest protocol version this build speaks.
 pub const PROTOCOL_VERSION: u32 = 1;
+/// Lowest protocol version this build still speaks.
+pub const MIN_PROTOCOL_VERSION: u32 = 1;
+
+/// Pick the version for a client that speaks `client_min..=client_max`:
+/// the highest both sides speak, or an error naming both ranges.
+pub fn negotiate_protocol(client_min: u32, client_max: u32) -> Result<u32, String> {
+    let chosen = PROTOCOL_VERSION.min(client_max);
+    if chosen >= MIN_PROTOCOL_VERSION.max(client_min) {
+        return Ok(chosen);
+    }
+    Err(format!(
+        "this core speaks protocol {MIN_PROTOCOL_VERSION}..{PROTOCOL_VERSION}, the client needs \
+         {client_min}..{client_max}: update the pipishrimp CLI / unset PIPISHRIMP_BIN"
+    ))
+}
 
 // ---------------------------------------------------------------- JSON-RPC
 
@@ -76,15 +92,19 @@ pub mod error_code {
     pub const LIMIT_EXCEEDED: i32 = -32005;
     /// The connection's request rate limit (token bucket) is exhausted; retry later.
     pub const RATE_LIMITED: i32 = -32006;
+    /// `models.list`: no provider (or no key) is configured for the request.
+    pub const PROVIDER_NOT_CONFIGURED: i32 = -32007;
 }
 
 /// Method names. Each constant documents `params -> result` in a JSON-Schema-ish
 /// shorthand (`?` = optional). Full reference with examples:
 /// docs/design/core-protocol.md.
 pub mod method {
-    /// `{protocolVersion: u32, client: "tui"|"headless"|"desktop", capabilities?: string[]}`
-    /// -> `{protocolVersion: u32, coreVersion: string, tools: string[]}`.
-    /// Must be the first request; a version mismatch is `INVALID_PARAMS`.
+    /// `{protocolVersion: u32, minProtocolVersion?: u32, client: "tui"|"headless"|"desktop",
+    /// capabilities?: string[]}` -> `{protocolVersion: u32, minProtocolVersion?, maxProtocolVersion?,
+    /// schemaVersion?, coreVersion: string, tools: string[]}`. The client sends the highest
+    /// version it speaks (and the lowest, default = the highest); the result is the chosen one.
+    /// Must be the first request; no common version is `INVALID_PARAMS`.
     pub const INITIALIZE: &str = "initialize";
     /// `{title?, projectFolder?, model?}` -> `{sessionId, session: SessionSummary}`.
     pub const SESSION_CREATE: &str = "session.create";
@@ -116,6 +136,10 @@ pub mod method {
     pub const CONFIG_GET: &str = "config.get";
     /// `{key, value}` -> `{key}`. Key `"provider"` takes a `ProviderConfig`.
     pub const CONFIG_SET: &str = "config.set";
+    /// `{providerId?: string}` -> `{models: string[], provider: string}`. The models the current
+    /// provider's key can use, fetched by the core (the key never leaves it), newest first.
+    /// `PROVIDER_NOT_CONFIGURED` without a provider/key; `INTERNAL_ERROR` when the endpoint fails.
+    pub const MODELS_LIST: &str = "models.list";
     /// `{text, title?, projectFolder?, model?, executionMode?, permissionMode?,
     /// acceptCommands?: string[], maxRepairTurns?: u32}`
     /// -> `{sessionId, turnId, state: "accepted"|"rejected"|"complete"|"error", detail}`.
@@ -164,6 +188,7 @@ pub mod method_all {
         PERMISSION_RESPOND,
         CONFIG_GET,
         CONFIG_SET,
+        MODELS_LIST,
         RUN_START,
         AGENT_LIST,
         AGENT_CANCEL,
@@ -189,7 +214,11 @@ pub mod capability {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct InitializeParams {
+    /// The highest protocol version the client speaks.
     pub protocol_version: u32,
+    /// The lowest it speaks; absent = `protocol_version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_protocol_version: Option<u32>,
     pub client: ClientKind,
     /// Capabilities the client itself provides (e.g. `permission.prompt`, `browser`).
     #[serde(default)]
@@ -277,7 +306,16 @@ pub enum ClientKind {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct InitializeResult {
+    /// The chosen protocol version.
     pub protocol_version: u32,
+    /// The range this core speaks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_protocol_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_protocol_version: Option<u32>,
+    /// Database schema version this core supports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
     pub core_version: String,
     /// Tool names usable given the capabilities negotiated.
     pub tools: Vec<String>,
@@ -1073,6 +1111,21 @@ impl std::fmt::Debug for ProviderConfig {
             .field("api_key", &self.api_key.as_ref().map(|_| REDACTED))
             .finish()
     }
+}
+
+/// Params of `models.list`: `{providerId?}` (default: the current provider).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelsListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+}
+
+/// Result of `models.list`: `{models, provider}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelsListResult {
+    pub models: Vec<String>,
+    pub provider: String,
 }
 
 /// Params of `config.get`: `{key}`.

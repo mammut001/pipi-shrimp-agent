@@ -11,7 +11,13 @@ pub use backup::{
     restore_database_from_backup, DbBackupEntry,
 };
 pub use projects::*;
-pub use schema::{get_database_diagnostics, init_database, init_database_with_error};
+/// Lets the CLI's doctor tests seed a database without a second rusqlite dependency.
+#[doc(hidden)]
+pub use rusqlite;
+pub use schema::{
+    get_database_diagnostics, init_database, init_database_with_error, latest_schema_version,
+    peek_schema_version,
+};
 pub use sessions::*;
 pub use token_usage::*;
 

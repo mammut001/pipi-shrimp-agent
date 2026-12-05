@@ -28,7 +28,8 @@ pub use capability::{
 };
 pub use compaction::CompactionConfig;
 pub use config::{
-    redact_value, ConfigStore, InMemoryConfigStore, ProviderConfigListener, ServeOptions,
+    redact_value, CatalogError, ConfigStore, InMemoryConfigStore, ModelCatalog,
+    ProviderConfigListener, ServeOptions,
 };
 pub use orchestrator::{
     ModelPrice, Orchestrator, OrchestratorToolExecutor, PricingProvider, StaticPricing,

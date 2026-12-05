@@ -1,85 +1,9 @@
-//! Live model discovery: `GET {base}/models` (same endpoint as key validation).
-
-use std::time::Duration;
+//! Live model discovery: the HTTP logic lives in `pipishrimp-runtime` (shared with the core's
+//! `models.list`); this keeps the CLI's `Style` signature.
 
 use super::providers::Style;
-
-/// Parse an OpenAI/Anthropic style `{ "data": [ { "id": "..." } ] }` body into a
-/// de-duplicated id list, newest first: by `created` / `created_at` when every
-/// entry has one, otherwise in the server's order (Anthropic lists newest first).
-pub fn parse_models(body: &serde_json::Value) -> Vec<String> {
-    let empty = Vec::new();
-    let arr = body
-        .get("data")
-        .and_then(|d| d.as_array())
-        .unwrap_or(&empty);
-    let mut items: Vec<(String, Option<String>)> = Vec::new();
-    for m in arr {
-        let Some(id) = m
-            .get("id")
-            .and_then(|i| i.as_str())
-            .map(str::trim)
-            .filter(|s| crate::orchestrator::clean_model_id(s).is_some())
-        else {
-            continue;
-        };
-        if items.iter().any(|(i, _)| i == id) {
-            continue;
-        }
-        // Zero-padded so numeric and RFC3339 timestamps both compare as strings.
-        let stamp = match (
-            m.get("created").and_then(|c| c.as_i64()),
-            m.get("created_at").and_then(|c| c.as_str()),
-        ) {
-            (Some(n), _) => Some(format!("{n:020}")),
-            (None, Some(s)) => Some(s.to_string()),
-            _ => None,
-        };
-        items.push((id.to_string(), stamp));
-    }
-    if !items.is_empty() && items.iter().all(|(_, s)| s.is_some()) {
-        items.sort_by(|a, b| b.1.cmp(&a.1));
-    }
-    items.into_iter().map(|(i, _)| i).collect()
-}
-
-/// OpenAI-style `/models` lists everything the account can touch (embeddings, speech, image
-/// models...). Drop ids that are clearly not chat models; if that would leave nothing (an
-/// unusual compatible provider), keep the original list.
-pub fn chat_models_only(ids: Vec<String>) -> Vec<String> {
-    const SKIP: &[&str] = &[
-        "embedding",
-        "whisper",
-        "tts",
-        "dall-e",
-        "moderation",
-        "audio",
-        "realtime",
-        "image",
-        "transcribe",
-        "babbage",
-        "davinci",
-        "rerank",
-        "search",
-    ];
-    let kept: Vec<String> = ids
-        .iter()
-        .filter(|id| {
-            let l = id.to_lowercase();
-            !SKIP.iter().any(|s| l.contains(s))
-        })
-        .cloned()
-        .collect();
-    if kept.is_empty() {
-        ids
-    } else {
-        kept
-    }
-}
-
-/// Anthropic lists 20 models per page by default; ask for the maximum and follow `has_more` /
-/// `last_id` (bounded) so the whole list is returned. Other providers answer in one page.
-const MAX_PAGES: usize = 5;
+pub use pipishrimp_runtime::models::{chat_models_only, parse_models};
+use pipishrimp_runtime::ProviderStyle;
 
 /// Err(message) never contains the key.
 pub async fn fetch_models(
@@ -87,64 +11,11 @@ pub async fn fetch_models(
     base_url: &str,
     api_key: &str,
 ) -> Result<Vec<String>, String> {
-    let base = format!("{}/models", base_url.trim_end_matches('/'));
-    let limit = if matches!(style, Style::Anthropic) {
-        1000
-    } else {
-        200
+    let style = match style {
+        Style::Anthropic => ProviderStyle::Anthropic,
+        Style::OpenAi => ProviderStyle::OpenAi,
     };
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("http client error: {e}"))?;
-    let mut all: Vec<serde_json::Value> = Vec::new();
-    let mut after: Option<String> = None;
-    for _ in 0..MAX_PAGES {
-        let mut url = format!("{base}?limit={limit}");
-        if let Some(a) = &after {
-            url.push_str(&format!("&after_id={a}"));
-        }
-        let req = match style {
-            Style::Anthropic => client
-                .get(&url)
-                .header("x-api-key", api_key)
-                .header("anthropic-version", "2023-06-01"),
-            Style::OpenAi => client.get(&url).bearer_auth(api_key),
-        };
-        let r = req
-            .send()
-            .await
-            .map_err(|e| format!("network error: {}", e.without_url()))?;
-        if !r.status().is_success() {
-            return Err(format!("endpoint answered HTTP {}", r.status().as_u16()));
-        }
-        let v: serde_json::Value = r
-            .json()
-            .await
-            .map_err(|e| format!("bad response: {}", e.without_url()))?;
-        if let Some(d) = v.get("data").and_then(|d| d.as_array()) {
-            all.extend(d.iter().cloned());
-        }
-        let more = matches!(style, Style::Anthropic)
-            && v.get("has_more").and_then(|h| h.as_bool()) == Some(true);
-        after = v
-            .get("last_id")
-            .and_then(|i| i.as_str())
-            .filter(|i| more && !i.is_empty() && !i.contains(['&', '#', ' ']))
-            .map(str::to_string);
-        if after.is_none() {
-            break;
-        }
-    }
-    let mut ids = parse_models(&serde_json::json!({ "data": all }));
-    if matches!(style, Style::OpenAi) {
-        ids = chat_models_only(ids);
-    }
-    if ids.is_empty() {
-        Err("endpoint returned no models".into())
-    } else {
-        Ok(ids)
-    }
+    pipishrimp_runtime::models::fetch_models(style, base_url, api_key).await
 }
 
 #[cfg(test)]

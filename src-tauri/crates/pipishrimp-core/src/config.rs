@@ -61,11 +61,31 @@ impl<F: Fn(&ProviderConfig) + Send + Sync> ProviderConfigListener for F {
     }
 }
 
+/// Why [`ModelCatalog::list`] failed. Messages must never contain the api key.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CatalogError {
+    /// No provider (or no key) is configured, or the named provider is not the active one.
+    NotConfigured(String),
+    /// The provider endpoint failed or answered nonsense.
+    Failed(String),
+}
+
+/// The models the active provider's key can use, fetched by the host (the key stays inside it).
+#[async_trait::async_trait]
+pub trait ModelCatalog: Send + Sync {
+    /// `provider_id` `None` = the current provider. Returns `(provider id, model ids)`.
+    async fn list(&self, provider_id: Option<&str>) -> Result<(String, Vec<String>), CatalogError>;
+}
+
 /// Options for the protocol server beyond the runtime deps.
 #[derive(Clone)]
 pub struct ServeOptions {
     pub config: Arc<dyn ConfigStore>,
     pub provider_listener: Option<Arc<dyn ProviderConfigListener>>,
+    /// Backs `models.list`; without one the method answers `PROVIDER_NOT_CONFIGURED`.
+    pub models: Option<Arc<dyn ModelCatalog>>,
+    /// Database schema version this host supports, reported by `initialize`.
+    pub schema_version: Option<u32>,
     /// `Primary` (the user's client, default) or a restricted plugin connection.
     pub role: ConnectionRole,
 }
@@ -75,6 +95,8 @@ impl Default for ServeOptions {
         Self {
             config: Arc::new(InMemoryConfigStore::new()),
             provider_listener: None,
+            models: None,
+            schema_version: None,
             role: ConnectionRole::Primary,
         }
     }
@@ -90,6 +112,14 @@ impl ServeOptions {
 
     pub fn with_config(mut self, config: Arc<dyn ConfigStore>) -> Self {
         self.config = config;
+        self
+    }
+    pub fn with_models(mut self, m: Arc<dyn ModelCatalog>) -> Self {
+        self.models = Some(m);
+        self
+    }
+    pub fn with_schema_version(mut self, v: u32) -> Self {
+        self.schema_version = Some(v);
         self
     }
     pub fn with_provider_listener(mut self, l: Arc<dyn ProviderConfigListener>) -> Self {

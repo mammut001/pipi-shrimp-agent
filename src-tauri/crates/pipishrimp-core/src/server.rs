@@ -7,20 +7,22 @@
 
 use crate::capability::{ClientLink, ProviderHandle, ProviderOptions};
 use crate::completion::CompletionContract;
-use crate::config::{redact_value, ServeOptions};
+use crate::config::{redact_value, CatalogError, ServeOptions};
 use crate::runtime::{RuntimeConfig, RuntimeDeps, RuntimeError, SessionRuntime, TurnOptions};
 use crate::scope::{
     clamp_mode, valid_plugin_name, Access, ConnectionRole, PluginScope, TokenBucket,
 };
 use pipishrimp_protocol::{
-    error_code, method, AgentCancelParams, AgentCancelResult, AgentListParams, AgentListResult,
-    ConfigGetParams, ConfigGetResult, ConfigSetParams, ConfigSetResult, EventsLaggedParams,
-    EventsReplayParams, EventsReplayResult, InitializeParams, InitializeResult, Notification,
-    OrchestratorConfig, PermissionRespondParams, PluginInitializeParams, ProviderConfig, Request,
-    RequestId, RunStartParams, SessionCompactParams, SessionCompactResult, SessionCreateParams,
-    SessionCreateResult, SessionDeleteResult, SessionListParams, SessionListResult, SessionRef,
-    SessionRenameParams, SessionResumeResult, SessionSummary, TurnCancelParams, TurnCancelResult,
-    TurnSendParams, TurnSendResult, CONFIG_KEY_ORCHESTRATOR, CONFIG_KEY_PROVIDER, PROTOCOL_VERSION,
+    error_code, method, negotiate_protocol, AgentCancelParams, AgentCancelResult, AgentListParams,
+    AgentListResult, ConfigGetParams, ConfigGetResult, ConfigSetParams, ConfigSetResult,
+    EventsLaggedParams, EventsReplayParams, EventsReplayResult, InitializeParams, InitializeResult,
+    ModelsListParams, ModelsListResult, Notification, OrchestratorConfig, PermissionRespondParams,
+    PluginInitializeParams, ProviderConfig, Request, RequestId, RunStartParams,
+    SessionCompactParams, SessionCompactResult, SessionCreateParams, SessionCreateResult,
+    SessionDeleteResult, SessionListParams, SessionListResult, SessionRef, SessionRenameParams,
+    SessionResumeResult, SessionSummary, TurnCancelParams, TurnCancelResult, TurnSendParams,
+    TurnSendResult, CONFIG_KEY_ORCHESTRATOR, CONFIG_KEY_PROVIDER, MIN_PROTOCOL_VERSION,
+    PROTOCOL_VERSION,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -578,19 +580,15 @@ async fn dispatch(
     let p = req.params.clone();
     match req.method.as_str() {
         method::INITIALIZE if conn.scope.is_some() => {
-            plugin_initialize(runtime, conn, link, p, initialized)
+            plugin_initialize(runtime, options, conn, link, p, initialized)
         }
         method::INITIALIZE => {
             let ip: InitializeParams = params(p)?;
-            if ip.protocol_version != PROTOCOL_VERSION {
-                return Err(RpcFail(
-                    error_code::INVALID_PARAMS,
-                    format!(
-                        "unsupported protocol version {} (core speaks {PROTOCOL_VERSION})",
-                        ip.protocol_version
-                    ),
-                ));
-            }
+            let version = negotiate_protocol(
+                ip.min_protocol_version.unwrap_or(ip.protocol_version),
+                ip.protocol_version,
+            )
+            .map_err(|m| RpcFail(error_code::INVALID_PARAMS, m))?;
             *initialized = true;
             // Capability negotiation: tools backed by what the client advertised
             // show up in `list_tools` from now on.
@@ -604,12 +602,7 @@ async fn dispatch(
                 .into_iter()
                 .map(|t| t.name)
                 .collect();
-            Ok(serde_json::to_value(InitializeResult {
-                protocol_version: PROTOCOL_VERSION,
-                core_version: env!("CARGO_PKG_VERSION").to_string(),
-                tools,
-            })
-            .unwrap())
+            to_json(initialize_result(version, options, tools))
         }
         method::SESSION_CREATE => {
             let cp: SessionCreateParams = if p.is_null() {
@@ -863,6 +856,29 @@ async fn dispatch(
                 truncated: replay.truncated,
             })
         }
+        method::MODELS_LIST if conn.scope.is_some() => {
+            Err(scope_denied("plugins cannot list models"))
+        }
+        method::MODELS_LIST => {
+            let m: ModelsListParams = if p.is_null() {
+                Default::default()
+            } else {
+                params(p)?
+            };
+            let catalog = options.models.as_ref().ok_or_else(|| {
+                RpcFail(
+                    error_code::PROVIDER_NOT_CONFIGURED,
+                    "this core cannot list models".into(),
+                )
+            })?;
+            match catalog.list(m.provider_id.as_deref()).await {
+                Ok((provider, models)) => to_json(ModelsListResult { models, provider }),
+                Err(CatalogError::NotConfigured(msg)) => {
+                    Err(RpcFail(error_code::PROVIDER_NOT_CONFIGURED, msg))
+                }
+                Err(CatalogError::Failed(msg)) => Err(RpcFail(error_code::INTERNAL_ERROR, msg)),
+            }
+        }
         method::CONFIG_GET | method::CONFIG_SET if conn.scope.is_some() => {
             Err(scope_denied("plugins cannot access config"))
         }
@@ -938,6 +954,7 @@ async fn dispatch(
 /// provider tools it offers (attached for the lifetime of the connection).
 fn plugin_initialize(
     runtime: &SessionRuntime,
+    options: &ServeOptions,
     conn: &Conn,
     link: &Arc<ClientLink>,
     p: Value,
@@ -951,15 +968,8 @@ fn plugin_initialize(
         ));
     }
     let ip: PluginInitializeParams = params(p)?;
-    if ip.protocol_version != PROTOCOL_VERSION {
-        return Err(RpcFail(
-            error_code::INVALID_PARAMS,
-            format!(
-                "unsupported protocol version {} (core speaks {PROTOCOL_VERSION})",
-                ip.protocol_version
-            ),
-        ));
-    }
+    let version = negotiate_protocol(ip.protocol_version, ip.protocol_version)
+        .map_err(|m| RpcFail(error_code::INVALID_PARAMS, m))?;
     if let Some(d) = &ip.plugin {
         if d.name != scope.name {
             return Err(RpcFail(
@@ -997,9 +1007,16 @@ fn plugin_initialize(
         .into_iter()
         .map(|t| t.name)
         .collect();
-    to_json(InitializeResult {
-        protocol_version: PROTOCOL_VERSION,
+    to_json(initialize_result(version, options, tools))
+}
+
+fn initialize_result(version: u32, options: &ServeOptions, tools: Vec<String>) -> InitializeResult {
+    InitializeResult {
+        protocol_version: version,
+        min_protocol_version: Some(MIN_PROTOCOL_VERSION),
+        max_protocol_version: Some(PROTOCOL_VERSION),
+        schema_version: options.schema_version,
         core_version: env!("CARGO_PKG_VERSION").to_string(),
         tools,
-    })
+    }
 }

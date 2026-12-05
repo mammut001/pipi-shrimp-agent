@@ -36,7 +36,23 @@ fn database_has_user_tables(conn: &Connection) -> SqliteResult<bool> {
 pub(super) const LATEST_SCHEMA_VERSION: i64 = 8;
 
 fn ensure_wal_mode(conn: &Connection) -> SqliteResult<()> {
-    let _: String = conn.query_row("PRAGMA journal_mode=WAL;", [], |row| row.get(0))?;
+    // Switching the journal mode can return BUSY at once (the busy handler is
+    // not always consulted) when another process is doing the same: retry.
+    let mut tries = 0;
+    loop {
+        match conn.query_row("PRAGMA journal_mode=WAL;", [], |row| {
+            row.get::<_, String>(0)
+        }) {
+            Ok(_) => break,
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy && tries < 100 =>
+            {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(e),
+        }
+    }
     conn.execute("PRAGMA synchronous=NORMAL;", [])?;
     Ok(())
 }
@@ -446,6 +462,53 @@ fn apply_migration(conn: &Connection, version: i64) -> SqliteResult<()> {
  * adding a new `version =>` arm to `apply_migration` and bumping
  * `LATEST_VERSION`.
  */
+/// Highest applied schema version of the database at `path`, read-only: no
+/// migration, no WAL switch, no write, and a missing file is not created.
+/// `None` when the file is missing or has no schema_version rows.
+pub fn peek_schema_version(path: &std::path::Path) -> SqliteResult<Option<i64>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    // Without a -wal file there is nothing in the log to miss, and a plain
+    // read-only open of a WAL database would try to create -wal/-shm (or fail
+    // with CANTOPEN): read the main file immutably, which creates nothing.
+    // With a -wal present (another process is live) open normally so its
+    // committed data is seen.
+    let ro = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let conn = if std::path::Path::new(&wal).exists() {
+        Connection::open_with_flags(path, ro)?
+    } else {
+        let enc = path
+            .to_string_lossy()
+            .replace('%', "%25")
+            .replace('?', "%3f")
+            .replace('#', "%23");
+        Connection::open_with_flags(
+            format!("file:{enc}?immutable=1"),
+            ro | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )?
+    };
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let has_table: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(None);
+    }
+    conn.query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+        row.get(0)
+    })
+}
+
+/// The schema version this build migrates to.
+pub const fn latest_schema_version() -> i64 {
+    LATEST_SCHEMA_VERSION
+}
+
 pub(super) fn refuse_newer_schema(conn: &Connection) -> SqliteResult<()> {
     let found = current_schema_version(conn);
     if found > LATEST_SCHEMA_VERSION {

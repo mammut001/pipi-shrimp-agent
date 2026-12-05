@@ -99,18 +99,69 @@ pub(super) fn rotate_backups(backup_dir: &Path, keep: usize) -> SqliteResult<()>
     Ok(())
 }
 
+/// Reserve a backup file name that no other process (or earlier call in the
+/// same second) uses: the name carries milliseconds and a taken name moves
+/// to the next millisecond, so names stay unique and sort by time.
+fn reserve_backup_path(backup_dir: &Path, schema_version: i64) -> SqliteResult<PathBuf> {
+    let now = chrono::Local::now();
+    for n in 0..10_000 {
+        let at = now + chrono::Duration::milliseconds(n);
+        let name = format!(
+            "db-{}-v{}.sqlite",
+            at.format("%Y%m%d-%H%M%S%3f"),
+            schema_version
+        );
+        let path = backup_dir.join(name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(storage_error(format!(
+                    "Failed to create database backup at {}: {}",
+                    path.display(),
+                    e
+                )))
+            }
+        }
+    }
+    Err(storage_error("Failed to find a free database backup name"))
+}
+
+/// `VACUUM INTO` writes a consistent snapshot that includes committed data
+/// still sitting in the `-wal` file, even while other connections are open.
+fn vacuum_into(db_path: &Path, backup_path: &Path) -> SqliteResult<()> {
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(std::time::Duration::from_secs(15))?;
+    conn.execute("VACUUM INTO ?1", [backup_path.to_string_lossy().as_ref()])?;
+    Ok(())
+}
+
 pub fn backup_before_migration(db_path: &Path, schema_version: i64) -> SqliteResult<PathBuf> {
     let backup_dir = get_backup_directory()?;
-    let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let backup_path = backup_dir.join(format!("db-{}-v{}.sqlite", timestamp, schema_version));
+    let backup_path = reserve_backup_path(&backup_dir, schema_version)?;
 
-    fs::copy(db_path, &backup_path).map_err(|e| {
-        storage_error(format!(
-            "Failed to create database backup at {}: {}",
-            backup_path.display(),
-            e
-        ))
-    })?;
+    // Not a readable SQLite database (or a snapshot is impossible): fall back
+    // to checkpointing the WAL into data.db and copying the file.
+    let result = vacuum_into(db_path, &backup_path).or_else(|_| {
+        if let Ok(conn) = Connection::open(db_path) {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+        fs::copy(db_path, &backup_path).map(|_| ()).map_err(|e| {
+            storage_error(format!(
+                "Failed to create database backup at {}: {}",
+                backup_path.display(),
+                e
+            ))
+        })
+    });
+    if let Err(e) = result {
+        let _ = fs::remove_file(&backup_path);
+        return Err(e);
+    }
 
     rotate_backups(&backup_dir, MAX_DATABASE_BACKUPS)?;
     Ok(backup_path)

@@ -252,6 +252,7 @@ async fn method_matrix_every_protocol_method() {
         "permission.respond",
         "config.get",
         "config.set",
+        "models.list",
         "run.start",
         "session.rename",
         "session.delete",

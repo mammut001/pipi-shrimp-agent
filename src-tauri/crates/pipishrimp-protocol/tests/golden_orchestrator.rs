@@ -353,6 +353,38 @@ fn agent_list_turn_send_and_usage_match_documented_samples() {
     );
     pin(&d, "token_usage_plain", usage(10, 5, Some("m"), 0));
     pin(&d, "token_usage_cached", usage(10, 5, Some("m"), 8));
+    pin(
+        &d,
+        "initialize_params_range",
+        InitializeParams {
+            protocol_version: 3,
+            min_protocol_version: Some(1),
+            client: ClientKind::Desktop,
+            capabilities: vec!["browser".into()],
+        },
+    );
+    // the result type has no PartialEq: compare the serialised value only
+    let r = InitializeResult {
+        protocol_version: 1,
+        min_protocol_version: Some(1),
+        max_protocol_version: Some(1),
+        schema_version: Some(8),
+        core_version: "0.1.0".into(),
+        tools: vec!["bash".into()],
+    };
+    assert_eq!(
+        serde_json::to_value(&r).unwrap(),
+        d["initialize_result_range"]
+    );
+    let _: InitializeResult = serde_json::from_value(d["initialize_result_range"].clone()).unwrap();
+    pin(
+        &d,
+        "models_list_result",
+        ModelsListResult {
+            models: vec!["claude-opus-5-5".into(), "claude-sonnet-5-5".into()],
+            provider: "anthropic".into(),
+        },
+    );
     assert_eq!(
         d["token_usage_plain"],
         json!({"inputTokens":10,"outputTokens":5,"model":"m"})

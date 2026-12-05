@@ -71,5 +71,11 @@ describe('core-protocol.md golden samples', () => {
     expect(resultOf((r) => 'state' in r && 'sessionId' in r && 'turnId' in r)).toBeTruthy();
     expect(resultOf((r) => Array.isArray(r.sessions))).toBeTruthy();
     expect(find((s) => s.method === 'initialize' && s.params?.protocolVersion === 1)).toBeTruthy();
+    expect(
+      resultOf((r) => 'maxProtocolVersion' in r && 'minProtocolVersion' in r && 'schemaVersion' in r),
+    ).toBeTruthy();
+    expect(find((s) => s.method === 'initialize' && s.params?.minProtocolVersion === 1)).toBeTruthy();
+    expect(find((s) => s.method === 'models.list')).toBeTruthy();
+    expect(resultOf((r) => Array.isArray(r.models) && typeof r.provider === 'string')).toBeTruthy();
   });
 });

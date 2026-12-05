@@ -8,6 +8,7 @@
 
 pub mod context_files;
 pub mod llm;
+pub mod models;
 pub mod plugin_mcp;
 pub mod plugin_provider;
 pub mod plugin_skills;

@@ -1,7 +1,15 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { adaptCoreEvent } from '../coreEventAdapter';
-import type { AgentSummary, CoreEvent, OrchestratorConfig, TokenUsageWire } from '../protocol';
+import type {
+  AgentSummary,
+  CoreEvent,
+  InitializeParams,
+  InitializeResult,
+  ModelsListResult,
+  OrchestratorConfig,
+  TokenUsageWire,
+} from '../protocol';
 import {
   hydrateSession,
   reduceEvent,
@@ -27,7 +35,7 @@ const run = (labels: string[], from = EMPTY) =>
 
 describe('orchestrator wire samples (shared with Rust golden_orchestrator.rs)', () => {
   it('has every documented sample', () => {
-    expect(Object.keys(raw)).toHaveLength(17);
+    expect(Object.keys(raw)).toHaveLength(20);
   });
 
   it('type-checks as the protocol types and adapts cleanly', () => {
@@ -143,5 +151,17 @@ describe('orchestrator wire samples (shared with Rust golden_orchestrator.rs)', 
         'workerTimeoutSecs',
       ].sort(),
     );
+  });
+
+  it('initialize carries a version range and models.list returns ids', () => {
+    const p: InitializeParams = raw.initialize_params_range;
+    const r: InitializeResult = raw.initialize_result_range;
+    const m: ModelsListResult = raw.models_list_result;
+    expect([p.protocolVersion, p.minProtocolVersion]).toEqual([3, 1]);
+    expect([r.protocolVersion, r.minProtocolVersion, r.maxProtocolVersion, r.schemaVersion]).toEqual([
+      1, 1, 1, 8,
+    ]);
+    expect(m.provider).toBe('anthropic');
+    expect(m.models).toHaveLength(2);
   });
 });

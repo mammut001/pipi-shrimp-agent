@@ -652,6 +652,35 @@ pub fn context(loader: &crate::session::ContextLoader, out: &mut dyn Write) -> i
     0
 }
 
+/// Reads the schema version read-only: never creates, migrates or writes.
+fn doctor_database(c: &mut Check<'_>, db: &Path) {
+    use pipishrimp_engine::database::{latest_schema_version, peek_schema_version};
+    let supported = latest_schema_version();
+    match peek_schema_version(db) {
+        Ok(None) => c.pass("database", &format!("{} is created at first use", db.display())),
+        Ok(Some(found)) if found > supported => c.fail(
+            "database",
+            &format!(
+                "{} was written by a newer pipishrimp (schema v{found}; this build supports up to v{supported})",
+                db.display()
+            ),
+            "update pipishrimp (and the desktop app) before using this data directory",
+        ),
+        Ok(Some(found)) => c.pass(
+            "database",
+            &format!(
+                "{} (schema v{found}; this build supports up to v{supported})",
+                db.display()
+            ),
+        ),
+        Err(e) => c.fail(
+            "database",
+            &format!("{} cannot be read: {e}", db.display()),
+            "check the file permissions, or restore a backup from the backups folder",
+        ),
+    }
+}
+
 /// `pipishrimp doctor`. Returns 0 when every check passes, 1 otherwise.
 pub async fn doctor(
     cfg_path: &Path,
@@ -805,19 +834,7 @@ pub async fn doctor(
                 "database location",
                 &format!("{} is writable", data_dir.display()),
             );
-            // Not opened here: opening migrates. The schema check runs at first use.
-            let db = data_dir.join("data.db");
-            c.pass(
-                "database file",
-                &if db.exists() {
-                    format!(
-                        "{} exists; its schema is checked at first use",
-                        db.display()
-                    )
-                } else {
-                    format!("{} is created at first use", db.display())
-                },
-            );
+            doctor_database(&mut c, &data_dir.join("data.db"));
         }
         Err(e) => c.fail(
             "database location",
@@ -1694,5 +1711,61 @@ mod tests {
         assert!(String::from_utf8(out)
             .unwrap()
             .contains("orchestrator: off"));
+    }
+
+    async fn doctor_text(data: &Path) -> (i32, String) {
+        let (d, p) = setup("openai", None);
+        let mut out = Vec::new();
+        let code = doctor(&p, &no_env, &MemorySecretStore::default(), data, &mut out).await;
+        drop(d);
+        (code, String::from_utf8(out).unwrap())
+    }
+
+    fn seed_schema(db: &Path, versions: &[i64]) {
+        let conn = pipishrimp_engine::database::rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+        for v in versions {
+            conn.execute("INSERT INTO schema_version VALUES (?1, 1)", [v])
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn doctor_database_none_current_and_newer() {
+        let supported = pipishrimp_engine::database::latest_schema_version();
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("data.db");
+
+        let (_, t) = doctor_text(d.path()).await;
+        assert!(t.contains("is created at first use"), "{t}");
+        assert!(!db.exists(), "doctor must never create the database");
+
+        seed_schema(&db, &[supported]);
+        let (_, t) = doctor_text(d.path()).await;
+        assert!(
+            t.contains(&format!(
+                "schema v{supported}; this build supports up to v{supported}"
+            )),
+            "{t}"
+        );
+        assert!(!t.contains("newer pipishrimp"));
+
+        let newer = supported + 1;
+        seed_schema_add(&db, newer);
+        let (code, t) = doctor_text(d.path()).await;
+        assert_eq!(code, 1, "{t}");
+        assert!(t.contains("written by a newer pipishrimp"), "{t}");
+        assert!(t.contains(&format!("schema v{newer}")), "{t}");
+        assert!(t.contains("fix: update pipishrimp"), "{t}");
+    }
+
+    fn seed_schema_add(db: &Path, v: i64) {
+        pipishrimp_engine::database::rusqlite::Connection::open(db)
+            .unwrap()
+            .execute("INSERT INTO schema_version VALUES (?1, 1)", [v])
+            .unwrap();
     }
 }

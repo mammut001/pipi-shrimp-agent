@@ -9,8 +9,8 @@
 use crate::provider::{new_shared, ProviderConfig, SharedProvider};
 use crate::{EngineLlmClient, EngineToolExecutor, SqliteSessionStore};
 use pipishrimp_core::{
-    serve_with_runtime, ClientCapabilityToolExecutor, InteractiveGate, RuntimeConfig, RuntimeDeps,
-    SessionRuntime,
+    serve_runtime_with_options, ClientCapabilityToolExecutor, InteractiveGate, RuntimeConfig,
+    RuntimeDeps, ServeOptions, SessionRuntime,
 };
 use pipishrimp_protocol::{error_code, method};
 use serde_json::{json, Value};
@@ -93,7 +93,12 @@ where
     // Orchestrator cost accounting prices tokens from the engine pricing table.
     let runtime = SessionRuntime::new(deps, RuntimeConfig::default())
         .with_pricing(std::sync::Arc::new(crate::EnginePricing::load()));
-    let core = tokio::spawn(serve_with_runtime(core_r, core_w, runtime));
+    let options = ServeOptions::default()
+        .with_models(Arc::new(crate::models::ProviderModelCatalog(
+            provider.clone(),
+        )))
+        .with_schema_version(pipishrimp_engine::database::latest_schema_version() as u32);
+    let core = tokio::spawn(serve_runtime_with_options(core_r, core_w, runtime, options));
     let (from_core, mut to_core) = tokio::io::split(proxy_end);
 
     let out = Arc::new(Mutex::new(writer));
@@ -234,5 +239,35 @@ mod tests {
             }
         }
         assert_eq!(result_content, Some(json!("PAGE")));
+    }
+
+    /// `models.list` reaches the core through the proxy, which answers from the provider it holds;
+    /// `initialize` reports the supported schema.
+    #[tokio::test]
+    async fn proxy_serves_models_list_and_reports_schema() {
+        use pipishrimp_core::mock::{MemoryStore, MockLlm, MockTools};
+        use pipishrimp_core::PolicyGate;
+        let deps = RuntimeDeps {
+            llm: Arc::new(MockLlm::new(vec![])),
+            tools: Arc::new(MockTools::new()),
+            store: Arc::new(MemoryStore::new()),
+            permissions: Arc::new(PolicyGate),
+        };
+        let (client_io, server_io) = duplex(1 << 16);
+        let (sr, sw) = tokio::io::split(server_io);
+        tokio::spawn(serve_with_deps(sr, sw, deps, new_shared()));
+        let (cr, mut cw) = tokio::io::split(client_io);
+        let mut lines = BufReader::new(cr).lines();
+        for v in [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"minProtocolVersion":1,"client":"desktop"}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"models.list","params":{}}),
+        ] {
+            cw.write_all(format!("{v}\n").as_bytes()).await.unwrap();
+        }
+        let init: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(init["result"]["schemaVersion"].as_u64().unwrap() >= 1);
+        assert_eq!(init["result"]["maxProtocolVersion"], 1);
+        let r: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r["error"]["code"], error_code::PROVIDER_NOT_CONFIGURED);
     }
 }

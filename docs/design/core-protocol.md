@@ -37,6 +37,7 @@ JSON-RPC 2.0, one JSON object per line (NDJSON), over stdio or a local socket.
 | -32004 | SCOPE_DENIED | plugin connection: method not allowed, or session/agent not owned (section 9) |
 | -32005 | LIMIT_EXCEEDED | plugin connection: max sessions, concurrent turns or request size (section 9) |
 | -32006 | RATE_LIMITED | plugin connection: request rate limit exhausted (section 9) |
+| -32007 | PROVIDER_NOT_CONFIGURED | `models.list`: no provider / key configured (or not the named provider) |
 
 Error response: `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"..."}}`.
 
@@ -49,8 +50,22 @@ Error response: `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"..."}
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"client":"headless","capabilities":["permission.prompt"]}}
 {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"coreVersion":"0.0.6","tools":["bash","read_file"]}}
 ```
-`client`: `tui` | `headless` | `desktop`. A version other than the core's is
-`-32602`.
+`client`: `tui` | `headless` | `desktop`.
+
+Version negotiation: the client sends the highest protocol version it speaks as
+`protocolVersion` and optionally the lowest as `minProtocolVersion` (default =
+`protocolVersion`, so old clients behave as before). The core speaks
+`MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION` (both 1 today), answers with
+`min(core max, client max)` as `protocolVersion` when that is >= `max(core min,
+client min)`, and otherwise fails with `-32602` and a message naming both ranges
+(`this core speaks protocol 1..1, the client needs 2..3: update the pipishrimp CLI /
+unset PIPISHRIMP_BIN`). The result also carries `minProtocolVersion` /
+`maxProtocolVersion` (the core's range) and `schemaVersion` (the database schema
+this core supports), all optional and additive.
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":3,"minProtocolVersion":1,"client":"desktop"}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"minProtocolVersion":1,"maxProtocolVersion":1,"schemaVersion":8,"coreVersion":"0.1.0","tools":["bash"]}}
+```
 
 ### session.create
 Params `{title?, projectFolder?, model?}` (params may be omitted).
@@ -169,6 +184,18 @@ Key `"provider"` carries `{id, style, baseUrl?, model?, apiKey?}`:
 value is `-32602` with a generic message that never echoes the value. After a
 successful `config.set "provider"`, the host's `ProviderConfigListener` is
 called with the unredacted config.
+
+### models.list
+Params `{providerId?}` (default: the current provider; params may be omitted).
+The core asks the provider endpoint with its own key (a webview cannot: CORS) and
+returns the usable chat model ids, newest first. The key is never returned or logged.
+```json
+{"id":10,"method":"models.list","params":{}}
+{"id":10,"result":{"models":["claude-opus-5-5","claude-sonnet-5-5"],"provider":"anthropic"}}
+```
+No provider or key configured (or `providerId` is not the configured one) is
+`-32007`; an unreachable or failing endpoint is `-32603` with the status, never the
+key. Not available to plugin connections.
 
 ### run.start
 One call for headless clients: creates a session, sends one turn, replies after
@@ -507,6 +534,9 @@ agent_list_profile | {"agents":[{"agentId":"a5","parentSessionId":"s1","sessionI
 orchestrator_config_profiles | {"enabled":true,"maxConcurrent":4,"workerMaxToolRounds":25,"workerTimeoutSecs":600,"autoContinue":true,"workerProfiles":{"runner":{"role":"review"},"tester":{"role":"code","model":"claude-sonnet-5-5","prompt":"Write and run unit tests."}}}
 token_usage_plain | {"inputTokens":10,"outputTokens":5,"model":"m"}
 token_usage_cached | {"inputTokens":10,"outputTokens":5,"model":"m","cacheReadTokens":8}
+initialize_params_range | {"protocolVersion":3,"minProtocolVersion":1,"client":"desktop","capabilities":["browser"]}
+initialize_result_range | {"protocolVersion":1,"minProtocolVersion":1,"maxProtocolVersion":1,"schemaVersion":8,"coreVersion":"0.1.0","tools":["bash"]}
+models_list_result | {"models":["claude-opus-5-5","claude-sonnet-5-5"],"provider":"anthropic"}
 ```
 
 ## 9. Plugin connections
@@ -574,7 +604,7 @@ tool names).
 | `turn.cancel`, `session.compact`, `events.replay`, `agent.list` | own sessions only |
 | `agent.cancel` | agents of own sessions only |
 | `permission.respond`, `session.rename`, `session.delete` | **never** (`SCOPE_DENIED`) |
-| `config.get`, `config.set` | **never** (no provider / keychain / orchestrator config access) |
+| `config.get`, `config.set`, `models.list` | **never** (no provider / keychain / orchestrator config access) |
 | `run.start` | **never** |
 | `events.lagged`, `event`, `capability.*`, `tool.gate` (core -> client names) | `SCOPE_DENIED` if sent as a request |
 | any other name | `METHOD_NOT_FOUND` |

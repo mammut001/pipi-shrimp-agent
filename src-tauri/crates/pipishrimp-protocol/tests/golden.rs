@@ -205,20 +205,74 @@ fn initialize() {
     pin(
         InitializeParams {
             protocol_version: 1,
+            min_protocol_version: None,
             client: ClientKind::Headless,
             capabilities: vec!["permission.prompt".into()],
         },
         json!({"protocolVersion":1,"client":"headless","capabilities":["permission.prompt"]}),
     );
+    pin(
+        InitializeParams {
+            protocol_version: 3,
+            min_protocol_version: Some(1),
+            client: ClientKind::Desktop,
+            capabilities: vec![],
+        },
+        json!({"protocolVersion":3,"minProtocolVersion":1,"client":"desktop","capabilities":[]}),
+    );
     // the result type only derives (De)Serialize without PartialEq
     let r = InitializeResult {
         protocol_version: 1,
+        min_protocol_version: None,
+        max_protocol_version: None,
+        schema_version: None,
         core_version: "0.1".into(),
         tools: vec!["bash".into()],
     };
     assert_eq!(
         serde_json::to_value(&r).unwrap(),
         json!({"protocolVersion":1,"coreVersion":"0.1","tools":["bash"]})
+    );
+    let r = InitializeResult {
+        min_protocol_version: Some(1),
+        max_protocol_version: Some(1),
+        schema_version: Some(8),
+        ..r
+    };
+    assert_eq!(
+        serde_json::to_value(&r).unwrap(),
+        json!({"protocolVersion":1,"minProtocolVersion":1,"maxProtocolVersion":1,"schemaVersion":8,"coreVersion":"0.1","tools":["bash"]})
+    );
+}
+
+#[test]
+fn protocol_negotiation() {
+    use pipishrimp_protocol::negotiate_protocol;
+    assert_eq!(negotiate_protocol(1, 1), Ok(1));
+    assert_eq!(negotiate_protocol(1, 3), Ok(1));
+    let e = negotiate_protocol(2, 3).unwrap_err();
+    assert!(
+        e.contains("protocol 1..1") && e.contains("needs 2..3"),
+        "{e}"
+    );
+    assert!(negotiate_protocol(0, 0).is_err());
+    assert!(negotiate_protocol(3, 2).is_err());
+}
+
+#[test]
+fn models_list() {
+    pin(
+        ModelsListParams {
+            provider_id: Some("anthropic".into()),
+        },
+        json!({"providerId":"anthropic"}),
+    );
+    pin(
+        ModelsListResult {
+            models: vec!["m1".into()],
+            provider: "anthropic".into(),
+        },
+        json!({"models":["m1"],"provider":"anthropic"}),
     );
 }
 

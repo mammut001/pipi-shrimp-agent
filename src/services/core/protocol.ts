@@ -110,12 +110,21 @@ export interface AgentSummary {
 // ---- Requests / results ----
 
 export interface InitializeParams {
+  /** The highest protocol version the client speaks. */
   protocolVersion: number;
+  /** The lowest it speaks (default: protocolVersion). */
+  minProtocolVersion?: number;
   client: ClientKind;
   capabilities?: string[];
 }
 export interface InitializeResult {
+  /** The chosen version. */
   protocolVersion: number;
+  /** The range the core speaks. */
+  minProtocolVersion?: number;
+  maxProtocolVersion?: number;
+  /** Database schema version the core supports. */
+  schemaVersion?: number;
   coreVersion: string;
   tools: string[];
 }
@@ -213,6 +222,14 @@ export interface ConfigGetResult {
   value: unknown;
 }
 
+export interface ModelsListParams {
+  providerId?: string;
+}
+export interface ModelsListResult {
+  models: string[];
+  provider: string;
+}
+
 export interface RunStartParams extends TurnOverrides {
   text: string;
   title?: string;
@@ -262,6 +279,7 @@ export interface MethodMap {
   'permission.respond': [PermissionRespondParams, Record<string, never>];
   'config.set': [ConfigSetParams, { key: string }];
   'config.get': [{ key: string }, ConfigGetResult];
+  'models.list': [ModelsListParams | undefined, ModelsListResult];
   'run.start': [RunStartParams, RunStartResult];
   'events.replay': [EventsReplayParams, EventsReplayResult];
   'agent.list': [{ sessionId: string }, { agents: AgentSummary[] }];

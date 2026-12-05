@@ -71,11 +71,7 @@ pub fn set_worker_model(
 /// Model id as the user (or a provider list) gave it: trimmed, no whitespace or control
 /// characters, at most 128 chars. `None` otherwise (ids from providers are untrusted text).
 pub fn clean_model_id(id: &str) -> Option<String> {
-    let id = id.trim();
-    let ok = !id.is_empty()
-        && id.chars().count() <= 128
-        && !id.chars().any(|c| c.is_whitespace() || c.is_control());
-    ok.then(|| id.to_string())
+    pipishrimp_runtime::models::clean_model_id(id)
 }
 
 /// The saved `[orchestrator]` settings (defaults when none are saved).

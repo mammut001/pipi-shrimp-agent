@@ -191,6 +191,112 @@ async fn requires_initialize_and_checks_version() {
 }
 
 #[tokio::test]
+async fn initialize_negotiates_a_version_range() {
+    let (mut c, _, _) = Client::start_with(
+        vec![],
+        tools(),
+        Arc::new(PolicyGate),
+        ServeOptions::default().with_schema_version(8),
+    );
+    // a client range that does not overlap: the error names both ranges, nothing initialised
+    let r = c
+        .call_full(
+            "initialize",
+            json!({"protocolVersion":3,"minProtocolVersion":2,"client":"desktop"}),
+        )
+        .await;
+    assert_eq!(r["error"]["code"], -32602);
+    let msg = r["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("protocol 1..1") && msg.contains("needs 2..3"),
+        "{msg}"
+    );
+    assert!(msg.contains("PIPISHRIMP_BIN"), "{msg}");
+    // a wider client range picks the core's version
+    let r = c
+        .call(
+            "initialize",
+            json!({"protocolVersion":3,"minProtocolVersion":1,"client":"desktop"}),
+        )
+        .await;
+    assert_eq!(r["protocolVersion"], 1);
+    assert_eq!(r["minProtocolVersion"], 1);
+    assert_eq!(r["maxProtocolVersion"], 1);
+    assert_eq!(r["schemaVersion"], 8);
+
+    // an old client (only protocolVersion 1) behaves as before
+    let (mut c, _, _) = Client::start(vec![], tools(), Arc::new(PolicyGate));
+    let r = c
+        .call("initialize", json!({"protocolVersion":1,"client":"tui"}))
+        .await;
+    assert_eq!(r["protocolVersion"], 1);
+    assert!(r.get("schemaVersion").is_none());
+}
+
+struct FakeCatalog(Result<(String, Vec<String>), pipishrimp_core::CatalogError>);
+
+#[async_trait::async_trait]
+impl pipishrimp_core::ModelCatalog for FakeCatalog {
+    async fn list(
+        &self,
+        provider_id: Option<&str>,
+    ) -> Result<(String, Vec<String>), pipishrimp_core::CatalogError> {
+        assert!(provider_id.is_none() || provider_id == Some("anthropic"));
+        self.0.clone()
+    }
+}
+
+#[tokio::test]
+async fn models_list_goes_through_the_catalog() {
+    let ok = FakeCatalog(Ok(("anthropic".into(), vec!["m2".into(), "m1".into()])));
+    let (mut c, _, _) = Client::start_with(
+        vec![],
+        tools(),
+        Arc::new(PolicyGate),
+        ServeOptions::default().with_models(Arc::new(ok)),
+    );
+    c.init().await;
+    let r = c.call("models.list", json!({})).await;
+    assert_eq!(r, json!({"models":["m2","m1"],"provider":"anthropic"}));
+    let r = c
+        .call("models.list", json!({"providerId":"anthropic"}))
+        .await;
+    assert_eq!(r["provider"], "anthropic");
+
+    let none = FakeCatalog(Err(pipishrimp_core::CatalogError::NotConfigured(
+        "no provider configured".into(),
+    )));
+    let (mut c, _, _) = Client::start_with(
+        vec![],
+        tools(),
+        Arc::new(PolicyGate),
+        ServeOptions::default().with_models(Arc::new(none)),
+    );
+    c.init().await;
+    let r = c.call_full("models.list", json!({})).await;
+    assert_eq!(r["error"]["code"], -32007);
+
+    let fail = FakeCatalog(Err(pipishrimp_core::CatalogError::Failed(
+        "endpoint answered HTTP 500".into(),
+    )));
+    let (mut c, _, _) = Client::start_with(
+        vec![],
+        tools(),
+        Arc::new(PolicyGate),
+        ServeOptions::default().with_models(Arc::new(fail)),
+    );
+    c.init().await;
+    let r = c.call_full("models.list", json!({})).await;
+    assert_eq!(r["error"]["code"], -32603);
+
+    // no catalog wired at all
+    let (mut c, _, _) = Client::start(vec![], tools(), Arc::new(PolicyGate));
+    c.init().await;
+    let r = c.call_full("models.list", json!({})).await;
+    assert_eq!(r["error"]["code"], -32007);
+}
+
+#[tokio::test]
 async fn malformed_input_gets_errors() {
     let (mut c, _, _) = Client::start(vec![], tools(), Arc::new(PolicyGate));
     c.send_raw("this is not json").await;
