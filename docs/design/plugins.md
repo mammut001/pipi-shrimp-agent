@@ -597,7 +597,9 @@ and `tools/call`; server-to-client requests are answered with "method not found"
 - **Clamping**: not listed in the manifest `tools` table or no `read_only = true` means not read-only; unlisted is
   high risk; any not-read-only tool is at least medium; a read-only tool with no `risk` is low. Descriptions: control
   characters dropped, cut to 1 KiB, prefixed with `[plugin p / MCP server s]`. Schemas: must be an object schema
-  (`type: object`, `properties` an object), at most 16 KiB and depth 24, otherwise the tool is not offered.
+  (`type: object`, `properties` an object), at most 16 KiB and depth 24, otherwise the tool is not offered. A
+  top-level `$schema` is dropped (Playwright MCP and Chrome DevTools MCP put it on every tool: ~1.5 KB per server in
+  every request, and some providers' schema checks have refused it).
 - **Execution**: only through the core's `PermissionGate` (the executor never decides). Calls honour the turn's
   cancellation (the call is abandoned and the server keeps running; a later stale reply is skipped by request id) and
   the per-call timeout (server stopped, restarted on the next call). Results: text blocks joined, images/binary

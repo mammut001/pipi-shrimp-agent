@@ -193,6 +193,10 @@ pub fn validate_schema(v: Option<&Value>) -> Result<Value, String> {
     let obj = v
         .as_object_mut()
         .ok_or_else(|| "input schema is not a JSON object".to_string())?;
+    // Which JSON Schema draft it is (Playwright MCP and Chrome DevTools MCP put it on every
+    // tool): nothing the model needs, about 1.5 KB per server in every request, and a field
+    // that some providers' schema checks (Gemini) have refused.
+    obj.remove("$schema");
     match obj.get("type") {
         None => {
             obj.insert("type".into(), json!("object"));
@@ -1428,6 +1432,13 @@ mod tests {
         assert!(validate_schema(Some(&json!("oops"))).is_err());
         assert!(validate_schema(Some(&json!({"type": "string"}))).is_err());
         assert!(validate_schema(Some(&json!({"type": "object", "properties": 3}))).is_err());
+        // the draft marker is dropped, nested keywords are kept as they are
+        let pw = json!({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object",
+                        "properties": {"ref": {"type": "string"}}, "additionalProperties": false});
+        let v = validate_schema(Some(&pw)).unwrap();
+        assert!(v.get("$schema").is_none());
+        assert_eq!(v["additionalProperties"], false);
+        assert_eq!(v["properties"]["ref"]["type"], "string");
         let big = json!({"type": "object", "properties": {"x": {"description": "y".repeat(MAX_SCHEMA_BYTES)}}});
         assert!(validate_schema(Some(&big)).unwrap_err().contains("limit"));
         let mut deep = json!({});
