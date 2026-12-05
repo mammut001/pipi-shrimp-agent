@@ -4,9 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pipishrimp_protocol::{ClientKind, PermissionMode, SessionCreateParams};
-use ratatui::crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, Event as TermEvent, KeyEventKind,
-};
+use ratatui::crossterm::event::{EnableBracketedPaste, Event as TermEvent, KeyEventKind};
 use ratatui::crossterm::execute;
 use tokio::sync::mpsc;
 
@@ -140,6 +138,7 @@ async fn run(
     let mut chat = ChatState::default();
     chat.catalog.extend(extra_commands);
     chat.agents.cfg = config::load_orchestrator();
+    chat.mouse = !login_only && config::load_mouse();
     if !login_only {
         chat.context = session::ContextLoader::from_process();
         // Repo-supplied context is untrusted: show what was loaded.
@@ -209,8 +208,7 @@ async fn run(
                 return;
             };
             let code = tokio::select! { _ = term.recv() => 143, _ = hup.recv() => 129 };
-            let _ = execute!(std::io::stdout(), DisableBracketedPaste);
-            ratatui::restore();
+            term::restore_terminal();
             if let Some(pid) = *research.lock().unwrap() {
                 // `research run` takes its own agent down on SIGTERM
                 unsafe { libc::kill(pid as i32, libc::SIGTERM) };
@@ -226,6 +224,7 @@ async fn run(
     let _stderr_guard = term::log_path().and_then(|p| term::StderrGuard::redirect(&p));
     let _ = terminal.clear();
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+    term::set_mouse_capture(chat.mouse);
     let mut ticker = tokio::time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let result = async {
@@ -283,6 +282,7 @@ async fn run(
                             chat.on_paste(&t);
                             request_arg_data(&mut chat, client.as_ref(), &int_tx);
                         }
+                        (Mode::Chat, TermEvent::Mouse(m)) => chat.on_mouse(m),
                         (Mode::Chat, TermEvent::Key(k)) if k.kind != KeyEventKind::Release => {
                             let action = chat.on_key(k);
                             request_arg_data(&mut chat, client.as_ref(), &int_tx);
@@ -354,8 +354,7 @@ async fn run(
         anyhow::Ok(())
     }
     .await;
-    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
-    ratatui::restore();
+    term::restore_terminal();
     // An untouched session this chat created is not worth keeping.
     if let Some(id) = chat.empty_new_session.take() {
         chat.discard.push(id);
@@ -928,6 +927,15 @@ async fn handle_action(
             Command::Usage => {
                 let r = chat.usage_report();
                 chat.blocks.push(super::state::Block::Usage(r));
+            }
+            Command::Mouse(None) => {
+                let t = chat.mouse_text();
+                chat.notice(t);
+            }
+            Command::Mouse(Some(on)) => {
+                term::set_mouse_capture(on);
+                let t = chat.set_mouse(on);
+                chat.notice(t);
             }
             Command::Quit => return true,
             other => {

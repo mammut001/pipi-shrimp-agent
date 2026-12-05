@@ -1,7 +1,7 @@
 //! Orchestrator mode, client side: worker bookkeeping built from protocol events.
 //! Pure state, no I/O; rendering lives in `panel.rs`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
 use pipishrimp_protocol::{
@@ -329,6 +329,15 @@ pub enum Sel {
     Live(String),
 }
 
+/// What a clickable rectangle does (recorded while drawing, read by the mouse handler).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Hit {
+    /// A row of the agents panel: select it and do what Enter does there.
+    Row(Sel),
+    /// The transcript view's header / footer: go back.
+    Back,
+}
+
 /// Where the selection currently sits.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Pos {
@@ -364,6 +373,10 @@ pub struct Agents {
     pub view_scroll: Cell<usize>,
     pub view_total: Cell<usize>,
     pub view_h: Cell<usize>,
+    /// Clickable rectangles of the last frame (screen coordinates; the renderer refills them).
+    pub hits: RefCell<Vec<(ratatui::layout::Rect, Hit)>>,
+    /// The one-time "Ctrl-G then Enter watches it live" notice was printed this session.
+    pub watch_hint_shown: bool,
 }
 
 impl Agents {
@@ -377,6 +390,23 @@ impl Agents {
             cfg,
             ..Default::default()
         };
+    }
+
+    /// The clickable rectangle under screen cell `(x, y)` in the last frame, if any.
+    pub fn hit_at(&self, x: u16, y: u16) -> Option<Hit> {
+        self.hits
+            .borrow()
+            .iter()
+            .find(|(r, _)| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height)
+            .map(|(_, h)| h.clone())
+    }
+
+    /// The identity of a graph/list node.
+    pub fn item_sel(&self, item: Item) -> Sel {
+        match item {
+            Item::Live(i) => Sel::Live(self.workers[i].id.clone()),
+            Item::Ghost(si) => Sel::Ghost(self.slots()[si].key.clone()),
+        }
     }
 
     pub fn running_count(&self) -> usize {

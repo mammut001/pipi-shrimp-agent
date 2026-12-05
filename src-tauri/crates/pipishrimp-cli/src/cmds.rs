@@ -876,6 +876,7 @@ mod tests {
                 provider: Some(provider.into()),
                 base_url: url.map(String::from),
                 model: Some("m1".into()),
+                mouse: false,
                 orchestrator: None,
                 plugins: None,
             },

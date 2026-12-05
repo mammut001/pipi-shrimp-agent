@@ -26,6 +26,8 @@ pub fn persist(out: &Outcome, store: &dyn SecretStore) -> anyhow::Result<()> {
     if cfg.plugins.is_none() {
         cfg.plugins = config::load().ok().flatten().and_then(|c| c.plugins);
     }
+    // Nor the TUI mouse setting.
+    cfg.mouse = config::load().ok().flatten().is_some_and(|c| c.mouse);
     config::save(&cfg)
 }
 
@@ -41,6 +43,7 @@ mod tests {
         config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
         let existing = config::Config {
             provider: Some("openai".into()),
+            mouse: true,
             orchestrator: Some(config::OrchestratorSettings {
                 enabled: true,
                 ..Default::default()
@@ -71,6 +74,7 @@ mod tests {
         let after = config::load().unwrap().unwrap();
         config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
         assert_eq!(after.provider.as_deref(), Some("groq"));
+        assert!(after.mouse);
         assert!(after.orchestrator.unwrap().enabled);
         let plugins = after.plugins.unwrap();
         assert_eq!(plugins.registry.as_deref(), Some("/r/index.json"));

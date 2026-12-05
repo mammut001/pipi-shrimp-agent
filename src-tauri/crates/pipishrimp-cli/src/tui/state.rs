@@ -4,11 +4,13 @@ use pipishrimp_protocol::{
     AgentStatus, CompletionState, Event, EventEnvelope, PermissionDecision, RiskLevel, TokenUsage,
     ToolCall,
 };
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use std::cell::Cell;
 use std::time::Instant;
 
-use super::agents::Agents;
+use super::agents::{role_name, Agents, Hit};
 use super::input::{History, InputBuffer};
 use super::slots::{Item, Slot};
 
@@ -107,6 +109,8 @@ pub enum Command {
     GoalClear,
     /// `/usage` shows what this session has used so far.
     Usage,
+    /// `/mouse [on|off]`: click and wheel support (`None` = report the state).
+    Mouse(Option<bool>),
     Quit,
     Unknown(String),
 }
@@ -180,6 +184,8 @@ pub struct ChatState {
     pub context: crate::session::ContextLoader,
     /// Orchestrator mode: workers, cost split, panel focus and transcript view.
     pub agents: Agents,
+    /// Mouse support is on (`/mouse on`): clicks and the wheel are handled, nothing else.
+    pub mouse: bool,
     /// Slash commands (built-ins plus whatever plugins add through `catalog.extend`).
     pub catalog: super::commands::CommandCatalog,
     pub menu_ui: super::menu::MenuUi,
@@ -207,6 +213,7 @@ Keys
   PageUp/PageDown  scroll
   Ctrl-G           focus the agents panel (orchestrator): Up/Down select, Enter opens the
                    worker's live transcript (Esc back), x cancels it, Space folds, Esc/Tab leaves
+  /mouse on        click agents-panel rows, wheel scrolls (Shift/Option-drag then selects text)
   Ctrl-C           cancel the turn (again to quit)
   Ctrl-D           quit (when the input is empty)
 Command menu (type /)
@@ -274,6 +281,11 @@ pub fn parse_command(text: &str) -> Option<Command> {
             Command::Goal(Some(cond.to_string()))
         }
         ("usage", _) => Command::Usage,
+        ("mouse", None) => Command::Mouse(None),
+        ("mouse", Some("on" | "true" | "enable")) => Command::Mouse(Some(true)),
+        ("mouse", Some("off" | "false" | "disable")) => Command::Mouse(Some(false)),
+        // anything else: just report the state
+        ("mouse", Some(_)) => Command::Mouse(None),
         ("help", _) => Command::Help,
         ("quit", _) => Command::Quit,
         _ => Command::Unknown(t.to_string()),
@@ -497,6 +509,11 @@ impl ChatState {
             Event::AgentStarted { agent_id, agent_session_id, role, model, task, profile, .. } => {
                 let text = self.agents.started_as(&agent_id, &agent_session_id, role, profile.as_deref(), &model, &task);
                 self.blocks.push(Block::Agent { status: None, text });
+                // Once per session: the owner should know the live view exists.
+                if !std::mem::replace(&mut self.agents.watch_hint_shown, true) {
+                    let name = self.agents.find(&agent_id).map_or_else(|| role_name(role).to_string(), |w| w.label().to_string());
+                    self.notice(format!("worker {name} started: Ctrl-G then Enter watches it live"));
+                }
             }
             Event::AgentActivity { agent_id, kind, summary } => self.agents.activity(&agent_id, kind, &summary),
             Event::AgentFinished { agent_id, status, summary, usage, cost_usd, elapsed_ms } => {
@@ -564,23 +581,7 @@ impl ChatState {
             KeyCode::Char(' ') => self.agents.collapsed = !self.agents.collapsed,
             KeyCode::Char('v') if !ctrl => self.agents.list_view = !self.agents.list_view,
             KeyCode::Enter => {
-                if let Some(w) = self.agents.selected_worker() {
-                    self.agents.view = Some(w.id.clone());
-                    self.agents.view_scroll.set(0);
-                    self.agents.focused = false;
-                } else if self.agents.enabled() {
-                    // `main` or a standby slot: choose its model in the orchestrator panel.
-                    let tab = match self.agents.selected_item() {
-                        Some(Item::Ghost(i)) => Slot::tab(i),
-                        _ => 0,
-                    };
-                    if self.busy {
-                        self.notice("a turn is in progress (Ctrl-C to cancel)");
-                    } else {
-                        self.agents.focused = false;
-                        self.orch_open_at(tab);
-                    }
-                }
+                self.open_selected();
             }
             KeyCode::Char('x') if !ctrl => return Some(self.cancel_agent(None)),
             // Typing must not leak into the input behind the panel.
@@ -588,6 +589,100 @@ impl ChatState {
             _ => return None,
         }
         Some(Action::None)
+    }
+
+    /// What Enter (or a click) does on the selected node: a live worker opens its transcript,
+    /// `main` or a standby slot opens the orchestrator model panel on its tab.
+    fn open_selected(&mut self) {
+        if let Some(w) = self.agents.selected_worker() {
+            self.agents.view = Some(w.id.clone());
+            self.agents.view_scroll.set(0);
+            self.agents.focused = false;
+        } else if self.agents.enabled() {
+            let tab = match self.agents.selected_item() {
+                Some(Item::Ghost(i)) => Slot::tab(i),
+                _ => 0,
+            };
+            if self.busy {
+                self.notice("a turn is in progress (Ctrl-C to cancel)");
+            } else {
+                self.agents.focused = false;
+                self.orch_open_at(tab);
+            }
+        }
+    }
+
+    /// Lines per wheel notch.
+    const WHEEL_LINES: usize = 3;
+
+    /// Mouse input (only while `/mouse on`): a left click and the wheel; everything else is
+    /// ignored, and nothing ever reaches the input box or the history.
+    pub fn on_mouse(&mut self, m: MouseEvent) {
+        if !self.mouse
+            || self.orch_panel.is_some()
+            || self.pending.is_some()
+            || self.offer_awaiting()
+        {
+            return;
+        }
+        let up = match m.kind {
+            MouseEventKind::ScrollUp => true,
+            MouseEventKind::ScrollDown => false,
+            MouseEventKind::Down(MouseButton::Left) => return self.click(m.column, m.row),
+            _ => return,
+        };
+        let n = Self::WHEEL_LINES;
+        let a = &self.agents;
+        if a.view.is_some() {
+            let max = a.view_total.get().saturating_sub(a.view_h.get());
+            let cur = a.view_scroll.get();
+            a.view_scroll.set(if up {
+                (cur + n).min(max)
+            } else {
+                cur.saturating_sub(n)
+            });
+        } else {
+            let max = self.last_total.get().saturating_sub(self.view_h.get());
+            let cur = self.scroll.get();
+            self.scroll.set(if up {
+                (cur + n).min(max)
+            } else {
+                cur.saturating_sub(n)
+            });
+        }
+    }
+
+    fn click(&mut self, x: u16, y: u16) {
+        match self.agents.hit_at(x, y) {
+            Some(Hit::Back) if self.agents.view.is_some() => self.agents.view = None,
+            Some(Hit::Row(sel)) if self.agents.view.is_none() => {
+                self.agents.sel = sel;
+                self.agents.clamp_selection();
+                self.open_selected();
+            }
+            _ => {}
+        }
+    }
+
+    /// `/mouse on|off`: switch the setting (the caller toggles terminal capture) and save it.
+    /// Returns the notice text.
+    pub fn set_mouse(&mut self, on: bool) -> String {
+        self.mouse = on;
+        let saved = crate::onboarding::config::save_mouse(on);
+        format!(
+            "{}{}",
+            self.mouse_text(),
+            if saved { "" } else { " (this session only)" }
+        )
+    }
+
+    /// `/mouse` with no argument, and the text after switching.
+    pub fn mouse_text(&self) -> String {
+        if self.mouse {
+            "mouse: on. Click a row of the agents panel to open it; the wheel scrolls. While it is on, hold Shift (Option in Terminal.app/iTerm2) and drag to select text. /mouse off turns it off".into()
+        } else {
+            "mouse: off. Text selection works as usual. /mouse on enables clicking rows of the agents panel and wheel scrolling (then Shift/Option-drag selects text)".into()
+        }
     }
 
     fn cancel_agent(&mut self, id: Option<String>) -> Action {
@@ -880,6 +975,7 @@ impl ChatState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::agents::Sel;
     use crate::tui::commands::CommandCatalog;
 
     fn env(e: Event) -> EventEnvelope {
@@ -1479,6 +1575,275 @@ mod tests {
         assert_eq!(s.agents.view.as_deref(), Some("a1"));
         // Ctrl-C still works from the overlay
         assert_eq!(s.on_key(ctrl('c')), Action::Quit);
+    }
+
+    fn mouse_ev(kind: MouseEventKind, x: u16, y: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn click_at(s: &mut ChatState, x: u16, y: u16) {
+        s.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), x, y));
+    }
+
+    /// Draw once (so the renderer records the click targets) and return the screen text.
+    fn draw_once(s: &ChatState, w: u16, h: u16) -> Vec<String> {
+        use ratatui::backend::TestBackend;
+        let mut t = ratatui::Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| crate::tui::render::draw(f, s)).unwrap();
+        let buf = t.backend().buffer().clone();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect())
+            .collect()
+    }
+
+    fn rect_of(s: &ChatState, hit: &Hit) -> ratatui::layout::Rect {
+        s.agents
+            .hits
+            .borrow()
+            .iter()
+            .find(|(_, h)| h == hit)
+            .unwrap_or_else(|| panic!("no hit rect for {hit:?}"))
+            .0
+    }
+
+    fn orch_state() -> (tempfile::TempDir, ChatState) {
+        let dir = tempfile::tempdir().unwrap();
+        crate::onboarding::config::TEST_CONFIG_DIR
+            .with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
+        let mut s = two_workers();
+        s.agents.cfg.enabled = true;
+        s.mouse = true;
+        // not freshly spawned: no branch-drawing animation in the first frames
+        for w in &mut s.agents.workers {
+            w.base_ms = 1;
+        }
+        (dir, s)
+    }
+
+    #[test]
+    fn click_on_a_live_worker_row_opens_its_transcript_both_views() {
+        let (_d, mut s) = orch_state();
+        for list in [false, true] {
+            s.agents.list_view = list;
+            s.agents.view = None;
+            let screen = draw_once(&s, 100, 30);
+            let r = rect_of(&s, &Hit::Row(Sel::Live("a2".into())));
+            assert!(
+                screen[r.y as usize].contains("code"),
+                "{}",
+                screen[r.y as usize]
+            );
+            click_at(&mut s, r.x + 12, r.y);
+            assert_eq!(s.agents.view.as_deref(), Some("a2"), "list={list}");
+            assert!(!s.agents.focused);
+            assert!(s.input.is_empty());
+        }
+    }
+
+    #[test]
+    fn click_on_standby_or_main_opens_the_model_panel_on_that_tab() {
+        let (_d, mut s) = orch_state();
+        draw_once(&s, 100, 30);
+        let r = rect_of(&s, &Hit::Row(Sel::Ghost("review".into())));
+        click_at(&mut s, r.x + 12, r.y);
+        let p = s.orch_panel.as_ref().expect("panel opened");
+        assert_eq!(p.tab, Slot::tab(2));
+        assert!(s.agents.view.is_none());
+
+        // `main` in the graph (only while the mode is on)
+        s.orch_panel = None;
+        s.agents.sel = Sel::None;
+        draw_once(&s, 100, 30);
+        let r = rect_of(&s, &Hit::Row(Sel::Main));
+        click_at(&mut s, r.x + 2, r.y);
+        assert_eq!(s.orch_panel.as_ref().expect("panel").tab, 0);
+
+        // a running turn: the existing notice, no panel
+        s.orch_panel = None;
+        s.busy = true;
+        draw_once(&s, 100, 30);
+        let r = rect_of(&s, &Hit::Row(Sel::Ghost("general".into())));
+        click_at(&mut s, r.x + 12, r.y);
+        assert!(s.orch_panel.is_none());
+        assert!(format!("{:?}", s.blocks.last()).contains("a turn is in progress"));
+    }
+
+    #[test]
+    fn clicks_outside_rows_and_other_mouse_events_do_nothing() {
+        let (_d, mut s) = orch_state();
+        s.input.insert_char('x');
+        s.history.push("old");
+        let hist: Vec<String> = s.history.entries().to_vec();
+        draw_once(&s, 100, 30);
+        let r = rect_of(&s, &Hit::Row(Sel::Live("a1".into())));
+        let blocks = s.blocks.len();
+        // outside every row: the top-left corner, the input area, past the right edge
+        for (x, y) in [(0, 0), (50, 29), (99, 28), (500, 500)] {
+            click_at(&mut s, x, y);
+        }
+        // other buttons, drag, move, release, horizontal scroll over a real row
+        use MouseEventKind::*;
+        for kind in [
+            Down(MouseButton::Right),
+            Down(MouseButton::Middle),
+            Up(MouseButton::Left),
+            Drag(MouseButton::Left),
+            Moved,
+            ScrollLeft,
+            ScrollRight,
+        ] {
+            s.on_mouse(mouse_ev(kind, r.x + 12, r.y));
+        }
+        assert!(s.agents.view.is_none() && s.orch_panel.is_none());
+        assert_eq!(s.agents.sel, Sel::None);
+        assert_eq!(s.input.text(), "x");
+        assert_eq!(s.history.entries(), &hist[..]);
+        assert!(!s.history.browsing());
+        assert_eq!(s.blocks.len(), blocks);
+        assert_eq!(s.scroll.get(), 0);
+    }
+
+    #[test]
+    fn mouse_off_ignores_everything() {
+        let (_d, mut s) = orch_state();
+        draw_once(&s, 100, 30);
+        let r = rect_of(&s, &Hit::Row(Sel::Live("a1".into())));
+        s.mouse = false;
+        click_at(&mut s, r.x + 12, r.y);
+        s.last_total.set(100);
+        s.view_h.set(10);
+        s.on_mouse(mouse_ev(MouseEventKind::ScrollUp, 5, 5));
+        assert!(s.agents.view.is_none() && s.orch_panel.is_none());
+        assert_eq!(s.scroll.get(), 0);
+    }
+
+    #[test]
+    fn wheel_scrolls_the_scrollback_and_the_transcript_view_like_page_keys() {
+        let (_d, mut s) = orch_state();
+        s.last_total.set(100);
+        s.view_h.set(10);
+        s.on_mouse(mouse_ev(MouseEventKind::ScrollUp, 3, 3));
+        assert_eq!(s.scroll.get(), 3);
+        s.on_mouse(mouse_ev(MouseEventKind::ScrollDown, 3, 3));
+        s.on_mouse(mouse_ev(MouseEventKind::ScrollDown, 3, 3));
+        assert_eq!(s.scroll.get(), 0, "never below the newest output");
+        for _ in 0..100 {
+            s.on_mouse(mouse_ev(MouseEventKind::ScrollUp, 3, 3));
+        }
+        assert_eq!(s.scroll.get(), 90, "clamped to the top");
+
+        s.agents.view = Some("a1".into());
+        s.agents.view_total.set(50);
+        s.agents.view_h.set(10);
+        s.on_mouse(mouse_ev(MouseEventKind::ScrollUp, 3, 3));
+        assert_eq!(s.agents.view_scroll.get(), 3);
+        assert_eq!(s.scroll.get(), 90, "the chat scrollback is untouched");
+        for _ in 0..50 {
+            s.on_mouse(mouse_ev(MouseEventKind::ScrollUp, 3, 3));
+        }
+        assert_eq!(s.agents.view_scroll.get(), 40);
+        s.on_mouse(mouse_ev(MouseEventKind::ScrollDown, 3, 3));
+        assert_eq!(s.agents.view_scroll.get(), 37);
+    }
+
+    #[test]
+    fn clicking_the_transcript_header_or_footer_goes_back() {
+        let (_d, mut s) = orch_state();
+        s.agents.view = Some("a1".into());
+        let screen = draw_once(&s, 100, 20);
+        assert!(screen[0].contains("LIVE"), "{}", screen[0]);
+        assert!(
+            screen[19].contains("Esc back (or click here)"),
+            "{}",
+            screen[19]
+        );
+        click_at(&mut s, 5, 10); // the body: nothing
+        assert!(s.agents.view.is_some());
+        click_at(&mut s, 5, 19);
+        assert!(s.agents.view.is_none());
+        s.agents.view = Some("a1".into());
+        draw_once(&s, 100, 20);
+        click_at(&mut s, 5, 0);
+        assert!(s.agents.view.is_none());
+    }
+
+    #[test]
+    fn model_panel_open_swallows_mouse_events() {
+        let (_d, mut s) = orch_state();
+        draw_once(&s, 100, 30);
+        let r = rect_of(&s, &Hit::Row(Sel::Ghost("review".into())));
+        click_at(&mut s, r.x + 12, r.y);
+        assert!(s.orch_panel.is_some());
+        let tab = s.orch_panel.as_ref().unwrap().tab;
+        s.on_mouse(mouse_ev(MouseEventKind::ScrollUp, 3, 3));
+        click_at(&mut s, r.x + 12, r.y);
+        assert_eq!(s.orch_panel.as_ref().unwrap().tab, tab);
+        assert_eq!(s.scroll.get(), 0);
+    }
+
+    #[test]
+    fn first_worker_start_prints_the_watch_notice_once_per_session() {
+        use pipishrimp_protocol::AgentRole::*;
+        let mut s = st();
+        s.apply_event(env(started("a1", "w1", Explore)));
+        s.apply_event(env(started("a2", "w2", Code)));
+        let notices: Vec<&Block> = s
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, Block::Notice(t) if t.contains("Ctrl-G then Enter")))
+            .collect();
+        assert_eq!(
+            notices,
+            [&Block::Notice(
+                "worker explore started: Ctrl-G then Enter watches it live".into()
+            )]
+        );
+        // a new session is a new "first time"
+        s.reset_session("s1".into());
+        s.apply_event(env(started("a3", "w3", Review)));
+        let n = s
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, Block::Notice(t) if t.contains("worker review started")))
+            .count();
+        assert_eq!(n, 1, "{:?}", s.blocks);
+    }
+
+    #[test]
+    fn mouse_command_parses_and_reports() {
+        assert_eq!(parse_command("/mouse"), Some(Command::Mouse(None)));
+        assert_eq!(parse_command("/mouse on"), Some(Command::Mouse(Some(true))));
+        assert_eq!(
+            parse_command("/mouse off"),
+            Some(Command::Mouse(Some(false)))
+        );
+        assert!(matches!(
+            parse_command("/mouse sideways"),
+            Some(Command::Mouse(None))
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        crate::onboarding::config::TEST_CONFIG_DIR
+            .with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
+        let mut s = st();
+        let off = s.mouse_text();
+        assert!(
+            off.contains("mouse: off") && off.contains("Shift/Option"),
+            "{off}"
+        );
+        let on = s.set_mouse(true);
+        assert!(
+            s.mouse && on.contains("mouse: on") && on.contains("Shift"),
+            "{on}"
+        );
+        assert!(crate::onboarding::config::load_mouse());
+        let t = s.set_mouse(false);
+        assert!(!s.mouse && t.contains("mouse: off"));
+        assert!(!crate::onboarding::config::load_mouse());
     }
 
     #[test]

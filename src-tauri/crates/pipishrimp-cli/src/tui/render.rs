@@ -522,6 +522,18 @@ fn draw_screen(f: &mut Frame, s: &ChatState) {
         ])
         .areas::<6>(area);
 
+    // The panel's click targets were recorded relative to its top-left: move them to the screen.
+    {
+        let mut hits = s.agents.hits.borrow_mut();
+        if panel_h == 0 {
+            hits.clear();
+        }
+        for (r, _) in hits.iter_mut() {
+            r.x += panel_area.x;
+            r.y += panel_area.y;
+        }
+    }
+
     let h = scroll_area.height as usize;
     s.view_h.set(h);
     let end = total - scroll.min(total);

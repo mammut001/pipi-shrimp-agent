@@ -20,7 +20,8 @@ use super::tools::truncate;
 
 /// Below this width the caller keeps the plain list.
 pub const MIN_WIDTH: u16 = 44;
-const MAIN_W: usize = 8;
+/// Width of the `main` column (marker, label, dash); the trunk glyph follows.
+pub const MAIN_W: usize = 8;
 /// Branch cells between the trunk and the arrow.
 const CELLS: usize = 3;
 const ROLE_W: usize = 7;
@@ -220,10 +221,25 @@ pub fn render_graph(
     width: u16,
     max_rows: u16,
 ) -> Vec<Line<'static>> {
+    render_graph_rows(workers, main_selected, tick, width, max_rows).0
+}
+
+/// One drawn graph row: the node it shows (`None` for the "+N more" row) and whether the `main`
+/// node sits on it.
+pub type GraphRow = (Option<usize>, bool);
+
+/// Like [`render_graph`], plus what each line shows (for click hit-testing).
+pub fn render_graph_rows(
+    workers: &[GraphNode],
+    main_selected: bool,
+    tick: u64,
+    width: u16,
+    max_rows: u16,
+) -> (Vec<Line<'static>>, Vec<GraphRow>) {
     let n = workers.len();
     let rows = max_rows as usize;
     if width < MIN_WIDTH || n == 0 || rows == 0 || (n > 1 && rows < 2) {
-        return vec![];
+        return (vec![], vec![]);
     }
     let w = width as usize;
     let slots = if n <= rows { n } else { rows - 1 };
@@ -245,8 +261,10 @@ pub fn render_graph(
         .unwrap_or(0)
         .clamp(ROLE_W, LABEL_MAX);
     let mut lines = Vec::new();
+    let mut hits: Vec<GraphRow> = Vec::new();
     for (k, node) in workers[start..start + slots].iter().enumerate() {
         let idx = start + k;
+        hits.push((Some(idx), k == centre));
         let mut spans = Vec::new();
         if k == centre {
             let bold = Style::default()
@@ -284,8 +302,9 @@ pub fn render_graph(
             ]),
             w,
         ));
+        hits.push((None, false));
     }
-    lines
+    (lines, hits)
 }
 
 #[cfg(test)]

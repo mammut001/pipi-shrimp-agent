@@ -185,6 +185,17 @@ const BUILTIN_DEFS: &[Def] = &[
         arg: ArgDef::None,
     },
     Def {
+        name: "mouse",
+        aliases: &[],
+        hint: Some("[on|off]"),
+        required: false,
+        desc: "click agents-panel rows and scroll with the wheel (off keeps native text selection)",
+        arg: ArgDef::Fixed(&[
+            ("on", "enable clicks and the wheel (Shift/Option-drag selects text)"),
+            ("off", "disable (default); the terminal selects text as usual"),
+        ]),
+    },
+    Def {
         name: "compact",
         aliases: &[],
         hint: Some("[focus]"),
@@ -675,6 +686,7 @@ mod tests {
             "goal",
             "usage",
             "cost",
+            "mouse",
             "help",
             "?",
             "quit",

@@ -2,6 +2,9 @@
 
 use std::path::PathBuf;
 
+use ratatui::crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableMouseCapture};
+use ratatui::crossterm::execute;
+
 pub fn log_path() -> Option<PathBuf> {
     crate::onboarding::config::config_dir().map(|d| d.join("pipishrimp-tui.log"))
 }
@@ -75,14 +78,62 @@ mod imp {
 
 pub use imp::{restore_now, StderrGuard};
 
+/// Escape sequences that switch off every input mode we may have turned on (mouse capture,
+/// bracketed paste). Written on every exit path; disabling a mode that is off is harmless.
+pub fn input_modes_off() -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = execute!(out, DisableMouseCapture, DisableBracketedPaste);
+    out
+}
+
+/// Turn mouse capture on or off (`/mouse`, start-up).
+pub fn set_mouse_capture(on: bool) {
+    let mut out = std::io::stdout();
+    let _ = if on {
+        execute!(out, EnableMouseCapture)
+    } else {
+        execute!(out, DisableMouseCapture)
+    };
+}
+
+/// Leave the TUI: input modes off, then ratatui's restore (raw mode, alternate screen).
+pub fn restore_terminal() {
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = out.write_all(&input_modes_off());
+    let _ = out.flush();
+    ratatui::restore();
+}
+
 /// Wrap the current panic hook (ratatui's, after `ratatui::init`) so stderr is
 /// restored first and the message prints on the normal screen.
 pub fn chain_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_now();
+        {
+            use std::io::Write;
+            let mut out = std::io::stdout();
+            let _ = out.write_all(&input_modes_off());
+            let _ = out.flush();
+        }
         prev(info);
     }));
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+
+    #[test]
+    fn restore_sequences_switch_off_mouse_and_paste() {
+        let s = String::from_utf8(input_modes_off()).unwrap();
+        // mouse tracking (button, drag, any-motion) and the SGR encoding
+        for code in ["\x1b[?1000l", "\x1b[?1002l", "\x1b[?1003l", "\x1b[?1006l"] {
+            assert!(s.contains(code), "missing {code:?} in {s:?}");
+        }
+        assert!(s.contains("\x1b[?2004l"), "bracketed paste off: {s:?}");
+    }
 }
 
 #[cfg(all(test, unix))]

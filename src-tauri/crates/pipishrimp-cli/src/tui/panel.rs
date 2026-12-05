@@ -15,8 +15,10 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use unicode_width::UnicodeWidthChar;
 
-use super::agents::{first_line, fmt_elapsed, fmt_usage, fmt_usd, role_name, short_model, Worker};
-use super::graph::{render_graph, GraphNode};
+use super::agents::{
+    first_line, fmt_elapsed, fmt_usage, fmt_usd, role_name, short_model, Hit, Sel, Worker,
+};
+use super::graph::{render_graph_rows, GraphNode, MAIN_W};
 use super::markdown;
 use super::render::{scrollback_lines, spinner};
 use super::slots::{Item, Slot};
@@ -159,6 +161,8 @@ fn single_line(s: &ChatState, width: usize) -> Line<'static> {
     spans.push(Span::styled(
         if s.agents.focused {
             "   Space expands · Esc leaves"
+        } else if r > 0 {
+            "   Ctrl-G to watch live"
         } else {
             "   Ctrl-G to expand"
         },
@@ -176,23 +180,31 @@ fn header(s: &ChatState, width: usize) -> Line<'static> {
     } else {
         Modifier::empty()
     };
-    clip_line(
-        Line::from(vec![
-            Span::styled(
-                " ⟡ ",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                "orchestrator",
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(model, dim()),
-            Span::styled(format!(" · {}", counts(s)), dim().add_modifier(bold)),
-        ]),
-        width,
-    )
+    let mut spans = vec![
+        Span::styled(
+            " ⟡ ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "orchestrator",
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(model, dim()),
+        Span::styled(format!(" · {}", counts(s)), dim().add_modifier(bold)),
+    ];
+    if watch_hint_shown(s) {
+        spans.push(Span::styled(format!(" · {WATCH_HINT}"), dim()));
+    }
+    clip_line(Line::from(spans), width)
+}
+
+/// Shown in the panel header while a worker runs and the panel is not focused.
+pub const WATCH_HINT: &str = "Ctrl-G to watch live";
+
+fn watch_hint_shown(s: &ChatState) -> bool {
+    s.agents.running_count() > 0 && !s.agents.focused
 }
 
 struct Cols {
@@ -403,7 +415,7 @@ fn graph_lines(s: &ChatState, width: usize, max_rows: usize) -> Option<Vec<Line<
             }
         })
         .collect();
-    let g = render_graph(
+    let (g, graph_rows) = render_graph_rows(
         &nodes,
         focused && a.on_main(),
         s.tick,
@@ -415,6 +427,26 @@ fn graph_lines(s: &ChatState, width: usize, max_rows: usize) -> Option<Vec<Line<
     }
     let mut lines = vec![header(s, width)];
     lines.extend(g);
+    {
+        let items = a.items();
+        let mut hits = a.hits.borrow_mut();
+        let w = width as u16;
+        let main_w = (MAIN_W + 1) as u16;
+        for (k, (node, main)) in graph_rows.iter().enumerate() {
+            let y = (1 + k) as u16;
+            let mut x0 = 0;
+            if *main && a.enabled() && w > main_w {
+                hits.push((Rect::new(0, y, main_w, 1), Hit::Row(Sel::Main)));
+                x0 = main_w;
+            }
+            if let Some(i) = node {
+                hits.push((
+                    Rect::new(x0, y, w.saturating_sub(x0), 1),
+                    Hit::Row(a.item_sel(items[*i])),
+                ));
+            }
+        }
+    }
     if focused {
         lines.push(clip_line(
             Line::from(Span::styled(
@@ -442,6 +474,7 @@ fn activity_text(w: &Worker) -> Option<String> {
 /// The panel as lines (at most `max_rows`, never wider than `width`); empty when it is not shown.
 pub fn panel_lines(s: &ChatState, width: usize, max_rows: usize) -> Vec<Line<'static>> {
     let a = &s.agents;
+    a.hits.borrow_mut().clear();
     if !a.panel_visible() || max_rows == 0 || width < 8 {
         return vec![];
     }
@@ -501,6 +534,10 @@ pub fn panel_lines(s: &ChatState, width: usize, max_rows: usize) -> Vec<Line<'st
         let branch = if last { "└─" } else { "├─" };
         let idx = start + i;
         let is_sel = sel == Some(idx);
+        a.hits.borrow_mut().push((
+            Rect::new(0, lines.len() as u16, width as u16, 1),
+            Hit::Row(a.item_sel(*item)),
+        ));
         lines.push(match item {
             Item::Live(wi) => worker_row(
                 &a.workers[*wi],
@@ -592,6 +629,10 @@ fn idle_list(s: &ChatState, width: usize, max_rows: usize) -> Vec<Line<'static>>
         let idx = start + i;
         let sel = cursor == Some(idx);
         let branch = if idx + 1 == n { "└─" } else { "├─" };
+        a.hits.borrow_mut().push((
+            Rect::new(0, lines.len() as u16, width as u16, 1),
+            Hit::Row(Sel::Ghost(slot.key.clone())),
+        ));
         lines.push(ghost_row(slot, branch, sel, lw, width));
     }
     if footer {
@@ -659,6 +700,14 @@ pub fn draw_worker_view(f: &mut Frame, s: &ChatState) {
         Span::styled(format!("{glyph} "), gst),
         Span::styled(view_status(w), gst),
     ];
+    if w.running() {
+        head.push(Span::styled(
+            "  ● LIVE",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     let mut extra = Vec::new();
     if let Some(u) = &w.usage {
         extra.push(fmt_usage(u));
@@ -737,9 +786,16 @@ pub fn draw_worker_view(f: &mut Frame, s: &ChatState) {
         "following".to_string()
     };
     let foot = format!(
-        " Esc back · ↑↓ PgUp/PgDn scroll · ←→ switch · t tools{} · {follow}",
+        " Esc back{} · ↑↓ PgUp/PgDn scroll · ←→ switch · t tools{} · {follow}",
+        if s.mouse { " (or click here)" } else { "" },
         if w.running() { " · x cancel" } else { "" }
     );
+    {
+        let mut hits = a.hits.borrow_mut();
+        hits.clear();
+        hits.push((head_area, Hit::Back));
+        hits.push((foot_area, Hit::Back));
+    }
     f.render_widget(
         Paragraph::new(Line::from(foot)).style(Style::default().add_modifier(Modifier::REVERSED)),
         foot_area,
@@ -777,6 +833,27 @@ mod tests {
         assert_eq!(text(&clip_line(l.clone(), 5)), "ab日");
         assert_eq!(text(&clip_line(l.clone(), 4)), "ab日");
         assert_eq!(text(&clip_line(l, 100)), "ab日本語");
+    }
+
+    #[test]
+    fn watch_hint_only_while_running_and_unfocused() {
+        let head = |s: &ChatState| text(&panel_lines(s, 100, 8)[0]);
+        // graph and list view both
+        for list in [false, true] {
+            let mut s = state(1);
+            s.agents.list_view = list;
+            assert!(head(&s).contains(WATCH_HINT), "running: {}", head(&s));
+            s.agents.focused = true;
+            assert!(!head(&s).contains(WATCH_HINT), "focused: {}", head(&s));
+            s.agents.focused = false;
+            s.agents
+                .finished("a1", AgentStatus::Done, "ok", None, None, 1000);
+            assert!(!head(&s).contains(WATCH_HINT), "idle: {}", head(&s));
+        }
+        // folded panel says it too
+        let mut s = state(1);
+        s.agents.collapsed = true;
+        assert!(head(&s).contains("Ctrl-G to watch live"));
     }
 
     #[test]

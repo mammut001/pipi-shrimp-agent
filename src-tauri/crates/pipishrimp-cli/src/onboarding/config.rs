@@ -16,6 +16,10 @@ pub struct Config {
     pub provider: Option<String>,
     pub base_url: Option<String>,
     pub model: Option<String>,
+    /// TUI mouse support (`/mouse on`): clicks and wheel. Off by default because capturing the
+    /// mouse stops the terminal's own text selection. Kept before the tables (TOML order).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mouse: bool,
     /// Orchestrator-mode settings (`[orchestrator]` table). Absent in older files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchestrator: Option<OrchestratorSettings>,
@@ -127,6 +131,21 @@ impl OrchestratorSettings {
     }
 }
 
+/// The saved `mouse` setting (false when unset or unreadable).
+pub fn load_mouse() -> bool {
+    load().ok().flatten().is_some_and(|c| c.mouse)
+}
+
+/// Save the `mouse` setting, keeping the rest of an existing config. False when the write failed.
+pub fn save_mouse(on: bool) -> bool {
+    let mut c = match load() {
+        Ok(c) => c.unwrap_or_default(),
+        Err(_) => return false,
+    };
+    c.mouse = on;
+    save(&c).is_ok()
+}
+
 /// Persisted orchestrator settings as a wire config (disabled defaults when none are saved).
 pub fn load_orchestrator() -> pipishrimp_protocol::OrchestratorConfig {
     load()
@@ -215,6 +234,7 @@ mod tests {
             provider: Some("openai".into()),
             base_url: None,
             model: Some("gpt-4.1".into()),
+            mouse: false,
             orchestrator: None,
             plugins: None,
         };
@@ -224,6 +244,32 @@ mod tests {
         assert!(text.contains("provider = \"openai\""));
         assert!(!text.to_lowercase().contains("key"));
         assert!(!text.contains("orchestrator"));
+    }
+
+    #[test]
+    fn mouse_setting_roundtrips_and_defaults_off() {
+        let dir = tempfile::tempdir().unwrap();
+        TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
+        assert!(!load_mouse(), "no config: off");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "provider = \"anthropic\"\n[orchestrator]\nenabled = true\n",
+        )
+        .unwrap();
+        assert!(!load_mouse(), "old file: off");
+        assert!(save_mouse(true));
+        assert!(load_mouse());
+        let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(text.contains("mouse = true"), "{text}");
+        // the rest of the file survives
+        let c = load().unwrap().unwrap();
+        assert_eq!(c.provider.as_deref(), Some("anthropic"));
+        assert!(c.orchestrator.unwrap().enabled);
+        assert!(save_mouse(false));
+        assert!(!load_mouse());
+        let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(!text.contains("mouse"), "{text}");
+        TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
     }
 
     #[test]

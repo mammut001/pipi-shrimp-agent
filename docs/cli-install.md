@@ -120,3 +120,11 @@ As soon as the mode is on, the agents panel (Ctrl-G to focus) draws a fan-out gr
 standby node for every role and profile with the model it will use; a node lights up when a worker starts
 and shows its state (running, done, failed, timed out, cancelled). Enter on a standby node opens the model
 panel on that slot, Enter on a running worker opens its transcript, `x` cancels it, `v` switches to a list.
+
+To watch a worker live: **Ctrl-G** focuses the panel, **Up/Down** select the worker, **Enter** opens its live
+transcript (newest output at the bottom, follows the tail until you scroll up with PageUp/PageDown; **End**
+follows again), **Esc** goes back, **x** cancels it. Mouse support is off by default because capturing the
+mouse stops your terminal's own text selection: `/mouse on` (saved in `config.toml`) lets you click a node in
+the panel (a worker opens its transcript, a standby node or `main` opens the model panel), click the
+transcript header or footer to go back, and scroll with the wheel. While it is on, hold Shift (Option in
+Terminal.app and iTerm2) and drag to select text; `/mouse off` restores plain selection.
