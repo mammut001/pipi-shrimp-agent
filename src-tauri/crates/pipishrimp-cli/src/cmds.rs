@@ -869,6 +869,54 @@ pub async fn doctor(
     }
 }
 
+/// `pipishrimp pricing status`: which price table the cost estimates use.
+pub fn pricing_status<W: Write>(w: &mut W, path: &Path) -> i32 {
+    use pipishrimp_engine::pricing::{bundled_snapshot, PricingTable};
+    let saved = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<PricingTable>(&text).ok())
+        .filter(|table| !table.models.is_empty());
+    let (what, from, table) = match saved {
+        Some(t) => ("saved table", path.display().to_string(), t),
+        None => (
+            "bundled snapshot",
+            "built into this version".to_string(),
+            bundled_snapshot(),
+        ),
+    };
+    let _ = writeln!(w, "price table: {what} ({from})");
+    let _ = writeln!(
+        w,
+        "  updated {} \u{b7} {} models ({} active)",
+        table.meta.updated_at, table.meta.count, table.meta.active_count
+    );
+    if what == "bundled snapshot" {
+        let _ = writeln!(w, "  refresh it with: pipishrimp pricing update");
+    }
+    0
+}
+
+/// `pipishrimp pricing update`: fetch the public OpenRouter catalog and save it as the price table.
+/// The previous table is kept when anything fails.
+pub async fn pricing_update<W: Write, E: Write>(w: &mut W, e: &mut E) -> i32 {
+    match pipishrimp_engine::pricing::refresh_pricing_table().await {
+        Ok(t) => {
+            let _ = writeln!(
+                w,
+                "{OK} price table updated: {} models ({} active), saved to {}",
+                t.meta.count,
+                t.meta.active_count,
+                pipishrimp_engine::pricing::pricing_file_path().display()
+            );
+            0
+        }
+        Err(err) => {
+            let _ = writeln!(e, "error: {err}\n  the previous price table is kept");
+            1
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

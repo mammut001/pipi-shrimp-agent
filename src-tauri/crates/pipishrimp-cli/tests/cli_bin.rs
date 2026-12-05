@@ -741,3 +741,85 @@ async fn interactive_mode_without_a_terminal_exits_usage() {
         "{err}"
     );
 }
+
+async fn pricing_cmd(
+    args: &[&str],
+    url: &str,
+    data: &std::path::Path,
+    cfg: &std::path::Path,
+) -> (i32, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args(args)
+        .env("PIPISHRIMP_CONFIG_DIR", cfg)
+        .env("PIPI_SHRIMP_DATA_DIR", data)
+        .env("PIPISHRIMP_PRICING_URL", url)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// `pricing status` / `pricing update`: the bundled snapshot is used until an update saves a table
+/// (the catalog URL is pointed at a local server); a failed update keeps whatever was there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pricing_update_saves_a_table_and_a_failed_update_keeps_it() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/models-ok"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"data":[
+              {"id":"anthropic/claude-test-9","name":"Test 9","pricing":{"prompt":"0.000003","completion":"0.000015"}},
+              {"id":"openai/gpt-test","name":"GPT test","pricing":{"prompt":"0.000001","completion":"0.000004"}}
+            ]}"#,
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/models-down"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let data = tempfile::tempdir().unwrap();
+    let cfg = tempfile::tempdir().unwrap();
+    let ok = format!("{}/models-ok", server.uri());
+    let down = format!("{}/models-down", server.uri());
+
+    let (code, out, _) = pricing_cmd(&["pricing", "status"], &ok, data.path(), cfg.path()).await;
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("bundled snapshot") && out.contains("pricing update"),
+        "{out}"
+    );
+
+    let (code, out, err) = pricing_cmd(&["pricing", "update"], &ok, data.path(), cfg.path()).await;
+    assert_eq!(code, 0, "{err}");
+    // retired models of the previous table are kept, so only the active count is fixed
+    assert!(
+        out.contains("price table updated:") && out.contains("(2 active)"),
+        "{out}"
+    );
+
+    let (_, out, _) = pricing_cmd(&["pricing", "status"], &ok, data.path(), cfg.path()).await;
+    assert!(
+        out.contains("saved table") && out.contains("(2 active)"),
+        "{out}"
+    );
+
+    // a failing catalog leaves the saved table alone and says so
+    let (code, _, err) = pricing_cmd(&["pricing", "update"], &down, data.path(), cfg.path()).await;
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("HTTP 503") && err.contains("previous price table is kept"),
+        "{err}"
+    );
+    let (_, out, _) = pricing_cmd(&["pricing", "status"], &down, data.path(), cfg.path()).await;
+    assert!(
+        out.contains("saved table") && out.contains("(2 active)"),
+        "{out}"
+    );
+}

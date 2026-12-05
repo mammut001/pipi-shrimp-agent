@@ -201,13 +201,21 @@ pub fn save_pricing_table_to(path: &Path, table: &PricingTable) -> Result<(), St
         .map_err(|error| format!("Failed to replace pricing table: {}", error))
 }
 
+/// The catalog URL; `PIPISHRIMP_PRICING_URL` points it at a mirror (restricted networks) or a test server.
+fn catalog_url() -> String {
+    std::env::var("PIPISHRIMP_PRICING_URL")
+        .ok()
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .unwrap_or_else(|| OPENROUTER_MODELS_URL.to_string())
+}
+
 pub async fn fetch_openrouter_catalog() -> Result<String, String> {
     let client = reqwest::Client::builder()
         .timeout(FETCH_TIMEOUT)
         .build()
         .map_err(|error| format!("Failed to build HTTP client: {}", error))?;
     let response = client
-        .get(OPENROUTER_MODELS_URL)
+        .get(catalog_url())
         .send()
         .await
         .map_err(|error| format!("Failed to reach OpenRouter: {}", error))?;

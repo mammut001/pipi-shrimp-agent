@@ -227,6 +227,14 @@ enum TrustCmd {
 }
 
 #[derive(Subcommand)]
+enum PricingCmd {
+    /// Which price table is in use and how old it is
+    Status,
+    /// Fetch the current model prices (public catalog, no key needed) and save them
+    Update,
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Run a task headless and exit (exit code reflects acceptance result)
     Run {
@@ -296,6 +304,11 @@ enum Command {
     },
     /// Check config, keychain, provider reachability and database location
     Doctor,
+    /// The price table behind the cost estimates (`update` fetches the public OpenRouter catalog)
+    Pricing {
+        #[command(subcommand)]
+        action: PricingCmd,
+    },
     /// List the project context files (AGENTS.md / CLAUDE.md) that would be loaded here
     Context,
     /// Install and manage plugins (skills and slash commands)
@@ -482,6 +495,15 @@ async fn real_main(cli: Cli) -> i32 {
                 None => no_config_dir(),
             }
         }
+        Some(Command::Pricing { action }) => match action {
+            PricingCmd::Status => cmds::pricing_status(
+                &mut std::io::stdout(),
+                &pipishrimp_engine::pricing::pricing_file_path(),
+            ),
+            PricingCmd::Update => {
+                cmds::pricing_update(&mut std::io::stdout(), &mut std::io::stderr()).await
+            }
+        },
         Some(Command::Doctor) => {
             let store = secrets::default_store();
             let Some(p) = config::config_path() else {

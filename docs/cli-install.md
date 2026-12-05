@@ -149,6 +149,11 @@ pass `--accept "<command>"`: a failing acceptance command rejects the run, which
 estimated cost (cache reads at a tenth of the input price). The status line shows the same in colour: input
 cyan, output green, cached magenta, cost yellow. `run` prints `(N% cached)` in its summary line.
 
+Cost estimates use a price table. A fresh CLI uses the table built into the release; `pipishrimp pricing status`
+shows which one is in use and how old it is, and `pipishrimp pricing update` fetches the current public model
+prices (no API key needed) and saves them in the data directory (the desktop app refreshes the same file). A
+failed update keeps the previous table; `PIPISHRIMP_PRICING_URL` points the update at a mirror.
+
 ## Orchestrator mode
 
 `/orchestrate` turns orchestrator mode on and opens a panel: **Left/Right** switch the agent (`main`, `subs` =
