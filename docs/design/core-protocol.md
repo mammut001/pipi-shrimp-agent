@@ -474,6 +474,31 @@ own model calls (compaction summaries are not counted), `workersUsd` = sum of pr
 `null` when no worker finished or any finished worker or the orchestrator model is unpriced.
 `cost_update` is emitted after every worker finish and just before the orchestrator turn's terminal event.
 
+### Wire samples (golden)
+
+One sample per line as `label | json`. Both `pipishrimp-protocol/tests/golden_orchestrator.rs` (serialises the
+real Rust values and compares them with these lines exactly) and
+`src/services/core/__tests__/orchestratorWireSamples.test.ts` (feeds them to the desktop reducer) read this
+block, so edit it together with those tests. Events use the envelope `{sessionId, turnId, seq, type, ...}`
+where `sessionId` is the PARENT session; nulls are written out wherever Rust does not skip the field.
+
+```jsonl
+agent_started | {"sessionId":"s1","turnId":"t1","seq":1,"type":"agent_started","agentId":"a1","parentSessionId":"s1","agentSessionId":"s1-a1","role":"explore","model":"claude-haiku-5-5","task":"find the auth entry points"}
+agent_activity_text | {"sessionId":"s1","turnId":null,"seq":2,"type":"agent_activity","agentId":"a1","kind":"text","summary":"reading the router"}
+agent_activity_tool | {"sessionId":"s1","turnId":null,"seq":3,"type":"agent_activity","agentId":"a1","kind":"tool","summary":"grep_files auth"}
+agent_activity_status | {"sessionId":"s1","turnId":null,"seq":4,"type":"agent_activity","agentId":"a1","kind":"status","summary":"queued"}
+agent_finished_done | {"sessionId":"s1","turnId":null,"seq":5,"type":"agent_finished","agentId":"a1","status":"done","summary":"3 entry points","usage":{"inputTokens":2000,"outputTokens":500,"model":"claude-haiku-5-5","cacheReadTokens":1500},"costUsd":0.0045,"elapsedMs":8200}
+agent_finished_failed | {"sessionId":"s1","turnId":null,"seq":6,"type":"agent_finished","agentId":"a2","status":"failed","summary":"model error","usage":null,"costUsd":null,"elapsedMs":300}
+agent_finished_cancelled | {"sessionId":"s1","turnId":null,"seq":7,"type":"agent_finished","agentId":"a3","status":"cancelled","summary":"cancelled","usage":{"inputTokens":10,"outputTokens":0,"model":null},"costUsd":0.0,"elapsedMs":50}
+agent_finished_timed_out | {"sessionId":"s1","turnId":null,"seq":8,"type":"agent_finished","agentId":"a4","status":"timed_out","summary":"timed out after 600s","usage":{"inputTokens":900,"outputTokens":40,"model":"unpriced-model"},"costUsd":null,"elapsedMs":600000}
+cost_update_saved | {"sessionId":"s1","turnId":null,"seq":9,"type":"cost_update","orchestratorUsd":0.04,"workersUsd":0.0045,"savedEstimateUsd":0.0405}
+cost_update_unknown | {"sessionId":"s1","turnId":null,"seq":10,"type":"cost_update","orchestratorUsd":0.04,"workersUsd":0.0,"savedEstimateUsd":null}
+agent_list_result | {"agents":[{"agentId":"a1","parentSessionId":"s1","sessionId":"s1-a1","role":"code","model":"m","task":"t","status":"running","elapsedMs":10,"usage":null,"costUsd":null,"lastActivity":"edit_file a.rs","summary":null},{"agentId":"a2","parentSessionId":"s1","sessionId":"s1-a2","role":"review","model":"m","task":"t2","status":"timed_out","elapsedMs":600000,"usage":{"inputTokens":9,"outputTokens":1,"model":"m"},"costUsd":0.01,"lastActivity":null,"summary":"timed out"}]}
+turn_send_orchestrator | {"sessionId":"s1","text":"go","model":null,"executionMode":null,"permissionMode":null,"acceptCommands":[],"orchestrator":{"enabled":true,"orchestratorModel":"claude-opus-5-5","workerModels":{"explore":"claude-haiku-5-5","code":"claude-sonnet-5-5"},"defaultWorkerModel":"claude-sonnet-5-5","maxConcurrent":3,"workerMaxToolRounds":10,"workerTimeoutSecs":120,"autoContinue":false}}
+token_usage_plain | {"inputTokens":10,"outputTokens":5,"model":"m"}
+token_usage_cached | {"inputTokens":10,"outputTokens":5,"model":"m","cacheReadTokens":8}
+```
+
 ## 9. Plugin connections
 
 A plugin is a **child process** the core host spawns; the core serves this same

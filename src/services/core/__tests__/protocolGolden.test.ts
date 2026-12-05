@@ -20,6 +20,10 @@ const REQUIRED: Record<string, string[]> = {
   completion_update: ['state'],
   turn_complete: [],
   error: ['error'],
+  agent_started: ['agentId', 'parentSessionId', 'agentSessionId', 'role', 'model', 'task'],
+  agent_activity: ['agentId', 'kind', 'summary'],
+  agent_finished: ['agentId', 'status', 'summary', 'elapsedMs'],
+  cost_update: ['orchestratorUsd', 'workersUsd'],
 };
 
 function extractJsonObjects(text: string): unknown[] {
