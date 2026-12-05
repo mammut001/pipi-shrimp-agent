@@ -520,6 +520,7 @@ fn plugin_allows(m: &str) -> bool {
             | method::SESSION_CREATE
             | method::SESSION_RESUME
             | method::SESSION_LIST
+            | method::SESSION_MESSAGES
             | method::SESSION_COMPACT
             | method::TURN_SEND
             | method::TURN_CANCEL
@@ -798,6 +799,29 @@ async fn dispatch(
                 summarized_messages: o.summarized_messages as u64,
                 reason: o.reason,
             })
+        }
+        method::SESSION_MESSAGES => {
+            let r: SessionRef = params(p)?;
+            require_owned(runtime, conn, &r.session_id)?;
+            let messages = runtime
+                .history(&r.session_id)
+                .await?
+                .into_iter()
+                .filter(|m| m.role != crate::traits::Role::System)
+                .map(|m| pipishrimp_protocol::HistoryMessage {
+                    role: match m.role {
+                        crate::traits::Role::Assistant => "assistant",
+                        crate::traits::Role::Tool => "tool",
+                        _ => "user",
+                    }
+                    .into(),
+                    content: m.content,
+                    tool_calls: m.tool_calls,
+                    tool_call_id: m.tool_call_id,
+                    is_error: m.is_error,
+                })
+                .collect();
+            to_json(pipishrimp_protocol::SessionMessagesResult { messages })
         }
         method::SESSION_RENAME => {
             let r: SessionRenameParams = params(p)?;

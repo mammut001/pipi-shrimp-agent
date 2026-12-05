@@ -647,7 +647,13 @@ fn doctor_providers(c: &mut Check<'_>, list: &[pipishrimp_plugins::PluginStatus]
 }
 
 /// `pipishrimp context`: list discovered project context files (no model call).
-pub fn context(loader: &crate::session::ContextLoader, out: &mut dyn Write) -> i32 {
+pub fn context(loader: &crate::session::ContextLoader, prompt: bool, out: &mut dyn Write) -> i32 {
+    if prompt {
+        if let Some(p) = loader.system_prompt() {
+            let _ = write!(out, "{p}");
+        }
+        return 0;
+    }
     let _ = writeln!(out, "{}", loader.describe());
     0
 }
@@ -1031,7 +1037,7 @@ mod tests {
         use pipishrimp_runtime::context_files::{DiscoverOptions, Limits};
         let mut out = Vec::new();
         assert_eq!(
-            context(&crate::session::ContextLoader::default(), &mut out),
+            context(&crate::session::ContextLoader::default(), false, &mut out),
             0
         );
         assert!(String::from_utf8(out).unwrap().contains("disabled"));
@@ -1048,16 +1054,22 @@ mod tests {
             })
         };
         let mut out = Vec::new();
-        context(&mk(&cwd), &mut out);
+        context(&mk(&cwd), false, &mut out);
         assert!(String::from_utf8(out).unwrap().contains("no context files"));
+        let mut out = Vec::new();
+        context(&mk(&cwd), true, &mut out);
+        assert!(out.is_empty(), "no prompt without context files");
         std::fs::write(cwd.join("AGENTS.md"), "hi").unwrap();
         let l = mk(&cwd);
         let mut out = Vec::new();
-        context(&l, &mut out);
+        context(&l, false, &mut out);
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "context: ./AGENTS.md (2 B)\n"
         );
+        let mut out = Vec::new();
+        context(&l, true, &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), l.system_prompt().unwrap());
         assert!(l
             .system_prompt()
             .unwrap()

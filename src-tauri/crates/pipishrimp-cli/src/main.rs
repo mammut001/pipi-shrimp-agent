@@ -232,6 +232,9 @@ enum PricingCmd {
     Status,
     /// Fetch the current model prices (public catalog, no key needed) and save them
     Update,
+    /// Print the price table in use as JSON (`{_meta, models: {id: {in, out, ...}}}`, USD per
+    /// million tokens). Used by the desktop app for its cost estimates.
+    Export,
 }
 
 #[derive(Subcommand)]
@@ -310,7 +313,12 @@ enum Command {
         action: PricingCmd,
     },
     /// List the project context files (AGENTS.md / CLAUDE.md) that would be loaded here
-    Context,
+    Context {
+        /// Print the system prompt a chat started here would send (context files and plugin
+        /// skills; nothing when there is none) instead of the file list. Used by the desktop app.
+        #[arg(long)]
+        prompt: bool,
+    },
     /// Install and manage plugins (skills and slash commands)
     Plugin {
         #[command(subcommand)]
@@ -503,6 +511,19 @@ async fn real_main(cli: Cli) -> i32 {
             PricingCmd::Update => {
                 cmds::pricing_update(&mut std::io::stdout(), &mut std::io::stderr()).await
             }
+            PricingCmd::Export => {
+                match serde_json::to_string(&pipishrimp_engine::pricing::load_pricing_table()) {
+                    Ok(json) => {
+                        use std::io::Write;
+                        let _ = writeln!(std::io::stdout(), "{json}");
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("could not encode the price table: {e}");
+                        1
+                    }
+                }
+            }
         },
         Some(Command::Doctor) => {
             let store = secrets::default_store();
@@ -519,8 +540,9 @@ async fn real_main(cli: Cli) -> i32 {
             )
             .await
         }
-        Some(Command::Context) => cmds::context(
+        Some(Command::Context { prompt }) => cmds::context(
             &pipishrimp_cli::session::ContextLoader::from_process(),
+            prompt,
             &mut std::io::stdout(),
         ),
         Some(Command::Plugin { action }) => plugin(action).await,

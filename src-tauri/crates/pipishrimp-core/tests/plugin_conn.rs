@@ -241,6 +241,7 @@ async fn method_matrix_every_protocol_method() {
         method_all::ALL[1], // session.create
         "session.resume",
         "session.list",
+        "session.messages",
         "session.compact",
         "turn.send",
         "turn.cancel",
@@ -318,6 +319,7 @@ async fn ownership_isolation_between_plugins_and_primary() {
     let probe = |sid: String| {
         [
             ("session.resume", json!({"sessionId": sid})),
+            ("session.messages", json!({"sessionId": sid})),
             ("turn.send", json!({"sessionId": sid, "text": "x"})),
             ("turn.cancel", json!({"sessionId": sid})),
             ("session.compact", json!({"sessionId": sid})),

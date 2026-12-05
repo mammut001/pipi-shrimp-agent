@@ -89,6 +89,16 @@ Orchestrator worker sessions (see section 8) are not listed here; use `agent.lis
 {"id":4,"result":{"sessions":[{"sessionId":"s1","title":"demo","createdAt":1,"updatedAt":2,"projectFolder":"/work/app","model":null}]}}
 ```
 
+### session.messages
+Params `{sessionId}`. The session's stored conversation, oldest first, for clients that show the
+whole transcript (the desktop app). Compaction markers and system messages are left out; `role` is
+`user`, `assistant` or `tool`; `toolCalls` only on assistant messages, `toolCallId` / `isError` only
+on tool results. Unknown session is `-32602`; a plugin connection may read only its own sessions.
+```json
+{"id":4,"method":"session.messages","params":{"sessionId":"s1"}}
+{"id":4,"result":{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"","toolCalls":[{"id":"c1","name":"echo","arguments":"{}"}]},{"role":"tool","content":"ok","toolCallId":"c1"},{"role":"assistant","content":"hello"}]}}
+```
+
 ### turn.send
 Params `{sessionId, text, model?, executionMode?, permissionMode?, acceptCommands?: string[], maxRepairTurns?}`
 plus the optional per-turn overrides below.
@@ -601,6 +611,7 @@ tool names).
 | `initialize` | once; declares identity and provided tools |
 | `session.create` | needs `may_create_sessions`; capped by `max_sessions` (`LIMIT_EXCEEDED`); the session is tagged `createdBy` |
 | `session.resume` | own sessions; also re-adopts a *detached* session of the same plugin name |
+| `session.messages` | own sessions only |
 | `session.list` | only own sessions (root sessions, not workers) |
 | `turn.send` | own sessions; see "Turn restrictions" |
 | `turn.cancel`, `session.compact`, `events.replay`, `agent.list` | own sessions only |

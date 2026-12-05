@@ -550,6 +550,14 @@ impl SessionRuntime {
         Ok((meta, count, last_seq))
     }
 
+    /// The whole stored conversation of a session, oldest first, without compaction markers.
+    pub async fn history(&self, id: &str) -> Result<Vec<ChatMessage>, RuntimeError> {
+        self.ensure_state(id).await?;
+        Ok(compaction::visible_messages(
+            self.inner.deps.store.load_messages(id).await?,
+        ))
+    }
+
     /// The last `n` user/assistant messages with text, oldest first, each cut to `max_chars`.
     pub async fn recent_messages(
         &self,
