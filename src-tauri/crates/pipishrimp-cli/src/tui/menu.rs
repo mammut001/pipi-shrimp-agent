@@ -12,7 +12,7 @@ use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::commands::{
-    arg_candidates, clip, common_prefix, rank, ArgData, ArgKind, CommandCatalog,
+    arg_candidates, clip, common_prefix, rank, role_candidates, ArgData, ArgKind, CommandCatalog,
 };
 use super::state::{Action, ChatState};
 
@@ -140,10 +140,12 @@ pub fn compute(text: &str, cursor: usize, cat: &CommandCatalog, data: &ArgData) 
     let mut argtext = &text[arg_start..];
     // `/orchestrate main|worker <model>`: the second word completes from the model list.
     let mut role_entry = None;
+    let mut role_worker = None;
     if let Some(ws) = argtext.find(char::is_whitespace) {
         if entry.name != "orchestrate" || !matches!(&argtext[..ws], "main" | "worker") {
             return None;
         }
+        let first_word = argtext[..ws].to_string();
         arg_start += ws + (argtext[ws..].len() - argtext[ws..].trim_start().len());
         argtext = &text[arg_start..];
         if argtext.contains(char::is_whitespace) {
@@ -152,13 +154,17 @@ pub fn compute(text: &str, cursor: usize, cat: &CommandCatalog, data: &ArgData) 
         let mut e = entry.clone();
         e.arg_kind = ArgKind::Models;
         role_entry = Some(e);
+        role_worker = Some(first_word == "worker");
     }
     let entry = role_entry.as_ref().unwrap_or(entry);
     let kind = Kind::Args {
         cmd: entry.name.clone(),
         arg: entry.arg_kind.clone(),
     };
-    let cands = arg_candidates(entry, data);
+    let cands = match role_worker {
+        Some(w) => role_candidates(data, w),
+        None => arg_candidates(entry, data),
+    };
     let ranked = rank(argtext, &cands);
     if !ranked.is_empty() {
         let items = ranked
@@ -277,6 +283,10 @@ impl ChatState {
     /// Menu-specific keys. `Some(action)` = handled; `None` = fall through to the
     /// normal editor (possibly after rewriting the input, as `Enter` does).
     pub fn menu_key(&mut self, key: KeyEvent) -> Option<Action> {
+        if key.code == KeyCode::Esc && self.orch_picker_open() {
+            self.orch_skip();
+            return Some(Action::None);
+        }
         let v = self.menu_view()?;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let n = v.menu.items.len();
@@ -859,7 +869,7 @@ mod tests {
     fn orchestrate_agents_compact_and_resume_args() {
         let mut s = st();
         type_str(&mut s, "/orchestrate ");
-        assert_eq!(names(&s), ["on", "off", "status", "main", "worker"]);
+        assert_eq!(names(&s), ["worker", "main", "off", "status", "on"]);
         type_str(&mut s, "of");
         assert_eq!(names(&s), ["off"]);
         assert_eq!(
@@ -914,10 +924,14 @@ mod tests {
         s.arg_data.models = vec!["m-new".into(), "m-old".into()];
         s.model = Some("m-cur".into());
         type_str(&mut s, "/orchestrate worker ");
-        assert_eq!(names(&s), ["m-cur", "m-new", "m-old"]);
+        assert_eq!(
+            names(&s),
+            ["m-new", "m-old"],
+            "the session model is not the worker's"
+        );
         // Nothing typed: Enter takes the highlighted entry, after moving too.
         press(&mut s, key(KeyCode::Down));
-        assert_eq!(press(&mut s, key(KeyCode::Enter)), cmd(true, Some("m-new")));
+        assert_eq!(press(&mut s, key(KeyCode::Enter)), cmd(true, Some("m-old")));
         let mut s = st();
         s.arg_data.models = vec!["m-new".into(), "m-old".into()];
         type_str(&mut s, "/orchestrate main m-o");

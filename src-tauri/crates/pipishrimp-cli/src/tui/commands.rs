@@ -207,11 +207,11 @@ const BUILTIN_DEFS: &[Def] = &[
         required: false,
         desc: "delegate work to parallel worker agents; main/worker pick their models",
         arg: ArgDef::Fixed(&[
-            ("on", "enable orchestrator mode"),
+            ("worker", "choose the sub-agent (worker) model"),
+            ("main", "choose the main agent model"),
             ("off", "disable orchestrator mode"),
             ("status", "show the main and worker models"),
-            ("main", "choose the main agent model"),
-            ("worker", "choose the sub-agent (worker) model"),
+            ("on", "enable orchestrator mode"),
         ]),
     },
     Def {
@@ -519,6 +519,40 @@ pub struct ArgData {
     pub current_model: Option<String>,
     /// `(session id, title)` from the last listing.
     pub sessions: Vec<(String, String)>,
+    /// `/orchestrate worker|main` picker marks: the model chosen now / the suggested default.
+    pub worker_current: Option<String>,
+    pub worker_suggested: Option<String>,
+    pub main_current: Option<String>,
+}
+
+/// Candidates of the `/orchestrate worker|main <model>` picker: the current choice first
+/// (marked `(current)`), then the suggested default (`(suggested)`), then the rest of the list.
+pub fn role_candidates(data: &ArgData, worker: bool) -> Vec<(String, String)> {
+    let (cur, sug) = if worker {
+        (&data.worker_current, &data.worker_suggested)
+    } else {
+        (&data.main_current, &None)
+    };
+    let base = if data.models.is_empty() {
+        &data.model_fallback
+    } else {
+        &data.models
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (m, tag) in [(cur, "(current)"), (sug, "(suggested)")] {
+        if let Some(m) = m {
+            match out.iter_mut().find(|(v, _)| v == m) {
+                Some(e) => e.1 = format!("{} {tag}", e.1),
+                None => out.push((m.clone(), tag.to_string())),
+            }
+        }
+    }
+    for m in base {
+        if !out.iter().any(|(v, _)| v == m) {
+            out.push((m.clone(), String::new()));
+        }
+    }
+    out
 }
 
 /// All `(value, description)` candidates for the argument of `entry`.
@@ -756,7 +790,37 @@ mod tests {
                 ("s-1".into(), "first".into()),
                 ("s-2".into(), "第二个会话".into()),
             ],
+            ..Default::default()
         };
+
+        // Role picker: current first, then the suggested default, then the rest of the list.
+        let role = ArgData {
+            worker_current: Some("o3".into()),
+            worker_suggested: Some("gpt-4o-mini".into()),
+            ..data.clone()
+        };
+        let w = role_candidates(&role, true);
+        assert_eq!(
+            w.iter()
+                .map(|m| (m.0.as_str(), m.1.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("o3", "(current)"),
+                ("gpt-4o-mini", "(suggested)"),
+                ("gpt-4o", "")
+            ]
+        );
+        let same = ArgData {
+            worker_current: Some("o3".into()),
+            worker_suggested: Some("o3".into()),
+            ..data.clone()
+        };
+        assert_eq!(role_candidates(&same, true)[0].1, "(current) (suggested)");
+        assert_eq!(
+            role_candidates(&role, false).len(),
+            3,
+            "main has no marks here"
+        );
         let model = arg_candidates(cat.resolve("model").unwrap(), &data);
         assert_eq!(
             model.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(),
@@ -776,7 +840,7 @@ mod tests {
         let orch = arg_candidates(cat.resolve("orchestrate").unwrap(), &data);
         assert_eq!(
             orch.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(),
-            ["on", "off", "status", "main", "worker"]
+            ["worker", "main", "off", "status", "on"]
         );
         assert_eq!(
             arg_candidates(cat.resolve("agents").unwrap(), &data)[0].0,

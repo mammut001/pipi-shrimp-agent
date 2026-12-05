@@ -178,6 +178,8 @@ pub struct ChatState {
     /// Slash commands (built-ins plus whatever plugins add through `catalog.extend`).
     pub catalog: super::commands::CommandCatalog,
     pub menu_ui: super::menu::MenuUi,
+    /// `/orchestrate` setup chain in progress (worker picker, then main picker).
+    pub orch_setup: Option<super::orch_setup::OrchSetup>,
     /// Data for argument completion (model ids, session ids).
     pub arg_data: super::commands::ArgData,
     pub models_fetch: super::menu::Fetch,
@@ -369,6 +371,7 @@ impl ChatState {
         self.pending = None;
         self.usage = TokenUsage::default();
         self.agents.reset();
+        self.orch_setup = None;
         self.goal = None;
         self.completion = None;
         self.scroll.set(0);
@@ -629,6 +632,7 @@ impl ChatState {
 
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
         let a = self.on_key_inner(key);
+        self.orch_validate(&a);
         self.sync_menu();
         a
     }

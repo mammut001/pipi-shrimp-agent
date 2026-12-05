@@ -295,6 +295,9 @@ async fn run(
                             if handle_action(action, &mut chat, &mut client, &mut events, &mut mode, launcher, store.as_ref(), &svc).await {
                                 break;
                             }
+                            // A handler may have opened a picker (prefilled input): load its list.
+                            chat.sync_menu();
+                            request_arg_data(&mut chat, client.as_ref(), &int_tx);
                         }
                         _ => {}
                     }
@@ -408,6 +411,7 @@ async fn connect(
         });
         chat.models_fetch = super::menu::Fetch::Idle;
         chat.arg_data.models.clear();
+        chat.orch_refresh_marks();
         chat.arg_data.model_fallback = resolved
             .map(|r| r.provider.models.iter().map(|m| m.to_string()).collect())
             .unwrap_or_default();
@@ -806,9 +810,10 @@ async fn handle_action(
                 send_user_turn(chat, client, "/research", crate::research::IDEATION_PROMPT).await;
             }
             Command::Research(Some(arg)) => research_command(&arg, chat, svc),
-            Command::Orchestrate(arg) => orchestrate(arg, chat, client.as_ref(), store).await,
+            Command::Orchestrate(None) => orchestrate_setup(chat, client.as_ref(), store).await,
+            Command::Orchestrate(arg) => orchestrate(arg, chat, client.as_ref(), store, true).await,
             Command::OrchestrateStatus => {
-                let t = orchestrate_status(chat);
+                let t = chat.orch_status_text();
                 chat.notice(t);
             }
             Command::OrchestrateModel { worker, model } => {
@@ -1070,6 +1075,7 @@ async fn orchestrate(
     chat: &mut ChatState,
     client: Option<&Client>,
     store: &dyn SecretStore,
+    with_hint: bool,
 ) {
     let on = arg.unwrap_or(!chat.agents.enabled());
     // Keep whatever else the user saved under [orchestrator].
@@ -1091,7 +1097,7 @@ async fn orchestrate(
             }
         }
     }
-    let hint = if on {
+    let hint = if on && with_hint {
         crate::orchestrator::take_worker_hint(&mut settings)
     } else {
         None
@@ -1141,21 +1147,21 @@ async fn push_orchestrator(
 }
 
 fn saved_orchestrator() -> config::OrchestratorSettings {
-    config::load()
-        .ok()
-        .flatten()
-        .and_then(|c| c.orchestrator)
-        .unwrap_or_default()
+    crate::orchestrator::saved()
 }
 
-/// `/orchestrate status`: on/off and where the main and worker models come from.
-fn orchestrate_status(chat: &ChatState) -> String {
-    let s = saved_orchestrator();
-    format!(
-        "orchestrator mode {}\n{}\n  change: /orchestrate main, /orchestrate worker (opens your model list)",
-        if chat.agents.enabled() { "on" } else { "off" },
-        crate::orchestrator::choices_text(&s, chat.model.as_deref())
-    )
+/// Bare `/orchestrate`: turns the mode on (never off), then opens the model pickers that are
+/// still needed. Not while a turn is running.
+async fn orchestrate_setup(chat: &mut ChatState, client: Option<&Client>, store: &dyn SecretStore) {
+    if chat.busy {
+        chat.notice("a turn is in progress (Ctrl-C to cancel)");
+        return;
+    }
+    if !chat.agents.enabled() {
+        // The picker is the invitation: no separate one-time tip on this path.
+        orchestrate(Some(true), chat, client, store, false).await;
+    }
+    chat.orch_start_setup();
 }
 
 /// `/orchestrate main|worker [id]`: with an id set it; without, put the role in the input so the
@@ -1168,6 +1174,7 @@ async fn orchestrate_model(
 ) {
     let role = if worker { "worker" } else { "main" };
     let Some(id) = model else {
+        chat.orch_refresh_marks();
         chat.input.set(&format!("/orchestrate {role} "));
         chat.notice(format!(
             "pick the {} model: Up/Down choose, Enter applies, Esc cancels{}",
@@ -1192,14 +1199,77 @@ async fn orchestrate_model(
                 "{text}{}",
                 if saved { "" } else { " (this session only)" }
             ));
+            chat.orch_refresh_marks();
+            chat.orch_after_choice(worker);
         }
-        Err(e) => chat.notice(format!("/orchestrate {role}: {e}")),
+        Err(e) => {
+            chat.orch_setup = None;
+            chat.notice(format!("/orchestrate {role}: {e}"));
+        }
     }
 }
 
 #[cfg(test)]
 mod session_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bare_orchestrate_turns_on_never_off_and_opens_the_picker() {
+        use crate::onboarding::secrets::MemorySecretStore;
+        let dir = tempfile::tempdir().unwrap();
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
+        // A suggested default is already stored, so no model list is fetched (no network).
+        config::save(&config::Config {
+            provider: Some("anthropic".into()),
+            orchestrator: Some(config::OrchestratorSettings {
+                default_worker_model: Some("haiku-s".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        let store = MemorySecretStore::default();
+        // A running turn: notice only, nothing opens or changes.
+        let mut chat = ChatState {
+            busy: true,
+            ..Default::default()
+        };
+        orchestrate_setup(&mut chat, None, &store).await;
+        assert!(!chat.agents.enabled() && chat.orch_setup.is_none() && chat.input.is_empty());
+        assert!(format!("{:?}", chat.blocks).contains("a turn is in progress"));
+        // Idle and off: it turns on and the worker picker opens at once, marked (suggested).
+        chat.busy = false;
+        orchestrate_setup(&mut chat, None, &store).await;
+        assert!(chat.agents.enabled() && saved_orchestrator().enabled);
+        assert_eq!(chat.input.text(), "/orchestrate worker ");
+        assert!(chat.menu_view().unwrap().menu.items[0]
+            .desc
+            .contains("(suggested)"));
+        assert!(
+            !saved_orchestrator().worker_hint_shown,
+            "the picker is the invitation"
+        );
+        // Already on and still unchosen: it never switches off, it opens the picker again.
+        chat.orch_setup = None;
+        chat.input.clear();
+        orchestrate_setup(&mut chat, None, &store).await;
+        assert!(chat.agents.enabled() && saved_orchestrator().enabled);
+        assert_eq!(
+            chat.orch_setup,
+            Some(super::super::orch_setup::OrchSetup::Worker)
+        );
+        // An invalid id is an error: the chain is cleared.
+        orchestrate_model(true, Some("bad id".into()), &mut chat, None).await;
+        assert!(chat.orch_setup.is_none());
+        // Applying the worker model chains into the main picker.
+        orchestrate_setup(&mut chat, None, &store).await;
+        orchestrate_model(true, Some("w1".into()), &mut chat, None).await;
+        assert_eq!(chat.input.text(), "/orchestrate main ");
+        orchestrate_model(false, Some("m1".into()), &mut chat, None).await;
+        assert!(chat.orch_setup.is_none() && chat.input.is_empty());
+        assert!(format!("{:?}", chat.blocks).contains("m1 (your choice)"));
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
+    }
 
     #[tokio::test]
     async fn orchestrate_model_choices_persist_and_the_hint_shows_once() {
@@ -1233,7 +1303,7 @@ mod session_tests {
         let wire = config::load_orchestrator();
         assert_eq!(wire.default_worker_model.as_deref(), Some("cheap-1"));
         assert_eq!(wire.orchestrator_model.as_deref(), Some("big-1"));
-        assert!(orchestrate_status(&chat).contains("cheap-1 (your choice)"));
+        assert!(chat.orch_status_text().contains("cheap-1 (your choice)"));
         // The API-key related config fields are untouched.
         assert_eq!(
             config::load().unwrap().unwrap().provider.as_deref(),

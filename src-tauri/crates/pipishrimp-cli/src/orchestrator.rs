@@ -78,6 +78,15 @@ pub fn clean_model_id(id: &str) -> Option<String> {
     ok.then(|| id.to_string())
 }
 
+/// The saved `[orchestrator]` settings (defaults when none are saved).
+pub fn saved() -> OrchestratorSettings {
+    crate::onboarding::config::load()
+        .ok()
+        .flatten()
+        .and_then(|c| c.orchestrator)
+        .unwrap_or_default()
+}
+
 /// `/orchestrate main <id>`: the orchestrator (main agent) model. Empty / `none` / `unset` goes
 /// back to the session model.
 pub fn set_main_model(s: &mut OrchestratorSettings, model: &str) {
