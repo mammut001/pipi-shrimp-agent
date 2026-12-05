@@ -2,6 +2,8 @@ name: CI CLI
 
 on:
   pull_request:
+    # Draft PRs do not run CI (mark ready for review to run it).
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'src-tauri/crates/**'
       - 'src-tauri/Cargo.toml'
@@ -15,6 +17,7 @@ concurrency:
 jobs:
   cli-crates:
     name: CLI crates (fmt, clippy, test)
+    if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

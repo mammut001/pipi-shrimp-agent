@@ -5,14 +5,54 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    # Draft PRs do not run CI (mark ready for review to run it): iterating on a branch costs no minutes.
+    types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  # Which areas does this PR touch? Read from the API (no checkout), so it is cheap, and skipped jobs
+  # below cost nothing. Pushes to main run everything.
+  changes:
+    name: Changed areas
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    outputs:
+      root: ${{ steps.f.outputs.root }}
+      desktop: ${{ steps.f.outputs.desktop }}
+      website: ${{ steps.f.outputs.website }}
+    steps:
+      - id: f
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "$EVENT" != "pull_request" ]; then
+            echo "root=true" >> "$GITHUB_OUTPUT"; echo "desktop=true" >> "$GITHUB_OUTPUT"; echo "website=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files=$(gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[].filename')
+          echo "$files"
+          has() { echo "$files" | grep -Eq "$1" && echo true || echo false; }
+          # This workflow itself changed: run everything.
+          if [ "$(has '^\.github/workflows/ci\.yml$')" = true ]; then
+            echo "root=true" >> "$GITHUB_OUTPUT"; echo "desktop=true" >> "$GITHUB_OUTPUT"; echo "website=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Typecheck + jest read many files (including Rust sources and docs): anything outside website/.
+          if echo "$files" | grep -Evq '^website/'; then echo "root=true" >> "$GITHUB_OUTPUT"; else echo "root=false" >> "$GITHUB_OUTPUT"; fi
+          # The desktop's native build depends on src-tauri/src and the engine crate only.
+          echo "desktop=$(has '^(src-tauri/(src/|build\.rs|Cargo\.(toml|lock)|tauri\.conf\.json|capabilities/|binaries/|tests/|skills/|crates/pipishrimp-engine/)|package\.json|pnpm-lock\.yaml)')" >> "$GITHUB_OUTPUT"
+          echo "website=$(has '^website/')" >> "$GITHUB_OUTPUT"
+
   root-tests:
     name: Root tests
+    needs: changes
+    if: needs.changes.outputs.root == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -39,6 +79,8 @@ jobs:
 
   rust-lockfile:
     name: Rust native build check
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -68,6 +110,8 @@ jobs:
 
   website-lint-build:
     name: Website lint & build
+    needs: changes
+    if: needs.changes.outputs.website == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
