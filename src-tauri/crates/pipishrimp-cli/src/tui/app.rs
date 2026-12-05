@@ -492,7 +492,8 @@ async fn send_user_turn(
     prompt: &str,
 ) {
     let (Some(c), Some(sid)) = (client.as_ref(), chat.session_id.clone()) else {
-        chat.notice("not connected to a core");
+        let m = chat.not_connected_text();
+        chat.notice(m);
         return;
     };
     if chat.context.refresh() {
@@ -940,7 +941,8 @@ async fn handle_action(
             Command::Quit => return true,
             other => {
                 let Some(c) = client.clone() else {
-                    chat.notice("not connected to a core");
+                    let m = chat.not_connected_text();
+                    chat.notice(m);
                     return false;
                 };
                 match other {

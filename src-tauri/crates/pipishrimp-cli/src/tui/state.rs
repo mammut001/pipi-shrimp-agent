@@ -293,6 +293,17 @@ pub fn parse_command(text: &str) -> Option<Command> {
 }
 
 impl ChatState {
+    /// What to tell the user when there is no core to talk to. Before any provider is set up (the
+    /// first-run onboarding was skipped) "not connected to a core" means nothing to a new user.
+    pub fn not_connected_text(&self) -> String {
+        if self.model.is_none() {
+            "no provider is set up yet: type /provider (or run `pipishrimp login`) to add your API key, then send your message again"
+                .to_string()
+        } else {
+            "not connected to a core: type /retry to reconnect".to_string()
+        }
+    }
+
     pub fn notice(&mut self, s: impl Into<String>) {
         self.blocks.push(Block::Notice(s.into()));
     }
@@ -2054,5 +2065,19 @@ mod tests {
         assert_eq!(s.usage_report().cached, 1_000_000);
         s.model = Some("m".into());
         assert_eq!(s.usage_report().model.as_deref(), Some("m"));
+    }
+
+    #[test]
+    fn not_connected_says_what_to_do() {
+        let mut s = ChatState::default();
+        assert!(
+            s.not_connected_text().contains("/provider"),
+            "no provider yet"
+        );
+        s.model = Some("m".into());
+        assert!(
+            s.not_connected_text().contains("/retry"),
+            "had a provider: reconnect"
+        );
     }
 }
