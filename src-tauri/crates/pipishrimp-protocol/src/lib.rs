@@ -377,6 +377,12 @@ pub struct AcceptanceCommandSpec {
 /// ```
 ///
 /// * `systemPrompt`: replaces the core's default system prompt for this turn.
+/// * `systemPromptSuffix`: text appended (after a blank line) to whatever
+///   system prompt the turn uses (the default or `systemPrompt`), after any
+///   orchestrator guide. Blank is ignored; at most
+///   [`TurnOverrides::MAX_SYSTEM_PROMPT_SUFFIX_CHARS`] chars, no NUL (see
+///   [`TurnOverrides::validate`]). The main agent only: orchestrator workers
+///   do not get it. Never logged.
 /// * `allowedTools`: tool allowlist. Absent = every tool; `[]` = no tools (the
 ///   model can only answer in text). Calls to tools outside the list are
 ///   refused with an error tool result.
@@ -420,6 +426,28 @@ pub struct TurnOverrides {
     /// threshold, overriding the core's per-model table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_suffix: Option<String>,
+}
+
+impl TurnOverrides {
+    pub const MAX_SYSTEM_PROMPT_SUFFIX_CHARS: usize = 16_000;
+
+    /// Reject an oversized or NUL-carrying `systemPromptSuffix` (INVALID_PARAMS).
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(s) = &self.system_prompt_suffix {
+            if s.chars().count() > Self::MAX_SYSTEM_PROMPT_SUFFIX_CHARS {
+                return Err(format!(
+                    "systemPromptSuffix must be at most {} characters",
+                    Self::MAX_SYSTEM_PROMPT_SUFFIX_CHARS
+                ));
+            }
+            if s.contains('\0') {
+                return Err("systemPromptSuffix must not contain NUL".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Per-turn path prefix rewrite applied by the core to tool arguments

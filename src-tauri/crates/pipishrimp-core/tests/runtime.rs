@@ -628,6 +628,51 @@ async fn history_is_loaded_across_turns_and_system_prompt_applied() {
     assert_eq!(reqs[1].model.as_deref(), Some("big"));
 }
 
+#[tokio::test]
+async fn system_prompt_suffix_is_appended_to_default_and_override_blank_is_ignored() {
+    let cfg = RuntimeConfig {
+        system_prompt: Some("base".into()),
+        ..Default::default()
+    };
+    let r = rig_with(
+        vec![
+            MockStep::text("1"),
+            MockStep::text("2"),
+            MockStep::text("3"),
+        ],
+        echo_tools(),
+        Arc::new(PolicyGate),
+        cfg,
+        None,
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    let turns = [
+        (None, Some("SFX".to_string())),
+        (Some("over".to_string()), Some("SFX".to_string())),
+        (None, Some("  \n".to_string())),
+    ];
+    for (sp, sfx) in turns {
+        r.rt.send_turn(
+            &r.session,
+            "q",
+            TurnOptions {
+                system_prompt: sp,
+                system_prompt_suffix: sfx,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        collect_turn(&mut rx, &r.session).await;
+        wait_idle(&r.rt, &r.session).await;
+    }
+    let reqs = r.llm.requests();
+    assert_eq!(reqs[0].system.as_deref(), Some("base\n\nSFX"));
+    assert_eq!(reqs[1].system.as_deref(), Some("over\n\nSFX"));
+    assert_eq!(reqs[2].system.as_deref(), Some("base"));
+}
+
 // ------------------------------------------------------------- completion
 
 #[cfg(unix)]

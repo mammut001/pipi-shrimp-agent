@@ -9,6 +9,7 @@ import type {
   ModelsListResult,
   OrchestratorConfig,
   TokenUsageWire,
+  TurnSendParams,
 } from '../protocol';
 import {
   hydrateSession,
@@ -35,7 +36,12 @@ const run = (labels: string[], from = EMPTY) =>
 
 describe('orchestrator wire samples (shared with Rust golden_orchestrator.rs)', () => {
   it('has every documented sample', () => {
-    expect(Object.keys(raw)).toHaveLength(20);
+    expect(Object.keys(raw)).toHaveLength(21);
+  });
+
+  it('turn.send carries systemPromptSuffix as a plain string', () => {
+    const p: TurnSendParams = raw.turn_send_system_prompt_suffix;
+    expect(p.systemPromptSuffix).toBe('## Persona\nBe brief.');
   });
 
   it('type-checks as the protocol types and adapts cleanly', () => {

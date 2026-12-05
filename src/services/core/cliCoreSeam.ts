@@ -9,7 +9,7 @@
  *
  * Seam (src/core/QueryEngine.ts, runChatTurn, first statement):
  *   if (shouldUseCliCore()) {
- *     return runChatTurnViaCliCore({ sessionId, messages: initialMessages, projectRoot, options });
+ *     return runChatTurnViaCliCore({ sessionId, messages: initialMessages, projectRoot, options, systemPromptSuffix });
  *   }
  */
 import type { EngineEvent } from '../../core/types';
@@ -114,6 +114,8 @@ export interface ChatTurnViaCoreArgs {
   sessionId: string;
   messages: Array<{ role: string; content: unknown }>;
   projectRoot?: string;
+  /** Desktop persona / output folder / goal text appended to the core's system prompt. */
+  systemPromptSuffix?: string;
   options?: { signal?: AbortSignal; allowedTools?: string[]; noTools?: boolean };
 }
 
@@ -151,6 +153,7 @@ export async function* runChatTurnViaCliCore(
     sessionId: args.sessionId,
     messages: args.messages,
     projectRoot: args.projectRoot,
+    systemPromptSuffix: args.systemPromptSuffix,
     signal: args.options?.signal,
     permissionMode,
     orchestrator,

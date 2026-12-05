@@ -114,6 +114,8 @@ pub struct TurnOptions {
     pub completion: Option<CompletionContract>,
     /// Replaces [`RuntimeConfig::system_prompt`] for this turn.
     pub system_prompt: Option<String>,
+    /// Appended (blank line) to the effective system prompt of the main agent; workers never get it.
+    pub system_prompt_suffix: Option<String>,
     /// Tool allowlist: `None` = all tools, `Some([])` = no tools.
     pub allowed_tools: Option<Vec<String>>,
     /// Overrides [`RuntimeConfig::max_tool_rounds`] for this turn.
@@ -1381,6 +1383,17 @@ impl TurnCtx {
                 system = Some(match system {
                     Some(s) => format!("{s}\n\n{guide}"),
                     None => guide,
+                });
+            }
+            if let Some(sfx) = self
+                .options
+                .system_prompt_suffix
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                system = Some(match system {
+                    Some(s) => format!("{s}\n\n{sfx}"),
+                    None => sfx.to_string(),
                 });
             }
             if let Err(end) = self.prepare_context(&model, system.as_deref()).await {

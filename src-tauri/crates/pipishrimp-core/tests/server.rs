@@ -915,6 +915,47 @@ async fn turn_send_overrides_system_prompt_tools_and_provider() {
 }
 
 #[tokio::test]
+async fn turn_send_and_run_start_system_prompt_suffix_is_appended_and_validated() {
+    let (mut c, llm, _) = Client::start(
+        vec![MockStep::text("a"), MockStep::text("b")],
+        tools(),
+        Arc::new(PolicyGate),
+    );
+    c.init().await;
+    let sid = new_session(&mut c).await;
+    c.call(
+        "turn.send",
+        json!({"sessionId": sid, "text": "go", "systemPrompt": "P", "systemPromptSuffix": "SFX"}),
+    )
+    .await;
+    c.events_until_terminal().await;
+    assert_eq!(llm.requests()[0].system.as_deref(), Some("P\n\nSFX"));
+    let long = "x".repeat(16_001);
+    for bad in [long.as_str(), "a\u{0}b"] {
+        let r = c
+            .call_full(
+                "turn.send",
+                json!({"sessionId": sid, "text": "go", "systemPromptSuffix": bad}),
+            )
+            .await;
+        assert_eq!(r["error"]["code"], -32602);
+        let r = c
+            .call_full("run.start", json!({"text":"x","systemPromptSuffix": bad}))
+            .await;
+        assert_eq!(r["error"]["code"], -32602);
+    }
+    assert_eq!(llm.requests().len(), 1);
+    let r = c
+        .call(
+            "run.start",
+            json!({"text":"x","systemPrompt":"R","systemPromptSuffix":"S2"}),
+        )
+        .await;
+    assert_eq!(r["state"], "complete");
+    assert_eq!(llm.requests()[1].system.as_deref(), Some("R\n\nS2"));
+}
+
+#[tokio::test]
 async fn turn_send_empty_allowlist_means_no_tools() {
     let (mut c, llm, _) = Client::start(vec![MockStep::text("hi")], tools(), Arc::new(PolicyGate));
     c.init().await;

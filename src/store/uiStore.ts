@@ -25,7 +25,7 @@ const AGENT_INSTRUCTIONS_STORAGE_KEY = 'ai-agent-instructions';
  */
 const CURRENT_VIEW_STORAGE_KEY = 'ai-agent-current-view';
 
-const DEFAULT_AGENT_INSTRUCTIONS = {
+export const DEFAULT_AGENT_INSTRUCTIONS = {
   'zh-CN': '你是 PiPi Shrimp Agent，一个本地优先的 AI 助手，专注于清晰、安全、高效地帮助用户完成任务。',
   'en-US': 'You are PiPi Shrimp Agent, a local-first AI assistant focused on helping users complete tasks clearly, safely, and efficiently.',
 } as const;

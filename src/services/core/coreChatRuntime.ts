@@ -35,6 +35,8 @@ export interface CoreChatTurnInput {
   signal?: AbortSignal;
   /** Orchestrator override for this turn; omit to let the core's persisted config decide. */
   orchestrator?: OrchestratorConfig;
+  /** Appended to the core's system prompt for this turn; sent only when non-empty. */
+  systemPromptSuffix?: string;
 }
 
 interface SessionBinding {
@@ -235,6 +237,7 @@ export async function* runCoreChatTurn(
       permissionMode: input.permissionMode,
       acceptCommands: input.acceptCommands,
       ...(input.orchestrator ? { orchestrator: input.orchestrator } : {}),
+      ...(input.systemPromptSuffix ? { systemPromptSuffix: input.systemPromptSuffix } : {}),
     });
   } catch (err) {
     yield { type: 'error', error: mapCoreError(err), sessionId: input.sessionId };

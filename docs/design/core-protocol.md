@@ -104,6 +104,7 @@ from the wire when unset; older cores ignore them, so no protocol version bump.
 | field | meaning |
 |---|---|
 | `systemPrompt` | replaces the core's default system prompt for this turn |
+| `systemPromptSuffix` | text appended (after a blank line) to the system prompt the turn would use (the default or `systemPrompt`); in orchestrator mode it goes after the orchestrator guide. Blank is ignored. At most 16000 chars and no NUL, else `-32602`. Main agent only: orchestrator workers never get it. Never logged. Lets a client add context (persona, output folder) without replacing the core's prompt |
 | `allowedTools` | tool allowlist. Absent = every tool, `[]` = no tools (text only). Tools outside the list are not advertised, and a call to one is refused with an error tool result (`Tool 'x' is disabled for this run...`) |
 | `maxToolRounds` | model->tools round budget for this turn (also the stall detector's budget) |
 | `requireDeliveryReport` | attach a completion contract demanding non-empty output and a valid `[[DELIVERY]]` block, even with no acceptance commands |
@@ -532,6 +533,7 @@ turn_send_orchestrator | {"sessionId":"s1","text":"go","model":null,"executionMo
 agent_started_profile | {"sessionId":"s1","turnId":"t1","seq":11,"type":"agent_started","agentId":"a5","parentSessionId":"s1","agentSessionId":"s1-a5","role":"code","model":"claude-sonnet-5-5","task":"write tests for auth","profile":"tester"}
 agent_list_profile | {"agents":[{"agentId":"a5","parentSessionId":"s1","sessionId":"s1-a5","role":"code","model":"m","task":"t","profile":"tester","status":"running","elapsedMs":10,"usage":null,"costUsd":null,"lastActivity":null,"summary":null}]}
 orchestrator_config_profiles | {"enabled":true,"maxConcurrent":4,"workerMaxToolRounds":25,"workerTimeoutSecs":600,"autoContinue":true,"workerProfiles":{"runner":{"role":"review"},"tester":{"role":"code","model":"claude-sonnet-5-5","prompt":"Write and run unit tests."}}}
+turn_send_system_prompt_suffix | {"sessionId":"s1","text":"hi","model":null,"executionMode":null,"permissionMode":null,"acceptCommands":[],"systemPromptSuffix":"## Persona\nBe brief."}
 token_usage_plain | {"inputTokens":10,"outputTokens":5,"model":"m"}
 token_usage_cached | {"inputTokens":10,"outputTokens":5,"model":"m","cacheReadTokens":8}
 initialize_params_range | {"protocolVersion":3,"minProtocolVersion":1,"client":"desktop","capabilities":["browser"]}

@@ -944,6 +944,24 @@ fn session_compact_messages() {
 }
 
 #[test]
+fn system_prompt_suffix_wire_and_validation() {
+    let o: TurnOverrides = serde_json::from_value(json!({"systemPromptSuffix": "S"})).unwrap();
+    assert_eq!(o.system_prompt_suffix.as_deref(), Some("S"));
+    assert_eq!(
+        serde_json::to_value(&o).unwrap(),
+        json!({"systemPromptSuffix": "S"})
+    );
+    assert!(o.validate().is_ok() && TurnOverrides::default().validate().is_ok());
+    let with = |s: String| TurnOverrides {
+        system_prompt_suffix: Some(s),
+        ..Default::default()
+    };
+    assert!(with("é".repeat(16_000)).validate().is_ok());
+    assert!(with("x".repeat(16_001)).validate().is_err());
+    assert!(with("a\0b".into()).validate().is_err());
+}
+
+#[test]
 fn orchestrator_config_validation_and_config_key() {
     assert_eq!(CONFIG_KEY_ORCHESTRATOR, "orchestrator");
     assert!(OrchestratorConfig::default().validate().is_ok());

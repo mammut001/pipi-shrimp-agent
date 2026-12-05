@@ -81,6 +81,7 @@ pub async fn run_start(
                 permission_mode: p.permission_mode,
                 completion,
                 system_prompt: p.overrides.system_prompt,
+                system_prompt_suffix: p.overrides.system_prompt_suffix,
                 allowed_tools: p.overrides.allowed_tools,
                 max_tool_rounds: p.overrides.max_tool_rounds,
                 provider: p.overrides.provider,

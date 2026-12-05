@@ -475,6 +475,9 @@ async fn handle_line(
         if let Err(RpcFail(code, msg)) = require_tool_gate(runtime, rp.overrides.tool_gate) {
             return Some(err_response(Some(&req.id), code, msg));
         }
+        if let Err(m) = rp.overrides.validate() {
+            return Some(err_response(Some(&req.id), error_code::INVALID_PARAMS, m));
+        }
         let runtime = runtime.clone();
         let out = out_tx.clone();
         let id = req.id.clone();
@@ -704,6 +707,9 @@ async fn dispatch(
         method::TURN_SEND => {
             let t: TurnSendParams = params(p)?;
             require_tool_gate(runtime, t.overrides.tool_gate)?;
+            t.overrides
+                .validate()
+                .map_err(|m| RpcFail(error_code::INVALID_PARAMS, m))?;
             let mut permission_mode = t.permission_mode;
             if let Some(scope) = &conn.scope {
                 require_owned(runtime, conn, &t.session_id)?;
@@ -765,6 +771,7 @@ async fn dispatch(
                         permission_mode,
                         completion,
                         system_prompt: t.overrides.system_prompt,
+                        system_prompt_suffix: t.overrides.system_prompt_suffix,
                         allowed_tools: t.overrides.allowed_tools,
                         max_tool_rounds: t.overrides.max_tool_rounds,
                         provider: t.overrides.provider,

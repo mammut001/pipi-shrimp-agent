@@ -276,3 +276,17 @@ describe('mapCoreError', () => {
     expect(mapCoreError(new Error('x'))).toBe('x');
   });
 });
+
+describe('runCoreChatTurn systemPromptSuffix', () => {
+  it('sends systemPromptSuffix only when non-empty', async () => {
+    const { t, deps } = setup();
+    scriptTurn(t, [{ type: 'turn_complete', tokenUsage: { inputTokens: 1, outputTokens: 1, model: 'm' } }]);
+    await collect(runCoreChatTurn(deps, { sessionId: 'ts-s', text: 'a' }));
+    await collect(runCoreChatTurn(deps, { sessionId: 'ts-s', text: 'b', systemPromptSuffix: '' }));
+    await collect(runCoreChatTurn(deps, { sessionId: 'ts-s', text: 'c', systemPromptSuffix: '## Persona\nX' }));
+    const sends = t.callsOf('turn.send');
+    expect(sends[0].params).not.toHaveProperty('systemPromptSuffix');
+    expect(sends[1].params).not.toHaveProperty('systemPromptSuffix');
+    expect(sends[2].params.systemPromptSuffix).toBe('## Persona\nX');
+  });
+});

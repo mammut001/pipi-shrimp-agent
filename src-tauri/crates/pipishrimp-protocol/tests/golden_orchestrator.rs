@@ -351,6 +351,23 @@ fn agent_list_turn_send_and_usage_match_documented_samples() {
             },
         },
     );
+    pin(
+        &d,
+        "turn_send_system_prompt_suffix",
+        TurnSendParams {
+            session_id: "s1".into(),
+            text: "hi".into(),
+            model: None,
+            execution_mode: None,
+            permission_mode: None,
+            accept_commands: vec![],
+            max_repair_turns: None,
+            overrides: TurnOverrides {
+                system_prompt_suffix: Some("## Persona\nBe brief.".into()),
+                ..Default::default()
+            },
+        },
+    );
     pin(&d, "token_usage_plain", usage(10, 5, Some("m"), 0));
     pin(&d, "token_usage_cached", usage(10, 5, Some("m"), 8));
     pin(

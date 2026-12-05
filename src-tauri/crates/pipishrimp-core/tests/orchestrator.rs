@@ -1982,3 +1982,26 @@ async fn a_worker_deleting_call_is_refused_at_once_not_left_waiting_for_a_prompt
         "the deleting call must not have run"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn system_prompt_suffix_reaches_the_main_agent_last_and_never_the_workers() {
+    let spawns = vec![spawn("s1", "explore", "look")];
+    let r = rig(script(vec![spawn_plan(&spawns), text("ok"), text("synth")])).await;
+    let mut c = cfg();
+    c.auto_continue = true;
+    let mut o = opts(c);
+    o.system_prompt_suffix = Some("PERSONA-SFX".into());
+    let mut rx = r.send("go", o).await;
+    wait_for(&mut rx, &r.session, |e| {
+        matches!(e, Event::TurnComplete { .. })
+    })
+    .await;
+    wait_idle(&r.rt, &r.session).await;
+    let sys = r.orch_requests()[0].system.clone().unwrap();
+    assert!(sys.contains("## Orchestrator mode") && sys.ends_with("\n\nPERSONA-SFX"));
+    let workers = r.worker_requests();
+    assert!(!workers.is_empty());
+    assert!(workers
+        .iter()
+        .all(|w| !w.system.clone().unwrap().contains("PERSONA-SFX")));
+}

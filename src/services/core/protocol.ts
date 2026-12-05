@@ -164,6 +164,8 @@ export interface AcceptanceCommandSpec {
 export interface TurnOverrides {
   /** Replaces the core's default system prompt for this turn. */
   systemPrompt?: string;
+  /** Appended (blank line) to the system prompt the turn uses; max 16000 chars, no NUL. Main agent only. */
+  systemPromptSuffix?: string;
   /** Absent = all tools, [] = no tools. */
   allowedTools?: string[];
   maxToolRounds?: number;
