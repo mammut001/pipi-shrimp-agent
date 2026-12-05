@@ -424,7 +424,7 @@ const enUS: TranslationKeys = {
   'goal.clearSuccess': 'Session goal cleared',
   'goal.active': 'Current Goal',
   'goal.panelTitle': 'Session Goal',
-  'goal.panelDescription': 'Set a durable objective for this chat and trace progress each turn (Codex /goal-inspired).',
+  'goal.panelDescription': 'A lasting goal for this chat; progress is logged every turn.',
   'goal.status.active': 'Active',
   'goal.status.paused': 'Paused',
   'goal.status.completed': 'Completed',

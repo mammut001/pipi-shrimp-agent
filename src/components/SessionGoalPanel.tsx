@@ -119,26 +119,17 @@ export function SessionGoalPanel() {
           )}
         </div>
         <p className="mt-1 text-[11px] text-gray-500 leading-relaxed">{t('goal.panelDescription')}</p>
-        <button
-          type="button"
-          onClick={() => setClarifyOpen(true)}
-          className="mt-2 px-2.5 py-1 text-[11px] font-medium rounded-lg border border-sky-200 text-sky-700 hover:bg-sky-50"
-        >
-          {t('goal.clarify.open')}
-        </button>
       </div>
 
       <div className="flex-1 overflow-y-auto px-4 py-3 space-y-4">
         {editing || !goal?.objective ? (
           <div className="space-y-2">
-            <label className="text-[10px] font-semibold uppercase tracking-wide text-gray-500">
-              {t('goal.title')}
-            </label>
             <textarea
               rows={4}
               value={draft}
               onChange={(event) => setDraft(event.target.value)}
               placeholder={t('goal.inputPlaceholder')}
+              aria-label={t('goal.title')}
               className="w-full text-xs border border-gray-200 rounded-lg p-2.5 focus:outline-none focus:ring-1 focus:ring-emerald-500 resize-none"
             />
             <div className="flex items-center gap-2 flex-wrap">

@@ -424,7 +424,7 @@ const zhCN: TranslationKeys = {
   'goal.clearSuccess': '会话目标已清除',
   'goal.active': '当前目标',
   'goal.panelTitle': '会话目标',
-  'goal.panelDescription': '为本次对话设定持久目标，并追踪每轮推进情况（类似 Codex /goal）。',
+  'goal.panelDescription': '为本次对话设定持久目标，每轮都会记录进展。',
   'goal.status.active': '进行中',
   'goal.status.paused': '已暂停',
   'goal.status.completed': '已完成',
