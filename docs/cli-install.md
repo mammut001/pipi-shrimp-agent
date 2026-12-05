@@ -47,12 +47,20 @@ cd src-tauri && cargo install --path crates/pipishrimp-cli
 
 On Linux install `libdbus-1-dev` and `pkg-config` first.
 
-### Homebrew (planned, not available yet)
+### Homebrew
 
-`brew install mammut001/tap/pipishrimp` does not work today: the tap
-`mammut001/homebrew-tap` exists but has no formula yet. Every `cli-v*` release
-carries the rendered formula as the asset `pipishrimp.rb`. Maintainer note, to
-publish it:
+```sh
+brew tap mammut001/tap
+brew trust mammut001/tap     # recent Homebrew refuses formulae from taps you have not trusted
+brew install pipishrimp
+```
+
+The formula lives in `mammut001/homebrew-tap` (macOS arm64 / x86_64, Linux arm64 / x86_64). If you also keep a
+`pipishrimp` built from source on your `PATH`, check which one comes first: a Homebrew-installed binary has a
+different code signature, so macOS asks again for permission to read the saved API key.
+
+Maintainer note, per release: every `cli-v*` release carries the rendered formula as the asset `pipishrimp.rb`
+(rendered from the template in `packaging/homebrew/`). To publish it:
 
 ```sh
 gh release download cli-vX.Y.Z -R mammut001/pipi-shrimp-agent -p pipishrimp.rb
@@ -60,7 +68,8 @@ cp pipishrimp.rb path/to/homebrew-tap/Formula/pipishrimp.rb
 cd path/to/homebrew-tap && git add -A && git commit -m "pipishrimp X.Y.Z" && git push
 ```
 
-See `packaging/homebrew/README.md` for details.
+The released asset is rendered by the workflow that was current at the tag; re-render with
+`packaging/scripts/render-formula.sh` when the template changed since. See `packaging/homebrew/README.md`.
 
 ## Usage
 
