@@ -11,6 +11,7 @@ pub mod offer;
 pub mod orch_panel;
 pub mod panel;
 pub mod render;
+pub mod slots;
 pub mod state;
 pub mod term;
 pub mod tools;

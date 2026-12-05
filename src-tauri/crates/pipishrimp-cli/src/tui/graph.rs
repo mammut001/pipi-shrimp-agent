@@ -41,6 +41,8 @@ pub struct GraphNode {
     /// Milliseconds since the worker appeared (`u64::MAX` when it was not seen spawning).
     pub age_ms: u64,
     pub selected: bool,
+    /// A standby slot nobody works in: drawn dim and dashed; `task` holds its model text.
+    pub ghost: bool,
 }
 
 fn dim() -> Style {
@@ -81,11 +83,22 @@ fn branch_color(s: AgentStatus) -> Color {
 
 /// Branch slots (cells + arrow) drawn so far; the worker cell appears once all are.
 fn drawn_slots(n: &GraphNode) -> usize {
+    if n.ghost {
+        return CELLS + 1;
+    }
     ((n.age_ms / SPAWN_STEP_MS) as usize).min(CELLS + 1)
 }
 
 /// The CELLS line cells plus the arrow for one worker.
 fn branch(n: &GraphNode, tick: u64, phase: u64) -> Vec<Span<'static>> {
+    if n.ghost {
+        let st = Style::default()
+            .fg(role_color(n.role))
+            .add_modifier(Modifier::DIM);
+        return (0..=CELLS)
+            .map(|i| Span::styled(if i == CELLS { "▷" } else { "┄" }, st))
+            .collect();
+    }
     let color = branch_color(n.status);
     let drawn = drawn_slots(n);
     let running = n.status == AgentStatus::Running;
@@ -114,7 +127,37 @@ fn branch(n: &GraphNode, tick: u64, phase: u64) -> Vec<Span<'static>> {
         .collect()
 }
 
+/// Standby node: `○ name  model`, all dim in the slot's colour.
+fn ghost_cell(n: &GraphNode, room: usize, lw: usize) -> Vec<Span<'static>> {
+    let st = Style::default()
+        .fg(role_color(n.role))
+        .add_modifier(Modifier::DIM);
+    let bold = if n.selected {
+        Modifier::BOLD
+    } else {
+        Modifier::empty()
+    };
+    let model = truncate(&clean(&n.task), room.saturating_sub(1 + 2 + lw + 1));
+    vec![
+        Span::styled(
+            if n.selected { "▸" } else { " " },
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("○ ", st),
+        Span::styled(
+            format!("{} ", pad(&truncate(&clean(&n.label), lw), lw)),
+            st.add_modifier(bold),
+        ),
+        Span::styled(model, dim().add_modifier(bold)),
+    ]
+}
+
 fn cell(n: &GraphNode, tick: u64, room: usize, lw: usize) -> Vec<Span<'static>> {
+    if n.ghost {
+        return ghost_cell(n, room, lw);
+    }
     let (g, gst) = glyph(n, tick);
     let bold = if n.selected {
         Modifier::BOLD
@@ -168,10 +211,11 @@ fn pad(s: &str, w: usize) -> String {
 }
 
 /// Fan-out graph as lines (at most `max_rows`, never wider than `width`). Empty when it does not
-/// fit (narrow terminal, no workers, or several workers squeezed into one row): use the list.
-/// The window of shown workers always contains the selected one.
+/// fit (narrow terminal, no nodes, or several nodes squeezed into one row): use the list.
+/// The window of shown nodes always contains the selected one.
 pub fn render_graph(
     workers: &[GraphNode],
+    main_selected: bool,
     tick: u64,
     width: u16,
     max_rows: u16,
@@ -205,12 +249,11 @@ pub fn render_graph(
         let idx = start + k;
         let mut spans = Vec::new();
         if k == centre {
-            spans.push(Span::styled(
-                " ◉ main",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ));
+            let bold = Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD);
+            spans.push(Span::styled(if main_selected { "▸" } else { " " }, bold));
+            spans.push(Span::styled("◉ main", bold));
             spans.push(Span::styled("─", main_st));
         } else {
             spans.push(Span::raw(" ".repeat(MAIN_W)));
@@ -264,11 +307,15 @@ mod tests {
             activity: None,
             age_ms: u64::MAX,
             selected: false,
+            ghost: false,
         }
     }
 
     fn plain(ns: &[GraphNode], tick: u64, w: u16, rows: u16) -> Vec<String> {
-        render_graph(ns, tick, w, rows).iter().map(text).collect()
+        render_graph(ns, false, tick, w, rows)
+            .iter()
+            .map(text)
+            .collect()
     }
 
     #[test]
@@ -327,10 +374,10 @@ mod tests {
     #[test]
     fn narrow_or_empty_gives_nothing() {
         let ns = [node(AgentStatus::Done, "t")];
-        assert!(render_graph(&ns, 0, 43, 6).is_empty());
-        assert!(render_graph(&[], 0, 80, 6).is_empty());
+        assert!(render_graph(&ns, false, 0, 43, 6).is_empty());
+        assert!(render_graph(&[], false, 0, 80, 6).is_empty());
         let two = [node(AgentStatus::Done, "t"), node(AgentStatus::Done, "t")];
-        assert!(render_graph(&two, 0, 80, 1).is_empty());
+        assert!(render_graph(&two, false, 0, 80, 1).is_empty());
     }
 
     fn glyph_colour(l: &Line, g: &str) -> Option<Color> {
@@ -342,7 +389,7 @@ mod tests {
 
     #[test]
     fn colours_per_status_and_role() {
-        let c = |st| render_graph(&[node(st, "t")], 0, 60, 3)[0].clone();
+        let c = |st| render_graph(&[node(st, "t")], false, 0, 60, 3)[0].clone();
         assert_eq!(glyph_colour(&c(AgentStatus::Done), "✓"), Some(Color::Green));
         assert_eq!(glyph_colour(&c(AgentStatus::Failed), "✗"), Some(Color::Red));
         assert_eq!(
@@ -365,14 +412,14 @@ mod tests {
         n.role = AgentRole::Code;
         n.label = "code".into();
         assert_eq!(
-            glyph_colour(&render_graph(&[n], 0, 60, 3)[0], "code"),
+            glyph_colour(&render_graph(&[n], false, 0, 60, 3)[0], "code"),
             Some(Color::Magenta)
         );
         let mut n = node(AgentStatus::Done, "t");
         n.role = AgentRole::General;
         n.label = "general".into();
         assert_eq!(
-            glyph_colour(&render_graph(&[n], 0, 60, 3)[0], "general"),
+            glyph_colour(&render_graph(&[n], false, 0, 60, 3)[0], "general"),
             Some(Color::Gray)
         );
     }
@@ -391,7 +438,7 @@ mod tests {
         assert_eq!(a[2], b[2]);
         // The bright dash travels: same cells, different one lit.
         let lit = |t: u64| -> Vec<bool> {
-            render_graph(&ns[..1], t, 80, 3)[0]
+            render_graph(&ns[..1], false, t, 80, 3)[0]
                 .spans
                 .iter()
                 .filter(|s| s.content == "─" && s.style.add_modifier.contains(Modifier::BOLD))
@@ -424,7 +471,7 @@ mod tests {
         );
         n.activity = Some("読み込み中 ✨✨✨✨✨✨✨✨✨✨✨✨".into());
         for w in [44u16, 45, 57, 80, 120] {
-            for l in render_graph(&[n_clone(&n)], 3, w, 4) {
+            for l in render_graph(&[n_clone(&n)], false, 3, w, 4) {
                 let t = text(&l);
                 assert!(cw(&t) <= w as usize, "{w}: {t}");
                 assert!(!t.chars().any(|c| c.is_control()), "{t:?}");

@@ -60,6 +60,7 @@ beforeEach(() => {
   cancel.mockClear();
   useOrchestratorStore.getState().reset();
   useOrchestratorStore.getState().setMode('auto');
+  useOrchestratorStore.getState().setOrchestratorConfig(null);
 });
 
 describe('theme', () => {
@@ -114,7 +115,8 @@ describe('OrchestratorPanel', () => {
     expect(screen.queryByPlaceholderText('worker model')).toBeNull();
     fireEvent.click(screen.getByText('on'));
     expect(useOrchestratorStore.getState().mode).toBe('on');
-    expect(screen.getByTestId('orch-empty')).toBeTruthy();
+    expect(screen.getByTestId('orch-ghost-explore')).toBeTruthy();
+    expect(screen.queryByTestId('orch-empty')).toBeNull();
     const input = screen.getByPlaceholderText('worker model');
     fireEvent.change(input, { target: { value: 'gpt-x' } });
     fireEvent.keyDown(input, { key: 'Enter' });

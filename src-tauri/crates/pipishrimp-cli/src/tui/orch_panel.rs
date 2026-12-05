@@ -259,12 +259,18 @@ impl ChatState {
 
     /// Open the panel (the caller has checked that no turn is running) and ask for the live list.
     pub fn orch_open(&mut self) {
+        self.orch_open_at(0);
+    }
+
+    /// Like `orch_open`, on tab `tab` (0 = main; clamped).
+    pub fn orch_open_at(&mut self, tab: usize) {
         let mut p = OrchPanel::new(orchestrator::saved());
         if self.model_source.is_none() {
             p.status = Some("no key to list models with: built-in suggestions".into());
         } else if self.models_fetch == super::menu::Fetch::Idle {
             self.models_fetch = super::menu::Fetch::Wanted;
         }
+        p.tab = tab.min(p.count() - 1);
         let data = self.arg_data();
         p.select_current(&data, self.model.as_deref());
         self.orch_panel = Some(p);
@@ -1014,5 +1020,115 @@ mod tests {
         with_profiles(&[("tester", "review")]);
         let s = chat(1);
         assert!(s.orch_status_text().contains("profile tester: review"));
+    }
+
+    fn graph_chat() -> (ChatState, tempfile::TempDir) {
+        let dir = temp_cfg();
+        let mut st = config::load()
+            .unwrap()
+            .unwrap()
+            .orchestrator
+            .unwrap_or_default();
+        st.enabled = true;
+        orchestrator::apply_profile(
+            &mut st,
+            &orchestrator::ProfileCmd::Add {
+                name: "tester".into(),
+                role: "review".into(),
+                model: None,
+            },
+        )
+        .unwrap();
+        assert!(config::save_orchestrator(st.clone()));
+        let mut s = ChatState {
+            model: Some("sess".into()),
+            ..Default::default()
+        };
+        s.agents.cfg = st.to_protocol();
+        (s, dir)
+    }
+
+    fn ctrl_g() -> KeyEvent {
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn enter_on_a_ghost_opens_the_panel_on_its_tab() {
+        let (mut s, _d) = graph_chat();
+        assert!(s.agents.workers.is_empty());
+        s.on_key(ctrl_g());
+        assert!(s.agents.focused, "focus works with no workers");
+        // the selection starts on explore; one Down: the code slot (tab 3)
+        s.on_key(key(KeyCode::Down));
+        s.on_key(key(KeyCode::Enter));
+        assert_eq!(panel(&s).tab, 3);
+        assert!(!s.agents.focused);
+        // the profile slot is last: tab 6
+        s.orch_panel = None;
+        s.on_key(ctrl_g());
+        for _ in 0..4 {
+            s.on_key(key(KeyCode::Down));
+        }
+        s.on_key(key(KeyCode::Enter));
+        assert_eq!(panel(&s).tab, 6);
+        assert_eq!(panel(&s).name(6), "tester");
+        // main is above the first node: tab 0
+        s.orch_panel = None;
+        s.on_key(ctrl_g());
+        for _ in 0..8 {
+            s.on_key(key(KeyCode::Up));
+        }
+        s.on_key(key(KeyCode::Enter));
+        assert_eq!(panel(&s).tab, 0);
+    }
+
+    #[test]
+    fn x_does_nothing_on_a_ghost_and_enter_on_a_worker_still_opens_its_transcript() {
+        let (mut s, _d) = graph_chat();
+        s.agents
+            .started("a1", "w1", AgentRole::Explore, "m", "look around");
+        s.on_key(ctrl_g());
+        assert_eq!(
+            s.on_key(key(KeyCode::Char('x'))),
+            Action::CancelAgent("a1".into())
+        );
+        s.on_key(key(KeyCode::Down));
+        assert_eq!(s.on_key(key(KeyCode::Char('x'))), Action::None);
+        s.on_key(key(KeyCode::Up));
+        s.on_key(key(KeyCode::Enter));
+        assert_eq!(s.agents.view.as_deref(), Some("a1"));
+        assert!(s.orch_panel.is_none());
+    }
+
+    #[test]
+    fn slot_labels_follow_the_saved_choice() {
+        let (mut s, _d) = graph_chat();
+        let before: Vec<String> = super::super::panel::panel_lines(&s, 80, 8)
+            .iter()
+            .map(|l| l.spans.iter().map(|x| x.content.as_ref()).collect())
+            .collect();
+        assert!(before
+            .iter()
+            .any(|r| r.contains("○ review") && r.contains("inherit")));
+        s.agents.focused = true;
+        s.agents.select_index(2);
+        s.on_key(key(KeyCode::Enter));
+        s.arg_data.models = vec!["claude-haiku-5-5".into()];
+        s.on_key(key(KeyCode::Down));
+        let a = s.on_key(key(KeyCode::Enter));
+        let Action::OrchSync(st) = a else {
+            panic!("{a:?}")
+        };
+        s.agents.cfg = st.to_protocol(); // what the app does with OrchSync
+        let after: Vec<String> = super::super::panel::panel_lines(&s, 80, 8)
+            .iter()
+            .map(|l| l.spans.iter().map(|x| x.content.as_ref()).collect())
+            .collect();
+        assert!(
+            after
+                .iter()
+                .any(|r| r.contains("○ review") && r.contains("haiku-5-5")),
+            "{after:#?}"
+        );
     }
 }

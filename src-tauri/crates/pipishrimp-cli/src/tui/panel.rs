@@ -19,6 +19,7 @@ use super::agents::{first_line, fmt_elapsed, fmt_usage, fmt_usd, role_name, shor
 use super::graph::{render_graph, GraphNode};
 use super::markdown;
 use super::render::{scrollback_lines, spinner};
+use super::slots::{Item, Slot};
 use super::state::ChatState;
 use super::tools::truncate;
 
@@ -128,6 +129,9 @@ fn orchestrator_model(s: &ChatState) -> Option<String> {
 
 fn counts(s: &ChatState) -> String {
     let n = s.agents.workers.len();
+    if n == 0 {
+        return "idle".into();
+    }
     let r = s.agents.running_count();
     let mut out = format!("{n} agent{}", if n == 1 { "" } else { "s" });
     if r > 0 {
@@ -334,9 +338,15 @@ fn worker_row(
     clip_line(Line::from(spans), width)
 }
 
-fn hint(width: usize) -> &'static str {
+fn hint(width: usize, slot: bool) -> &'static str {
     // The long hint is 79 columns and the footer indents it by up to 5.
-    if width >= 86 {
+    if slot {
+        if width >= 70 {
+            "↑↓ select · Enter choose model · v list/graph · Space fold · Esc leave"
+        } else {
+            "↑↓ · Enter model · Esc"
+        }
+    } else if width >= 86 {
         "↑↓ select · Enter transcript · x cancel · v list/graph · Space fold · Esc leave"
     } else if width >= 44 {
         "↑↓ · Enter open · x cancel · Esc"
@@ -353,27 +363,53 @@ fn graph_lines(s: &ChatState, width: usize, max_rows: usize) -> Option<Vec<Line<
     }
     let focused = a.focused;
     let rows = max_rows.saturating_sub(1 + usize::from(focused));
+    let slots = a.slots();
+    let cursor = a.cursor();
     let nodes: Vec<GraphNode> = a
-        .workers
-        .iter()
+        .items()
+        .into_iter()
         .enumerate()
-        .map(|(i, w)| GraphNode {
-            role: w.role,
-            label: w.label().to_string(),
-            status: w.status,
-            cancelling: w.cancelling,
-            task: first_line(&w.task).to_string(),
-            elapsed: fmt_elapsed(w.elapsed_ms(), false),
-            activity: activity_text(w),
-            age_ms: if w.base_ms == 0 {
-                w.started.elapsed().as_millis() as u64
-            } else {
-                u64::MAX
+        .map(|(i, item)| match item {
+            Item::Ghost(si) => GraphNode {
+                role: slots[si].role,
+                label: slots[si].key.clone(),
+                status: AgentStatus::Done,
+                cancelling: false,
+                task: model_text(&slots[si]),
+                elapsed: String::new(),
+                activity: None,
+                age_ms: u64::MAX,
+                selected: focused && cursor == Some(i),
+                ghost: true,
             },
-            selected: focused && i == a.selected,
+            Item::Live(wi) => {
+                let w = &a.workers[wi];
+                GraphNode {
+                    role: w.role,
+                    label: w.label().to_string(),
+                    status: w.status,
+                    cancelling: w.cancelling,
+                    task: first_line(&w.task).to_string(),
+                    elapsed: fmt_elapsed(w.elapsed_ms(), false),
+                    activity: activity_text(w),
+                    age_ms: if w.base_ms == 0 {
+                        w.started.elapsed().as_millis() as u64
+                    } else {
+                        u64::MAX
+                    },
+                    selected: focused && cursor == Some(i),
+                    ghost: false,
+                }
+            }
         })
         .collect();
-    let g = render_graph(&nodes, s.tick, width as u16, rows as u16);
+    let g = render_graph(
+        &nodes,
+        focused && a.on_main(),
+        s.tick,
+        width as u16,
+        rows as u16,
+    );
     if g.is_empty() {
         return None;
     }
@@ -382,13 +418,20 @@ fn graph_lines(s: &ChatState, width: usize, max_rows: usize) -> Option<Vec<Line<
     if focused {
         lines.push(clip_line(
             Line::from(Span::styled(
-                format!("   {}", hint(width)),
+                format!("   {}", hint(width, a.selected_worker().is_none())),
                 Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM),
             )),
             width,
         ));
     }
     Some(lines)
+}
+
+/// A slot's model as shown on its standby node.
+fn model_text(slot: &Slot) -> String {
+    slot.model
+        .as_deref()
+        .map_or("inherit".to_string(), short_model)
 }
 
 fn activity_text(w: &Worker) -> Option<String> {
@@ -408,7 +451,17 @@ pub fn panel_lines(s: &ChatState, width: usize, max_rows: usize) -> Vec<Line<'st
     if let Some(lines) = graph_lines(s, width, max_rows) {
         return lines;
     }
-    let n = a.workers.len();
+    if a.workers.is_empty() {
+        return idle_list(s, width, max_rows);
+    }
+    // Standby slots are rows too, so `selected` (an index into the items) always lands on a row.
+    let items = a.items();
+    let n = items.len();
+    let sel = if a.focused { a.cursor() } else { None };
+    let sel_worker = match a.selected_item() {
+        Some(Item::Live(i)) => Some(i),
+        _ => None,
+    };
     let avail = max_rows - 1; // header
     let focused = a.focused;
     let (slots, footer) = if !focused && n <= avail {
@@ -423,32 +476,45 @@ pub fn panel_lines(s: &ChatState, width: usize, max_rows: usize) -> Vec<Line<'st
     }
     let more = n - slots;
     let start = if focused {
-        (a.selected + 1).saturating_sub(slots).min(n - slots)
+        (sel.unwrap_or(0) + 1).saturating_sub(slots).min(n - slots)
     } else {
-        a.workers
+        items
             .iter()
-            .position(|w| w.running())
+            .position(|it| matches!(it, Item::Live(i) if a.workers[*i].running()))
             .unwrap_or(n - slots)
             .min(n - slots)
     };
-    let shown: Vec<&Worker> = a.workers[start..start + slots].iter().collect();
+    let shown_items = &items[start..start + slots];
+    let shown: Vec<&Worker> = shown_items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Live(i) => Some(&a.workers[*i]),
+            Item::Ghost(_) => None,
+        })
+        .collect();
     let (cols, act_w) = plan_columns(&shown, width);
+    let all_slots = a.slots();
+    let lw = cols.label;
     let mut lines = vec![header(s, width)];
-    for (i, w) in shown.iter().enumerate() {
-        let last = more == 0 && i + 1 == shown.len();
+    for (i, item) in shown_items.iter().enumerate() {
+        let last = more == 0 && i + 1 == shown_items.len();
         let branch = if last { "└─" } else { "├─" };
         let idx = start + i;
-        lines.push(worker_row(
-            w,
-            branch,
-            focused && idx == a.selected,
-            &cols,
-            act_w,
-            cols.model,
-            s.tick,
-            idx as u64 * 3,
-            width,
-        ));
+        let is_sel = sel == Some(idx);
+        lines.push(match item {
+            Item::Live(wi) => worker_row(
+                &a.workers[*wi],
+                branch,
+                is_sel,
+                &cols,
+                act_w,
+                cols.model,
+                s.tick,
+                idx as u64 * 3,
+                width,
+            ),
+            Item::Ghost(si) => ghost_row(&all_slots[*si], branch, is_sel, lw, width),
+        });
     }
     if footer {
         let mut spans = Vec::new();
@@ -462,11 +528,88 @@ pub fn panel_lines(s: &ChatState, width: usize, max_rows: usize) -> Vec<Line<'st
         }
         if focused {
             spans.push(Span::styled(
-                hint(width),
+                hint(width, sel_worker.is_none()),
                 Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM),
             ));
         }
         lines.push(clip_line(Line::from(spans), width));
+    }
+    lines
+}
+
+/// A standby slot as a list row: dim, `○`, name and assigned model.
+fn ghost_row(slot: &Slot, branch: &str, sel: bool, lw: usize, width: usize) -> Line<'static> {
+    let st = Style::default()
+        .fg(role_color(slot.role))
+        .add_modifier(Modifier::DIM);
+    let bold = if sel {
+        Modifier::BOLD
+    } else {
+        Modifier::empty()
+    };
+    clip_line(
+        Line::from(vec![
+            Span::styled(
+                if sel { "▸" } else { " " },
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("{branch} "), dim()),
+            Span::styled("○ ", st),
+            Span::styled(
+                pad_right(&truncate(&slot.key, lw), lw),
+                st.add_modifier(bold),
+            ),
+            Span::styled(format!(" {}", model_text(slot)), dim().add_modifier(bold)),
+        ]),
+        width,
+    )
+}
+
+/// List view with no worker yet: the standby slots, dim, with their models.
+fn idle_list(s: &ChatState, width: usize, max_rows: usize) -> Vec<Line<'static>> {
+    let a = &s.agents;
+    let slots = a.slots();
+    let n = slots.len();
+    let avail = max_rows - 1; // header
+    let footer = a.focused || n > avail;
+    let shown = n.min(if footer { avail - 1 } else { avail });
+    let cursor = if a.focused { a.cursor() } else { None };
+    let start = if let Some(c) = cursor {
+        (c + 1).saturating_sub(shown).min(n - shown)
+    } else {
+        0
+    };
+    let lw = slots
+        .iter()
+        .map(|x| cw(&x.key))
+        .max()
+        .unwrap_or(0)
+        .clamp(ROLE_W, LABEL_MAX);
+    let mut lines = vec![header(s, width)];
+    for (i, slot) in slots[start..start + shown].iter().enumerate() {
+        let idx = start + i;
+        let sel = cursor == Some(idx);
+        let branch = if idx + 1 == n { "└─" } else { "├─" };
+        lines.push(ghost_row(slot, branch, sel, lw, width));
+    }
+    if footer {
+        let more = n - shown;
+        let mut text = String::from("     ");
+        if more > 0 {
+            text = format!(" └─ +{more} more");
+        }
+        if a.focused {
+            text.push_str(&format!(" · {}", hint(width, true)));
+        }
+        lines.push(clip_line(
+            Line::from(Span::styled(
+                text,
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM),
+            )),
+            width,
+        ));
     }
     lines
 }
@@ -834,7 +977,7 @@ mod tests {
         assert!(rows[1..7].iter().all(|r| text(r).contains("├─")));
         // focus on the last worker scrolls the window to it and shows the hint
         s.agents.focused = true;
-        s.agents.selected = 11;
+        s.agents.select_index(11);
         let rows: Vec<String> = panel_lines(&s, 90, 8).iter().map(text).collect();
         assert!(
             rows[6].contains("▸") && rows[6].contains("explore"),
@@ -896,7 +1039,7 @@ mod tests {
     fn graph_shows_selection_hint_and_collapses() {
         let mut s = graph_state(10);
         s.agents.focused = true;
-        s.agents.selected = 9;
+        s.agents.select_index(9);
         let rows: Vec<String> = panel_lines(&s, 90, 8).iter().map(text).collect();
         assert_eq!(rows.len(), 8, "{rows:#?}");
         assert!(rows.iter().any(|r| r.contains('▸')), "{rows:#?}");
@@ -904,5 +1047,245 @@ mod tests {
         assert!(rows[7].contains("v list/graph"));
         s.agents.collapsed = true;
         assert_eq!(panel_lines(&s, 90, 8).len(), 1);
+    }
+
+    // ---- standby (ghost) nodes ----
+
+    fn idle(profiles: &[(&str, AgentRole, Option<&str>)]) -> ChatState {
+        let mut s = ChatState::default();
+        s.agents.cfg.enabled = true;
+        s.agents
+            .cfg
+            .worker_models
+            .insert("code".into(), "claude-sonnet-5-5".into());
+        for (n, role, model) in profiles {
+            s.agents.cfg.worker_profiles.insert(
+                n.to_string(),
+                pipishrimp_protocol::WorkerProfile {
+                    role: *role,
+                    model: model.map(str::to_string),
+                    prompt: None,
+                },
+            );
+        }
+        s
+    }
+
+    fn rows(s: &ChatState, w: usize, r: usize) -> Vec<String> {
+        panel_lines(s, w, r)
+            .iter()
+            .map(|l| text(l).trim_end().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn idle_graph_shows_main_and_the_four_roles() {
+        let s = idle(&[]);
+        let out = rows(&s, 80, 8);
+        let expect = [
+            " ⟡ orchestrator · idle",
+            "        ╭┄┄┄▷  ○ explore inherit",
+            " ◉ main─┼┄┄┄▷  ○ code    sonnet-5-5",
+            "        ├┄┄┄▷  ○ review  inherit",
+            "        ╰┄┄┄▷  ○ general inherit",
+        ];
+        assert_eq!(out, expect, "{out:#?}");
+    }
+
+    #[test]
+    fn idle_graph_with_profiles_and_widths() {
+        let s = idle(&[
+            ("tester", AgentRole::Review, Some("claude-haiku-5-5")),
+            ("runner", AgentRole::General, None),
+        ]);
+        let out = rows(&s, 80, 8);
+        assert_eq!(out.len(), 7, "{out:#?}");
+        assert!(
+            out[5].contains("○ runner") && out[5].contains("inherit"),
+            "{out:#?}"
+        );
+        assert!(
+            out[6].contains("○ tester") && out[6].contains("haiku-5-5"),
+            "{out:#?}"
+        );
+        for w in [44usize, 80, 120] {
+            let o = rows(&s, w, 8);
+            assert!(o.iter().any(|r| r.contains("◉ main")), "{w}");
+            assert!(o.iter().all(|r| cw(r) <= w), "{w}: {o:#?}");
+            assert!(o.iter().any(|r| r.contains("○ tester")), "{w}");
+        }
+        // too many slots for the rows: the rest collapses
+        let few = rows(&s, 80, 5);
+        assert_eq!(few.len(), 5);
+        assert!(few[4].contains("+3 more"), "{few:#?}");
+    }
+
+    #[test]
+    fn a_live_worker_lights_up_its_ghost() {
+        let mut s = idle(&[("tester", AgentRole::Review, None)]);
+        s.agents
+            .started("a1", "w1", AgentRole::Code, "m", "add the flag");
+        s.agents.workers[0].base_ms = 5_000;
+        s.agents.started_as(
+            "a2",
+            "w2",
+            AgentRole::Review,
+            Some("tester"),
+            "m",
+            "run tests",
+        );
+        s.agents.workers[1].base_ms = 5_000;
+        let out = rows(&s, 80, 8);
+        assert!(out[0].contains("2 agents"), "{out:#?}");
+        let find = |k: &str| out.iter().find(|r| r.contains(k)).unwrap().clone();
+        assert!(find("code").contains("⠋") && find("code").contains("add the flag"));
+        assert!(find("tester").contains("⠋") && find("tester").contains("run tests"));
+        assert!(find("explore").contains("○") && find("review").contains("○"));
+        assert!(
+            !out.iter().any(|r| r.contains("sonnet-5-5")),
+            "the live node replaced the ghost"
+        );
+        // an extra explorer is appended after the slots, a second code worker too
+        s.agents.started("a3", "w3", AgentRole::Code, "m", "second");
+        s.agents.workers[2].base_ms = 5_000;
+        let out = rows(&s, 80, 8);
+        assert!(out.last().unwrap().contains("second"), "{out:#?}");
+    }
+
+    #[test]
+    fn list_view_draws_ghosts_so_the_selection_lands_on_a_row() {
+        let mut s = idle(&[]);
+        s.agents
+            .started("a1", "w1", AgentRole::Code, "m", "add the flag");
+        s.agents.list_view = true;
+        s.agents.focused = true;
+        s.agents.select_index(0); // the explore standby slot
+        let out = rows(&s, 80, 10);
+        assert!(
+            out.iter()
+                .any(|r| r.contains('▸') && r.contains("○ explore")),
+            "{out:#?}"
+        );
+        assert!(out.iter().any(|r| r.contains("code")), "{out:#?}");
+    }
+
+    #[test]
+    fn many_workers_collapse_with_ghosts_in_front() {
+        let mut s = idle(&[]);
+        for i in 0..9 {
+            s.agents
+                .started(&format!("a{i}"), "", AgentRole::Explore, "m", "t");
+            s.agents.workers[i].base_ms = 5_000;
+        }
+        let out = rows(&s, 80, 8);
+        assert_eq!(out.len(), 8);
+        assert!(out[7].contains("+6 more"), "{out:#?}");
+    }
+
+    #[test]
+    fn ghost_style_is_dim_dashed_and_live_is_not() {
+        let mut s = idle(&[]);
+        s.agents.started("a1", "w1", AgentRole::Code, "m", "t");
+        s.agents.workers[0].base_ms = 5_000;
+        let lines = panel_lines(&s, 80, 8);
+        let row = |k: &str| lines.iter().find(|l| text(l).contains(k)).unwrap().clone();
+        let span = |l: &Line<'static>, k: &str| {
+            l.spans
+                .iter()
+                .find(|x| x.content.contains(k))
+                .unwrap()
+                .style
+        };
+        let ghost = row("explore");
+        let st = span(&ghost, "explore");
+        assert_eq!(st.fg, Some(Color::Cyan));
+        assert!(st.add_modifier.contains(Modifier::DIM));
+        assert!(span(&ghost, "┄").add_modifier.contains(Modifier::DIM));
+        let live = row("code");
+        let st = span(&live, "code");
+        assert_eq!(st.fg, Some(Color::Magenta));
+        assert!(!st.add_modifier.contains(Modifier::DIM));
+        assert!(text(&live).contains('▶') && !text(&live).contains('○'));
+        // general is gray, review is yellow, also dim
+        assert_eq!(span(&row("general"), "general").fg, Some(Color::Gray));
+        assert_eq!(span(&row("review"), "review").fg, Some(Color::Yellow));
+    }
+
+    #[test]
+    fn idle_graph_does_not_animate() {
+        let mut s = idle(&[]);
+        let a = rows(&s, 80, 8);
+        s.tick = 5;
+        assert_eq!(a, rows(&s, 80, 8));
+    }
+
+    #[test]
+    fn visible_with_zero_workers_only_when_enabled() {
+        let mut s = idle(&[]);
+        assert!(!panel_lines(&s, 80, 8).is_empty());
+        s.agents.hidden = true;
+        assert!(panel_lines(&s, 80, 8).is_empty());
+        s.agents.hidden = false;
+        s.agents.cfg.enabled = false;
+        assert!(panel_lines(&s, 80, 8).is_empty());
+    }
+
+    #[test]
+    fn idle_list_view_shows_the_slots_dim() {
+        let mut s = idle(&[("tester", AgentRole::Review, None)]);
+        s.agents.list_view = true;
+        let out = rows(&s, 80, 8);
+        assert_eq!(out.len(), 6, "{out:#?}");
+        assert!(
+            out[1].contains("├─ ○ explore") && out[5].contains("└─ ○ tester"),
+            "{out:#?}"
+        );
+        s.agents.focused = true;
+        s.agents.select_index(1);
+        let out = rows(&s, 80, 8);
+        assert!(out[2].contains('▸') && out[2].contains("code"), "{out:#?}");
+        assert!(
+            out.last().unwrap().contains("Enter choose model"),
+            "{out:#?}"
+        );
+    }
+
+    #[test]
+    fn focus_marker_on_main_and_on_a_ghost() {
+        let mut s = idle(&[]);
+        s.agents.focused = true;
+        s.agents.sel = crate::tui::agents::Sel::Main;
+        let out = rows(&s, 80, 8);
+        assert!(out.iter().any(|r| r.contains("▸◉ main")), "{out:#?}");
+        s.agents.select_index(2);
+        let out = rows(&s, 80, 8);
+        assert!(out.iter().any(|r| r.contains("▸○ review")), "{out:#?}");
+        assert!(!out.iter().any(|r| r.contains("▸◉")));
+    }
+
+    #[test]
+    fn no_panic_at_tiny_sizes() {
+        let mut s = idle(&[("tester", AgentRole::Review, Some("m"))]);
+        s.agents.started("a1", "w1", AgentRole::Code, "m", "t");
+        for list in [false, true] {
+            s.agents.list_view = list;
+            for focused in [false, true] {
+                s.agents.focused = focused;
+                for w in 0..60 {
+                    for r in 0..10 {
+                        for l in panel_lines(&s, w, r) {
+                            assert!(cw(&text(&l)) <= w);
+                        }
+                        assert!(panel_lines(&s, w, r).len() <= r);
+                    }
+                }
+            }
+        }
+        let z = idle(&[]);
+        for w in 0..60 {
+            for r in 0..10 {
+                let _ = panel_lines(&z, w, r);
+            }
+        }
     }
 }

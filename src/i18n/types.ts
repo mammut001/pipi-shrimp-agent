@@ -1343,6 +1343,10 @@ export type TranslationKeys = {
   'orch.collapse': string;
   'orch.expand': string;
   'orch.empty': string;
+  'orch.ghostLabel': string;
+  'orch.inherit': string;
+  'orch.slotModel': string;
+  'orch.slotHint': string;
   'orch.nodeLabel': string;
   'orch.role.explore': string;
   'orch.role.code': string;

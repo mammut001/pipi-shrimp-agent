@@ -1,6 +1,6 @@
 /**
  * Dev-only harness: renders the orchestrator panel + worker drawer in a plain browser (no Tauri),
- * driven by a scripted player. Open /?orchestratorDemo=1 (&t=<ms> &select=w-1 &frozen=1).
+ * driven by a scripted player. Open /?orchestratorDemo=1 (&t=<ms> &select=w-1 &frozen=1 &idle=1).
  * Never imported by production code (src/main.tsx gates it on import.meta.env.DEV).
  */
 import React, { useEffect } from 'react';
@@ -16,7 +16,9 @@ const CHAT = 'demo-chat';
 const CORE = 'core-demo';
 const BASE_NOW = Date.UTC(2026, 0, 1, 12, 0, 0);
 const TICK = 700;
-const END = 17000;
+const IDLE = 1000; // the default timeline starts as an idle graph (ghost nodes only)
+const END = 17000 + IDLE;
+const PERSISTED = { enabled: true, workerProfiles: { tester: { role: 'review', model: 'claude-haiku-x' } } } as const;
 
 interface Spec { id: string; role: AgentRole; profile?: string; model: string; task: string; start: number; end: number | null; status?: 'done' | 'failed' | 'timed_out' }
 const WORKERS: Spec[] = [
@@ -31,7 +33,7 @@ interface Item { t: number; sessionId: string; body: CoreEventBody }
 
 function buildTimeline(): CoreEvent[] {
   const items: Item[] = [];
-  const add = (t: number, sessionId: string, body: CoreEventBody) => items.push({ t, sessionId, body });
+  const add = (t: number, sessionId: string, body: CoreEventBody) => items.push({ t: t + IDLE, sessionId, body });
   for (const w of WORKERS) {
     add(w.start, CORE, { type: 'agent_started', agentId: w.id, parentSessionId: CORE, agentSessionId: sid(w.id), role: w.role, ...(w.profile ? { profile: w.profile } : {}), model: w.model, task: w.task });
     const last = w.end ?? END;
@@ -100,6 +102,7 @@ class Player {
     s.reset();
     s.linkChat(CHAT, CORE);
     s.setMode('on');
+    s.setOrchestratorConfig({ ...PERSISTED, workerProfiles: { tester: { ...PERSISTED.workerProfiles.tester } } });
   }
 
   seek(ms: number) {
@@ -174,10 +177,19 @@ export function mountOrchestratorDemo(root: HTMLElement) {
   const player = new Player();
   player.reset();
   const t = Number(q.get('t'));
+  const idle = q.get('idle') === '1'; // mode on, a persisted profile, no workers: the standby graph only
+  if (idle) {
+    mountDemo(root, player);
+    return;
+  }
   if (q.get('t') !== null && Number.isFinite(t)) player.seek(t);
   const sel = q.get('select');
   if (sel) player.select(sel);
   if (q.get('frozen') !== '1') player.play();
+  mountDemo(root, player);
+}
+
+function mountDemo(root: HTMLElement, player: Player) {
   ReactDOM.createRoot(root).render(
     <React.StrictMode>
       <AppErrorBoundary>

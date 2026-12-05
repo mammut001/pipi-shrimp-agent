@@ -1,19 +1,15 @@
-import { useMemo } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import { t } from '@/i18n';
-import { orderedWorkers, useOrchestratorStore, type OrchSession, type OrchWorker } from '@/store/orchestratorStore';
+import { buildSlots, mergeSlots, orderedWorkers, showsGhosts, useOrchestratorStore, type OrchSession, type OrchWorker } from '@/store/orchestratorStore';
+import { GhostNode } from './GhostNode';
+import { centerScrollTop, computeLayout, GHOST_X, GRAPH_CAP, GRAPH_W as W, MAIN_X, WORKER_X } from './graphLayout';
 import { formatElapsed, roleTheme, statusTheme, truncate } from './orchestratorTheme';
 import { useElapsed } from './useElapsed';
 
-const W = 600;
-const ROW = 88;
-const TOP = 36;
-const MAIN_X = 70;
-const WORKER_X = 440;
-
-function edgePath(y: number, mainY: number): string {
+function edgePath(y: number, mainY: number, toX: number, gap: number): string {
   const x0 = MAIN_X + 24;
-  const x1 = WORKER_X - 18;
+  const x1 = toX - gap;
   const mid = (x0 + x1) / 2;
   return `M${x0},${mainY} C${mid},${mainY} ${mid},${y} ${x1},${y}`;
 }
@@ -83,16 +79,36 @@ function WorkerNode({
   );
 }
 
-export function OrchestratorGraph({ session }: { session: OrchSession }) {
-  const workers = useMemo(() => orderedWorkers(session), [session]);
+export function OrchestratorGraph({ session }: { session: OrchSession | null }) {
+  const config = useOrchestratorStore((s) => s.orchestratorConfig);
+  const mode = useOrchestratorStore((s) => s.mode);
   const selected = useOrchestratorStore((s) => s.selected);
   const select = useOrchestratorStore((s) => s.select);
-  const height = TOP * 2 + (workers.length - 1) * ROW + 40;
-  const mainY = TOP + ((workers.length - 1) * ROW) / 2;
+  const [openSlot, setOpenSlot] = useState<string | null>(null);
+  const nodes = useMemo(
+    () => mergeSlots(showsGhosts(mode, config) ? buildSlots(config) : [], orderedWorkers(session)),
+    [mode, config, session],
+  );
+  const { ys, height, mainY } = useMemo(() => computeLayout(nodes.map((n) => n.kind)), [nodes]);
+  const nodeY = (i: number) => ys[i];
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const svgRef = useRef<SVGSVGElement>(null);
+  // Re-centre on the main node only when the row set changes, never while the user scrolls.
+  const rowSig = nodes.map((n) => (n.kind === 'ghost' ? `g:${n.slot.key}` : `l:${n.worker.agentId}`)).join('|');
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    const svg = svgRef.current;
+    if (!el || !svg) return;
+    const w = svg.getBoundingClientRect().width || el.clientWidth;
+    el.scrollTop = centerScrollTop(mainY, w / W, el.clientHeight, el.scrollHeight);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rowSig]);
+  const idle = nodes.every((n) => n.kind === 'ghost');
+  const open = nodes.find((n) => n.kind === 'ghost' && n.slot.key === openSlot);
   return (
     // Capped so a busy graph never squeezes the messages (and the drawer) out of the column.
-    <div className="max-h-[260px] overflow-y-auto px-3 pb-2" data-testid="orch-graph">
-      <svg viewBox={`0 0 ${W} ${height}`} width="100%" role="group" aria-label={t('orch.eyebrow')} className="block">
+    <div ref={scrollRef} style={{ maxHeight: GRAPH_CAP }} className="overflow-y-auto px-3 pb-2" data-testid="orch-graph" data-idle={idle ? 'true' : 'false'}>
+      <svg ref={svgRef} viewBox={`0 0 ${W} ${height}`} width="100%" role="group" aria-label={t('orch.eyebrow')} className="block">
         <defs>
           <marker id="orch-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
             <path d="M0,0 L8,4 L0,8 z" fill="#a8a29e" />
@@ -101,9 +117,14 @@ export function OrchestratorGraph({ session }: { session: OrchSession }) {
             <path d="M0,0 L8,4 L0,8 z" fill={statusTheme('running').hex} />
           </marker>
         </defs>
-        {workers.map((w, i) => {
-          const y = TOP + i * ROW;
-          const d = edgePath(y, mainY);
+        {nodes.map((n, i) => {
+          const d = n.kind === 'ghost' ? edgePath(nodeY(i), mainY, GHOST_X, 14) : edgePath(nodeY(i), mainY, WORKER_X, 18);
+          if (n.kind === 'ghost') {
+            return (
+              <path key={`edge-ghost-${n.slot.key}`} d={d} fill="none" stroke="#d6d3d1" strokeWidth={1.4} strokeDasharray="4 4" data-testid={`orch-edge-ghost-${n.slot.key}`} />
+            );
+          }
+          const w = n.worker;
           const hex = statusTheme(w.status).hex;
           return (
             <g key={`edge-${w.agentId}`} data-testid={`orch-edge-${w.agentId}`} data-status={w.status}>
@@ -123,16 +144,38 @@ export function OrchestratorGraph({ session }: { session: OrchSession }) {
             {t('orch.main')}
           </text>
         </g>
-        {workers.map((w, i) => (
-          <WorkerNode
-            key={w.agentId}
-            w={w}
-            y={TOP + i * ROW}
-            selected={selected?.agentId === w.agentId && selected.coreSessionId === session.coreSessionId}
-            onSelect={() => select({ coreSessionId: session.coreSessionId, agentId: w.agentId })}
-          />
-        ))}
+        {nodes.map((n, i) =>
+          n.kind === 'ghost' ? (
+            <GhostNode
+              key={`ghost-${n.slot.key}`}
+              slot={n.slot}
+              x={GHOST_X}
+              y={nodeY(i)}
+              open={openSlot === n.slot.key}
+              onToggle={() => setOpenSlot((cur) => (cur === n.slot.key ? null : n.slot.key))}
+            />
+          ) : (
+            <WorkerNode
+              key={n.worker.agentId}
+              w={n.worker}
+              y={nodeY(i)}
+              selected={!!session && selected?.agentId === n.worker.agentId && selected.coreSessionId === session.coreSessionId}
+              onSelect={() => session && select({ coreSessionId: session.coreSessionId, agentId: n.worker.agentId })}
+            />
+          ),
+        )}
       </svg>
+      {open && open.kind === 'ghost' && (
+        <div className="mt-1 rounded-md bg-[#f7f7f5] px-2 py-1 text-[11px] text-[#57534e]" data-testid="orch-slot-popover">
+          <p>
+            {t('orch.slotModel', {
+              name: truncate(open.slot.profile ?? t(`orch.role.${open.slot.role}` as 'orch.role.general'), 24),
+              model: open.slot.model ? truncate(open.slot.model, 40) : t('orch.inherit'),
+            })}
+          </p>
+          <p className="text-[#8a8178]">{t('orch.slotHint')}</p>
+        </div>
+      )}
     </div>
   );
 }

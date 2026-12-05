@@ -324,6 +324,8 @@ interface OrchestratorState extends OrchestratorData {
   selected: Selected | null;
   mode: OrchestratorMode;
   workerModel: string;
+  /** The core's persisted `orchestrator` config (read-only here); null until loaded. */
+  orchestratorConfig: OrchestratorConfig | null;
 
   applyEvent: (e: CoreEvent) => void;
   hydrate: (coreSessionId: string, agents: AgentSummary[]) => void;
@@ -331,6 +333,7 @@ interface OrchestratorState extends OrchestratorData {
   select: (sel: Selected | null) => void;
   setMode: (mode: OrchestratorMode) => void;
   setWorkerModel: (model: string) => void;
+  setOrchestratorConfig: (config: OrchestratorConfig | null) => void;
   reset: () => void;
 }
 
@@ -341,6 +344,7 @@ export const useOrchestratorStore = create<OrchestratorState>((set, get) => ({
   selected: null,
   mode: readMode(),
   workerModel: readStored(WORKER_MODEL_STORAGE_KEY) ?? '',
+  orchestratorConfig: null,
 
   applyEvent: (e) => {
     const { sessions, workerIndex } = get();
@@ -367,6 +371,7 @@ export const useOrchestratorStore = create<OrchestratorState>((set, get) => ({
     writeStored(WORKER_MODEL_STORAGE_KEY, workerModel);
     set({ workerModel });
   },
+  setOrchestratorConfig: (orchestratorConfig) => set({ orchestratorConfig }),
   reset: () =>
     set({ sessions: {}, workerIndex: {}, chatToCore: {}, selected: null }),
 }));
@@ -385,4 +390,81 @@ export function selectChatOrchestrator(
 export function orderedWorkers(session: OrchSession | null): OrchWorker[] {
   if (!session) return [];
   return session.order.map((id) => session.workers[id]).filter(Boolean);
+}
+
+/** Best effort, never throws: reads the core's persisted orchestrator config (no secrets in it). */
+export async function loadOrchestratorConfig(client: {
+  getConfig(key: string): Promise<{ value: unknown }>;
+}): Promise<void> {
+  try {
+    const v = (await client.getConfig('orchestrator')).value;
+    if (v && typeof v === 'object') {
+      useOrchestratorStore.getState().setOrchestratorConfig(v as OrchestratorConfig);
+    }
+  } catch {
+    // no persisted config readable: the graph just shows the four roles
+  }
+}
+
+export const ROLES: AgentRole[] = ['explore', 'code', 'review', 'general'];
+
+/** One configured worker slot: a fixed role or a named profile. `model` null = inherit. */
+export interface Slot {
+  key: string;
+  role: AgentRole;
+  profile?: string;
+  model: string | null;
+}
+
+/** The four roles in fixed order, then profiles alphabetically; model resolved like the core does. */
+export function buildSlots(config: Partial<OrchestratorConfig> | null | undefined): Slot[] {
+  const fallback = config?.defaultWorkerModel || null;
+  const slots: Slot[] = ROLES.map((role) => ({
+    key: role,
+    role,
+    model: config?.workerModels?.[role] || fallback,
+  }));
+  const profiles = Object.entries(config?.workerProfiles ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  for (const [name, p] of profiles) {
+    if (!ROLES.includes(p.role) || ROLES.includes(name as AgentRole)) continue;
+    slots.push({
+      key: name,
+      role: p.role,
+      profile: name,
+      model: p.model || config?.workerModels?.[p.role] || fallback,
+    });
+  }
+  return slots;
+}
+
+export type GraphNode = { kind: 'live'; worker: OrchWorker } | { kind: 'ghost'; slot: Slot };
+
+/**
+ * Standby slots with the first worker of each slot taking its place; further workers of a slot
+ * (and workers of an unknown profile) are appended in spawn order.
+ */
+export function mergeSlots(slots: Slot[], workers: OrchWorker[]): GraphNode[] {
+  const taken = new Set<string>();
+  const nodes: GraphNode[] = slots.map((slot) => {
+    const w = workers.find((x) => !taken.has(x.agentId) && (x.profile ?? x.role) === slot.key);
+    if (!w) return { kind: 'ghost', slot };
+    taken.add(w.agentId);
+    return { kind: 'live', worker: w };
+  });
+  for (const w of workers) if (!taken.has(w.agentId)) nodes.push({ kind: 'live', worker: w });
+  return nodes;
+}
+
+/** Standby (ghost) nodes show only while orchestrator mode is on: explicitly, or 'auto' with the persisted config enabled. */
+export function showsGhosts(mode: OrchestratorMode, config: OrchestratorConfig | null): boolean {
+  return mode === 'on' || (mode === 'auto' && config?.enabled === true);
+}
+
+/** The graph shows with ghosts, or whenever workers exist. */
+export function showsOrchestratorGraph(
+  mode: OrchestratorMode,
+  workerCount: number,
+  config: OrchestratorConfig | null,
+): boolean {
+  return workerCount > 0 || showsGhosts(mode, config);
 }

@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use super::agents::Agents;
 use super::input::{History, InputBuffer};
+use super::slots::{Item, Slot};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
@@ -538,7 +539,8 @@ impl ChatState {
     fn toggle_focus(&mut self) -> Action {
         if self.agents.focused {
             self.agents.focused = false;
-        } else if self.agents.workers.is_empty() {
+            self.agents.clamp_selection();
+        } else if self.agents.workers.is_empty() && !self.agents.enabled() {
             self.notice("no worker agents yet (/orchestrate on, then ask for something parallel)");
         } else {
             self.agents.focused = true;
@@ -555,7 +557,10 @@ impl ChatState {
         match key.code {
             KeyCode::Up | KeyCode::Char('k') if !ctrl => self.agents.select_prev(),
             KeyCode::Down | KeyCode::Char('j') if !ctrl => self.agents.select_next(),
-            KeyCode::Esc | KeyCode::Tab => self.agents.focused = false,
+            KeyCode::Esc | KeyCode::Tab => {
+                self.agents.focused = false;
+                self.agents.clamp_selection();
+            }
             KeyCode::Char(' ') => self.agents.collapsed = !self.agents.collapsed,
             KeyCode::Char('v') if !ctrl => self.agents.list_view = !self.agents.list_view,
             KeyCode::Enter => {
@@ -563,6 +568,18 @@ impl ChatState {
                     self.agents.view = Some(w.id.clone());
                     self.agents.view_scroll.set(0);
                     self.agents.focused = false;
+                } else if self.agents.enabled() {
+                    // `main` or a standby slot: choose its model in the orchestrator panel.
+                    let tab = match self.agents.selected_item() {
+                        Some(Item::Ghost(i)) => Slot::tab(i),
+                        _ => 0,
+                    };
+                    if self.busy {
+                        self.notice("a turn is in progress (Ctrl-C to cancel)");
+                    } else {
+                        self.agents.focused = false;
+                        self.orch_open_at(tab);
+                    }
                 }
             }
             KeyCode::Char('x') if !ctrl => return Some(self.cancel_agent(None)),
@@ -625,8 +642,9 @@ impl ChatState {
                     } else {
                         (i + 1) % n
                     };
-                    a.view = Some(a.workers[j].id.clone());
-                    a.selected = j;
+                    let id = a.workers[j].id.clone();
+                    a.select_worker(&id);
+                    a.view = Some(id);
                     a.view_scroll.set(0);
                 }
             }
@@ -1367,12 +1385,12 @@ mod tests {
         s.on_key(key(KeyCode::Char('z')));
         assert!(s.input.is_empty());
         s.on_key(key(KeyCode::Down));
-        assert_eq!(s.agents.selected, 1);
+        assert_eq!(s.agents.cursor(), Some(1));
         s.on_key(key(KeyCode::Down));
-        assert_eq!(s.agents.selected, 1, "clamped");
+        assert_eq!(s.agents.cursor(), Some(1), "clamped");
         s.on_key(key(KeyCode::Up));
         s.on_key(key(KeyCode::Up));
-        assert_eq!(s.agents.selected, 0);
+        assert_eq!(s.agents.cursor(), Some(0));
         s.on_key(key(KeyCode::Down));
         assert_eq!(s.on_key(key(KeyCode::Enter)), Action::None);
         assert_eq!(s.agents.view.as_deref(), Some("a2"));

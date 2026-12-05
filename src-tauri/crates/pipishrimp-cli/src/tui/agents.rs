@@ -8,6 +8,7 @@ use pipishrimp_protocol::{
     AgentActivityKind, AgentRole, AgentStatus, AgentSummary, Event, OrchestratorConfig, TokenUsage,
 };
 
+use super::slots::{merge, slots, Item, Slot};
 use super::state::Block;
 use super::tools::truncate;
 
@@ -314,6 +315,29 @@ impl Worker {
     }
 }
 
+/// The selected node, by identity.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Sel {
+    /// Nothing chosen yet / nothing to choose.
+    #[default]
+    None,
+    /// The `main` node above the graph (only selectable while orchestrator mode is on).
+    Main,
+    /// A standby slot, by its key.
+    Ghost(String),
+    /// A live worker, by id.
+    Live(String),
+}
+
+/// Where the selection currently sits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Pos {
+    Nothing,
+    Main,
+    /// Index into `items()`.
+    At(usize),
+}
+
 /// Everything the UI knows about the orchestrator and its workers.
 #[derive(Default)]
 pub struct Agents {
@@ -323,7 +347,11 @@ pub struct Agents {
     pub cost: Option<CostSplit>,
     /// Ctrl-G: the panel owns the keyboard.
     pub focused: bool,
-    pub selected: usize,
+    /// Which node the cursor is on, by identity (not by position: the item order shifts when a
+    /// slot owner finishes). Read it through `cursor()` / `on_main()` / `selected_item()`.
+    pub sel: Sel,
+    /// Last known position of the selection: where to land when its identity vanishes.
+    pub sel_pos: usize,
     /// Panel folded to its one-line form.
     pub collapsed: bool,
     /// `/agents` hid the panel.
@@ -363,8 +391,65 @@ impl Agents {
         self.workers.iter_mut().find(|w| w.id == id)
     }
 
+    /// Standby slots shown in the graph: none while orchestrator mode is off.
+    pub fn slots(&self) -> Vec<Slot> {
+        if self.enabled() {
+            slots(&self.cfg)
+        } else {
+            vec![]
+        }
+    }
+
+    /// The graph's nodes in order.
+    pub fn items(&self) -> Vec<Item> {
+        merge(&self.slots(), &self.workers)
+    }
+
+    /// Where the selection sits in the current item order. A ghost follows its slot (also when a
+    /// worker has since taken it); `main` is only valid while the mode is on; a vanished
+    /// identity lands on its last position, clamped.
+    pub fn position(&self) -> Pos {
+        let items = self.items();
+        let found = match &self.sel {
+            Sel::Main if self.enabled() => return Pos::Main,
+            Sel::Live(id) => items
+                .iter()
+                .position(|it| matches!(it, Item::Live(i) if self.workers[*i].id == *id)),
+            Sel::Ghost(key) => self.slots().iter().position(|s| s.key == *key),
+            _ => None,
+        };
+        match found {
+            Some(p) => Pos::At(p),
+            None if items.is_empty() => Pos::Nothing,
+            // `main` while the mode is off: the first live worker.
+            None if self.sel == Sel::Main => Pos::At(0),
+            None => Pos::At(self.sel_pos.min(items.len() - 1)),
+        }
+    }
+
+    /// Index of the selected node in `items()` (`None` on `main` or with nothing to select).
+    pub fn cursor(&self) -> Option<usize> {
+        match self.position() {
+            Pos::At(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    pub fn on_main(&self) -> bool {
+        self.position() == Pos::Main
+    }
+
+    /// The selected node (`None` while `main` is selected).
+    pub fn selected_item(&self) -> Option<Item> {
+        self.items().get(self.cursor()?).copied()
+    }
+
+    /// The selected live worker (`None` on a standby slot or `main`).
     pub fn selected_worker(&self) -> Option<&Worker> {
-        self.workers.get(self.selected)
+        match self.selected_item()? {
+            Item::Live(i) => self.workers.get(i),
+            Item::Ghost(_) => None,
+        }
     }
 
     pub fn viewed(&self) -> Option<&Worker> {
@@ -372,19 +457,60 @@ impl Agents {
     }
 
     pub fn panel_visible(&self) -> bool {
-        !self.hidden && !self.workers.is_empty()
+        !self.hidden && (self.enabled() || !self.workers.is_empty())
     }
 
+    fn set_pos(&mut self, pos: Pos) {
+        let items = self.items();
+        match pos {
+            Pos::Main => self.sel = Sel::Main,
+            Pos::At(p) if p < items.len() => {
+                self.sel_pos = p;
+                self.sel = match items[p] {
+                    Item::Live(i) => Sel::Live(self.workers[i].id.clone()),
+                    Item::Ghost(si) => Sel::Ghost(self.slots()[si].key.clone()),
+                };
+            }
+            _ => self.sel = Sel::None,
+        }
+    }
+
+    /// Re-anchor the selection after the mode, the workers or the focus changed.
     pub fn clamp_selection(&mut self) {
-        self.selected = self.selected.min(self.workers.len().saturating_sub(1));
+        let pos = self.position();
+        self.set_pos(pos);
+    }
+
+    /// Select the item at `index` of `items()` (clamped).
+    pub fn select_index(&mut self, index: usize) {
+        let last = self.items().len().checked_sub(1);
+        self.set_pos(last.map_or(Pos::Nothing, |l| Pos::At(index.min(l))));
+    }
+
+    /// Select a live worker by id.
+    pub fn select_worker(&mut self, id: &str) {
+        if self.find(id).is_some() {
+            self.sel = Sel::Live(id.to_string());
+            self.clamp_selection();
+        }
     }
 
     pub fn select_prev(&mut self) {
-        self.selected = self.selected.saturating_sub(1);
+        match self.position() {
+            Pos::Main => {}
+            Pos::At(p) if p > 0 => self.set_pos(Pos::At(p - 1)),
+            _ if self.enabled() => self.set_pos(Pos::Main),
+            pos => self.set_pos(pos),
+        }
     }
 
     pub fn select_next(&mut self) {
-        self.selected = (self.selected + 1).min(self.workers.len().saturating_sub(1));
+        let n = self.items().len();
+        match self.position() {
+            Pos::Main if n > 0 => self.set_pos(Pos::At(0)),
+            Pos::At(p) => self.set_pos(Pos::At((p + 1).min(n - 1))),
+            pos => self.set_pos(pos),
+        }
     }
 
     fn upsert(
@@ -886,5 +1012,95 @@ mod tests {
             "t",
         );
         assert_eq!(a.find("a3").unwrap().label().chars().count(), 24);
+    }
+
+    fn orch(enabled: bool) -> Agents {
+        let mut a = Agents::default();
+        a.cfg.enabled = enabled;
+        a
+    }
+
+    fn add(a: &mut Agents, id: &str, role: AgentRole) {
+        a.workers.push(Worker::new(id, "", role, "m", "t"));
+    }
+
+    fn finish(a: &mut Agents, id: &str) {
+        a.find_mut(id).unwrap().status = AgentStatus::Done;
+    }
+
+    #[test]
+    fn selection_stays_on_the_worker_when_the_slot_owner_finishes() {
+        let mut a = orch(true);
+        add(&mut a, "a", AgentRole::Explore);
+        add(&mut a, "b", AgentRole::Explore);
+        a.select_index(0);
+        assert_eq!(a.selected_worker().unwrap().id, "a");
+        finish(&mut a, "a");
+        // b now owns the explore slot (index 0); a moved to the tail.
+        assert_eq!(a.items()[0], Item::Live(1));
+        assert_eq!(a.selected_worker().unwrap().id, "a", "still a, not b");
+        assert_eq!(a.cursor(), Some(a.items().len() - 1));
+        a.clamp_selection();
+        assert_eq!(a.sel, Sel::Live("a".into()));
+        // Up/Down move relative to the current order.
+        a.select_prev();
+        assert_eq!(a.cursor(), Some(a.items().len() - 2));
+    }
+
+    #[test]
+    fn a_selected_ghost_follows_its_slot_to_the_live_node() {
+        let mut a = orch(true);
+        a.select_index(1); // code standby
+        assert_eq!(a.sel, Sel::Ghost("code".into()));
+        assert!(a.selected_worker().is_none());
+        add(&mut a, "c", AgentRole::Code);
+        assert_eq!(a.selected_worker().unwrap().id, "c");
+        a.clamp_selection();
+        assert_eq!(a.sel, Sel::Live("c".into()));
+        assert_eq!(a.cursor(), Some(1));
+    }
+
+    #[test]
+    fn stale_main_is_not_selectable_after_the_mode_goes_off() {
+        let mut a = orch(true);
+        add(&mut a, "a", AgentRole::Code);
+        a.sel = Sel::Main;
+        assert!(a.on_main());
+        a.cfg.enabled = false;
+        assert!(!a.on_main());
+        assert_eq!(a.selected_worker().unwrap().id, "a");
+        a.clamp_selection();
+        assert_eq!(a.sel, Sel::Live("a".into()));
+        a.select_prev(); // nothing above the first worker with the mode off
+        assert_eq!(a.selected_worker().unwrap().id, "a");
+        // the same with no workers: nothing selected, nothing panics
+        let mut e = orch(true);
+        e.sel = Sel::Main;
+        e.cfg.enabled = false;
+        e.clamp_selection();
+        assert_eq!(e.sel, Sel::None);
+        assert!(e.selected_item().is_none() && !e.on_main());
+        e.select_next();
+        e.select_prev();
+        assert_eq!(e.position(), Pos::Nothing);
+    }
+
+    #[test]
+    fn a_vanished_worker_clamps_and_main_navigation_works() {
+        let mut a = orch(false);
+        add(&mut a, "a", AgentRole::Code);
+        add(&mut a, "b", AgentRole::Code);
+        a.select_index(1);
+        a.workers.remove(1);
+        assert_eq!(a.selected_worker().unwrap().id, "a");
+        a.workers.clear();
+        a.clamp_selection();
+        assert_eq!(a.position(), Pos::Nothing);
+        let mut m = orch(true);
+        m.select_index(0);
+        m.select_prev();
+        assert!(m.on_main());
+        m.select_next();
+        assert_eq!(m.cursor(), Some(0));
     }
 }

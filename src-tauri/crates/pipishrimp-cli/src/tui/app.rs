@@ -830,12 +830,12 @@ async fn handle_action(
                         chat.agents.sync(&l);
                     }
                 }
-                if chat.agents.workers.is_empty() {
-                    chat.notice(if chat.agents.enabled() {
-                        "no worker agents yet; ask for something that can run in parallel"
-                    } else {
-                        "no worker agents in this session (turn orchestrator mode on with /orchestrate on)"
-                    });
+                if chat.agents.workers.is_empty() && !chat.agents.enabled() {
+                    chat.notice(
+                        "no worker agents in this session (turn orchestrator mode on with /orchestrate on)",
+                    );
+                } else if chat.agents.workers.is_empty() && list {
+                    chat.notice("no worker agents yet; ask for something that can run in parallel");
                 } else if list {
                     let t = chat.agents.describe();
                     chat.notice(t);
@@ -1147,6 +1147,7 @@ async fn sync_orchestrator(
     settings: &config::OrchestratorSettings,
 ) {
     chat.agents.cfg = settings.to_protocol();
+    chat.agents.clamp_selection();
     if let Some(c) = client {
         match c.config_set_orchestrator(&chat.agents.cfg).await {
             Ok(()) => {}
