@@ -47,13 +47,66 @@ interface SessionBinding {
 const bindings = new Map<string, SessionBinding>();
 let appliedProvider: { generation: number; fingerprint: string; client: CoreClient } | null = null;
 
-export function resetCoreChatState(): void {
+// The core keeps its sessions in the database, so the chat -> core session map must survive an app
+// restart: without it every chat got a brand-new core session after a restart and the core forgot
+// the earlier turns. Only ids are stored (no content, no keys).
+const MAP_STORAGE_KEY = 'pipishrimp.coreSessionMap';
+const MAP_MAX_ENTRIES = 500;
+
+function readPersistedMap(): Record<string, string> {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(MAP_STORAGE_KEY);
+    const v = raw ? (JSON.parse(raw) as unknown) : {};
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+    return Object.fromEntries(
+      Object.entries(v as Record<string, unknown>).filter(([, id]) => typeof id === 'string' && id),
+    ) as Record<string, string>;
+  } catch {
+    return {};
+  }
+}
+
+function persistBinding(tsSessionId: string, coreSessionId: string): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const map = readPersistedMap();
+    delete map[tsSessionId]; // re-insert last: the oldest entries are dropped first
+    map[tsSessionId] = coreSessionId;
+    const keys = Object.keys(map);
+    for (const k of keys.slice(0, Math.max(0, keys.length - MAP_MAX_ENTRIES))) delete map[k];
+    localStorage.setItem(MAP_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // storage unavailable or full: the chat still works, it just starts a new core session next time
+  }
+}
+
+/** The binding of a chat: in memory, else restored from the persisted map (resumed on first use). */
+function getBinding(tsSessionId: string): SessionBinding | undefined {
+  const live = bindings.get(tsSessionId);
+  if (live) return live;
+  const persisted = readPersistedMap()[tsSessionId];
+  if (!persisted) return undefined;
+  // generation -1 never matches the client's, so ensureSession resumes the core session first
+  const restored: SessionBinding = { coreSessionId: persisted, generation: -1, activeTurnId: null };
+  bindings.set(tsSessionId, restored);
+  return restored;
+}
+
+/** `keepPersisted` simulates an app restart: the in-memory state goes, the stored map stays. */
+export function resetCoreChatState(keepPersisted = false): void {
   bindings.clear();
   appliedProvider = null;
+  if (keepPersisted) return;
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.removeItem(MAP_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
 }
 
 export function getCoreSessionId(tsSessionId: string): string | undefined {
-  return bindings.get(tsSessionId)?.coreSessionId;
+  return getBinding(tsSessionId)?.coreSessionId;
 }
 
 /** Cancel the in-flight core turn for a TS session (used by stop-generation). */
@@ -86,7 +139,7 @@ export async function ensureProvider(deps: CoreChatDeps): Promise<void> {
 
 async function ensureSession(deps: CoreChatDeps, input: CoreChatTurnInput): Promise<SessionBinding> {
   const gen = deps.client.generation;
-  const existing = bindings.get(input.sessionId);
+  const existing = getBinding(input.sessionId);
   const link = useOrchestratorStore.getState().linkChat;
   if (existing && existing.generation === gen) {
     link(input.sessionId, existing.coreSessionId);
@@ -112,6 +165,7 @@ async function ensureSession(deps: CoreChatDeps, input: CoreChatTurnInput): Prom
     activeTurnId: null,
   };
   bindings.set(input.sessionId, binding);
+  persistBinding(input.sessionId, binding.coreSessionId);
   link(input.sessionId, binding.coreSessionId);
   return binding;
 }

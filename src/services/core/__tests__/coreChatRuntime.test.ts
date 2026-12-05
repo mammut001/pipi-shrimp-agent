@@ -71,6 +71,47 @@ describe('runCoreChatTurn', () => {
     expect(t.callsOf('session.create')).toHaveLength(1);
   });
 
+  it('after an app restart a chat resumes its core session instead of creating a new one', async () => {
+    const { t, deps } = setup();
+    scriptTurn(t, [{ type: 'turn_complete' }]);
+    await collect(runCoreChatTurn(deps, { sessionId: 'ts-9', text: 'before' }));
+    expect(t.callsOf('session.create')).toHaveLength(1);
+    expect(JSON.parse(localStorage.getItem('pipishrimp.coreSessionMap') ?? '{}')).toEqual({ 'ts-9': 'core-s1' });
+
+    resetCoreChatState(true); // restart: memory gone, the stored map stays
+    t.handlers['session.resume'] = (p: unknown) => ({
+      sessionId: (p as { sessionId: string }).sessionId,
+      session: { sessionId: 'core-s1' },
+      messageCount: 4,
+      lastSeq: 0,
+    });
+    scriptTurn(t, [{ type: 'turn_complete' }]);
+    await collect(runCoreChatTurn(deps, { sessionId: 'ts-9', text: 'after' }));
+    expect(t.callsOf('session.resume').map((c) => c.params)).toEqual([{ sessionId: 'core-s1' }]);
+    expect(t.callsOf('session.create')).toHaveLength(1);
+    expect(t.callsOf('turn.send').at(-1)?.params).toMatchObject({ sessionId: 'core-s1', text: 'after' });
+  });
+
+  it('a core session that no longer exists is replaced and the stored map follows', async () => {
+    const { t, deps } = setup();
+    localStorage.setItem('pipishrimp.coreSessionMap', JSON.stringify({ 'ts-7': 'gone' }));
+    t.handlers['session.resume'] = () => {
+      throw new CoreRpcError(-32001, 'no such session');
+    };
+    scriptTurn(t, [{ type: 'turn_complete' }]);
+    await collect(runCoreChatTurn(deps, { sessionId: 'ts-7', text: 'hi' }));
+    expect(t.callsOf('session.create')).toHaveLength(1);
+    expect(JSON.parse(localStorage.getItem('pipishrimp.coreSessionMap') ?? '{}')).toEqual({ 'ts-7': 'core-s1' });
+  });
+
+  it('a damaged stored map is ignored', async () => {
+    const { t, deps } = setup();
+    localStorage.setItem('pipishrimp.coreSessionMap', '[1,2');
+    scriptTurn(t, [{ type: 'turn_complete' }]);
+    await collect(runCoreChatTurn(deps, { sessionId: 'ts-1', text: 'hi' }));
+    expect(t.callsOf('session.create')).toHaveLength(1);
+  });
+
   it('re-applies provider when it changes', async () => {
     let p = provider;
     const { t, deps } = setup({ getProvider: () => p });
