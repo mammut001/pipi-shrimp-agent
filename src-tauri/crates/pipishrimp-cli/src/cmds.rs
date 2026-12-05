@@ -692,7 +692,13 @@ pub fn plugin_expand(
             );
             0
         }
-        None => 1,
+        // Not a command; if an uninstalled plugin provides it, say which (as `run` does).
+        None => {
+            if let Some(hint) = crate::plugin_cmds::headless_hint(input) {
+                let _ = writeln!(out, "{}", serde_json::json!({ "hint": hint }));
+            }
+            1
+        }
     }
 }
 

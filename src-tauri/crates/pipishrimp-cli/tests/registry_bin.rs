@@ -515,6 +515,26 @@ fn sse_final() -> ResponseTemplate {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plugin_expand_names_the_plugin_behind_an_unknown_command() {
+    // The desktop asks `plugin expand` for every slash command it does not know.
+    let e = env();
+    let expand = |input: &str| {
+        let mut c = e.cmd();
+        c.args(["plugin", "expand", input]);
+        c
+    };
+    let (code, o, err) = out(expand("/browse the docs site")).await;
+    assert_eq!(code, 1, "{o}\n{err}");
+    let v: serde_json::Value = serde_json::from_str(o.trim()).unwrap();
+    assert_eq!(
+        v["hint"],
+        "hint: /browse is provided by the \"browser\" plugin: pipishrimp plugin install browser"
+    );
+    let (code, o, _) = out(expand("/nothing special")).await;
+    assert_eq!((code, o.trim()), (1, ""));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn headless_hint_for_an_uninstalled_suggested_command() {
     let e = env();
     let server = MockServer::start().await;

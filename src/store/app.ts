@@ -581,7 +581,11 @@ export async function runCommand(name: string, arg: string, typed: string): Prom
         // A plugin command: the CLI expands it exactly like the TUI does (in this chat's folder).
         const folder = session?.projectFolder ?? s.draft?.folder ?? undefined;
         const r = await host!.cli(['plugin', 'expand', typed], folder);
-        if (!r.ok) return say(`unknown command /${name} (try /help)`);
+        if (!r.ok) {
+          // The CLI names the plugin that provides an unknown command, if one does.
+          const hint = r.stdout.trim() ? (JSON.parse(r.stdout) as { hint?: string }).hint : undefined;
+          return say(hint ? `unknown command /${name}. ${hint}` : `unknown command /${name} (try /help)`);
+        }
         const x = JSON.parse(r.stdout) as { prompt: string; notice: string };
         return sendTurn(typed, x.prompt);
       }

@@ -25,7 +25,9 @@ const host: Host = {
     if (args[0] === 'plugin' && args[1] === 'expand') {
       return args[2].startsWith('/browse ')
         ? { ok: true, stdout: JSON.stringify({ prompt: `Use the browser tools to do this: ${args[2].slice(8)}`, notice: 'command: /browse (plugin browser)' }), stderr: '' }
-        : { ok: false, stdout: '', stderr: '' };
+        : args[2].startsWith('/chrome')
+          ? { ok: false, stdout: JSON.stringify({ hint: 'hint: /chrome is provided by the "chrome" plugin: pipishrimp plugin install chrome' }), stderr: '' }
+          : { ok: false, stdout: '', stderr: '' };
     }
     return { ok: true, stdout: 'ok', stderr: '' };
   },
@@ -148,6 +150,15 @@ it('plugin commands are listed, expanded by the CLI in the chat folder and sent'
   const send = t.callsOf('turn.send').at(-1)!.params;
   expect(send.text).toBe('Use the browser tools to do this: open example.com');
   expect(currentChat()!.blocks.some((b) => b.kind === 'user' && b.text === '/browse open example.com')).toBe(true);
+});
+
+it('an unknown command that a plugin provides says how to install it', async () => {
+  await submit('/chrome check my inbox');
+  await settle();
+  expect(currentChat()!.blocks.at(-1)).toEqual({
+    kind: 'notice',
+    text: 'unknown command /chrome. hint: /chrome is provided by the "chrome" plugin: pipishrimp plugin install chrome',
+  });
 });
 
 it('deleting asks first and leaves a draft in the same folder', async () => {
