@@ -123,4 +123,26 @@ mod tests {
         let p = EnginePricing::from_table(&pricing::bundled_snapshot());
         assert!(p.price("anthropic/claude-haiku-4.5").is_some());
     }
+
+    #[test]
+    fn the_bundled_snapshot_prices_the_current_claude_models() {
+        // A standalone CLI never ran the desktop app, so it has no refreshed table: the snapshot that
+        // ships with the build must already know the models people use today.
+        let p = EnginePricing::from_table(&pipishrimp_engine::pricing::bundled_snapshot());
+        for id in [
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "claude-opus-5-5",
+            "claude-sonnet-5",
+        ] {
+            let price = p
+                .price(id)
+                .unwrap_or_else(|| panic!("no bundled price for {id}"));
+            assert!(
+                price.input_per_million > 0.0 && price.output_per_million > 0.0,
+                "{id}"
+            );
+        }
+    }
 }
