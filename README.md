@@ -1,5 +1,7 @@
 <div align="center">
 
+**English** | [简体中文](README.zh-CN.md)
+
 # Pipi-Shrimp Agent · 皮皮虾助手
 
 **A local-first coding agent: a Rust CLI, plus a small desktop window onto it.**
@@ -9,6 +11,12 @@ Rust · Tokio · Tauri 2 · React/TypeScript · Multi-provider LLMs · Tool call
 [Website](https://pipi-shrimp-agent.vercel.app) · [CLI guide](docs/cli-install.md) · [License](LICENSE)
 
 </div>
+
+**中文简介**：`pipishrimp` 是一个本地优先的编程 agent：终端里读写你的项目、运行命令，破坏性操作前先问你；
+支持多家模型服务商（含国内的 Kimi、智谱、MiniMax 等，可选国内或海外端点）、多 agent 编排（实时节点图）、
+用量和费用统计与提示缓存。桌面端只是同一个核心的显示和控制界面。
+安装：`brew tap mammut001/tap && brew trust mammut001/tap && brew install pipishrimp`。
+**[完整中文说明 →](README.zh-CN.md)**
 
 ---
 
@@ -28,6 +36,10 @@ behaviour is defined.
 
 <p align="center">
   <img src="docs/images/architecture.svg" alt="Architecture: the CLI and the desktop app are two front ends of one core (pipishrimp-core), which drives the runtime, the engine and the plugins" width="860">
+</p>
+
+<p align="center">
+  <img src="docs/images/architecture.zh-CN.svg" alt="架构图（中文）：命令行和桌面端是同一个核心（pipishrimp-core）的两个前端，核心驱动 runtime、engine 和插件" width="860">
 </p>
 
 ## What it can do
@@ -97,16 +109,17 @@ To work on the UI in a plain browser against a real core, see `tools/dev/README.
 
 One window: sessions grouped by folder on the left, the chat in the middle, and the agents panel on
 the right when orchestrator mode is on: the main node and its workers as a graph, each with a live state;
-click a worker to see what it is doing. The composer takes the CLI's slash commands:
+click a worker to see what it is doing.
 
 <p align="center">
   <img src="docs/images/desktop-chat.png" alt="The desktop app: sessions, chat and composer" width="49%">
   <img src="docs/images/desktop-orchestrator.png" alt="The desktop app in orchestrator mode with the agents panel" width="49%">
 </p>
 
-<sub>The screenshots show a scripted demo (a fake provider with canned replies, so the tests and files in them are not
-real work), made to show the layout: the terminal shots above and these desktop shots.</sub>
+<sub>The screenshots (these and the terminal ones above) come from a scripted demo with a fake provider and canned
+replies, made to show the layout; the files and test results in them are not real work.</sub>
 
+The composer takes the CLI's slash commands:
 
 | Command | What it does |
 | --- | --- |

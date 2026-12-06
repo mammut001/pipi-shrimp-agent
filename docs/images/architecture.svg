@@ -75,8 +75,8 @@
 
   <rect x="460" y="560" width="270" height="96" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2"/>
   <text x="595" y="588" text-anchor="middle" font-size="14" font-weight="700" fill="#0f172a">LLM providers</text>
-  <text x="595" y="610" text-anchor="middle" font-size="13" fill="#334155">Anthropic · OpenAI · Gemini · OpenRouter</text>
-  <text x="595" y="630" text-anchor="middle" font-size="13" fill="#334155">DeepSeek · Kimi · GLM · MiniMax · Groq</text>
+  <text x="595" y="610" text-anchor="middle" font-size="12" fill="#334155">Anthropic · OpenAI · Gemini · OpenRouter</text>
+  <text x="595" y="630" text-anchor="middle" font-size="12" fill="#334155">DeepSeek · Kimi · GLM · MiniMax · Groq</text>
   <text x="595" y="648" text-anchor="middle" font-size="12" fill="#64748b">or any OpenAI-compatible endpoint</text>
 
   <rect x="750" y="560" width="190" height="96" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2"/>
