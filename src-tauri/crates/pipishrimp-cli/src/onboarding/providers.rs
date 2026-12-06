@@ -185,6 +185,80 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         key_hint: "id.secret format",
     },
     ProviderInfo {
+        id: "stepfun",
+        name: "StepFun",
+        note: "step-*",
+        style: Style::OpenAi,
+        base_url: "https://api.stepfun.com/v1",
+        regions: &[
+            Region {
+                label: "China",
+                base_url: "https://api.stepfun.com/v1",
+            },
+            Region {
+                label: "Global",
+                base_url: "https://api.stepfun.ai/v1",
+            },
+        ],
+        env_var: "STEPFUN_API_KEY",
+        models: &["step-3", "step-2-16k"],
+        key_hint: "from the StepFun platform console",
+    },
+    ProviderInfo {
+        id: "qwen",
+        name: "Alibaba Qwen",
+        note: "DashScope",
+        style: Style::OpenAi,
+        base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        regions: &[
+            Region {
+                label: "China",
+                base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            },
+            Region {
+                label: "Global (Singapore)",
+                base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+            },
+        ],
+        env_var: "DASHSCOPE_API_KEY",
+        models: &["qwen3-max", "qwen-plus", "qwen3-coder-plus"],
+        key_hint: "starts with sk-",
+    },
+    ProviderInfo {
+        id: "doubao",
+        name: "Doubao",
+        note: "Volcengine Ark",
+        style: Style::OpenAi,
+        base_url: "https://ark.cn-beijing.volces.com/api/v3",
+        regions: &[],
+        env_var: "ARK_API_KEY",
+        models: &["doubao-seed-1-6"],
+        key_hint: "API key from the Volcengine Ark console",
+    },
+    ProviderInfo {
+        id: "siliconflow",
+        name: "SiliconFlow",
+        note: "open models",
+        style: Style::OpenAi,
+        base_url: "https://api.siliconflow.cn/v1",
+        regions: &[
+            Region {
+                label: "China",
+                base_url: "https://api.siliconflow.cn/v1",
+            },
+            Region {
+                label: "Global",
+                base_url: "https://api.siliconflow.com/v1",
+            },
+        ],
+        env_var: "SILICONFLOW_API_KEY",
+        models: &[
+            "deepseek-ai/DeepSeek-V3",
+            "Qwen/Qwen3-Coder-480B-A35B-Instruct",
+        ],
+        key_hint: "starts with sk-",
+    },
+    ProviderInfo {
         id: "groq",
         name: "Groq",
         note: "groq.com, not xAI Grok",
@@ -285,12 +359,21 @@ mod tests {
 
     #[test]
     fn the_chinese_providers_offer_their_global_endpoint() {
-        for id in ["moonshot", "minimax", "zhipu"] {
+        for id in [
+            "moonshot",
+            "minimax",
+            "zhipu",
+            "stepfun",
+            "qwen",
+            "siliconflow",
+        ] {
             let p = find(id).unwrap();
             assert_eq!(p.regions.len(), 2, "{id}");
             assert!(p.regions[0].base_url != p.regions[1].base_url);
         }
         assert!(find("deepseek").unwrap().regions.is_empty());
+        assert_eq!(filter("step")[0].id, "stepfun");
+        assert_eq!(filter("alibaba")[0].id, "qwen");
     }
 
     #[test]

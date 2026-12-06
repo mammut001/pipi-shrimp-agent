@@ -85,7 +85,22 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
             if list.is_empty() {
                 lines.push(Line::from(Span::styled("no match", dim())));
             }
-            for (i, p) in list.iter().enumerate() {
+            // The catalog is longer than a small terminal: show a window that follows the selection.
+            let rows = (body.height as usize).saturating_sub(2);
+            let (start, vis) = if list.len() <= rows {
+                (0, list.len())
+            } else {
+                let vis = rows.saturating_sub(2).max(1);
+                let start = s.selected.saturating_sub(vis - 1).min(list.len() - vis);
+                (start, vis)
+            };
+            if start > 0 {
+                lines.push(Line::from(Span::styled(
+                    format!("  ... {start} more above"),
+                    dim(),
+                )));
+            }
+            for (i, p) in list.iter().enumerate().skip(start).take(vis) {
                 let sel = i == s.selected;
                 let st = if sel {
                     Style::default()
@@ -105,6 +120,12 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
                     spans.push(Span::styled(" \u{2713}", Style::default().fg(Color::Green)));
                 }
                 lines.push(Line::from(spans));
+            }
+            if start + vis < list.len() {
+                lines.push(Line::from(Span::styled(
+                    format!("  ... {} more below", list.len() - start - vis),
+                    dim(),
+                )));
             }
             hint = "Up/Down: select   type: filter   Enter: choose   Esc: back";
         }
@@ -298,7 +319,11 @@ mod tests {
     use ratatui::Terminal;
 
     fn dump(s: &OnboardState) -> String {
-        let mut t = Terminal::new(TestBackend::new(70, 20)).unwrap();
+        dump_sized(s, 70, 20)
+    }
+
+    fn dump_sized(s: &OnboardState, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         t.draw(|f| draw(f, s)).unwrap();
         let buf = t.backend().buffer().clone();
         (0..buf.area.height)
@@ -356,7 +381,7 @@ mod tests {
     fn provider_list_is_clean() {
         let mut s = OnboardState::new(Box::new(|_| None)).with_configured(Some("groq".into()));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        let out = dump(&s);
+        let out = dump_sized(&s, 70, 34);
         assert!(
             !out.contains("(groq)") && !out.contains("(zhipu)") && !out.contains("(anthropic)"),
             "{out}"
@@ -463,5 +488,32 @@ mod tests {
         let out = dump(&s);
         assert!(out.contains("not interchangeable"), "{out}");
         assert!(out.contains("open.bigmodel.cn"), "{out}");
+    }
+
+    #[test]
+    fn a_short_terminal_scrolls_the_provider_list_with_the_selection() {
+        let mut s = OnboardState::new(Box::new(|_| None));
+        s.on_key(enter());
+        let n = s.visible_providers().len();
+        assert!(n > 12);
+        let top = dump_sized(&s, 70, 14);
+        assert!(
+            top.contains("> Anthropic") && top.contains("more below"),
+            "{top}"
+        );
+        assert!(!top.contains("more above"), "{top}");
+        for _ in 0..n - 1 {
+            s.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        let last = s.visible_providers()[n - 1].name;
+        let bottom = dump_sized(&s, 70, 14);
+        assert!(
+            bottom.contains(&format!("> {last}")),
+            "the selection stays visible: {bottom}"
+        );
+        assert!(
+            bottom.contains("more above") && !bottom.contains("more below"),
+            "{bottom}"
+        );
     }
 }
