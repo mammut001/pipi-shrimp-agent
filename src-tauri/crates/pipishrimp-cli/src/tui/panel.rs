@@ -1142,6 +1142,7 @@ mod tests {
                     role: *role,
                     model: model.map(str::to_string),
                     prompt: None,
+                    agent: None,
                 },
             );
         }

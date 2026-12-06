@@ -239,6 +239,15 @@ the four roles, an optional model and an optional prompt: `/orchestrate profile 
 main agent is told which profiles exist and can start one with `spawn_agent profile=tester`. `profile list`,
 `rm`, `model` and `prompt` manage them.
 
+A profile can also run another coding agent instead of a model: `/orchestrate profile agent tester claude`
+(`claude`, `agy` or `cursor-agent`; `none` goes back to a model; only for the roles `code` and `general`,
+because those tools' own permissions cannot be limited). When the main agent spawns it, pipishrimp starts that
+tool with your own login, in a new git worktree of the working folder, and stops it on cancel or timeout.
+What the tool said comes back as the worker's report, together with the branch its changes are on
+(`git diff` to review, `git merge` to keep); your own checkout is not touched, and nothing is left behind when it
+changed no file. Its cost is not known (it may be your subscription), so none is shown. The working folder
+must be a git repository.
+
 As soon as the mode is on, the agents panel (Ctrl-G to focus) draws a fan-out graph: a `main` node and a dim
 standby node for every role and profile with the model it will use; a node lights up when a worker starts
 and shows its state (running, done, failed, timed out, cancelled). Enter on a standby node opens the model

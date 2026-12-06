@@ -1461,6 +1461,7 @@ fn profile(role: AgentRole, model: Option<&str>, prompt: Option<&str>) -> Worker
         role,
         model: model.map(Into::into),
         prompt: prompt.map(Into::into),
+        agent: None,
     }
 }
 
@@ -2005,4 +2006,102 @@ async fn system_prompt_suffix_reaches_the_main_agent_last_and_never_the_workers(
     assert!(workers
         .iter()
         .all(|w| !w.system.clone().unwrap().contains("PERSONA-SFX")));
+}
+
+// ------------------------------------------------------- external agent workers
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_external_profile_runs_the_agent_in_a_worktree_and_reports_where_the_changes_are() {
+    use std::os::unix::fs::PermissionsExt;
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    // a repository with one commit, and a fake `agy` that edits a file and says what it did
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(repo.path().join("state.txt"), "broken\n").unwrap();
+    git(repo.path(), &["init", "-q"]);
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-q", "-m", "base"]);
+    let bin = tempfile::tempdir().unwrap();
+    let fake = bin.path().join("agy");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\necho fixed > state.txt\necho \"I made state.txt say fixed\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let old_path = std::env::var("PATH").unwrap_or_default();
+
+    let mut c = cfg();
+    c.worker_profiles.insert(
+        "helper".into(),
+        WorkerProfile {
+            role: AgentRole::Code,
+            model: None,
+            prompt: None,
+            agent: Some("agy".into()),
+        },
+    );
+    let r = profile_rig(c).await;
+    let ctx = ToolContext {
+        session_id: r.session.clone(),
+        turn_id: String::new(),
+        work_dir: Some(repo.path().to_string_lossy().into_owned()),
+        cancel: CancellationToken::new(),
+    };
+    let exec = |name: &'static str, args: Value| {
+        let (r, ctx) = (&r, &ctx);
+        async move {
+            r.rt.deps()
+                .tools
+                .execute(&call("x", name, &args.to_string()), ctx)
+                .await
+                .unwrap()
+        }
+    };
+
+    // not installed: refused at spawn, with a message the main agent can act on
+    std::env::set_var("PATH", bin.path().join("nowhere"));
+    let refused = exec("spawn_agent", json!({"profile":"helper","task":"fix it"})).await;
+    assert!(refused.is_error, "{}", refused.content);
+    assert!(
+        refused.content.contains("not installed here"),
+        "{}",
+        refused.content
+    );
+
+    // installed: it runs, in a worktree, and the summary says where the changes are
+    std::env::set_var("PATH", format!("{}:{old_path}", bin.path().display()));
+    let spawned = exec("spawn_agent", json!({"profile":"helper","task":"fix it"})).await;
+    assert!(!spawned.is_error, "{}", spawned.content);
+    let waited = exec("wait_agents", json!({"timeoutSecs": 60})).await;
+    std::env::set_var("PATH", old_path);
+    assert!(
+        waited.content.contains("I made state.txt say fixed"),
+        "{}",
+        waited.content
+    );
+    assert!(
+        waited.content.contains("on branch relay/"),
+        "{}",
+        waited.content
+    );
+    // the user's own checkout was not touched; the work is on a branch
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("state.txt")).unwrap(),
+        "broken\n"
+    );
+    let branches =
+        String::from_utf8_lossy(&git(repo.path(), &["branch", "--list", "relay/*"]).stdout)
+            .to_string();
+    assert!(branches.contains("relay/"), "{branches}");
+    let agents = r.rt.agents(&r.session);
+    assert_eq!(agents[0].model, "external: agy");
+    assert_eq!(agents[0].profile.as_deref(), Some("helper"));
 }

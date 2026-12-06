@@ -784,6 +784,11 @@ pub struct WorkerProfile {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// Run this worker as another coding agent installed on the machine (`claude`, `agy`,
+    /// `cursor-agent`; see `pipishrimp agents`) instead of calling a model directly. It works in a
+    /// git worktree and its changes come back on a branch. Only for the roles `code` and `general`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 fn default_max_concurrent() -> u32 {
@@ -884,6 +889,21 @@ impl OrchestratorConfig {
                 return Err(format!(
                     "workerProfiles: name '{name}' clashes with a role name"
                 ));
+            }
+            if let Some(a) = &p.agent {
+                let ok = (1..=24).contains(&a.len())
+                    && a.bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
+                if !ok {
+                    return Err(format!(
+                        "workerProfiles.{name}.agent: 1 to 24 characters of a-z, 0-9 or -"
+                    ));
+                }
+                if !matches!(p.role, AgentRole::Code | AgentRole::General) {
+                    return Err(format!(
+                        "workerProfiles.{name}: an external agent's permissions cannot be limited, so only the roles code and general can use one"
+                    ));
+                }
             }
             if let Some(m) = &p.model {
                 if m.is_empty()

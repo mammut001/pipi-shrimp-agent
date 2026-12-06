@@ -19,6 +19,7 @@ pub mod pricing;
 pub mod prompts;
 pub mod tools;
 
+use crate::external::{self, Found, TaskStatus};
 use crate::runtime::{RuntimeError, SessionRuntime, TurnOptions, WeakRuntime};
 use crate::traits::SessionMeta;
 use locks::{LockRegistry, WorkerLocks};
@@ -28,6 +29,7 @@ use pipishrimp_protocol::{
 pub use pricing::{ModelPrice, PricingProvider, StaticPricing};
 use prompts::{cap_summary, result_block, results_message, role_allowlist, role_name};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
@@ -494,6 +496,7 @@ impl Orchestrator {
             model_str,
             role,
             profile_prompt,
+            profile_agent,
         ) = {
             let mut guard = self.state.lock().unwrap();
             let st = &mut *guard;
@@ -528,6 +531,24 @@ impl Orchestrator {
                         )
                     }
                 })?),
+            };
+            let profile_agent = match profile.and_then(|p| p.agent.as_deref()) {
+                None => None,
+                Some(name) => {
+                    let path = std::env::var_os("PATH").unwrap_or_default();
+                    Some(
+                        external::scan(&path)
+                            .into_iter()
+                            .find(|f| f.agent.binary == name)
+                            .filter(|f| f.agent.unattended.is_some())
+                            .ok_or_else(|| {
+                                format!(
+                                    "spawn_agent: profile '{}' needs the external agent '{name}', which is not installed here or has no verified unattended mode (see `pipishrimp agents`)",
+                                    args.profile.as_deref().unwrap_or_default()
+                                )
+                            })?,
+                    )
+                }
             };
             let role = match (args.role, profile) {
                 (Some(r), Some(p)) if r != p.role => {
@@ -572,6 +593,7 @@ impl Orchestrator {
                 model,
                 role,
                 profile_prompt,
+                profile_agent,
             )
         };
 
@@ -581,7 +603,7 @@ impl Orchestrator {
             first_line(&args.task, 60)
         );
         let meta: SessionMeta = rt
-            .create_child_session(parent, title, work_dir, model_str.clone())
+            .create_child_session(parent, title, work_dir.clone(), model_str.clone())
             .await
             .map_err(|e: RuntimeError| format!("could not create worker session: {e}"))?;
         if turn_cancel.is_cancelled() {
@@ -591,10 +613,13 @@ impl Orchestrator {
             id: id.clone(),
             role,
             profile: args.profile.clone(),
-            model: model_str
-                .clone()
-                .or(orch_model.clone())
-                .unwrap_or_else(|| "default".into()),
+            model: match &profile_agent {
+                Some(f) => format!("external: {}", f.agent.binary),
+                None => model_str
+                    .clone()
+                    .or(orch_model.clone())
+                    .unwrap_or_else(|| "default".into()),
+            },
             task: args.task.clone(),
             session_id: meta.id.clone(),
             parent: parent.to_string(),
@@ -650,6 +675,8 @@ impl Orchestrator {
             context: args.context,
             sem,
             locks,
+            external: profile_agent,
+            work_dir,
         };
         tokio::spawn(async move { hub.supervise(rt, job).await });
         Ok((id, queued_hint))
@@ -682,6 +709,8 @@ impl Orchestrator {
             context,
             sem,
             locks,
+            external,
+            work_dir,
         } = job;
         let w = worker.clone();
         let mut throttle = Throttle::new(&rt, &w);
@@ -702,6 +731,26 @@ impl Orchestrator {
         let _locks = WorkerLocks::new(locks, w.id.clone());
         w.state.lock().unwrap().started_at = Some(Instant::now());
         throttle.offer(AgentActivityKind::Status, "started".into());
+
+        if let Some(found) = external {
+            let mut message = prompts::worker_user_message(&w.task, &context);
+            if let Some(extra) = profile_prompt.as_deref().filter(|t| !t.trim().is_empty()) {
+                message = format!("{}\n\n{message}", extra.trim());
+            }
+            throttle.force(
+                AgentActivityKind::Status,
+                &format!("running {} in an isolated worktree", found.agent.binary),
+            );
+            return self
+                .run_external(
+                    &w,
+                    found,
+                    message,
+                    work_dir,
+                    Duration::from_secs(cfg.worker_timeout_secs),
+                )
+                .await;
+        }
 
         let mut rx = rt.subscribe();
         let topts = TurnOptions {
@@ -815,6 +864,51 @@ impl Orchestrator {
             (None, None) => (
                 AgentStatus::Failed,
                 with_partial("Worker ended unexpectedly (event stream closed).", &partial),
+            ),
+        }
+    }
+
+    /// A worker that is another coding agent (`claude`, `agy`, ...): started as a child process in a
+    /// git worktree of the working folder, stopped on cancel or timeout. Its final words and where
+    /// its changes are (a branch) come back as the summary; its cost is unknown (it may be a
+    /// subscription), so no usage is recorded.
+    async fn run_external(
+        &self,
+        w: &Arc<Worker>,
+        found: Found,
+        message: String,
+        work_dir: Option<String>,
+        limit: Duration,
+    ) -> (AgentStatus, String) {
+        let dir = work_dir
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let mut handle = tokio::task::spawn_blocking(move || {
+            external::run_task(&found, &message, &dir, limit, &flag)
+        });
+        let joined = tokio::select! {
+            r = &mut handle => r,
+            _ = w.cancel.cancelled() => {
+                stop.store(true, AtomicOrdering::Relaxed);
+                (&mut handle).await
+            }
+        };
+        match joined {
+            Ok(r) => {
+                let status = match r.status {
+                    TaskStatus::Done => AgentStatus::Done,
+                    TaskStatus::Failed => AgentStatus::Failed,
+                    TaskStatus::TimedOut => AgentStatus::TimedOut,
+                    TaskStatus::Cancelled => AgentStatus::Cancelled,
+                };
+                (status, r.summary)
+            }
+            Err(e) => (
+                AgentStatus::Failed,
+                format!("the external agent runner crashed: {e}"),
             ),
         }
     }
@@ -993,6 +1087,9 @@ struct WorkerJob {
     context: Vec<String>,
     sem: Arc<Semaphore>,
     locks: Arc<LockRegistry>,
+    /// Set when the profile runs another coding agent instead of a model.
+    external: Option<Found>,
+    work_dir: Option<String>,
 }
 
 fn first_line(s: &str, max: usize) -> String {

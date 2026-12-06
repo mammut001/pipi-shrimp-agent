@@ -370,6 +370,7 @@ mod tests {
                     role: AgentRole::Review,
                     model: Some("m-1".into()),
                     prompt: Some("run \"the\" tests\nthen report".into()),
+                    agent: None,
                 },
             ),
             (
@@ -378,6 +379,7 @@ mod tests {
                     role: AgentRole::Code,
                     model: None,
                     prompt: None,
+                    agent: None,
                 },
             ),
         ]
