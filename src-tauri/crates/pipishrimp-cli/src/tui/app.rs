@@ -145,6 +145,7 @@ async fn run(
         for line in chat.context.notices() {
             chat.notice(line);
         }
+        chat.cwd = std::env::current_dir().ok();
     }
     let hist_path = input::history_path();
     if let Some(p) = &hist_path {
@@ -163,6 +164,10 @@ async fn run(
     }
     if let (Mode::Chat, Ok(r)) = (&mode, &first) {
         connect(launcher, &mut chat, &mut client, &mut events, Some(r)).await;
+    }
+    // After connect: starting a session clears the transcript, and this is shown once, at startup.
+    if !login_only && startup_home_hint(chat.cwd.as_deref(), super::cwd::home_dir().as_deref()) {
+        chat.notice(super::cwd::HOME_HINT);
     }
 
     let (key_tx, mut key_rx) = mpsc::unbounded_channel::<TermEvent>();
@@ -562,6 +567,107 @@ fn price_of(model: &str) -> Option<(f64, f64)> {
         .map(|p| (p.input_per_million, p.output_per_million))
 }
 
+/// The one-time "you are in your home folder" hint: only at startup, only for exactly `~`.
+fn startup_home_hint(cwd: Option<&std::path::Path>, home: Option<&std::path::Path>) -> bool {
+    cwd.is_some_and(|c| super::cwd::is_home(c, home))
+}
+
+/// Relative `PIPISHRIMP_CONFIG_DIR` / `PIPI_SHRIMP_DATA_DIR` would point somewhere else after a
+/// `chdir`: pin them to the folder they meant at startup.
+fn absolutize_dir_env(base: &std::path::Path) {
+    for k in ["PIPISHRIMP_CONFIG_DIR", "PIPI_SHRIMP_DATA_DIR"] {
+        if let Some(abs) = std::env::var_os(k).and_then(|v| pinned(&v, base)) {
+            std::env::set_var(k, abs);
+        }
+    }
+}
+
+/// `Some(base/v)` when `v` is a non-empty relative path.
+fn pinned(v: &std::ffi::OsStr, base: &std::path::Path) -> Option<std::path::PathBuf> {
+    let p = std::path::Path::new(v);
+    (!v.is_empty() && p.is_relative()).then(|| base.join(p))
+}
+
+/// `/cd <path>` and `/cd --new <name>`: do what starting `pipishrimp` in that folder does. The
+/// process moves there (tools, relative paths, research repo), the project context files are
+/// read from there, and a new core session is created bound to that folder (`session.create`
+/// with `projectFolder`, exactly as at startup). The model, permission mode and orchestrator
+/// settings are kept (the orchestrator config lives in the core).
+async fn change_folder(req: super::cwd::CdRequest, chat: &mut ChatState, client: &Option<Client>) {
+    use super::cwd;
+    if chat.busy || chat.agents.running_count() > 0 {
+        chat.notice("cannot change folder while a turn is running (Ctrl-C to cancel it first)");
+        return;
+    }
+    let Some(c) = client.clone() else {
+        let m = chat.not_connected_text();
+        chat.notice(m);
+        return;
+    };
+    let home = cwd::home_dir();
+    let base = match std::env::current_dir() {
+        Ok(b) => b,
+        Err(e) => {
+            chat.notice(format!("cannot read the current folder: {e}"));
+            return;
+        }
+    };
+    let resolved = if req.create {
+        cwd::resolve_new(&req.path, &base, home.as_deref())
+    } else {
+        cwd::resolve_existing(&req.path, &base, home.as_deref()).map(|p| (p, false))
+    };
+    let (dir, created) = match resolved {
+        Ok(r) => r,
+        Err(e) => {
+            chat.notice(e);
+            return;
+        }
+    };
+    let shown = cwd::display_path(&dir, home.as_deref());
+    if cwd::same_folder(&base, &dir) {
+        chat.notice(format!("already in {shown}"));
+        return;
+    }
+    absolutize_dir_env(&base);
+    if let Err(e) = std::env::set_current_dir(&dir) {
+        chat.notice(format!("cannot enter {shown}: {e}"));
+        return;
+    }
+    let params = SessionCreateParams {
+        model: chat.model.clone(),
+        project_folder: Some(dir.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    match c.session_create(params).await {
+        Ok(r) => {
+            if let Some(old) = chat.empty_new_session.take() {
+                chat.discard.push(old);
+            }
+            chat.empty_new_session = Some(r.session_id.clone());
+            chat.reset_session(r.session_id);
+            chat.context = session::ContextLoader::from_process();
+            chat.cwd = Some(dir);
+            chat.notice(if created {
+                format!("created {shown}: new project, new session here")
+            } else {
+                format!("now working in {shown}: new session here")
+            });
+            for line in chat.context.notices() {
+                chat.notice(line);
+            }
+            flush_discards(&c, chat).await;
+        }
+        Err(e) => {
+            // Stay where the session is: the folder and the session must agree.
+            let _ = std::env::set_current_dir(&base);
+            chat.blocks.push(super::state::Block::Error(format!(
+                "could not start a session in {shown}: {e}"
+            )));
+        }
+    }
+}
+
 /// Delete the empty sessions queued in `chat.discard` (best effort, never blocks for long).
 async fn flush_discards(c: &Client, chat: &mut ChatState) {
     for id in chat.discard.drain(..).collect::<Vec<_>>() {
@@ -938,6 +1044,7 @@ async fn handle_action(
                 let t = chat.set_mouse(on);
                 chat.notice(t);
             }
+            Command::Cd(req) => change_folder(req, chat, client).await,
             Command::Quit => return true,
             other => {
                 let Some(c) = client.clone() else {
@@ -1022,7 +1129,11 @@ async fn handle_action(
                         }
                     }
                     Command::New => {
-                        let params = SessionCreateParams { model: chat.model.clone(), ..Default::default() };
+                        let params = SessionCreateParams {
+                            model: chat.model.clone(),
+                            project_folder: chat.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                            ..Default::default()
+                        };
                         match c.session_create(params).await {
                             Ok(r) => {
                                 if let Some(old) = chat.empty_new_session.take() {
@@ -1361,6 +1472,51 @@ mod session_tests {
             updated_at: Some(updated),
             project_folder: folder.map(Into::into),
         }
+    }
+
+    #[test]
+    fn home_hint_only_for_exactly_the_home_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().canonicalize().unwrap();
+        std::fs::create_dir(home.join("proj")).unwrap();
+        assert!(startup_home_hint(Some(&home), Some(&home)));
+        assert!(!startup_home_hint(Some(&home.join("proj")), Some(&home)));
+        assert!(!startup_home_hint(Some(&home), None));
+        assert!(!startup_home_hint(None, Some(&home)));
+        assert!(super::super::cwd::HOME_HINT.starts_with("You are in your home folder."));
+    }
+
+    #[test]
+    fn relative_config_dirs_are_pinned_before_a_chdir() {
+        let base = std::path::Path::new("/start");
+        assert_eq!(
+            pinned(std::ffi::OsStr::new("rel-cfg"), base),
+            Some(base.join("rel-cfg"))
+        );
+        assert_eq!(pinned(std::ffi::OsStr::new("/abs/data"), base), None);
+        assert_eq!(pinned(std::ffi::OsStr::new(""), base), None);
+    }
+
+    #[tokio::test]
+    async fn cd_is_refused_while_a_turn_runs() {
+        let mut chat = ChatState {
+            busy: true,
+            ..Default::default()
+        };
+        let before = std::env::current_dir().unwrap();
+        change_folder(
+            super::super::cwd::CdRequest {
+                path: "/".into(),
+                create: false,
+            },
+            &mut chat,
+            &None,
+        )
+        .await;
+        assert_eq!(std::env::current_dir().unwrap(), before);
+        assert!(
+            matches!(chat.blocks.last(), Some(super::super::state::Block::Notice(m)) if m.contains("turn is running"))
+        );
     }
 
     #[test]

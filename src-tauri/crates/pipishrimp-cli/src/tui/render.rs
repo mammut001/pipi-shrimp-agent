@@ -260,6 +260,24 @@ fn pct(part: u64, whole: u64) -> u64 {
 /// The status line as coloured spans: in = cyan, out = green, cached = magenta, cost = yellow,
 /// saved = green, chrome dim.
 pub fn status_spans(s: &ChatState) -> Vec<Span<'static>> {
+    status_spans_fit(s, usize::MAX)
+}
+
+/// Narrowest folder text worth showing (`…/app`); below this the folder is left out.
+const MIN_CWD_COLS: usize = 6;
+
+/// [`status_spans`] for a line `width` columns wide. The folder is the one field that shrinks:
+/// it is cut from the left (`…/projects/app`) to the room left by the other fields, and left out
+/// only when even a few columns do not fit. Widths count CJK as 2 columns.
+pub fn status_spans_fit(s: &ChatState, width: usize) -> Vec<Span<'static>> {
+    status_spans_in(s, width, super::cwd::home_dir().as_deref())
+}
+
+fn status_spans_in(
+    s: &ChatState,
+    width: usize,
+    home: Option<&std::path::Path>,
+) -> Vec<Span<'static>> {
     let dim = Style::default().add_modifier(Modifier::DIM);
     let fg = |c: Color| Style::default().fg(c);
     let sep = || Span::styled(" | ", dim);
@@ -332,6 +350,22 @@ pub fn status_spans(s: &ChatState) -> Vec<Span<'static>> {
             format!("#{}", id.chars().take(8).collect::<String>()),
             dim,
         ));
+    }
+    if let Some(cwd) = &s.cwd {
+        let full = super::cwd::display_path(cwd, home);
+        let others: usize = out
+            .iter()
+            .map(|sp| super::cwd::width(sp.content.as_ref()))
+            .sum::<usize>()
+            + s.status
+                .as_ref()
+                .map_or(0, |m| 3 + super::cwd::width(m.lines().next().unwrap_or("")));
+        let room = width.saturating_sub(others + 3);
+        let text = super::cwd::shorten_left(&full, room);
+        if room >= MIN_CWD_COLS.min(super::cwd::width(&full)) {
+            out.push(sep());
+            out.push(Span::raw(text));
+        }
     }
     if let Some(m) = &s.status {
         out.push(sep());
@@ -658,11 +692,82 @@ fn draw_screen(f: &mut Frame, s: &ChatState) {
     if let Some(p) = &s.orch_panel {
         super::orch_panel::draw(f, area, input_area, p, &s.arg_data(), s.model.as_deref());
     }
-    f.render_widget(Paragraph::new(Line::from(status_spans(s))), status_area);
+    f.render_widget(
+        Paragraph::new(Line::from(status_spans_fit(s, status_area.width as usize))),
+        status_area,
+    );
 }
 
 #[cfg(test)]
 mod tests {
+    fn spans_text(sp: &[Span<'_>]) -> String {
+        sp.iter().map(|x| x.content.as_ref()).collect()
+    }
+
+    fn cwd_state(path: &str) -> ChatState {
+        ChatState {
+            model: Some("m".into()),
+            session_id: Some("4fa83d2a-0000".into()),
+            cwd: Some(std::path::PathBuf::from(path)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn footer_shows_the_folder_with_home_as_tilde() {
+        let s = cwd_state("/home/me/projects/app");
+        let h = Some(std::path::Path::new("/home/me"));
+        let t = spans_text(&status_spans_in(&s, 120, h));
+        assert!(t.ends_with(" | #4fa83d2a | ~/projects/app"), "{t}");
+        assert!(!t.contains("home/me"), "no username: {t}");
+        // Outside home: shown as is; no cwd known: no segment.
+        let t = spans_text(&status_spans_in(&cwd_state("/srv/app"), 120, h));
+        assert!(t.ends_with("| /srv/app"), "{t}");
+        let mut none = cwd_state("/x");
+        none.cwd = None;
+        assert!(!spans_text(&status_spans_in(&none, 120, h)).contains("| /"));
+    }
+
+    #[test]
+    fn narrow_footer_shortens_the_path_from_the_left_first() {
+        let s = cwd_state("/home/me/work/projects/app");
+        let h = Some(std::path::Path::new("/home/me"));
+        let wide = spans_text(&status_spans_in(&s, 200, h));
+        let base = wide
+            .trim_end_matches("~/work/projects/app")
+            .trim_end_matches(" | ");
+        let base_w = super::super::cwd::width(base);
+        // Room for exactly "…/projects/app" (14 columns).
+        let t = spans_text(&status_spans_in(&s, base_w + 3 + 14, h));
+        assert!(t.starts_with(base), "other fields untouched: {t}");
+        assert!(t.ends_with(" | …/projects/app"), "{t}");
+        let t = spans_text(&status_spans_in(&s, base_w + 3 + 13, h));
+        assert!(t.ends_with(" | …/app"), "{t}");
+        for w in 0..120 {
+            let t = spans_text(&status_spans_in(&s, w, h));
+            if w >= base_w {
+                assert!(super::super::cwd::width(&t) <= w, "w {w}: {t}");
+            }
+        }
+        // Too narrow even for a few columns: the folder goes, the other fields stay.
+        let t = spans_text(&status_spans_in(&s, base_w + 4, h));
+        assert_eq!(t, base, "{t}");
+    }
+
+    #[test]
+    fn footer_counts_cjk_as_two_columns() {
+        let s = cwd_state("/home/me/项目/应用");
+        let h = Some(std::path::Path::new("/home/me"));
+        let base_w = super::super::cwd::width(&spans_text(&status_spans_in(&cwd_state("/"), 0, h)));
+        // "~/项目/应用" is 11 columns: fits exactly, no cut.
+        let t = spans_text(&status_spans_in(&s, base_w + 3 + 11, h));
+        assert!(t.ends_with(" | ~/项目/应用"), "{t}");
+        // One column less (a 10-column line has only "…/应用" = 6 columns of room to spare).
+        let t = spans_text(&status_spans_in(&s, base_w + 3 + 10, h));
+        assert!(t.ends_with(" | …/应用"), "{t}");
+        assert!(super::super::cwd::width(&t) <= base_w + 13);
+    }
+
     #[test]
     fn status_line_shows_an_estimated_cost_when_the_price_is_known() {
         let mut s = ChatState {
