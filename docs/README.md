@@ -11,6 +11,7 @@ maintainers who need deeper context.
 
 | Subsystem | Document | What it covers | Language |
 |-----------|----------|----------------|----------|
+| Backlog | [`backlog.md`](./backlog.md) | The rule that sub-agents run as `pipishrimp` on Haiku 5.5, what to log when they stumble, entry template, open issues and work | EN |
 | Full Codebase (10 rounds) | [`audits/full-codebase.md`](./audits/full-codebase.md) | 10-round audit summary (97 issues), fix log by P0/P1/P2/P3 priority, anchor index, backlog | EN |
 | Browser Automation | [`design/browser-automation.md`](./design/browser-automation.md) | Engine selection, action policy, vision fallback, observability, embedded surface, test map | EN |
 | Folders & Runs (concepts) | [`concepts/folders-and-runs.md`](./concepts/folders-and-runs.md) | Project Folder, PiPi Output Folder, Context Files, AutoResearch Workspace, Target Project, Scaffold Folder, Run Dir, Living Doc, Artifacts — owners, readers, writers, defaults, common mistakes | EN |
