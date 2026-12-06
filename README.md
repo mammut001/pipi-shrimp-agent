@@ -26,13 +26,9 @@ behaviour is defined.
   <img src="docs/images/cli-orchestrator.png" alt="pipishrimp in the terminal: a main agent fanning out to worker agents" width="860">
 </p>
 
-```text
-pipishrimp (TUI / run)      PiPi Shrimp desktop
-          \                    /
-           pipishrimp-core (serve: JSON-RPC over stdio)
-                    |
-           pipishrimp-engine (providers · tools · SQLite sessions)
-```
+<p align="center">
+  <img src="docs/images/architecture.svg" alt="Architecture: the CLI and the desktop app are two front ends of one core (pipishrimp-core), which drives the runtime, the engine and the plugins" width="860">
+</p>
 
 ## What it can do
 
