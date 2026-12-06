@@ -205,8 +205,26 @@ Command Code, Grok, opencode, Cursor Agent, Qwen Code, GitHub Copilot CLI) and, 
 prompt non-interactively, whether it can run as an ACP server and how it lists its models. The commands come
 from each tool's own `--help`. By default nothing is run, only PATH is searched. `--probe` also runs
 `<tool> --version` (without the credentials of the session you are in; some tools update themselves when
-started), and `--json` prints the list for scripts. This is the first step of letting pipishrimp hand work
-to those tools; it does not start any of them for a task.
+started), and `--json` prints the list for scripts. This does not start any of them.
+
+### Handing a task to those tools: `pipishrimp relay`
+
+```bash
+pipishrimp relay "fix the failing test in calc.py" --chain agy,cursor-agent --accept "python3 check.py"
+```
+
+The first agent works in a new git worktree on a branch `relay/...` (started from your last commit; your own
+checkout is never touched). When it stops, pipishrimp itself runs the `--accept` command; what the agent says
+about its own work is not the result. If it passes, the relay ends. If not, the next agent in the chain gets the
+task plus a handoff made of facts: the files the previous agent changed (from git), the real acceptance output,
+and the previous agent's last words labelled as an unverified claim (left out when it crashed or hit
+`--stage-timeout`). At the end you get the branch to review (`git diff`) and keep (`git merge`).
+
+Only agents it has been run with unattended are accepted (`claude`, `agy`, `cursor-agent`); the others are refused
+rather than started with guessed flags. The agents run with your own logins, and without the credential variables of
+the session you start the relay from. Be aware they can edit files and run commands in that worktree without
+asking. On small bug fixes a relay saves neither time nor tokens (we measured it); it is for when one agent
+fails, runs out of time or hits a limit and another should pick up with the work checked.
 
 ## Orchestrator mode
 

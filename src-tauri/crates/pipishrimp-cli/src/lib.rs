@@ -17,6 +17,7 @@ pub mod plugin_cmds;
 pub mod plugin_mcp_cmds;
 pub mod plugin_net;
 pub mod plugin_trust;
+pub mod relay;
 pub mod research;
 pub mod session;
 pub mod tui;
