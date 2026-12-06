@@ -10,8 +10,8 @@
         {
           "version": "1.0.0",
           "url": "packages/browser-1.0.0.tar.gz",
-          "sha256": "5773fd48d6747a12823ff6e6b8b13437b1db365701c5a6eb525364c0bf1f9938",
-          "size": 3789,
+          "sha256": "6fb68a571484ba38324ed7d0f325de6ff62137c94115015f841e70e4c29c59b2",
+          "size": 4076,
           "compat": {
             "pipishrimp": ">=0.1.1",
             "protocol": 1

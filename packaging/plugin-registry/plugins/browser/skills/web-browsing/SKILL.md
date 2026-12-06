@@ -33,6 +33,9 @@ The `browser__playwright__*` tools drive a real Chrome window that the user can 
 - Fill several fields with one `browser_fill_form` call.
 - After an action, check the result with `browser_find` or `browser_snapshot` before you report success.
 - Use `browser_wait_for` for slow pages instead of repeating actions.
+- A download is saved in the browser's own folder: the reply says `Downloaded file <name> to "<path>"`.
+  Files there are deleted when the folder grows, so if the user wants the file, copy it with a shell
+  command to the folder they name (or the project), then tell them where it is.
 
 ## Safety
 
@@ -46,7 +49,9 @@ The `browser__playwright__*` tools drive a real Chrome window that the user can 
 
 ## Problems
 
-- "Browser is already in use": another session holds the same profile. Ask the user to close it.
+- "Browser is already in use": another pipishrimp in the same project folder (the desktop app or a
+  terminal) has this browser open. Ask the user to close that browser window, or that session, then try
+  again.
 - "Chromium distribution 'chrome' is not found": Google Chrome is not installed. Do not run the
   `npx playwright install chrome` the error suggests (it installs software system-wide and needs admin
   rights). Tell the user to install Google Chrome, then ask again. If they use Microsoft Edge instead,

@@ -54,8 +54,10 @@ desktop. It was removed in the 2026-12 desktop rewrite.
   still rejects a request over images, it is retried once without them and that endpoint and model get
   no images for the rest of the process. A request keeps the newest four images, each counted as ~1.6k
   tokens for compaction. The desktop shows the screenshot under the tool call.
-- The `browser` plugin writes snapshots, screenshots and console logs to `{data_dir}/output`
-  (`<data dir>/plugins/browser/data/output`), never into the project.
+- The `browser` plugin writes screenshots, downloads and console logs to `{data_dir}/output`
+  (`<data dir>/plugins/browser/data/output`), never into the project, and names them by absolute path
+  (`--file-paths absolute`). Old files there are deleted past 50 MiB, so the skill has the model copy a
+  download the user wants to keep to the folder they name (checked: download, then `cp` into the project).
 
 ## Permissions
 
@@ -84,7 +86,9 @@ against a Chromium started with a debugging port (`--browserUrl`), not through `
 
 Big pages were run the same way against github.com: `browser_navigate` to the Playwright releases page,
 `browser_snapshot` (129 KB, cut at 64 KiB), `read_cut_output` with `find: "Next"` (found the "Next page" link
-past the cut), `browser_click` on its ref, which opened page 2.
+past the cut), `browser_click` on its ref, which opened page 2. The `chrome` plugin (pointed at a Chromium with
+a debugging port) did the same: `take_snapshot` cut at 65,507 of 110,950 bytes, `read_cut_output` found
+`uid=1_2816 link "Next page"`, and `click` on that uid opened page 2.
 
 The screenshot path was checked the same way: `browser_take_screenshot` through the real server, with
 fake OpenAI and Anthropic providers that report the image they received (a 1280x720 PNG), and in the
