@@ -13,7 +13,7 @@ Rust · Tokio · Tauri 2 · React/TypeScript · Multi-provider LLMs · Tool call
 </div>
 
 **中文简介**：`pipishrimp` 是一个本地优先的编程 agent：终端里读写你的项目、运行命令，破坏性操作前先问你；
-支持多家模型服务商（含国内的 Kimi、智谱、MiniMax 等，可选国内或海外端点）、多 agent 编排（实时节点图）、
+支持多家模型服务商（国内的 Kimi、智谱、MiniMax、阶跃星辰、通义千问、豆包、SiliconFlow 等，设置时可选国内或海外端点）、多 agent 编排（实时节点图）、
 用量和费用统计与提示缓存。桌面端只是同一个核心的显示和控制界面。
 安装：`brew tap mammut001/tap && brew trust mammut001/tap && brew install pipishrimp`。
 **[完整中文说明 →](README.zh-CN.md)**
@@ -44,7 +44,13 @@ behaviour is defined.
 
 ## What it can do
 
-- **Multi-provider LLMs**: Anthropic, Gemini, MiniMax and OpenAI-compatible endpoints, with streaming and tool calls.
+- **Multi-provider LLMs**: Anthropic, OpenAI, Gemini, xAI Grok, DeepSeek, Groq, OpenRouter, and the Chinese providers
+  Moonshot / Kimi, Zhipu GLM, MiniMax, StepFun, Alibaba Qwen, Doubao and SiliconFlow, plus any OpenAI- or
+  Anthropic-compatible endpoint, with streaming and tool calls. The setup screens ("step n of 5") put the endpoint
+  before the key and, for providers that run a mainland and a global platform with separate accounts, let you pick
+  China or Global.
+- **Working folder**: the status line shows the folder you are in; `/cd <folder>` moves to another one and
+  `/cd --new <name>` starts a new project there, each with its own session, tools and `AGENTS.md`.
 - **Local tools**: shell, files, grep/glob, code execution, MCP servers.
 - **Permissions**: ask, auto-edit or allow-all; destructive commands are always flagged.
 - **Project context**: `AGENTS.md` / `CLAUDE.md` are loaded like the TUI does (`pipishrimp context`).
