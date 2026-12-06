@@ -37,12 +37,25 @@ fn dim() -> Style {
     Style::default().add_modifier(Modifier::DIM)
 }
 
+/// "  (China)" when the URL is one of the provider's presets, else empty.
+fn region_tag(s: &OnboardState) -> String {
+    match (s.provider, s.region_index()) {
+        (Some(p), Some(i)) if p.regions.len() > 1 => format!("  ({})", p.regions[i].label),
+        _ => String::new(),
+    }
+}
+
 #[allow(clippy::needless_late_init)]
 pub fn draw(f: &mut Frame, s: &OnboardState) {
     let area = f.area();
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" pipishrimp setup ");
+    let title = match s.step.numbered() {
+        Some((n, name)) => format!(
+            " pipishrimp setup \u{b7} step {n} of {} \u{b7} {name} ",
+            Step::TOTAL
+        ),
+        None => " pipishrimp setup ".to_string(),
+    };
+    let block = Block::default().borders(Borders::ALL).title(title);
     let inner = block.inner(area);
     f.render_widget(block, area);
     let [body, footer] =
@@ -72,7 +85,22 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
             if list.is_empty() {
                 lines.push(Line::from(Span::styled("no match", dim())));
             }
-            for (i, p) in list.iter().enumerate() {
+            // The catalog is longer than a small terminal: show a window that follows the selection.
+            let rows = (body.height as usize).saturating_sub(2);
+            let (start, vis) = if list.len() <= rows {
+                (0, list.len())
+            } else {
+                let vis = rows.saturating_sub(2).max(1);
+                let start = s.selected.saturating_sub(vis - 1).min(list.len() - vis);
+                (start, vis)
+            };
+            if start > 0 {
+                lines.push(Line::from(Span::styled(
+                    format!("  ... {start} more above"),
+                    dim(),
+                )));
+            }
+            for (i, p) in list.iter().enumerate().skip(start).take(vis) {
                 let sel = i == s.selected;
                 let st = if sel {
                     Style::default()
@@ -93,6 +121,12 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
                 }
                 lines.push(Line::from(spans));
             }
+            if start + vis < list.len() {
+                lines.push(Line::from(Span::styled(
+                    format!("  ... {} more below", list.len() - start - vis),
+                    dim(),
+                )));
+            }
             hint = "Up/Down: select   type: filter   Enter: choose   Esc: back";
         }
         Step::ApiKey => {
@@ -102,6 +136,11 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
                 format!("hint: {}", p.key_hint),
                 dim(),
             )));
+            lines.push(Line::from(vec![
+                Span::styled("endpoint: ", dim()),
+                Span::raw(s.base_url.clone()),
+                Span::styled(region_tag(s), dim()),
+            ]));
             lines.push(Line::from(""));
             let shown = if s.key_from_env {
                 format!("(from ${})", p.env_var)
@@ -118,10 +157,15 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
         }
         Step::BaseUrl => {
             let p = s.provider.expect("provider chosen");
-            lines.push(Line::from("Base URL"));
+            lines.push(Line::from(format!("{} endpoint", p.name)));
             if p.needs_base_url() {
                 lines.push(Line::from(Span::styled(
                     "required for this provider",
+                    dim(),
+                )));
+            } else if p.regions.len() > 1 {
+                lines.push(Line::from(Span::styled(
+                    "separate accounts: a key from one region is rejected by the other",
                     dim(),
                 )));
             } else {
@@ -131,8 +175,35 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
                 )));
             }
             lines.push(Line::from(""));
+            let cur = s.region_index();
+            for (i, r) in p.regions.iter().enumerate() {
+                let sel = cur == Some(i);
+                let st = if sel {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "{} {:<16} {}",
+                        if sel { ">" } else { " " },
+                        r.label,
+                        r.base_url
+                    ),
+                    st,
+                )));
+            }
+            if !p.regions.is_empty() {
+                lines.push(Line::from(""));
+            }
             lines.push(Line::from(format!("URL: {}_", s.base_url)));
-            hint = "Enter: continue   Esc: back";
+            hint = if p.regions.len() > 1 {
+                "Up/Down: region   type: edit the URL   Enter: continue   Esc: back"
+            } else {
+                "type: edit the URL   Enter: continue   Esc: back"
+            };
         }
         Step::Model => {
             lines.push(Line::from("Model"));
@@ -195,6 +266,16 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
                     format!("{} / {} / key {}", p.name, s.model, mask_key(&s.api_key)),
                     dim(),
                 )));
+                lines.push(Line::from(Span::styled(
+                    format!("endpoint: {}{}", s.base_url, region_tag(s)),
+                    dim(),
+                )));
+                if p.regions.len() > 1 && matches!(s.validation, Validation::Failed(_)) {
+                    lines.push(Line::from(Span::styled(
+                        "Keys from the China and Global platforms are not interchangeable: Esc twice to change the endpoint.",
+                        dim(),
+                    )));
+                }
             }
             hint = match s.validation {
                 Validation::Idle => "Enter: validate   s: save without validating   Esc: back",
@@ -238,7 +319,11 @@ mod tests {
     use ratatui::Terminal;
 
     fn dump(s: &OnboardState) -> String {
-        let mut t = Terminal::new(TestBackend::new(70, 20)).unwrap();
+        dump_sized(s, 70, 20)
+    }
+
+    fn dump_sized(s: &OnboardState, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         t.draw(|f| draw(f, s)).unwrap();
         let buf = t.backend().buffer().clone();
         (0..buf.area.height)
@@ -263,6 +348,7 @@ mod tests {
         let mut s = OnboardState::new(Box::new(|_| None));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // endpoint
         s.on_paste("sk-ant-SUPERSECRETVALUE-9f3a");
         let out = dump(&s);
         assert!(out.contains("9f3a"));
@@ -286,6 +372,7 @@ mod tests {
         }));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // endpoint
         let out = dump(&s);
         assert!(out.contains("$ANTHROPIC_API_KEY") && !out.contains("ENVSECRET"));
     }
@@ -294,7 +381,7 @@ mod tests {
     fn provider_list_is_clean() {
         let mut s = OnboardState::new(Box::new(|_| None)).with_configured(Some("groq".into()));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        let out = dump(&s);
+        let out = dump_sized(&s, 70, 34);
         assert!(
             !out.contains("(groq)") && !out.contains("(zhipu)") && !out.contains("(anthropic)"),
             "{out}"
@@ -320,6 +407,7 @@ mod tests {
             .with_saved_keys(Box::new(|_| Some("sk-ant-SECRETSECRET-wxyz".into())));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // endpoint
         let out = dump(&s);
         assert!(
             out.contains("wxyz") && out.contains("saved in keychain"),
@@ -333,15 +421,99 @@ mod tests {
         let mut s = OnboardState::new(Box::new(|_| None));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // endpoint
         s.on_paste("k");
-        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // key
         s.set_live_models((0..40).map(|i| format!("model-{i:02}")).collect());
         s.model = "model-30".into();
         let out = dump(&s);
         assert!(
             out.contains("> model-30") && out.contains("more above") && out.contains("more below"),
             "{out}"
+        );
+    }
+
+    fn enter() -> KeyEvent {
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn every_numbered_screen_says_which_step_of_five_it_is() {
+        let mut s = OnboardState::new(Box::new(|_| None));
+        assert!(
+            !dump(&s).contains("step "),
+            "the welcome screen has no number"
+        );
+        s.on_key(enter());
+        assert!(dump(&s).contains("step 1 of 5"));
+        s.on_key(enter());
+        assert!(dump(&s).contains("step 2 of 5"));
+        s.on_key(enter());
+        assert!(dump(&s).contains("step 3 of 5"));
+        s.on_paste("k");
+        s.on_key(enter());
+        assert!(dump(&s).contains("step 4 of 5"));
+        s.on_key(enter());
+        assert!(dump(&s).contains("step 5 of 5"));
+    }
+
+    #[test]
+    fn the_endpoint_is_shown_before_and_next_to_the_key() {
+        let mut s = OnboardState::new(Box::new(|_| None));
+        assert!(s.start_at_provider("moonshot"));
+        let out = dump(&s);
+        assert!(
+            out.contains("China") && out.contains("Global") && out.contains("api.moonshot.ai"),
+            "{out}"
+        );
+        assert!(out.contains("> China"), "default region is selected: {out}");
+        s.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        s.on_key(enter());
+        let out = dump(&s);
+        assert!(
+            out.contains("endpoint: https://api.moonshot.ai/v1  (Global)"),
+            "the key screen names the endpoint and region: {out}"
+        );
+    }
+
+    #[test]
+    fn a_failed_check_on_a_two_region_provider_points_at_the_endpoint() {
+        let mut s = OnboardState::new(Box::new(|_| None));
+        assert!(s.start_at_provider("zhipu"));
+        s.on_key(enter());
+        s.on_paste("id.secret");
+        s.on_key(enter());
+        s.on_key(enter());
+        s.set_validation(Err("401".into()));
+        let out = dump(&s);
+        assert!(out.contains("not interchangeable"), "{out}");
+        assert!(out.contains("open.bigmodel.cn"), "{out}");
+    }
+
+    #[test]
+    fn a_short_terminal_scrolls_the_provider_list_with_the_selection() {
+        let mut s = OnboardState::new(Box::new(|_| None));
+        s.on_key(enter());
+        let n = s.visible_providers().len();
+        assert!(n > 12);
+        let top = dump_sized(&s, 70, 14);
+        assert!(
+            top.contains("> Anthropic") && top.contains("more below"),
+            "{top}"
+        );
+        assert!(!top.contains("more above"), "{top}");
+        for _ in 0..n - 1 {
+            s.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        let last = s.visible_providers()[n - 1].name;
+        let bottom = dump_sized(&s, 70, 14);
+        assert!(
+            bottom.contains(&format!("> {last}")),
+            "the selection stays visible: {bottom}"
+        );
+        assert!(
+            bottom.contains("more above") && !bottom.contains("more below"),
+            "{bottom}"
         );
     }
 }

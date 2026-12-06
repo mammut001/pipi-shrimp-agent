@@ -87,6 +87,26 @@ Other commands: `login`, `logout`, `config` (`show`, `export`, `set`), `models`,
 `context`, `plugin`. `pipishrimp <command> --help` is the source of truth for
 the options of each command; this document may lag behind it.
 
+## First run: the setup screens
+
+`pipishrimp` (first run), `pipishrimp login` and `/provider` open the same five steps; the title bar says which one
+you are on ("step 3 of 5"):
+
+1. **Provider**: type to filter. Besides Anthropic, OpenAI, DeepSeek, Gemini, OpenRouter and the two "compatible"
+   entries there are Moonshot / Kimi, Zhipu GLM, MiniMax, **StepFun**, **Alibaba Qwen** (DashScope), **Doubao**
+   (Volcengine Ark) and **SiliconFlow**, plus **xAI Grok** (xAI's models) and **Groq** (groq.com's fast inference of
+   open models, a different company; typing "grok" finds both).
+2. **Endpoint**: the base URL the key will be sent to. Several providers run a mainland platform and a global one
+   with separate accounts, and a key from one is rejected by the other, so the endpoint comes before the key:
+   Moonshot (`api.moonshot.cn` / `api.moonshot.ai`), MiniMax (`api.minimaxi.com` / `api.minimax.io`), Zhipu
+   (`open.bigmodel.cn` / `api.z.ai`), StepFun (`api.stepfun.com` / `api.stepfun.ai`), Qwen (`dashscope.aliyuncs.com` /
+   `dashscope-intl.aliyuncs.com`) and SiliconFlow (`api.siliconflow.cn` / `api.siliconflow.com`) offer **Up/Down** to pick the region; any URL can also be typed. Choosing the
+   provider you already use keeps the endpoint saved in `config.toml`.
+3. **API key**: the endpoint is shown right above the key field.
+4. **Model**: the provider's live model list.
+5. **Check**: an optional test request. If it fails on a two-region provider the screen reminds you to try the other
+   endpoint.
+
 ## Permission modes
 
 pipishrimp runs in **turbo mode by default**: every tool call (file writes,
