@@ -111,3 +111,41 @@ fn read_file_resolves_wsl_mnt_work_dir_on_windows() {
 
     fs::remove_dir_all(root).expect("temp root should be removed");
 }
+
+fn numbered(n: usize) -> String {
+    (1..=n).map(|i| format!("line {i}\n")).collect()
+}
+
+#[test]
+fn slice_returns_a_file_that_fits_unchanged() {
+    let text = numbered(10);
+    assert_eq!(slice_for_read(&text, None, None, 30_000), text);
+    assert_eq!(slice_for_read(&text, None, None, 0), text);
+}
+
+#[test]
+fn slice_cuts_a_long_file_at_a_line_and_says_how_to_continue() {
+    let text = numbered(1000);
+    let out = slice_for_read(&text, None, None, 100);
+    assert!(out.starts_with("line 1\n"));
+    assert!(out.contains("[showing lines 1-"));
+    assert!(out.contains("of 1000; call read_file again with offset="));
+    assert!(out.chars().count() < 200);
+}
+
+#[test]
+fn slice_honours_offset_and_limit() {
+    let text = numbered(100);
+    let out = slice_for_read(&text, Some(10), Some(3), 30_000);
+    assert_eq!(out, "line 10\nline 11\nline 12\n[showing lines 10-12 of 100; call read_file again with offset=13 to continue]");
+    let tail = slice_for_read(&text, Some(98), Some(50), 30_000);
+    assert!(tail.ends_with("[showing lines 98-100 of 100]"));
+}
+
+#[test]
+fn slice_past_the_end_and_one_huge_line() {
+    assert!(slice_for_read(&numbered(3), Some(9), None, 100).contains("past the end"));
+    let long = "x".repeat(500);
+    let out = slice_for_read(&long, None, None, 100);
+    assert!(out.starts_with(&"x".repeat(100)) && out.len() < 200);
+}
