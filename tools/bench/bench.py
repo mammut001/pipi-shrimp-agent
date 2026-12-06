@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Run `pipishrimp run` on benchmark tasks with the real API and report pass rate, requests and cost.
+
+    bench.py --bin $(which pipishrimp) --models claude-haiku-5-5,claude-sonnet-5-5 --reps 3 \
+             --tasks easy,hard --out /tmp/bench-1
+    bench.py ... --real tasks/real.jsonl --python /path/to/venv/bin/python      # real repository tasks
+    bench.py ... --variant default= --variant minimal=PIPISHRIMP_HARNESS=bash    # compare settings
+
+What is measured (per run): the acceptance result (re-checked here, not taken from the agent), requests,
+and the cost computed from the provider's own usage numbers (PIPISHRIMP_USAGE_LOG), not from the CLI's
+estimate. Every run uses its own temporary config and data directory, so the real database is never
+touched; the signed binary reads the API key from the keychain, so do not point this at an unsigned
+dev build. Costs real money: a run of the easy set on Haiku is a few cents, Opus costs several times more.
+"""
+import argparse, json, os, random, re, shutil, statistics as st, subprocess, sys, tempfile, threading, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import synthetic  # noqa: E402
+
+PRICING = os.environ.get("BENCH_PRICING") or os.path.expanduser("~/Library/Application Support/pipi-shrimp-agent/model_pricing.json")
+
+
+def price_of(model):
+    """USD per million tokens (input, output, cache read, cache write 5m) from the CLI's own price table."""
+    table = json.load(open(PRICING))["models"]
+    base = re.sub(r"-(\d)-(\d)$", r"-\1.\2", model)       # claude-sonnet-5-5 -> claude-sonnet-5.5
+    for key in (f"anthropic/{base}", base, model):
+        if key in table:
+            p = table[key]
+            return p["in"], p["out"], p.get("cache_read") or p["in"], p.get("cache_write") or p["in"]
+    raise SystemExit(f"no price for {model} in {PRICING}")
+
+
+def usage_rows(path):
+    """One row per request: plain input, cache write (+ its 1h part), cache read, output, thinking."""
+    rows, cc = [], {}
+    if not os.path.exists(path):
+        return rows
+    for line in open(path):
+        try:
+            j = json.loads(line)
+        except ValueError:
+            continue
+        u = j["usage"]
+        if j["kind"] == "start":
+            cc = u.get("cache_creation") or {}
+        elif j["kind"] == "delta":
+            rows.append(dict(inp=u.get("input_tokens", 0), cw=u.get("cache_creation_input_tokens", 0),
+                             cw1=cc.get("ephemeral_1h_input_tokens", 0), cr=u.get("cache_read_input_tokens", 0),
+                             out=u.get("output_tokens", 0),
+                             think=(u.get("output_tokens_details") or {}).get("thinking_tokens", 0)))
+    return rows
+
+
+def cost_of(model, rows):
+    i, o, cr, cw = price_of(model)
+    return sum(r["inp"] * i + (r["cw"] - r["cw1"]) * cw + r["cw1"] * i * 2 + r["cr"] * cr + r["out"] * o for r in rows) / 1e6
+
+
+def real_task(spec, workdir, python, cache):
+    """The parent tree of a bug-fix commit, without git history, plus the commit's test changes."""
+    name = spec["name"]
+    clone = os.path.join(cache, name)
+    os.makedirs(workdir, exist_ok=True)
+    arch = subprocess.Popen(["git", "archive", spec["parent"]], cwd=clone, stdout=subprocess.PIPE)
+    subprocess.run(["tar", "-x", "-C", workdir], stdin=arch.stdout, check=True)
+    arch.wait()
+    patch = os.path.join(os.path.dirname(workdir), "test.patch")
+    open(patch, "w").write(spec["test_patch"])
+    subprocess.run(["git", "apply", "--whitespace=nowarn", patch], cwd=workdir, check=True)
+    files = " ".join(spec["test_files"])
+    cmd = f"PYTHONPATH=. {python} -m pytest -q -x -p no:cacheprovider {files}"
+    prompt = (f"This is the source of the Python library {name}. The test(s) {files} currently fail. "
+              f"Here is the report of the problem:\n\n{spec['issue']}\n\n"
+              f"Fix the bug in the library source so the failing test passes. Do not change the tests. "
+              f"Run the tests with: {cmd}")
+    return prompt, [cmd]
+
+
+def run_one(a, job):
+    model, variant, env_extra, tid, rep, maker = job
+    d = os.path.join(a.out, "runs", f"{variant}__{model}__{tid}__{rep}")
+    shutil.rmtree(d, ignore_errors=True)
+    for x in ("cfg", "data", "work"):
+        os.makedirs(os.path.join(d, x))
+    open(os.path.join(d, "cfg", "config.toml"), "w").write(f'provider = "anthropic"\nmodel = "{model}"\n')
+    prompt, accept = maker(os.path.join(d, "work"))
+    log = os.path.join(d, "usage.log")
+    cmd = [a.bin, "run", prompt, "--model", model, "--no-context-files", "--no-plugins", "--offline", "--max-rounds", str(a.max_rounds)]
+    for c in accept:
+        cmd += ["--accept", c]
+    env = dict(os.environ, PIPISHRIMP_CONFIG_DIR=os.path.join(d, "cfg"), PIPI_SHRIMP_DATA_DIR=os.path.join(d, "data"),
+               PIPISHRIMP_USAGE_LOG=log, **env_extra)
+    for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
+        env.pop(k, None)
+    t0 = time.time()
+    try:
+        p = subprocess.run(cmd, cwd=os.path.join(d, "work"), env=env, capture_output=True, text=True, timeout=a.timeout)
+        rc, out = p.returncode, p.stdout + "\n--stderr--\n" + p.stderr
+    except subprocess.TimeoutExpired:
+        rc, out = 124, "timeout"
+    open(os.path.join(d, "out.txt"), "w").write(out)
+    ok = all(subprocess.run(c, shell=True, cwd=os.path.join(d, "work"), capture_output=True).returncode == 0 for c in accept)
+    rows = usage_rows(log)
+    return dict(model=model, variant=variant, task=tid, rep=rep, exit=rc, accepted=ok, secs=round(time.time() - t0, 1),
+                requests=len(rows), out_tokens=sum(r["out"] for r in rows), cost=cost_of(model, rows) if rows else None)
+
+
+def summarize(results):
+    groups = {}
+    for r in results:
+        groups.setdefault((r["model"], r["variant"]), []).append(r)
+    print(f"\n{'model':20} {'variant':12} {'runs':>4} {'passed':>10} {'req/run':>7} {'out tok':>8} {'$/run':>8} {'secs':>6}")
+    for (m, v), xs in sorted(groups.items()):
+        ok = sum(r["accepted"] for r in xs)
+        costs = [r["cost"] for r in xs if r["cost"] is not None]
+        print(f"{m:20} {v:12} {len(xs):>4} {ok:>4}/{len(xs):<4}({100*ok//len(xs):>3}%) {st.mean(r['requests'] for r in xs):>5.1f} "
+              f"{st.mean(r['out_tokens'] for r in xs):>8.0f} {st.mean(costs) if costs else float('nan'):>8.4f} {st.mean(r['secs'] for r in xs):>6.1f}")
+    by_task = {}
+    for r in results:
+        by_task.setdefault(r["task"], []).append(r["accepted"])
+    print("\nper task (passed/runs, all models and variants):")
+    print("  " + "  ".join(f"{t}={sum(v)}/{len(v)}" for t, v in sorted(by_task.items())))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--bin", required=True, help="the signed pipishrimp binary")
+    ap.add_argument("--models", default="claude-haiku-5-5")
+    ap.add_argument("--tasks", default=None, help="comma list of: easy, hard, long, or task names (default: easy; none with --real)")
+    ap.add_argument("--real", help="JSON-lines file of real tasks made by mine.py")
+    ap.add_argument("--python", help="python with pytest, for the real tasks")
+    ap.add_argument("--cache", default=os.environ.get("BENCH_CACHE", os.path.expanduser("~/.cache/pipishrimp-bench")))
+    ap.add_argument("--variant", action="append", default=[], help="name=ENV=val,ENV2=val2 (empty value list = defaults)")
+    ap.add_argument("--reps", type=int, default=1)
+    ap.add_argument("--parallel", type=int, default=4)
+    ap.add_argument("--max-rounds", type=int, default=40)
+    ap.add_argument("--timeout", type=int, default=600)
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+
+    variants = []
+    for v in a.variant or ["default="]:
+        name, _, rest = v.partition("=")
+        variants.append((name or "default", dict(kv.split("=", 1) for kv in rest.split(",") if "=" in kv)))
+    tasks = []
+    groups = {"easy": synthetic.EASY, "hard": synthetic.HARD, "long": synthetic.LONG}
+    for t in (a.tasks if a.tasks is not None else ("" if a.real else "easy")).split(","):
+        t = t.strip()
+        if t in groups:
+            tasks += groups[t]
+        elif t:
+            tasks += [x for g in groups.values() for x in g if x[0] == t]
+    if a.real:
+        if not a.python:
+            sys.exit("--real needs --python (a python with pytest installed)")
+        for line in open(a.real):
+            spec = json.loads(line)
+            tasks.append((spec["id"], (lambda s: lambda d: real_task(s, d, a.python, a.cache))(spec)))
+    if not tasks:
+        sys.exit("no tasks selected")
+
+    jobs = [(m, vn, ve, tid, r, mk) for m in a.models.split(",") for vn, ve in variants for tid, mk in tasks for r in range(a.reps)]
+    random.Random(1).shuffle(jobs)
+    os.makedirs(a.out, exist_ok=True)
+    print(f"{len(jobs)} runs ({len(tasks)} tasks x {len(variants)} variants x {len(a.models.split(','))} models x {a.reps} reps)", flush=True)
+    results, lock, sem = [], threading.Lock(), threading.Semaphore(a.parallel)
+
+    def work(j):
+        with sem:
+            r = run_one(a, j)
+        with lock:
+            results.append(r)
+            open(os.path.join(a.out, "results.jsonl"), "a").write(json.dumps(r) + "\n")
+            print(f"  {len(results):>3}/{len(jobs)} {r['variant']}/{r['model']}/{r['task']} {'ok' if r['accepted'] else 'FAILED'} ${r['cost'] or 0:.4f}", flush=True)
+
+    ts = [threading.Thread(target=work, args=(j,)) for j in jobs]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    summarize(results)
+
+
+if __name__ == "__main__":
+    main()

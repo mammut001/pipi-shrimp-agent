@@ -1,0 +1,55 @@
+# Agent benchmark
+
+Runs `pipishrimp run` on tasks with the real API and reports, per model and setting: pass rate (the acceptance
+command is re-run here, not taken from the agent), requests per run, output tokens, **cost computed from the
+provider's own usage numbers** (`PIPISHRIMP_USAGE_LOG`, not the CLI's estimate) and time.
+
+```bash
+tools/bench/bench.py --bin "$(which pipishrimp)" --models claude-haiku-5-5,claude-sonnet-5-5 \
+    --tasks easy,hard --reps 3 --out /tmp/bench-1
+# compare two settings of the same binary
+tools/bench/bench.py --bin "$(which pipishrimp)" --tasks long --reps 3 --out /tmp/bench-2 \
+    --variant default= --variant short-cache=PIPISHRIMP_CACHE_TTL=5m
+```
+
+It costs real money (a few cents per run on Haiku, several times more on Opus) and needs the **signed**
+`pipishrimp` (the key comes from the keychain; never use an unsigned dev build). Every run gets its own temp
+config and data directory, so your real sessions are not touched.
+
+## Tasks
+
+| group | what | notes |
+| --- | --- | --- |
+| `easy` | fix a bug, implement a function, rename across files, CSV to JSON, shell script, refactor | every current model passes all of them; they catch regressions in cost and plumbing |
+| `hard` | a 60,000-line log needle, a mutable-default bug with a misleading traceback, an 11-file rename, a 30,000-row CSV, interval merging, finding the culprit commit in git history | also all passed on Sonnet 5.5 and Haiku 5.5 (2026-12-06): still no separation between models |
+| `long` | big outputs: a code base question, TODO counting over 30 files, a long test run whose failure is printed last | for cost of large tool outputs and context growth |
+
+Expected answers are kept outside the work directory (`../_expected`) so the agent cannot read them, and each
+fixture is checked to FAIL its acceptance command before anyone touches it (a task that passes untouched
+proves nothing).
+
+## Real repository tasks (`--real`)
+
+Synthetic tasks are too easy to tell models or harness settings apart. `mine.py` builds tasks from the
+real bug-fix history of small Python libraries: a commit that changed one source file and a test; at its
+parent the new test fails, with the fix it passes (both are run to check). The agent gets the parent tree
+**without git history** (so the fix cannot be looked up), the failing test and the commit message as the
+issue text.
+
+```bash
+python3 -m venv /tmp/benchenv && /tmp/benchenv/bin/pip install pytest
+tools/bench/mine.py --python /tmp/benchenv/bin/python --repo https://github.com/pytoolz/toolz \
+    --src toolz --tests toolz/tests --limit 4 >> tools/bench/tasks/real.jsonl
+tools/bench/bench.py --bin "$(which pipishrimp)" --real tools/bench/tasks/real.jsonl \
+    --python /tmp/benchenv/bin/python --models claude-sonnet-5-5 --reps 3 --out /tmp/bench-3
+```
+
+First baseline (2026-12-06, 15 tasks from toolz, boltons, tabulate and more-itertools; Sonnet 5.5 and Haiku 5.5, one run each):
+all passed again, so pass rate still does not separate these models; what the real tasks do show is cost: they cost 3 to 20 times
+a synthetic task, and one two-line fix cost $0.18 because the model read a 4,000-line module with one `read_file` call (about
+62,000 tokens, 88% of the run's cost). The task data is not committed (it embeds third-party test diffs); `mine.py` regenerates it.
+Commit messages often name the faulty function, so these tasks are easier than real issue reports.
+
+Mining clones public repositories and runs their test suites, and the benchmark then lets an agent work in
+them with all permissions: that is third-party code executing on your machine. Do it in a throwaway
+environment, and only for repositories you are happy to run.
