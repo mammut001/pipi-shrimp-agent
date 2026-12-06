@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 700" width="1000" height="700" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <marker id="d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect width="1000" height="700" rx="16" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="500" y="38" text-anchor="middle" font-size="20" font-weight="700" fill="#0f172a">pipishrimp: one core, two front ends</text>
+
+  <!-- front ends -->
+  <rect x="60" y="70" width="400" height="104" rx="12" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="260" y="98" text-anchor="middle" font-size="16" font-weight="700" fill="#1e3a8a">pipishrimp (CLI)</text>
+  <text x="260" y="122" text-anchor="middle" font-size="13" fill="#334155">terminal chat (TUI) · run --accept · research · login</text>
+  <text x="260" y="142" text-anchor="middle" font-size="13" fill="#334155">orchestrator graph · /goal · /usage</text>
+  <text x="260" y="162" text-anchor="middle" font-size="12" fill="#64748b">Rust · ratatui · works on its own</text>
+
+  <rect x="540" y="70" width="400" height="104" rx="12" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.5"/>
+  <text x="740" y="98" text-anchor="middle" font-size="16" font-weight="700" fill="#4c1d95">PiPi Shrimp desktop</text>
+  <text x="740" y="122" text-anchor="middle" font-size="13" fill="#334155">sessions · chat · agents panel (worker graph)</text>
+  <text x="740" y="142" text-anchor="middle" font-size="13" fill="#334155">a display and control layer, no engine of its own</text>
+  <text x="740" y="162" text-anchor="middle" font-size="12" fill="#64748b">Tauri 2 · React · spawns the bundled sidecar</text>
+
+  <!-- arrows to core -->
+  <path d="M260 174 L260 226 L420 226 L420 250" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#a)"/>
+  <text x="270" y="216" font-size="12" fill="#475569">core protocol (JSON-RPC)</text>
+  <path d="M740 174 L740 226 L580 226 L580 250" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#a)"/>
+  <text x="752" y="200" font-size="12" fill="#475569">bundled sidecar: pipishrimp serve</text>
+  <text x="752" y="216" font-size="12" fill="#475569">JSON-RPC over stdio</text>
+
+  <!-- core -->
+  <rect x="60" y="250" width="880" height="96" rx="12" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5"/>
+  <text x="500" y="278" text-anchor="middle" font-size="16" font-weight="700" fill="#064e3b">pipishrimp-core</text>
+  <text x="500" y="302" text-anchor="middle" font-size="13" fill="#334155">sessions · permissions (ask / auto-edit / allow-all) · goals · orchestrator · context files · protocol server</text>
+  <text x="500" y="324" text-anchor="middle" font-size="12" fill="#64748b">one place where behaviour is defined; wire types in pipishrimp-protocol</text>
+
+  <!-- middle layer -->
+  <path d="M250 346 L250 390" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#a)"/>
+  <path d="M500 346 L500 390" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#a)"/>
+  <path d="M750 346 L750 390" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#a)"/>
+
+  <rect x="60" y="390" width="380" height="118" rx="12" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="250" y="418" text-anchor="middle" font-size="15" font-weight="700" fill="#78350f">pipishrimp-runtime</text>
+  <text x="250" y="442" text-anchor="middle" font-size="13" fill="#334155">the agent loop: model call, tool call, repeat</text>
+  <text x="250" y="462" text-anchor="middle" font-size="13" fill="#334155">main agent hands work to workers</text>
+  <text x="250" y="482" text-anchor="middle" font-size="12" fill="#64748b">explore · code · review · general · your own names</text>
+
+  <rect x="460" y="390" width="270" height="118" rx="12" fill="#fff1f2" stroke="#f43f5e" stroke-width="1.5"/>
+  <text x="595" y="418" text-anchor="middle" font-size="15" font-weight="700" fill="#881337">pipishrimp-engine</text>
+  <text x="595" y="442" text-anchor="middle" font-size="13" fill="#334155">providers and streaming</text>
+  <text x="595" y="462" text-anchor="middle" font-size="13" fill="#334155">tools · MCP · prompt cache</text>
+  <text x="595" y="482" text-anchor="middle" font-size="12" fill="#64748b">SQLite sessions · price table</text>
+
+  <rect x="750" y="390" width="190" height="118" rx="12" fill="#f0fdfa" stroke="#14b8a6" stroke-width="1.5"/>
+  <text x="845" y="418" text-anchor="middle" font-size="15" font-weight="700" fill="#134e4a">plugins</text>
+  <text x="845" y="442" text-anchor="middle" font-size="13" fill="#334155">skills · slash commands</text>
+  <text x="845" y="462" text-anchor="middle" font-size="13" fill="#334155">/browse (Playwright)</text>
+  <text x="845" y="482" text-anchor="middle" font-size="12" fill="#64748b">/chrome (your own Chrome)</text>
+
+  <!-- runtime -> engine -->
+  <path d="M440 449 L460 449" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#a)"/>
+
+  <!-- bottom: outside world -->
+  <path d="M595 508 L595 560" fill="none" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#d)"/>
+  <path d="M250 508 L250 560" fill="none" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#d)"/>
+  <path d="M845 508 L845 560" fill="none" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#d)"/>
+
+  <rect x="60" y="560" width="380" height="96" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="250" y="588" text-anchor="middle" font-size="14" font-weight="700" fill="#0f172a">Your machine</text>
+  <text x="250" y="610" text-anchor="middle" font-size="13" fill="#334155">project folder · shell · files · git worktrees</text>
+  <text x="250" y="630" text-anchor="middle" font-size="13" fill="#334155">data.db (shared by CLI and desktop)</text>
+  <text x="250" y="648" text-anchor="middle" font-size="12" fill="#64748b">config.toml · OS keychain (API keys)</text>
+
+  <rect x="460" y="560" width="270" height="96" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="595" y="588" text-anchor="middle" font-size="14" font-weight="700" fill="#0f172a">LLM providers</text>
+  <text x="595" y="610" text-anchor="middle" font-size="12" fill="#334155">Anthropic · OpenAI · Gemini · OpenRouter</text>
+  <text x="595" y="630" text-anchor="middle" font-size="12" fill="#334155">DeepSeek · Kimi · GLM · MiniMax · Groq</text>
+  <text x="595" y="648" text-anchor="middle" font-size="12" fill="#64748b">or any OpenAI-compatible endpoint</text>
+
+  <rect x="750" y="560" width="190" height="96" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="845" y="588" text-anchor="middle" font-size="14" font-weight="700" fill="#0f172a">Outside</text>
+  <text x="845" y="610" text-anchor="middle" font-size="13" fill="#334155">MCP servers</text>
+  <text x="845" y="630" text-anchor="middle" font-size="13" fill="#334155">a browser window</text>
+  <text x="845" y="648" text-anchor="middle" font-size="12" fill="#64748b">plugin registry</text>
+</svg>
