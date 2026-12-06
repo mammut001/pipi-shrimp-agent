@@ -7,11 +7,14 @@
 //! words, labelled as an unverified claim. The result is left on a branch for the user to review; nothing
 //! is applied to the user's own checkout.
 
-use crate::agents::{clean_command, scan, Found};
+use pipishrimp_core::external::{
+    clean_command, git, run_limited, scan, tail, unattended_argv, Found, Outcome, Worktree,
+};
 use std::ffi::OsStr;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 pub struct RelayOptions {
@@ -20,97 +23,6 @@ pub struct RelayOptions {
     pub accept: String,
     pub stage_timeout: Duration,
     pub repo: PathBuf,
-}
-
-pub struct Outcome {
-    pub exit: Option<i32>,
-    pub output: String,
-    pub timed_out: bool,
-}
-
-#[cfg(unix)]
-fn kill_group(pid: u32) {
-    let _ = Command::new("kill")
-        .args(["-KILL", "--", &format!("-{pid}")])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
-#[cfg(not(unix))]
-fn kill_group(_pid: u32) {}
-
-/// Run `command`, collecting stdout and stderr, and kill it when `limit` passes.
-pub fn run_limited(mut command: Command, limit: Duration) -> std::io::Result<Outcome> {
-    // Its own process group, so a time-out can stop the tool AND whatever it started: a child left
-    // holding the output pipe would make us wait for it long after the tool itself was killed.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut readers = Vec::new();
-    if let Some(mut out) = child.stdout.take() {
-        readers.push(std::thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = out.read_to_string(&mut buf);
-            buf
-        }));
-    }
-    if let Some(mut err) = child.stderr.take() {
-        readers.push(std::thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = err.read_to_string(&mut buf);
-            buf
-        }));
-    }
-    let start = Instant::now();
-    let (exit, timed_out) = loop {
-        if let Some(status) = child.try_wait()? {
-            break (status.code(), false);
-        }
-        if start.elapsed() > limit {
-            kill_group(child.id());
-            let _ = child.kill();
-            let _ = child.wait();
-            break (None, true);
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    };
-    let output = readers
-        .into_iter()
-        .filter_map(|r| r.join().ok())
-        .collect::<Vec<_>>()
-        .join("");
-    Ok(Outcome {
-        exit,
-        output,
-        timed_out,
-    })
-}
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let mut c = Command::new("git");
-    c.current_dir(dir)
-        .args([
-            "-c",
-            "user.name=pipishrimp-relay",
-            "-c",
-            "user.email=relay@localhost",
-        ])
-        .args(args);
-    run_limited(c, Duration::from_secs(60))
-        .map(|o| o.output)
-        .unwrap_or_default()
-}
-
-fn tail(text: &str, max_chars: usize) -> String {
-    let n = text.chars().count();
-    if n <= max_chars {
-        return text.to_string();
-    }
-    text.chars().skip(n - max_chars).collect()
 }
 
 /// The prompt for stage `stage` (2 or later): the task, then facts, then the previous agent's claim.
@@ -142,15 +54,6 @@ pub fn handoff_packet(
          Finish when the acceptance command exits 0.",
         tail(acceptance_output.trim(), 2500)
     )
-}
-
-fn stage_argv(agent: &crate::agents::KnownAgent, prompt: &str) -> Vec<String> {
-    agent
-        .unattended
-        .unwrap_or(&[])
-        .iter()
-        .map(|a| a.replace("{prompt}", prompt))
-        .collect()
 }
 
 fn resolve_chain<'a>(chain: &[String], found: &'a [Found]) -> Result<Vec<&'a Found>, String> {
@@ -193,99 +96,60 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
             return 2;
         }
     };
-    let top = git(&opts.repo, &["rev-parse", "--show-toplevel"]);
-    let top = top.trim();
-    if top.is_empty()
-        || !git(&opts.repo, &["rev-parse", "HEAD"])
-            .trim()
-            .chars()
-            .all(|c| c.is_ascii_hexdigit())
-    {
-        let _ = writeln!(
-            w,
-            "relay: {} is not a git repository with a commit",
-            opts.repo.display()
-        );
-        return 2;
-    }
-    let repo = PathBuf::from(top);
-    let base = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let unique = format!(
-        "{stamp}-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    );
-    let branch = format!("relay/{unique}");
-    let work = std::env::temp_dir().join(format!("pipishrimp-relay-{unique}"));
-    let made = git(
-        &repo,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            &branch,
-            &work.to_string_lossy(),
-            &base,
-        ],
-    );
-    if !work.exists() {
-        let _ = writeln!(w, "relay: could not create a worktree: {}", made.trim());
-        return 2;
-    }
-    if !git(&repo, &["status", "--porcelain"]).trim().is_empty() {
+    let wt = match Worktree::create(&opts.repo) {
+        Ok(wt) => wt,
+        Err(e) => {
+            let _ = writeln!(w, "relay: {e}");
+            return 2;
+        }
+    };
+    if !git(&wt.repo, &["status", "--porcelain"]).trim().is_empty() {
         let _ = writeln!(w, "note: uncommitted changes in your checkout are not part of the relay (it starts from the last commit)");
     }
-    let _ = writeln!(w, "relay on branch {branch} in {}", work.display());
+    let _ = writeln!(w, "relay on branch {} in {}", wt.branch, wt.path.display());
 
     let mut previous: Option<(String, Outcome)> = None;
     let mut accepted = false;
     let mut acceptance_output = String::new();
+    let never = AtomicBool::new(false);
     for (i, f) in chain.iter().enumerate() {
         let stage = i + 1;
         let prompt = match &previous {
             None => opts.task.clone(),
             Some((name, outcome)) => {
-                let changed = git(&work, &["diff", "--stat", &base, "HEAD"]);
                 let claim = (outcome.exit == Some(0) && !outcome.timed_out)
-                    .then_some(outcome.output.as_str());
-                handoff_packet(&opts.task, name, stage, &changed, &acceptance_output, claim)
+                    .then_some(outcome.stdout.as_str());
+                handoff_packet(
+                    &opts.task,
+                    name,
+                    stage,
+                    &wt.diff_stat(),
+                    &acceptance_output,
+                    claim,
+                )
             }
         };
         let mut command = clean_command(&f.path);
         command
-            .current_dir(&work)
-            .args(stage_argv(f.agent, &prompt));
+            .current_dir(&wt.path)
+            .args(unattended_argv(f.agent, &prompt));
         let started = Instant::now();
-        let outcome = run_limited(command, opts.stage_timeout).unwrap_or(Outcome {
+        let outcome = run_limited(command, opts.stage_timeout, Some(&never)).unwrap_or(Outcome {
             exit: None,
-            output: "could not start".to_string(),
+            stdout: "could not start".to_string(),
+            stderr: String::new(),
             timed_out: false,
+            cancelled: false,
         });
-        git(&work, &["add", "-A"]);
-        git(
-            &work,
-            &[
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                &format!("relay stage {stage}: {}", f.agent.binary),
-            ],
-        );
-        let files = git(&work, &["diff", "--name-only", "HEAD~1", "HEAD"])
+        wt.checkpoint(&format!("relay stage {stage}: {}", f.agent.binary));
+        let files = git(&wt.path, &["diff", "--name-only", "HEAD~1", "HEAD"])
             .lines()
             .count();
         let mut accept = Command::new("sh");
-        accept.current_dir(&work).args(["-c", &opts.accept]);
-        let verdict = run_limited(accept, Duration::from_secs(600));
+        accept.current_dir(&wt.path).args(["-c", &opts.accept]);
+        let verdict = run_limited(accept, Duration::from_secs(600), None);
         accepted = matches!(&verdict, Ok(o) if o.exit == Some(0));
-        acceptance_output = verdict.map(|o| o.output).unwrap_or_default();
+        acceptance_output = verdict.map(|o| o.output()).unwrap_or_default();
         let how = match (outcome.timed_out, outcome.exit) {
             (true, _) => "stopped at the time limit".to_string(),
             (false, Some(0)) => "finished".to_string(),
@@ -304,15 +168,18 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
         }
         previous = Some((f.agent.binary.to_string(), outcome));
     }
+    let (base, branch, work) = (&wt.base, &wt.branch, wt.path.display());
     if accepted {
-        let _ = writeln!(w, "\nAccepted. Review:  git diff {base}..{branch}\nKeep it:  git merge {branch}   (worktree: {})", work.display());
+        let _ = writeln!(
+            w,
+            "\nAccepted. Review:  git diff {base}..{branch}\nKeep it:  git merge {branch}   (worktree: {work})"
+        );
         0
     } else {
         let _ = writeln!(
             w,
-            "\nNo stage passed `{}`. The work so far is on {branch} ({}) for you to inspect.",
-            opts.accept,
-            work.display()
+            "\nNo stage passed `{}`. The work so far is on {branch} ({work}) for you to inspect.",
+            opts.accept
         );
         1
     }
@@ -322,6 +189,7 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
 
     fn script(dir: &Path, name: &str, body: &str) {
         let p = dir.join(name);

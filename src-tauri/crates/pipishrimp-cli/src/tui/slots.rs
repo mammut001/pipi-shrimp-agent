@@ -90,6 +90,7 @@ mod tests {
             role,
             model: model.map(str::to_string),
             prompt: None,
+            agent: None,
         }
     }
 

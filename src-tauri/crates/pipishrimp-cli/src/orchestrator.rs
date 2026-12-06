@@ -146,6 +146,11 @@ pub enum ProfileCmd {
         name: String,
         model: Option<String>,
     },
+    /// `agent: None` goes back to calling a model; `Some` runs that external coding agent instead.
+    Agent {
+        name: String,
+        agent: Option<String>,
+    },
     /// `text: None` removes the profile prompt.
     Prompt {
         name: String,
@@ -155,7 +160,7 @@ pub enum ProfileCmd {
     Bad(String),
 }
 
-pub const PROFILE_USAGE: &str = "usage: /orchestrate profile list | add <name> <role> [model] | rm <name> | model <name> <model|none> | prompt <name> <text|none>";
+pub const PROFILE_USAGE: &str = "usage: /orchestrate profile list | add <name> <role> [model] | rm <name> | model <name> <model|none> | agent <name> <claude|agy|cursor-agent|none> | prompt <name> <text|none>";
 
 fn split_word(s: &str) -> (&str, &str) {
     let s = s.trim_start();
@@ -198,6 +203,16 @@ pub fn parse_profile(args: &str) -> ProfileCmd {
             ProfileCmd::Model {
                 name,
                 model: (!is_none_word(model)).then(|| model.to_string()),
+            }
+        }
+        "agent" => {
+            let (agent, extra) = split_word(r);
+            if name.is_empty() || agent.is_empty() || !extra.is_empty() {
+                return bad();
+            }
+            ProfileCmd::Agent {
+                name,
+                agent: (!is_none_word(agent)).then(|| agent.to_string()),
             }
         }
         "prompt" if !name.is_empty() && !r.is_empty() => ProfileCmd::Prompt {
@@ -280,6 +295,7 @@ pub fn apply_profile(s: &mut OrchestratorSettings, cmd: &ProfileCmd) -> Result<S
                     role,
                     model,
                     prompt: None,
+                    agent: None,
                 },
             );
             format!("profile '{name}' added: the main agent can spawn it with profile={name}")
@@ -300,6 +316,32 @@ pub fn apply_profile(s: &mut OrchestratorSettings, cmd: &ProfileCmd) -> Result<S
                 p.model = model;
             }
             format!("profile '{name}' uses {said}")
+        }
+        ProfileCmd::Agent { name, agent } => {
+            known(s, name)?;
+            if let Some(a) = agent {
+                let usable: Vec<&str> = pipishrimp_core::external::KNOWN
+                    .iter()
+                    .filter(|k| k.unattended.is_some())
+                    .map(|k| k.binary)
+                    .collect();
+                if !usable.contains(&a.as_str()) {
+                    return Err(format!(
+                        "'{}' cannot run a worker: it has no verified unattended mode; usable: {}",
+                        a.chars().take(40).collect::<String>(),
+                        usable.join(", ")
+                    ));
+                }
+            }
+            if let Some(p) = next.worker_profiles.get_mut(name) {
+                p.agent = agent.clone();
+            }
+            match agent {
+                Some(a) => format!(
+                    "profile '{name}' now runs the external agent {a}: it works in its own git worktree and its changes come back on a branch (needs the role code or general)"
+                ),
+                None => format!("profile '{name}' calls a model again"),
+            }
         }
         ProfileCmd::Prompt { name, text } => {
             known(s, name)?;
@@ -336,8 +378,12 @@ pub fn profiles_text(s: &OrchestratorSettings) -> String {
                 .as_deref()
                 .map(|t| format!(", \"{}\"", gist(t, 50)))
                 .unwrap_or_default();
+            let who = match &p.agent {
+                Some(a) => format!("external agent {a}"),
+                None => model.to_string(),
+            };
             format!(
-                "  profile {name}: {}, {model}{prompt}",
+                "  profile {name}: {}, {who}{prompt}",
                 crate::tui::agents::role_name(p.role)
             )
         })
@@ -765,5 +811,24 @@ mod tests {
         )
         .unwrap();
         assert!(profiles_text(&s).contains("yyy…\""));
+    }
+
+    #[test]
+    fn a_profile_can_be_pointed_at_an_external_agent_and_back() {
+        let mut s = OrchestratorSettings::default();
+        apply_profile(&mut s, &parse_profile("add helper code")).unwrap();
+        let said = apply_profile(&mut s, &parse_profile("agent helper claude")).unwrap();
+        assert!(said.contains("external agent claude"));
+        assert_eq!(s.worker_profiles["helper"].agent.as_deref(), Some("claude"));
+        assert!(profiles_text(&s).contains("external agent claude"));
+        // an agent with no verified unattended mode is refused, and nothing changes
+        let e = apply_profile(&mut s, &parse_profile("agent helper opencode")).unwrap_err();
+        assert!(e.contains("no verified unattended mode"), "{e}");
+        assert_eq!(s.worker_profiles["helper"].agent.as_deref(), Some("claude"));
+        // an exploring (read-only) role cannot use one
+        apply_profile(&mut s, &parse_profile("add scout explore")).unwrap();
+        assert!(apply_profile(&mut s, &parse_profile("agent scout claude")).is_err());
+        apply_profile(&mut s, &parse_profile("agent helper none")).unwrap();
+        assert_eq!(s.worker_profiles["helper"].agent, None);
     }
 }

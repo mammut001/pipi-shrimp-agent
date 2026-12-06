@@ -320,6 +320,7 @@ fn agent_list_turn_send_and_usage_match_documented_samples() {
                         role: AgentRole::Code,
                         model: Some("claude-sonnet-5-5".into()),
                         prompt: Some("Write and run unit tests.".into()),
+                        agent: None,
                     },
                 ),
                 (
@@ -328,6 +329,7 @@ fn agent_list_turn_send_and_usage_match_documented_samples() {
                         role: AgentRole::Review,
                         model: None,
                         prompt: None,
+                        agent: None,
                     },
                 ),
             ]

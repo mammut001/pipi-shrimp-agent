@@ -98,7 +98,15 @@ pub fn orchestrator_guide(profiles: &BTreeMap<String, WorkerProfile>) -> String 
             .filter(|c| !c.is_control())
             .take(100)
             .collect();
-        g.push_str(&format!("- {name}: {}, {gist}\n", role_name(p.role)));
+        let external = p
+            .agent
+            .as_deref()
+            .map(|a| format!(" (runs the external agent {a} in its own git worktree; its changes come back on a branch)"))
+            .unwrap_or_default();
+        g.push_str(&format!(
+            "- {name}: {}{external}, {gist}\n",
+            role_name(p.role)
+        ));
     }
     g.trim_end().to_string()
 }

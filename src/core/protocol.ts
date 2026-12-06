@@ -78,6 +78,8 @@ export interface WorkerProfile {
   role: AgentRole;
   model?: string;
   prompt?: string;
+  /** Run this worker as another coding agent installed here (`claude`, `agy`, `cursor-agent`) in a git worktree; only for the roles code and general. */
+  agent?: string;
 }
 
 export interface OrchestratorConfig {

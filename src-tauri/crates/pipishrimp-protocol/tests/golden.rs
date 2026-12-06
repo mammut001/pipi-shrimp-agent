@@ -1027,6 +1027,7 @@ fn worker_profile_validation_boundaries() {
         role: AgentRole::Code,
         model: None,
         prompt: None,
+        agent: None,
     };
     for ok in ["a", "tester", "run-ner_2", &"a".repeat(24)] {
         assert!(with(ok, plain()).is_ok(), "{ok}");
@@ -1066,4 +1067,36 @@ fn worker_profile_validation_boundaries() {
         .unwrap()
         .get("workerProfiles")
         .is_none());
+}
+
+#[test]
+fn a_profile_can_name_an_external_agent_only_for_code_and_general() {
+    let with = |role: AgentRole, agent: &str| {
+        let mut c = OrchestratorConfig::default();
+        c.worker_profiles.insert(
+            "ext".into(),
+            WorkerProfile {
+                role,
+                model: None,
+                prompt: None,
+                agent: Some(agent.into()),
+            },
+        );
+        c.validate()
+    };
+    assert!(with(AgentRole::Code, "claude").is_ok());
+    assert!(with(AgentRole::General, "cursor-agent").is_ok());
+    assert!(with(AgentRole::Explore, "claude").is_err());
+    assert!(with(AgentRole::Review, "claude").is_err());
+    assert!(with(AgentRole::Code, "").is_err());
+    assert!(with(AgentRole::Code, "Claude").is_err());
+    assert!(with(AgentRole::Code, "a b").is_err());
+    // the field is absent from the JSON when unset, so older clients see nothing new
+    let plain = WorkerProfile {
+        role: AgentRole::Code,
+        model: None,
+        prompt: None,
+        agent: None,
+    };
+    assert!(!serde_json::to_string(&plain).unwrap().contains("agent"));
 }
