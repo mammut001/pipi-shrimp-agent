@@ -376,6 +376,27 @@ pub fn format_result(
     }
 }
 
+/// A plugin tool's reply as a person reads it: the text inside the untrusted-data wrapper of
+/// [`format_result`] (or of a [`cut_replies::TOOL`] reply), followed by the note under it when
+/// there is one. `None` when `content` is not such a reply. The desktop's `toolResultText` does
+/// the same.
+pub fn reply_text(content: &str) -> Option<String> {
+    const OPEN: &str = "]\n<plugin-tool-output>\n";
+    const CLOSE: &str = "\n</plugin-tool-output>";
+    let heads = ["[Output of ", "[Bytes ", "[Lines of the reply of "];
+    if !heads.iter().any(|h| content.starts_with(h)) {
+        return None;
+    }
+    let open = content.find(OPEN)?;
+    let close = content.rfind(CLOSE)?;
+    let tail = &content[close + CLOSE.len()..];
+    let tail_ok = tail.is_empty() || (tail.starts_with("\n[") && !tail[1..].contains('\n'));
+    if content[..open].contains('\n') || close < open + OPEN.len() || !tail_ok {
+        return None;
+    }
+    Some(format!("{}{tail}", &content[open + OPEN.len()..close]))
+}
+
 /// The `{data_dir}` of a plugin, created on first use (best effort: a server that needs it
 /// reports its own error). Without a data directory (tests) a temp folder stands in.
 pub(crate) fn plugin_data_dir(paths: Option<&Paths>, plugin: &str) -> String {
@@ -1626,6 +1647,37 @@ mod tests {
         // Without a store the old note stays.
         let o = format_result(&r, "p", "s", "t", None);
         assert!(o.content.contains("more bytes omitted]"));
+    }
+
+    #[test]
+    fn people_see_a_reply_without_its_wrapper() {
+        let r = json!({"content": [{"type": "text", "text": "### Result\nFound 1 match"}]});
+        let o = format_result(&r, "p", "s", "t", None);
+        assert_eq!(
+            reply_text(&o.content).as_deref(),
+            Some("### Result\nFound 1 match")
+        );
+        // A cut reply keeps its note; read_cut_output replies are unwrapped the same way.
+        let cuts = CutReplies::default();
+        let text: String = (0..12000).map(|i| format!("row {i}\n")).collect();
+        let r = json!({"content": [{"type": "text", "text": text}]});
+        let o = format_result(&r, "p", "s", "t", Some((&cuts, "s1")));
+        let shown = reply_text(&o.content).unwrap();
+        assert!(shown.starts_with("row 0\n") && shown.contains("\n[The reply was cut at "));
+        for args in [
+            json!({"id": "cut-1", "offset": 6}),
+            json!({"id": "cut-1", "find": "row 29"}),
+        ] {
+            let more = cuts.read("s1", &args).content;
+            let shown = reply_text(&more).unwrap();
+            assert!(
+                shown.starts_with("row ") && !shown.contains("plugin-tool-output"),
+                "{shown}"
+            );
+        }
+        // Anything else is left alone.
+        assert_eq!(reply_text("plain"), None);
+        assert_eq!(reply_text("[Output of x]\nnot wrapped"), None);
     }
 
     #[test]

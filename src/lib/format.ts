@@ -35,7 +35,6 @@ export function truncate(s: string, n: number): string {
   return s.length > n ? `${s.slice(0, n - 1)}…` : s;
 }
 
-/** One line for a tool call: `bash ls -la`, `read_file src/a.ts`, else the raw arguments. */
 /** `browser__playwright__browser_click` (a plugin's MCP tool) -> `browser_click`; built-ins unchanged. */
 export function shortToolName(name: string): string {
   const parts = name.split('__');
@@ -48,6 +47,7 @@ export function sessionGrantLabel(scope: string | null): string {
   return m ? `Allow ${m[1]} actions for this session` : 'Allow for this session';
 }
 
+/** One line for a tool call: `execute_command ls -la`, `browser_click Sign in button`, else the raw arguments. */
 export function toolSummary(name: string, args: string): string {
   const short = shortToolName(name);
   try {

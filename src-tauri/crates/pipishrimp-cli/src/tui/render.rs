@@ -13,7 +13,7 @@ use super::input::layout_input;
 use super::markdown;
 use super::panel;
 use super::state::{Block, ChatState, UsageReport};
-use super::tools::{relative_to_cwd, result_preview, summarize_tool, truncate};
+use super::tools::{plugin_reply, relative_to_cwd, result_preview, summarize_tool, truncate};
 
 const TOOL_BODY_MAX_LINES: usize = 200;
 const INPUT_MAX_ROWS: usize = 6;
@@ -206,7 +206,11 @@ pub fn scrollback_lines(
                         } else {
                             dim
                         };
-                        let all = wrap_text(content, width.saturating_sub(4).max(1));
+                        let reply = plugin_reply(content);
+                        let all = wrap_text(
+                            reply.as_deref().unwrap_or(content),
+                            width.saturating_sub(4).max(1),
+                        );
                         let extra = all.len().saturating_sub(TOOL_BODY_MAX_LINES);
                         for l in all.into_iter().take(TOOL_BODY_MAX_LINES) {
                             lines.push(Line::from(Span::styled(format!("    {l}"), st)));
