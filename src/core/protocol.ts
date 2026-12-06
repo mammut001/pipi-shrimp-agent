@@ -63,6 +63,8 @@ export interface TokenUsageWire {
   model?: string | null;
   /** Part of `inputTokens` the provider served from its prompt cache (absent when 0). */
   cacheReadTokens?: number;
+  /** Part of inputTokens written to the provider's prompt cache (omitted when 0). */
+  cacheWriteTokens?: number;
 }
 
 // ---- Orchestrator mode (a main agent that spawns worker agents) ----

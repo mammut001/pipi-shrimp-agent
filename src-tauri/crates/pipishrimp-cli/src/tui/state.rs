@@ -136,6 +136,7 @@ pub enum Action {
 
 /// What a cache read costs relative to a normal input token (Anthropic: 10%).
 const CACHE_READ_PRICE_RATIO: f64 = 0.1;
+const CACHE_WRITE_PRICE_RATIO: f64 = 1.25;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GoalState {
@@ -171,6 +172,8 @@ pub struct ChatState {
     pub usage: TokenUsage,
     /// Price of the current model in USD per million tokens `(input, output)`, when known.
     pub price: Option<(f64, f64)>,
+    /// Prices of cache reads and cache writes of the current model, when the table has them.
+    pub cache_price: (Option<f64>, Option<f64>),
     pub status: Option<String>,
     pub session_id: Option<String>,
     /// Lines scrolled up from the bottom (0 = follow the newest output).
@@ -319,16 +322,26 @@ impl ChatState {
         self.blocks.push(Block::Notice(s.into()));
     }
 
-    /// Rough session cost from the token counts and the model's list price. Tokens the provider
-    /// served from its prompt cache are billed at a tenth of the input price.
+    /// Rough session cost from the token counts and the model's list price, each class at its own
+    /// price: plain input, cache reads, cache writes (when the table has no price for a cache
+    /// class, the usual ratios: a tenth for reads, one and a quarter for writes) and output.
     pub fn estimated_cost(&self) -> Option<f64> {
         let (input, output) = self.price?;
         let u = &self.usage;
         (u.input_tokens + u.output_tokens > 0).then(|| {
-            let cached = u.cache_read_tokens.min(u.input_tokens);
-            (u.input_tokens - cached) as f64 / 1e6 * input
-                + cached as f64 / 1e6 * input * CACHE_READ_PRICE_RATIO
-                + u.output_tokens as f64 / 1e6 * output
+            let read = u.cache_read_tokens.min(u.input_tokens);
+            let write = u.cache_write_tokens.min(u.input_tokens - read);
+            let plain = u.input_tokens - read - write;
+            let read_price = self.cache_price.0.unwrap_or(input * CACHE_READ_PRICE_RATIO);
+            let write_price = self
+                .cache_price
+                .1
+                .unwrap_or(input * CACHE_WRITE_PRICE_RATIO);
+            (plain as f64 * input
+                + read as f64 * read_price
+                + write as f64 * write_price
+                + u.output_tokens as f64 * output)
+                / 1e6
         })
     }
 
@@ -2109,5 +2122,28 @@ mod tests {
             s.not_connected_text().contains("/retry"),
             "had a provider: reconnect"
         );
+    }
+
+    #[test]
+    fn estimated_cost_prices_each_token_class_at_its_own_price() {
+        let mut s = ChatState {
+            usage: TokenUsage {
+                input_tokens: 1_000_000,
+                output_tokens: 100_000,
+                cache_read_tokens: 500_000,
+                cache_write_tokens: 100_000,
+                ..Default::default()
+            },
+            price: Some((2.0, 10.0)),
+            cache_price: (Some(0.1), Some(2.5)),
+            ..Default::default()
+        };
+        // 400k plain + 500k read + 100k write + 100k output
+        let want = 0.4 * 2.0 + 0.5 * 0.1 + 0.1 * 2.5 + 0.1 * 10.0;
+        assert!((s.estimated_cost().unwrap() - want).abs() < 1e-9);
+        // a table without cache prices falls back to the usual ratios (a tenth, one and a quarter)
+        s.cache_price = (None, None);
+        let want = 0.4 * 2.0 + 0.5 * 0.2 + 0.1 * 2.5 + 0.1 * 10.0;
+        assert!((s.estimated_cost().unwrap() - want).abs() < 1e-9);
     }
 }

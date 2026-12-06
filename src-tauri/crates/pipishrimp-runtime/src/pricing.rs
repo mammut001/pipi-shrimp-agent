@@ -34,10 +34,14 @@ impl EnginePricing {
         let mut exact = HashMap::new();
         let mut normalized: HashMap<String, ModelPrice> = HashMap::new();
         for (id, p) in &table.models {
-            let price = ModelPrice {
-                input_per_million: p.input,
-                output_per_million: p.output,
-            };
+            let mut price = ModelPrice::new(p.input, p.output);
+            // The table stores 0 for "not published": that means unknown, not free.
+            if p.cache_read > 0.0 {
+                price.cache_read_per_million = Some(p.cache_read);
+            }
+            if p.cache_write > 0.0 {
+                price.cache_write_per_million = Some(p.cache_write);
+            }
             exact.insert(id.to_ascii_lowercase(), price);
             if !id.contains(':') {
                 // BTreeMap order: first (non-retired preferred) wins on collisions.
@@ -101,10 +105,7 @@ mod tests {
     #[test]
     fn matches_exact_and_normalised_ids_and_unknown_is_none() {
         let p = EnginePricing::from_table(&table());
-        let want = Some(ModelPrice {
-            input_per_million: 1.0,
-            output_per_million: 5.0,
-        });
+        let want = Some(ModelPrice::new(1.0, 5.0));
         assert_eq!(p.price("anthropic/claude-haiku-4.5"), want);
         assert_eq!(p.price("claude-haiku-4-5-20251001"), want);
         assert_eq!(p.price("Claude-Haiku-4.5"), want);

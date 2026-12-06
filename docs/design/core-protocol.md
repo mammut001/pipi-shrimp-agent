@@ -549,6 +549,7 @@ orchestrator_config_profiles | {"enabled":true,"maxConcurrent":4,"workerMaxToolR
 turn_send_system_prompt_suffix | {"sessionId":"s1","text":"hi","model":null,"executionMode":null,"permissionMode":null,"acceptCommands":[],"systemPromptSuffix":"## Persona\nBe brief."}
 token_usage_plain | {"inputTokens":10,"outputTokens":5,"model":"m"}
 token_usage_cached | {"inputTokens":10,"outputTokens":5,"model":"m","cacheReadTokens":8}
+token_usage_cache_write | {"inputTokens":10,"outputTokens":5,"model":"m","cacheReadTokens":8,"cacheWriteTokens":2}
 initialize_params_range | {"protocolVersion":3,"minProtocolVersion":1,"client":"desktop","capabilities":["browser"]}
 initialize_result_range | {"protocolVersion":1,"minProtocolVersion":1,"maxProtocolVersion":1,"schemaVersion":8,"coreVersion":"0.1.0","tools":["bash"]}
 models_list_result | {"models":["claude-opus-5-5","claude-sonnet-5-5"],"provider":"anthropic"}

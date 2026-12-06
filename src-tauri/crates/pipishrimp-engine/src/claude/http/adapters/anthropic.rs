@@ -80,6 +80,7 @@ impl ProviderAdapter for AnthropicAdapter {
             input_tokens: prompt_tokens(&body["usage"]),
             output_tokens: body["usage"]["output_tokens"].as_i64().unwrap_or(0) as i32,
             cache_read_tokens: cache_read_tokens(&body["usage"]),
+            cache_write_tokens: cache_write_tokens(&body["usage"]),
         };
 
         let mut tool_calls = Vec::new();
@@ -133,8 +134,10 @@ impl ProviderAdapter for AnthropicAdapter {
             // Real input usage (estimates only when a compatible endpoint sends none).
             "message_start" => {
                 if let Some(usage) = json.pointer("/message/usage") {
+                    log_raw_usage("start", usage);
                     ctx.usage.input_tokens = prompt_tokens(usage);
                     ctx.usage.cache_read_tokens = cache_read_tokens(usage);
+                    ctx.usage.cache_write_tokens = cache_write_tokens(usage);
                 }
             }
             "content_block_delta" => {
@@ -186,10 +189,12 @@ impl ProviderAdapter for AnthropicAdapter {
             }
             "message_delta" => {
                 if let Some(usage) = json.get("usage") {
+                    log_raw_usage("delta", usage);
                     let prompt = prompt_tokens(usage);
                     if prompt > 0 {
                         ctx.usage.input_tokens = prompt;
                         ctx.usage.cache_read_tokens = cache_read_tokens(usage);
+                        ctx.usage.cache_write_tokens = cache_write_tokens(usage);
                     }
                     ctx.usage.output_tokens = usage["output_tokens"].as_i64().unwrap_or(0) as i32;
                     ctx.emit_usage();
@@ -252,8 +257,37 @@ impl ProviderAdapter for AnthropicAdapter {
 /// Everything the model read: with prompt caching `input_tokens` counts only the part after
 /// the last cache breakpoint, the cached part is reported separately.
 /// The part of the prompt served from the cache.
+/// Debugging aid (`PIPISHRIMP_USAGE_LOG=<file>`): one JSON line per usage object the API sends,
+/// exactly as received (plain input, cache writes and reads, output, thinking), so what a request
+/// really cost can be read off without going through our own accounting.
+fn log_raw_usage(kind: &str, usage: &serde_json::Value) {
+    use std::io::Write;
+    let Ok(path) = std::env::var("PIPISHRIMP_USAGE_LOG") else {
+        return;
+    };
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(
+            f,
+            "{}",
+            serde_json::json!({"t": t, "kind": kind, "usage": usage})
+        );
+    }
+}
+
 pub(crate) fn cache_read_tokens(usage: &serde_json::Value) -> i32 {
     usage["cache_read_input_tokens"].as_i64().unwrap_or(0) as i32
+}
+
+pub(crate) fn cache_write_tokens(usage: &serde_json::Value) -> i32 {
+    usage["cache_creation_input_tokens"].as_i64().unwrap_or(0) as i32
 }
 
 pub(crate) fn prompt_tokens(usage: &serde_json::Value) -> i32 {
@@ -294,3 +328,23 @@ fn default_empty_tool_arguments(ctx: &mut StreamContext) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn cache_write_is_read_from_the_usage_object() {
+        let u = serde_json::json!({
+            "input_tokens": 4,
+            "cache_creation_input_tokens": 700,
+            "cache_read_input_tokens": 2445,
+            "output_tokens": 9
+        });
+        assert_eq!(cache_write_tokens(&u), 700);
+        assert_eq!(cache_read_tokens(&u), 2445);
+        // the whole prompt is the three input classes together
+        assert_eq!(prompt_tokens(&u), 4 + 700 + 2445);
+        assert_eq!(cache_write_tokens(&serde_json::json!({})), 0);
+    }
+}

@@ -971,6 +971,7 @@ impl SessionRuntime {
             output_tokens: ctx.usage.output_tokens,
             model: ctx.usage.model.clone(),
             cache_read_tokens: ctx.usage.cache_read_tokens,
+            cache_write_tokens: ctx.usage.cache_write_tokens,
         };
         *ctx.state.last_usage.lock().unwrap() = usage.clone();
         if orch {
@@ -1530,6 +1531,7 @@ impl TurnCtx {
                         self.usage.input_tokens += u.input_tokens;
                         self.usage.output_tokens += u.output_tokens;
                         self.usage.cache_read_tokens += u.cache_read_tokens;
+                        self.usage.cache_write_tokens += u.cache_write_tokens;
                         if u.model.is_some() {
                             self.usage.model = u.model;
                         }

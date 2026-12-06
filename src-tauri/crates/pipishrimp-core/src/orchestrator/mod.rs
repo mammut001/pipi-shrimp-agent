@@ -337,7 +337,7 @@ impl Orchestrator {
                 return;
             };
             if let Some(p) = price {
-                s.orchestrator_usd += p.cost_usd(usage.input_tokens, usage.output_tokens);
+                s.orchestrator_usd += p.usage_cost_usd(usage);
             }
         }
         self.emit_cost(sid);
@@ -826,7 +826,7 @@ impl Orchestrator {
             .or_else(|| self.price(Some(&w.model)));
         let mut s = w.state.lock().unwrap();
         if tokens > 0 {
-            s.cost_usd = price.map(|p| p.cost_usd(usage.input_tokens, usage.output_tokens));
+            s.cost_usd = price.map(|p| p.usage_cost_usd(&usage));
             s.usage = Some(usage);
         }
     }
@@ -868,7 +868,7 @@ impl Orchestrator {
                     match (cost, orch_price) {
                         (Some(c), Some(op)) => {
                             s.workers_usd += c;
-                            s.saved_usd += op.cost_usd(u.input_tokens, u.output_tokens) - c;
+                            s.saved_usd += op.usage_cost_usd(u) - c;
                             s.saved_priced += 1;
                         }
                         (c, _) => {

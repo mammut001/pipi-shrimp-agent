@@ -79,6 +79,9 @@ pub struct UsageInfo {
     /// Part of `input_tokens` the provider served from its prompt cache (billed at a fraction).
     #[serde(default)]
     pub cache_read_tokens: i32,
+    /// Part of `input_tokens` the provider wrote to its prompt cache (billed above the input price).
+    #[serde(default)]
+    pub cache_write_tokens: i32,
 }
 
 /**
