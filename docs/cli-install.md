@@ -189,6 +189,10 @@ shows which one is in use and how old it is, and `pipishrimp pricing update` fet
 prices (no API key needed) and saves them in the data directory (the desktop app refreshes the same file). A
 failed update keeps the previous table; `PIPISHRIMP_PRICING_URL` points the update at a mirror.
 
+A command's output is cut to about 6,000 characters (stdout and stderr each) before the model sees it, keeping the
+start and the end and saying how much was cut from the middle, so one `grep -r` over a code base cannot put thousands
+of tokens into the context. `PIPISHRIMP_OUTPUT_CAP_CHARS=<n>` changes the limit.
+
 ## Orchestrator mode
 
 `/orchestrate` turns orchestrator mode on and opens a panel: **Left/Right** switch the agent (`main`, `subs` =

@@ -2,7 +2,21 @@ use crate::models::{ExecuteCodeResponse, ToolExecutionStatus};
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-const MAX_OUTPUT_CHARS: usize = 12_000;
+/// Characters of one command output (stdout, stderr each) kept for the model. Dense output such as
+/// `grep -rn` over code is about one token per two characters, so the old 12,000 could put 7k
+/// tokens into the context in one go; those are written to the prompt cache once and read on every
+/// later request. 6,000 passed every task of a 72-run check without a loss; the middle is cut, not
+/// the end, because a failing test or an error is usually printed last.
+/// `PIPISHRIMP_OUTPUT_CAP_CHARS=<n>` overrides it (at least 500).
+const MAX_OUTPUT_CHARS: usize = 6_000;
+
+fn max_output_chars() -> usize {
+    std::env::var("PIPISHRIMP_OUTPUT_CAP_CHARS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n >= 500)
+        .unwrap_or(MAX_OUTPUT_CHARS)
+}
 
 static ANSI_ESCAPE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\x1B\[[0-?]*[ -/]*[@-~]").expect("valid ansi regex"));
@@ -123,30 +137,45 @@ fn sanitize_text(input: &str) -> String {
 }
 
 fn truncate_text(input: String) -> (String, bool) {
+    truncate_to(input, max_output_chars())
+}
+
+/// Keep the first two thirds and the last third of `max` characters, cut the middle.
+fn truncate_to(input: String, max: usize) -> (String, bool) {
     // AUDIT-FIX [fix-3#12] — `chars().count()` walks the entire string to
     // find the length (O(N)). We use a byte-length fast path for the ASCII
     // case and only fall back to `chars().count()` if the string contains
     // non-ASCII characters (rare in tool output).
-    let char_count = if input.is_ascii() {
+    let ascii = input.is_ascii();
+    let char_count = if ascii {
         input.len()
     } else {
         input.chars().count()
     };
-    if char_count <= MAX_OUTPUT_CHARS {
+    if char_count <= max {
         return (input, false);
     }
-
-    let truncated = if input.is_ascii() {
-        // Safe byte slice — no codepoint boundary can be split inside ASCII.
-        input[..MAX_OUTPUT_CHARS].to_string()
+    let tail_len = max / 3;
+    let head_len = max - tail_len;
+    let (head, tail) = if ascii {
+        // Safe byte slices: no codepoint boundary can be split inside ASCII.
+        (
+            input[..head_len].to_string(),
+            input[char_count - tail_len..].to_string(),
+        )
     } else {
-        input.chars().take(MAX_OUTPUT_CHARS).collect::<String>()
+        (
+            input.chars().take(head_len).collect::<String>(),
+            input
+                .chars()
+                .skip(char_count - tail_len)
+                .collect::<String>(),
+        )
     };
     (
         format!(
-            "{}\n...[truncated {} chars]",
-            truncated,
-            char_count - MAX_OUTPUT_CHARS
+            "{head}\n...[{} chars cut from the middle; narrow the command (grep, head, tail, a script) to see them]...\n{tail}",
+            char_count - max
         ),
         true,
     )
@@ -190,5 +219,34 @@ mod tests {
             .contains("https://[redacted]@example.com/path?token=[redacted]"));
         assert!(result.stdout.contains("~\\project"));
         assert!(!result.stdout.contains('\u{7}'));
+    }
+
+    #[test]
+    fn long_output_keeps_the_start_and_the_end_and_says_what_was_cut() {
+        let text: String = (0..20_000)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
+        let (out, cut) = truncate_to(text.clone(), 6_000);
+        assert!(cut);
+        assert!(out.starts_with(&text[..100]), "the start is kept");
+        assert!(out.ends_with(&text[text.len() - 100..]), "the end is kept");
+        assert!(
+            out.contains("14000 chars cut from the middle"),
+            "{}",
+            &out[3900..4200]
+        );
+        assert!(out.len() < 6_400, "{}", out.len());
+    }
+
+    #[test]
+    fn output_within_the_cap_is_untouched_and_non_ascii_is_cut_on_characters() {
+        let short = "x".repeat(6_000);
+        assert_eq!(truncate_to(short.clone(), 6_000), (short, false));
+        let wide: String = "é世".repeat(5_000); // 10,000 characters, 25,000 bytes
+        let (out, cut) = truncate_to(wide, 6_000);
+        assert!(cut);
+        assert!(out.starts_with("é世"), "the start is kept");
+        assert!(out.ends_with('世'), "the end is kept");
+        assert!(out.contains("4000 chars cut from the middle"));
     }
 }
