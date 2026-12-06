@@ -10,7 +10,8 @@ Browser automation for pipishrimp: the agent drives a real Chrome window through
 - `/browse <task>` sends a browsing task; the `web-browsing` skill tells the model how to use the tools.
 - The browser is visible and keeps its profile (and your logins) per project folder.
 - Snapshots, screenshots and console logs are written to the plugin's data folder
-  (`<data dir>/plugins/browser/data/output`), not to your project.
+  (`<data dir>/plugins/browser/data/output`), not to your project. Files of earlier sessions are
+  deleted, oldest first, once the folder passes 50 MiB.
 - Models that read images (Claude, GPT, Gemini, MiniMax, vision models on OpenRouter) also see the
   screenshots they take; others get the file path only.
 
