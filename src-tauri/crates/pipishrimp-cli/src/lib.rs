@@ -1,5 +1,6 @@
 //! Client side of the pipishrimp CLI: protocol client, headless runner, TUI.
 
+pub mod agents;
 pub mod client;
 pub mod cmds;
 pub mod cost;
