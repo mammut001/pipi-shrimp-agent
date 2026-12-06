@@ -22,6 +22,10 @@ The desktop app is a thin client of the same core (`pipishrimp serve`). It shows
 asks the same permission questions and runs the same slash commands, so there is only one place where
 behaviour is defined.
 
+<p align="center">
+  <img src="docs/images/cli-orchestrator.png" alt="pipishrimp in the terminal: a main agent fanning out to worker agents" width="860">
+</p>
+
 ```text
 pipishrimp (TUI / run)      PiPi Shrimp desktop
           \                    /
@@ -36,8 +40,15 @@ pipishrimp (TUI / run)      PiPi Shrimp desktop
 - **Local tools**: shell, files, grep/glob, code execution, MCP servers.
 - **Permissions**: ask, auto-edit or allow-all; destructive commands are always flagged.
 - **Project context**: `AGENTS.md` / `CLAUDE.md` are loaded like the TUI does (`pipishrimp context`).
-- **Orchestrator mode**: a strong main model hands reading and coding to cheaper worker agents.
+- **Orchestrator mode**: a strong main model hands reading and coding to cheaper worker agents. `/orchestrate`
+  opens a panel to pick the main model, the default worker model and a model per role from the provider's live list;
+  you can name your own sub-agents (`tester`, `runner`, ...) with their own role, model and prompt. The terminal shows
+  the main node fanning out to its workers, live, and Enter (or a click, with `/mouse on`) opens what one worker is doing.
 - **Goals**: `/goal <condition>` keeps working until the condition is met (at most 20 turns).
+- **Usage and cost**: `/usage` shows tokens, how much came from the provider's prompt cache and an estimated cost,
+  with a colour for each kind (input, output, cached) and a bar for the cache share. The price table is built in; `pipishrimp pricing update` refreshes it.
+- **Prompt caching**: the tool catalog, the system prompt and the conversation prefix are cached on Anthropic, so a
+  long task or a second session re-reads them at a fraction of the price.
 - **Headless runs**: `pipishrimp run "…" --accept "cargo test"` exits 0 only if the check passes.
 - **Research loop**: `pipishrimp research` tries one change after another in git worktrees until the metric plateaus. See `docs/cli-research.md`.
 - **Plugins**: skills and slash commands (`pipishrimp plugin`). See `docs/cli-plugins.md`.
@@ -50,12 +61,25 @@ pipishrimp (TUI / run)      PiPi Shrimp desktop
 
 ### CLI
 
+Homebrew (macOS and Linux):
+
+```bash
+brew tap mammut001/tap
+brew trust mammut001/tap   # recent Homebrew refuses formulae from taps you have not trusted
+brew install pipishrimp
+pipishrimp                 # first run walks you through provider setup
+```
+
+Prebuilt tarballs for macOS and Linux are on the [releases page](https://github.com/mammut001/pipi-shrimp-agent/releases)
+(tags `cli-v*`). From source:
+
 ```bash
 git clone https://github.com/mammut001/pipi-shrimp-agent.git
 cd pipi-shrimp-agent
 tools/dev-install-cli.sh   # builds, signs and links `pipishrimp`
-pipishrimp                 # first run walks you through provider setup
 ```
+
+More in the [CLI guide](docs/cli-install.md): permission modes, sessions, goals, usage and cost, orchestrator mode.
 
 ### Desktop app
 
@@ -76,7 +100,17 @@ To work on the UI in a plain browser against a real core, see `tools/dev/README.
 ## The desktop app
 
 One window: sessions grouped by folder on the left, the chat in the middle, and the agents panel on
-the right when orchestrator mode is on. The composer takes the CLI's slash commands:
+the right when orchestrator mode is on: the main node and its workers as a graph, each with a live state;
+click a worker to see what it is doing. The composer takes the CLI's slash commands:
+
+<p align="center">
+  <img src="docs/images/desktop-chat.png" alt="The desktop app: sessions, chat and composer" width="49%">
+  <img src="docs/images/desktop-orchestrator.png" alt="The desktop app in orchestrator mode with the agents panel" width="49%">
+</p>
+
+<sub>The screenshots show a scripted demo (a fake provider with canned replies, so the tests and files in them are not
+real work), made to show the layout: the terminal shots above and these desktop shots.</sub>
+
 
 | Command | What it does |
 | --- | --- |
