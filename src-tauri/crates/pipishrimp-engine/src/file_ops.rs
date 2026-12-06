@@ -158,6 +158,71 @@ pub fn read_file_for_tool(
     })
 }
 
+/// Largest slice of a file `read_file` returns in one call (characters). Reading a whole 4,000-line
+/// module put ~62,000 tokens in the context for a two-line fix; the model asks for ranges instead.
+/// `PIPISHRIMP_READ_CAP_CHARS` overrides it; 0 means no cap.
+pub const READ_CAP_CHARS: usize = 30_000;
+pub const READ_CAP_ENV: &str = "PIPISHRIMP_READ_CAP_CHARS";
+
+fn read_cap_chars() -> usize {
+    std::env::var(READ_CAP_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(READ_CAP_CHARS)
+}
+
+/// The part of `content` starting at 1-based line `offset`, at most `limit` lines and `cap` characters
+/// (`cap` 0 = unlimited). A file that fits is returned unchanged; otherwise the slice ends with a line
+/// saying which lines were shown and how to read on.
+pub fn slice_for_read(content: &str, offset: Option<usize>, limit: Option<usize>, cap: usize) -> String {
+    let total = content.lines().count();
+    let start = offset.unwrap_or(1).max(1);
+    if offset.is_none() && limit.is_none() && (cap == 0 || content.chars().count() <= cap) {
+        return content.to_string();
+    }
+    let max_lines = limit.unwrap_or(usize::MAX);
+    let mut out = String::new();
+    let (mut shown, mut last) = (0usize, start.saturating_sub(1));
+    for line in content.split_inclusive('\n').skip(start - 1) {
+        let width = line.chars().count();
+        if shown >= max_lines || (cap != 0 && shown > 0 && out.chars().count() + width > cap) {
+            break;
+        }
+        if cap != 0 && shown == 0 && width > cap {
+            out.extend(line.chars().take(cap)); // a single huge line: show its start
+        } else {
+            out.push_str(line);
+        }
+        shown += 1;
+        last = start - 1 + shown;
+    }
+    if shown == 0 {
+        return format!("[file has {total} lines; offset {start} is past the end]");
+    }
+    if last < total || start > 1 {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!("[showing lines {start}-{last} of {total}"));
+        if last < total {
+            out.push_str(&format!("; call read_file again with offset={} to continue", last + 1));
+        }
+        out.push(']');
+    }
+    out
+}
+
+pub fn read_file_range_for_tool(
+    path: &str,
+    work_dir: Option<&str>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<FileResponse, LocalFileToolError> {
+    let mut response = read_file_for_tool(path, work_dir)?;
+    response.content = slice_for_read(&response.content, offset, limit, read_cap_chars());
+    Ok(response)
+}
+
 pub fn write_file_for_tool(
     path: &str,
     content: &str,

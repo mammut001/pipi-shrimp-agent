@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use super::{ToolHandlerOutput, ToolMetadata, ToolRegistry};
 use crate::file_ops::{
-    create_directory_for_tool, read_file_for_tool, resolve_path as resolve_tool_path,
+    create_directory_for_tool, read_file_range_for_tool, resolve_path as resolve_tool_path,
     write_file_for_tool,
 };
 
@@ -15,13 +15,14 @@ pub(super) fn register_filesystem_tools(registry: &mut ToolRegistry) {
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("Missing required parameter: path"))?;
             let work_dir = args.get("work_dir").and_then(|v| v.as_str());
-            read_file_for_tool(path, work_dir)
+            let number = |key: &str| args.get(key).and_then(|v| v.as_u64()).map(|n| n as usize);
+            read_file_range_for_tool(path, work_dir, number("offset"), number("limit"))
                 .map(|result| ToolHandlerOutput::success(result.content))
                 .map_err(|error| anyhow::anyhow!(error.message))
         }),
         ToolMetadata {
             name: "read_file".to_string(),
-            description: "Read the contents of a file at the given path. Returns the file content as text. Use this to examine source code, configuration files, or any text file.".to_string(),
+            description: "Read a text file. A long file is returned in parts: pass offset (first line, 1-based) and limit (number of lines) to read a range; to locate code first, search with a shell command.".to_string(),
             is_read_only: true,
             is_concurrency_safe: true,
             input_schema: serde_json::json!({
@@ -30,7 +31,9 @@ pub(super) fn register_filesystem_tools(registry: &mut ToolRegistry) {
                     "path": {
                         "type": "string",
                         "description": "Absolute or relative path to the file to read"
-                    }
+                    },
+                    "offset": { "type": "integer", "description": "First line to read (1-based)" },
+                    "limit": { "type": "integer", "description": "Number of lines to read" }
                 },
                 "required": ["path"],
                 "additionalProperties": false,
