@@ -17,4 +17,14 @@ Browser automation for pipishrimp: the agent drives a real Chrome window through
 Requirements: Node.js 20+ (`npx`) and Google Chrome. The first start downloads the pinned
 `@playwright/mcp` package; to do that ahead of time run `npx -y @playwright/mcp@0.0.86 --version`.
 
+Another browser, or no window: set these in the environment pipishrimp starts from (your shell for the
+CLI; a user environment variable on Windows or `launchctl setenv` on macOS for the desktop app), then
+restart it:
+
+- `PLAYWRIGHT_MCP_BROWSER=msedge` uses Microsoft Edge instead of Chrome (`firefox` and `webkit` need
+  `npx playwright install firefox` / `webkit` first).
+- `PLAYWRIGHT_MCP_EXECUTABLE_PATH=/path/to/chrome` uses that Chrome or Chromium binary.
+- `PLAYWRIGHT_MCP_HEADLESS=true` runs it without a window (you cannot sign in by hand then). On Linux
+  without a display it already runs that way.
+
 Install: `pipishrimp plugin install browser` (or `pipishrimp plugin install ./browser` from this folder).

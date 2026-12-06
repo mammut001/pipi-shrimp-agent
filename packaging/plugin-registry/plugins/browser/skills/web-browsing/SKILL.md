@@ -43,4 +43,5 @@ The `browser__playwright__*` tools drive a real Chrome window that the user can 
 - "Browser is already in use": another session holds the same profile. Ask the user to close it.
 - "Chromium distribution 'chrome' is not found": Google Chrome is not installed. Do not run the
   `npx playwright install chrome` the error suggests (it installs software system-wide and needs admin
-  rights). Tell the user to install Google Chrome, then ask again.
+  rights). Tell the user to install Google Chrome, then ask again. If they use Microsoft Edge instead,
+  they can set `PLAYWRIGHT_MCP_BROWSER=msedge` and restart pipishrimp.

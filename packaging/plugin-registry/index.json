@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-05",
+  "updated": "2026-12-06",
   "plugins": [
     {
       "name": "browser",
@@ -10,8 +10,8 @@
         {
           "version": "1.0.0",
           "url": "packages/browser-1.0.0.tar.gz",
-          "sha256": "77b061553f319c590126675e4dcf3c833eafe65c0806adda8c59cfd6c03369fd",
-          "size": 2978,
+          "sha256": "ff2140a000dcef36a1e034ee91b46c27c4965eece28ffa322bf6e5c6b0c02176",
+          "size": 3342,
           "compat": {
             "pipishrimp": ">=0.1.1",
             "protocol": 1
@@ -44,7 +44,10 @@
               "NO_PROXY",
               "https_proxy",
               "http_proxy",
-              "no_proxy"
+              "no_proxy",
+              "PLAYWRIGHT_MCP_BROWSER",
+              "PLAYWRIGHT_MCP_EXECUTABLE_PATH",
+              "PLAYWRIGHT_MCP_HEADLESS"
             ]
           }
         }

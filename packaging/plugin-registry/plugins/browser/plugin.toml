@@ -62,4 +62,8 @@ fs_read  = ["{workdir}"]
 fs_write = ["{data_dir}"]
 network  = ["*"]
 exec     = true
-env      = ["HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy"]
+env      = [
+  "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
+  # your choice of browser, see README.md
+  "PLAYWRIGHT_MCP_BROWSER", "PLAYWRIGHT_MCP_EXECUTABLE_PATH", "PLAYWRIGHT_MCP_HEADLESS",
+]
