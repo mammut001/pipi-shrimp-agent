@@ -31,6 +31,9 @@ The `browser__playwright__*` tools drive a real Chrome window that the user can 
   result (for example `e12`). Refs change after navigation or big page updates: find again instead of
   guessing.
 - Fill several fields with one `browser_fill_form` call.
+- A link can open a new tab: the reply then lists `### Open tabs` with the current one marked. Switch
+  with `browser_tabs` (`action: "select"`, `index`) before you read or act there, and close tabs you
+  no longer need (`action: "close"`).
 - After an action, check the result with `browser_find` or `browser_snapshot` before you report success.
 - Use `browser_wait_for` for slow pages instead of repeating actions.
 - A download is saved in the browser's own folder: the reply says `Downloaded file <name> to "<path>"`.
