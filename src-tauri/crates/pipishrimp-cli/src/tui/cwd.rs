@@ -313,7 +313,9 @@ mod tests {
         assert!(!is_home(&home, None));
         #[cfg(unix)]
         {
-            let link = t.path().join("link");
+            // A symlink OUTSIDE the home folder that points at it (e.g. /home/me -> /data/me).
+            let outside = tmp();
+            let link = outside.path().join("link");
             std::os::unix::fs::symlink(&home, &link).unwrap();
             assert!(is_home(&link, Some(&home)), "symlinked home still counts");
             assert_eq!(display_path(&link.join("sub"), Some(&home)), "~/sub");
