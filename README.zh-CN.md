@@ -32,7 +32,12 @@ Rust · Tokio · Tauri 2 · React/TypeScript · 多模型服务商 · 工具调�
 
 ## 能做什么
 
-- **多模型服务商**：Anthropic、Gemini、MiniMax 以及 OpenAI 兼容端点，支持流式输出和工具调用。
+- **多模型服务商**：Anthropic、OpenAI、Gemini、xAI Grok、DeepSeek、Groq、OpenRouter，以及国内的
+  Moonshot / Kimi、智谱 GLM、MiniMax、阶跃星辰 StepFun、阿里通义千问 Qwen、豆包、SiliconFlow，
+  还有任意 OpenAI 或 Anthropic 兼容端点，支持流式输出和工具调用。设置界面（"第 n 步 / 共 5 步"）把端点放在 key 之前；
+  对于同时有国内站和海外站、账号互不通用的服务商，可以选择 China 或 Global。
+- **工作目录**：状态栏显示你当前所在的文件夹；`/cd <文件夹>` 切换到另一个目录，`/cd --new <名字>` 在那里新建项目，
+  每个目录有自己的会话、工具工作目录和 `AGENTS.md`。
 - **本地工具**：shell、文件、grep/glob、代码执行、MCP 服务器。
 - **权限**：询问、自动编辑、全部允许三种模式；破坏性命令一律标出。
 - **项目上下文**：像 TUI 一样加载 `AGENTS.md` / `CLAUDE.md`（`pipishrimp context`）。
