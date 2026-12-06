@@ -324,6 +324,20 @@ enum Command {
     },
     /// Check config, keychain, provider reachability and database location
     Doctor,
+    /// Run a task through a chain of other coding agents, checking the result after each one
+    Relay {
+        /// The task; `-` reads it from stdin
+        prompt: String,
+        /// Agents in order, e.g. `agy,cursor-agent` (see `pipishrimp agents`)
+        #[arg(long, value_delimiter = ',', required = true)]
+        chain: Vec<String>,
+        /// A shell command that exits 0 when the work is right; run by pipishrimp after every stage
+        #[arg(long)]
+        accept: String,
+        /// Seconds each agent may take
+        #[arg(long, default_value_t = 900)]
+        stage_timeout: u64,
+    },
     /// List the other coding-agent command lines installed here (claude, agy, cursor-agent, ...)
     Agents {
         /// Also run `<tool> --version` on each (some tools update themselves when started)
@@ -575,6 +589,33 @@ async fn real_main(cli: Cli) -> i32 {
                 }
             }
         },
+        Some(Command::Relay {
+            prompt,
+            chain,
+            accept,
+            stage_timeout,
+        }) => {
+            let task = if prompt == "-" {
+                let mut text = String::new();
+                let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut text);
+                text
+            } else {
+                prompt
+            };
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let opts = pipishrimp_cli::relay::RelayOptions {
+                task,
+                chain,
+                accept,
+                stage_timeout: std::time::Duration::from_secs(stage_timeout),
+                repo: std::env::current_dir().unwrap_or_default(),
+            };
+            std::process::exit(pipishrimp_cli::relay::run(
+                &mut std::io::stdout(),
+                &path,
+                &opts,
+            ));
+        }
         Some(Command::Agents { probe, json }) => {
             let path = std::env::var_os("PATH").unwrap_or_default();
             std::process::exit(pipishrimp_cli::agents::run(

@@ -21,6 +21,10 @@ pub struct KnownAgent {
     pub acp: Option<&'static str>,
     /// How the tool lists the models it can use, if it can.
     pub models: Option<&'static str>,
+    /// The arguments for one prompt that may edit files and run commands without asking, `{prompt}`
+    /// standing for the task. Only filled in for tools this was actually run with; `pipishrimp relay`
+    /// refuses the others rather than guess flags that give a stranger write access.
+    pub unattended: Option<&'static [&'static str]>,
 }
 
 pub const KNOWN: &[KnownAgent] = &[
@@ -30,6 +34,7 @@ pub const KNOWN: &[KnownAgent] = &[
         headless: "claude -p <prompt>",
         acp: None,
         models: None,
+        unattended: Some(&["-p", "{prompt}", "--permission-mode", "auto"]),
     },
     KnownAgent {
         name: "Antigravity",
@@ -37,6 +42,7 @@ pub const KNOWN: &[KnownAgent] = &[
         headless: "agy -p <prompt>",
         acp: Some("agy acp"),
         models: Some("agy models"),
+        unattended: Some(&["-p", "{prompt}", "--mode", "auto"]),
     },
     KnownAgent {
         name: "Command Code",
@@ -44,6 +50,7 @@ pub const KNOWN: &[KnownAgent] = &[
         headless: "cmd -p <prompt>",
         acp: Some("cmd acp"),
         models: Some("cmd --list-models"),
+        unattended: None,
     },
     KnownAgent {
         name: "Grok",
@@ -51,6 +58,7 @@ pub const KNOWN: &[KnownAgent] = &[
         headless: "grok -p <prompt>",
         acp: None,
         models: Some("grok models"),
+        unattended: None,
     },
     KnownAgent {
         name: "opencode",
@@ -58,6 +66,7 @@ pub const KNOWN: &[KnownAgent] = &[
         headless: "opencode run <prompt>",
         acp: Some("opencode acp"),
         models: Some("opencode models"),
+        unattended: None,
     },
     KnownAgent {
         name: "Cursor Agent",
@@ -65,6 +74,7 @@ pub const KNOWN: &[KnownAgent] = &[
         headless: "cursor-agent -p <prompt>",
         acp: None,
         models: Some("cursor-agent models"),
+        unattended: Some(&["-p", "{prompt}", "--force", "--sandbox", "enabled"]),
     },
     KnownAgent {
         name: "Qwen Code",
@@ -72,6 +82,7 @@ pub const KNOWN: &[KnownAgent] = &[
         headless: "qwen -p <prompt>",
         acp: None,
         models: None,
+        unattended: None,
     },
     KnownAgent {
         name: "GitHub Copilot CLI",
@@ -79,6 +90,7 @@ pub const KNOWN: &[KnownAgent] = &[
         headless: "copilot -p <prompt>",
         acp: Some("copilot --acp"),
         models: None,
+        unattended: None,
     },
 ];
 
@@ -121,15 +133,11 @@ pub fn scan(path_var: &OsStr) -> Vec<Found> {
         .collect()
 }
 
-/// `<tool> --version`, started like the relay starts external agents: no stdin, and without the
-/// credentials and routing variables of whatever session this process runs in. Gives up after `limit`.
-pub fn probe_version(path: &Path, limit: Duration) -> Option<String> {
+/// A command for an external agent: no stdin, and without the credentials and routing variables of the
+/// session this process runs in (a child `claude` that inherited another agent's token answered 401).
+pub fn clean_command(path: &Path) -> Command {
     let mut command = Command::new(path);
-    command
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.stdin(Stdio::null());
     for (key, _) in std::env::vars() {
         if key.starts_with("ANTHROPIC_")
             || key.starts_with("CLAUDE")
@@ -139,6 +147,17 @@ pub fn probe_version(path: &Path, limit: Duration) -> Option<String> {
             command.env_remove(key);
         }
     }
+    command
+}
+
+/// `<tool> --version`, started like the relay starts external agents: no stdin, and without the
+/// credentials and routing variables of whatever session this process runs in. Gives up after `limit`.
+pub fn probe_version(path: &Path, limit: Duration) -> Option<String> {
+    let mut command = clean_command(path);
+    command
+        .arg("--version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = command.spawn().ok()?;
     let start = Instant::now();
     loop {
