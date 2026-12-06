@@ -106,3 +106,17 @@ and sending one in the TUI or the desktop app offers to install it (a first yes,
 plugin provides and a second yes), then runs the command. In
 the desktop app the summary and the second yes are a native dialog owned by the shell. This was run in the
 desktop app through the dev bridge from an empty data directory: install, then the browser task, in one go.
+
+## Open: the weight of the tool lists
+
+Every request carries the tool schemas of every installed plugin, whether the task needs a browser or
+not. Measured on one request of `pipishrimp run` (JSON of the tool definitions as sent to an
+OpenAI-compatible provider): built-in tools 6.5 KB, `browser` 20 KB (25 tools), `chrome` 22 KB (26 tools,
+with performance, memory and emulation already turned off). With both plugins that is about 10k tokens
+per request, most of it for tools a coding task never calls. Providers that cache prompt prefixes make it
+cheaper but not shorter, and two sets of browser tools are also a choice the model has to get right.
+
+A way out, not built yet: offer a plugin's MCP tools only once the session has used the plugin (its skill
+loaded, its command sent, or one of its tools called earlier in the history), and refresh the tool list
+inside the turn after `load_skill`, since today the list is fixed when a turn starts. The skill list
+in the system prompt keeps the plugin findable.

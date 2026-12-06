@@ -24,6 +24,9 @@ The `browser__playwright__*` tools drive a real Chrome window that the user can 
   saves a file). Use it when the look matters: layout, a chart, a picture, or a page that the snapshot
   does not explain. It costs more than text and has no refs, so read and act with find and snapshot.
   Skip `fullPage` on long pages: images over 8000 px a side are left out.
+- For console errors or network requests, use `browser_console_messages` or `browser_network_requests`.
+  Files that replies name (`console-*.log`, screenshots, downloads) are in the browser's own folder,
+  outside the project: `read_file` cannot open them.
 
 ## Acting on a page
 
