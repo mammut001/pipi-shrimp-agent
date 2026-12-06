@@ -55,26 +55,24 @@ pub fn orchestrator_specs() -> Vec<ToolSpec> {
     vec![
         mk(
             TOOL_SPAWN,
-            "Start a worker agent on a cheaper model, in the background and in parallel. Returns {agentId} IMMEDIATELY; the worker's short summary is delivered to you automatically when it finishes (do not poll). \
-Use this to save cost: delegate reading/searching/surveying code to role 'explore' (read-only), edits to role 'code' (give concurrent code workers DISJOINT files; writes to a path another running worker wrote fail), and running tests/builds to role 'review'. 'general' = all tools. \
-The worker starts with an EMPTY context and cannot see this conversation: make `task` fully self-contained (goal, exact file paths, constraints, what to report). Spawn independent workers together so they run in parallel. Workers cannot spawn other workers.",
+            "Start a worker agent on a cheaper model, in the background. Returns {agentId} immediately; its short summary arrives on its own when it finishes. The worker starts with an EMPTY context and cannot see this conversation: make `task` self-contained. Workers cannot spawn workers.",
             json!({
                 "type": "object",
                 "properties": {
                     "role": {"type": "string", "enum": ["explore", "code", "review", "general"],
-                             "description": "explore = read-only search; code = may edit files; review = read-only + run commands (tests); general = all tools."},
-                    "task": {"type": "string", "description": "Self-contained instructions for the worker, including what its final report must contain."},
+                             "description": "explore = read-only search; code = may edit; review = read-only plus commands; general = all tools."},
+                    "task": {"type": "string", "description": "Self-contained instructions, including what the final report must contain."},
                     "context": {"type": "array", "items": {"type": "string"},
-                                "description": "Optional file paths the worker should read first."},
-                    "profile": {"type": "string", "description": "Optional name of a user-defined worker profile (see your instructions); it sets the role, so omit 'role' then."},
-                    "model": {"type": "string", "description": "Optional model override; normally omit (the configured cheap worker model is used)."}
+                                "description": "Files to read first."},
+                    "profile": {"type": "string", "description": "Named worker profile; it sets the role, so omit 'role'."},
+                    "model": {"type": "string", "description": "Model override; normally omit."}
                 },
                 "required": ["task"]
             }),
         ),
         mk(
             TOOL_WAIT,
-            "Block until the given workers (default: all unfinished ones) finish, then return their summaries. Only use this when you cannot make progress without the results: finished workers are delivered to you automatically anyway, and ending your turn lets them run while you stay responsive. Cancellable; returns early on timeout with the still-running ids.",
+            "Block until the given workers (default: all unfinished) finish and return their summaries. Only when you cannot continue without them; results also arrive on their own. Returns early on timeout with the still-running ids.",
             json!({
                 "type": "object",
                 "properties": {
@@ -85,12 +83,12 @@ The worker starts with an EMPTY context and cannot see this conversation: make `
         ),
         mk(
             TOOL_STATUS,
-            "Snapshot of your workers (status, model, elapsed, tokens, cost, latest activity). Not a way to wait: results arrive on their own.",
+            "Snapshot of your workers (status, model, elapsed, tokens, cost, activity). Not a way to wait.",
             json!({"type": "object", "properties": {"agentId": {"type": "string"}}}),
         ),
         mk(
             TOOL_CANCEL,
-            "Cancel a running or queued worker (e.g. it is no longer needed or going the wrong way).",
+            "Cancel a running or queued worker.",
             json!({"type": "object", "properties": {"agentId": {"type": "string"}}, "required": ["agentId"]}),
         ),
     ]
