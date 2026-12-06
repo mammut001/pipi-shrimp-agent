@@ -44,6 +44,12 @@ tools/bench/bench.py --bin "$(which pipishrimp)" --real tools/bench/tasks/real.j
     --python /tmp/benchenv/bin/python --models claude-sonnet-5-5 --reps 3 --out /tmp/bench-3
 ```
 
+First baseline (2026-12-06, 15 tasks from toolz, boltons, tabulate and more-itertools; Sonnet 5.5 and Haiku 5.5, one run each):
+all passed again, so pass rate still does not separate these models; what the real tasks do show is cost: they cost 3 to 20 times
+a synthetic task, and one two-line fix cost $0.18 because the model read a 4,000-line module with one `read_file` call (about
+62,000 tokens, 88% of the run's cost). The task data is not committed (it embeds third-party test diffs); `mine.py` regenerates it.
+Commit messages often name the faulty function, so these tasks are easier than real issue reports.
+
 Mining clones public repositories and runs their test suites, and the benchmark then lets an agent work in
 them with all permissions: that is third-party code executing on your machine. Do it in a throwaway
 environment, and only for repositories you are happy to run.

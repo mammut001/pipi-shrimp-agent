@@ -128,7 +128,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--bin", required=True, help="the signed pipishrimp binary")
     ap.add_argument("--models", default="claude-haiku-5-5")
-    ap.add_argument("--tasks", default="easy", help="comma list of: easy, hard, long, or task names")
+    ap.add_argument("--tasks", default=None, help="comma list of: easy, hard, long, or task names (default: easy; none with --real)")
     ap.add_argument("--real", help="JSON-lines file of real tasks made by mine.py")
     ap.add_argument("--python", help="python with pytest, for the real tasks")
     ap.add_argument("--cache", default=os.environ.get("BENCH_CACHE", os.path.expanduser("~/.cache/pipishrimp-bench")))
@@ -146,7 +146,7 @@ def main():
         variants.append((name or "default", dict(kv.split("=", 1) for kv in rest.split(",") if "=" in kv)))
     tasks = []
     groups = {"easy": synthetic.EASY, "hard": synthetic.HARD, "long": synthetic.LONG}
-    for t in a.tasks.split(","):
+    for t in (a.tasks if a.tasks is not None else ("" if a.real else "easy")).split(","):
         t = t.strip()
         if t in groups:
             tasks += groups[t]
