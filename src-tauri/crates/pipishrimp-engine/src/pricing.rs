@@ -15,6 +15,16 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Prompt-cache lifetime. Unset (or `5m`): the API default of five minutes. `1h`: one hour, for
+/// sessions where a person pauses between messages; a write then costs twice the input price
+/// instead of 1.25 times, and a pause longer than five minutes no longer rewrites the whole context.
+pub const CACHE_TTL_ENV: &str = "PIPISHRIMP_CACHE_TTL";
+
+/// True when the one-hour cache is requested (cache writes are then priced at twice the input price).
+pub fn one_hour_cache() -> bool {
+    std::env::var(CACHE_TTL_ENV).is_ok_and(|v| v.trim() == "1h")
+}
+
 pub const OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models";
 const PRICING_FILE_NAME: &str = "model_pricing.json";
 const BUNDLED_SNAPSHOT: &str = include_str!("pricing/openrouter_snapshot.json");

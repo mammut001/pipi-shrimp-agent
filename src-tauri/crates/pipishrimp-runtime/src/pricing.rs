@@ -60,12 +60,22 @@ impl EnginePricing {
     }
 }
 
+/// Cache writes with the one-hour lifetime are billed at twice the input price (the table only
+/// lists the five-minute write price).
+fn for_cache_lifetime(mut price: ModelPrice, one_hour: bool) -> ModelPrice {
+    if one_hour && price.cache_write_per_million.is_some() {
+        price.cache_write_per_million = Some(price.input_per_million * 2.0);
+    }
+    price
+}
+
 impl PricingProvider for EnginePricing {
     fn price(&self, model: &str) -> Option<ModelPrice> {
         self.exact
             .get(&model.trim().to_ascii_lowercase())
             .or_else(|| self.normalized.get(&normalize(model)))
             .copied()
+            .map(|p| for_cache_lifetime(p, pipishrimp_engine::pricing::one_hour_cache()))
     }
 }
 
@@ -145,5 +155,18 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    #[test]
+    fn a_one_hour_cache_write_is_priced_at_twice_the_input_price() {
+        let five = ModelPrice::new(2.0, 10.0).with_cache(0.1, 2.5);
+        assert_eq!(for_cache_lifetime(five, false), five);
+        assert_eq!(
+            for_cache_lifetime(five, true).cache_write_per_million,
+            Some(4.0)
+        );
+        // no published cache price: nothing to adjust
+        let none = ModelPrice::new(2.0, 10.0);
+        assert_eq!(for_cache_lifetime(none, true), none);
     }
 }

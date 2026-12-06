@@ -181,6 +181,11 @@ estimated cost. The estimate prices each class of token at its own price: plain 
 of the input price), cache writes (above the input price) and output. The status line shows the same in colour:
 input cyan, output green, cached magenta, cost yellow. `run` prints `(N% cached)` and, when the model is in the
 price table, `≈$0.0123` in its summary line (checked against the provider's own usage numbers on 24 real runs).
+The prompt cache lives five minutes by default, so a pause longer than that rewrites the whole conversation at
+the cache-write price on the next message (checked on the real API: the same request cost 23 times more after a
+5.5-minute pause). The interactive chat therefore asks for the one-hour cache, whose writes cost twice the input
+price instead of 1.25 times but survive pauses; `pipishrimp run` keeps the five-minute default. Set
+`PIPISHRIMP_CACHE_TTL=5m` or `1h` to choose for either. (The desktop app's own core is not changed by this.)
 `PIPISHRIMP_USAGE_LOG=<file>` appends the usage object of every request exactly as the provider sent it
 (plain input, cache writes and reads, output, thinking tokens), to check what a run really cost.
 
