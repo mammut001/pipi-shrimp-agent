@@ -122,8 +122,9 @@ click a worker to see what it is doing.
   <img src="docs/images/desktop-orchestrator.png" alt="The desktop app in orchestrator mode with the agents panel" width="49%">
 </p>
 
-<sub>The screenshots (these and the terminal ones above) come from a scripted demo with a fake provider and canned
-replies, made to show the layout; the files and test results in them are not real work.</sub>
+<sub>The terminal screenshots above are real runs (claude-sonnet-5-5 working on a small demo project, with the
+terminal text exactly as the program drew it). The desktop screenshots here are a scripted demo with a fake provider
+and canned replies, made to show the layout; the files and test results in them are not real work.</sub>
 
 The composer takes the CLI's slash commands:
 
