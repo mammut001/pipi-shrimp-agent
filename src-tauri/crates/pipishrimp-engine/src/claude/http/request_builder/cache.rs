@@ -4,11 +4,24 @@ use serde_json::Value;
 /// prefix (tools, system, earlier turns). An agent loop resends that prefix every turn, so
 /// later turns read it at a fraction of the price. Only native Anthropic: compatible
 /// endpoints may reject the field.
+/// The `cache_control` marker for a lifetime (`Some("1h")` = one hour, anything else the default).
+fn ephemeral_for(ttl: Option<&str>) -> Value {
+    if ttl.is_some_and(|t| t.trim() == "1h") {
+        serde_json::json!({ "type": "ephemeral", "ttl": "1h" })
+    } else {
+        serde_json::json!({ "type": "ephemeral" })
+    }
+}
+
+fn ephemeral() -> Value {
+    ephemeral_for(std::env::var(crate::pricing::CACHE_TTL_ENV).ok().as_deref())
+}
+
 pub(super) fn mark_cache_breakpoint(messages: &mut [Value]) {
     let Some(last) = messages.last_mut() else {
         return;
     };
-    let marker = serde_json::json!({ "type": "ephemeral" });
+    let marker = ephemeral();
     match &mut last["content"] {
         Value::String(text) if !text.is_empty() => {
             last["content"] = serde_json::json!([
@@ -39,7 +52,7 @@ pub(super) fn cached_system(text: String) -> Value {
     if text.trim().is_empty() {
         return Value::String(text);
     }
-    serde_json::json!([{ "type": "text", "text": text, "cache_control": { "type": "ephemeral" } }])
+    serde_json::json!([{ "type": "text", "text": text, "cache_control": ephemeral() }])
 }
 
 #[cfg(test)]
@@ -165,6 +178,30 @@ mod tests {
         assert!(
             body["system"].is_string(),
             "compatible endpoints get a plain string system"
+        );
+    }
+
+    #[test]
+    fn the_cache_lifetime_marker_follows_the_setting() {
+        assert_eq!(
+            ephemeral_for(None),
+            serde_json::json!({ "type": "ephemeral" })
+        );
+        assert_eq!(
+            ephemeral_for(Some("5m")),
+            serde_json::json!({ "type": "ephemeral" })
+        );
+        assert_eq!(
+            ephemeral_for(Some("")),
+            serde_json::json!({ "type": "ephemeral" })
+        );
+        assert_eq!(
+            ephemeral_for(Some("1h")),
+            serde_json::json!({ "type": "ephemeral", "ttl": "1h" })
+        );
+        assert_eq!(
+            ephemeral_for(Some(" 1h ")),
+            serde_json::json!({ "type": "ephemeral", "ttl": "1h" })
         );
     }
 }

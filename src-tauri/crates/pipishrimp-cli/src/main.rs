@@ -429,6 +429,7 @@ async fn real_main(cli: Cli) -> i32 {
                 tui::app::request_continue();
             }
             let store: Arc<dyn secrets::SecretStore> = Arc::from(secrets::default_store());
+            pipishrimp_cli::cost::use_chat_cache_ttl();
             report(async {
                 let launcher = default_launcher()?;
                 let registry = pipishrimp_cli::plugin_cmds::load_registry();
