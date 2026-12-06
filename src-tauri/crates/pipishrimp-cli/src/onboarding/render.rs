@@ -37,12 +37,25 @@ fn dim() -> Style {
     Style::default().add_modifier(Modifier::DIM)
 }
 
+/// "  (China)" when the URL is one of the provider's presets, else empty.
+fn region_tag(s: &OnboardState) -> String {
+    match (s.provider, s.region_index()) {
+        (Some(p), Some(i)) if p.regions.len() > 1 => format!("  ({})", p.regions[i].label),
+        _ => String::new(),
+    }
+}
+
 #[allow(clippy::needless_late_init)]
 pub fn draw(f: &mut Frame, s: &OnboardState) {
     let area = f.area();
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" pipishrimp setup ");
+    let title = match s.step.numbered() {
+        Some((n, name)) => format!(
+            " pipishrimp setup \u{b7} step {n} of {} \u{b7} {name} ",
+            Step::TOTAL
+        ),
+        None => " pipishrimp setup ".to_string(),
+    };
+    let block = Block::default().borders(Borders::ALL).title(title);
     let inner = block.inner(area);
     f.render_widget(block, area);
     let [body, footer] =
@@ -102,6 +115,11 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
                 format!("hint: {}", p.key_hint),
                 dim(),
             )));
+            lines.push(Line::from(vec![
+                Span::styled("endpoint: ", dim()),
+                Span::raw(s.base_url.clone()),
+                Span::styled(region_tag(s), dim()),
+            ]));
             lines.push(Line::from(""));
             let shown = if s.key_from_env {
                 format!("(from ${})", p.env_var)
@@ -118,10 +136,15 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
         }
         Step::BaseUrl => {
             let p = s.provider.expect("provider chosen");
-            lines.push(Line::from("Base URL"));
+            lines.push(Line::from(format!("{} endpoint", p.name)));
             if p.needs_base_url() {
                 lines.push(Line::from(Span::styled(
                     "required for this provider",
+                    dim(),
+                )));
+            } else if p.regions.len() > 1 {
+                lines.push(Line::from(Span::styled(
+                    "separate accounts: a key from one region is rejected by the other",
                     dim(),
                 )));
             } else {
@@ -131,8 +154,35 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
                 )));
             }
             lines.push(Line::from(""));
+            let cur = s.region_index();
+            for (i, r) in p.regions.iter().enumerate() {
+                let sel = cur == Some(i);
+                let st = if sel {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "{} {:<16} {}",
+                        if sel { ">" } else { " " },
+                        r.label,
+                        r.base_url
+                    ),
+                    st,
+                )));
+            }
+            if !p.regions.is_empty() {
+                lines.push(Line::from(""));
+            }
             lines.push(Line::from(format!("URL: {}_", s.base_url)));
-            hint = "Enter: continue   Esc: back";
+            hint = if p.regions.len() > 1 {
+                "Up/Down: region   type: edit the URL   Enter: continue   Esc: back"
+            } else {
+                "type: edit the URL   Enter: continue   Esc: back"
+            };
         }
         Step::Model => {
             lines.push(Line::from("Model"));
@@ -195,6 +245,16 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
                     format!("{} / {} / key {}", p.name, s.model, mask_key(&s.api_key)),
                     dim(),
                 )));
+                lines.push(Line::from(Span::styled(
+                    format!("endpoint: {}{}", s.base_url, region_tag(s)),
+                    dim(),
+                )));
+                if p.regions.len() > 1 && matches!(s.validation, Validation::Failed(_)) {
+                    lines.push(Line::from(Span::styled(
+                        "Keys from the China and Global platforms are not interchangeable: Esc twice to change the endpoint.",
+                        dim(),
+                    )));
+                }
             }
             hint = match s.validation {
                 Validation::Idle => "Enter: validate   s: save without validating   Esc: back",
@@ -263,6 +323,7 @@ mod tests {
         let mut s = OnboardState::new(Box::new(|_| None));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // endpoint
         s.on_paste("sk-ant-SUPERSECRETVALUE-9f3a");
         let out = dump(&s);
         assert!(out.contains("9f3a"));
@@ -286,6 +347,7 @@ mod tests {
         }));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // endpoint
         let out = dump(&s);
         assert!(out.contains("$ANTHROPIC_API_KEY") && !out.contains("ENVSECRET"));
     }
@@ -320,6 +382,7 @@ mod tests {
             .with_saved_keys(Box::new(|_| Some("sk-ant-SECRETSECRET-wxyz".into())));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // endpoint
         let out = dump(&s);
         assert!(
             out.contains("wxyz") && out.contains("saved in keychain"),
@@ -333,9 +396,9 @@ mod tests {
         let mut s = OnboardState::new(Box::new(|_| None));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // endpoint
         s.on_paste("k");
-        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // key
         s.set_live_models((0..40).map(|i| format!("model-{i:02}")).collect());
         s.model = "model-30".into();
         let out = dump(&s);
@@ -343,5 +406,62 @@ mod tests {
             out.contains("> model-30") && out.contains("more above") && out.contains("more below"),
             "{out}"
         );
+    }
+
+    fn enter() -> KeyEvent {
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn every_numbered_screen_says_which_step_of_five_it_is() {
+        let mut s = OnboardState::new(Box::new(|_| None));
+        assert!(
+            !dump(&s).contains("step "),
+            "the welcome screen has no number"
+        );
+        s.on_key(enter());
+        assert!(dump(&s).contains("step 1 of 5"));
+        s.on_key(enter());
+        assert!(dump(&s).contains("step 2 of 5"));
+        s.on_key(enter());
+        assert!(dump(&s).contains("step 3 of 5"));
+        s.on_paste("k");
+        s.on_key(enter());
+        assert!(dump(&s).contains("step 4 of 5"));
+        s.on_key(enter());
+        assert!(dump(&s).contains("step 5 of 5"));
+    }
+
+    #[test]
+    fn the_endpoint_is_shown_before_and_next_to_the_key() {
+        let mut s = OnboardState::new(Box::new(|_| None));
+        assert!(s.start_at_provider("moonshot"));
+        let out = dump(&s);
+        assert!(
+            out.contains("China") && out.contains("Global") && out.contains("api.moonshot.ai"),
+            "{out}"
+        );
+        assert!(out.contains("> China"), "default region is selected: {out}");
+        s.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        s.on_key(enter());
+        let out = dump(&s);
+        assert!(
+            out.contains("endpoint: https://api.moonshot.ai/v1  (Global)"),
+            "the key screen names the endpoint and region: {out}"
+        );
+    }
+
+    #[test]
+    fn a_failed_check_on_a_two_region_provider_points_at_the_endpoint() {
+        let mut s = OnboardState::new(Box::new(|_| None));
+        assert!(s.start_at_provider("zhipu"));
+        s.on_key(enter());
+        s.on_paste("id.secret");
+        s.on_key(enter());
+        s.on_key(enter());
+        s.set_validation(Err("401".into()));
+        let out = dump(&s);
+        assert!(out.contains("not interchangeable"), "{out}");
+        assert!(out.contains("open.bigmodel.cn"), "{out}");
     }
 }

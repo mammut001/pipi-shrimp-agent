@@ -17,6 +17,14 @@ impl Style {
     }
 }
 
+/// One place a provider serves from. Several Chinese providers run a mainland platform and a global one with
+/// separate accounts: a key from one is rejected by the other, so the endpoint is chosen before the key.
+#[derive(Debug)]
+pub struct Region {
+    pub label: &'static str,
+    pub base_url: &'static str,
+}
+
 #[derive(Debug)]
 pub struct ProviderInfo {
     pub id: &'static str,
@@ -26,6 +34,8 @@ pub struct ProviderInfo {
     pub style: Style,
     /// Empty = the user must supply a base URL.
     pub base_url: &'static str,
+    /// Endpoint presets (first = `base_url`). Empty = one endpoint only.
+    pub regions: &'static [Region],
     pub env_var: &'static str,
     pub models: &'static [&'static str],
     pub key_hint: &'static str,
@@ -44,6 +54,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         note: "",
         style: Style::Anthropic,
         base_url: "https://api.anthropic.com/v1",
+        regions: &[],
         env_var: "ANTHROPIC_API_KEY",
         models: &[
             "claude-sonnet-5-5",
@@ -59,6 +70,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         note: "",
         style: Style::OpenAi,
         base_url: "https://api.openai.com/v1",
+        regions: &[],
         env_var: "OPENAI_API_KEY",
         models: &["gpt-5", "gpt-5-mini", "gpt-4.1", "gpt-4o", "o3"],
         key_hint: "starts with sk-",
@@ -69,6 +81,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         note: "",
         style: Style::OpenAi,
         base_url: "https://api.deepseek.com/v1",
+        regions: &[],
         env_var: "DEEPSEEK_API_KEY",
         models: &["deepseek-chat", "deepseek-reasoner"],
         key_hint: "starts with sk-",
@@ -79,6 +92,16 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         note: "",
         style: Style::OpenAi,
         base_url: "https://api.minimaxi.com/v1",
+        regions: &[
+            Region {
+                label: "China",
+                base_url: "https://api.minimaxi.com/v1",
+            },
+            Region {
+                label: "Global",
+                base_url: "https://api.minimax.io/v1",
+            },
+        ],
         env_var: "MINIMAX_API_KEY",
         models: &["MiniMax-M3", "MiniMax-M2.7"],
         key_hint: "from the MiniMax platform console",
@@ -89,6 +112,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         note: "",
         style: Style::OpenAi,
         base_url: "https://openrouter.ai/api/v1",
+        regions: &[],
         env_var: "OPENROUTER_API_KEY",
         models: &[
             "anthropic/claude-sonnet-4.5",
@@ -104,9 +128,21 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         note: "",
         style: Style::OpenAi,
         base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        regions: &[],
         env_var: "GEMINI_API_KEY",
         models: &["gemini-2.5-pro", "gemini-2.5-flash"],
         key_hint: "starts with AIza",
+    },
+    ProviderInfo {
+        id: "xai",
+        name: "xAI Grok",
+        note: "",
+        style: Style::OpenAi,
+        base_url: "https://api.x.ai/v1",
+        regions: &[],
+        env_var: "XAI_API_KEY",
+        models: &["grok-4", "grok-3", "grok-code-fast-1"],
+        key_hint: "starts with xai-",
     },
     ProviderInfo {
         id: "moonshot",
@@ -114,6 +150,16 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         note: "",
         style: Style::OpenAi,
         base_url: "https://api.moonshot.cn/v1",
+        regions: &[
+            Region {
+                label: "China",
+                base_url: "https://api.moonshot.cn/v1",
+            },
+            Region {
+                label: "Global",
+                base_url: "https://api.moonshot.ai/v1",
+            },
+        ],
         env_var: "MOONSHOT_API_KEY",
         models: &["kimi-k2-0905-preview", "moonshot-v1-32k"],
         key_hint: "starts with sk-",
@@ -124,6 +170,16 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         note: "",
         style: Style::OpenAi,
         base_url: "https://open.bigmodel.cn/api/paas/v4",
+        regions: &[
+            Region {
+                label: "China (BigModel)",
+                base_url: "https://open.bigmodel.cn/api/paas/v4",
+            },
+            Region {
+                label: "Global (Z.ai)",
+                base_url: "https://api.z.ai/api/paas/v4",
+            },
+        ],
         env_var: "ZHIPU_API_KEY",
         models: &["glm-4.6", "glm-4-plus", "glm-4-flash"],
         key_hint: "id.secret format",
@@ -131,9 +187,10 @@ pub const PROVIDERS: &[ProviderInfo] = &[
     ProviderInfo {
         id: "groq",
         name: "Groq",
-        note: "",
+        note: "groq.com, not xAI Grok",
         style: Style::OpenAi,
         base_url: "https://api.groq.com/openai/v1",
+        regions: &[],
         env_var: "GROQ_API_KEY",
         models: &["llama-3.3-70b-versatile", "openai/gpt-oss-120b"],
         key_hint: "starts with gsk_",
@@ -144,6 +201,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         note: "custom base URL",
         style: Style::Anthropic,
         base_url: "",
+        regions: &[],
         env_var: "ANTHROPIC_API_KEY",
         models: &[],
         key_hint: "key for your Anthropic-style endpoint",
@@ -154,6 +212,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         note: "custom base URL",
         style: Style::OpenAi,
         base_url: "",
+        regions: &[],
         env_var: "OPENAI_API_KEY",
         models: &[],
         key_hint: "key for your OpenAI-style endpoint",
@@ -191,6 +250,16 @@ mod tests {
             assert!(!p.env_var.is_empty() && p.env_var.ends_with("_API_KEY"));
             assert!(p.base_url.is_empty() || p.base_url.starts_with("https://"));
             assert!(!p.base_url.ends_with('/'));
+            if let Some(first) = p.regions.first() {
+                assert_eq!(
+                    first.base_url, p.base_url,
+                    "{}: default is the first region",
+                    p.id
+                );
+                for r in p.regions {
+                    assert!(r.base_url.starts_with("https://") && !r.base_url.ends_with('/'));
+                }
+            }
             if !p.needs_base_url() {
                 assert!(!p.models.is_empty(), "{} has no models", p.id);
             }
@@ -209,6 +278,19 @@ mod tests {
         assert_eq!(filter("glm")[0].id, "zhipu");
         assert_eq!(filter("zhipu")[0].id, "zhipu");
         assert_eq!(PROVIDERS[0].id, "anthropic");
+        // Groq (groq.com inference) and Grok (xAI) are two different companies: both findable by "grok".
+        let ids: Vec<_> = filter("grok").iter().map(|p| p.id).collect();
+        assert!(ids.contains(&"xai") && ids.contains(&"groq"), "{ids:?}");
+    }
+
+    #[test]
+    fn the_chinese_providers_offer_their_global_endpoint() {
+        for id in ["moonshot", "minimax", "zhipu"] {
+            let p = find(id).unwrap();
+            assert_eq!(p.regions.len(), 2, "{id}");
+            assert!(p.regions[0].base_url != p.regions[1].base_url);
+        }
+        assert!(find("deepseek").unwrap().regions.is_empty());
     }
 
     #[test]

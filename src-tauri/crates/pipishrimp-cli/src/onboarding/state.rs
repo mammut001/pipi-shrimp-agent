@@ -18,6 +18,23 @@ pub enum Step {
     Done,
 }
 
+impl Step {
+    /// Number of the numbered setup steps (Provider, Endpoint, API key, Model, Check).
+    pub const TOTAL: usize = 5;
+
+    /// (position, title) of the numbered steps; the welcome and done screens have none.
+    pub fn numbered(self) -> Option<(usize, &'static str)> {
+        match self {
+            Step::Provider => Some((1, "provider")),
+            Step::BaseUrl => Some((2, "endpoint")),
+            Step::ApiKey => Some((3, "API key")),
+            Step::Model => Some((4, "model")),
+            Step::Validate => Some((5, "check")),
+            Step::Welcome | Step::Done => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Validation {
     Idle,
@@ -75,6 +92,8 @@ pub struct OnboardState {
     pub key_from_saved: bool,
     /// Provider id currently in config.toml (marked with a check).
     pub configured: Option<String>,
+    /// Base URL saved in config.toml for `configured` (kept when the same provider is chosen again).
+    configured_base_url: Option<String>,
     pub base_url: String,
     pub model: String,
     pub validation: Validation,
@@ -101,6 +120,7 @@ impl OnboardState {
             saved_key: None,
             key_from_saved: false,
             configured: None,
+            configured_base_url: None,
             base_url: String::new(),
             model: String::new(),
             validation: Validation::Idle,
@@ -125,6 +145,11 @@ impl OnboardState {
         self
     }
 
+    pub fn with_configured_base_url(mut self, url: Option<String>) -> Self {
+        self.configured_base_url = url;
+        self
+    }
+
     /// Skip welcome/provider screens and land on the key step for `id`.
     pub fn start_at_provider(&mut self, id: &str) -> bool {
         match providers::find(id) {
@@ -139,6 +164,7 @@ impl OnboardState {
     /// Production wiring: env vars, the OS keychain (read only, looked up
     /// lazily per chosen provider) and the saved config.
     pub fn from_process_env() -> Self {
+        let saved = super::config::load().ok().flatten();
         let mut s = Self::new(Box::new(|k| std::env::var(k).ok()))
             .with_saved_keys(Box::new(|id| {
                 super::secrets::default_store()
@@ -147,12 +173,8 @@ impl OnboardState {
                     .flatten()
                     .filter(|k| !k.is_empty())
             }))
-            .with_configured(
-                super::config::load()
-                    .ok()
-                    .flatten()
-                    .and_then(|c| c.provider),
-            );
+            .with_configured(saved.as_ref().and_then(|c| c.provider.clone()))
+            .with_configured_base_url(saved.and_then(|c| c.base_url));
         if let Some(id) = START_PROVIDER.get() {
             s.start_at_provider(id);
         }
@@ -306,12 +328,13 @@ impl OnboardState {
             Step::Provider => self.provider_key(key),
             Step::ApiKey => {
                 match key.code {
-                    KeyCode::Esc => self.step = Step::Provider,
+                    KeyCode::Esc => self.step = Step::BaseUrl,
                     KeyCode::Enter => {
                         if self.api_key.trim().is_empty() {
                             self.error = Some("API key must not be empty".into());
                         } else {
-                            self.step = Step::BaseUrl;
+                            self.step = Step::Model;
+                            self.start_model_fetch();
                         }
                     }
                     KeyCode::Backspace => {
@@ -331,7 +354,7 @@ impl OnboardState {
             }
             Step::BaseUrl => {
                 match key.code {
-                    KeyCode::Esc => self.step = Step::ApiKey,
+                    KeyCode::Esc => self.step = Step::Provider,
                     KeyCode::Enter => {
                         let u = self.base_url.trim().to_string();
                         if !(u.starts_with("https://") || u.starts_with("http://")) {
@@ -339,10 +362,10 @@ impl OnboardState {
                                 Some("Base URL must start with https:// (or http://)".into());
                         } else {
                             self.base_url = u.trim_end_matches('/').to_string();
-                            self.step = Step::Model;
-                            self.start_model_fetch();
+                            self.step = Step::ApiKey;
                         }
                     }
+                    KeyCode::Up | KeyCode::Down => self.cycle_region(key.code == KeyCode::Down),
                     KeyCode::Backspace => {
                         self.base_url.pop();
                     }
@@ -354,7 +377,7 @@ impl OnboardState {
             Step::Model => {
                 let models = self.model_options();
                 match key.code {
-                    KeyCode::Esc => self.step = Step::BaseUrl,
+                    KeyCode::Esc => self.step = Step::ApiKey,
                     KeyCode::Enter => {
                         if self.model.trim().is_empty() {
                             self.error = Some("Model must not be empty".into());
@@ -438,11 +461,38 @@ impl OnboardState {
         Action::None
     }
 
+    /// Index of the preset endpoint the URL currently equals (None: custom text).
+    pub fn region_index(&self) -> Option<usize> {
+        let p = self.provider?;
+        let url = self.base_url.trim().trim_end_matches('/');
+        p.regions.iter().position(|r| r.base_url == url)
+    }
+
+    /// Up/Down on the endpoint screen walks the provider's presets.
+    fn cycle_region(&mut self, forward: bool) {
+        let Some(p) = self.provider else { return };
+        let n = p.regions.len();
+        if n == 0 {
+            return;
+        }
+        let next = match (self.region_index(), forward) {
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+            (None, true) => 0,
+            (None, false) => n - 1,
+        };
+        self.base_url = p.regions[next].base_url.to_string();
+    }
+
     fn choose_provider(&mut self, p: &'static ProviderInfo) {
         let changed = self.provider.map(|q| q.id) != Some(p.id);
         self.provider = Some(p);
         if changed {
-            self.base_url = p.base_url.to_string();
+            // Choosing the provider that is already configured keeps its saved endpoint.
+            self.base_url = match (&self.configured, &self.configured_base_url) {
+                (Some(id), Some(url)) if id == p.id => url.clone(),
+                _ => p.base_url.to_string(),
+            };
             self.model = p.models.first().map(|m| m.to_string()).unwrap_or_default();
             self.api_key.clear();
             self.key_from_env = false;
@@ -459,7 +509,7 @@ impl OnboardState {
                 self.key_from_saved = true;
             }
         }
-        self.step = Step::ApiKey;
+        self.step = Step::BaseUrl;
     }
 }
 
@@ -488,13 +538,13 @@ mod tests {
         type_str(&mut s, "deep");
         assert_eq!(s.visible_providers().len(), 1);
         s.on_key(k(KeyCode::Enter));
+        assert_eq!(s.step, Step::BaseUrl, "the endpoint comes before the key");
+        assert_eq!(s.base_url, "https://api.deepseek.com/v1");
+        s.on_key(k(KeyCode::Enter));
         assert_eq!(s.step, Step::ApiKey);
         s.on_key(k(KeyCode::Enter));
         assert!(s.error.is_some(), "empty key rejected");
         s.on_paste("sk-secret-1234\n");
-        s.on_key(k(KeyCode::Enter));
-        assert_eq!(s.step, Step::BaseUrl);
-        assert_eq!(s.base_url, "https://api.deepseek.com/v1");
         s.on_key(k(KeyCode::Enter));
         assert_eq!(s.step, Step::Model);
         s.on_key(k(KeyCode::Down));
@@ -525,18 +575,18 @@ mod tests {
         let mut s = state();
         s.on_key(k(KeyCode::Enter));
         s.on_key(k(KeyCode::Enter)); // first provider (anthropic)
+        s.on_key(k(KeyCode::Enter)); // endpoint
         s.on_paste("k");
-        s.on_key(k(KeyCode::Enter));
-        s.on_key(k(KeyCode::Enter));
-        s.on_key(k(KeyCode::Enter));
+        s.on_key(k(KeyCode::Enter)); // key
+        s.on_key(k(KeyCode::Enter)); // model
         assert_eq!(s.step, Step::Validate);
         assert_eq!(s.on_key(k(KeyCode::Char('s'))), Action::Save);
         s.on_key(k(KeyCode::Esc));
         assert_eq!(s.step, Step::Model);
         s.on_key(k(KeyCode::Esc));
-        assert_eq!(s.step, Step::BaseUrl);
-        s.on_key(k(KeyCode::Esc));
         assert_eq!(s.step, Step::ApiKey);
+        s.on_key(k(KeyCode::Esc));
+        assert_eq!(s.step, Step::BaseUrl);
         s.on_key(k(KeyCode::Esc));
         assert_eq!(s.step, Step::Provider);
         s.on_key(k(KeyCode::Esc));
@@ -551,6 +601,8 @@ mod tests {
         }));
         s.on_key(k(KeyCode::Enter));
         s.on_key(k(KeyCode::Enter));
+        s.on_key(k(KeyCode::Enter)); // endpoint
+        assert_eq!(s.step, Step::ApiKey);
         assert!(s.key_from_env);
         assert_eq!(s.api_key, "sk-ant-env");
         s.on_key(k(KeyCode::Char('x')));
@@ -564,12 +616,14 @@ mod tests {
         s.on_key(k(KeyCode::Enter));
         type_str(&mut s, "openai-compat");
         s.on_key(k(KeyCode::Enter));
-        s.on_paste("key");
-        s.on_key(k(KeyCode::Enter));
+        assert_eq!(s.step, Step::BaseUrl);
         s.on_key(k(KeyCode::Enter));
         assert_eq!(s.step, Step::BaseUrl, "empty url rejected");
         assert!(s.error.is_some());
         s.on_paste("https://llm.example.com/v1/");
+        s.on_key(k(KeyCode::Enter));
+        assert_eq!(s.step, Step::ApiKey);
+        s.on_paste("key");
         s.on_key(k(KeyCode::Enter));
         assert_eq!(s.step, Step::Model);
         type_str(&mut s, "my-model");
@@ -593,10 +647,12 @@ mod tests {
         let mut s = with_saved("anthropic", "sk-ant-SAVED-1234");
         s.on_key(k(KeyCode::Enter));
         s.on_key(k(KeyCode::Enter)); // anthropic
+        assert_eq!(s.step, Step::BaseUrl);
+        s.on_key(k(KeyCode::Enter));
         assert_eq!(s.step, Step::ApiKey);
         assert!(s.key_from_saved && !s.key_from_env);
         s.on_key(k(KeyCode::Enter));
-        assert_eq!(s.step, Step::BaseUrl, "Enter uses the saved key");
+        assert_eq!(s.step, Step::Model, "Enter uses the saved key");
         let o = s.outcome().unwrap();
         assert!(o.key_unchanged);
         assert_eq!(o.api_key, "sk-ant-SAVED-1234");
@@ -614,6 +670,7 @@ mod tests {
         let mut s = with_saved("anthropic", "sk-ant-SAVED-1234");
         s.on_key(k(KeyCode::Enter));
         s.on_key(k(KeyCode::Enter));
+        s.on_key(k(KeyCode::Enter)); // endpoint
         s.on_key(k(KeyCode::Char('n')));
         assert_eq!(s.api_key, "n");
         assert!(!s.key_from_saved);
@@ -641,10 +698,10 @@ mod tests {
     }
 
     #[test]
-    fn start_at_provider_jumps_to_key_step() {
+    fn start_at_provider_jumps_to_the_endpoint_step() {
         let mut s = state();
         assert!(s.start_at_provider("groq"));
-        assert_eq!(s.step, Step::ApiKey);
+        assert_eq!(s.step, Step::BaseUrl);
         assert_eq!(s.provider.unwrap().id, "groq");
         assert!(!s.start_at_provider("nope"));
     }
@@ -683,9 +740,9 @@ mod tests {
         s.on_key(k(KeyCode::Enter));
         type_str(&mut s, "openai-compat");
         s.on_key(k(KeyCode::Enter));
-        s.on_paste("key");
-        s.on_key(k(KeyCode::Enter));
         s.on_paste(&format!("{}/v1", srv.uri()));
+        s.on_key(k(KeyCode::Enter));
+        s.on_paste("key");
         s.on_key(k(KeyCode::Enter));
         assert_eq!(s.step, Step::Model);
         assert!(s.models_loading);
@@ -705,5 +762,70 @@ mod tests {
         assert!(!s.models_loading);
         assert_eq!(s.model_options(), ["aa", "zz"]);
         assert_eq!(s.model, "aa");
+    }
+
+    #[test]
+    fn up_down_on_the_endpoint_step_walks_the_regions() {
+        let mut s = state();
+        assert!(s.start_at_provider("moonshot"));
+        assert_eq!(s.base_url, "https://api.moonshot.cn/v1");
+        assert_eq!(s.region_index(), Some(0));
+        s.on_key(k(KeyCode::Down));
+        assert_eq!(s.base_url, "https://api.moonshot.ai/v1");
+        assert_eq!(s.region_index(), Some(1));
+        s.on_key(k(KeyCode::Down));
+        assert_eq!(s.region_index(), Some(0), "wraps around");
+        s.on_key(k(KeyCode::Up));
+        assert_eq!(s.region_index(), Some(1));
+        // a custom URL matches no preset; Down then starts from the first
+        s.on_paste("/x");
+        assert_eq!(s.region_index(), None);
+        s.on_key(k(KeyCode::Down));
+        assert_eq!(s.region_index(), Some(0));
+        // the chosen region is what gets saved
+        s.on_key(k(KeyCode::Down));
+        s.on_key(k(KeyCode::Enter));
+        s.on_paste("sk-x");
+        s.on_key(k(KeyCode::Enter));
+        assert_eq!(
+            s.outcome().unwrap().config.base_url.as_deref(),
+            Some("https://api.moonshot.ai/v1")
+        );
+        // providers with one endpoint ignore Up/Down
+        let mut d = state();
+        assert!(d.start_at_provider("deepseek"));
+        d.on_key(k(KeyCode::Down));
+        assert_eq!(d.base_url, "https://api.deepseek.com/v1");
+    }
+
+    #[test]
+    fn choosing_the_configured_provider_again_keeps_its_saved_endpoint() {
+        let mut s = state()
+            .with_configured(Some("minimax".into()))
+            .with_configured_base_url(Some("https://api.minimax.io/v1".into()));
+        assert!(s.start_at_provider("minimax"));
+        assert_eq!(s.base_url, "https://api.minimax.io/v1");
+        // another provider is not affected
+        let mut t = state()
+            .with_configured(Some("minimax".into()))
+            .with_configured_base_url(Some("https://api.minimax.io/v1".into()));
+        assert!(t.start_at_provider("moonshot"));
+        assert_eq!(t.base_url, "https://api.moonshot.cn/v1");
+    }
+
+    #[test]
+    fn the_numbered_steps_count_to_five() {
+        let order = [
+            Step::Provider,
+            Step::BaseUrl,
+            Step::ApiKey,
+            Step::Model,
+            Step::Validate,
+        ];
+        for (i, st) in order.iter().enumerate() {
+            assert_eq!(st.numbered().unwrap().0, i + 1);
+        }
+        assert_eq!(Step::TOTAL, order.len());
+        assert!(Step::Welcome.numbered().is_none() && Step::Done.numbered().is_none());
     }
 }
