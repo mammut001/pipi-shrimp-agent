@@ -29,6 +29,19 @@ pub(super) fn mark_cache_breakpoint(messages: &mut [Value]) {
     }
 }
 
+/// A second breakpoint on the system prompt. The cache prefix runs tools -> system -> messages,
+/// so this one caches the tool catalog plus the system prompt (several thousand tokens that
+/// never change inside a session). The last-message breakpoint alone only ever matches the
+/// previous request of the SAME conversation; this one is also read by a new session, by a
+/// sub-agent of the same role and by the first turn after a restart, as long as it is within
+/// the cache lifetime. Prompts under the model's minimum cacheable size are simply not cached.
+pub(super) fn cached_system(text: String) -> Value {
+    if text.trim().is_empty() {
+        return Value::String(text);
+    }
+    serde_json::json!([{ "type": "text", "text": text, "cache_control": { "type": "ephemeral" } }])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,6 +121,37 @@ mod tests {
     }
 
     #[test]
+    fn the_system_prompt_carries_its_own_breakpoint_so_new_sessions_can_read_it() {
+        let config = crate::claude::provider::ResolvedProviderConfig::resolve(
+            "claude-sonnet-5-5",
+            "token",
+            None,
+            Some(ProviderId::Anthropic),
+        );
+        let body =
+            build_anthropic_body(&config, &[msg("user", "hi")], Some("be brief"), false, true);
+        let system = body["system"].as_array().expect("system is a block list");
+        assert_eq!(system.len(), 1);
+        assert_eq!(
+            system[0]["cache_control"],
+            serde_json::json!({ "type": "ephemeral" })
+        );
+        assert!(system[0]["text"].as_str().unwrap().contains("be brief"));
+        // two breakpoints in all: the system prompt and the last message (the API allows four)
+        assert_eq!(cache_marks(&body), vec![0]);
+        // the same system prompt gives byte-identical bytes, which is what makes it cacheable
+        let again = build_anthropic_body(
+            &config,
+            &[msg("user", "different")],
+            Some("be brief"),
+            false,
+            true,
+        );
+        assert_eq!(body["system"], again["system"]);
+        assert_eq!(cached_system(String::new()), Value::String(String::new()));
+    }
+
+    #[test]
     fn other_providers_never_get_cache_control() {
         let config = crate::claude::provider::ResolvedProviderConfig::resolve(
             "MiniMax-M2",
@@ -118,5 +162,9 @@ mod tests {
         let body = build_anthropic_body(&config, &[msg("user", "hi")], None, true, true);
         assert!(cache_marks(&body).is_empty());
         assert_eq!(body["messages"][0]["content"], "hi");
+        assert!(
+            body["system"].is_string(),
+            "compatible endpoints get a plain string system"
+        );
     }
 }

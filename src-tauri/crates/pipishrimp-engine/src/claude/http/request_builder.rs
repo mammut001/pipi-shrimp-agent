@@ -16,7 +16,7 @@ mod cache;
 mod openai_history;
 
 pub use self::artifacts::detect_artifacts;
-use self::cache::mark_cache_breakpoint;
+use self::cache::{cached_system, mark_cache_breakpoint};
 use self::openai_history::{
     build_openai_user_content, openai_image_part, sanitize_openai_history_messages,
 };
@@ -420,15 +420,19 @@ pub fn build_anthropic_body(
     let thinking_enabled = config.capabilities.supports_thinking;
     let max_tokens = if thinking_enabled { 64_000 } else { 16_384 };
     let mut formatted = format_messages_for_anthropic(&tool_images_for(config, messages));
+    let mut system = Value::String(merge_system_prompt(system_prompt));
     if config.provider_id == ProviderId::Anthropic {
         mark_cache_breakpoint(&mut formatted);
+        if let Value::String(text) = system {
+            system = cached_system(text);
+        }
     }
     let mut body = serde_json::json!({
         "model": config.model,
         "max_tokens": max_tokens,
         "stream": streaming,
         "messages": formatted,
-        "system": merge_system_prompt(system_prompt),
+        "system": system,
     });
 
     if !no_tools {
