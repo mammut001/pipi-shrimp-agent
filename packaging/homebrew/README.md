@@ -23,7 +23,7 @@ packaging/scripts/render-formula.sh 0.1.0 ./tarballs \
 
 ## Publishing to a tap
 
-Status: the tap repo exists but has no formula yet, so `brew install` does not work until the first release is published this way.
+Status: the tap `mammut001/homebrew-tap` carries the formula for each released CLI version. Users run `brew tap mammut001/tap && brew trust mammut001/tap && brew install pipishrimp` (or `brew install mammut001/tap/pipishrimp`).
 
 One-time (done): create a public repo `mammut001/homebrew-tap` with a `Formula/`
 directory. Users then run `brew install mammut001/tap/pipishrimp`.
