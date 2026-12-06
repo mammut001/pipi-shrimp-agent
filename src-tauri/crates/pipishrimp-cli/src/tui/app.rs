@@ -408,6 +408,11 @@ async fn connect(
         .await?;
         chat.model = resolved.map(|r| r.model.clone());
         chat.price = chat.model.as_deref().and_then(price_of);
+        chat.cache_price = chat
+            .model
+            .as_deref()
+            .map(cache_price_of)
+            .unwrap_or_default();
         // Remembered in memory for the lazy `/model <prefix>` list (never printed or logged).
         chat.model_source = resolved.map(|r| super::menu::ModelSource {
             style: r.provider.style,
@@ -561,10 +566,14 @@ async fn sweep_empty_sessions(c: &Client, current: Option<&str>) {
 
 /// List price `(input, output)` USD per million tokens for a model id, from the bundled table.
 fn price_of(model: &str) -> Option<(f64, f64)> {
-    use pipishrimp_core::PricingProvider;
-    pipishrimp_runtime::pricing::EnginePricing::load()
-        .price(model)
-        .map(|p| (p.input_per_million, p.output_per_million))
+    crate::cost::list_price(model).map(|p| (p.input_per_million, p.output_per_million))
+}
+
+/// `(cache read, cache write)` USD per million tokens, each when the table publishes it.
+fn cache_price_of(model: &str) -> (Option<f64>, Option<f64>) {
+    crate::cost::list_price(model)
+        .map(|p| (p.cache_read_per_million, p.cache_write_per_million))
+        .unwrap_or_default()
 }
 
 /// The one-time "you are in your home folder" hint: only at startup, only for exactly `~`.
@@ -971,6 +980,7 @@ async fn handle_action(
             )),
             Command::Model(Some(id)) => {
                 chat.price = price_of(&id);
+                chat.cache_price = cache_price_of(&id);
                 chat.model = Some(id.clone());
                 // Non-secret setting only; the API key is never touched here.
                 let saved = match onboarding::config::load() {

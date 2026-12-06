@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod cmds;
+pub mod cost;
 pub mod demo;
 pub mod goal;
 pub mod headless;

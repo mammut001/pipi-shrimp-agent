@@ -583,6 +583,10 @@ pub struct TokenUsage {
     /// Part of `input_tokens` read from the provider's prompt cache (omitted when 0).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_read_tokens: u64,
+    /// Part of `input_tokens` written to the provider's prompt cache (billed above the input price;
+    /// omitted when 0). `input_tokens - cache_read_tokens - cache_write_tokens` is the plain input.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_write_tokens: u64,
 }
 
 fn is_zero(n: &u64) -> bool {

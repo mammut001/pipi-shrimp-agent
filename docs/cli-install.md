@@ -177,8 +177,12 @@ pass `--accept "<command>"`: a failing acceptance command rejects the run, which
 ## Usage and cost
 
 `/usage` (alias `/cost`) shows this session's tokens, the share served from the provider's prompt cache and an
-estimated cost (cache reads at a tenth of the input price). The status line shows the same in colour: input
-cyan, output green, cached magenta, cost yellow. `run` prints `(N% cached)` in its summary line.
+estimated cost. The estimate prices each class of token at its own price: plain input, cache reads (about a tenth
+of the input price), cache writes (above the input price) and output. The status line shows the same in colour:
+input cyan, output green, cached magenta, cost yellow. `run` prints `(N% cached)` and, when the model is in the
+price table, `≈$0.0123` in its summary line (checked against the provider's own usage numbers on 24 real runs).
+`PIPISHRIMP_USAGE_LOG=<file>` appends the usage object of every request exactly as the provider sent it
+(plain input, cache writes and reads, output, thinking tokens), to check what a run really cost.
 
 Cost estimates use a price table. A fresh CLI uses the table built into the release; `pipishrimp pricing status`
 shows which one is in use and how old it is, and `pipishrimp pricing update` fetches the current public model

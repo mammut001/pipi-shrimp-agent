@@ -334,7 +334,7 @@ pub async fn run_headless<O: Write, E: Write>(
     let mut state: Option<CompletionState> = None;
     let mut failed = false;
     let mut finished = false;
-    let mut usage: Option<(u64, u64, u64)> = None;
+    let mut usage: Option<pipishrimp_protocol::TokenUsage> = None;
     let mut pending: HashMap<String, (String, String)> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     let (mut spawned, mut running) = (0usize, 0usize);
@@ -526,12 +526,14 @@ pub async fn run_headless<O: Write, E: Write>(
                     finished = true;
                     if let Some(u) = token_usage {
                         // A goal run is several turns: report the total.
-                        let (i, o, c) = usage.unwrap_or((0, 0, 0));
-                        usage = Some((
-                            i + u.input_tokens,
-                            o + u.output_tokens,
-                            c + u.cache_read_tokens,
-                        ));
+                        let t = usage.get_or_insert_with(Default::default);
+                        t.input_tokens += u.input_tokens;
+                        t.output_tokens += u.output_tokens;
+                        t.cache_read_tokens += u.cache_read_tokens;
+                        t.cache_write_tokens += u.cache_write_tokens;
+                        if u.model.is_some() {
+                            t.model = u.model;
+                        }
                     }
                     // Verification may still report after turn_complete; stop here only
                     // when no acceptance gate was requested or it already settled.
@@ -637,7 +639,8 @@ pub async fn run_headless<O: Write, E: Write>(
             "\u{2717}"
         }
     );
-    if let Some((i, o, cached)) = usage {
+    if let Some(u) = &usage {
+        let (i, o, cached) = (u.input_tokens, u.output_tokens, u.cache_read_tokens);
         summary.push_str(&format!(
             " \u{b7} {} in / {} out tokens",
             with_commas(i),
@@ -649,6 +652,12 @@ pub async fn run_headless<O: Write, E: Write>(
     }
     if let Some(c) = cost.as_ref().and_then(cost_label) {
         summary.push_str(&format!(" \u{b7} {c}"));
+    } else if let Some(est) = usage.as_ref().and_then(|u| {
+        let price = crate::cost::list_price(u.model.as_deref()?)?;
+        Some(price.usage_cost_usd(u))
+    }) {
+        // A plain (non-orchestrated) run has no cost events: price the tokens here.
+        summary.push_str(&format!(" \u{b7} {}", crate::cost::money(est)));
     }
     summary.push_str(&format!(" \u{b7} {:.1}s", started.elapsed().as_secs_f64()));
     rep.note(&summary);
@@ -1227,5 +1236,40 @@ more",
         )
         .await;
         assert_eq!((code, out.as_str()), (EXIT_OK, "x\n"));
+    }
+
+    #[tokio::test]
+    async fn a_plain_run_prices_its_tokens_when_the_model_is_in_the_price_table() {
+        let u = |model: Option<&str>| Event::TurnComplete {
+            token_usage: Some(pipishrimp_protocol::TokenUsage {
+                input_tokens: 10_000,
+                output_tokens: 500,
+                cache_read_tokens: 8_000,
+                cache_write_tokens: 1_000,
+                model: model.map(Into::into),
+            }),
+        };
+        let (code, _, err, _) = run(
+            vec![text("ok"), u(Some("anthropic/claude-haiku-4.5"))],
+            PermissionMode::AllowAll,
+            vec![],
+            false,
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        assert!(err.contains("10,000 in / 500 out tokens"), "{err}");
+        assert!(
+            err.contains("\u{2248}$0."),
+            "an estimated cost is shown: {err}"
+        );
+        // no price for the model: no number rather than a made-up one
+        let (_, _, err, _) = run(
+            vec![text("ok"), u(Some("no-such-model-anywhere"))],
+            PermissionMode::AllowAll,
+            vec![],
+            false,
+        )
+        .await;
+        assert!(!err.contains('\u{2248}'), "{err}");
     }
 }

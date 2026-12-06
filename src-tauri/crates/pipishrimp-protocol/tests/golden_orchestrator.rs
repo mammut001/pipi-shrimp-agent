@@ -54,6 +54,7 @@ fn usage(i: u64, o: u64, model: Option<&str>, cache: u64) -> TokenUsage {
         output_tokens: o,
         model: model.map(Into::into),
         cache_read_tokens: cache,
+        cache_write_tokens: 0,
     }
 }
 
@@ -370,6 +371,14 @@ fn agent_list_turn_send_and_usage_match_documented_samples() {
     );
     pin(&d, "token_usage_plain", usage(10, 5, Some("m"), 0));
     pin(&d, "token_usage_cached", usage(10, 5, Some("m"), 8));
+    pin(
+        &d,
+        "token_usage_cache_write",
+        TokenUsage {
+            cache_write_tokens: 2,
+            ..usage(10, 5, Some("m"), 8)
+        },
+    );
     pin(
         &d,
         "initialize_params_range",

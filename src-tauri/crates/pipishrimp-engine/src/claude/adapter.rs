@@ -14,7 +14,7 @@ use crate::utils::{AppError, AppResult};
 use serde::{Deserialize, Serialize};
 use crate::events::SharedEventSink;
 
-use super::http::adapters::anthropic::{cache_read_tokens, prompt_tokens};
+use super::http::adapters::anthropic::{cache_read_tokens, cache_write_tokens, prompt_tokens};
 use super::http::request_builder;
 use super::http::stream::split_think_content;
 use super::message::{Artifact, ChatResponse, Message, ToolCall, UsageInfo};
@@ -341,6 +341,7 @@ impl ProviderAdapter for AnthropicAdapter {
             input_tokens: prompt_tokens(&body["usage"]),
             output_tokens: body["usage"]["output_tokens"].as_i64().unwrap_or(0) as i32,
             cache_read_tokens: cache_read_tokens(&body["usage"]),
+            cache_write_tokens: cache_write_tokens(&body["usage"]),
         };
 
         // Detect tool calls
@@ -428,6 +429,7 @@ impl ProviderAdapter for AnthropicAdapter {
                 if let Some(usage) = json.pointer("/message/usage") {
                     ctx.usage.input_tokens = prompt_tokens(usage);
                     ctx.usage.cache_read_tokens = cache_read_tokens(usage);
+                    ctx.usage.cache_write_tokens = cache_write_tokens(usage);
                 }
             }
             "message_delta" => {
@@ -436,6 +438,7 @@ impl ProviderAdapter for AnthropicAdapter {
                     if prompt > 0 {
                         ctx.usage.input_tokens = prompt;
                         ctx.usage.cache_read_tokens = cache_read_tokens(usage);
+                        ctx.usage.cache_write_tokens = cache_write_tokens(usage);
                     }
                     ctx.usage.output_tokens = usage["output_tokens"].as_i64().unwrap_or(0) as i32;
                     ctx.emit_usage();
