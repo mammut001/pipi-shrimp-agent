@@ -180,11 +180,33 @@ pub fn terminal_status_from_execution_status(
 }
 
 /// Build handler output from a typed ExecuteCodeResponse (no content sniffing).
+/// What the model reads after a command: status, output and exit code. Byte counts, the execution id, the cwd
+/// and the `sanitized` flag are bookkeeping the model never uses; `stderr`, `output_truncated` and `timed_out`
+/// appear only when they carry something. (The full struct is still what clients such as the desktop receive.)
+fn compact_command_result(
+    response: &crate::models::ExecuteCodeResponse,
+) -> serde_json::Result<String> {
+    let mut o = serde_json::Map::new();
+    o.insert("status".into(), serde_json::to_value(&response.status)?);
+    o.insert("stdout".into(), response.stdout.clone().into());
+    if !response.stderr.is_empty() {
+        o.insert("stderr".into(), response.stderr.clone().into());
+    }
+    o.insert("exit_code".into(), response.exit_code.into());
+    if response.output_truncated {
+        o.insert("output_truncated".into(), true.into());
+    }
+    if response.timed_out {
+        o.insert("timed_out".into(), true.into());
+    }
+    serde_json::to_string(&serde_json::Value::Object(o))
+}
+
 pub fn handler_output_from_execute_code(
     response: crate::models::ExecuteCodeResponse,
 ) -> anyhow::Result<ToolHandlerOutput> {
     let status = terminal_status_from_execution_status(response.status.clone());
-    let content = serde_json::to_string(&response)
+    let content = compact_command_result(&response)
         .map_err(|e| anyhow::anyhow!("Failed to serialize command result: {}", e))?;
     Ok(ToolHandlerOutput::terminal(
         content,

@@ -47,9 +47,9 @@ pub(super) fn register_command_tools(registry: &mut ToolRegistry) {
         ToolMetadata {
             name: "execute_command".to_string(),
             description: if cfg!(windows) {
-                "Execute a shell command inside the bound work directory. On Windows, Auto uses PowerShell for Windows paths and WSL only for WSL/Linux workspaces; do not mix PowerShell and WSL installs or build artifacts in the same workspace. Returns structured JSON with stdout, stderr, exit code, cwd, and truncation metadata."
+                "Run a shell command in the work directory (PowerShell for Windows paths, WSL only for WSL/Linux workspaces; do not mix their installs or build artifacts). Returns stdout, stderr and the exit code."
             } else {
-                "Execute a shell command inside the bound work directory. Returns structured JSON with stdout, stderr, exit code, cwd, and truncation metadata."
+                "Run a shell command in the work directory. Returns stdout, stderr and the exit code."
             }
             .to_string(),
             is_read_only: false,
@@ -57,31 +57,14 @@ pub(super) fn register_command_tools(registry: &mut ToolRegistry) {
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "command": {
-                        "type": "string",
-                        "description": "Shell command to execute"
-                    },
-                    "cwd": {
-                        "type": "string",
-                        "description": "Optional explicit cwd inside the bound workDir"
-                    },
+                    "command": {"type": "string", "description": "Shell command"},
+                    "cwd": {"type": "string", "description": "Optional directory inside the work directory"},
                     "timeoutSecs": {
                         "type": "number",
-                        "description": "Seconds before the command is killed (default 300). Set it higher for slow builds, installs or test suites; a command that takes longer than the limit fails and its output is cut."
+                        "description": "Kill the command after this many seconds (default 300); raise it for slow builds and test suites"
                     },
-                    "executionId": {
-                        "type": "string",
-                        "description": "Optional execution identifier used to track and cancel a running command."
-                    },
-                    "execution_id": {
-                        "type": "string",
-                        "description": "Legacy snake_case alias for executionId."
-                    },
-                    "windowsShellProfile": {
-                        "type": "string",
-                        "enum": ["auto", "powershell", "wsl"],
-                        "description": "Optional Windows shell profile override. Auto uses PowerShell for Windows paths and WSL for WSL/Linux workspaces."
-                    }
+                    // Set by the runtime so a running command can be cancelled; the model never needs it.
+                    "executionId": {"type": "string"}
                 },
                 "required": ["command"],
                 "additionalProperties": false,
