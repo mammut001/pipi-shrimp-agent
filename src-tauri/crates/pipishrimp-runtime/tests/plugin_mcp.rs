@@ -311,6 +311,47 @@ async fn calls_work_env_is_scrubbed_and_cwd_is_the_session_dir() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_env_settings_replace_the_parent_value_from_the_next_listing() {
+    use pipishrimp_plugins::install::set_env;
+    let rig = rig();
+    list(&rig.exec).await;
+    let read = || async {
+        run(
+            &rig,
+            "read_env",
+            serde_json::json!({"name": "ECHO_PASSTHROUGH"}),
+        )
+        .await
+        .content
+    };
+    assert!(read().await.contains("pass-value"));
+    // Only names the manifest's permissions.env lists can be set.
+    let refused = set_env(
+        &rig.paths,
+        "echo-mcp",
+        &[("PIPI_TOKEN".into(), "x".into())],
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        refused.to_string().contains("ECHO_PASSTHROUGH"),
+        "{refused}"
+    );
+    set_env(
+        &rig.paths,
+        "echo-mcp",
+        &[("ECHO_PASSTHROUGH".into(), "user value".into())],
+        &[],
+    )
+    .unwrap();
+    list(&rig.exec).await; // the next turn's listing restarts the server with it
+    assert!(read().await.contains("user value"));
+    set_env(&rig.paths, "echo-mcp", &[], &["ECHO_PASSTHROUGH".into()]).unwrap();
+    list(&rig.exec).await;
+    assert!(read().await.contains("pass-value"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oversized_result_is_capped_and_kept_to_read_on() {
     let rig = rig();
     let specs = list(&rig.exec).await;

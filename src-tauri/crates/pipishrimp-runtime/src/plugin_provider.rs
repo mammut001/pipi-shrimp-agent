@@ -264,7 +264,11 @@ fn build_ctx(
                 name: entry.decl.name.clone(),
                 command,
                 args: entry.decl.resolved_args(&ph),
-                env: entry.decl.resolved_env(&ph),
+                env: {
+                    let mut env = entry.decl.resolved_env(&ph);
+                    env.extend(entry.user_env.clone());
+                    env
+                },
                 pass_env: entry.permissions_env.clone(),
                 cwd: PathBuf::from(workdir),
                 timeout: Duration::from_secs(entry.decl.timeout_secs()),
@@ -876,6 +880,7 @@ mod tests {
             root: PathBuf::from("/x"),
             decl,
             permissions_env: vec![],
+            user_env: Default::default(),
         };
         let s = scope_for(&e);
         assert_eq!(s.name, "notes");

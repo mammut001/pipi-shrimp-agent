@@ -256,6 +256,7 @@ mod tests {
             PluginState {
                 enabled: true,
                 version: "1.0.0".into(),
+                env: Default::default(),
             },
         );
         save_state(&p, &st).unwrap();

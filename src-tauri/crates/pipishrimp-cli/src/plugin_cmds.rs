@@ -5,7 +5,7 @@
 use std::io::{BufRead, Write};
 use std::path::Path;
 
-use pipishrimp_plugins::install::{install, remove, set_enabled, Consent, InstallOptions};
+use pipishrimp_plugins::install::{install, remove, set_enabled, set_env, Consent, InstallOptions};
 use pipishrimp_plugins::manifest::valid_plugin_name;
 use pipishrimp_plugins::{
     inspect_all, LoadOptions, Paths, PluginRegistry, PluginStatus, ProblemKind,
@@ -430,6 +430,12 @@ pub fn info_cmd(paths: &Paths, name: &str, out: &mut dyn Write, err: &mut dyn Wr
             list(&p.env)
         );
     }
+    if !s.env.is_empty() {
+        let _ = writeln!(out, "  set with `plugin env`:");
+        for (k, v) in &s.env {
+            let _ = writeln!(out, "    {k}={v}");
+        }
+    }
     0
 }
 
@@ -473,6 +479,51 @@ pub fn enable_cmd(
                 "{name}: {}",
                 if enabled { "enabled" } else { "disabled" }
             );
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "error: {e:#}");
+            1
+        }
+    }
+}
+
+/// `plugin env <name> [KEY=VALUE ...] [--unset KEY ...]`: prints the settings after the change.
+pub fn env_cmd(
+    paths: &Paths,
+    name: &str,
+    settings: &[String],
+    unset: &[String],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let mut set = Vec::new();
+    for s in settings {
+        match s.split_once('=') {
+            Some((k, v)) if !k.is_empty() => set.push((k.to_string(), v.to_string())),
+            _ => {
+                let _ = writeln!(err, "error: '{s}' is not KEY=VALUE");
+                return 2;
+            }
+        }
+    }
+    match set_env(paths, name, &set, unset) {
+        Ok(env) => {
+            if env.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "{name}: no variables set (it reads them from your environment)"
+                );
+            }
+            for (k, v) in &env {
+                let _ = writeln!(out, "{k}={v}");
+            }
+            if !set.is_empty() || !unset.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "used from the next message on (a running session restarts the plugin's servers)"
+                );
+            }
             0
         }
         Err(e) => {

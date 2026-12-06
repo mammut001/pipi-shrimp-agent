@@ -491,6 +491,8 @@ pub struct McpServerEntry {
     pub decl: McpServerDecl,
     /// Parent environment variables the manifest asks to pass through (`permissions.env`).
     pub permissions_env: Vec<String>,
+    /// The user's values for some of those (`pipishrimp plugin env`), used instead of the parent's.
+    pub user_env: std::collections::BTreeMap<String, String>,
 }
 
 #[cfg(test)]

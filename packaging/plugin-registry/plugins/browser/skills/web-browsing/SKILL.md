@@ -54,5 +54,6 @@ The `browser__playwright__*` tools drive a real Chrome window that the user can 
   again.
 - "Chromium distribution 'chrome' is not found": Google Chrome is not installed. Do not run the
   `npx playwright install chrome` the error suggests (it installs software system-wide and needs admin
-  rights). Tell the user to install Google Chrome, then ask again. If they use Microsoft Edge instead,
-  they can set `PLAYWRIGHT_MCP_BROWSER=msedge` and restart pipishrimp.
+  rights). Tell the user to install Google Chrome, or offer to use Microsoft Edge (always there on
+  Windows): with their yes, run `pipishrimp plugin env browser PLAYWRIGHT_MCP_BROWSER=msedge` in the
+  shell. It applies from their next message.

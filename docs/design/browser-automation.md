@@ -20,8 +20,9 @@ when the app was opened from the Finder or the Dock (which give apps only `/usr/
 On Windows `npx` is `npx.cmd`: the plugin runtime looks a command up with `.com .exe .bat .cmd` (the extensionless
 `npx` Node.js installs next to it is a Git Bash script Windows cannot start) and passes the system variables Node.js
 needs (`SYSTEMROOT`, `APPDATA`, `LOCALAPPDATA`, `PROGRAMFILES`, ...), without a console window.
-Without Google Chrome, `PLAYWRIGHT_MCP_BROWSER=msedge` (or `PLAYWRIGHT_MCP_EXECUTABLE_PATH`) in the environment picks
-another browser; `PLAYWRIGHT_MCP_HEADLESS=true` hides the window. The `browser` plugin passes only these three
+Without Google Chrome, `pipishrimp plugin env browser PLAYWRIGHT_MCP_BROWSER=msedge` (or
+`PLAYWRIGHT_MCP_EXECUTABLE_PATH`, or the same variable in the environment) picks another browser from the next
+message on, also in a running desktop app; `PLAYWRIGHT_MCP_HEADLESS=true` hides the window. The `browser` plugin passes only these three
 `PLAYWRIGHT_MCP_*` variables (and the proxy variables in both spellings) to the server.
 
 ## Why not our own engine

@@ -11,7 +11,9 @@ of its own.
   the code signature.
 - The core gets `PATH` from the user's login shell (`core_bridge/login_path.rs`), as a terminal has it: an app
   opened from the Finder or the Dock only gets `/usr/bin:/bin:/usr/sbin:/sbin`, where plugin MCP servers would not
-  find `npx` or `uvx`.
+  find `npx` or `uvx`. Every `pipishrimp` process also adds its own folder at the end of `PATH`, so a shell
+  command the agent runs can call `pipishrimp` (for example `pipishrimp plugin env browser
+  PLAYWRIGHT_MCP_BROWSER=msedge` from the `web-browsing` skill) with the app's bundled copy.
 - On Windows the core and the CLI subcommands start without a console window (`CREATE_NO_WINDOW`); what the core
   starts shares that hidden console.
 - Besides the protocol, the shell runs a short allowlist of CLI subcommands (`cli_run` in `src-tauri/src/commands.rs`):

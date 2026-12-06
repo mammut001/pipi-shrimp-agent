@@ -176,6 +176,16 @@ enum PluginCmd {
     Enable { name: String },
     /// Disable a plugin without removing it
     Disable { name: String },
+    /// Show or set the variables a plugin reads (`plugin env browser PLAYWRIGHT_MCP_BROWSER=msedge`);
+    /// only names its manifest lists, used from the next message on
+    Env {
+        name: String,
+        /// `KEY=VALUE` to set
+        settings: Vec<String>,
+        /// Remove a setting (the plugin then reads the variable from your environment again)
+        #[arg(long)]
+        unset: Vec<String>,
+    },
     /// Delete a plugin's files and state entry
     Remove { name: String },
     /// Search the registry (name, description, keywords)
@@ -343,6 +353,27 @@ enum Command {
     DemoOrchestrator,
 }
 
+/// Shell commands the agent runs can call this binary as `pipishrimp` (a skill may tell the model
+/// to run `pipishrimp plugin env ...`): the desktop app's copy is not on `PATH`, so its folder is
+/// added at the end. Call before any thread starts.
+fn own_dir_on_path() {
+    let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+    else {
+        return;
+    };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path).collect();
+    if dirs.contains(&dir) {
+        return;
+    }
+    dirs.push(dir);
+    if let Ok(joined) = std::env::join_paths(dirs) {
+        std::env::set_var("PATH", joined);
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     // Engine startup chatter (database paths, migrations) would corrupt the TUI
@@ -366,6 +397,7 @@ fn main() -> ExitCode {
     } else {
         std::env::set_var("PIPISHRIMP_QUIET", "1");
     }
+    own_dir_on_path();
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -704,6 +736,11 @@ async fn plugin(action: PluginCmd) -> i32 {
         }
         PluginCmd::Enable { name } => pc::enable_cmd(&paths, &name, true, &mut out, &mut err),
         PluginCmd::Disable { name } => pc::enable_cmd(&paths, &name, false, &mut out, &mut err),
+        PluginCmd::Env {
+            name,
+            settings,
+            unset,
+        } => pc::env_cmd(&paths, &name, &settings, &unset, &mut out, &mut err),
         PluginCmd::Remove { name } => pc::remove_cmd(&paths, &name, &mut out, &mut err),
         PluginCmd::Search { term } => {
             pn::search_cmd(&paths, term.as_deref(), &mut out, &mut err).await

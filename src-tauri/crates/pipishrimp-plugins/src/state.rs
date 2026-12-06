@@ -64,6 +64,10 @@ pub struct PluginState {
     pub enabled: bool,
     /// Pinned (active) version: the directory under `<data>/plugins/<name>/`.
     pub version: String,
+    /// The user's values for variables the manifest's `permissions.env` names
+    /// (`pipishrimp plugin env`): passed to the plugin's processes instead of the parent's.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -204,6 +208,7 @@ mod tests {
             PluginState {
                 enabled: true,
                 version: "1.0.0".into(),
+                env: [("A_B".to_string(), "c d".to_string())].into(),
             },
         );
         save_state(&p, &s).unwrap();

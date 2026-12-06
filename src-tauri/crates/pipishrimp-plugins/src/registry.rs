@@ -74,6 +74,8 @@ pub struct PluginStatus {
     pub dir: PathBuf,
     pub manifest: Option<Manifest>,
     pub problem: Option<Problem>,
+    /// The user's `plugin env` settings.
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 /// Evaluate every installed plugin (enabled or not). Errors only when the state
@@ -99,6 +101,7 @@ pub fn inspect_all(paths: &Paths, cli_version: &str) -> Result<Vec<PluginStatus>
             dir: dir.clone(),
             manifest: None,
             problem: None,
+            env: st.env.clone(),
         };
         let problem = |kind, message: String| Some(Problem { kind, message });
         s.problem = if !dir.exists() {
@@ -385,6 +388,13 @@ impl PluginRegistry {
         if n_cmds > 0 {
             parts.push(n(n_cmds, "command"));
         }
+        // `plugin env` settings, for the names the manifest lists only.
+        let user_env: BTreeMap<String, String> = st
+            .env
+            .iter()
+            .filter(|(k, _)| m.permissions.env.contains(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         if !m.mcp_servers.is_empty() {
             parts.push(n(m.mcp_servers.len(), "MCP server"));
             self.mcp_servers
@@ -394,6 +404,7 @@ impl PluginRegistry {
                     root: st.dir.clone(),
                     decl: d.clone(),
                     permissions_env: m.permissions.env.clone(),
+                    user_env: user_env.clone(),
                 }));
         }
         if !m.tool_providers.is_empty() {
@@ -405,6 +416,7 @@ impl PluginRegistry {
                     root: st.dir.clone(),
                     decl: d.clone(),
                     permissions_env: m.permissions.env.clone(),
+                    user_env: user_env.clone(),
                 }));
         }
         self.plugins.push(LoadedPlugin {

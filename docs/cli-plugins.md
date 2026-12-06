@@ -39,6 +39,7 @@ A complete example package lives in
 | `plugin list` | Table: NAME, VERSION, ENABLED, PROVIDES, SOURCE; problems are listed below it. |
 | `plugin info <name>` | Manifest summary, status, declared permissions. |
 | `plugin enable <name>` / `disable <name>` | Toggle in `plugins.toml`. |
+| `plugin env <name> [KEY=VALUE ...] [--unset KEY]` | Show or set values for variables the plugin's `permissions.env` lists (others are refused), kept in `plugins.toml` (`[plugins.<name>.env]`, kept across updates) and used instead of the parent's from the next turn on: `plugin env browser PLAYWRIGHT_MCP_BROWSER=msedge`. |
 | `plugin remove <name>` | Delete the plugin directory and its state/lock entries; nothing else. |
 | `--no-plugins` (global) or `PIPISHRIMP_NO_PLUGINS=1` | Load no plugins for this run: no skills, no commands, no `load_skill`. |
 | `--offline` (global) or `PIPISHRIMP_OFFLINE=1` | Plugin commands never touch the network: the registry index comes from the cache only, packages can only come from a local registry. |
@@ -204,7 +205,8 @@ tools = [                               # what you claim about the server's tool
   A plugin installed, enabled, updated or removed while the core keeps running (the desktop app) takes effect at the
   next turn: its servers start, or those of a removed or disabled plugin are stopped; unchanged servers keep running.
 - **Environment.** The server starts from an empty environment: only `PATH HOME LANG LC_ALL TERM TMPDIR`, the
-  manifest's `env`, and the parent variables listed in `permissions.env` are passed. On Windows also the system and
+  manifest's `env`, and the parent variables listed in `permissions.env` (or the value set for one with `plugin env`)
+  are passed. On Windows also the system and
   profile folders Node.js and the programs it starts need (`SYSTEMROOT`, `COMSPEC`, `PATHEXT`, `TEMP`, `TMP`,
   `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `PROGRAMDATA`, `PROGRAMFILES`, ...). API keys, tokens and other
   secrets (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*PASSWORD*`, `AWS_*`, `ANTHROPIC_*`, `OPENAI_*`, ...) reach it only if the
