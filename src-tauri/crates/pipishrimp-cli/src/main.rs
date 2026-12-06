@@ -324,6 +324,15 @@ enum Command {
     },
     /// Check config, keychain, provider reachability and database location
     Doctor,
+    /// List the other coding-agent command lines installed here (claude, agy, cursor-agent, ...)
+    Agents {
+        /// Also run `<tool> --version` on each (some tools update themselves when started)
+        #[arg(long)]
+        probe: bool,
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
     /// The price table behind the cost estimates (`update` fetches the public OpenRouter catalog)
     Pricing {
         #[command(subcommand)]
@@ -566,6 +575,15 @@ async fn real_main(cli: Cli) -> i32 {
                 }
             }
         },
+        Some(Command::Agents { probe, json }) => {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            std::process::exit(pipishrimp_cli::agents::run(
+                &mut std::io::stdout(),
+                &path,
+                probe,
+                json,
+            ));
+        }
         Some(Command::Doctor) => {
             let store = secrets::default_store();
             let Some(p) = config::config_path() else {
