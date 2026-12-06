@@ -17,16 +17,18 @@ name = "browse"
 file = "commands/browse.md"
 
 # Microsoft's Playwright MCP server, pinned. Needs Node.js 20+ (npx) and Google Chrome.
-# Snapshots, screenshots and console logs go to {data_dir}, never into your project; older files are
-# deleted past 50 MiB (Playwright MCP keeps every snapshot otherwise).
+# Screenshots and console logs go to {data_dir}, never into your project; older files are deleted
+# past 50 MiB (Playwright MCP keeps every file otherwise).
 # --no-webmcp: a page cannot register tools of its own for the agent (WebMCP).
+# --snapshot-mode none: clicks and navigations answer with the page URL and title (and any dialog),
+# without writing a snapshot file the agent cannot open; it reads with browser_find / browser_snapshot.
 # --prefer-offline: the pinned version is taken from npm's cache without asking the registry, so a
 # start after the first one takes a second, also offline (npm otherwise retries for ~70 s).
 [[mcp_servers]]
 name    = "playwright"
 command = "npx"
 args    = [
-  "-y", "--prefer-offline", "@playwright/mcp@0.0.86", "--no-webmcp",
+  "-y", "--prefer-offline", "@playwright/mcp@0.0.86", "--no-webmcp", "--snapshot-mode", "none",
   "--output-dir", "{data_dir}/output", "--output-max-size", "52428800",
 ]
 timeout_secs = 120

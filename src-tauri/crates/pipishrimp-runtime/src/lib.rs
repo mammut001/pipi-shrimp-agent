@@ -7,6 +7,7 @@
 //! * [`EngineLlmClient`]: `LlmClient` over the engine streaming HTTP client.
 
 pub mod context_files;
+pub mod cut_replies;
 pub mod llm;
 pub mod models;
 pub mod plugin_mcp;

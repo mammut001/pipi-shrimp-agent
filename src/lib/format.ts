@@ -56,8 +56,11 @@ export function toolSummary(name: string, args: string): string {
   return `${short} ${args}`;
 }
 
-/** A plugin tool's result without the untrusted-data wrapper the core adds for the model. */
+/**
+ * A plugin tool's result without the untrusted-data wrapper the core adds for the model. The note
+ * under a cut reply (`[The reply was cut at ...]`) is kept; `read_cut_output` replies have the same wrapper.
+ */
 export function toolResultText(result: string): string {
-  const m = /^\[Output of plugin [^\n]*\]\n<plugin-tool-output>\n([\s\S]*)\n<\/plugin-tool-output>$/.exec(result);
-  return m ? m[1] : result;
+  const m = /^\[(?:Output of|Bytes \d+ to \d+ of \d+ of the reply of|Lines of the reply of) [^\n]*\]\n<plugin-tool-output>\n([\s\S]*)\n<\/plugin-tool-output>(\n\[[^\n]*\])?$/.exec(result);
+  return m ? m[1] + (m[2] ?? '') : result;
 }

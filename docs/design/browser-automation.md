@@ -34,9 +34,15 @@ desktop. It was removed in the 2026-12 desktop rewrite.
 
 - Both servers describe the page as an **accessibility snapshot**: roles, names and a `ref` / `uid` per
   element. The model acts by ref, never by screen coordinates.
-- Playwright MCP's action replies are short (URL, title, a link to the snapshot file). The model reads the page
-  with `browser_find` (search the snapshot, cheap) or `browser_snapshot` (with `depth` or a `target` ref on
-  large pages). Plugin tool results are capped at 64 KiB.
+- Playwright MCP runs with `--snapshot-mode none`: action replies are short (URL, title, an open dialog), with
+  no link to a snapshot file the model cannot open. The model reads the page with `browser_find` (search the
+  snapshot, cheap) or `browser_snapshot`. A whole snapshot of a big site is 60 to 130 KB (GitHub repository
+  page 87 KB, releases 127 KB; Chrome DevTools MCP's `take_snapshot` of the releases page 110 KB), and plugin
+  tool results are capped at 64 KiB, which cuts them before the main content. The `web-browsing` skill has the
+  model start big sites with an outline (`depth: 6`, 5 to 18 KB on those pages) and read a region by `target`
+  (a ref, or a selector such as `main`). A reply that is cut anyway is kept whole: `read_cut_output` reads on
+  or searches it (with `find`, the lines that carry the wanted text and their ref or uid), which is how the
+  `chrome` plugin, whose snapshot has no depth or target, reads big pages.
 - Screenshots reach the model when it reads images. An MCP image block becomes an image on the tool
   result (`pipishrimp-runtime/src/tool_image.rs` checks it: PNG, JPEG, GIF or WebP by its bytes, at most
   ~2.6 MB and 8000 px a side, two per result; anything else is replaced by a note so a provider never
@@ -72,6 +78,10 @@ secrets it was not given, and to stop before anything that spends money, sends, 
 navigate, snapshot, type, click and find through the real Playwright MCP server and Chromium; the desktop app
 ran the same flow through the dev bridge with permission prompts. The `chrome` plugin's tool flow was run
 against a Chromium started with a debugging port (`--browserUrl`), not through `--autoConnect`.
+
+Big pages were run the same way against github.com: `browser_navigate` to the Playwright releases page,
+`browser_snapshot` (129 KB, cut at 64 KiB), `read_cut_output` with `find: "Next"` (found the "Next page" link
+past the cut), `browser_click` on its ref, which opened page 2.
 
 The screenshot path was checked the same way: `browser_take_screenshot` through the real server, with
 fake OpenAI and Anthropic providers that report the image they received (a 1280x720 PNG), and in the

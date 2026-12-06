@@ -215,6 +215,9 @@ tools = [                               # what you claim about the server's tool
   that is not listed in `tools`, or not declared `read_only = true`, is not read-only; unlisted tools are high risk
   and any not-read-only tool is at least medium. Descriptions are cut to 1 KiB, schemas must be object schemas of at
   most 16 KiB (others are dropped), and results are capped at 64 KiB and shown to the model as untrusted data.
+  A longer result is cut after its last whole line before 64 KiB and kept whole (up to 4 MiB, the 8 newest per
+  process, readable only by the session that got it): a note under it tells the model to read on, or search all
+  of it, with the built-in `read_cut_output` tool (read-only, offered while any plugin tool is).
   Image blocks (PNG, JPEG, GIF, WebP; at most two per result, ~2.6 MB and 8000 px a side) are passed to models
   that read images and shown in the desktop app; other models get a note (see
   `docs/design/browser-automation.md` for how a model's image support is decided).

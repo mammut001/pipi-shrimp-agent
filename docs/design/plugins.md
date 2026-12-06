@@ -605,7 +605,11 @@ and `tools/call`; server-to-client requests are answered with "method not found"
   cancellation (the call is abandoned and the server keeps running; a later stale reply is skipped by request id) and
   the per-call timeout (server stopped, restarted on the next call). Results: text blocks joined, images/binary
   described, capped at 64 KiB, wrapped in `<plugin-tool-output>` with an "untrusted third-party data" header and the
-  closing tag escaped. `isError` becomes an error result; a crash, timeout or failed server gives a model-readable
+  closing tag escaped. A longer text is cut after its last whole line and kept whole in `cut_replies.rs` (4 MiB, 8
+  newest per process, keyed by session); a note outside the wrapper gives its id. `read_cut_output {id, offset?,
+  find?}` (read-only, low risk, listed with the plugin tools) reads on 64 KiB at a time from a byte offset, or
+  returns the lines that contain `find` (case-insensitive) with two lines around each, in the same wrapper. Browser
+  snapshots of big sites are 60 to 130 KB, and their main content comes after the 64 KiB mark. `isError` becomes an error result; a crash, timeout or failed server gives a model-readable
   error telling it not to retry.
 - **Notices**: `ToolExecutor::take_notices()` (default empty; wrappers delegate) is drained by the runtime after tool
   listing and after every tool call into `status_update` events prefixed `plugin: `. Each server reports at most one

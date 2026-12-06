@@ -9,11 +9,17 @@ The `browser__playwright__*` tools drive a real Chrome window that the user can 
 
 ## Reading a page
 
-- `browser_navigate` opens a URL. Its reply has the page URL and title, not the page content.
-- Use `browser_find` with a short `text` (or `regex`) to locate what you need. It returns matching
-  elements with their `ref` and is much cheaper than a full snapshot.
-- Use `browser_snapshot` when you need the structure of the page. On large pages pass `depth` (3 or 4)
-  or a `target` ref to read one region. A reply longer than 64 KiB is cut off.
+- `browser_navigate` opens a URL. Its reply has the page URL and title, not the page content. So do
+  clicks and other actions: read the page again when you need to see what changed.
+- To locate something (a button, a field, a link, a price), use `browser_find` with a short `text` (or
+  `regex`). It returns the matching elements with their `ref` and is much cheaper than a snapshot.
+- To read a page, use `browser_snapshot`. A whole snapshot of a big site (GitHub, a shop, news, a web
+  mail, a social site) is 60 to 130 KB, and past 64 KiB the reply is cut, often before the main
+  content. On such sites start with an outline, `browser_snapshot` with `depth: 6` (a few KB; elements
+  listed without children may hold more), then read the part you need with `target` set to its ref or
+  to a CSS selector such as `main` or `article`.
+- When a reply was cut, its last line gives an id: `read_cut_output` reads on from where it stopped, or
+  with `find` returns only the lines that contain a text. That is cheaper than asking the page again.
 - `browser_take_screenshot` shows you the page as an image if your model reads images (otherwise it only
   saves a file). Use it when the look matters: layout, a chart, a picture, or a page that the snapshot
   does not explain. It costs more than text and has no refs, so read and act with find and snapshot.

@@ -311,13 +311,52 @@ async fn calls_work_env_is_scrubbed_and_cwd_is_the_session_dir() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn oversized_result_is_capped() {
+async fn oversized_result_is_capped_and_kept_to_read_on() {
     let rig = rig();
-    list(&rig.exec).await;
+    let specs = list(&rig.exec).await;
+    let read = spec(&specs, "read_cut_output");
+    assert!(read.read_only && read.risk == pipishrimp_protocol::RiskLevel::Low);
     let r = run(&rig, "big", serde_json::json!({"bytes": 300_000})).await;
     assert!(!r.is_error);
     assert!(r.content.len() < 70 * 1024, "{}", r.content.len());
-    assert!(r.content.contains("output truncated"));
+    let note = r.content.rsplit_once("</plugin-tool-output>").unwrap().1;
+    assert!(
+        note.contains("cut at 65536 of 300000 bytes")
+            && note.contains(r#"read_cut_output {"id": "cut-1", "offset": 65536}"#),
+        "{note}"
+    );
+    let more = |args: serde_json::Value| {
+        let exec = rig.exec.clone();
+        let ctx = ctx(&rig);
+        async move {
+            exec.execute(&tc("read_cut_output", args), &ctx)
+                .await
+                .unwrap()
+        }
+    };
+    let next = more(serde_json::json!({"id": "cut-1", "offset": 65536})).await;
+    assert!(!next.is_error);
+    assert!(
+        next.content.contains("Bytes 65536 to 131072 of 300000"),
+        "{}",
+        &next.content[..300]
+    );
+    assert!(next.content.contains(r#""offset": 131072"#));
+    let last = more(serde_json::json!({"id": "cut-1", "offset": 262144})).await;
+    assert!(last.content.ends_with("[End of the reply.]"));
+    // Another session cannot read it.
+    let other = rig
+        .exec
+        .execute(
+            &tc("read_cut_output", serde_json::json!({"id": "cut-1"})),
+            &ToolContext {
+                session_id: "other".into(),
+                ..ctx(&rig)
+            },
+        )
+        .await
+        .unwrap();
+    assert!(other.is_error);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
