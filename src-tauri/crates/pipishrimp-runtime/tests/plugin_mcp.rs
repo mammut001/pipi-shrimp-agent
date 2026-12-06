@@ -56,15 +56,34 @@ fn home_of(paths: &Paths) -> String {
 
 /// Copy the fixture with a different per-call timeout, install it, build the executor.
 fn rig_with(timeout_secs: u64, policy: RestartPolicy, tweak: impl FnOnce(&Path)) -> Rig {
+    rig_from(timeout_secs, policy, false, tweak)
+}
+
+/// [`rig_with`], and with `skill` the package also ships a skill.
+fn rig_from(
+    timeout_secs: u64,
+    policy: RestartPolicy,
+    skill: bool,
+    tweak: impl FnOnce(&Path),
+) -> Rig {
     let t = tempfile::tempdir().unwrap();
     let pkg = t.path().join("echo-mcp");
     fs::create_dir_all(pkg.join("bin")).unwrap();
-    let manifest = fs::read_to_string(fixture().join("plugin.toml"))
+    let mut manifest = fs::read_to_string(fixture().join("plugin.toml"))
         .unwrap()
         .replace(
             "timeout_secs = 5",
             &format!("timeout_secs = {timeout_secs}"),
         );
+    if skill {
+        manifest.push_str("\n[[skills]]\npath = \"skills/echo-help\"\n");
+        fs::create_dir_all(pkg.join("skills/echo-help")).unwrap();
+        fs::write(
+            pkg.join("skills/echo-help/SKILL.md"),
+            "---\nname: echo-help\ndescription: How to use the echo tools\n---\nCall echo.\n",
+        )
+        .unwrap();
+    }
     fs::write(pkg.join("plugin.toml"), manifest).unwrap();
     fs::copy(fixture().join("bin/server.py"), pkg.join("bin/server.py")).unwrap();
     let paths = Paths {
@@ -349,6 +368,25 @@ async fn plugin_env_settings_replace_the_parent_value_from_the_next_listing() {
     set_env(&rig.paths, "echo-mcp", &[], &["ECHO_PASSTHROUGH".into()]).unwrap();
     list(&rig.exec).await;
     assert!(read().await.contains("pass-value"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plugin_with_skills_offers_its_tools_once_a_skill_is_loaded() {
+    // Without skills the tools are always offered.
+    let plain = rig();
+    let specs = list(&plain.exec).await;
+    assert_eq!(spec(&specs, "echo-mcp__tools__echo").deferred, None);
+    // With a skill they wait for it (the core turns the key on when load_skill names the plugin).
+    let r = rig_from(5, RestartPolicy::default(), true, |_| {});
+    let specs = list(&r.exec).await;
+    for s in specs.iter().filter(|s| s.name.starts_with("echo-mcp__")) {
+        assert_eq!(s.deferred.as_deref(), Some("echo-mcp"), "{}", s.name);
+    }
+    // Built-ins are not deferred.
+    assert_eq!(spec(&specs, "echo").deferred, None);
+    // A hidden tool still runs when called by name.
+    let o = run(&r, "echo", serde_json::json!({"text": "hi"})).await;
+    assert!(!o.is_error, "{}", o.content);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

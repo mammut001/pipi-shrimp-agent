@@ -405,6 +405,7 @@ impl PluginRegistry {
                     decl: d.clone(),
                     permissions_env: m.permissions.env.clone(),
                     user_env: user_env.clone(),
+                    has_skills: !m.skills.is_empty(),
                 }));
         }
         if !m.tool_providers.is_empty() {

@@ -302,6 +302,7 @@ pub fn browser_specs() -> Vec<ToolSpec> {
             read_only,
             risk,
             grant_group: None,
+            deferred: None,
         }
     }
     use RiskLevel::{High, Medium};
@@ -583,6 +584,7 @@ fn clamp_spec(provider: &str, t: &ProviderToolSpec) -> Result<ToolSpec, Provider
         read_only,
         risk,
         grant_group: None,
+        deferred: None,
     })
 }
 
@@ -820,6 +822,7 @@ impl ClientCapabilityToolExecutor {
                 content: truncate_result(r.content),
                 is_error: r.is_error,
                 images: vec![],
+                activates: vec![],
             },
             Err(e) => ToolOutput::error(format!(
                 "Provider '{}' failed to run tool '{}': {e}",
@@ -873,6 +876,7 @@ impl ToolExecutor for ClientCapabilityToolExecutor {
                     content: r.content,
                     is_error: r.is_error,
                     images: vec![],
+                    activates: vec![],
                 },
                 Err(e) => ToolOutput::error(format!(
                     "Client capability call '{}' failed: {e}",

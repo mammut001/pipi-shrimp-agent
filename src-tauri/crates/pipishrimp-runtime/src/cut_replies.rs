@@ -98,6 +98,7 @@ pub fn spec() -> ToolSpec {
         read_only: true,
         risk: RiskLevel::Low,
         grant_group: None,
+        deferred: None,
     }
 }
 

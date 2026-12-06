@@ -50,6 +50,7 @@ pub fn orchestrator_specs() -> Vec<ToolSpec> {
         read_only: true,
         risk: RiskLevel::Low,
         grant_group: None,
+        deferred: None,
     };
     vec![
         mk(

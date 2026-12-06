@@ -163,6 +163,8 @@ struct SessionState {
     active: Mutex<Option<ActiveTurn>>,
     /// Tool names and grant groups granted with `allow_session`.
     grants: Mutex<HashSet<String>>,
+    /// `ToolSpec::deferred` keys that are on: those tools are offered from now on.
+    tools_on: Mutex<HashSet<String>>,
     ledger: Mutex<CompletionLedger>,
     /// Token usage of the most recent turn (also set when it failed).
     last_usage: Mutex<TokenUsage>,
@@ -378,6 +380,7 @@ impl SessionRuntime {
             }),
             active: Mutex::new(None),
             grants: Mutex::new(HashSet::new()),
+            tools_on: Mutex::new(HashSet::new()),
             ledger: Mutex::new(CompletionLedger::default()),
             last_usage: Mutex::new(TokenUsage::default()),
         })
@@ -1094,6 +1097,31 @@ impl TurnCtx {
         &self.rt.inner.deps
     }
 
+    /// The tools offered to the model now: a deferred one only once its key is on, unless the
+    /// turn names its tools (an allowlist offers them all at once).
+    fn offered_specs(&self) -> Vec<ToolSpec> {
+        if self.options.allowed_tools.is_some() {
+            return self.specs.clone();
+        }
+        let on = self.state.tools_on.lock().unwrap();
+        self.specs
+            .iter()
+            .filter(|s| s.deferred.as_ref().is_none_or(|k| on.contains(k)))
+            .cloned()
+            .collect()
+    }
+
+    fn deferred_key(&self, tool: &str) -> Option<String> {
+        self.specs
+            .iter()
+            .find(|s| s.name == tool)
+            .and_then(|s| s.deferred.clone())
+    }
+
+    fn turn_on(&self, keys: impl IntoIterator<Item = String>) {
+        self.state.tools_on.lock().unwrap().extend(keys);
+    }
+
     async fn persist(&mut self, msg: ChatMessage) -> Result<(), String> {
         self.ctx.raw.push(msg.clone());
         self.deps()
@@ -1135,7 +1163,7 @@ impl TurnCtx {
             model.as_deref(),
         );
         let threshold = cfg.threshold(window);
-        let overhead = compaction::estimate_overhead_tokens(system, &self.specs);
+        let overhead = compaction::estimate_overhead_tokens(system, &self.offered_specs());
         let est_now = self.estimate_request(overhead);
         if est_now <= threshold {
             return Ok(());
@@ -1246,6 +1274,16 @@ impl TurnCtx {
             Ok(h) => self.ctx = SessionContext::from_stored(h),
             Err(e) => return Outcome::Failed(format!("failed to load session: {e}")),
         }
+        // Deferred tools the session called before (in this process or an earlier one) are
+        // offered again from the start.
+        let used: Vec<String> = self
+            .ctx
+            .raw
+            .iter()
+            .flat_map(|m| m.tool_calls.iter())
+            .filter_map(|c| self.deferred_key(&c.name))
+            .collect();
+        self.turn_on(used);
         // Turn boundary: deliver finished worker results (delimited, marked as data).
         let mut text = text;
         if self.orch {
@@ -1444,7 +1482,7 @@ impl TurnCtx {
                 model,
                 system,
                 messages: self.ctx.view(self.trunc_upto),
-                tools: self.specs.clone(),
+                tools: self.offered_specs(),
                 provider: self.options.provider.clone(),
             };
             let prompt_raw_len = self.ctx.raw.len();
@@ -1567,6 +1605,7 @@ impl TurnCtx {
                             work_dir: self.state.meta.lock().unwrap().project_folder.clone(),
                             cancel: self.cancel.clone(),
                         };
+                        self.turn_on(self.deferred_key(&exec_call.name));
                         let tools = self.deps().tools.clone();
                         let out = tokio::select! {
                             biased;
@@ -1576,7 +1615,10 @@ impl TurnCtx {
                         self.flush_notices();
                         match out {
                             None => return self.cancel_remaining(&calls[i..]).await,
-                            Some(Ok(o)) => (o.content, o.is_error, o.images),
+                            Some(Ok(o)) => {
+                                self.turn_on(o.activates);
+                                (o.content, o.is_error, o.images)
+                            }
                             Some(Err(e)) => (format!("tool execution failed: {e}"), true, vec![]),
                         }
                     }

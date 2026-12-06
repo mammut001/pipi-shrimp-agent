@@ -601,6 +601,11 @@ and `tools/call`; server-to-client requests are answered with "method not found"
   (`type: object`, `properties` an object), at most 16 KiB and depth 24, otherwise the tool is not offered. A
   top-level `$schema` is dropped (Playwright MCP and Chrome DevTools MCP put it on every tool: ~1.5 KB per server in
   every request, and some providers' schema checks have refused it).
+- **Offered on demand**: when the plugin ships skills, its tools carry `ToolSpec::deferred = <plugin>`. The core
+  offers a deferred tool once its key is on in the session: `load_skill` returns `ToolOutput::activates =
+  [<plugin>]`, and calling a tool turns its key on (so does a call found in the stored history, after a restart
+  too). The key goes on for the next model request of the same turn. A turn with an explicit tool allowlist offers
+  its tools at once. Servers still start when the turn starts.
 - **Execution**: only through the core's `PermissionGate` (the executor never decides). Calls honour the turn's
   cancellation (the call is abandoned and the server keeps running; a later stale reply is skipped by request id) and
   the per-call timeout (server stopped, restarted on the next call). Results: text blocks joined, images/binary

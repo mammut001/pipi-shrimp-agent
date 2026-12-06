@@ -165,6 +165,8 @@ async fn load_skill_known_unknown_args_and_listing() {
         .await
         .unwrap();
     assert!(!ok.is_error, "{}", ok.content);
+    // Loading a skill turns its plugin's deferred tools on.
+    assert_eq!(ok.activates, ["docs"]);
     assert!(
         ok.content.contains("Step 1.")
             && ok

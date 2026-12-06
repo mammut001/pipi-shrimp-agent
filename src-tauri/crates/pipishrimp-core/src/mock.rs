@@ -138,6 +138,13 @@ impl MockTools {
         }
         self
     }
+    /// Offer the last registered tool only once `key` is on (see [`ToolSpec::deferred`]).
+    pub fn deferred(self, key: &str) -> Self {
+        if let Some(s) = self.specs.lock().unwrap().last_mut() {
+            s.deferred = Some(key.into());
+        }
+        self
+    }
     pub fn hanging(self, name: &str, read_only: bool, risk: RiskLevel) -> Self {
         self.specs
             .lock()

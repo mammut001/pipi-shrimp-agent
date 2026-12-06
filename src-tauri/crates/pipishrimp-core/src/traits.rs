@@ -124,6 +124,14 @@ pub struct ToolSpec {
     /// request's `suggestedScope`, written as a tool-name pattern (`browser__playwright__*`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_group: Option<String>,
+    /// Offered to the model only once this key is on in the session, so a task that never needs
+    /// the tool does not carry its schema in every request. A key goes on when a tool output
+    /// names it in [`ToolOutput::activates`] (a plugin skill was loaded), or when a tool with
+    /// this key is called, in this turn or earlier in the session; from then on for the rest of
+    /// the session, starting with the next model request of the same turn. A turn with an
+    /// explicit tool allowlist offers its tools at once. `None`: always offered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<String>,
 }
 
 impl ToolSpec {
@@ -135,6 +143,7 @@ impl ToolSpec {
             read_only,
             risk,
             grant_group: None,
+            deferred: None,
         }
     }
 }
@@ -155,6 +164,8 @@ pub struct ToolOutput {
     pub is_error: bool,
     /// Images that go with `content` (a screenshot); empty for most tools.
     pub images: Vec<ToolImage>,
+    /// [`ToolSpec::deferred`] keys this output turns on (`load_skill` names its plugin).
+    pub activates: Vec<String>,
 }
 
 impl ToolOutput {
@@ -163,6 +174,7 @@ impl ToolOutput {
             content: content.into(),
             is_error: false,
             images: vec![],
+            activates: vec![],
         }
     }
     pub fn error(content: impl Into<String>) -> Self {
@@ -170,6 +182,7 @@ impl ToolOutput {
             content: content.into(),
             is_error: true,
             images: vec![],
+            activates: vec![],
         }
     }
 }
@@ -376,6 +389,7 @@ mod tests {
                 content: "fine".into(),
                 is_error: false,
                 images: vec![],
+                activates: vec![],
             }
         );
         assert_eq!(
@@ -384,6 +398,7 @@ mod tests {
                 content: "bad".into(),
                 is_error: true,
                 images: vec![],
+                activates: vec![],
             }
         );
     }

@@ -373,6 +373,7 @@ pub fn format_result(
         ),
         is_error,
         images,
+        activates: vec![],
     }
 }
 
@@ -1186,6 +1187,7 @@ impl PluginMcpToolExecutor {
         struct Item {
             slot: Arc<Slot>,
             plugin: String,
+            has_skills: bool,
             server: String,
             raw: RawTool,
             decl: Option<McpToolDecl>,
@@ -1201,6 +1203,7 @@ impl PluginMcpToolExecutor {
                 items.push(Item {
                     slot: slot.clone(),
                     plugin: slot.entry.plugin.clone(),
+                    has_skills: slot.entry.has_skills,
                     server: slot.entry.decl.name.clone(),
                     raw: t.clone(),
                     decl: slot
@@ -1240,6 +1243,9 @@ impl PluginMcpToolExecutor {
                 read_only,
                 risk,
                 grant_group: Some(grant_group(&item.plugin, &item.server)),
+                // A plugin with skills (the browser) shows its tools once a skill is loaded:
+                // ~20 KB of schemas a request that a task without it does not carry.
+                deferred: item.has_skills.then(|| item.plugin.clone()),
             });
             table.routes.insert(
                 name,
@@ -1438,6 +1444,7 @@ mod tests {
             },
             permissions_env: vec![],
             user_env: Default::default(),
+            has_skills: false,
         };
         let h = ServerHandle::new(
             entry,

@@ -493,6 +493,8 @@ pub struct McpServerEntry {
     pub permissions_env: Vec<String>,
     /// The user's values for some of those (`pipishrimp plugin env`), used instead of the parent's.
     pub user_env: std::collections::BTreeMap<String, String>,
+    /// The plugin ships skills: its tools are offered once one of them is loaded.
+    pub has_skills: bool,
 }
 
 #[cfg(test)]

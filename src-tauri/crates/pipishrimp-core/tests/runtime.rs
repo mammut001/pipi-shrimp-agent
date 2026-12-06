@@ -1,7 +1,7 @@
 mod common;
 
 use common::*;
-use pipishrimp_core::mock::{call, MockStep, MockTools};
+use pipishrimp_core::mock::{call, MockLlm, MockStep, MockTools};
 use pipishrimp_core::*;
 use pipishrimp_protocol::{
     CancelReason, CompletionState, Event, PermissionDecision, PermissionMode, RiskLevel, TokenUsage,
@@ -459,6 +459,92 @@ async fn allow_session_on_a_grouped_tool_covers_its_group_up_to_medium_risk() {
         ]
     );
     assert_eq!(r.tools.executed().len(), 4);
+}
+
+fn offered(req: &ChatRequest) -> Vec<String> {
+    req.tools.iter().map(|t| t.name.clone()).collect()
+}
+
+#[tokio::test]
+async fn a_deferred_tool_is_offered_once_its_key_is_on() {
+    let tools = || {
+        MockTools::new()
+            .tool("echo", true, RiskLevel::Low, |_| ToolOutput::ok("e"))
+            .tool("load", true, RiskLevel::Low, |_| ToolOutput {
+                activates: vec!["web".into()],
+                ..ToolOutput::ok("skill text")
+            })
+            .tool("web__click", true, RiskLevel::Low, |_| ToolOutput::ok("ok"))
+            .deferred("web")
+            .tool("other__go", true, RiskLevel::Low, |_| ToolOutput::ok("ok"))
+            .deferred("other")
+    };
+    let r = rig(
+        vec![
+            MockStep::tool("c1", "load", "{}"),
+            MockStep::tool("c2", "web__click", "{}"),
+            MockStep::text("done"),
+        ],
+        tools(),
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "go", TurnOptions::default())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    let reqs = r.llm.requests();
+    assert_eq!(offered(&reqs[0]), ["echo", "load"]);
+    // On from the next request of the same turn.
+    assert_eq!(offered(&reqs[1]), ["echo", "load", "web__click"]);
+    // A hidden tool called by its name runs (with its own risk) and turns its key on.
+    wait_idle(&r.rt, &r.session).await;
+    r.llm.push(MockStep::tool("c3", "other__go", "{}"));
+    r.llm.push(MockStep::text("went"));
+    r.rt.send_turn(&r.session, "again", TurnOptions::default())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    let reqs = r.llm.requests();
+    assert_eq!(offered(&reqs[3]), ["echo", "load", "web__click"]);
+    assert_eq!(
+        offered(&reqs[4]),
+        ["echo", "load", "web__click", "other__go"]
+    );
+    assert_eq!(r.tools.executed().len(), 3);
+
+    // After a restart the history turns both keys on from the first request.
+    let llm = Arc::new(MockLlm::new(vec![MockStep::text("hi")]));
+    let rt = SessionRuntime::new(
+        RuntimeDeps {
+            llm: llm.clone(),
+            tools: Arc::new(tools()),
+            store: r.store.clone(),
+            permissions: Arc::new(PolicyGate),
+        },
+        RuntimeConfig::default(),
+    );
+    rt.resume_session(&r.session).await.unwrap();
+    let mut rx = rt.subscribe();
+    rt.send_turn(&r.session, "back", TurnOptions::default())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    assert_eq!(
+        offered(&llm.requests()[0]),
+        ["echo", "load", "web__click", "other__go"]
+    );
+
+    // A turn with an allowlist offers what it names at once.
+    let r = rig(vec![MockStep::text("ok")], tools()).await;
+    let mut rx = r.rt.subscribe();
+    let only = TurnOptions {
+        allowed_tools: Some(vec!["web__click".into()]),
+        ..TurnOptions::default()
+    };
+    r.rt.send_turn(&r.session, "go", only).await.unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    assert_eq!(offered(&r.llm.requests()[0]), ["web__click"]);
 }
 
 #[tokio::test]
