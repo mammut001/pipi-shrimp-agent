@@ -40,7 +40,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -59,17 +59,22 @@ const INIT_TIMEOUT_CAP: Duration = Duration::from_secs(30);
 /// The same for a server that has not answered yet in this process: the first start of an
 /// `npx` server downloads it (Playwright MCP is about 40 MB).
 const FIRST_START_CAP: Duration = Duration::from_secs(120);
+/// First starts that may use [`FIRST_START_CAP`]. A slow download that the first one cut off
+/// finishes in the second (npm keeps the packages it completed); a server that hangs for good
+/// then falls back to [`INIT_TIMEOUT_CAP`], so the restart policy gives up on it within minutes
+/// instead of every turn waiting two minutes.
+const FIRST_START_TRIES: u32 = 2;
 
 /// How long a fresh process may take to answer the handshake, which is also how long a turn
-/// waits for its tool list: the server's `timeout_secs`, at most [`FIRST_START_CAP`] until it
-/// has answered once and [`INIT_TIMEOUT_CAP`] after that (restarts come from the package
-/// cache). Stopping a first start at 30 s on a slow network would throw the download away and
-/// fail the same way at every retry.
-fn handshake_limit(timeout_secs: u64, answered_before: bool) -> Duration {
-    let cap = if answered_before {
-        INIT_TIMEOUT_CAP
-    } else {
+/// waits for its tool list: the server's `timeout_secs`, at most [`FIRST_START_CAP`] for a first
+/// start (it has not answered in this process yet) and [`INIT_TIMEOUT_CAP`] otherwise (restarts
+/// come from the package cache). Stopping a first start at 30 s on a slow network would throw
+/// the download away and fail the same way at every retry.
+fn handshake_limit(timeout_secs: u64, first_start: bool) -> Duration {
+    let cap = if first_start {
         FIRST_START_CAP
+    } else {
+        INIT_TIMEOUT_CAP
     };
     Duration::from_secs(timeout_secs).min(cap)
 }
@@ -537,6 +542,8 @@ struct ServerHandle {
     /// `Err`: the server cannot even be configured (command not resolvable).
     sup: Result<Arc<Supervisor>, String>,
     listing: Mutex<Option<Listing>>,
+    /// First starts that ran out of time (see [`FIRST_START_TRIES`]).
+    first_start_timeouts: AtomicU32,
     notified: AtomicBool,
     notices: Arc<Mutex<Vec<String>>>,
 }
@@ -621,6 +628,7 @@ impl ServerHandle {
             workdir,
             sup,
             listing: Mutex::new(None),
+            first_start_timeouts: AtomicU32::new(0),
             notified: AtomicBool::new(false),
             notices,
         })
@@ -631,7 +639,9 @@ impl ServerHandle {
     }
 
     fn init_timeout(&self) -> Duration {
-        handshake_limit(self.entry.decl.timeout_secs(), self.answered_before())
+        let first_start = !self.answered_before()
+            && self.first_start_timeouts.load(Ordering::Relaxed) < FIRST_START_TRIES;
+        handshake_limit(self.entry.decl.timeout_secs(), first_start)
     }
 
     fn answered_before(&self) -> bool {
@@ -728,6 +738,7 @@ impl ServerHandle {
                 Done::Timeout => {
                     let mut msg = format!("MCP handshake timed out after {}s", init.as_secs());
                     if !self.answered_before() {
+                        self.first_start_timeouts.fetch_add(1, Ordering::Relaxed);
                         msg.push_str(
                             " (its first start downloads it: check the network or the package registry)",
                         );
@@ -1316,13 +1327,52 @@ mod tests {
 
     #[test]
     fn a_first_start_may_take_longer_than_a_restart() {
-        let secs = |t: u64, answered: bool| handshake_limit(t, answered).as_secs();
+        let secs = |t: u64, first_start: bool| handshake_limit(t, first_start).as_secs();
         // the browser plugins declare 120 s: a first start (download) gets it all
-        assert_eq!(secs(120, false), 120);
-        assert_eq!(secs(120, true), 30);
-        assert_eq!(secs(300, false), 120);
-        assert_eq!(secs(5, false), 5);
+        assert_eq!(secs(120, true), 120);
+        assert_eq!(secs(120, false), 30);
+        assert_eq!(secs(300, true), 120);
         assert_eq!(secs(5, true), 5);
+        assert_eq!(secs(5, false), 5);
+    }
+
+    #[test]
+    fn only_two_first_starts_get_the_long_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = McpServerEntry {
+            plugin: "browser".into(),
+            version: "1.0.0".into(),
+            root: tmp.path().to_path_buf(),
+            decl: pipishrimp_plugins::mcp::McpServerDecl {
+                name: "playwright".into(),
+                command: "not-a-command-anywhere".into(),
+                args: vec![],
+                env: Default::default(),
+                tools: vec![],
+                timeout_secs: Some(120),
+            },
+            permissions_env: vec![],
+        };
+        let h = ServerHandle::new(
+            entry,
+            tmp.path().display().to_string(),
+            None,
+            &SupervisorOptions::default(),
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        assert_eq!(h.init_timeout().as_secs(), 120);
+        h.first_start_timeouts.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(
+            h.init_timeout().as_secs(),
+            120,
+            "the second try finishes a slow download"
+        );
+        h.first_start_timeouts.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(
+            h.init_timeout().as_secs(),
+            30,
+            "a server that hangs for good"
+        );
     }
 
     #[test]
