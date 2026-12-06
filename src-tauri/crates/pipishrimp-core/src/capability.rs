@@ -301,6 +301,7 @@ pub fn browser_specs() -> Vec<ToolSpec> {
             }),
             read_only,
             risk,
+            grant_group: None,
         }
     }
     use RiskLevel::{High, Medium};
@@ -581,6 +582,7 @@ fn clamp_spec(provider: &str, t: &ProviderToolSpec) -> Result<ToolSpec, Provider
         input_schema: t.input_schema.clone(),
         read_only,
         risk,
+        grant_group: None,
     })
 }
 

@@ -1,4 +1,4 @@
-import { shortToolName, toolSummary, formatTokens, formatUsd, truncate } from '@/lib/format';
+import { sessionGrantLabel, shortToolName, toolSummary, formatTokens, formatUsd, truncate } from '@/lib/format';
 import { estimateCost, priceOf } from '@/lib/pricing';
 import type { Chat as ChatState, PendingPermission } from '@/lib/transcript';
 import { cancel, currentChat, currentSession, respondPermission, submit, useApp } from '@/store/app';
@@ -22,7 +22,7 @@ function PermissionCard({ p }: { p: PendingPermission }) {
           </button>
           {!p.destructive && (
             <button type="button" className={`${btn} bg-white ring-stone-300`} onClick={() => void respondPermission('allow_session')}>
-              Allow for this session
+              {sessionGrantLabel(p.scope)}
             </button>
           )}
           <button type="button" className={`${btn} bg-white ring-stone-300`} onClick={() => void respondPermission('deny')}>

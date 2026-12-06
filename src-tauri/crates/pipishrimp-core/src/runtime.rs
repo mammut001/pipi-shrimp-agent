@@ -161,7 +161,7 @@ struct SessionState {
     meta: Mutex<SessionMeta>,
     log: Mutex<EventLog>,
     active: Mutex<Option<ActiveTurn>>,
-    /// Tool names granted with `allow_session`.
+    /// Tool names and grant groups granted with `allow_session`.
     grants: Mutex<HashSet<String>>,
     ledger: Mutex<CompletionLedger>,
     /// Token usage of the most recent turn (also set when it failed).
@@ -1689,12 +1689,18 @@ impl TurnCtx {
                 ));
             }
         }
-        let (read_only, risk) = self
+        let (read_only, risk, group) = self
             .specs
             .iter()
             .find(|s| s.name == call.name)
-            .map(|s| (s.read_only, s.risk))
-            .unwrap_or((false, RiskLevel::High));
+            .map(|s| (s.read_only, s.risk, s.grant_group.clone()))
+            .unwrap_or((false, RiskLevel::High, None));
+        // What "allow for this session" grants: the tool's group (every tool of a plugin MCP
+        // server up to medium risk) or the tool alone.
+        let scope = match group {
+            Some(g) if risk != RiskLevel::High => g,
+            _ => call.name.clone(),
+        };
         let mode = self
             .options
             .permission_mode
@@ -1721,9 +1727,11 @@ impl TurnCtx {
             }
         }
         if destructive.is_none() {
-            if self.state.grants.lock().unwrap().contains(&call.name) {
+            let grants = self.state.grants.lock().unwrap();
+            if grants.contains(&call.name) || grants.contains(&scope) {
                 return Ok(());
             }
+            drop(grants);
             if read_only && risk == RiskLevel::Low {
                 return Ok(());
             }
@@ -1738,6 +1746,7 @@ impl TurnCtx {
         let announced_call = call.clone();
         let rid = request_id.clone();
         let warn = destructive.clone();
+        let suggested = scope.clone();
         let announce: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if let Some(why) = &warn {
                 emitter.emit(Event::StatusUpdate {
@@ -1749,7 +1758,7 @@ impl TurnCtx {
                 tool: announced_call.clone(),
                 risk,
                 // No "allow for the session" scope for destructive calls.
-                suggested_scope: warn.is_none().then(|| announced_call.name.clone()),
+                suggested_scope: warn.is_none().then(|| suggested.clone()),
             });
         });
         let query = PermissionQuery {
@@ -1768,7 +1777,7 @@ impl TurnCtx {
             PermissionDecision::AllowSession => {
                 // A session grant never covers destructive calls.
                 if destructive.is_none() {
-                    self.state.grants.lock().unwrap().insert(call.name.clone());
+                    self.state.grants.lock().unwrap().insert(scope);
                 }
                 Ok(())
             }

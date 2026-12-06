@@ -64,8 +64,10 @@ Each manifest lists every tool the server offers with a claim the core clamps:
 - medium: navigate, click, type, fill, select, press key, tabs, dialogs;
 - high: JavaScript evaluation, running Playwright code, file upload, drop.
 
-In `ask` mode the medium and high tools prompt, and "Allow for this session" covers one tool for the rest of
-the session. The `chrome` plugin starts its server with JavaScript evaluation, performance, memory and
+In `ask` mode the medium and high tools prompt. "Allow browser actions for this session" (the desktop's
+button; the core grants the request's `suggestedScope`, `browser__playwright__*`) covers every low- and
+medium-risk tool of that plugin's server for the rest of the session, so a task asks once instead of once
+for navigate, once for click, once for type; high-risk tools are still asked one by one. The `chrome` plugin starts its server with JavaScript evaluation, performance, memory and
 emulation tools turned off, usage statistics off and sensitive network headers redacted. The `browser` plugin
 starts Playwright MCP with `--no-webmcp`, so a page cannot register tools of its own for the agent.
 

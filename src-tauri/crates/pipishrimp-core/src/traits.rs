@@ -117,6 +117,13 @@ pub struct ToolSpec {
     pub input_schema: Value,
     pub read_only: bool,
     pub risk: RiskLevel,
+    /// Tools that act on the same thing (the tools of one plugin MCP server, such as a browser).
+    /// "Allow for this session" on one of them at low or medium risk covers all of them up to
+    /// medium risk, so a browsing task asks once instead of once per kind of click. High-risk
+    /// tools of the group are still granted one by one. The group is also the permission
+    /// request's `suggestedScope`, written as a tool-name pattern (`browser__playwright__*`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_group: Option<String>,
 }
 
 impl ToolSpec {
@@ -127,6 +134,7 @@ impl ToolSpec {
             input_schema: serde_json::json!({"type": "object"}),
             read_only,
             risk,
+            grant_group: None,
         }
     }
 }

@@ -384,6 +384,84 @@ async fn interactive_permission_allow_once_session_and_deny() {
 }
 
 #[tokio::test]
+async fn allow_session_on_a_grouped_tool_covers_its_group_up_to_medium_risk() {
+    let ok = |_: &pipishrimp_protocol::ToolCall| ToolOutput::ok("done");
+    let tools = MockTools::new()
+        .tool("web__pw__click", false, RiskLevel::Medium, ok)
+        .in_group("web__pw__*")
+        .tool("web__pw__type", false, RiskLevel::Medium, ok)
+        .in_group("web__pw__*")
+        .tool("web__pw__run_code", false, RiskLevel::High, ok)
+        .in_group("web__pw__*")
+        .tool("other__pw__click", false, RiskLevel::Medium, ok)
+        .in_group("other__pw__*");
+    let steps = vec![
+        MockStep::tool("c1", "web__pw__click", "{}"),
+        MockStep::tool("c2", "web__pw__type", "{}"),
+        MockStep::tool("c3", "web__pw__run_code", "{}"),
+        MockStep::tool("c4", "other__pw__click", "{}"),
+        MockStep::text("done"),
+    ];
+    let r = rig_with(
+        steps,
+        tools,
+        Arc::new(InteractiveGate::new()),
+        RuntimeConfig {
+            default_permission_mode: PermissionMode::Ask,
+            ..RuntimeConfig::default()
+        },
+        None,
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "go", TurnOptions::default())
+        .await
+        .unwrap();
+    // Each prompt: (tool, suggested scope); answered with "allow for this session".
+    let mut asked = Vec::new();
+    loop {
+        let seen = wait_for(&mut rx, &r.session, |e| {
+            matches!(
+                e,
+                Event::PermissionRequest { .. } | Event::TurnComplete { .. }
+            )
+        })
+        .await;
+        match &seen.last().unwrap().event {
+            Event::PermissionRequest {
+                request_id,
+                tool,
+                suggested_scope,
+                ..
+            } => {
+                asked.push((
+                    tool.name.clone(),
+                    suggested_scope.clone().unwrap_or_default(),
+                ));
+                assert!(r
+                    .rt
+                    .respond_permission(request_id, PermissionDecision::AllowSession));
+            }
+            _ => break,
+        }
+    }
+    assert_eq!(
+        asked,
+        [
+            ("web__pw__click".to_string(), "web__pw__*".to_string()),
+            // type: covered by the group grant; run_code: high risk, asked alone
+            (
+                "web__pw__run_code".to_string(),
+                "web__pw__run_code".to_string()
+            ),
+            // another server's group is not covered
+            ("other__pw__click".to_string(), "other__pw__*".to_string()),
+        ]
+    );
+    assert_eq!(r.tools.executed().len(), 4);
+}
+
+#[tokio::test]
 async fn cancel_during_tool_execution() {
     let tools = MockTools::new().hanging("slow", false, RiskLevel::Low);
     let steps = vec![MockStep::Chunks(vec![

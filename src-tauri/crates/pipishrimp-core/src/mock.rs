@@ -131,6 +131,13 @@ impl MockTools {
             .insert(name.into(), Box::new(handler));
         self
     }
+    /// Put the last registered tool in a session-grant group (see [`ToolSpec::grant_group`]).
+    pub fn in_group(self, group: &str) -> Self {
+        if let Some(s) = self.specs.lock().unwrap().last_mut() {
+            s.grant_group = Some(group.into());
+        }
+        self
+    }
     pub fn hanging(self, name: &str, read_only: bool, risk: RiskLevel) -> Self {
         self.specs
             .lock()

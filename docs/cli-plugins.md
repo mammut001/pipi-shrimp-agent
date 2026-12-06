@@ -211,7 +211,8 @@ tools = [                               # what you claim about the server's tool
   plugin lists them in `permissions.env`, which `doctor` flags. The working directory is the session directory.
 - **Tools.** Each tool appears to the model as `<plugin>__<server>__<tool>` (letters, digits, `_` and `-`, at most
   64 characters; a name that was shortened or collides gets an 8-character hash suffix). It can never replace a
-  built-in tool. Every call goes through the normal permission prompt. What the manifest claims is clamped: a tool
+  built-in tool. Every call goes through the normal permission prompt; "allow for this session" on a low- or
+  medium-risk tool covers all of its server's tools up to medium risk (high-risk ones are asked one by one). What the manifest claims is clamped: a tool
   that is not listed in `tools`, or not declared `read_only = true`, is not read-only; unlisted tools are high risk
   and any not-read-only tool is at least medium. Descriptions are cut to 1 KiB, schemas must be object schemas of at
   most 16 KiB (others are dropped), and results are capped at 64 KiB and shown to the model as untrusted data.

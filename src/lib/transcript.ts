@@ -29,6 +29,8 @@ export interface PendingPermission {
   risk: RiskLevel;
   /** Set when the core flagged the call as destructive: then there is no "allow for the session". */
   destructive: string | null;
+  /** What "allow for the session" grants: the tool, or a plugin server's tools (`browser__playwright__*`). */
+  scope: string | null;
 }
 
 export interface Usage {
@@ -150,7 +152,7 @@ export function applyEvent(chat: Chat, e: CoreEvent): Chat {
     case 'permission_request':
       return {
         ...c,
-        pending: { requestId: e.requestId, tool: e.tool, risk: e.risk, destructive: c.destructive },
+        pending: { requestId: e.requestId, tool: e.tool, risk: e.risk, destructive: c.destructive, scope: e.suggestedScope ?? null },
         destructive: null,
       };
     case 'completion_update':

@@ -172,6 +172,7 @@ impl ToolExecutor for EngineToolExecutor {
                         }),
                         read_only: true,
                         risk: *risk,
+                        grant_group: None,
                     });
                 }
                 if *name == WORKSPACE_TOOL {
@@ -183,6 +184,7 @@ impl ToolExecutor for EngineToolExecutor {
                         }),
                         read_only: true,
                         risk: *risk,
+                        grant_group: None,
                     });
                 }
                 let s = schemas.iter().find(|s| s["name"] == *name)?;
@@ -192,6 +194,7 @@ impl ToolExecutor for EngineToolExecutor {
                     input_schema: s["input_schema"].clone(),
                     read_only: self.registry.is_read_only(name),
                     risk: *risk,
+                    grant_group: None,
                 })
             })
             .collect()

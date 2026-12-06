@@ -106,6 +106,12 @@ fn hash8(plugin: &str, server: &str, tool: &str) -> String {
         .collect()
 }
 
+/// The session-grant group of a plugin tool: every tool of its MCP server, written as the
+/// pattern `<plugin>__<server>__*`.
+fn grant_group(plugin: &str, server: &str) -> String {
+    format!("{}__{}__*", sanitize_name(plugin), sanitize_name(server))
+}
+
 /// Stable names `<plugin>__<server>__<tool>` for `(plugin, server, tool)` triples, limited to
 /// `[A-Za-z0-9_-]` and 64 characters. A name that had to be shortened, or that collides after
 /// sanitising with another tool (or with a `reserved` built-in name), gets an 8-hex-digit hash
@@ -1208,6 +1214,7 @@ impl PluginMcpToolExecutor {
                 input_schema: schema,
                 read_only,
                 risk,
+                grant_group: Some(grant_group(&item.plugin, &item.server)),
             });
             table.routes.insert(
                 name,

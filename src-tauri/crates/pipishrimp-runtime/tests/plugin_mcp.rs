@@ -316,6 +316,12 @@ async fn oversized_result_is_capped_and_kept_to_read_on() {
     let specs = list(&rig.exec).await;
     let read = spec(&specs, "read_cut_output");
     assert!(read.read_only && read.risk == pipishrimp_protocol::RiskLevel::Low);
+    assert_eq!(read.grant_group, None);
+    // The server's tools are granted together by "allow for this session".
+    assert_eq!(
+        spec(&specs, "echo-mcp__tools__big").grant_group.as_deref(),
+        Some("echo-mcp__tools__*")
+    );
     let r = run(&rig, "big", serde_json::json!({"bytes": 300_000})).await;
     assert!(!r.is_error);
     assert!(r.content.len() < 70 * 1024, "{}", r.content.len());

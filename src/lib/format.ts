@@ -42,6 +42,12 @@ export function shortToolName(name: string): string {
   return parts.length >= 3 ? parts[parts.length - 1] : name;
 }
 
+/** The session-grant button: a plugin server's group (`browser__playwright__*`) is named by its plugin. */
+export function sessionGrantLabel(scope: string | null): string {
+  const m = scope ? /^(.+?)__.*__\*$/.exec(scope) : null;
+  return m ? `Allow ${m[1]} actions for this session` : 'Allow for this session';
+}
+
 export function toolSummary(name: string, args: string): string {
   const short = shortToolName(name);
   try {

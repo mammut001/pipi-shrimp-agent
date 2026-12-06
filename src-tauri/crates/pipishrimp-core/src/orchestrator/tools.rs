@@ -49,6 +49,7 @@ pub fn orchestrator_specs() -> Vec<ToolSpec> {
         input_schema: schema,
         read_only: true,
         risk: RiskLevel::Low,
+        grant_group: None,
     };
     vec![
         mk(

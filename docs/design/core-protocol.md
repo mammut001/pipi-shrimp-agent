@@ -176,8 +176,11 @@ good. Result `{"deleted":true}`; `-32001` while a turn of the session or one of 
 {"id":7,"method":"permission.respond","params":{"requestId":"p1","decision":"allow_session"}}
 {"id":7,"result":{}}
 ```
-`decision`: `allow_once` | `allow_session` (grants the tool for the rest of the
-session) | `deny`. Unknown `requestId` is `-32602`.
+`decision`: `allow_once` | `allow_session` (grants the request's `suggestedScope` for the
+rest of the session) | `deny`. Unknown `requestId` is `-32602`. The scope is the tool's name, or for a
+low- or medium-risk tool of a plugin MCP server the pattern `<plugin>__<server>__*`: then every tool of
+that server up to medium risk is granted (a browser task asks once, not once per kind of action); its
+high-risk tools are still asked one by one. Destructive calls carry no scope and are asked every time.
 
 ### config.get / config.set
 Backed by the core's `ConfigStore`. Secrets are never returned: `provider.apiKey`
