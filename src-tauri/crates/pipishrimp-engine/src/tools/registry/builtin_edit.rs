@@ -392,39 +392,31 @@ pub(super) fn register_edit_tool(registry: &mut ToolRegistry) {
         }),
         ToolMetadata {
             name: "edit_file".to_string(),
-            description: "Make precise edits to an existing text file by exact text replacement. \
-Pass `edits`: a list of {old_text, new_text}. EVERY old_text must match EXACTLY ONCE in the ORIGINAL file \
-(including whitespace and indentation); if it matches 0 or several times the whole call fails and nothing is changed, \
-so include enough surrounding lines to make it unique. Edits are matched against the original file, not applied \
-incrementally, and must not overlap; they are applied atomically (all or nothing). Use an empty new_text to delete text. \
-Line endings (CRLF/LF) and the trailing newline are preserved. Prefer this over write_file for changing existing files; \
-use write_file only to create new files or rewrite them entirely. A single edit may also be given as top-level \
-old_text/new_text. Binary files and files over 2 MiB are refused. Returns a unified diff of the change.".to_string(),
+            description: "Edit an existing text file by exact replacement. `edits` is a list of {old_text, new_text}; \
+each old_text must appear exactly once in the file (add surrounding lines to make it unique) or nothing is changed. \
+Edits apply together; an empty new_text deletes. Returns a diff. Use write_file to create or rewrite files.".to_string(),
             is_read_only: false,
             is_concurrency_safe: false,
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Absolute or relative path of the existing file to edit"
-                    },
+                    "path": {"type": "string", "description": "File to edit"},
                     "edits": {
                         "type": "array",
                         "minItems": 1,
-                        "description": "Edits matched against the original file; each old_text must occur exactly once",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "old_text": {"type": "string", "description": "Exact text to find (must be unique in the file, non-empty)"},
-                                "new_text": {"type": "string", "description": "Replacement text (empty string deletes)"}
+                                "old_text": {"type": "string", "description": "Exact text to find, unique in the file"},
+                                "new_text": {"type": "string", "description": "Replacement (empty deletes)"}
                             },
                             "required": ["old_text", "new_text"],
                             "additionalProperties": false
                         }
                     },
-                    "old_text": {"type": "string", "description": "Single-edit shorthand: exact text to find"},
-                    "new_text": {"type": "string", "description": "Single-edit shorthand: replacement text"}
+                    // Single-edit shorthand, still accepted; not described to keep the prompt short.
+                    "old_text": {"type": "string"},
+                    "new_text": {"type": "string"}
                 },
                 "required": ["path"],
                 "additionalProperties": false,

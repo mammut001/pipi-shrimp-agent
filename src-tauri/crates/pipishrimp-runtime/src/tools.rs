@@ -452,7 +452,7 @@ mod tests {
             .expect("edit_file exposed");
         assert!(!s.read_only);
         assert_eq!(s.risk, RiskLevel::Medium);
-        assert!(s.description.contains("EXACTLY ONCE"));
+        assert!(s.description.to_lowercase().contains("exactly once"));
         assert_eq!(s.input_schema["required"], serde_json::json!(["path"]));
     }
 
