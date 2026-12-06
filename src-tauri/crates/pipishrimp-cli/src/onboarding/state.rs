@@ -548,7 +548,7 @@ mod tests {
         s.on_key(k(KeyCode::Enter));
         assert_eq!(s.step, Step::Model);
         s.on_key(k(KeyCode::Down));
-        assert_eq!(s.model, "deepseek-reasoner");
+        assert_eq!(s.model, "deepseek-v4-flash");
         assert_eq!(s.on_key(k(KeyCode::Enter)), Action::None);
         assert_eq!(s.step, Step::Validate);
         assert_eq!(s.on_key(k(KeyCode::Enter)), Action::StartValidation);
@@ -564,7 +564,7 @@ mod tests {
         let o = s.outcome().unwrap();
         assert_eq!(o.config.provider.as_deref(), Some("deepseek"));
         assert_eq!(o.config.base_url, None, "default url not persisted");
-        assert_eq!(o.config.model.as_deref(), Some("deepseek-reasoner"));
+        assert_eq!(o.config.model.as_deref(), Some("deepseek-v4-flash"));
         assert_eq!(o.api_key, "sk-secret-1234");
         s.set_saved(Ok(()));
         assert_eq!(s.on_key(k(KeyCode::Enter)), Action::Finished);

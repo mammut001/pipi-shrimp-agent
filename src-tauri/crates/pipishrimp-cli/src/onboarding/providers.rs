@@ -1,6 +1,12 @@
 //! Built-in provider catalog. Mirrors `src-tauri/src/providers/registry.rs`
 //! and `src/shared/providers/registry.ts` (ids, styles, base URLs, fallback
 //! models) plus a few popular OpenAI-compatible providers.
+//!
+//! `models` is only the fallback shown when the live `/models` request fails, so it is kept short. Every
+//! id in it was found literally in the provider's own docs (or, for OpenRouter, in its public model list) on
+//! 2026-12-06; ids that could not be found there were removed rather than guessed. Re-check them when a
+//! provider retires a model. Base URLs answer 401 without a key (checked); `key_hint` prefixes are shown only
+//! where the format is well established, otherwise the hint just names the console.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Style {
@@ -72,7 +78,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         base_url: "https://api.openai.com/v1",
         regions: &[],
         env_var: "OPENAI_API_KEY",
-        models: &["gpt-5", "gpt-5-mini", "gpt-4.1", "gpt-4o", "o3"],
+        models: &["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-luna"],
         key_hint: "starts with sk-",
     },
     ProviderInfo {
@@ -83,7 +89,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         base_url: "https://api.deepseek.com/v1",
         regions: &[],
         env_var: "DEEPSEEK_API_KEY",
-        models: &["deepseek-chat", "deepseek-reasoner"],
+        models: &["deepseek-v4-pro", "deepseek-v4-flash"],
         key_hint: "starts with sk-",
     },
     ProviderInfo {
@@ -103,7 +109,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
             },
         ],
         env_var: "MINIMAX_API_KEY",
-        models: &["MiniMax-M3", "MiniMax-M2.7"],
+        models: &["MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3"],
         key_hint: "from the MiniMax platform console",
     },
     ProviderInfo {
@@ -115,10 +121,10 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         regions: &[],
         env_var: "OPENROUTER_API_KEY",
         models: &[
-            "anthropic/claude-sonnet-4.5",
-            "openai/gpt-4.1",
-            "google/gemini-2.5-pro",
-            "deepseek/deepseek-chat",
+            "anthropic/claude-sonnet-5.5",
+            "openai/gpt-6.2-sol",
+            "google/gemini-3.8-flash",
+            "deepseek/deepseek-v4-pro",
         ],
         key_hint: "starts with sk-or-",
     },
@@ -130,7 +136,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
         regions: &[],
         env_var: "GEMINI_API_KEY",
-        models: &["gemini-2.5-pro", "gemini-2.5-flash"],
+        models: &["gemini-3.8-flash", "gemini-3.5-flash-lite"],
         key_hint: "starts with AIza",
     },
     ProviderInfo {
@@ -141,7 +147,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         base_url: "https://api.x.ai/v1",
         regions: &[],
         env_var: "XAI_API_KEY",
-        models: &["grok-4", "grok-3", "grok-code-fast-1"],
+        models: &["grok-4.7", "grok-4.3"],
         key_hint: "starts with xai-",
     },
     ProviderInfo {
@@ -161,7 +167,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
             },
         ],
         env_var: "MOONSHOT_API_KEY",
-        models: &["kimi-k2-0905-preview", "moonshot-v1-32k"],
+        models: &["kimi-k3.1-pro", "kimi-k3"],
         key_hint: "starts with sk-",
     },
     ProviderInfo {
@@ -181,8 +187,8 @@ pub const PROVIDERS: &[ProviderInfo] = &[
             },
         ],
         env_var: "ZHIPU_API_KEY",
-        models: &["glm-4.6", "glm-4-plus", "glm-4-flash"],
-        key_hint: "id.secret format",
+        models: &["glm-5.4", "glm-5.3", "glm-5.3-flash"],
+        key_hint: "from the Z.ai / BigModel console",
     },
     ProviderInfo {
         id: "stepfun",
@@ -201,7 +207,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
             },
         ],
         env_var: "STEPFUN_API_KEY",
-        models: &["step-3", "step-2-16k"],
+        models: &["step-5", "step-3.7-flash", "step-3.5-flash"],
         key_hint: "from the StepFun platform console",
     },
     ProviderInfo {
@@ -221,7 +227,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
             },
         ],
         env_var: "DASHSCOPE_API_KEY",
-        models: &["qwen3-max", "qwen-plus", "qwen3-coder-plus"],
+        models: &["qwen4-max", "qwen3.7-plus", "qwen3.8-flash"],
         key_hint: "starts with sk-",
     },
     ProviderInfo {
@@ -232,7 +238,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         base_url: "https://ark.cn-beijing.volces.com/api/v3",
         regions: &[],
         env_var: "ARK_API_KEY",
-        models: &["doubao-seed-1-6"],
+        models: &["doubao-seed-evolving"],
         key_hint: "API key from the Volcengine Ark console",
     },
     ProviderInfo {
@@ -253,7 +259,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         ],
         env_var: "SILICONFLOW_API_KEY",
         models: &[
-            "deepseek-ai/DeepSeek-V3",
+            "deepseek-ai/DeepSeek-V4-Flash",
             "Qwen/Qwen3-Coder-480B-A35B-Instruct",
         ],
         key_hint: "starts with sk-",
