@@ -181,7 +181,6 @@ pub trait ProviderAdapter: Send + Sync {
         messages: &[Message],
         system_prompt: Option<&str>,
         no_tools: bool,
-        allow_browser_tools: bool,
     ) -> serde_json::Value;
 
     /// Build request body for streaming
@@ -191,7 +190,6 @@ pub trait ProviderAdapter: Send + Sync {
         messages: &[Message],
         system_prompt: Option<&str>,
         no_tools: bool,
-        allow_browser_tools: bool,
     ) -> serde_json::Value;
 
     /// Parse non-streaming response
@@ -287,13 +285,11 @@ impl ProviderAdapter for AnthropicAdapter {
         messages: &[Message],
         system_prompt: Option<&str>,
         no_tools: bool,
-        allow_browser_tools: bool,
     ) -> serde_json::Value {
         request_builder::build_anthropic_body(
             config,
             messages,
             system_prompt,
-            allow_browser_tools,
             no_tools,
             false,
         )
@@ -305,13 +301,11 @@ impl ProviderAdapter for AnthropicAdapter {
         messages: &[Message],
         system_prompt: Option<&str>,
         no_tools: bool,
-        allow_browser_tools: bool,
     ) -> serde_json::Value {
         request_builder::build_anthropic_body(
             config,
             messages,
             system_prompt,
-            allow_browser_tools,
             no_tools,
             true,
         )
@@ -531,13 +525,11 @@ impl ProviderAdapter for OpenAIAdapter {
         messages: &[Message],
         system_prompt: Option<&str>,
         no_tools: bool,
-        allow_browser_tools: bool,
     ) -> serde_json::Value {
         request_builder::build_openai_body(
             config,
             messages,
             system_prompt,
-            allow_browser_tools,
             no_tools,
             false,
         )
@@ -549,13 +541,11 @@ impl ProviderAdapter for OpenAIAdapter {
         messages: &[Message],
         system_prompt: Option<&str>,
         no_tools: bool,
-        allow_browser_tools: bool,
     ) -> serde_json::Value {
         request_builder::build_openai_body(
             config,
             messages,
             system_prompt,
-            allow_browser_tools,
             no_tools,
             true,
         )

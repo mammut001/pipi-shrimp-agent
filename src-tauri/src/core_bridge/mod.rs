@@ -4,6 +4,7 @@
 //! Tauri-free: events leave through the [`CoreEmitter`] trait so tests need no
 //! window. The Tauri commands live in `commands::core`.
 
+pub mod login_path;
 pub mod process;
 
 #[cfg(test)]
@@ -74,7 +75,10 @@ impl CoreBridge {
     }
 
     /// Idempotently spawn the child built by `make`.
-    pub async fn start_with(&self, make: impl FnOnce() -> Result<Command, String>) -> Result<(), String> {
+    pub async fn start_with(
+        &self,
+        make: impl FnOnce() -> Result<Command, String>,
+    ) -> Result<(), String> {
         let mut guard = self.0.running.lock().await;
         if let Some(r) = guard.as_ref() {
             if !r.pending.is_closed() {
@@ -84,7 +88,9 @@ impl CoreBridge {
         *guard = None;
         let mut cmd = make()?;
         process::configure(&mut cmd);
-        let mut child = cmd.spawn().map_err(|e| format!("failed to spawn core: {e}"))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn core: {e}"))?;
         let stdin = child.stdin.take().ok_or("core stdin unavailable")?;
         let stdout = child.stdout.take().ok_or("core stdout unavailable")?;
         let stderr = child.stderr.take().ok_or("core stderr unavailable")?;
@@ -97,7 +103,7 @@ impl CoreBridge {
         let stderr_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                tracing::info!(target: "pipishrimp_core", "{line}");
+                eprintln!("[pipishrimp] {line}");
             }
         });
 
@@ -126,14 +132,24 @@ impl CoreBridge {
             // Grandchildren (e.g. MCP servers) can keep the pipes open after the
             // core dies; give the readers a moment to drain, then cut them off.
             for mut t in [reader_task, stderr_task] {
-                if tokio::time::timeout(std::time::Duration::from_millis(500), &mut t).await.is_err() {
+                if tokio::time::timeout(std::time::Duration::from_millis(500), &mut t)
+                    .await
+                    .is_err()
+                {
                     t.abort();
                 }
             }
             sup_pending.close("core process exited");
             let stopped = *bridge.0.stopping.lock().unwrap();
             let (code, reason) = match status {
-                Ok(s) => (s.code(), if stopped { "stopped".to_string() } else { format!("exited: {s}") }),
+                Ok(s) => (
+                    s.code(),
+                    if stopped {
+                        "stopped".to_string()
+                    } else {
+                        format!("exited: {s}")
+                    },
+                ),
                 Err(e) => (None, format!("wait failed: {e}")),
             };
             // Clear state only if a newer core has not replaced this one.
@@ -143,7 +159,10 @@ impl CoreBridge {
                     *g = None;
                 }
             }
-            bridge.0.emitter.emit(EVENT_EXIT, json!({ "code": code, "reason": reason }));
+            bridge
+                .0
+                .emitter
+                .emit(EVENT_EXIT, json!({ "code": code, "reason": reason }));
             let _ = done_tx.send(());
         });
 
@@ -205,7 +224,10 @@ impl CoreBridge {
                 let err = if well_formed {
                     err
                 } else {
-                    let message = err.as_str().map(str::to_string).unwrap_or_else(|| err.to_string());
+                    let message = err
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| err.to_string());
                     json!({ "code": -32603, "message": message })
                 };
                 json!({ "jsonrpc": "2.0", "id": id, "error": err })
@@ -213,7 +235,10 @@ impl CoreBridge {
         };
         let stdin = {
             let g = self.0.running.lock().await;
-            g.as_ref().ok_or_else(|| local_error("core not started"))?.stdin.clone()
+            g.as_ref()
+                .ok_or_else(|| local_error("core not started"))?
+                .stdin
+                .clone()
         };
         let line = serde_json::to_string(&msg).map_err(|e| local_error(e.to_string()))?;
         let mut w = stdin.lock().await;
@@ -278,7 +303,7 @@ fn dispatch_line(line: &str, pending: &Pending, emitter: &dyn CoreEmitter) {
         return;
     }
     let Ok(mut v) = serde_json::from_str::<Value>(line) else {
-        tracing::warn!("core emitted non-JSON line on stdout: {line}");
+        eprintln!("core emitted non-JSON line on stdout: {line}");
         return;
     };
     // A line with both `id` and `method` is a request FROM the core (e.g.
@@ -287,7 +312,10 @@ fn dispatch_line(line: &str, pending: &Pending, emitter: &dyn CoreEmitter) {
         let mut payload = serde_json::Map::new();
         payload.insert("id".into(), v["id"].take());
         payload.insert("method".into(), v["method"].take());
-        payload.insert("params".into(), v.get_mut("params").map(Value::take).unwrap_or(Value::Null));
+        payload.insert(
+            "params".into(),
+            v.get_mut("params").map(Value::take).unwrap_or(Value::Null),
+        );
         emitter.emit(EVENT_REQUEST, Value::Object(payload));
         return;
     }

@@ -163,12 +163,29 @@ enum PluginCmd {
     },
     /// List installed plugins
     List,
+    /// The enabled plugins' slash commands as JSON (for GUI clients)
+    #[command(hide = true)]
+    Commands,
+    /// Expand `/command args` as the chat would and print `{prompt, notice}` as JSON (for GUI
+    /// clients); exit code 1 when the input is not a plugin command
+    #[command(hide = true)]
+    Expand { input: String },
     /// Show one plugin's manifest, status and declared permissions
     Info { name: String },
     /// Enable an installed plugin
     Enable { name: String },
     /// Disable a plugin without removing it
     Disable { name: String },
+    /// Show or set the variables a plugin reads (`plugin env browser PLAYWRIGHT_MCP_BROWSER=msedge`);
+    /// only names its manifest lists, used from the next message on
+    Env {
+        name: String,
+        /// `KEY=VALUE` to set
+        settings: Vec<String>,
+        /// Remove a setting (the plugin then reads the variable from your environment again)
+        #[arg(long)]
+        unset: Vec<String>,
+    },
     /// Delete a plugin's files and state entry
     Remove { name: String },
     /// Search the registry (name, description, keywords)
@@ -232,6 +249,9 @@ enum PricingCmd {
     Status,
     /// Fetch the current model prices (public catalog, no key needed) and save them
     Update,
+    /// Print the price table in use as JSON (`{_meta, models: {id: {in, out, ...}}}`, USD per
+    /// million tokens). Used by the desktop app for its cost estimates.
+    Export,
 }
 
 #[derive(Subcommand)]
@@ -310,7 +330,12 @@ enum Command {
         action: PricingCmd,
     },
     /// List the project context files (AGENTS.md / CLAUDE.md) that would be loaded here
-    Context,
+    Context {
+        /// Print the system prompt a chat started here would send (context files and plugin
+        /// skills; nothing when there is none) instead of the file list. Used by the desktop app.
+        #[arg(long)]
+        prompt: bool,
+    },
     /// Install and manage plugins (skills and slash commands)
     Plugin {
         #[command(subcommand)]
@@ -326,6 +351,27 @@ enum Command {
     /// Hidden: the chat UI against a scripted fake orchestrator core (no model, no network)
     #[command(name = "__demo-orchestrator", hide = true)]
     DemoOrchestrator,
+}
+
+/// Shell commands the agent runs can call this binary as `pipishrimp` (a skill may tell the model
+/// to run `pipishrimp plugin env ...`): the desktop app's copy is not on `PATH`, so its folder is
+/// added at the end. Call before any thread starts.
+fn own_dir_on_path() {
+    let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+    else {
+        return;
+    };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path).collect();
+    if dirs.contains(&dir) {
+        return;
+    }
+    dirs.push(dir);
+    if let Ok(joined) = std::env::join_paths(dirs) {
+        std::env::set_var("PATH", joined);
+    }
 }
 
 fn main() -> ExitCode {
@@ -351,6 +397,7 @@ fn main() -> ExitCode {
     } else {
         std::env::set_var("PIPISHRIMP_QUIET", "1");
     }
+    own_dir_on_path();
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -385,7 +432,8 @@ async fn real_main(cli: Cli) -> i32 {
             report(async {
                 let launcher = default_launcher()?;
                 let registry = pipishrimp_cli::plugin_cmds::load_registry();
-                let extra = pipishrimp_cli::plugin_cmds::tui_command_entries(&registry);
+                let mut extra = pipishrimp_cli::plugin_cmds::tui_command_entries(&registry);
+                extra.extend(pipishrimp_cli::plugin_cmds::tui_installable_entries());
                 tui::run_tui_with_commands(launcher.as_ref(), store, extra).await
             })
             .await
@@ -503,6 +551,19 @@ async fn real_main(cli: Cli) -> i32 {
             PricingCmd::Update => {
                 cmds::pricing_update(&mut std::io::stdout(), &mut std::io::stderr()).await
             }
+            PricingCmd::Export => {
+                match serde_json::to_string(&pipishrimp_engine::pricing::load_pricing_table()) {
+                    Ok(json) => {
+                        use std::io::Write;
+                        let _ = writeln!(std::io::stdout(), "{json}");
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("could not encode the price table: {e}");
+                        1
+                    }
+                }
+            }
         },
         Some(Command::Doctor) => {
             let store = secrets::default_store();
@@ -519,8 +580,9 @@ async fn real_main(cli: Cli) -> i32 {
             )
             .await
         }
-        Some(Command::Context) => cmds::context(
+        Some(Command::Context { prompt }) => cmds::context(
             &pipishrimp_cli::session::ContextLoader::from_process(),
+            prompt,
             &mut std::io::stdout(),
         ),
         Some(Command::Plugin { action }) => plugin(action).await,
@@ -645,6 +707,15 @@ async fn plugin(action: PluginCmd) -> i32 {
             }
         }
         PluginCmd::List => pc::list_cmd(&paths, &mut out, &mut err),
+        PluginCmd::Commands => cmds::plugin_commands(
+            &pipishrimp_cli::session::ContextLoader::from_process(),
+            &mut out,
+        ),
+        PluginCmd::Expand { input } => cmds::plugin_expand(
+            &pipishrimp_cli::session::ContextLoader::from_process(),
+            &input,
+            &mut out,
+        ),
         PluginCmd::Info { name } => {
             // Installed plugins are described from disk; the registry is consulted only for
             // plugins that came from it (or are not installed at all).
@@ -665,6 +736,11 @@ async fn plugin(action: PluginCmd) -> i32 {
         }
         PluginCmd::Enable { name } => pc::enable_cmd(&paths, &name, true, &mut out, &mut err),
         PluginCmd::Disable { name } => pc::enable_cmd(&paths, &name, false, &mut out, &mut err),
+        PluginCmd::Env {
+            name,
+            settings,
+            unset,
+        } => pc::env_cmd(&paths, &name, &settings, &unset, &mut out, &mut err),
         PluginCmd::Remove { name } => pc::remove_cmd(&paths, &name, &mut out, &mut err),
         PluginCmd::Search { term } => {
             pn::search_cmd(&paths, term.as_deref(), &mut out, &mut err).await

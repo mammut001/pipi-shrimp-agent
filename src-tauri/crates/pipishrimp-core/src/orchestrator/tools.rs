@@ -49,6 +49,8 @@ pub fn orchestrator_specs() -> Vec<ToolSpec> {
         input_schema: schema,
         read_only: true,
         risk: RiskLevel::Low,
+        grant_group: None,
+        deferred: None,
     };
     vec![
         mk(
@@ -154,6 +156,10 @@ impl ToolExecutor for OrchestratorToolExecutor {
 
     fn take_notices(&self) -> Vec<String> {
         self.inner.take_notices()
+    }
+
+    fn starting(&self) -> Vec<String> {
+        self.inner.starting()
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> anyhow::Result<ToolOutput> {

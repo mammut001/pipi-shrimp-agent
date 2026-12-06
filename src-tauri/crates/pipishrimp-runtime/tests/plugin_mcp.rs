@@ -56,15 +56,34 @@ fn home_of(paths: &Paths) -> String {
 
 /// Copy the fixture with a different per-call timeout, install it, build the executor.
 fn rig_with(timeout_secs: u64, policy: RestartPolicy, tweak: impl FnOnce(&Path)) -> Rig {
+    rig_from(timeout_secs, policy, false, tweak)
+}
+
+/// [`rig_with`], and with `skill` the package also ships a skill.
+fn rig_from(
+    timeout_secs: u64,
+    policy: RestartPolicy,
+    skill: bool,
+    tweak: impl FnOnce(&Path),
+) -> Rig {
     let t = tempfile::tempdir().unwrap();
     let pkg = t.path().join("echo-mcp");
     fs::create_dir_all(pkg.join("bin")).unwrap();
-    let manifest = fs::read_to_string(fixture().join("plugin.toml"))
+    let mut manifest = fs::read_to_string(fixture().join("plugin.toml"))
         .unwrap()
         .replace(
             "timeout_secs = 5",
             &format!("timeout_secs = {timeout_secs}"),
         );
+    if skill {
+        manifest.push_str("\n[[skills]]\npath = \"skills/echo-help\"\n");
+        fs::create_dir_all(pkg.join("skills/echo-help")).unwrap();
+        fs::write(
+            pkg.join("skills/echo-help/SKILL.md"),
+            "---\nname: echo-help\ndescription: How to use the echo tools\n---\nCall echo.\n",
+        )
+        .unwrap();
+    }
     fs::write(pkg.join("plugin.toml"), manifest).unwrap();
     fs::copy(fixture().join("bin/server.py"), pkg.join("bin/server.py")).unwrap();
     let paths = Paths {
@@ -311,13 +330,118 @@ async fn calls_work_env_is_scrubbed_and_cwd_is_the_session_dir() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn oversized_result_is_capped() {
+async fn plugin_env_settings_replace_the_parent_value_from_the_next_listing() {
+    use pipishrimp_plugins::install::set_env;
     let rig = rig();
     list(&rig.exec).await;
+    let read = || async {
+        run(
+            &rig,
+            "read_env",
+            serde_json::json!({"name": "ECHO_PASSTHROUGH"}),
+        )
+        .await
+        .content
+    };
+    assert!(read().await.contains("pass-value"));
+    // Only names the manifest's permissions.env lists can be set.
+    let refused = set_env(
+        &rig.paths,
+        "echo-mcp",
+        &[("PIPI_TOKEN".into(), "x".into())],
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        refused.to_string().contains("ECHO_PASSTHROUGH"),
+        "{refused}"
+    );
+    set_env(
+        &rig.paths,
+        "echo-mcp",
+        &[("ECHO_PASSTHROUGH".into(), "user value".into())],
+        &[],
+    )
+    .unwrap();
+    list(&rig.exec).await; // the next turn's listing restarts the server with it
+    assert!(read().await.contains("user value"));
+    set_env(&rig.paths, "echo-mcp", &[], &["ECHO_PASSTHROUGH".into()]).unwrap();
+    list(&rig.exec).await;
+    assert!(read().await.contains("pass-value"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plugin_with_skills_offers_its_tools_once_a_skill_is_loaded() {
+    // Without skills the tools are always offered.
+    let plain = rig();
+    let specs = list(&plain.exec).await;
+    assert_eq!(spec(&specs, "echo-mcp__tools__echo").deferred, None);
+    // With a skill they wait for it (the core turns the key on when load_skill names the plugin).
+    let r = rig_from(5, RestartPolicy::default(), true, |_| {});
+    let specs = list(&r.exec).await;
+    for s in specs.iter().filter(|s| s.name.starts_with("echo-mcp__")) {
+        assert_eq!(s.deferred.as_deref(), Some("echo-mcp"), "{}", s.name);
+    }
+    // Built-ins are not deferred.
+    assert_eq!(spec(&specs, "echo").deferred, None);
+    // A hidden tool still runs when called by name.
+    let o = run(&r, "echo", serde_json::json!({"text": "hi"})).await;
+    assert!(!o.is_error, "{}", o.content);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_result_is_capped_and_kept_to_read_on() {
+    let rig = rig();
+    let specs = list(&rig.exec).await;
+    let read = spec(&specs, "read_cut_output");
+    assert!(read.read_only && read.risk == pipishrimp_protocol::RiskLevel::Low);
+    assert_eq!(read.grant_group, None);
+    // The server's tools are granted together by "allow for this session".
+    assert_eq!(
+        spec(&specs, "echo-mcp__tools__big").grant_group.as_deref(),
+        Some("echo-mcp__tools__*")
+    );
     let r = run(&rig, "big", serde_json::json!({"bytes": 300_000})).await;
     assert!(!r.is_error);
     assert!(r.content.len() < 70 * 1024, "{}", r.content.len());
-    assert!(r.content.contains("output truncated"));
+    let note = r.content.rsplit_once("</plugin-tool-output>").unwrap().1;
+    assert!(
+        note.contains("cut at 65536 of 300000 bytes")
+            && note.contains(r#"read_cut_output {"id": "cut-1", "offset": 65536}"#),
+        "{note}"
+    );
+    let more = |args: serde_json::Value| {
+        let exec = rig.exec.clone();
+        let ctx = ctx(&rig);
+        async move {
+            exec.execute(&tc("read_cut_output", args), &ctx)
+                .await
+                .unwrap()
+        }
+    };
+    let next = more(serde_json::json!({"id": "cut-1", "offset": 65536})).await;
+    assert!(!next.is_error);
+    assert!(
+        next.content.contains("Bytes 65536 to 131072 of 300000"),
+        "{}",
+        &next.content[..300]
+    );
+    assert!(next.content.contains(r#""offset": 131072"#));
+    let last = more(serde_json::json!({"id": "cut-1", "offset": 262144})).await;
+    assert!(last.content.ends_with("[End of the reply.]"));
+    // Another session cannot read it.
+    let other = rig
+        .exec
+        .execute(
+            &tc("read_cut_output", serde_json::json!({"id": "cut-1"})),
+            &ToolContext {
+                session_id: "other".into(),
+                ..ctx(&rig)
+            },
+        )
+        .await
+        .unwrap();
+    assert!(other.is_error);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -459,6 +583,65 @@ async fn tamper_disabled_and_no_plugins_contribute_nothing() {
         .iter()
         .any(|t| t.name.starts_with("echo-mcp__")));
     assert!(e.take_notices().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugins_changed_while_running_apply_at_the_next_listing() {
+    // The desktop app keeps one core running while the user installs or disables plugins in a
+    // terminal: the next turn must see the change without a restart.
+    let rig = rig();
+    set_enabled(&rig.paths, "echo-mcp", false).unwrap();
+    let e = build(
+        &rig.paths,
+        &rig.work,
+        RestartPolicy::default(),
+        false,
+        inner_tools(),
+    );
+    let has_plugin = |t: &[ToolSpec]| t.iter().any(|t| t.name.starts_with("echo-mcp__"));
+    assert!(!has_plugin(&list(&e).await));
+
+    set_enabled(&rig.paths, "echo-mcp", true).unwrap();
+    assert!(has_plugin(&list(&e).await));
+    let call = |e: &Arc<PluginMcpToolExecutor>| {
+        let e = e.clone();
+        let c = ctx(&rig);
+        async move {
+            e.execute(
+                &tc("echo-mcp__tools__echo", serde_json::json!({"text": "hi"})),
+                &c,
+            )
+            .await
+        }
+    };
+    let r = call(&e).await.unwrap();
+    assert!(!r.is_error && r.content.contains("hi"), "{}", r.content);
+
+    // Unchanged files keep the running server (one start in the log).
+    assert!(has_plugin(&list(&e).await));
+    assert!(!call(&e).await.unwrap().is_error);
+    assert_eq!(starts_in_log(&rig), 1);
+
+    // Disabled again: the tools go away (the call reaches the inner executor, which does not
+    // know it) and the server is stopped, children included.
+    let pid: i32 = e
+        .execute(
+            &tc("echo-mcp__tools__spawn", serde_json::json!({})),
+            &ctx(&rig),
+        )
+        .await
+        .unwrap()
+        .content
+        .lines()
+        .find_map(|l| l.trim().parse().ok())
+        .expect("child pid in the output");
+    set_enabled(&rig.paths, "echo-mcp", false).unwrap();
+    assert!(!has_plugin(&list(&e).await));
+    assert!(call(&e).await.is_err());
+    assert!(
+        wait_dead(pid).await,
+        "the removed plugin's server kept running"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -729,6 +912,7 @@ async fn a_failed_server_gives_one_status_update_and_model_readable_errors() {
         .collect();
     assert_eq!(notices.len(), 1, "{:?}", first.status);
     assert!(notices[0].contains("failed") && notices[0].contains("echo-mcp/tools"));
+
     // a later call is a clear error, and no second notice
     let second = turn_calling(
         &rig,
@@ -745,6 +929,48 @@ async fn a_failed_server_gives_one_status_update_and_model_readable_errors() {
     );
     assert!(
         !second.status.iter().any(|m| m.starts_with(NOTICE_PREFIX)),
+        "{:?}",
+        second.status
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_start_of_a_server_is_announced() {
+    // A first start can take a minute (`npx` downloads the package): the turn says so before it
+    // waits, and only then.
+    let rig = rig();
+    assert_eq!(rig.exec.starting(), vec!["echo-mcp/tools".to_string()]);
+    let first = turn_calling(
+        &rig,
+        "echo-mcp__tools__echo",
+        r#"{"text":"x"}"#,
+        PermissionDecision::AllowOnce,
+    )
+    .await;
+    assert!(
+        first
+            .status
+            .iter()
+            .any(|m| m.starts_with("starting echo-mcp/tools (the first start downloads it")),
+        "{:?}",
+        first.status
+    );
+    // ...and replaces that status once the server listed its tools.
+    let started = first
+        .status
+        .iter()
+        .position(|m| m == "started echo-mcp/tools");
+    assert!(started.is_some(), "{:?}", first.status);
+    assert!(rig.exec.starting().is_empty());
+    let second = turn_calling(
+        &rig,
+        "echo-mcp__tools__echo",
+        r#"{"text":"y"}"#,
+        PermissionDecision::AllowOnce,
+    )
+    .await;
+    assert!(
+        !second.status.iter().any(|m| m.starts_with("starting ")),
         "{:?}",
         second.status
     );

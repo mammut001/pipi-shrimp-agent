@@ -89,6 +89,16 @@ Orchestrator worker sessions (see section 8) are not listed here; use `agent.lis
 {"id":4,"result":{"sessions":[{"sessionId":"s1","title":"demo","createdAt":1,"updatedAt":2,"projectFolder":"/work/app","model":null}]}}
 ```
 
+### session.messages
+Params `{sessionId}`. The session's stored conversation, oldest first, for clients that show the
+whole transcript (the desktop app). Compaction markers and system messages are left out; `role` is
+`user`, `assistant` or `tool`; `toolCalls` only on assistant messages, `toolCallId` / `isError` /
+`images` only on tool results. Unknown session is `-32602`; a plugin connection may read only its own sessions.
+```json
+{"id":4,"method":"session.messages","params":{"sessionId":"s1"}}
+{"id":4,"result":{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"","toolCalls":[{"id":"c1","name":"echo","arguments":"{}"}]},{"role":"tool","content":"ok","toolCallId":"c1"},{"role":"assistant","content":"hello"}]}}
+```
+
 ### turn.send
 Params `{sessionId, text, model?, executionMode?, permissionMode?, acceptCommands?: string[], maxRepairTurns?}`
 plus the optional per-turn overrides below.
@@ -166,8 +176,11 @@ good. Result `{"deleted":true}`; `-32001` while a turn of the session or one of 
 {"id":7,"method":"permission.respond","params":{"requestId":"p1","decision":"allow_session"}}
 {"id":7,"result":{}}
 ```
-`decision`: `allow_once` | `allow_session` (grants the tool for the rest of the
-session) | `deny`. Unknown `requestId` is `-32602`.
+`decision`: `allow_once` | `allow_session` (grants the request's `suggestedScope` for the
+rest of the session) | `deny`. Unknown `requestId` is `-32602`. The scope is the tool's name, or for a
+low- or medium-risk tool of a plugin MCP server the pattern `<plugin>__<server>__*`: then every tool of
+that server up to medium risk is granted (a browser task asks once, not once per kind of action); its
+high-risk tools are still asked one by one. Destructive calls carry no scope and are asked every time.
 
 ### config.get / config.set
 Backed by the core's `ConfigStore`. Secrets are never returned: `provider.apiKey`
@@ -239,7 +252,7 @@ terminal event: `turn_complete` or `error`.
 | `text_delta` | `content` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"text_delta","content":"hi"}` |
 | `reasoning_delta` | `content` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"reasoning_delta","content":"hm"}` |
 | `tool_call` | `tool{id,name,arguments}` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"tool_call","tool":{"id":"c1","name":"bash","arguments":"{\"cmd\":\"ls\"}"}}` |
-| `tool_result` | `id`, `content`, `isError` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"tool_result","id":"c1","content":"ok","isError":true}` |
+| `tool_result` | `id`, `content`, `isError`, `images?[{mimeType,data}]` (base64 screenshots; omitted when none) | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"tool_result","id":"c1","content":"ok","isError":true}` |
 | `tools_cancelled` | `tools[{id,name}]`, `reason` (`user_cancel`/`ownership_lost`/`aborted`) | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"tools_cancelled","tools":[{"id":"c1","name":"bash"}],"reason":"user_cancel"}` |
 | `status_update` | `message` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"status_update","message":"working"}` |
 | `permission_request` | `requestId`, `tool`, `risk` (`low`/`medium`/`high`), `suggestedScope?` | `{"sessionId":"s1","turnId":"t1","seq":3,"type":"permission_request","requestId":"p1","tool":{"id":"c1","name":"bash","arguments":"{\"cmd\":\"ls\"}"},"risk":"high","suggestedScope":"bash"}` |
@@ -601,6 +614,7 @@ tool names).
 | `initialize` | once; declares identity and provided tools |
 | `session.create` | needs `may_create_sessions`; capped by `max_sessions` (`LIMIT_EXCEEDED`); the session is tagged `createdBy` |
 | `session.resume` | own sessions; also re-adopts a *detached* session of the same plugin name |
+| `session.messages` | own sessions only |
 | `session.list` | only own sessions (root sessions, not workers) |
 | `turn.send` | own sessions; see "Turn restrictions" |
 | `turn.cancel`, `session.compact`, `events.replay`, `agent.list` | own sessions only |

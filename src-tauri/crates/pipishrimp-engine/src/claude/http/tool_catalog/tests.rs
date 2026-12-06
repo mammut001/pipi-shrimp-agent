@@ -1,26 +1,29 @@
 use super::*;
 
 #[test]
-fn merges_system_prompt_and_browser_guide() {
-    let merged = merge_system_prompt(Some("User prompt"), true);
+fn merges_system_prompt() {
+    let merged = merge_system_prompt(Some("User prompt"));
     assert!(merged.contains("User prompt"));
-    assert!(merged.contains("Browser Tools"));
+    // Browsers are plugins now (Playwright MCP, Chrome DevTools MCP), not built-in tools.
+    assert!(!merged.contains("Browser Tools"));
 }
 
 #[test]
-fn exposes_browser_tools_only_when_enabled() {
+fn exposes_the_built_in_tools() {
     // The tool catalog no longer advertises `save_plan_doc` to the
     // model: plan-document persistence is an app-side post-turn
     // action (see `PLAN_MODE_SYSTEM_PROMPT` in
     // `src/services/planMode.ts`) so the model never calls a tool
     // the Rust registry does not implement.
-    assert_eq!(get_tools(false).len(), 21);
-    assert_eq!(get_tools(true).len(), 31);
+    assert_eq!(get_tools().len(), 21);
+    assert!(!get_tools()
+        .iter()
+        .any(|t| t["name"].as_str().unwrap_or("").starts_with("browser_")));
 }
 
 #[test]
 fn exposes_test_barrier_tool_in_model_catalog() {
-    let tools = get_tools(false);
+    let tools = get_tools();
     let barrier = tools
         .iter()
         .find(|t| t.get("name").and_then(|v| v.as_str()) == Some("test_barrier_tool"))
@@ -52,7 +55,7 @@ fn exposes_test_barrier_tool_in_model_catalog() {
 #[test]
 fn filters_tools_by_allowed_names() {
     let filtered = filter_tools_by_allowed_names(
-        &get_tools(false),
+        &get_tools(),
         Some(&["execute_command".to_string(), "read_file".to_string()]),
     );
 
@@ -64,7 +67,7 @@ fn filters_tools_by_allowed_names() {
 #[test]
 fn applies_allowed_tool_filter_to_openai_body() {
     let mut body = serde_json::json!({
-        "tools": convert_tools_to_openai_format(&get_tools(false), true),
+        "tools": convert_tools_to_openai_format(&get_tools(), true),
     });
 
     apply_allowed_tools_to_body(
@@ -80,7 +83,7 @@ fn applies_allowed_tool_filter_to_openai_body() {
 
 #[test]
 fn converts_tools_to_openai_function_shape() {
-    let converted = convert_tools_to_openai_format(&get_tools(false), true);
+    let converted = convert_tools_to_openai_format(&get_tools(), true);
     assert_eq!(converted[0]["type"], "function");
     assert!(converted[0]["function"]["parameters"].is_object());
 }
@@ -90,24 +93,19 @@ fn converts_tools_to_openai_function_shape() {
 // in `chatActions.sendMessage` (see `PLAN_MODE_SYSTEM_PROMPT` and
 // `shouldSavePlanDoc` in `src/services/planMode.ts`), and the Rust
 // tool registry has no `save_plan_doc` handler. The catalog must
-// never advertise the tool in any configuration — neither with
-// nor without browser tools enabled.
+// never advertise the tool.
 #[test]
 fn model_facing_catalog_does_not_expose_save_plan_doc() {
-    for allow_browser in [false, true] {
-        let tools = get_tools(allow_browser);
-        for tool in &tools {
-            let name = tool
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            assert_ne!(
-                name, "save_plan_doc",
-                "save_plan_doc must not be advertised in the model-facing tool catalog \
-                     (allow_browser_tools = {allow_browser}); plan-doc persistence is an \
-                     app-side post-turn action, not a model-callable tool."
-            );
-        }
+    for tool in &get_tools() {
+        let name = tool
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        assert_ne!(
+            name, "save_plan_doc",
+            "save_plan_doc must not be advertised in the model-facing tool catalog; plan-doc \
+             persistence is an app-side post-turn action, not a model-callable tool."
+        );
     }
 }
 
@@ -117,7 +115,7 @@ fn model_facing_catalog_does_not_expose_save_plan_doc() {
 #[test]
 fn filter_by_save_plan_doc_yields_empty_catalog() {
     let filtered =
-        filter_tools_by_allowed_names(&get_tools(false), Some(&["save_plan_doc".to_string()]));
+        filter_tools_by_allowed_names(&get_tools(), Some(&["save_plan_doc".to_string()]));
     assert!(
         filtered.is_empty(),
         "Filtering by the unknown save_plan_doc name must produce an empty tool list; \
@@ -127,7 +125,7 @@ fn filter_by_save_plan_doc_yields_empty_catalog() {
 
 #[test]
 fn strict_openai_tool_schemas_avoid_one_of() {
-    let tools = get_tools(false);
+    let tools = get_tools();
     for tool in &tools {
         let schema = tool
             .get("input_schema")

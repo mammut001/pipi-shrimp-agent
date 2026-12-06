@@ -16,10 +16,11 @@ use pipishrimp_engine::claude::http::executor::{
     build_streaming_http_client, send_streaming_request,
 };
 use pipishrimp_engine::claude::http::EXTRA_TOOLS;
-use pipishrimp_engine::claude::message::{Message, ToolCall as EngineToolCall};
+use pipishrimp_engine::claude::message::{ImageAttachment, Message, ToolCall as EngineToolCall};
 use pipishrimp_engine::events::EventSink;
 use pipishrimp_protocol::{TokenUsage, ToolCall};
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 type Item = Result<LlmChunk>;
@@ -113,12 +114,59 @@ fn convert_messages(request: &ChatRequest) -> (Vec<Message>, Option<String>) {
                 };
                 let mut msg = plain("user", format!("__TOOL_RESULT__:{id}:{body}"));
                 msg.tool_call_id = Some(id);
+                if !m.images.is_empty() {
+                    msg.attachments = Some(m.images.iter().map(attachment).collect());
+                }
                 out.push(msg);
             }
         }
     }
     let system = (!system.is_empty()).then(|| system.join("\n\n"));
     (out, system)
+}
+
+/// A tool's image in the engine's attachment shape (the engine leaves it out for models
+/// that cannot read images).
+fn attachment(img: &pipishrimp_core::ToolImage) -> ImageAttachment {
+    ImageAttachment {
+        id: String::new(),
+        source: "tool".into(),
+        mime: img.mime_type.clone(),
+        bytes: img.data.len() * 3 / 4,
+        width: None,
+        height: None,
+        encoding: "base64".into(),
+        data: img.data.clone(),
+        origPath: None,
+        caption: None,
+        createdAt: 0,
+    }
+}
+
+/// `base_url|model` pairs whose endpoint rejected a request with images.
+fn refuses_images() -> &'static Mutex<HashSet<String>> {
+    static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(Default::default)
+}
+
+/// Replace every image with a note; false when there was none.
+fn drop_images(messages: &mut [Message]) -> bool {
+    let mut dropped = false;
+    for m in messages.iter_mut() {
+        if m.attachments.take().is_some_and(|a| !a.is_empty()) {
+            m.content
+                .push_str("\n[image not shown: this model does not accept images]");
+            dropped = true;
+        }
+    }
+    dropped
+}
+
+fn mentions_images(error: &str) -> bool {
+    let e = error.to_lowercase();
+    ["image", "vision", "multimodal"]
+        .iter()
+        .any(|k| e.contains(k))
 }
 
 /// Known provider ids the engine can use as a hint; others are inferred.
@@ -186,7 +234,12 @@ impl LlmClient for EngineLlmClient {
             .clone()
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| cfg.model.clone());
-        let (messages, system) = convert_messages(&request);
+        let (mut messages, system) = convert_messages(&request);
+        // An endpoint that refused images once gets none for the rest of the process.
+        let image_key = format!("{}|{model}", cfg.base_url);
+        if refuses_images().lock().unwrap().contains(&image_key) {
+            drop_images(&mut messages);
+        }
         let allowed: Vec<String> = request.tools.iter().map(|t| t.name.clone()).collect();
         let no_tools = allowed.is_empty();
         // The engine only knows its built-in tool catalog and filters it by name. Tools the core
@@ -214,6 +267,7 @@ impl LlmClient for EngineLlmClient {
 
         let handle = tokio::spawn(EXTRA_TOOLS.scope(extra_tools, async move {
             let mut malformed_retries = 0;
+            let mut messages = messages;
             let res = loop {
                 let attempt = send_streaming_request(
                     &http,
@@ -224,7 +278,6 @@ impl LlmClient for EngineLlmClient {
                     system.as_deref(),
                     no_tools,
                     sink.clone(),
-                    false,
                     &request_id,
                     provider_hint(&cfg.id),
                     Some(cfg.style.as_str()),
@@ -242,6 +295,10 @@ impl LlmClient for EngineLlmClient {
                             && e.to_string().contains("malformed_tool_call") =>
                     {
                         malformed_retries += 1;
+                    }
+                    // A model we guessed reads images may not: retry once without them.
+                    Err(e) if mentions_images(&e.to_string()) && drop_images(&mut messages) => {
+                        refuses_images().lock().unwrap().insert(image_key.clone());
                     }
                     _ => break attempt,
                 }
@@ -677,6 +734,151 @@ mod tests {
             ..over
         };
         assert!(resolve_provider(None, Some(&bad)).is_err());
+    }
+
+    /// A screenshot from a tool, then the request as each provider style sends it.
+    async fn sent_with_screenshot(style: ProviderStyle, id: &str) -> serde_json::Value {
+        let server = MockServer::start().await;
+        let done_openai = sse(&[
+            r#"data: {"id":"1","model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+            "data: [DONE]",
+        ]);
+        let done_anthropic = sse(&[
+            r#"data: {"type":"message_start","message":{"id":"m","model":"test-model","usage":{"input_tokens":1,"output_tokens":0}}}"#,
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}"#,
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
+            r#"data: {"type":"message_stop"}"#,
+        ]);
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(done_openai)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(done_anthropic)
+            .mount(&server)
+            .await;
+        let c = client(style, id, format!("{}/v1", server.uri()));
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "browser_take_screenshot".into(),
+            arguments: "{}".into(),
+        };
+        let mut r = req();
+        r.messages = vec![
+            ChatMessage::user("what is on the page?"),
+            ChatMessage::assistant("", vec![call]),
+            ChatMessage {
+                images: vec![pipishrimp_core::ToolImage {
+                    mime_type: "image/png".into(),
+                    data: "iVBORw0KGgo=".into(),
+                }],
+                ..ChatMessage::tool_result("c1", "[image attached: image/png, 0 KB]", false)
+            },
+        ];
+        let mut s = c.stream_chat(r).await.unwrap();
+        while s.next().await.is_some() {}
+        let reqs = server.received_requests().await.unwrap();
+        serde_json::from_slice(&reqs[0].body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn tool_screenshots_reach_vision_models() {
+        let body = sent_with_screenshot(ProviderStyle::Anthropic, "anthropic").await;
+        let result = &body["messages"][2]["content"][0];
+        assert_eq!(result["type"], "tool_result");
+        assert_eq!(result["content"][1]["source"]["media_type"], "image/png");
+        assert_eq!(result["content"][1]["source"]["data"], "iVBORw0KGgo=");
+
+        let body = sent_with_screenshot(ProviderStyle::OpenAi, "openai").await;
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs[3]["role"], "tool");
+        assert_eq!(msgs[4]["role"], "user");
+        assert_eq!(
+            msgs[4]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+
+        // DeepSeek reads no images: the request stays valid and says so.
+        let body = sent_with_screenshot(ProviderStyle::OpenAi, "deepseek").await;
+        assert!(!body.to_string().contains("iVBORw0KGgo="));
+        assert!(body["messages"][3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("image not shown"));
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_that_refuses_images_is_retried_and_remembered_without_them() {
+        use wiremock::matchers::body_string_contains;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains("image_url"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(
+                r#"{"error":{"message":"Invalid content type. image_url is only supported by certain models."}}"#,
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(&[
+                r#"data: {"id":"1","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+                "data: [DONE]",
+            ]))
+            .mount(&server)
+            .await;
+        // A custom endpoint serving a model we guess reads images.
+        let p = new_shared();
+        *p.write().unwrap() = Some(ProviderConfig {
+            id: "custom".into(),
+            style: ProviderStyle::OpenAi,
+            base_url: format!("{}/v1", server.uri()),
+            model: "some/claude-lookalike".into(),
+            api_key: "k".into(),
+        });
+        let c = EngineLlmClient::new(p);
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "shot".into(),
+            arguments: "{}".into(),
+        };
+        let mut r = req();
+        r.messages = vec![
+            ChatMessage::user("look"),
+            ChatMessage::assistant("", vec![call]),
+            ChatMessage {
+                images: vec![pipishrimp_core::ToolImage {
+                    mime_type: "image/png".into(),
+                    data: "iVBORw0KGgo=".into(),
+                }],
+                ..ChatMessage::tool_result("c1", "[image attached]", false)
+            },
+        ];
+        for _ in 0..2 {
+            let mut s = c.stream_chat(r.clone()).await.unwrap();
+            let mut text = String::new();
+            while let Some(item) = s.next().await {
+                if let LlmChunk::Text(t) = item.expect("the refusal must not surface") {
+                    text.push_str(&t);
+                }
+            }
+            assert_eq!(text, "ok");
+        }
+        let bodies: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect();
+        // Refused once, retried without the image; the second turn skips the image up front.
+        assert_eq!(bodies.len(), 3);
+        assert!(bodies[0].contains("image_url"));
+        assert!(!bodies[1].contains("image_url") && bodies[1].contains("image not shown"));
+        assert!(!bodies[2].contains("image_url"));
     }
 
     #[test]

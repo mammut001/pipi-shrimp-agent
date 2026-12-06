@@ -408,7 +408,7 @@ impl ResolvedProviderConfig {
                     supports_json_mode: false,
                     accepts_response_format: false,
                     accepts_reasoning_param: false,
-                    supports_vision: false,
+                    supports_vision: custom_model_reads_images(&model_lower),
                     uses_responses_api: false,
                     requires_tool_ordering: false,
                     thinking_budget: None,
@@ -470,6 +470,17 @@ pub fn anthropic_thinking(model: &str) -> Option<AnthropicThinking> {
         (4, _) => Some(AnthropicThinking::Budget),
         _ => None,
     }
+}
+
+/// Model families behind custom OpenAI-compatible endpoints (OpenRouter, proxies, local
+/// servers) that read images. Conservative: a model missing here only loses screenshots, and
+/// a wrong guess is caught by the caller's retry without images.
+pub fn custom_model_reads_images(model_lower: &str) -> bool {
+    const FAMILIES: &[&str] = &[
+        "claude", "gpt-4o", "gpt-4.1", "gpt-5", "gemini", "pixtral", "vision", "-vl", "vl-", "4v",
+        "4.5v",
+    ];
+    FAMILIES.iter().any(|f| model_lower.contains(f))
 }
 
 /// Check if a model supports extended thinking
@@ -678,6 +689,33 @@ mod tests {
         assert_eq!(config.provider_id, ProviderId::Anthropic);
         assert_eq!(config.api_format, ApiFormat::Anthropic);
         assert!(!config.capabilities.supports_thinking);
+    }
+
+    #[test]
+    fn custom_endpoints_get_images_only_for_known_vision_families() {
+        let vision = |model: &str| {
+            ResolvedProviderConfig::resolve(model, "k", Some("https://openrouter.ai/api/v1"), None)
+                .capabilities
+                .supports_vision
+        };
+        for m in [
+            "anthropic/claude-sonnet-4.5",
+            "openai/gpt-4.1",
+            "google/gemini-2.5-pro",
+            "qwen/qwen2.5-vl-72b-instruct",
+            "glm-4.5v",
+        ] {
+            assert!(vision(m), "{m}");
+        }
+        for m in [
+            "deepseek/deepseek-chat",
+            "kimi-k2-0905-preview",
+            "glm-4.6",
+            "openai/gpt-oss-120b",
+            "llama-3.3-70b-versatile",
+        ] {
+            assert!(!vision(m), "{m}");
+        }
     }
 
     #[test]

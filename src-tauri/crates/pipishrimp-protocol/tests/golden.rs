@@ -66,9 +66,24 @@ fn event_tool_result() {
             id: "c1".into(),
             content: "ok".into(),
             is_error: true,
+            images: vec![],
         }),
         json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"tool_result",
                "id":"c1","content":"ok","isError":true}),
+    );
+    pin(
+        env(Event::ToolResult {
+            id: "c1".into(),
+            content: "[image attached]".into(),
+            is_error: false,
+            images: vec![ToolImage {
+                mime_type: "image/png".into(),
+                data: "iVBORw0KGgo=".into(),
+            }],
+        }),
+        json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"tool_result",
+               "id":"c1","content":"[image attached]","isError":false,
+               "images":[{"mimeType":"image/png","data":"iVBORw0KGgo="}]}),
     );
 }
 
@@ -173,6 +188,7 @@ fn no_snake_case_field_leaks_in_any_event() {
             id: "i".into(),
             content: "c".into(),
             is_error: false,
+            images: vec![],
         },
         Event::PermissionRequest {
             request_id: "p".into(),

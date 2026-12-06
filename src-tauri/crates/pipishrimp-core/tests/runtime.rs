@@ -1,7 +1,7 @@
 mod common;
 
 use common::*;
-use pipishrimp_core::mock::{call, MockStep, MockTools};
+use pipishrimp_core::mock::{call, MockLlm, MockStep, MockTools};
 use pipishrimp_core::*;
 use pipishrimp_protocol::{
     CancelReason, CompletionState, Event, PermissionDecision, PermissionMode, RiskLevel, TokenUsage,
@@ -43,6 +43,7 @@ async fn tool_loop_runs_until_no_tool_calls() {
             id,
             content,
             is_error,
+            ..
         } => {
             assert_eq!(id, "c1");
             assert_eq!(content, "echoed {\"x\":1}");
@@ -66,6 +67,45 @@ async fn tool_loop_runs_until_no_tool_calls() {
         vec![Role::User, Role::Assistant, Role::Tool, Role::Assistant]
     );
     assert_eq!(stored[3].content, "all done");
+}
+
+#[tokio::test]
+async fn a_tool_screenshot_reaches_the_client_the_store_and_the_next_request() {
+    let shot = ToolImage {
+        mime_type: "image/png".into(),
+        data: "iVBORw0KGgo=".into(),
+    };
+    let image = shot.clone();
+    let tools = MockTools::new().tool("screenshot", true, RiskLevel::Low, move |_| ToolOutput {
+        images: vec![image.clone()],
+        ..ToolOutput::ok("[image attached]")
+    });
+    let r = rig(
+        vec![
+            MockStep::tool("c1", "screenshot", "{}"),
+            MockStep::text("I can see it"),
+        ],
+        tools,
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "look", TurnOptions::default())
+        .await
+        .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    match &ev[1].event {
+        Event::ToolResult { images, .. } => assert_eq!(images, &vec![shot.clone()]),
+        e => panic!("{e:?}"),
+    }
+    let reqs = r.llm.requests();
+    let result = reqs[1]
+        .messages
+        .iter()
+        .find(|m| m.role == Role::Tool)
+        .unwrap();
+    assert_eq!(result.images, vec![shot.clone()]);
+    let stored = r.rt.history(&r.session).await.unwrap();
+    assert_eq!(stored[2].images, vec![shot]);
 }
 
 #[tokio::test]
@@ -341,6 +381,170 @@ async fn interactive_permission_allow_once_session_and_deny() {
     let ev = collect_turn(&mut rx, &r.session).await;
     assert!(!kinds(&ev).contains(&"permission_request"));
     assert_eq!(r.tools.executed().len(), 3);
+}
+
+#[tokio::test]
+async fn allow_session_on_a_grouped_tool_covers_its_group_up_to_medium_risk() {
+    let ok = |_: &pipishrimp_protocol::ToolCall| ToolOutput::ok("done");
+    let tools = MockTools::new()
+        .tool("web__pw__click", false, RiskLevel::Medium, ok)
+        .in_group("web__pw__*")
+        .tool("web__pw__type", false, RiskLevel::Medium, ok)
+        .in_group("web__pw__*")
+        .tool("web__pw__run_code", false, RiskLevel::High, ok)
+        .in_group("web__pw__*")
+        .tool("other__pw__click", false, RiskLevel::Medium, ok)
+        .in_group("other__pw__*");
+    let steps = vec![
+        MockStep::tool("c1", "web__pw__click", "{}"),
+        MockStep::tool("c2", "web__pw__type", "{}"),
+        MockStep::tool("c3", "web__pw__run_code", "{}"),
+        MockStep::tool("c4", "other__pw__click", "{}"),
+        MockStep::text("done"),
+    ];
+    let r = rig_with(
+        steps,
+        tools,
+        Arc::new(InteractiveGate::new()),
+        RuntimeConfig {
+            default_permission_mode: PermissionMode::Ask,
+            ..RuntimeConfig::default()
+        },
+        None,
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "go", TurnOptions::default())
+        .await
+        .unwrap();
+    // Each prompt: (tool, suggested scope); answered with "allow for this session".
+    let mut asked = Vec::new();
+    loop {
+        let seen = wait_for(&mut rx, &r.session, |e| {
+            matches!(
+                e,
+                Event::PermissionRequest { .. } | Event::TurnComplete { .. }
+            )
+        })
+        .await;
+        match &seen.last().unwrap().event {
+            Event::PermissionRequest {
+                request_id,
+                tool,
+                suggested_scope,
+                ..
+            } => {
+                asked.push((
+                    tool.name.clone(),
+                    suggested_scope.clone().unwrap_or_default(),
+                ));
+                assert!(r
+                    .rt
+                    .respond_permission(request_id, PermissionDecision::AllowSession));
+            }
+            _ => break,
+        }
+    }
+    assert_eq!(
+        asked,
+        [
+            ("web__pw__click".to_string(), "web__pw__*".to_string()),
+            // type: covered by the group grant; run_code: high risk, asked alone
+            (
+                "web__pw__run_code".to_string(),
+                "web__pw__run_code".to_string()
+            ),
+            // another server's group is not covered
+            ("other__pw__click".to_string(), "other__pw__*".to_string()),
+        ]
+    );
+    assert_eq!(r.tools.executed().len(), 4);
+}
+
+fn offered(req: &ChatRequest) -> Vec<String> {
+    req.tools.iter().map(|t| t.name.clone()).collect()
+}
+
+#[tokio::test]
+async fn a_deferred_tool_is_offered_once_its_key_is_on() {
+    let tools = || {
+        MockTools::new()
+            .tool("echo", true, RiskLevel::Low, |_| ToolOutput::ok("e"))
+            .tool("load", true, RiskLevel::Low, |_| ToolOutput {
+                activates: vec!["web".into()],
+                ..ToolOutput::ok("skill text")
+            })
+            .tool("web__click", true, RiskLevel::Low, |_| ToolOutput::ok("ok"))
+            .deferred("web")
+            .tool("other__go", true, RiskLevel::Low, |_| ToolOutput::ok("ok"))
+            .deferred("other")
+    };
+    let r = rig(
+        vec![
+            MockStep::tool("c1", "load", "{}"),
+            MockStep::tool("c2", "web__click", "{}"),
+            MockStep::text("done"),
+        ],
+        tools(),
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "go", TurnOptions::default())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    let reqs = r.llm.requests();
+    assert_eq!(offered(&reqs[0]), ["echo", "load"]);
+    // On from the next request of the same turn.
+    assert_eq!(offered(&reqs[1]), ["echo", "load", "web__click"]);
+    // A hidden tool called by its name runs (with its own risk) and turns its key on.
+    wait_idle(&r.rt, &r.session).await;
+    r.llm.push(MockStep::tool("c3", "other__go", "{}"));
+    r.llm.push(MockStep::text("went"));
+    r.rt.send_turn(&r.session, "again", TurnOptions::default())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    let reqs = r.llm.requests();
+    assert_eq!(offered(&reqs[3]), ["echo", "load", "web__click"]);
+    assert_eq!(
+        offered(&reqs[4]),
+        ["echo", "load", "web__click", "other__go"]
+    );
+    assert_eq!(r.tools.executed().len(), 3);
+
+    // After a restart the history turns both keys on from the first request.
+    let llm = Arc::new(MockLlm::new(vec![MockStep::text("hi")]));
+    let rt = SessionRuntime::new(
+        RuntimeDeps {
+            llm: llm.clone(),
+            tools: Arc::new(tools()),
+            store: r.store.clone(),
+            permissions: Arc::new(PolicyGate),
+        },
+        RuntimeConfig::default(),
+    );
+    rt.resume_session(&r.session).await.unwrap();
+    let mut rx = rt.subscribe();
+    rt.send_turn(&r.session, "back", TurnOptions::default())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    assert_eq!(
+        offered(&llm.requests()[0]),
+        ["echo", "load", "web__click", "other__go"]
+    );
+
+    // A turn with an allowlist offers what it names at once.
+    let r = rig(vec![MockStep::text("ok")], tools()).await;
+    let mut rx = r.rt.subscribe();
+    let only = TurnOptions {
+        allowed_tools: Some(vec!["web__click".into()]),
+        ..TurnOptions::default()
+    };
+    r.rt.send_turn(&r.session, "go", only).await.unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    assert_eq!(offered(&r.llm.requests()[0]), ["web__click"]);
 }
 
 #[tokio::test]

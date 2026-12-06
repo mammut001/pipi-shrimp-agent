@@ -5,7 +5,7 @@
 use std::io::{BufRead, Write};
 use std::path::Path;
 
-use pipishrimp_plugins::install::{install, remove, set_enabled, Consent, InstallOptions};
+use pipishrimp_plugins::install::{install, remove, set_enabled, set_env, Consent, InstallOptions};
 use pipishrimp_plugins::manifest::valid_plugin_name;
 use pipishrimp_plugins::{
     inspect_all, LoadOptions, Paths, PluginRegistry, PluginStatus, ProblemKind,
@@ -76,6 +76,42 @@ pub fn tui_command_entries(reg: &PluginRegistry) -> Vec<crate::tui::commands::Co
         .collect()
 }
 
+/// Commands of published plugins that are not installed yet: `(plugin, command, description)`.
+/// Typing one offers the install (TUI and desktop), so both list them with the installed ones.
+/// Empty with `--no-plugins`.
+pub fn installable_commands() -> Vec<(String, String, String)> {
+    let Some(ctx) = process_suggest_ctx() else {
+        return vec![];
+    };
+    pipishrimp_plugins::suggest::installable(pipishrimp_plugins::suggest::embedded(), &ctx)
+        .into_iter()
+        .map(|(h, c)| (h.name.clone(), c, h.description.clone()))
+        .collect()
+}
+
+/// The description shown for a command whose plugin is not installed yet.
+pub fn installable_description(plugin: &str, description: &str) -> String {
+    format!("{description} (\"{plugin}\" plugin, not installed: asks first)")
+}
+
+/// [`installable_commands`] as TUI autocomplete entries (they take the task as an argument).
+pub fn tui_installable_entries() -> Vec<crate::tui::commands::CommandEntry> {
+    use crate::tui::commands::{ArgKind, CommandEntry};
+    installable_commands()
+        .into_iter()
+        .map(|(plugin, name, description)| {
+            let mut e = CommandEntry::plugin(
+                &plugin,
+                &name,
+                &installable_description(&plugin, &description),
+            );
+            e.arg_kind = ArgKind::Free;
+            e.arg_required = true;
+            e
+        })
+        .collect()
+}
+
 /// What the suggestion matcher needs from disk: installed and dismissed plugins, and the
 /// built-in command names (which are never "unknown").
 pub fn suggest_ctx(paths: &Paths) -> pipishrimp_plugins::suggest::SuggestCtx {
@@ -87,10 +123,10 @@ pub fn suggest_ctx(paths: &Paths) -> pipishrimp_plugins::suggest::SuggestCtx {
     c
 }
 
-/// Stderr hint for headless `run "/review x"` when `/review` is an unknown command that an
-/// uninstalled plugin is known to provide. `None` when plugins are disabled, nothing matches or
-/// the plugin is already installed.
-pub fn headless_hint(prompt: &str) -> Option<String> {
+/// The uninstalled plugin that provides the unknown command in `prompt` (`/review x` ->
+/// `("docs-skills", "review")`). `None` when plugins are disabled, nothing matches, the plugin is
+/// installed or the user said no to it before.
+pub fn missing_plugin(prompt: &str) -> Option<(String, String)> {
     if pipishrimp_plugins::truthy(
         std::env::var(pipishrimp_plugins::DISABLE_ENV)
             .ok()
@@ -106,7 +142,14 @@ pub fn headless_hint(prompt: &str) -> Option<String> {
         &ctx,
     )?;
     let word = pipishrimp_plugins::suggest::command_word(prompt)?;
-    Some(pipishrimp_plugins::suggest::headless_hint(&word, &h.name))
+    Some((h.name.clone(), word))
+}
+
+/// Stderr hint for headless `run "/review x"` when `/review` is an unknown command that an
+/// uninstalled plugin is known to provide (see [`missing_plugin`]).
+pub fn headless_hint(prompt: &str) -> Option<String> {
+    let (plugin, word) = missing_plugin(prompt)?;
+    Some(pipishrimp_plugins::suggest::headless_hint(&word, &plugin))
 }
 
 /// [`suggest_ctx`] for this process; `None` when plugins are disabled (`--no-plugins`).
@@ -219,7 +262,7 @@ pub fn install_cmd(
             let _ = writeln!(out, "sha256 {}", r.sha256);
             let _ = writeln!(
                 out,
-                "enabled; changes apply the next time pipishrimp starts"
+                "enabled; the desktop app picks it up with your next message (restart a running TUI)"
             );
             0
         }
@@ -387,6 +430,12 @@ pub fn info_cmd(paths: &Paths, name: &str, out: &mut dyn Write, err: &mut dyn Wr
             list(&p.env)
         );
     }
+    if !s.env.is_empty() {
+        let _ = writeln!(out, "  set with `plugin env`:");
+        for (k, v) in &s.env {
+            let _ = writeln!(out, "    {k}={v}");
+        }
+    }
     0
 }
 
@@ -430,6 +479,51 @@ pub fn enable_cmd(
                 "{name}: {}",
                 if enabled { "enabled" } else { "disabled" }
             );
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "error: {e:#}");
+            1
+        }
+    }
+}
+
+/// `plugin env <name> [KEY=VALUE ...] [--unset KEY ...]`: prints the settings after the change.
+pub fn env_cmd(
+    paths: &Paths,
+    name: &str,
+    settings: &[String],
+    unset: &[String],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let mut set = Vec::new();
+    for s in settings {
+        match s.split_once('=') {
+            Some((k, v)) if !k.is_empty() => set.push((k.to_string(), v.to_string())),
+            _ => {
+                let _ = writeln!(err, "error: '{s}' is not KEY=VALUE");
+                return 2;
+            }
+        }
+    }
+    match set_env(paths, name, &set, unset) {
+        Ok(env) => {
+            if env.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "{name}: no variables set (it reads them from your environment)"
+                );
+            }
+            for (k, v) in &env {
+                let _ = writeln!(out, "{k}={v}");
+            }
+            if !set.is_empty() || !unset.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "used from the next message on (a running session restarts the plugin's servers)"
+                );
+            }
             0
         }
         Err(e) => {

@@ -130,16 +130,20 @@ impl EngineToolExecutor {
         };
         let reg = self.plugins();
         match reg.read_skill(name) {
-            Ok(b) => ToolOutput::ok(crate::plugin_skills::wrap_skill_body(
-                &reg.skills()
-                    .iter()
-                    .find(|s| s.plugin == b.plugin && s.name == b.name)
-                    .map(|s| reg.skill_display_name(s))
-                    .unwrap_or(b.name.clone()),
-                &b.plugin,
-                &b.body,
-                b.truncated,
-            )),
+            // The plugin's MCP tools are offered from the next request on.
+            Ok(b) => ToolOutput {
+                activates: vec![b.plugin.clone()],
+                ..ToolOutput::ok(crate::plugin_skills::wrap_skill_body(
+                    &reg.skills()
+                        .iter()
+                        .find(|s| s.plugin == b.plugin && s.name == b.name)
+                        .map(|s| reg.skill_display_name(s))
+                        .unwrap_or(b.name.clone()),
+                    &b.plugin,
+                    &b.body,
+                    b.truncated,
+                ))
+            },
             Err(e) => ToolOutput::error(e),
         }
     }
@@ -172,6 +176,8 @@ impl ToolExecutor for EngineToolExecutor {
                         }),
                         read_only: true,
                         risk: *risk,
+                        grant_group: None,
+                        deferred: None,
                     });
                 }
                 if *name == WORKSPACE_TOOL {
@@ -183,6 +189,8 @@ impl ToolExecutor for EngineToolExecutor {
                         }),
                         read_only: true,
                         risk: *risk,
+                        grant_group: None,
+                        deferred: None,
                     });
                 }
                 let s = schemas.iter().find(|s| s["name"] == *name)?;
@@ -192,6 +200,8 @@ impl ToolExecutor for EngineToolExecutor {
                     input_schema: s["input_schema"].clone(),
                     read_only: self.registry.is_read_only(name),
                     risk: *risk,
+                    grant_group: None,
+                    deferred: None,
                 })
             })
             .collect()

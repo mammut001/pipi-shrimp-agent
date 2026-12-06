@@ -31,7 +31,6 @@ impl ClaudeClient {
         base_url: Option<String>,
         system_prompt: Option<String>,
         response_format: Option<serde_json::Value>,
-        allow_browser_tools: bool,
     ) -> AppResult<ChatResponse> {
         let normalized = validate_messages(messages, "chat")?;
 
@@ -45,7 +44,6 @@ impl ClaudeClient {
             false,
             false,
             None,
-            allow_browser_tools,
             None,
             None,
             None,
@@ -68,7 +66,6 @@ impl ClaudeClient {
         system_prompt: Option<String>,
         no_tools: bool,
         window: SharedEventSink,
-        allow_browser_tools: bool,
         session_id: String,
         provider_hint: Option<String>,
         api_format_hint: Option<String>,
@@ -88,7 +85,6 @@ impl ClaudeClient {
             system_prompt.as_deref(),
             no_tools,
             window,
-            allow_browser_tools,
             &session_id,
             provider_hint.as_deref(),
             api_format_hint.as_deref(),
@@ -113,7 +109,6 @@ pub async fn send_request(
     streaming: bool,
     no_tools: bool,
     window: Option<SharedEventSink>,
-    allow_browser_tools: bool,
     session_id: Option<&str>,
     provider_hint: Option<&str>,
     api_format_hint: Option<&str>,
@@ -132,7 +127,6 @@ pub async fn send_request(
         streaming,
         no_tools,
         window,
-        allow_browser_tools,
         session_id,
         provider_hint,
         api_format_hint,

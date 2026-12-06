@@ -399,6 +399,21 @@ async fn full_turn_roundtrip_with_events() {
     let resumed = c.call("session.resume", json!({"sessionId": sid})).await;
     assert_eq!(resumed["messageCount"], 4);
     assert_eq!(resumed["lastSeq"], 4);
+
+    // The whole stored conversation, for GUI clients.
+    let history = c.call("session.messages", json!({"sessionId": sid})).await;
+    let msgs = history["messages"].as_array().unwrap();
+    let roles: Vec<_> = msgs.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, vec!["user", "assistant", "tool", "assistant"]);
+    assert_eq!(msgs[0]["content"], "hi");
+    assert_eq!(msgs[1]["toolCalls"][0]["name"], "echo");
+    assert_eq!(msgs[2]["toolCallId"], "c1");
+    assert!(msgs[2].get("isError").is_none());
+    assert_eq!(msgs[3]["content"], "hello");
+    let missing = c
+        .call_full("session.messages", json!({"sessionId": "nope"}))
+        .await;
+    assert_eq!(missing["error"]["code"], -32602);
 }
 
 #[tokio::test]

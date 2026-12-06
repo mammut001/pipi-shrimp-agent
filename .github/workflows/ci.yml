@@ -45,8 +45,8 @@ jobs:
           fi
           # Typecheck + jest read many files (including Rust sources and docs): anything outside website/.
           if echo "$files" | grep -Evq '^website/'; then echo "root=true" >> "$GITHUB_OUTPUT"; else echo "root=false" >> "$GITHUB_OUTPUT"; fi
-          # The desktop's native build depends on src-tauri/src and the engine crate only.
-          echo "desktop=$(has '^(src-tauri/(src/|build\.rs|Cargo\.(toml|lock)|tauri\.conf\.json|capabilities/|binaries/|tests/|skills/|crates/pipishrimp-engine/)|package\.json|pnpm-lock\.yaml)')" >> "$GITHUB_OUTPUT"
+          # The desktop's native shell depends on src-tauri/src only (the agent is the CLI core).
+          echo "desktop=$(has '^(src-tauri/(src/|build\.rs|Cargo\.(toml|lock)|tauri\.conf\.json|capabilities/|binaries/)|package\.json|pnpm-lock\.yaml)')" >> "$GITHUB_OUTPUT"
           echo "website=$(has '^website/')" >> "$GITHUB_OUTPUT"
 
   root-tests:
@@ -104,7 +104,7 @@ jobs:
       - name: Validate and compile Rust crate
         run: |
           cargo metadata --locked --format-version 1 --manifest-path src-tauri/Cargo.toml > /dev/null
-          rustfmt --edition 2021 --check src-tauri/src/commands/secure_storage.rs
+          rustfmt --edition 2021 --check src-tauri/src/lib.rs
           cargo check --locked --manifest-path src-tauri/Cargo.toml --lib
           cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
 

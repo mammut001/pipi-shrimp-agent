@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
+pub use pipishrimp_protocol::ToolImage;
 use pipishrimp_protocol::{PermissionDecision, PermissionMode, RiskLevel, TokenUsage, ToolCall};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -32,6 +33,9 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_error: bool,
+    /// For `Role::Tool`: images the tool returned (screenshots), shown to vision models.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ToolImage>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -46,6 +50,7 @@ impl ChatMessage {
             tool_calls: vec![],
             tool_call_id: None,
             is_error: false,
+            images: vec![],
         }
     }
     pub fn assistant(text: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
@@ -55,6 +60,7 @@ impl ChatMessage {
             tool_calls,
             tool_call_id: None,
             is_error: false,
+            images: vec![],
         }
     }
     pub fn tool_result(id: impl Into<String>, content: impl Into<String>, is_error: bool) -> Self {
@@ -64,6 +70,7 @@ impl ChatMessage {
             tool_calls: vec![],
             tool_call_id: Some(id.into()),
             is_error,
+            images: vec![],
         }
     }
 }
@@ -110,6 +117,21 @@ pub struct ToolSpec {
     pub input_schema: Value,
     pub read_only: bool,
     pub risk: RiskLevel,
+    /// Tools that act on the same thing (the tools of one plugin MCP server, such as a browser).
+    /// "Allow for this session" on one of them at low or medium risk covers all of them up to
+    /// medium risk, so a browsing task asks once instead of once per kind of click. High-risk
+    /// tools of the group are still granted one by one. The group is also the permission
+    /// request's `suggestedScope`, written as a tool-name pattern (`browser__playwright__*`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_group: Option<String>,
+    /// Offered to the model only once this key is on in the session, so a task that never needs
+    /// the tool does not carry its schema in every request. A key goes on when a tool output
+    /// names it in [`ToolOutput::activates`] (a plugin skill was loaded), or when a tool with
+    /// this key is called, in this turn or earlier in the session; from then on for the rest of
+    /// the session, starting with the next model request of the same turn. A turn with an
+    /// explicit tool allowlist offers its tools at once. `None`: always offered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<String>,
 }
 
 impl ToolSpec {
@@ -120,6 +142,8 @@ impl ToolSpec {
             input_schema: serde_json::json!({"type": "object"}),
             read_only,
             risk,
+            grant_group: None,
+            deferred: None,
         }
     }
 }
@@ -138,6 +162,10 @@ pub struct ToolContext {
 pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,
+    /// Images that go with `content` (a screenshot); empty for most tools.
+    pub images: Vec<ToolImage>,
+    /// [`ToolSpec::deferred`] keys this output turns on (`load_skill` names its plugin).
+    pub activates: Vec<String>,
 }
 
 impl ToolOutput {
@@ -145,12 +173,16 @@ impl ToolOutput {
         Self {
             content: content.into(),
             is_error: false,
+            images: vec![],
+            activates: vec![],
         }
     }
     pub fn error(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
             is_error: true,
+            images: vec![],
+            activates: vec![],
         }
     }
 }
@@ -169,6 +201,14 @@ pub trait ToolExecutor: Send + Sync {
     /// failed). Drained by the runtime after listing tools and after each tool call and
     /// emitted as `status_update` events. Wrappers must delegate to their inner executor.
     fn take_notices(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Plugin servers that the next [`list_tools_for`](Self::list_tools_for) has to start before
+    /// it can list their tools (`browser/playwright`). A first start can take a while (`npx`
+    /// downloads the package), so the runtime shows them as a status first. Wrappers must delegate
+    /// to their inner executor.
+    fn starting(&self) -> Vec<String> {
         Vec::new()
     }
 
@@ -347,14 +387,18 @@ mod tests {
             ToolOutput::ok("fine"),
             ToolOutput {
                 content: "fine".into(),
-                is_error: false
+                is_error: false,
+                images: vec![],
+                activates: vec![],
             }
         );
         assert_eq!(
             ToolOutput::error("bad"),
             ToolOutput {
                 content: "bad".into(),
-                is_error: true
+                is_error: true,
+                images: vec![],
+                activates: vec![],
             }
         );
     }

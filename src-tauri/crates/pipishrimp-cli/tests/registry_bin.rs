@@ -515,6 +515,76 @@ fn sse_final() -> ResponseTemplate {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plugin_expand_names_the_plugin_behind_an_unknown_command() {
+    // The desktop asks `plugin expand` for every slash command it does not know.
+    let e = env();
+    let expand = |input: &str| {
+        let mut c = e.cmd();
+        c.args(["plugin", "expand", input]);
+        c
+    };
+    let (code, o, err) = out(expand("/browse the docs site")).await;
+    assert_eq!(code, 1, "{o}\n{err}");
+    let v: serde_json::Value = serde_json::from_str(o.trim()).unwrap();
+    assert_eq!(
+        v["hint"],
+        "hint: /browse is provided by the \"browser\" plugin: pipishrimp plugin install browser"
+    );
+    assert_eq!(v["plugin"], "browser", "the desktop offers to install it");
+    let (code, o, _) = out(expand("/nothing special")).await;
+    assert_eq!((code, o.trim()), (1, ""));
+}
+
+#[tokio::test]
+async fn plugin_commands_lists_published_commands_before_they_are_installed() {
+    // So `/browse` and `/chrome` can be found in the desktop's command menu; sending one offers
+    // the install.
+    let e = env();
+    let list = |e: &Env, no_plugins: bool| {
+        let mut c = e.cmd();
+        c.args(["plugin", "commands"]);
+        if no_plugins {
+            c.env("PIPISHRIMP_NO_PLUGINS", "1");
+        }
+        c
+    };
+    let (code, o, err) = out(list(&e, false)).await;
+    assert_eq!(code, 0, "{err}");
+    let v: Vec<serde_json::Value> = serde_json::from_str(o.trim()).unwrap();
+    let names: Vec<(&str, &str)> = v
+        .iter()
+        .map(|c| (c["plugin"].as_str().unwrap(), c["name"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("docs-skills", "review"),
+            ("browser", "browse"),
+            ("chrome", "chrome")
+        ]
+    );
+    assert!(v.iter().all(|c| c["installed"] == false));
+    assert!(
+        v[1]["description"]
+            .as_str()
+            .unwrap()
+            .ends_with("(\"browser\" plugin, not installed: asks first)"),
+        "{}",
+        v[1]
+    );
+    // A dismissed plugin is not listed, and nothing is with plugins off.
+    std::fs::write(
+        e.cfg.path().join("plugins.toml"),
+        "[suggestions]\ndismissed = [\"chrome\"]\n",
+    )
+    .unwrap();
+    let (_, o, _) = out(list(&e, false)).await;
+    assert!(!o.contains("\"chrome\""), "{o}");
+    let (_, o, _) = out(list(&e, true)).await;
+    assert_eq!(o.trim(), "[]");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn headless_hint_for_an_uninstalled_suggested_command() {
     let e = env();
     let server = MockServer::start().await;
@@ -642,10 +712,17 @@ async fn starter_registry_installs_and_the_build_script_reproduces_it() {
         before, after,
         "the committed index is what the script produces"
     );
-    assert_eq!(
-        before["plugins"][0]["suggest"]["commands"][0], "review",
-        "hand-edited hints survive"
-    );
+    let hint = |name: &str| {
+        before["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap()["suggest"]["commands"][0]
+            .clone()
+    };
+    assert_eq!(hint("docs-skills"), "review", "hand-edited hints survive");
+    assert_eq!(hint("browser"), "browse", "hand-edited hints survive");
 
     // 3. changing a published version's contents without a version bump is refused
     std::fs::write(

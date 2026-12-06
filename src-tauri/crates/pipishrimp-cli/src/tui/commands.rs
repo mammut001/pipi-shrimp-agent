@@ -322,6 +322,12 @@ impl CommandCatalog {
         }
     }
 
+    /// Replace every plugin entry with `entries` (built-ins stay), after plugins changed.
+    pub fn reset_plugin_entries(&mut self, entries: impl IntoIterator<Item = CommandEntry>) {
+        self.entries.retain(|e| e.source == Source::Builtin);
+        self.extend(entries);
+    }
+
     /// Exact name or alias.
     pub fn resolve(&self, word: &str) -> Option<&CommandEntry> {
         self.entries
@@ -776,6 +782,28 @@ mod tests {
         assert_eq!(d.aliases, vec!["dp".to_string()]);
         assert_eq!(cat.resolve("help").unwrap().source, Source::Builtin);
         assert!(cat.help_lines().contains("[p]"));
+    }
+
+    #[test]
+    fn an_installed_plugin_replaces_its_not_installed_entry() {
+        let mut cat = CommandCatalog::builtin();
+        let n = cat.entries().len();
+        cat.extend([CommandEntry::plugin(
+            "browser",
+            "browse",
+            "browser (asks to install first)",
+        )]);
+        cat.reset_plugin_entries([CommandEntry::plugin(
+            "browser",
+            "browse",
+            "Do it in the browser",
+        )]);
+        assert_eq!(cat.entries().len(), n + 1);
+        assert_eq!(
+            cat.resolve("browse").unwrap().description,
+            "Do it in the browser"
+        );
+        assert_eq!(cat.resolve("model").unwrap().source, Source::Builtin);
     }
 
     #[test]

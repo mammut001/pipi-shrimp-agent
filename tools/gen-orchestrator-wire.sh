@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Regenerates src/services/core/__tests__/fixtures/orchestrator-wire.jsonl: the JSON events the REAL
+# Regenerates src/__tests__/fixtures/orchestrator-wire.jsonl: the JSON events the REAL
 # Rust core emits for an orchestrated `pipishrimp run --json` against a tiny fake OpenAI-style server
 # (main agent spawns 3 workers; one runs a tool, one fails with HTTP 400). Dummy key, temp dirs, no
 # keychain, no network. Usage: tools/gen-orchestrator-wire.sh [path/to/pipishrimp]
 # (default: builds the debug CLI into a temp target dir and deletes it afterwards).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OUT="$ROOT/src/services/core/__tests__/fixtures/orchestrator-wire.jsonl"
+OUT="$ROOT/src/__tests__/fixtures/orchestrator-wire.jsonl"
 TMP="$(mktemp -d)"
 trap 'kill ${SRV:-0} 2>/dev/null || true; rm -rf "$TMP"' EXIT
 BIN="${1:-}"

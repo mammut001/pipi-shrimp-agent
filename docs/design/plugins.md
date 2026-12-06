@@ -165,7 +165,7 @@ Install "docs-skills" 1.2.0 from github.com/…/pipishrimp-plugins ?
 ## Installing and discovering
 
 Sources, in order of trust:
-1. **Registry index** (default): a JSON file in a GitHub repo (`pipishrimp-plugins`) mapping a plugin
+1. **Registry index** (default): a JSON file in a GitHub repo (as built: `packaging/plugin-registry` in this repo) mapping a plugin
    name to versions, tarball URLs, sha256 checksums, manifest summary and `suggest` triggers.
 2. **Git URL / tarball URL**: `pipishrimp plugin install https://github.com/user/repo` (warns that it
    is outside the registry).
@@ -275,7 +275,8 @@ plugins installed (measured in CI: `--version` time and idle RSS are the budget)
 - Whether to accept Claude Code / pi style packages directly (skills are compatible as `SKILL.md`;
   extensions are not).
 - Signing keys and who holds them.
-- Windows support for tool providers (process groups and PATH lookup are unix-only today).
+- Windows support for tool providers beyond what MCP servers have (PATHEXT lookup, Windows base variables, tree kill
+  with `taskkill /T`): tested as a Windows build under Wine, not on Windows itself.
 - Whether `plugin` or `ext` is the better command name (this doc uses `plugin`).
 
 ## Phase 1 as built
@@ -357,8 +358,9 @@ is local (a remote index can never make the CLI read local files).
 
 **Registry location.** env `PIPISHRIMP_PLUGIN_INDEX` > `config.toml` `[plugins] registry` (additive; older files load,
 the table survives onboarding persist and logout like `[orchestrator]`) > the default constant
-`https://raw.githubusercontent.com/mammut001/pipishrimp-plugins/main/index.json` (not published yet: a 404 or network
-failure on the default says so and how to use another registry). Values: https URL, file path or `file://` URL.
+`https://raw.githubusercontent.com/mammut001/pipi-shrimp-agent/main/packaging/plugin-registry/index.json` (the registry
+in this repository, published by merging to `main`; a failure names the registry and how to use another one). Values:
+https URL, file path or `file://` URL.
 
 **Client and cache.** Fetching happens only inside `plugin search|install|update|refresh` and after an accepted offer;
 never at startup, never in the background. Cache: `<data dir>/plugins/.cache/index.json` (`{source, fetched_at, body}`),
@@ -414,11 +416,13 @@ without name or time) and prints sha256, size and the index entry; `--base-url` 
 entry into an `index.json` (versions added or replaced, an existing plugin's `suggest` kept, plugins and versions sorted,
 `updated` set to today, written atomically, an invalid existing index is never overwritten).
 
-**Suggestions.** `crates/pipishrimp-plugins/data/suggestions.json` (embedded with `include_str!`) holds hints for
-`docs-skills` (`review`), `orchestrator` (`orchestrate`, `agents`), `browser` (`browse`, `browser`) and `mcp-tools` (`mcp`),
-clearly marked as hints; suggesting needs no network. Only `commands` trigger an offer in this version (`keywords` and
-`file_globs` are carried but unused). A command that is a built-in is never "unknown", so the orchestrator hints stay dormant
-until it leaves the core. Offer flow in the TUI (`tui/offer.rs`, a pure state machine tested with a fake installer):
+**Suggestions.** `crates/pipishrimp-plugins/data/suggestions.json` (embedded with `include_str!`) holds hints for the
+plugins of the default registry: `docs-skills` (`review`), `browser` (`browse`) and `chrome` (`chrome`); a test checks that
+each one is in `packaging/plugin-registry/index.json` and provides its commands (an offer for a plugin the registry lacks
+ends in a failed install). Suggesting needs no network. Only `commands` are used in this version (`keywords` and
+`file_globs` are carried but unused): they are listed in the `/` menu (TUI) and in `plugin commands` (`installed: false`,
+desktop) before the plugin is installed, and typing one starts the offer. A dismissed plugin's commands leave the menu.
+Offer flow in the TUI (`tui/offer.rs`, a pure state machine tested with a fake installer):
 unknown `/cmd` matching an uninstalled plugin that is not in `plugins.toml` `[suggestions] dismissed` and was not offered this
 session -> one-line offer `[y/N]` -> `y`: background fetch of that index entry with a visible "fetching" notice -> consent
 summary (version, source, provides, permissions, "runs with your user permissions") and a second y/N -> `y`: background
@@ -432,8 +436,8 @@ text unchanged. `/plugins` lists installed plugins with state.
 **Not done yet.** Signatures were added afterwards (see "Signatures (as built)"; without a trusted key the index and packages are still
 checked by sha256 only, and the index itself is unauthenticated: whoever controls it controls what is offered); sandboxing of the declared permissions; MCP-server and
 tool-provider plugin kinds (phases 3-5); keyword and file-glob suggestions; `/plugins search` and in-chat update/remove;
-`plugin.*` protocol methods and the desktop UI; installs from a repository or tarball URL outside a registry; the real registry
-repository (`mammut001/pipishrimp-plugins` does not exist yet).
+`plugin.*` protocol methods and the desktop UI; installs from a repository or tarball URL outside a registry. (The registry itself now lives in this repository,
+`packaging/plugin-registry`, read from `main`.)
 
 Not built yet: registry/network install, `update`, suggestions, MCP and tool-provider plugins (phases 2-5).
 
@@ -557,7 +561,10 @@ pass_env, cwd, timeout, log_path}` and `Supervisor::new(spec, SupervisorOptions 
 - exec directly, never a shell; environment cleared then `PATH HOME LANG LC_ALL TERM TMPDIR` + manifest `env` + the
   parent variables listed in `permissions.env` (`scrubbed_env`, unit-tested including a real child's `env` output);
   cwd = session work dir; own process group (unix), killed as a whole on `stop`, drop and `shutdown_all()` (called
-  by the CLI before exit);
+  by the CLI before exit); on Windows `WINDOWS_BASE_ENV` is added, the child gets a hidden console of its own
+  (`CREATE_NO_WINDOW`: no window from the desktop app, no Ctrl+C from the CLI's terminal) and the kill is
+  `taskkill /PID <pid> /T /F` while our handle keeps the pid from being reused; a bare command is looked up with
+  `.com .exe .bat .cmd` (`npx` -> `npx.cmd`, never the extensionless Git Bash script next to it);
 - stderr appended to `<data dir>/plugins/<plugin>/logs/<name>.log` (`RotatingLog`: 1 MiB, 2 old files) and kept as a
   short tail for error messages;
 - lazy: nothing starts before `acquire()`. `acquire()` returns a `ProcessGuard` (exclusive use of the live process
@@ -574,7 +581,9 @@ pass_env, cwd, timeout, log_path}` and `Supervisor::new(spec, SupervisorOptions 
 (`ClientCapabilityToolExecutor(PluginMcpToolExecutor(EngineToolExecutor))` in `engine_deps`, so the orchestrator
 wrapper sits on top). The registry is loaded on the first `list_tools_for` (nothing is read or started at CLI
 startup, `--version` is unchanged). Because `list_tools_for` is synchronous, the first one of a session blocks the
-calling thread (bounded by the server timeout, at most 30 s for the handshake) while the servers are started and
+calling thread (bounded by the server timeout: at most 120 s for the first two starts until the server has answered
+once in this process, because the first start of an `npx` server downloads it, then at most 30 s, so a server that
+hangs for good is given up by the restart policy within minutes) while the servers are started and
 listed on a private one-thread tokio runtime that exists only when a plugin has MCP servers. Tool lists are cached
 per server and refreshed whenever the server was restarted. The engine's `MCPClientManager` is **not** used: it
 spawns its own child with a fixed command allow-list, no env scrubbing, process group or log capture, and it sends
@@ -589,12 +598,23 @@ and `tools/call`; server-to-client requests are answered with "method not found"
 - **Clamping**: not listed in the manifest `tools` table or no `read_only = true` means not read-only; unlisted is
   high risk; any not-read-only tool is at least medium; a read-only tool with no `risk` is low. Descriptions: control
   characters dropped, cut to 1 KiB, prefixed with `[plugin p / MCP server s]`. Schemas: must be an object schema
-  (`type: object`, `properties` an object), at most 16 KiB and depth 24, otherwise the tool is not offered.
+  (`type: object`, `properties` an object), at most 16 KiB and depth 24, otherwise the tool is not offered. A
+  top-level `$schema` is dropped (Playwright MCP and Chrome DevTools MCP put it on every tool: ~1.5 KB per server in
+  every request, and some providers' schema checks have refused it).
+- **Offered on demand**: when the plugin ships skills, its tools carry `ToolSpec::deferred = <plugin>`. The core
+  offers a deferred tool once its key is on in the session: `load_skill` returns `ToolOutput::activates =
+  [<plugin>]`, and calling a tool turns its key on (so does a call found in the stored history, after a restart
+  too). The key goes on for the next model request of the same turn. A turn with an explicit tool allowlist offers
+  its tools at once. Servers still start when the turn starts.
 - **Execution**: only through the core's `PermissionGate` (the executor never decides). Calls honour the turn's
   cancellation (the call is abandoned and the server keeps running; a later stale reply is skipped by request id) and
   the per-call timeout (server stopped, restarted on the next call). Results: text blocks joined, images/binary
   described, capped at 64 KiB, wrapped in `<plugin-tool-output>` with an "untrusted third-party data" header and the
-  closing tag escaped. `isError` becomes an error result; a crash, timeout or failed server gives a model-readable
+  closing tag escaped. A longer text is cut after its last whole line and kept whole in `cut_replies.rs` (4 MiB, 8
+  newest per process, keyed by session); a note outside the wrapper gives its id. `read_cut_output {id, offset?,
+  find?}` (read-only, low risk, listed with the plugin tools) reads on 64 KiB at a time from a byte offset, or
+  returns the lines that contain `find` (case-insensitive) with two lines around each, in the same wrapper. Browser
+  snapshots of big sites are 60 to 130 KB, and their main content comes after the 64 KiB mark. `isError` becomes an error result; a crash, timeout or failed server gives a model-readable
   error telling it not to retry.
 - **Notices**: `ToolExecutor::take_notices()` (default empty; wrappers delegate) is drained by the runtime after tool
   listing and after every tool call into `status_update` events prefixed `plugin: `. Each server reports at most one
@@ -604,7 +624,8 @@ and `tools/call`; server-to-client requests are answered with "method not found"
   line per server: command resolves / file present, executable, inside the package; warns when `permissions.env` asks
   for credential-like variables; never starts anything).
 
-**Limits.** The supervisor is unix-first (process groups, `ps` in tests); Windows has no group kill. A server is started
+**Limits.** The supervisor is unix-first (process groups, `ps` in tests); on Windows the tree kill and the `.cmd`
+launcher path are covered by a Windows build of the unit tests run under Wine, not by CI. A server is started
 per working directory it is called with (normally one). `plugin enable/disable` and plugin changes take effect on
 the next CLI start. Only the `tools` capability is used (no resources, prompts, sampling or list-changed
 notifications). A server whose first start fails transiently is retried by later turns until the restart budget is
@@ -674,7 +695,7 @@ counts providers in PROVIDES.
 
 **Registry.** Installable from a registry, see "Provider plugins from a registry (as built)" below.
 
-**Limits.** Unix-first (process groups; Windows has no group kill). The provider process is started once per CLI run
+**Limits.** Unix-first (see the MCP limits for Windows). The provider process is started once per CLI run
 with the CLI's working directory (`ensure_started` has no per-session work dir, unlike MCP's per-workdir handles).
 The provider connection and the turns its sessions run use the private runtime, not the main one. A provider's output
 line is capped at 4 MiB (longer: the provider is treated as crashed); request lines over 1 MiB are refused by the core.

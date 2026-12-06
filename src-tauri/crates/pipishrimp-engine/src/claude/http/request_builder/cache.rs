@@ -75,7 +75,7 @@ mod tests {
             msg("assistant", "second"),
             msg("user", "third"),
         ];
-        let body = build_anthropic_body(&config, &messages, None, false, true, true);
+        let body = build_anthropic_body(&config, &messages, None, true, true);
         assert_eq!(cache_marks(&body), vec![2]);
         assert_eq!(
             body["messages"][2]["content"][0],
@@ -115,7 +115,7 @@ mod tests {
             None,
             Some(ProviderId::MiniMax),
         );
-        let body = build_anthropic_body(&config, &[msg("user", "hi")], None, false, true, true);
+        let body = build_anthropic_body(&config, &[msg("user", "hi")], None, true, true);
         assert!(cache_marks(&body).is_empty());
         assert_eq!(body["messages"][0]["content"], "hi");
     }

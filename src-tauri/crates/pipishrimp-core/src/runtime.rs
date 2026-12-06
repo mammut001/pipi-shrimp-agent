@@ -161,8 +161,10 @@ struct SessionState {
     meta: Mutex<SessionMeta>,
     log: Mutex<EventLog>,
     active: Mutex<Option<ActiveTurn>>,
-    /// Tool names granted with `allow_session`.
+    /// Tool names and grant groups granted with `allow_session`.
     grants: Mutex<HashSet<String>>,
+    /// `ToolSpec::deferred` keys that are on: those tools are offered from now on.
+    tools_on: Mutex<HashSet<String>>,
     ledger: Mutex<CompletionLedger>,
     /// Token usage of the most recent turn (also set when it failed).
     last_usage: Mutex<TokenUsage>,
@@ -378,6 +380,7 @@ impl SessionRuntime {
             }),
             active: Mutex::new(None),
             grants: Mutex::new(HashSet::new()),
+            tools_on: Mutex::new(HashSet::new()),
             ledger: Mutex::new(CompletionLedger::default()),
             last_usage: Mutex::new(TokenUsage::default()),
         })
@@ -548,6 +551,14 @@ impl SessionRuntime {
         let last_seq = state.log.lock().unwrap().next_seq - 1;
         let meta = state.meta.lock().unwrap().clone();
         Ok((meta, count, last_seq))
+    }
+
+    /// The whole stored conversation of a session, oldest first, without compaction markers.
+    pub async fn history(&self, id: &str) -> Result<Vec<ChatMessage>, RuntimeError> {
+        self.ensure_state(id).await?;
+        Ok(compaction::visible_messages(
+            self.inner.deps.store.load_messages(id).await?,
+        ))
     }
 
     /// The last `n` user/assistant messages with text, oldest first, each cut to `max_chars`.
@@ -893,10 +904,43 @@ impl SessionRuntime {
                 .clone()
                 .or_else(|| self.inner.config.system_prompt.clone()),
         );
-        let specs = filter_specs(
-            self.inner.deps.tools.list_tools_for(&sid),
-            options.allowed_tools.as_deref(),
-        );
+        // Listing starts plugin servers that are not running yet; say so, it can take a while.
+        let starting = self.inner.deps.tools.starting();
+        if !starting.is_empty() {
+            emitter.emit(Event::StatusUpdate {
+                message: format!(
+                    "starting {} (the first start downloads it and can take a minute)",
+                    starting.join(", ")
+                ),
+            });
+        }
+        let listed = self.inner.deps.tools.list_tools_for(&sid);
+        if !starting.is_empty() {
+            // Replace the "starting" status (it would stay up for the whole turn) once the
+            // servers listed their tools; one that failed reports itself as a notice next.
+            let ready: Vec<&String> = starting
+                .iter()
+                .filter(|label| {
+                    let group = format!("{}__*", label.replace('/', "__"));
+                    listed
+                        .iter()
+                        .any(|s| s.grant_group.as_deref() == Some(group.as_str()))
+                })
+                .collect();
+            if !ready.is_empty() {
+                emitter.emit(Event::StatusUpdate {
+                    message: format!(
+                        "started {}",
+                        ready
+                            .iter()
+                            .map(|s| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                });
+            }
+        }
+        let specs = filter_specs(listed, options.allowed_tools.as_deref());
         let mut ctx = TurnCtx {
             orch,
             orch_profiles: orch_cfg
@@ -1053,6 +1097,31 @@ impl TurnCtx {
         &self.rt.inner.deps
     }
 
+    /// The tools offered to the model now: a deferred one only once its key is on, unless the
+    /// turn names its tools (an allowlist offers them all at once).
+    fn offered_specs(&self) -> Vec<ToolSpec> {
+        if self.options.allowed_tools.is_some() {
+            return self.specs.clone();
+        }
+        let on = self.state.tools_on.lock().unwrap();
+        self.specs
+            .iter()
+            .filter(|s| s.deferred.as_ref().is_none_or(|k| on.contains(k)))
+            .cloned()
+            .collect()
+    }
+
+    fn deferred_key(&self, tool: &str) -> Option<String> {
+        self.specs
+            .iter()
+            .find(|s| s.name == tool)
+            .and_then(|s| s.deferred.clone())
+    }
+
+    fn turn_on(&self, keys: impl IntoIterator<Item = String>) {
+        self.state.tools_on.lock().unwrap().extend(keys);
+    }
+
     async fn persist(&mut self, msg: ChatMessage) -> Result<(), String> {
         self.ctx.raw.push(msg.clone());
         self.deps()
@@ -1094,7 +1163,7 @@ impl TurnCtx {
             model.as_deref(),
         );
         let threshold = cfg.threshold(window);
-        let overhead = compaction::estimate_overhead_tokens(system, &self.specs);
+        let overhead = compaction::estimate_overhead_tokens(system, &self.offered_specs());
         let est_now = self.estimate_request(overhead);
         if est_now <= threshold {
             return Ok(());
@@ -1205,6 +1274,16 @@ impl TurnCtx {
             Ok(h) => self.ctx = SessionContext::from_stored(h),
             Err(e) => return Outcome::Failed(format!("failed to load session: {e}")),
         }
+        // Deferred tools the session called before (in this process or an earlier one) are
+        // offered again from the start.
+        let used: Vec<String> = self
+            .ctx
+            .raw
+            .iter()
+            .flat_map(|m| m.tool_calls.iter())
+            .filter_map(|c| self.deferred_key(&c.name))
+            .collect();
+        self.turn_on(used);
         // Turn boundary: deliver finished worker results (delimited, marked as data).
         let mut text = text;
         if self.orch {
@@ -1403,7 +1482,7 @@ impl TurnCtx {
                 model,
                 system,
                 messages: self.ctx.view(self.trunc_upto),
-                tools: self.specs.clone(),
+                tools: self.offered_specs(),
                 provider: self.options.provider.clone(),
             };
             let prompt_raw_len = self.ctx.raw.len();
@@ -1514,8 +1593,8 @@ impl TurnCtx {
                             Ok(()) => Ok(exec_call),
                         },
                     };
-                let (content, is_error) = match authorized {
-                    Err(msg) => (msg, true),
+                let (content, is_error, images) = match authorized {
+                    Err(msg) => (msg, true, vec![]),
                     Ok(exec_call) => {
                         if self.cancel.is_cancelled() {
                             return self.cancel_remaining(&calls[i..]).await;
@@ -1526,6 +1605,7 @@ impl TurnCtx {
                             work_dir: self.state.meta.lock().unwrap().project_folder.clone(),
                             cancel: self.cancel.clone(),
                         };
+                        self.turn_on(self.deferred_key(&exec_call.name));
                         let tools = self.deps().tools.clone();
                         let out = tokio::select! {
                             biased;
@@ -1535,8 +1615,11 @@ impl TurnCtx {
                         self.flush_notices();
                         match out {
                             None => return self.cancel_remaining(&calls[i..]).await,
-                            Some(Ok(o)) => (o.content, o.is_error),
-                            Some(Err(e)) => (format!("tool execution failed: {e}"), true),
+                            Some(Ok(o)) => {
+                                self.turn_on(o.activates);
+                                (o.content, o.is_error, o.images)
+                            }
+                            Some(Err(e)) => (format!("tool execution failed: {e}"), true, vec![]),
                         }
                     }
                 };
@@ -1544,9 +1627,13 @@ impl TurnCtx {
                     id: call.id.clone(),
                     content: content.clone(),
                     is_error,
+                    images: images.clone(),
                 });
                 if let Err(e) = self
-                    .persist(ChatMessage::tool_result(&call.id, content, is_error))
+                    .persist(ChatMessage {
+                        images,
+                        ..ChatMessage::tool_result(&call.id, content, is_error)
+                    })
                     .await
                 {
                     return LoopEnd::Failed(e);
@@ -1667,12 +1754,18 @@ impl TurnCtx {
                 ));
             }
         }
-        let (read_only, risk) = self
+        let (read_only, risk, group) = self
             .specs
             .iter()
             .find(|s| s.name == call.name)
-            .map(|s| (s.read_only, s.risk))
-            .unwrap_or((false, RiskLevel::High));
+            .map(|s| (s.read_only, s.risk, s.grant_group.clone()))
+            .unwrap_or((false, RiskLevel::High, None));
+        // What "allow for this session" grants: the tool's group (every tool of a plugin MCP
+        // server up to medium risk) or the tool alone.
+        let scope = match group {
+            Some(g) if risk != RiskLevel::High => g,
+            _ => call.name.clone(),
+        };
         let mode = self
             .options
             .permission_mode
@@ -1699,9 +1792,11 @@ impl TurnCtx {
             }
         }
         if destructive.is_none() {
-            if self.state.grants.lock().unwrap().contains(&call.name) {
+            let grants = self.state.grants.lock().unwrap();
+            if grants.contains(&call.name) || grants.contains(&scope) {
                 return Ok(());
             }
+            drop(grants);
             if read_only && risk == RiskLevel::Low {
                 return Ok(());
             }
@@ -1716,6 +1811,7 @@ impl TurnCtx {
         let announced_call = call.clone();
         let rid = request_id.clone();
         let warn = destructive.clone();
+        let suggested = scope.clone();
         let announce: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if let Some(why) = &warn {
                 emitter.emit(Event::StatusUpdate {
@@ -1727,7 +1823,7 @@ impl TurnCtx {
                 tool: announced_call.clone(),
                 risk,
                 // No "allow for the session" scope for destructive calls.
-                suggested_scope: warn.is_none().then(|| announced_call.name.clone()),
+                suggested_scope: warn.is_none().then(|| suggested.clone()),
             });
         });
         let query = PermissionQuery {
@@ -1746,7 +1842,7 @@ impl TurnCtx {
             PermissionDecision::AllowSession => {
                 // A session grant never covers destructive calls.
                 if destructive.is_none() {
-                    self.state.grants.lock().unwrap().insert(call.name.clone());
+                    self.state.grants.lock().unwrap().insert(scope);
                 }
                 Ok(())
             }

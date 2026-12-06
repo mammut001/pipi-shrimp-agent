@@ -305,11 +305,18 @@ pub fn install(
         verified_by: opts.extra.verified_by.clone(),
     });
     let mut state = load_state(paths)?;
+    // An update or reinstall keeps the user's `plugin env` settings.
+    let env = state
+        .plugins
+        .get(&name)
+        .map(|p| p.env.clone())
+        .unwrap_or_default();
     state.plugins.insert(
         name.clone(),
         PluginState {
             enabled: true,
             version: version.clone(),
+            env,
         },
     );
     save_lock(paths, &lock)?;
@@ -340,6 +347,45 @@ pub fn set_enabled(paths: &Paths, name: &str, enabled: bool) -> Result<()> {
         .ok_or_else(|| anyhow!("plugin '{name}' is not installed"))?;
     st.enabled = enabled;
     save_state(paths, &state)
+}
+
+/// Set (`KEY=VALUE`) and unset variables for `name`'s processes; returns the settings after the
+/// change. Only names the installed manifest lists in `permissions.env` can be set.
+pub fn set_env(
+    paths: &Paths,
+    name: &str,
+    set: &[(String, String)],
+    unset: &[String],
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut state = load_state(paths)?;
+    let st = state
+        .plugins
+        .get_mut(name)
+        .ok_or_else(|| anyhow!("plugin '{name}' is not installed"))?;
+    if !set.is_empty() {
+        let m = Manifest::load(&paths.version_dir(name, &st.version))?;
+        for (k, _) in set {
+            if !m.permissions.env.iter().any(|e| e == k) {
+                bail!(
+                    "{name} does not read {k}; it reads: {}",
+                    if m.permissions.env.is_empty() {
+                        "(nothing)".to_string()
+                    } else {
+                        m.permissions.env.join(", ")
+                    }
+                );
+            }
+        }
+    }
+    for k in unset {
+        st.env.remove(k);
+    }
+    for (k, v) in set {
+        st.env.insert(k.clone(), v.clone());
+    }
+    let out = st.env.clone();
+    save_state(paths, &state)?;
+    Ok(out)
 }
 
 /// Delete the plugin's directory and its state/lock entries. Nothing else.

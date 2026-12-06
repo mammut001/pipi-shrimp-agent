@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde_json::Value;
 
 use super::error_mapping::ClaudeHttpError;
@@ -6,7 +8,7 @@ use super::provider_adapter::ProviderCapabilities;
 use super::provider_adapter::{ProviderId, ResolvedProviderConfig};
 use super::telemetry::sanitize_endpoint;
 use super::tool_catalog::{convert_tools_to_openai_format, get_tools, merge_system_prompt};
-use crate::claude::message::{Message, ToolCall};
+use crate::claude::message::{ImageAttachment, Message, ToolCall};
 use crate::claude::provider::{anthropic_thinking, AnthropicThinking};
 
 mod artifacts;
@@ -15,7 +17,9 @@ mod openai_history;
 
 pub use self::artifacts::detect_artifacts;
 use self::cache::mark_cache_breakpoint;
-use self::openai_history::{build_openai_user_content, sanitize_openai_history_messages};
+use self::openai_history::{
+    build_openai_user_content, openai_image_part, sanitize_openai_history_messages,
+};
 
 const OPENAI_TOOL_CALL_PROTOCOL_ADDENDUM: &str = r#"## Tool Calling Protocol
 You MUST invoke tools via the OpenAI function-calling channel named tool_calls.
@@ -58,16 +62,7 @@ fn build_anthropic_user_content(message: &Message) -> Value {
     }
 
     if let Some(attachments) = &message.attachments {
-        for attachment in attachments {
-            content.push(serde_json::json!({
-                "type": "image",
-                "source": {
-                    "type": "base64",
-                    "media_type": attachment.mime,
-                    "data": attachment.data,
-                }
-            }));
-        }
+        content.extend(attachments.iter().map(anthropic_image_block));
     }
 
     if content.is_empty() {
@@ -77,15 +72,67 @@ fn build_anthropic_user_content(message: &Message) -> Value {
     }
 }
 
+fn anthropic_image_block(attachment: &ImageAttachment) -> Value {
+    serde_json::json!({
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": attachment.mime,
+            "data": attachment.data,
+        }
+    })
+}
+
+fn is_tool_result(message: &Message) -> bool {
+    message.role == "user"
+        && (message.content.starts_with("__TOOL_RESULT__:") || message.tool_call_id.is_some())
+}
+
+/// Images on tool results (screenshots) only go to providers that read images; the
+/// others get a note instead, so the request stays valid.
+fn tool_images_for<'a>(
+    config: &ResolvedProviderConfig,
+    messages: &'a [Message],
+) -> Cow<'a, [Message]> {
+    let unsupported = |m: &Message| is_tool_result(m) && has_image_attachments(m);
+    if config.capabilities.supports_vision || !messages.iter().any(unsupported) {
+        return Cow::Borrowed(messages);
+    }
+    Cow::Owned(
+        messages
+            .iter()
+            .map(|m| {
+                let mut m = m.clone();
+                if unsupported(&m) {
+                    m.attachments = None;
+                    m.content
+                        .push_str("\n[image not shown: this model does not accept images]");
+                }
+                m
+            })
+            .collect(),
+    )
+}
+
 pub fn format_messages_for_anthropic(messages: &[Message]) -> Vec<Value> {
     let mut formatted = Vec::new();
 
     for message in messages {
-        if message.role == "user"
-            && (message.content.starts_with("__TOOL_RESULT__:") || message.tool_call_id.is_some())
-        {
+        if is_tool_result(message) {
             let (tool_call_id, content) = extract_tool_result(message);
             if let Some((tool_call_id, content)) = tool_call_id.zip(content) {
+                // A tool_result may carry image blocks next to its text (an empty text
+                // block is rejected, so it is left out).
+                let content = match message.attachments.as_deref() {
+                    Some(images) if !images.is_empty() => Value::Array(
+                        (!content.is_empty())
+                            .then(|| serde_json::json!({ "type": "text", "text": content }))
+                            .into_iter()
+                            .chain(images.iter().map(anthropic_image_block))
+                            .collect(),
+                    ),
+                    _ => Value::String(content),
+                };
                 formatted.push(serde_json::json!({
                     "role": "user",
                     "content": [{
@@ -130,13 +177,26 @@ pub fn format_messages_for_anthropic(messages: &[Message]) -> Vec<Value> {
     formatted
 }
 
+/// OpenAI tool messages are text only: images the tools returned follow the run of
+/// tool messages as one user message.
+fn flush_tool_images(formatted: &mut Vec<Value>, pending: &mut Vec<&ImageAttachment>) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut content = vec![serde_json::json!({
+        "type": "text",
+        "text": "Images returned by the tool calls above.",
+    })];
+    content.extend(pending.drain(..).map(openai_image_part));
+    formatted.push(serde_json::json!({ "role": "user", "content": content }));
+}
+
 pub fn format_messages_for_openai(messages: &[Message]) -> Vec<Value> {
     let mut formatted = Vec::new();
+    let mut tool_images: Vec<&ImageAttachment> = Vec::new();
 
     for message in messages {
-        if message.role == "user"
-            && (message.content.starts_with("__TOOL_RESULT__:") || message.tool_call_id.is_some())
-        {
+        if is_tool_result(message) {
             let (tool_call_id, content) = extract_tool_result(message);
             if let Some((tool_call_id, content)) = tool_call_id.zip(content) {
                 formatted.push(serde_json::json!({
@@ -144,6 +204,7 @@ pub fn format_messages_for_openai(messages: &[Message]) -> Vec<Value> {
                     "tool_call_id": tool_call_id,
                     "content": content,
                 }));
+                tool_images.extend(message.attachments.iter().flatten());
             } else {
                 eprintln!(
                     "[request_builder] Dropping unparseable tool result (content_prefix={:?})",
@@ -152,6 +213,7 @@ pub fn format_messages_for_openai(messages: &[Message]) -> Vec<Value> {
             }
             continue;
         }
+        flush_tool_images(&mut formatted, &mut tool_images);
 
         if let Some(tool_calls) = &message.tool_calls {
             let mut assistant = serde_json::json!({
@@ -203,6 +265,7 @@ pub fn format_messages_for_openai(messages: &[Message]) -> Vec<Value> {
         }
         formatted.push(formatted_message);
     }
+    flush_tool_images(&mut formatted, &mut tool_images);
 
     formatted
 }
@@ -210,10 +273,9 @@ pub fn format_messages_for_openai(messages: &[Message]) -> Vec<Value> {
 fn build_openai_system_prompt(
     config: &ResolvedProviderConfig,
     system_prompt: Option<&str>,
-    allow_browser_tools: bool,
     no_tools: bool,
 ) -> String {
-    let mut merged = merge_system_prompt(system_prompt, allow_browser_tools);
+    let mut merged = merge_system_prompt(system_prompt);
     if !no_tools && config.capabilities.supports_tool_openai {
         merged.push_str("\n\n");
         merged.push_str(OPENAI_TOOL_CALL_PROTOCOL_ADDENDUM);
@@ -352,13 +414,12 @@ pub fn build_anthropic_body(
     config: &ResolvedProviderConfig,
     messages: &[Message],
     system_prompt: Option<&str>,
-    allow_browser_tools: bool,
     no_tools: bool,
     streaming: bool,
 ) -> Value {
     let thinking_enabled = config.capabilities.supports_thinking;
     let max_tokens = if thinking_enabled { 64_000 } else { 16_384 };
-    let mut formatted = format_messages_for_anthropic(messages);
+    let mut formatted = format_messages_for_anthropic(&tool_images_for(config, messages));
     if config.provider_id == ProviderId::Anthropic {
         mark_cache_breakpoint(&mut formatted);
     }
@@ -367,11 +428,11 @@ pub fn build_anthropic_body(
         "max_tokens": max_tokens,
         "stream": streaming,
         "messages": formatted,
-        "system": merge_system_prompt(system_prompt, allow_browser_tools),
+        "system": merge_system_prompt(system_prompt),
     });
 
     if !no_tools {
-        body["tools"] = serde_json::json!(get_tools(allow_browser_tools));
+        body["tools"] = serde_json::json!(get_tools());
     }
 
     if thinking_enabled {
@@ -399,13 +460,11 @@ pub fn build_openai_body(
     config: &ResolvedProviderConfig,
     messages: &[Message],
     system_prompt: Option<&str>,
-    allow_browser_tools: bool,
     no_tools: bool,
     streaming: bool,
 ) -> Value {
-    let system_content =
-        build_openai_system_prompt(config, system_prompt, allow_browser_tools, no_tools);
-    let mut openai_messages = format_messages_for_openai(messages);
+    let system_content = build_openai_system_prompt(config, system_prompt, no_tools);
+    let mut openai_messages = format_messages_for_openai(&tool_images_for(config, messages));
     openai_messages.insert(
         0,
         serde_json::json!({
@@ -430,10 +489,8 @@ pub fn build_openai_body(
 
     if !no_tools {
         let tool_strict = config.capabilities.supports_response_format_json_schema;
-        body["tools"] = serde_json::json!(convert_tools_to_openai_format(
-            &get_tools(allow_browser_tools),
-            tool_strict,
-        ));
+        body["tools"] =
+            serde_json::json!(convert_tools_to_openai_format(&get_tools(), tool_strict,));
         body["tool_choice"] = serde_json::json!("auto");
     }
 
@@ -468,13 +525,12 @@ pub fn estimate_request_input_tokens(
     provider_id: ProviderId,
     messages: &[Message],
     system_prompt: Option<&str>,
-    allow_browser_tools: bool,
 ) -> i32 {
     match provider_id {
         ProviderId::Anthropic => {
             let formatted = format_messages_for_anthropic(messages);
             estimate_messages_tokens(&formatted)
-                + estimate_tokens(&merge_system_prompt(system_prompt, allow_browser_tools))
+                + estimate_tokens(&merge_system_prompt(system_prompt))
         }
         _ => {
             let mut formatted = format_messages_for_openai(messages);
@@ -482,7 +538,7 @@ pub fn estimate_request_input_tokens(
                 0,
                 serde_json::json!({
                     "role": "system",
-                    "content": merge_system_prompt(system_prompt, allow_browser_tools),
+                    "content": merge_system_prompt(system_prompt),
                 }),
             );
             estimate_messages_tokens(&formatted)

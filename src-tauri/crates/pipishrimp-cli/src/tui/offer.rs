@@ -215,8 +215,10 @@ impl ChatState {
         input: &str,
     ) -> AfterInstall {
         self.context.set_plugins(registry);
-        let entries = crate::plugin_cmds::tui_command_entries(self.context.plugins());
-        self.catalog.extend(entries);
+        // The plugin's own entries replace its "not installed yet" ones.
+        let mut entries = crate::plugin_cmds::tui_command_entries(self.context.plugins());
+        entries.extend(crate::plugin_cmds::tui_installable_entries());
+        self.catalog.reset_plugin_entries(entries);
         let word = input.split_whitespace().next().unwrap_or(input).to_string();
         match self.context.plugins().expand_command(input) {
             Some(exp) if !self.busy => AfterInstall::Run {

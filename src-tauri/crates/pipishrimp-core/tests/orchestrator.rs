@@ -416,6 +416,7 @@ fn tool_result(events: &[pipishrimp_protocol::EventEnvelope], id: &str) -> (Stri
                 id: i,
                 content,
                 is_error,
+                ..
             } if i == id => Some((content.clone(), *is_error)),
             _ => None,
         })

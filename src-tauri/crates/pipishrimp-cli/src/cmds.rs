@@ -647,9 +647,84 @@ fn doctor_providers(c: &mut Check<'_>, list: &[pipishrimp_plugins::PluginStatus]
 }
 
 /// `pipishrimp context`: list discovered project context files (no model call).
-pub fn context(loader: &crate::session::ContextLoader, out: &mut dyn Write) -> i32 {
+pub fn context(loader: &crate::session::ContextLoader, prompt: bool, out: &mut dyn Write) -> i32 {
+    if prompt {
+        if let Some(p) = loader.system_prompt() {
+            let _ = write!(out, "{p}");
+        }
+        return 0;
+    }
     let _ = writeln!(out, "{}", loader.describe());
     0
+}
+
+/// `plugin commands`: `[{name, plugin, description, argumentHint}]`, `name` as it must be typed.
+pub fn plugin_commands(loader: &crate::session::ContextLoader, out: &mut dyn Write) -> i32 {
+    let mut list: Vec<serde_json::Value> = loader
+        .plugins()
+        .commands()
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "name": if c.ambiguous { &c.qualified_name } else { &c.name },
+                "plugin": c.plugin,
+                "description": c.description,
+                "argumentHint": c.argument_hint,
+            })
+        })
+        .collect();
+    // Commands of published plugins that are not installed: sending one offers the install.
+    let taken: std::collections::HashSet<String> = loader
+        .plugins()
+        .commands()
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+    for (plugin, name, description) in crate::plugin_cmds::installable_commands() {
+        if !taken.contains(&name) {
+            list.push(serde_json::json!({
+                "name": name,
+                "plugin": plugin,
+                "description": crate::plugin_cmds::installable_description(&plugin, &description),
+                "argumentHint": null,
+                "installed": false,
+            }));
+        }
+    }
+    let _ = writeln!(out, "{}", serde_json::Value::Array(list));
+    0
+}
+
+/// `plugin expand <input>`: `{prompt, notice}` for a plugin command, exit 1 for anything else
+/// (with `{hint, plugin}` when an uninstalled plugin provides the command).
+pub fn plugin_expand(
+    loader: &crate::session::ContextLoader,
+    input: &str,
+    out: &mut dyn Write,
+) -> i32 {
+    match loader.plugins().expand_command(input) {
+        Some(x) => {
+            let _ = writeln!(
+                out,
+                "{}",
+                serde_json::json!({"prompt": x.prompt, "notice": x.notice})
+            );
+            0
+        }
+        // Not a command; if an uninstalled plugin provides it, say which (as `run` does), so the
+        // desktop can offer to install it like the TUI does.
+        None => {
+            if let Some((plugin, word)) = crate::plugin_cmds::missing_plugin(input) {
+                let hint = pipishrimp_plugins::suggest::headless_hint(&word, &plugin);
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    serde_json::json!({ "hint": hint, "plugin": plugin })
+                );
+            }
+            1
+        }
+    }
 }
 
 /// Reads the schema version read-only: never creates, migrates or writes.
@@ -1027,11 +1102,59 @@ mod tests {
     }
 
     #[test]
+    fn plugin_commands_and_expand_for_gui_clients() {
+        use pipishrimp_plugins::{install, Consent, InstallOptions, LoadOptions, Paths};
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: t.path().join("cfg"),
+            data_dir: t.path().join("data"),
+        };
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pipishrimp-plugins/tests/fixtures/docs-skills");
+        let o = InstallOptions {
+            link: false,
+            force: false,
+            cli_version: "0.0.6".into(),
+            reserved_commands: vec![],
+            consent: Consent::Yes,
+            extra: Default::default(),
+        };
+        install(&paths, &fixture, o, &mut Vec::new())
+            .unwrap()
+            .unwrap();
+        let mut lo = LoadOptions::new("0.0.6", vec![]);
+        lo.paths = Some(paths);
+        lo.workdir = Some("/w".into());
+        let mut l = crate::session::ContextLoader::default();
+        l.set_plugins(pipishrimp_plugins::PluginRegistry::load(lo));
+
+        let mut out = Vec::new();
+        assert_eq!(plugin_commands(&l, &mut out), 0);
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v[0]["name"], "review");
+        assert_eq!(v[0]["plugin"], "docs-skills");
+
+        let mut out = Vec::new();
+        assert_eq!(plugin_expand(&l, "/review the auth module", &mut out), 0);
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert!(
+            v["prompt"].as_str().unwrap().contains("the auth module"),
+            "{v}"
+        );
+        assert!(v["notice"].as_str().unwrap().contains("docs-skills"));
+
+        let mut out = Vec::new();
+        assert_eq!(plugin_expand(&l, "/nope x", &mut out), 1);
+        assert_eq!(plugin_expand(&l, "plain text", &mut out), 1);
+        assert!(out.is_empty());
+    }
+
+    #[test]
     fn context_cmd_reports_disabled_empty_and_files() {
         use pipishrimp_runtime::context_files::{DiscoverOptions, Limits};
         let mut out = Vec::new();
         assert_eq!(
-            context(&crate::session::ContextLoader::default(), &mut out),
+            context(&crate::session::ContextLoader::default(), false, &mut out),
             0
         );
         assert!(String::from_utf8(out).unwrap().contains("disabled"));
@@ -1048,16 +1171,22 @@ mod tests {
             })
         };
         let mut out = Vec::new();
-        context(&mk(&cwd), &mut out);
+        context(&mk(&cwd), false, &mut out);
         assert!(String::from_utf8(out).unwrap().contains("no context files"));
+        let mut out = Vec::new();
+        context(&mk(&cwd), true, &mut out);
+        assert!(out.is_empty(), "no prompt without context files");
         std::fs::write(cwd.join("AGENTS.md"), "hi").unwrap();
         let l = mk(&cwd);
         let mut out = Vec::new();
-        context(&l, &mut out);
+        context(&l, false, &mut out);
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "context: ./AGENTS.md (2 B)\n"
         );
+        let mut out = Vec::new();
+        context(&l, true, &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), l.system_prompt().unwrap());
         assert!(l
             .system_prompt()
             .unwrap()

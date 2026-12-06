@@ -78,7 +78,9 @@ cat >/dev/null"#;
     let (b, rec) = bridge();
     b.start_with(sh(script)).await.unwrap();
     // second start must not spawn (this factory would fail)
-    b.start_with(|| Err("must not spawn twice".into())).await.unwrap();
+    b.start_with(|| Err("must not spawn twice".into()))
+        .await
+        .unwrap();
     for _ in 0..100 {
         if rec.events().len() >= 2 {
             break;
@@ -97,15 +99,24 @@ cat >/dev/null"#;
 async fn child_exit_fails_pending_emits_exit_and_allows_restart() {
     let (b, rec) = bridge();
     b.start_with(sh("read l; exit 3")).await.unwrap();
-    let err = timeout(Duration::from_secs(10), b.request("m", json!({}))).await.unwrap().unwrap_err();
-    assert!(serde_json::from_str::<Value>(&err).unwrap()["message"].as_str().is_some());
+    let err = timeout(Duration::from_secs(10), b.request("m", json!({})))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(serde_json::from_str::<Value>(&err).unwrap()["message"]
+        .as_str()
+        .is_some());
     for _ in 0..100 {
         if rec.events().iter().any(|e| e.0 == EVENT_EXIT) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let exit = rec.events().into_iter().find(|e| e.0 == EVENT_EXIT).expect("core-exit");
+    let exit = rec
+        .events()
+        .into_iter()
+        .find(|e| e.0 == EVENT_EXIT)
+        .expect("core-exit");
     assert_eq!(exit.1["code"], 3);
     // after exit, requests fail fast and start respawns
     assert!(b.request("m", json!({})).await.is_err());
@@ -114,10 +125,18 @@ async fn child_exit_fails_pending_emits_exit_and_allows_restart() {
 read l; echo "{{\"jsonrpc\":\"2.0\",\"id\":$(idof "$l"),\"result\":\"again\"}}"; cat >/dev/null"#
     );
     b.start_with(sh(&again)).await.unwrap();
-    let r = timeout(Duration::from_secs(10), b.request("m", json!({}))).await.unwrap().unwrap();
+    let r = timeout(Duration::from_secs(10), b.request("m", json!({})))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(r, json!("again"));
     b.stop().await.unwrap();
-    let last = rec.events().into_iter().filter(|e| e.0 == EVENT_EXIT).last().unwrap();
+    let last = rec
+        .events()
+        .into_iter()
+        .filter(|e| e.0 == EVENT_EXIT)
+        .last()
+        .unwrap();
     assert_eq!(last.1["reason"], "stopped");
 }
 
@@ -131,7 +150,12 @@ async fn request_before_start_errors() {
 
 async fn wait_for(rec: &Rec, n: usize, event: &str) -> Vec<Value> {
     for _ in 0..200 {
-        let got: Vec<Value> = rec.events().into_iter().filter(|e| e.0 == event).map(|e| e.1).collect();
+        let got: Vec<Value> = rec
+            .events()
+            .into_iter()
+            .filter(|e| e.0 == event)
+            .map(|e| e.1)
+            .collect();
         if got.len() >= n {
             return got;
         }
@@ -154,14 +178,27 @@ cat >/dev/null"#;
     let (b, rec) = bridge();
     b.start_with(sh(script)).await.unwrap();
     let reqs = wait_for(&rec, 2, EVENT_REQUEST).await;
-    assert_eq!(reqs[0], json!({"id": 1, "method": "capability.invoke", "params": {"tool": "browser_get_page"}}));
+    assert_eq!(
+        reqs[0],
+        json!({"id": 1, "method": "capability.invoke", "params": {"tool": "browser_get_page"}})
+    );
     // notification: no id
-    assert_eq!(reqs[1], json!({"method": "capability.cancel", "params": {"requestId": "cap-1"}}));
+    assert_eq!(
+        reqs[1],
+        json!({"method": "capability.cancel", "params": {"requestId": "cap-1"}})
+    );
     // nothing was mistaken for an event/response
     assert!(rec.events().iter().all(|e| e.0 != EVENT_CORE));
 
-    b.respond(json!(1), Ok(json!({"content": "PAGE", "isError": false}))).await.unwrap();
-    b.respond(json!("cap-2"), Err(json!({"code": -32003, "message": "no browser", "data": {"a": 1}}))).await.unwrap();
+    b.respond(json!(1), Ok(json!({"content": "PAGE", "isError": false})))
+        .await
+        .unwrap();
+    b.respond(
+        json!("cap-2"),
+        Err(json!({"code": -32003, "message": "no browser", "data": {"a": 1}})),
+    )
+    .await
+    .unwrap();
     let echoes = wait_for(&rec, 2, EVENT_CORE).await;
     assert_eq!(
         echoes[0]["echo"],
@@ -178,11 +215,20 @@ cat >/dev/null"#;
 async fn respond_normalizes_bad_errors_and_rejects_bad_ids_and_stopped_core() {
     let script = r#"read r; echo "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"echo\":$r}}"; cat >/dev/null"#;
     let (b, rec) = bridge();
-    assert!(b.respond(json!("x"), Ok(json!(null))).await.unwrap_err().contains("not started"));
+    assert!(b
+        .respond(json!("x"), Ok(json!(null)))
+        .await
+        .unwrap_err()
+        .contains("not started"));
     b.start_with(sh(script)).await.unwrap();
-    assert!(b.respond(json!({"no": "good"}), Ok(json!(null))).await.is_err());
+    assert!(b
+        .respond(json!({"no": "good"}), Ok(json!(null)))
+        .await
+        .is_err());
     assert!(b.respond(Value::Null, Ok(json!(null))).await.is_err());
-    b.respond(json!("cap-9"), Err(json!("plain string failure"))).await.unwrap();
+    b.respond(json!("cap-9"), Err(json!("plain string failure")))
+        .await
+        .unwrap();
     let echo = wait_for(&rec, 1, EVENT_CORE).await.remove(0);
     assert_eq!(echo["echo"]["error"]["code"], -32603);
     assert_eq!(echo["echo"]["error"]["message"], "plain string failure");

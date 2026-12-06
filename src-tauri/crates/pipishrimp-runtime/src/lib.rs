@@ -7,6 +7,7 @@
 //! * [`EngineLlmClient`]: `LlmClient` over the engine streaming HTTP client.
 
 pub mod context_files;
+pub mod cut_replies;
 pub mod llm;
 pub mod models;
 pub mod plugin_mcp;
@@ -16,6 +17,7 @@ pub mod pricing;
 pub mod provider;
 pub mod serve;
 pub mod store;
+pub mod tool_image;
 pub mod tools;
 
 pub use llm::EngineLlmClient;

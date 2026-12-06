@@ -80,7 +80,6 @@ pub async fn send_request_impl(
     streaming: bool,
     no_tools: bool,
     window: Option<SharedEventSink>,
-    allow_browser_tools: bool,
     session_id: Option<&str>,
     provider_hint: Option<&str>,
     api_format_hint: Option<&str>,
@@ -120,21 +119,9 @@ pub async fn send_request_impl(
         }
     }
     let mut body = if streaming {
-        adapter.build_stream_body(
-            &config,
-            messages,
-            system_prompt,
-            no_tools,
-            allow_browser_tools,
-        )
+        adapter.build_stream_body(&config, messages, system_prompt, no_tools)
     } else {
-        adapter.build_body(
-            &config,
-            messages,
-            system_prompt,
-            no_tools,
-            allow_browser_tools,
-        )
+        adapter.build_body(&config, messages, system_prompt, no_tools)
     };
     if let Some(record) = body.as_object_mut() {
         if !config.capabilities.accepts_reasoning_param {
@@ -224,12 +211,8 @@ pub async fn send_request_impl(
             })
         );
     }
-    let estimated_input = estimate_request_input_tokens(
-        config.provider_id,
-        messages,
-        system_prompt,
-        allow_browser_tools,
-    );
+    let estimated_input =
+        estimate_request_input_tokens(config.provider_id, messages, system_prompt);
     let telemetry = ClaudeHttpTelemetry::start(provider_label(config.provider_id), model, &url);
 
     // AUDIT-FIX [fix-2#4][fix-2#9] — Share the request body across retries
@@ -321,7 +304,6 @@ pub async fn send_streaming_request(
     system_prompt: Option<&str>,
     no_tools: bool,
     window: SharedEventSink,
-    allow_browser_tools: bool,
     session_id: &str,
     provider_hint: Option<&str>,
     api_format_hint: Option<&str>,
@@ -371,7 +353,6 @@ pub async fn send_streaming_request(
             true,
             no_tools,
             Some(window),
-            allow_browser_tools,
             Some(session_id),
             provider_hint,
             api_format_hint,

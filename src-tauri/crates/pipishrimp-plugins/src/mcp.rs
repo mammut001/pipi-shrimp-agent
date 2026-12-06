@@ -239,24 +239,39 @@ pub fn validate_decls(servers: &[McpServerDecl]) -> Result<()> {
     Ok(())
 }
 
-/// Replace `{workdir}` and `{plugin_dir}` in one pass (substituted text is never re-expanded).
-/// Any other `{...}` stays literal.
-pub fn substitute(s: &str, workdir: &str, plugin_dir: &str) -> String {
+/// Values of the placeholders allowed in `args` and `env`.
+#[derive(Debug, Clone, Copy)]
+pub struct Placeholders<'a> {
+    /// `{workdir}`: the session's working directory.
+    pub workdir: &'a str,
+    /// `{plugin_dir}`: the installed package (read-only by convention).
+    pub plugin_dir: &'a str,
+    /// `{data_dir}`: `<data dir>/plugins/<plugin>/data`, the plugin's own writable directory.
+    /// It survives updates and is deleted with the plugin.
+    pub data_dir: &'a str,
+}
+
+/// Replace `{workdir}`, `{plugin_dir}` and `{data_dir}` in one pass (substituted text is never
+/// re-expanded). Any other `{...}` stays literal.
+pub fn substitute(s: &str, ph: &Placeholders<'_>) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
-    while let Some(i) = rest.find('{') {
+    'outer: while let Some(i) = rest.find('{') {
         out.push_str(&rest[..i]);
         let tail = &rest[i..];
-        if let Some(t) = tail.strip_prefix("{workdir}") {
-            out.push_str(workdir);
-            rest = t;
-        } else if let Some(t) = tail.strip_prefix("{plugin_dir}") {
-            out.push_str(plugin_dir);
-            rest = t;
-        } else {
-            out.push('{');
-            rest = &tail[1..];
+        for (key, value) in [
+            ("{workdir}", ph.workdir),
+            ("{plugin_dir}", ph.plugin_dir),
+            ("{data_dir}", ph.data_dir),
+        ] {
+            if let Some(t) = tail.strip_prefix(key) {
+                out.push_str(value);
+                rest = t;
+                continue 'outer;
+            }
         }
+        out.push('{');
+        rest = &tail[1..];
     }
     out.push_str(rest);
     out
@@ -264,18 +279,15 @@ pub fn substitute(s: &str, workdir: &str, plugin_dir: &str) -> String {
 
 impl McpServerDecl {
     /// Args with placeholders expanded.
-    pub fn resolved_args(&self, workdir: &str, plugin_dir: &str) -> Vec<String> {
-        self.args
-            .iter()
-            .map(|a| substitute(a, workdir, plugin_dir))
-            .collect()
+    pub fn resolved_args(&self, ph: &Placeholders<'_>) -> Vec<String> {
+        self.args.iter().map(|a| substitute(a, ph)).collect()
     }
 
     /// Env table with placeholders expanded.
-    pub fn resolved_env(&self, workdir: &str, plugin_dir: &str) -> BTreeMap<String, String> {
+    pub fn resolved_env(&self, ph: &Placeholders<'_>) -> BTreeMap<String, String> {
         self.env
             .iter()
-            .map(|(k, v)| (k.clone(), substitute(v, workdir, plugin_dir)))
+            .map(|(k, v)| (k.clone(), substitute(v, ph)))
             .collect()
     }
 }
@@ -293,12 +305,34 @@ fn is_executable(p: &Path) -> bool {
 }
 
 /// Find `name` in a PATH-style list. `None` when absent or not executable.
+///
+/// On Windows a bare name is looked up the way a terminal does (`npx` finds `npx.cmd`), see
+/// [`windows_names`].
 pub fn find_on_path(name: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
     let path_var = path_var?;
+    let names = if cfg!(windows) {
+        windows_names(name)
+    } else {
+        vec![name.to_string()]
+    };
     std::env::split_paths(path_var)
         .filter(|d| !d.as_os_str().is_empty() && d.is_absolute())
-        .map(|d| d.join(name))
+        .flat_map(|d| names.iter().map(move |n| d.join(n)))
         .find(|c| is_executable(c))
+}
+
+/// The files Windows can start for a command name, in the order a terminal tries them in each
+/// directory: `npx` -> `npx.com`, `npx.exe`, `npx.bat`, `npx.cmd`. Never the bare name: the
+/// extensionless `npx` that Node.js installs next to `npx.cmd` is a script for Git Bash, which
+/// Windows cannot start. A `.bat` / `.cmd` runs through `cmd.exe`, with the arguments escaped by
+/// the standard library.
+fn windows_names(name: &str) -> Vec<String> {
+    const RUNNABLE: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
+    let lower = name.to_ascii_lowercase();
+    if RUNNABLE.iter().any(|e| lower.ends_with(e)) {
+        return vec![name.to_string()];
+    }
+    RUNNABLE.iter().map(|e| format!("{name}{e}")).collect()
 }
 
 /// Resolve the executable of a server: a packaged file (must exist, be a regular
@@ -332,10 +366,24 @@ pub fn resolve_command_str(
             }
             Ok(fs::canonicalize(&p)?)
         }
-        CommandRef::Path(name) => find_on_path(name, path_var).ok_or_else(|| {
-            anyhow!("command '{name}' was not found on PATH (install it, or ship the server inside the package)")
+        CommandRef::Path(name) => find_on_path(name, path_var).ok_or_else(|| match install_hint(name) {
+            Some(hint) => anyhow!("command '{name}' was not found on PATH: {hint}"),
+            None => anyhow!("command '{name}' was not found on PATH (install it, or ship the server inside the package)"),
         }),
     }
+}
+
+/// What to install for a launcher that plugin servers commonly use (`npx` -> Node.js).
+fn install_hint(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "npx" | "node" | "npm" => "install Node.js 20 or newer (it provides npx), then restart",
+        "uvx" | "uv" => "install uv (https://docs.astral.sh/uv/), then restart",
+        "python3" | "python" => "install Python 3, then restart",
+        "docker" => "install Docker, then restart",
+        "bunx" | "bun" => "install Bun, then restart",
+        "deno" => "install Deno, then restart",
+        _ => return None,
+    })
 }
 
 /// File checks used by `Manifest::validate_files` (install and every load): packaged
@@ -443,6 +491,10 @@ pub struct McpServerEntry {
     pub decl: McpServerDecl,
     /// Parent environment variables the manifest asks to pass through (`permissions.env`).
     pub permissions_env: Vec<String>,
+    /// The user's values for some of those (`pipishrimp plugin env`), used instead of the parent's.
+    pub user_env: std::collections::BTreeMap<String, String>,
+    /// The plugin ships skills: its tools are offered once one of them is loaded.
+    pub has_skills: bool,
 }
 
 #[cfg(test)]
@@ -482,8 +534,8 @@ env = ["HOME_OVERRIDE"]
         assert_eq!(s.command_ref(), CommandRef::Path("npx"));
         assert_eq!(s.timeout_secs(), 30);
         assert_eq!(s.tools[0].risk, Some(ToolRisk::Low));
-        assert_eq!(s.resolved_args("/w", "/p"), vec!["-y", "server", "/w"]);
-        assert_eq!(s.resolved_env("/w", "/p")["DIR"], "/p/data");
+        assert_eq!(s.resolved_args(&ph("/w", "/p")), vec!["-y", "server", "/w"]);
+        assert_eq!(s.resolved_env(&ph("/w", "/p"))["DIR"], "/p/data");
         assert_eq!(m.provides(), "1 MCP server");
     }
 
@@ -564,17 +616,28 @@ env = ["HOME_OVERRIDE"]
         assert!(err(&servers).contains("more than 8"));
     }
 
+    fn ph<'a>(w: &'a str, p: &'a str) -> Placeholders<'a> {
+        Placeholders {
+            workdir: w,
+            plugin_dir: p,
+            data_dir: "/d",
+        }
+    }
+
     #[test]
-    fn placeholders_are_single_pass_and_only_two() {
-        assert_eq!(substitute("{workdir}/x", "/w", "/p"), "/w/x");
-        assert_eq!(substitute("{plugin_dir}:{workdir}", "/w", "/p"), "/p:/w");
+    fn placeholders_are_single_pass_and_only_three() {
+        assert_eq!(substitute("{workdir}/x", &ph("/w", "/p")), "/w/x");
+        assert_eq!(
+            substitute("{plugin_dir}:{workdir}:{data_dir}", &ph("/w", "/p")),
+            "/p:/w:/d"
+        );
         // the substituted text is never expanded again
         assert_eq!(
-            substitute("{workdir}", "/a/{plugin_dir}", "/p"),
+            substitute("{workdir}", &ph("/a/{plugin_dir}", "/p")),
             "/a/{plugin_dir}"
         );
-        assert_eq!(substitute("{other} {", "/w", "/p"), "{other} {");
-        assert_eq!(substitute("{{workdir}}", "/w", "/p"), "{/w}");
+        assert_eq!(substitute("{other} {", &ph("/w", "/p")), "{other} {");
+        assert_eq!(substitute("{{workdir}}", &ph("/w", "/p")), "{/w}");
     }
 
     #[cfg(unix)]
@@ -613,8 +676,25 @@ env = ["HOME_OVERRIDE"]
         assert!(resolve_command(&decl("server"), &root, Some(&path)).is_ok());
         let e = resolve_command(&decl("server"), &root, None).unwrap_err();
         assert!(e.to_string().contains("not found on PATH"), "{e}");
+        // launchers people install themselves say what to install
+        let e = resolve_command(&decl("npx"), &root, Some(&path)).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "command 'npx' was not found on PATH: install Node.js 20 or newer (it provides npx), then restart"
+        );
         assert!(check_files(&[decl("bin/server")], &root).is_ok());
         assert!(check_files(&[decl("bin/missing")], &root).is_err());
         assert!(check_files(&[decl("npx")], &root).is_ok());
+    }
+
+    #[test]
+    fn windows_looks_for_what_it_can_start() {
+        assert_eq!(
+            windows_names("npx"),
+            ["npx.com", "npx.exe", "npx.bat", "npx.cmd"]
+        );
+        assert_eq!(windows_names("npx.cmd"), ["npx.cmd"]);
+        assert_eq!(windows_names("Server.EXE"), ["Server.EXE"]);
+        assert_eq!(windows_names("server.js")[3], "server.js.cmd");
     }
 }

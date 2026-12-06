@@ -1,7 +1,124 @@
 {
   "schema": 1,
-  "updated": "2026-12-03",
+  "updated": "2026-12-06",
   "plugins": [
+    {
+      "name": "browser",
+      "description": "Browser automation: a real Chrome window the agent can read and click (Playwright MCP)",
+      "license": "Apache-2.0",
+      "versions": [
+        {
+          "version": "1.0.0",
+          "url": "packages/browser-1.0.0.tar.gz",
+          "sha256": "e9f528d6f8358d9e882f2237034ed98b485c4ab3a8c212d6d93ca86f3f6c0b7a",
+          "size": 4283,
+          "compat": {
+            "pipishrimp": ">=0.1.1",
+            "protocol": 1
+          },
+          "provides": {
+            "skills": [
+              "skills/web-browsing"
+            ],
+            "commands": [
+              "browse"
+            ],
+            "mcp_servers": [
+              "playwright"
+            ]
+          },
+          "permissions": {
+            "fs_read": [
+              "{workdir}"
+            ],
+            "fs_write": [
+              "{data_dir}"
+            ],
+            "network": [
+              "*"
+            ],
+            "exec": true,
+            "env": [
+              "HTTPS_PROXY",
+              "HTTP_PROXY",
+              "NO_PROXY",
+              "https_proxy",
+              "http_proxy",
+              "no_proxy",
+              "PLAYWRIGHT_MCP_BROWSER",
+              "PLAYWRIGHT_MCP_EXECUTABLE_PATH",
+              "PLAYWRIGHT_MCP_HEADLESS"
+            ]
+          }
+        }
+      ],
+      "suggest": {
+        "commands": [
+          "browse"
+        ],
+        "keywords": [
+          "open the page",
+          "screenshot the site"
+        ],
+        "file_globs": []
+      }
+    },
+    {
+      "name": "chrome",
+      "description": "Let the agent use the Chrome you already have open, with your logins (Chrome DevTools MCP, Chrome 144+)",
+      "license": "Apache-2.0",
+      "versions": [
+        {
+          "version": "1.0.0",
+          "url": "packages/chrome-1.0.0.tar.gz",
+          "sha256": "0522bb73e570b31395cf9ff4378d045f0a0310ec764cda4463975551b5800fc2",
+          "size": 2728,
+          "compat": {
+            "pipishrimp": ">=0.1.0",
+            "protocol": 1
+          },
+          "provides": {
+            "skills": [
+              "skills/your-chrome"
+            ],
+            "commands": [
+              "chrome"
+            ],
+            "mcp_servers": [
+              "devtools"
+            ]
+          },
+          "permissions": {
+            "fs_read": [
+              "{workdir}"
+            ],
+            "fs_write": [],
+            "network": [
+              "*"
+            ],
+            "exec": true,
+            "env": [
+              "HTTPS_PROXY",
+              "HTTP_PROXY",
+              "NO_PROXY",
+              "https_proxy",
+              "http_proxy",
+              "no_proxy"
+            ]
+          }
+        }
+      ],
+      "suggest": {
+        "commands": [
+          "chrome"
+        ],
+        "keywords": [
+          "my chrome",
+          "my logged-in browser"
+        ],
+        "file_globs": []
+      }
+    },
     {
       "name": "docs-skills",
       "description": "Documentation writing skill and a /review prompt",

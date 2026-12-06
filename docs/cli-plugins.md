@@ -39,15 +39,17 @@ A complete example package lives in
 | `plugin list` | Table: NAME, VERSION, ENABLED, PROVIDES, SOURCE; problems are listed below it. |
 | `plugin info <name>` | Manifest summary, status, declared permissions. |
 | `plugin enable <name>` / `disable <name>` | Toggle in `plugins.toml`. |
+| `plugin env <name> [KEY=VALUE ...] [--unset KEY]` | Show or set values for variables the plugin's `permissions.env` lists (others are refused), kept in `plugins.toml` (`[plugins.<name>.env]`, kept across updates) and used instead of the parent's from the next turn on: `plugin env browser PLAYWRIGHT_MCP_BROWSER=msedge`. |
 | `plugin remove <name>` | Delete the plugin directory and its state/lock entries; nothing else. |
 | `--no-plugins` (global) or `PIPISHRIMP_NO_PLUGINS=1` | Load no plugins for this run: no skills, no commands, no `load_skill`. |
 | `--offline` (global) or `PIPISHRIMP_OFFLINE=1` | Plugin commands never touch the network: the registry index comes from the cache only, packages can only come from a local registry. |
 
 ### Where the registry is
 
-In order: env `PIPISHRIMP_PLUGIN_INDEX`, then `config.toml`, then the built-in default
-(`https://raw.githubusercontent.com/mammut001/pipishrimp-plugins/main/index.json`, **not published yet**:
-until it is, registry commands print that the registry is not published yet and how to point somewhere else).
+In order: env `PIPISHRIMP_PLUGIN_INDEX`, then `config.toml`, then the built-in default: this repository's
+`packaging/plugin-registry` on `main`
+(`https://raw.githubusercontent.com/mammut001/pipi-shrimp-agent/main/packaging/plugin-registry/index.json`).
+A plugin is published by merging its package and index entry to `main`.
 
 ```toml
 # config.toml
@@ -82,8 +84,10 @@ immediately (the plugin list, the `/` menu and the skills block of the system pr
 original input is run. `n`, Esc or Enter at the first question dismisses the offer and remembers it in
 `plugins.toml` (`[suggestions] dismissed = [...]`); each plugin is offered at most once per session.
 Nothing is fetched before the first `y` and nothing is installed without the second. Offline or an
-unreachable registry gives a one-line message. The built-in hints cover `docs-skills`, `orchestrator`,
-`browser` and `mcp-tools`. In headless mode `pipishrimp run "/review x"` prints
+unreachable registry gives a one-line message. The built-in hints cover the plugins published in the default
+registry: `docs-skills` (`/review`), `browser` (`/browse`) and `chrome` (`/chrome`). Their commands are in the `/`
+menu before they are installed, marked "not installed: asks first", so they can be found; the desktop app offers
+them the same way (a first yes, then the CLI's summary in a native dialog). In headless mode `pipishrimp run "/review x"` prints
 `hint: /review is provided by the "docs-skills" plugin: pipishrimp plugin install docs-skills` on stderr and
 sends the text unchanged. `/plugins` in the chat lists the installed plugins and their state.
 
@@ -188,21 +192,40 @@ tools = [                               # what you claim about the server's tool
 - `command` is either a bare executable name (looked up on `PATH`, never through a shell) or a path **relative
   to the package** (contains a `/`, e.g. `./bin/server.py`). A packaged file must exist, be executable, and stay
   inside the package: no `..`, no absolute path, no symlinks. The process is exec'd directly with the given args.
-- `{workdir}` (the session's working directory) and `{plugin_dir}` (the installed package) are replaced in `args`
-  and `env` values only. Other braces are left alone.
+- `{workdir}` (the session's working directory), `{plugin_dir}` (the installed package) and `{data_dir}`
+  (`<data dir>/plugins/<name>/data`, the plugin's own writable folder: created on first start, kept across
+  updates, deleted with the plugin; pipishrimp 0.1.1+) are replaced in `args` and `env` values only. Other
+  braces are left alone.
 - **When it runs.** Installing and `plugin info` / `doctor` never start anything. The first model turn of a session
-  starts the servers of enabled plugins (the model needs their tool list) and `--no-plugins` starts none. Servers
-  stop when the CLI exits (graceful, then the whole process group is killed, so children never outlive it).
+  starts the servers of enabled plugins (the model needs their tool list; the turn waits up to the server's
+  `timeout_secs`, at most 120 s for its first start in the process, which may download it, and 30 s for a restart)
+  and `--no-plugins` starts none. Servers
+  stop when the CLI exits (graceful, then the whole process group is killed, so children never outlive it; on
+  Windows the process tree, with `taskkill /T`, and servers run with a hidden console of their own).
+  A plugin installed, enabled, updated or removed while the core keeps running (the desktop app) takes effect at the
+  next turn: its servers start, or those of a removed or disabled plugin are stopped; unchanged servers keep running.
 - **Environment.** The server starts from an empty environment: only `PATH HOME LANG LC_ALL TERM TMPDIR`, the
-  manifest's `env`, and the parent variables listed in `permissions.env` are passed. API keys, tokens and other
+  manifest's `env`, and the parent variables listed in `permissions.env` (or the value set for one with `plugin env`)
+  are passed. On Windows also the system and
+  profile folders Node.js and the programs it starts need (`SYSTEMROOT`, `COMSPEC`, `PATHEXT`, `TEMP`, `TMP`,
+  `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `PROGRAMDATA`, `PROGRAMFILES`, ...). API keys, tokens and other
   secrets (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*PASSWORD*`, `AWS_*`, `ANTHROPIC_*`, `OPENAI_*`, ...) reach it only if the
   plugin lists them in `permissions.env`, which `doctor` flags. The working directory is the session directory.
 - **Tools.** Each tool appears to the model as `<plugin>__<server>__<tool>` (letters, digits, `_` and `-`, at most
   64 characters; a name that was shortened or collides gets an 8-character hash suffix). It can never replace a
-  built-in tool. Every call goes through the normal permission prompt. What the manifest claims is clamped: a tool
+  built-in tool. When the plugin also ships skills, its tools are offered once the session has loaded one of
+  them (`/browse` asks for that), or called one of the tools before; a task that never needs the plugin does not
+  carry its schemas (the browser's are 20 KB) in every request. Every call goes through the normal permission prompt; "allow for this session" on a low- or
+  medium-risk tool covers all of its server's tools up to medium risk (high-risk ones are asked one by one). What the manifest claims is clamped: a tool
   that is not listed in `tools`, or not declared `read_only = true`, is not read-only; unlisted tools are high risk
   and any not-read-only tool is at least medium. Descriptions are cut to 1 KiB, schemas must be object schemas of at
   most 16 KiB (others are dropped), and results are capped at 64 KiB and shown to the model as untrusted data.
+  A longer result is cut after its last whole line before 64 KiB and kept whole (up to 4 MiB, the 8 newest per
+  process, readable only by the session that got it): a note under it tells the model to read on, or search all
+  of it, with the built-in `read_cut_output` tool (read-only, offered while any plugin tool is).
+  Image blocks (PNG, JPEG, GIF, WebP; at most two per result, ~2.6 MB and 8000 px a side) are passed to models
+  that read images and shown in the desktop app; other models get a note (see
+  `docs/design/browser-automation.md` for how a model's image support is decided).
 - **Failures.** A crashed server is restarted on the next call, at most 3 times within 5 minutes; after that it is
   `failed` for the rest of the session: its tools answer with a clear error, and one notice is printed (stderr in
   `run`, the status line in the TUI). Per-call timeouts stop and restart the server. Cancelling a turn abandons the
@@ -247,9 +270,10 @@ tools = [                                 # what you claim about each tool (see 
 ]
 ```
 
-- **Same rules as MCP servers.** Name, `args`, `env`, `timeout_secs` limits, the `{workdir}` / `{plugin_dir}`
-  placeholders, command resolution (a packaged file must exist, be executable and stay inside the package: no `..`,
-  no absolute path, no symlinks; a bare name is looked up on `PATH`, never through a shell) and the scrubbed
+- **Same rules as MCP servers.** Name, `args`, `env`, `timeout_secs` limits, the `{workdir}` / `{plugin_dir}` /
+  `{data_dir}` placeholders, command resolution (a packaged file must exist, be executable and stay inside the package: no `..`,
+  no absolute path, no symlinks; a bare name is looked up on `PATH`, never through a shell; on Windows `npx` finds
+  `npx.cmd`, which runs through `cmd.exe`) and the scrubbed
   environment (`PATH HOME LANG LC_ALL TERM TMPDIR`, the manifest `env`, and `permissions.env`) are the ones of
   "MCP server plugins" above; the implementation is shared.
 - **One provider per plugin.** The plugin's **name is the tool namespace**: the model sees `<plugin>__<tool>`. So a
@@ -267,6 +291,7 @@ tools = [                                 # what you claim about each tool (see 
   every enabled, checksum-verified provider and waits (at most `timeout_secs`, never more than 30 s) until it has
   finished its `initialize`. `--no-plugins`, a disabled, removed or tampered plugin start nothing; the checksum is
   verified again before every restart. Providers stop when the CLI exits (graceful, then the whole process group).
+  Unlike MCP servers, a provider installed while the core runs is picked up only after a restart.
 - **What the core enforces, from the manifest only** (nothing the program sends can widen it): it may create
   sessions only with `may_create_sessions`; the permission mode of its sessions is lowered to `max_permission_mode`
   (a request for `allow-all` becomes `ask`, so the call still prompts you; with `allow-read-only` a write is refused

@@ -19,6 +19,12 @@ pub const SUMMARY_HEADER: &str =
     "[Conversation summary: earlier messages were compacted to save context]";
 /// Replacement for a dropped tool-result body.
 pub const TOOL_PLACEHOLDER: &str = "[tool output omitted to save context]";
+/// Images (tool screenshots) kept in a model request, newest first.
+pub const MAX_IMAGES_IN_VIEW: usize = 4;
+/// Appended to a tool result whose image was dropped by that limit.
+pub const IMAGE_DROPPED_NOTE: &str = "[image no longer shown to save context]";
+/// Rough cost of one image: a 1280x800 screenshot is ~1.4k tokens on most providers.
+pub const IMAGE_TOKENS: u64 = 1_600;
 /// Upper bound on the stored/sent summary text.
 pub const MAX_SUMMARY_CHARS: usize = 24_000;
 /// Fallback context window for models not in the table.
@@ -87,7 +93,7 @@ pub fn estimate_text_tokens(s: &str) -> u64 {
 }
 
 pub fn estimate_message_tokens(m: &ChatMessage) -> u64 {
-    let mut n = 4 + estimate_text_tokens(&m.content);
+    let mut n = 4 + estimate_text_tokens(&m.content) + IMAGE_TOKENS * m.images.len() as u64;
     for c in &m.tool_calls {
         n += 8 + estimate_text_tokens(&c.name) + estimate_text_tokens(&c.arguments);
     }
@@ -222,17 +228,33 @@ impl SessionContext {
     }
 
     /// The messages to send to the model. Tool results at raw index
-    /// `< trunc_upto` are replaced by [`TOOL_PLACEHOLDER`].
+    /// `< trunc_upto` are replaced by [`TOOL_PLACEHOLDER`]; only the newest
+    /// [`MAX_IMAGES_IN_VIEW`] images stay.
     pub fn view(&self, trunc_upto: usize) -> Vec<ChatMessage> {
         let start = self.live_start();
         let mut out = Vec::with_capacity(self.raw.len() - start + 1);
         if let Some(m) = &self.marker {
             out.push(m.summary_message());
         }
+        let mut images_kept = vec![0; self.raw.len()];
+        let mut budget = MAX_IMAGES_IN_VIEW;
+        for i in (start..self.raw.len()).rev() {
+            images_kept[i] = self.raw[i].images.len().min(budget);
+            budget -= images_kept[i];
+        }
         for (i, m) in self.raw.iter().enumerate().skip(start) {
-            if i < trunc_upto && m.role == Role::Tool && m.content.len() > TOOL_PLACEHOLDER.len() {
+            if i < trunc_upto
+                && m.role == Role::Tool
+                && (m.content.len() > TOOL_PLACEHOLDER.len() || !m.images.is_empty())
+            {
                 let mut t = m.clone();
                 t.content = TOOL_PLACEHOLDER.into();
+                t.images.clear();
+                out.push(t);
+            } else if images_kept[i] < m.images.len() {
+                let mut t = m.clone();
+                t.images.truncate(images_kept[i]);
+                t.content = format!("{}\n{IMAGE_DROPPED_NOTE}", t.content);
                 out.push(t);
             } else {
                 out.push(m.clone());
@@ -558,5 +580,44 @@ mod tests {
         };
         assert_eq!(ctx.view(3)[2].content, TOOL_PLACEHOLDER);
         assert_eq!(ctx.view(0)[2].content.len(), 500);
+    }
+
+    #[test]
+    fn view_keeps_only_the_newest_images() {
+        let shot = |id: &str, n: usize| ChatMessage {
+            images: vec![
+                ToolImage {
+                    mime_type: "image/png".into(),
+                    data: "AAAA".into(),
+                };
+                n
+            ],
+            ..ChatMessage::tool_result(id, "took a screenshot", false)
+        };
+        let ctx = SessionContext {
+            raw: vec![
+                ChatMessage::user("q"),
+                ChatMessage::assistant("", vec![tc("1"), tc("2"), tc("3")]),
+                shot("1", 2),
+                shot("2", 2),
+                shot("3", 1),
+            ],
+            marker: None,
+        };
+        let v = ctx.view(0);
+        let kept: Vec<usize> = v.iter().map(|m| m.images.len()).collect();
+        assert_eq!(kept, [0, 0, 1, 2, 1]);
+        assert!(v[2].content.ends_with(IMAGE_DROPPED_NOTE));
+        assert!(!v[3].content.contains(IMAGE_DROPPED_NOTE));
+        // A dropped tool body takes its images with it.
+        let v = ctx.view(4);
+        assert_eq!((v[2].images.len(), v[3].images.len()), (0, 0));
+        assert_eq!(v[3].content, TOOL_PLACEHOLDER);
+        // Each image counts as a fixed cost, not as its base64 length.
+        assert_eq!(
+            estimate_message_tokens(&shot("4", 2)),
+            estimate_message_tokens(&ChatMessage::tool_result("4", "took a screenshot", false))
+                + 2 * IMAGE_TOKENS
+        );
     }
 }
