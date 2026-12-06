@@ -911,10 +911,33 @@ impl SessionRuntime {
                 ),
             });
         }
-        let specs = filter_specs(
-            self.inner.deps.tools.list_tools_for(&sid),
-            options.allowed_tools.as_deref(),
-        );
+        let listed = self.inner.deps.tools.list_tools_for(&sid);
+        if !starting.is_empty() {
+            // Replace the "starting" status (it would stay up for the whole turn) once the
+            // servers listed their tools; one that failed reports itself as a notice next.
+            let ready: Vec<&String> = starting
+                .iter()
+                .filter(|label| {
+                    let group = format!("{}__*", label.replace('/', "__"));
+                    listed
+                        .iter()
+                        .any(|s| s.grant_group.as_deref() == Some(group.as_str()))
+                })
+                .collect();
+            if !ready.is_empty() {
+                emitter.emit(Event::StatusUpdate {
+                    message: format!(
+                        "started {}",
+                        ready
+                            .iter()
+                            .map(|s| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                });
+            }
+        }
+        let specs = filter_specs(listed, options.allowed_tools.as_deref());
         let mut ctx = TurnCtx {
             orch,
             orch_profiles: orch_cfg

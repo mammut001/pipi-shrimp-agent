@@ -833,6 +833,7 @@ async fn a_failed_server_gives_one_status_update_and_model_readable_errors() {
         .collect();
     assert_eq!(notices.len(), 1, "{:?}", first.status);
     assert!(notices[0].contains("failed") && notices[0].contains("echo-mcp/tools"));
+
     // a later call is a clear error, and no second notice
     let second = turn_calling(
         &rig,
@@ -875,6 +876,12 @@ async fn the_first_start_of_a_server_is_announced() {
         "{:?}",
         first.status
     );
+    // ...and replaces that status once the server listed its tools.
+    let started = first
+        .status
+        .iter()
+        .position(|m| m == "started echo-mcp/tools");
+    assert!(started.is_some(), "{:?}", first.status);
     assert!(rig.exec.starting().is_empty());
     let second = turn_calling(
         &rig,
