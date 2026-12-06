@@ -278,7 +278,6 @@ impl LlmClient for EngineLlmClient {
                     system.as_deref(),
                     no_tools,
                     sink.clone(),
-                    false,
                     &request_id,
                     provider_hint(&cfg.id),
                     Some(cfg.style.as_str()),

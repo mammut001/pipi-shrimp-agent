@@ -227,7 +227,7 @@ fn preserves_assistant_reasoning_content_for_deepseek_tool_continuation() {
         },
     };
 
-    let body = build_openai_body(&config, &messages, Some("system"), false, false, true);
+    let body = build_openai_body(&config, &messages, Some("system"), false, true);
     let history = body["messages"].as_array().expect("messages array");
     let assistant = history
         .iter()
@@ -319,7 +319,6 @@ fn builds_deepseek_openai_body_with_tools_and_tool_choice() {
         &[sample_message("user", "ping")],
         Some("system"),
         false,
-        false,
         true,
     );
 
@@ -340,14 +339,7 @@ fn builds_minimax_m3_body_with_reasoning_split() {
         Some(ProviderId::MiniMax),
     );
 
-    let body = build_openai_body(
-        &config,
-        &[sample_message("user", "ping")],
-        None,
-        false,
-        true,
-        true,
-    );
+    let body = build_openai_body(&config, &[sample_message("user", "ping")], None, true, true);
 
     assert_eq!(body["reasoning_split"], serde_json::json!(true));
 }
@@ -360,7 +352,6 @@ fn builds_openai_body_with_strict_tools_when_supported() {
         &config,
         &[sample_message("user", "ping")],
         None,
-        false,
         false,
         true,
     );
@@ -382,14 +373,7 @@ fn anthropic_thinking_body(model: &str) -> Value {
         None,
         Some(ProviderId::Anthropic),
     );
-    let body = build_anthropic_body(
-        &config,
-        &[sample_message("user", "hi")],
-        None,
-        false,
-        true,
-        true,
-    );
+    let body = build_anthropic_body(&config, &[sample_message("user", "hi")], None, true, true);
     body.get("thinking").cloned().unwrap_or(Value::Null)
 }
 
@@ -506,14 +490,7 @@ fn models_without_vision_get_a_note_instead_of_tool_images() {
         Some(ProviderId::DeepSeek),
     );
     assert!(!deepseek.capabilities.supports_vision);
-    let body = build_openai_body(
-        &deepseek,
-        &tool_round_with_screenshot(),
-        None,
-        false,
-        false,
-        true,
-    );
+    let body = build_openai_body(&deepseek, &tool_round_with_screenshot(), None, false, true);
     let text = body.to_string();
     assert!(!text.contains("image_url"));
     assert!(text.contains("image not shown: this model does not accept images"));
@@ -524,14 +501,7 @@ fn models_without_vision_get_a_note_instead_of_tool_images() {
         Some("https://api.openai.com/v1"),
         Some(ProviderId::OpenAI),
     );
-    let body = build_openai_body(
-        &openai,
-        &tool_round_with_screenshot(),
-        None,
-        false,
-        false,
-        true,
-    );
+    let body = build_openai_body(&openai, &tool_round_with_screenshot(), None, false, true);
     assert!(body.to_string().contains("data:image/png;base64,AAAA"));
 
     let claude = ResolvedProviderConfig::resolve(
@@ -540,14 +510,7 @@ fn models_without_vision_get_a_note_instead_of_tool_images() {
         Some("https://api.anthropic.com"),
         Some(ProviderId::Anthropic),
     );
-    let body = build_anthropic_body(
-        &claude,
-        &tool_round_with_screenshot(),
-        None,
-        false,
-        false,
-        true,
-    );
+    let body = build_anthropic_body(&claude, &tool_round_with_screenshot(), None, false, true);
     assert_eq!(
         body["messages"][2]["content"][0]["content"][1]["type"],
         "image"

@@ -222,7 +222,6 @@ pub trait ProviderAdapter: Send + Sync {
         messages: &[Message],
         system_prompt: Option<&str>,
         no_tools: bool,
-        allow_browser_tools: bool,
     ) -> serde_json::Value;
 
     fn build_stream_body(
@@ -231,7 +230,6 @@ pub trait ProviderAdapter: Send + Sync {
         messages: &[Message],
         system_prompt: Option<&str>,
         no_tools: bool,
-        allow_browser_tools: bool,
     ) -> serde_json::Value;
 
     fn parse_response(

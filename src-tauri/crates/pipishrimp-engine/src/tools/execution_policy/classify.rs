@@ -59,18 +59,6 @@ pub(super) fn is_ssh_tool(name: &str) -> bool {
     matches!(name, "ssh_exec" | "ssh_read_file" | "ssh_upload_file")
 }
 
-pub(super) fn is_browser_mutation_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "browser_navigate"
-            | "browser_click"
-            | "browser_type"
-            | "browser_scroll"
-            | "browser_press_key"
-            | "browser_wait"
-    )
-}
-
 pub(super) fn is_read_tool(name: &str) -> bool {
     matches!(
         name,
@@ -87,9 +75,7 @@ pub(super) fn is_read_tool(name: &str) -> bool {
 }
 
 pub(super) fn is_write_tool(name: &str) -> bool {
-    WRITE_TOOLS.contains(&name)
-        || matches!(name, "ssh_upload_file")
-        || is_browser_mutation_tool(name)
+    WRITE_TOOLS.contains(&name) || matches!(name, "ssh_upload_file")
 }
 
 pub(super) fn is_command_tool(name: &str) -> bool {

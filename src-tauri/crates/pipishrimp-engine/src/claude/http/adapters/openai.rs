@@ -79,16 +79,8 @@ impl ProviderAdapter for OpenAIAdapter {
         messages: &[Message],
         system_prompt: Option<&str>,
         no_tools: bool,
-        allow_browser_tools: bool,
     ) -> serde_json::Value {
-        request_builder::build_openai_body(
-            config,
-            messages,
-            system_prompt,
-            allow_browser_tools,
-            no_tools,
-            false,
-        )
+        request_builder::build_openai_body(config, messages, system_prompt, no_tools, false)
     }
 
     fn build_stream_body(
@@ -97,16 +89,8 @@ impl ProviderAdapter for OpenAIAdapter {
         messages: &[Message],
         system_prompt: Option<&str>,
         no_tools: bool,
-        allow_browser_tools: bool,
     ) -> serde_json::Value {
-        request_builder::build_openai_body(
-            config,
-            messages,
-            system_prompt,
-            allow_browser_tools,
-            no_tools,
-            true,
-        )
+        request_builder::build_openai_body(config, messages, system_prompt, no_tools, true)
     }
 
     fn parse_response(

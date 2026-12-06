@@ -10,8 +10,8 @@ mod classify;
 /// `crate::tools::execution_policy::is_destructive_mcp_tool`.
 pub use classify::is_destructive_mcp_tool;
 use classify::{
-    command_is_long_running, command_uses_network, is_browser_mutation_tool, is_command_tool,
-    is_mcp_tool, is_read_tool, is_ssh_tool, is_write_tool, APPROVAL_TTL, WORKSPACE_BOUND_TOOLS,
+    command_is_long_running, command_uses_network, is_command_tool, is_mcp_tool, is_read_tool,
+    is_ssh_tool, is_write_tool, APPROVAL_TTL, WORKSPACE_BOUND_TOOLS,
 };
 
 mod ssh_paths;
@@ -99,21 +99,6 @@ fn policy_for_source(source: ToolExecutionSource) -> ToolExecutionPolicy {
             allow_read_tools: true,
         },
     }
-}
-
-/// True when the session's execution mode auto-approves browser
-/// automation (Agent or Bypass). Agent mode (auto-edits) is the normal
-/// autonomous mode: once the user has chosen it and the assistant is
-/// driving a browser task, navigate/click/type should run without a
-/// per-call confirmation round-trip. The frontend already gates the
-/// session behind an explicit mode upgrade + Chrome-connection check,
-/// so the backend can treat Agent like Bypass for browser tools.
-fn mode_auto_approves_browser(execution_mode: Option<&str>) -> bool {
-    execution_mode
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|value| value.eq_ignore_ascii_case("bypass") || value.eq_ignore_ascii_case("agent"))
-        .unwrap_or(false)
 }
 
 /// Outcome of attempting to consume a one-shot approval token.
@@ -352,18 +337,6 @@ fn evaluate_request_policy(
         return evaluate_ssh_read_policy(req, args);
     }
 
-    if req.name == "cdp_execute_script" {
-        let script = args
-            .get("script")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        return Ok(evaluate_cdp_execute_script_policy(
-            req.source,
-            script,
-            req.execution_mode.as_deref(),
-        ));
-    }
-
     if is_mcp_tool(&req.name) {
         return Ok(match req.source {
             ToolExecutionSource::Unknown => {
@@ -373,29 +346,6 @@ fn evaluate_request_policy(
                 require_confirmation("Destructive MCP tool execution requires explicit approval.")
             }
             _ => allow(None),
-        });
-    }
-
-    if is_browser_mutation_tool(&req.name) {
-        if mode_auto_approves_browser(req.execution_mode.as_deref())
-            && matches!(
-                req.source,
-                ToolExecutionSource::AssistantToolCall | ToolExecutionSource::AutoresearchPhase
-            )
-        {
-            return Ok(allow(None));
-        }
-
-        return Ok(match req.source {
-            ToolExecutionSource::AssistantToolCall
-            | ToolExecutionSource::UserRequestedCommand
-            | ToolExecutionSource::ManualTerminal => {
-                require_confirmation("Browser mutation tools require explicit approval.")
-            }
-            _ => reject(format!(
-                "Execution source '{}' is not allowed to mutate the browser.",
-                req.source.as_str()
-            )),
         });
     }
 
@@ -641,112 +591,6 @@ pub fn preview_request_policy(
         reason: decision.reason,
         approval_token,
     })
-}
-
-fn is_trusted_browser_internal_script(script: &str) -> bool {
-    let trimmed = script.trim();
-    trimmed.contains("__ppa_overlay__")
-        || trimmed.contains("__ppa_style__")
-        || trimmed.contains("window.location.href")
-}
-
-fn evaluate_cdp_execute_script_policy(
-    source: ToolExecutionSource,
-    script: &str,
-    execution_mode: Option<&str>,
-) -> PolicyDecision {
-    if is_trusted_browser_internal_script(script) {
-        return match source {
-            ToolExecutionSource::Unknown | ToolExecutionSource::AutoresearchPhase => {
-                reject("Browser script execution denied by policy.")
-            }
-            _ => allow(None),
-        };
-    }
-
-    if mode_auto_approves_browser(execution_mode)
-        && matches!(
-            source,
-            ToolExecutionSource::AssistantToolCall | ToolExecutionSource::AutoresearchPhase
-        )
-    {
-        return allow(None);
-    }
-
-    match source {
-        ToolExecutionSource::Unknown | ToolExecutionSource::AutoresearchPhase => {
-            reject("Browser script execution denied by policy.")
-        }
-        ToolExecutionSource::HeadlessAgent | ToolExecutionSource::WorkflowAgent => {
-            require_confirmation("Browser script execution requires approval.")
-        }
-        ToolExecutionSource::AssistantToolCall
-        | ToolExecutionSource::UserRequestedCommand
-        | ToolExecutionSource::ManualTerminal => {
-            require_confirmation("Browser script execution requires approval.")
-        }
-    }
-}
-
-pub fn enforce_cdp_execute_script_policy(
-    tool_call_id: &str,
-    script: &str,
-    source: ToolExecutionSource,
-    session_id: Option<&str>,
-    approval_token: Option<&str>,
-    execution_mode: Option<&str>,
-    work_dir: Option<&str>,
-) -> AppResult<()> {
-    let decision = evaluate_cdp_execute_script_policy(source, script, execution_mode);
-    let arguments = serde_json::json!({ "script": script }).to_string();
-    let request = ToolCallRequest {
-        id: tool_call_id.to_string(),
-        name: "cdp_execute_script".to_string(),
-        arguments,
-        source,
-        allowed_tools: None,
-        api_key: None,
-        model: None,
-        base_url: None,
-        provider: None,
-        api_format: None,
-        provider_capabilities: None,
-        approval_token: approval_token.map(str::to_string),
-        execution_mode: execution_mode.map(str::to_string),
-        work_dir: work_dir.map(str::to_string),
-    };
-
-    match decision.action {
-        PolicyAction::Allow => Ok(()),
-        PolicyAction::Reject => {
-            Err(AppError::SecurityError(decision.reason.unwrap_or_else(
-                || "Browser script execution denied by policy.".to_string(),
-            )))
-        }
-        PolicyAction::RequireConfirmation => {
-            let Some(expected_session_id) = session_id else {
-                return Err(AppError::SecurityError(format!(
-                    "session_id is required for cdp_execute_script from {}",
-                    source.as_str()
-                )));
-            };
-            let mut normalized_args = serde_json::json!({ "script": script });
-            inject_work_dir_into_args(&request, &mut normalized_args);
-            match consume_matching_approval(&request, &normalized_args, Some(expected_session_id)) {
-                ApprovalConsumeOutcome::Consumed => Ok(()),
-                outcome => {
-                    let base = decision.reason.unwrap_or_else(|| {
-                        "Browser script execution requires approval.".to_string()
-                    });
-                    Err(AppError::SecurityError(format!(
-                        "{} {}",
-                        base,
-                        outcome.error_detail()
-                    )))
-                }
-            }
-        }
-    }
 }
 
 pub fn enforce_request_policy(

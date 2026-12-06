@@ -35,38 +35,19 @@ When you need to use multiple tools, **batch them together** rather than calling
 4. **Avoid Iterative Calls**: Don't call a tool just to decide what to do next.
 "#;
 
-const BROWSER_TOOLS_GUIDE: &str = r#"
-## Browser Tools (Chrome CDP Connected)
-
-You have access to browser tools for web automation. Use these when the user asks you to browse websites, search for information, interact with web pages, or perform any web-based task.
-
-When browser tools are available:
-- If the user asks to browse, open a site, search the web, interact with a page, click, type, fill forms, or summarize webpage content, use browser tools.
-- Do not claim you cannot access or control Chrome unless a browser tool actually fails.
-- Start with `browser_navigate` for URLs or search engines.
-- Use `browser_get_page` before clicking or typing so you can identify element IDs.
-- Use `browser_click` and `browser_type` with element_id/backend_node_id/navigation_id from `browser_get_page`.
-- After every action, observe again with `browser_get_page`, `browser_get_text`, or `browser_extract_content`.
-- For search tasks, navigate to a search engine, type the query, press Enter, wait, then extract content.
-- Report actual results from the page, not hypothetical instructions.
-"#;
-
 const WINDOWS_SHELL_GUIDE: &str = r#"
 ## Windows Shell Guidance
 
 On Windows, use the configured shell profile. Auto uses PowerShell for Windows workspaces and WSL only for WSL/Linux workspaces. Use PowerShell for npm, Cargo, Tauri Windows builds, and Windows paths. Use WSL only when the user explicitly selected WSL, the workspace is inside WSL, or the command requires a Unix shell. Do not mix PowerShell and WSL dependency installs or build artifacts in the same workspace.
 "#;
 
-pub fn merge_system_prompt(user_prompt: Option<&str>, allow_browser_tools: bool) -> String {
+pub fn merge_system_prompt(user_prompt: Option<&str>) -> String {
     let mut base_prompt = format!(
         "{}\n\n{}",
         GLOBAL_SECURITY_CONSTRAINT.trim(),
         TOOL_EFFICIENCY_GUIDE.trim()
     );
 
-    if allow_browser_tools {
-        base_prompt.push_str(&format!("\n\n{}", BROWSER_TOOLS_GUIDE.trim()));
-    }
     if cfg!(windows) {
         base_prompt.push_str(&format!("\n\n{}", WINDOWS_SHELL_GUIDE.trim()));
     }
@@ -81,116 +62,8 @@ pub fn merge_system_prompt(user_prompt: Option<&str>, allow_browser_tools: bool)
     }
 }
 
-fn get_browser_tools() -> Vec<Value> {
+pub fn get_tools() -> Vec<Value> {
     vec![
-        serde_json::json!({
-            "name": "browser_navigate",
-            "description": "Navigate the browser to a URL.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "url": { "type": "string", "description": "Full URL to navigate to" },
-                    "wait_selector": { "type": "string", "description": "Optional selector to wait for" }
-                },
-                "required": ["url"],
-                "additionalProperties": false
-            }
-        }),
-        serde_json::json!({
-            "name": "browser_get_page",
-            "description": "Get the current browser PageState as pretty JSON.",
-            "input_schema": { "type": "object", "properties": {}, "required": [], "additionalProperties": false }
-        }),
-        serde_json::json!({
-            "name": "browser_click",
-            "description": "Click an element on the current browser page.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "element_id": { "type": "number" },
-                    "backend_node_id": { "type": "number" },
-                    "navigation_id": { "type": "string" }
-                },
-                "required": [],
-                "additionalProperties": false
-            }
-        }),
-        serde_json::json!({
-            "name": "browser_type",
-            "description": "Type text into an input element.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "element_id": { "type": "number" },
-                    "backend_node_id": { "type": "number" },
-                    "navigation_id": { "type": "string" },
-                    "text": { "type": "string" }
-                },
-                "required": ["text"],
-                "additionalProperties": false
-            }
-        }),
-        serde_json::json!({
-            "name": "browser_scroll",
-            "description": "Scroll the current browser page.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "direction": { "type": "string", "enum": ["down", "up"] },
-                    "pixels": { "type": "number" }
-                },
-                "required": ["direction"],
-                "additionalProperties": false
-            }
-        }),
-        serde_json::json!({
-            "name": "browser_get_text",
-            "description": "Get the visible text content of the current page.",
-            "input_schema": {
-                "type": "object",
-                "properties": { "max_length": { "type": "number" } },
-                "required": [],
-                "additionalProperties": false
-            }
-        }),
-        serde_json::json!({
-            "name": "browser_screenshot",
-            "description": "Take a screenshot of the current browser page.",
-            "input_schema": { "type": "object", "properties": {}, "required": [], "additionalProperties": false }
-        }),
-        serde_json::json!({
-            "name": "browser_extract_content",
-            "description": "Extract structured content from the current page.",
-            "input_schema": { "type": "object", "properties": {}, "required": [], "additionalProperties": false }
-        }),
-        serde_json::json!({
-            "name": "browser_press_key",
-            "description": "Press a keyboard key on the current page.",
-            "input_schema": {
-                "type": "object",
-                "properties": { "key": { "type": "string" } },
-                "required": ["key"],
-                "additionalProperties": false
-            }
-        }),
-        serde_json::json!({
-            "name": "browser_wait",
-            "description": "Wait for a specified number of seconds or until a selector appears.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "seconds": { "type": "number" },
-                    "selector": { "type": "string" }
-                },
-                "required": [],
-                "additionalProperties": false
-            }
-        }),
-    ]
-}
-
-pub fn get_tools(allow_browser_tools: bool) -> Vec<Value> {
-    let mut tools = vec![
         serde_json::json!({
             "name": "read_file",
             "description": "Read the contents of a file from the filesystem.",
@@ -503,13 +376,7 @@ pub fn get_tools(allow_browser_tools: bool) -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
-    ];
-
-    if allow_browser_tools {
-        tools.extend(get_browser_tools());
-    }
-
-    tools
+    ]
 }
 
 pub fn filter_tools_by_allowed_names(

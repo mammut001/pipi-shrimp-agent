@@ -273,10 +273,9 @@ pub fn format_messages_for_openai(messages: &[Message]) -> Vec<Value> {
 fn build_openai_system_prompt(
     config: &ResolvedProviderConfig,
     system_prompt: Option<&str>,
-    allow_browser_tools: bool,
     no_tools: bool,
 ) -> String {
-    let mut merged = merge_system_prompt(system_prompt, allow_browser_tools);
+    let mut merged = merge_system_prompt(system_prompt);
     if !no_tools && config.capabilities.supports_tool_openai {
         merged.push_str("\n\n");
         merged.push_str(OPENAI_TOOL_CALL_PROTOCOL_ADDENDUM);
@@ -415,7 +414,6 @@ pub fn build_anthropic_body(
     config: &ResolvedProviderConfig,
     messages: &[Message],
     system_prompt: Option<&str>,
-    allow_browser_tools: bool,
     no_tools: bool,
     streaming: bool,
 ) -> Value {
@@ -430,11 +428,11 @@ pub fn build_anthropic_body(
         "max_tokens": max_tokens,
         "stream": streaming,
         "messages": formatted,
-        "system": merge_system_prompt(system_prompt, allow_browser_tools),
+        "system": merge_system_prompt(system_prompt),
     });
 
     if !no_tools {
-        body["tools"] = serde_json::json!(get_tools(allow_browser_tools));
+        body["tools"] = serde_json::json!(get_tools());
     }
 
     if thinking_enabled {
@@ -462,12 +460,10 @@ pub fn build_openai_body(
     config: &ResolvedProviderConfig,
     messages: &[Message],
     system_prompt: Option<&str>,
-    allow_browser_tools: bool,
     no_tools: bool,
     streaming: bool,
 ) -> Value {
-    let system_content =
-        build_openai_system_prompt(config, system_prompt, allow_browser_tools, no_tools);
+    let system_content = build_openai_system_prompt(config, system_prompt, no_tools);
     let mut openai_messages = format_messages_for_openai(&tool_images_for(config, messages));
     openai_messages.insert(
         0,
@@ -493,10 +489,8 @@ pub fn build_openai_body(
 
     if !no_tools {
         let tool_strict = config.capabilities.supports_response_format_json_schema;
-        body["tools"] = serde_json::json!(convert_tools_to_openai_format(
-            &get_tools(allow_browser_tools),
-            tool_strict,
-        ));
+        body["tools"] =
+            serde_json::json!(convert_tools_to_openai_format(&get_tools(), tool_strict,));
         body["tool_choice"] = serde_json::json!("auto");
     }
 
@@ -531,13 +525,12 @@ pub fn estimate_request_input_tokens(
     provider_id: ProviderId,
     messages: &[Message],
     system_prompt: Option<&str>,
-    allow_browser_tools: bool,
 ) -> i32 {
     match provider_id {
         ProviderId::Anthropic => {
             let formatted = format_messages_for_anthropic(messages);
             estimate_messages_tokens(&formatted)
-                + estimate_tokens(&merge_system_prompt(system_prompt, allow_browser_tools))
+                + estimate_tokens(&merge_system_prompt(system_prompt))
         }
         _ => {
             let mut formatted = format_messages_for_openai(messages);
@@ -545,7 +538,7 @@ pub fn estimate_request_input_tokens(
                 0,
                 serde_json::json!({
                     "role": "system",
-                    "content": merge_system_prompt(system_prompt, allow_browser_tools),
+                    "content": merge_system_prompt(system_prompt),
                 }),
             );
             estimate_messages_tokens(&formatted)
