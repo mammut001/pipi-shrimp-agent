@@ -109,6 +109,8 @@ pub enum Command {
     GoalClear,
     /// `/usage` shows what this session has used so far.
     Usage,
+    /// `/cd <path>` / `/cd --new <name>`: work in another folder (a new session there).
+    Cd(super::cwd::CdRequest),
     /// `/mouse [on|off]`: click and wheel support (`None` = report the state).
     Mouse(Option<bool>),
     Quit,
@@ -182,6 +184,8 @@ pub struct ChatState {
     pub tick: u64,
     pub turn_started: Option<Instant>,
     pub context: crate::session::ContextLoader,
+    /// The working folder (what the footer shows and `/cd` changes); `None` until the TUI starts.
+    pub cwd: Option<std::path::PathBuf>,
     /// Orchestrator mode: workers, cost split, panel focus and transcript view.
     pub agents: Agents,
     /// Mouse support is on (`/mouse on`): clicks and the wheel are handled, nothing else.
@@ -281,6 +285,13 @@ pub fn parse_command(text: &str) -> Option<Command> {
             Command::Goal(Some(cond.to_string()))
         }
         ("usage", _) => Command::Usage,
+        ("cd", Some(_)) => {
+            let args = rest.trim_start().strip_prefix(word).unwrap_or("");
+            match super::cwd::parse_cd_args(args) {
+                Some(r) => Command::Cd(r),
+                None => Command::Unknown(t.to_string()),
+            }
+        }
         ("mouse", None) => Command::Mouse(None),
         ("mouse", Some("on" | "true" | "enable")) => Command::Mouse(Some(true)),
         ("mouse", Some("off" | "false" | "disable")) => Command::Mouse(Some(false)),
@@ -1981,6 +1992,22 @@ mod tests {
             )))
         );
         assert_eq!(parse_command("/usage"), Some(Command::Usage));
+        let cd = |p: &str, create: bool| {
+            Some(Command::Cd(crate::tui::cwd::CdRequest {
+                path: p.to_string(),
+                create,
+            }))
+        };
+        assert_eq!(parse_command("/cd ~/work"), cd("~/work", false));
+        assert_eq!(parse_command("/cd  ../my app "), cd("../my app", false));
+        assert_eq!(parse_command("/cd --new demo"), cd("demo", true));
+        assert_eq!(parse_command("/cd --new ~/p/x y"), cd("~/p/x y", true));
+        // missing argument: usage (via the unknown-command message)
+        assert!(matches!(parse_command("/cd"), Some(Command::Unknown(_))));
+        assert!(matches!(
+            parse_command("/cd --new"),
+            Some(Command::Unknown(_))
+        ));
         assert_eq!(parse_command("/cost"), Some(Command::Usage));
     }
 

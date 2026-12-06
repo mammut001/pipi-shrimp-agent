@@ -134,6 +134,17 @@ Opening and closing the chat leaves nothing behind: the session a chat created o
 nothing was sent, and the next chat in the same folder removes untouched `CLI session` leftovers of killed chats
 (older than an hour).
 
+## Working folder
+
+The status line at the bottom ends with the folder the chat works in (`~/projects/app`; the home folder is
+written `~`). On a narrow terminal the path is cut from the left first (`…/projects/app`). A chat started in
+your home folder says so once. To work somewhere else without leaving the chat:
+`/cd <folder>` (`~`, relative and absolute paths; the folder must exist) or `/cd --new <name-or-path>`, which
+creates the folder (like `mkdir -p`) and starts a project there. It does what starting `pipishrimp` in that
+folder does: tools run there, `AGENTS.md` / `CLAUDE.md` are read from there, and you get a new session bound
+to that folder (`/sessions` lists it, `/resume` brings older ones back). The model, permission mode and
+orchestrator settings stay as they are. `/cd` is refused while a turn is running.
+
 ## Goals
 
 `/goal <condition>` keeps the agent working until a condition holds. The agent checks the condition itself

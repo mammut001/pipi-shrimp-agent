@@ -185,6 +185,14 @@ const BUILTIN_DEFS: &[Def] = &[
         arg: ArgDef::None,
     },
     Def {
+        name: "cd",
+        aliases: &[],
+        hint: Some("<folder> | --new <name>"),
+        required: true,
+        desc: "work in another folder (new session there); --new creates it as a new project",
+        arg: ArgDef::Fixed(&[("--new", "create the folder and start a new project in it")]),
+    },
+    Def {
         name: "mouse",
         aliases: &[],
         hint: Some("[on|off]"),
@@ -692,6 +700,7 @@ mod tests {
             "goal",
             "usage",
             "cost",
+            "cd",
             "mouse",
             "help",
             "?",
