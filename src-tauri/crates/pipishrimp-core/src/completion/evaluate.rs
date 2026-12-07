@@ -27,7 +27,7 @@ fn truncate(text: &str, max_chars: usize) -> String {
         return text.to_string();
     }
     format!(
-        "{}\n... [已截断]",
+        "{}\n... [truncated]",
         text.chars().take(max_chars).collect::<String>()
     )
 }
@@ -42,9 +42,9 @@ pub fn evaluate_completion(
     let mut details = Vec::new();
 
     if contract.require_non_empty && final_text.trim().is_empty() {
-        reasons.push("empty_output: 回复正文为空。".to_string());
+        reasons.push("empty_output: the reply has no text.".to_string());
         kinds.push(CompletionFailureReason::EmptyOutput);
-        details.push("回复正文为空，请输出本轮实际完成的工作。".to_string());
+        details.push("The reply has no text: say what was actually done in this turn.".to_string());
     }
 
     if contract.require_delivery_report {
@@ -59,35 +59,35 @@ pub fn evaluate_completion(
         match r.status {
             AcceptanceRunStatus::Pass => {}
             AcceptanceRunStatus::Blocked => {
-                let why = r.detail.as_deref().unwrap_or("被拦截");
+                let why = r.detail.as_deref().unwrap_or("blocked");
                 reasons.push(format!(
-                    "acceptance_blocked: 命令「{}」未能执行：{why}",
+                    "acceptance_blocked: `{}` could not run: {why}",
                     r.command
                 ));
                 kinds.push(CompletionFailureReason::AcceptanceBlocked);
-                details.push(format!("验收命令「{}」未能执行：{why}。", r.command));
+                details.push(format!(
+                    "The acceptance command `{}` could not run: {why}.",
+                    r.command
+                ));
             }
             AcceptanceRunStatus::Failed => {
                 // Without an exit code the runner knows why (timed out, killed by a signal,
                 // cancelled) and says so in `detail`: "unknown" hid that from the user.
                 let (headline, short) = match (r.exit_code, r.detail.as_deref()) {
-                    (Some(code), _) => (format!("退出码为 {code}。"), format!("退出码 {code}")),
+                    (Some(code), _) => (format!("exited with {code}."), format!("exit {code}")),
                     (None, Some(why)) => (
-                        format!("未正常结束：{why}"),
-                        why.trim_end_matches('。').to_string(),
+                        format!("did not finish: {why}"),
+                        why.trim_end_matches(['。', '.']).to_string(),
                     ),
                     (None, None) => (
-                        "未正常结束：退出码未知。".to_string(),
-                        "退出码未知".to_string(),
+                        "did not finish: exit code unknown.".to_string(),
+                        "exit code unknown".to_string(),
                     ),
                 };
-                reasons.push(format!(
-                    "acceptance_failed: 命令「{}」{headline}",
-                    r.command
-                ));
+                reasons.push(format!("acceptance_failed: `{}` {headline}", r.command));
                 kinds.push(CompletionFailureReason::AcceptanceFailed);
                 details.push(format!(
-                    "验收命令「{}」失败（{short}）：\n{}",
+                    "The acceptance command `{}` failed ({short}):\n{}",
                     r.command,
                     format_acceptance_output_for_repair(r, 4000)
                 ));
@@ -109,23 +109,23 @@ pub fn build_completion_repair_message(
     max_attempts: u32,
 ) -> String {
     let mut lines = vec![
-        "上一轮输出没有通过完成检查，请在同一会话里继续补齐后再结束，不要自行判断已经完成。"
+        "The last reply did not pass the completion check. Keep working in this session until it does; do not decide on your own that the task is done."
             .to_string(),
         String::new(),
-        "失败原因：".to_string(),
+        "Why it failed:".to_string(),
     ];
     lines.extend(evaluation.reasons.iter().map(|r| format!("- {r}")));
     if !evaluation.detail.is_empty() {
         lines.push(String::new());
-        lines.push("详情：".into());
+        lines.push("Details:".into());
         lines.push(truncate(&evaluation.detail, 4000));
     }
     lines.push(String::new());
     lines.push(format!(
-        "这是第 {attempt}/{max_attempts} 次打回。请直接调用工具补齐缺失的工作，然后重新输出完整正文和合法的 [[DELIVERY]] 块。"
+        "This is rejection {attempt} of {max_attempts}. Before editing again, say in one or two sentences why the check fails. Then use the tools to do the missing work, and end with the full answer and a valid [[DELIVERY]] block."
     ));
     lines.push(String::new());
-    lines.push("交付块格式（不要放在代码块里）：".into());
+    lines.push("Delivery block format (not inside a code fence):".into());
     lines.push(DELIVERY_EXAMPLE.into());
     lines.join("\n")
 }
@@ -137,20 +137,20 @@ pub fn build_repair_user_message(
 ) -> String {
     let at = assistant_text.trim();
     let mut parts = vec![
-        "[上一轮助手输出]".to_string(),
+        "[previous assistant reply]".to_string(),
         if at.is_empty() {
-            "(空输出)".into()
+            "(empty)".into()
         } else {
             at.to_string()
         },
         String::new(),
     ];
     if !tool_summary.trim().is_empty() {
-        parts.push("[上一轮工具调用摘要]".into());
+        parts.push("[tool calls of the previous turn]".into());
         parts.push(tool_summary.trim().to_string());
         parts.push(String::new());
     }
-    parts.push("[完成检查打回说明]".into());
+    parts.push("[completion check: why it was rejected]".into());
     parts.push(repair_message.to_string());
     parts.join("\n")
 }
@@ -200,7 +200,7 @@ mod tests {
         );
         assert!(!e.pass);
         assert!(
-            e.reasons[0].starts_with("acceptance_failed") && e.reasons[0].contains("退出码为 2")
+            e.reasons[0].starts_with("acceptance_failed") && e.reasons[0].contains("exited with 2")
         );
         assert!(e.reasons[1].starts_with("acceptance_blocked"));
         assert!(e.detail.contains("stderr:"));
@@ -213,28 +213,32 @@ mod tests {
         let mut c = default_completion_contract();
         c.require_delivery_report = false;
         let mut timed_out = res(AcceptanceRunStatus::Failed, None);
-        timed_out.detail = Some("命令超时（120000 ms）。".into());
+        timed_out.detail = Some("the command timed out (120000 ms).".into());
         let e = evaluate_completion(&c, "ok", &[timed_out]);
         assert!(
-            e.reasons[0].contains("命令超时（120000 ms）"),
+            e.reasons[0].contains("timed out (120000 ms)"),
             "{}",
             e.reasons[0]
         );
-        assert!(!e.reasons[0].contains("未知"), "{}", e.reasons[0]);
-        assert!(e.detail.contains("命令超时"), "{}", e.detail);
+        assert!(!e.reasons[0].contains("unknown"), "{}", e.reasons[0]);
+        assert!(e.detail.contains("timed out"), "{}", e.detail);
         // nothing known at all still reads sensibly
         let mut bare = res(AcceptanceRunStatus::Failed, None);
         bare.detail = None;
         let e = evaluate_completion(&c, "ok", &[bare]);
-        assert!(e.reasons[0].contains("退出码未知"), "{}", e.reasons[0]);
+        assert!(
+            e.reasons[0].contains("exit code unknown"),
+            "{}",
+            e.reasons[0]
+        );
     }
 
     #[test]
     fn repair_messages() {
         let e = evaluate_completion(&default_completion_contract(), "", &[]);
         let m = build_completion_repair_message(&e, 1, 1);
-        assert!(m.contains("第 1/1 次打回") && m.contains("[[DELIVERY]]"));
+        assert!(m.contains("rejection 1 of 1") && m.contains("[[DELIVERY]]"));
         let u = build_repair_user_message("", "", &m);
-        assert!(u.contains("(空输出)") && !u.contains("工具调用摘要"));
+        assert!(u.contains("(empty)") && !u.contains("tool calls of the previous turn"));
     }
 }

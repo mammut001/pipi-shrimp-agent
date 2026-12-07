@@ -25,7 +25,7 @@ pub enum DeliveryParseFailureKind {
     InvalidCommandsRun,
 }
 
-pub const DELIVERY_EXAMPLE: &str = "[[DELIVERY]]\n{\"summary\":\"这一轮做了什么\",\"files_changed\":[\"src/foo.ts\"],\"commands_run\":[{\"command\":\"pnpm test path\",\"exit_code\":0}]}\n[[/DELIVERY]]";
+pub const DELIVERY_EXAMPLE: &str = "[[DELIVERY]]\n{\"summary\":\"what this turn did\",\"files_changed\":[\"src/foo.ts\"],\"commands_run\":[{\"command\":\"pnpm test path\",\"exit_code\":0}]}\n[[/DELIVERY]]";
 
 fn block_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -50,16 +50,19 @@ pub fn parse_delivery_report(text: &str) -> Result<DeliveryReport, ParseError> {
         .map(|m| m.as_str().trim().to_string())
         .filter(|p| !p.is_empty());
     let Some(payload) = payload else {
-        return Err((K::Missing, "缺少 [[DELIVERY]] 交付块。".into()));
+        return Err((K::Missing, "the [[DELIVERY]] block is missing.".into()));
     };
     let parsed: Value = serde_json::from_str(&payload).map_err(|_| {
         (
             K::InvalidJson,
-            "[[DELIVERY]] 块内不是合法 JSON。".to_string(),
+            "the [[DELIVERY]] block is not valid JSON.".to_string(),
         )
     })?;
     let Some(obj) = parsed.as_object() else {
-        return Err((K::NotObject, "[[DELIVERY]] 块必须是 JSON 对象。".into()));
+        return Err((
+            K::NotObject,
+            "the [[DELIVERY]] block must be a JSON object.".into(),
+        ));
     };
     let summary = obj
         .get("summary")
@@ -67,11 +70,14 @@ pub fn parse_delivery_report(text: &str) -> Result<DeliveryReport, ParseError> {
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let Some(summary) = summary else {
-        return Err((K::MissingSummary, "[[DELIVERY]] 缺少非空 summary。".into()));
+        return Err((
+            K::MissingSummary,
+            "the [[DELIVERY]] block needs a non-empty summary.".into(),
+        ));
     };
     let bad_files: ParseError = (
         K::InvalidFilesChanged,
-        "[[DELIVERY]] 的 files_changed 必须是字符串数组。".to_string(),
+        "files_changed in [[DELIVERY]] must be an array of strings.".to_string(),
     );
     let files: Vec<String> = obj
         .get("files_changed")
@@ -87,7 +93,7 @@ pub fn parse_delivery_report(text: &str) -> Result<DeliveryReport, ParseError> {
     let Some(cmds) = obj.get("commands_run").and_then(Value::as_array) else {
         return Err((
             K::InvalidCommandsRun,
-            "[[DELIVERY]] 的 commands_run 必须是数组。".into(),
+            "commands_run in [[DELIVERY]] must be an array.".into(),
         ));
     };
     let mut commands_run = Vec::new();
@@ -108,7 +114,7 @@ pub fn parse_delivery_report(text: &str) -> Result<DeliveryReport, ParseError> {
             _ => {
                 return Err((
                     K::InvalidCommandsRun,
-                    "[[DELIVERY]] 的 commands_run 元素必须包含 command 字符串和数字 exit_code。"
+                    "each commands_run entry in [[DELIVERY]] needs a command string and a numeric exit_code."
                         .into(),
                 ))
             }
