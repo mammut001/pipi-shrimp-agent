@@ -1512,3 +1512,41 @@ async fn the_environment_block_is_added_when_the_host_turns_it_on() {
         }
     }
 }
+
+#[tokio::test]
+async fn the_environment_block_does_not_change_within_a_session() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let cfg = RuntimeConfig {
+        environment_prompt: true,
+        ..Default::default()
+    };
+    let r = rig_with(
+        vec![MockStep::text("one"), MockStep::text("two")],
+        echo_tools(),
+        Arc::new(PolicyGate),
+        cfg,
+        Some(dir.path().to_string_lossy().to_string()),
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "a", TurnOptions::default())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    // the agent switches branch and creates a project file between turns
+    std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/fix-x\n").unwrap();
+    std::fs::write(dir.path().join("Cargo.toml"), "").unwrap();
+    wait_idle(&r.rt, &r.session).await;
+    r.rt.send_turn(&r.session, "b", TurnOptions::default())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    let reqs = r.llm.requests();
+    assert_eq!(
+        reqs[0].system, reqs[1].system,
+        "the cached prefix stays valid"
+    );
+    assert!(reqs[0].system.as_deref().unwrap().contains("branch main"));
+}

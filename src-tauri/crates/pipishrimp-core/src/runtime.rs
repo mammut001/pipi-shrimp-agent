@@ -170,6 +170,9 @@ struct SessionState {
     grants: Mutex<HashSet<String>>,
     /// `ToolSpec::deferred` keys that are on: those tools are offered from now on.
     tools_on: Mutex<HashSet<String>>,
+    /// The environment block for the system prompt, per project folder: built once so the
+    /// prompt (and its cache) stays the same while the agent switches branches or adds files.
+    env_block: Mutex<Option<(Option<String>, String)>>,
     ledger: Mutex<CompletionLedger>,
     /// Token usage of the most recent turn (also set when it failed).
     last_usage: Mutex<TokenUsage>,
@@ -386,6 +389,7 @@ impl SessionRuntime {
             active: Mutex::new(None),
             grants: Mutex::new(HashSet::new()),
             tools_on: Mutex::new(HashSet::new()),
+            env_block: Mutex::new(None),
             ledger: Mutex::new(CompletionLedger::default()),
             last_usage: Mutex::new(TokenUsage::default()),
         })
@@ -1488,7 +1492,17 @@ impl TurnCtx {
             }
             if self.rt.inner.config.environment_prompt && !crate::envinfo::disabled() {
                 let folder = self.state.meta.lock().unwrap().project_folder.clone();
-                let block = crate::envinfo::system_block(folder.as_deref());
+                let block = {
+                    let mut cached = self.state.env_block.lock().unwrap();
+                    match &*cached {
+                        Some((f, b)) if *f == folder => b.clone(),
+                        _ => {
+                            let b = crate::envinfo::system_block(folder.as_deref());
+                            *cached = Some((folder.clone(), b.clone()));
+                            b
+                        }
+                    }
+                };
                 system = Some(match system {
                     Some(s) => format!("{s}\n\n{block}"),
                     None => block,
