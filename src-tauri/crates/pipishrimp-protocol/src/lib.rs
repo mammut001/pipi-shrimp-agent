@@ -600,6 +600,10 @@ pub struct TokenUsage {
     /// omitted when 0). `input_tokens - cache_read_tokens - cache_write_tokens` is the plain input.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_write_tokens: u64,
+    /// Part of `cache_write_tokens` written with the one-hour lifetime (billed at twice the input
+    /// price instead of 1.25 times; omitted when 0).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_write_1h_tokens: u64,
 }
 
 fn is_zero(n: &u64) -> bool {

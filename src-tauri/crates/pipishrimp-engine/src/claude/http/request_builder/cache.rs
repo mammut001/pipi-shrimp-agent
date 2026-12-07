@@ -17,11 +17,35 @@ fn ephemeral() -> Value {
     ephemeral_for(std::env::var(crate::pricing::CACHE_TTL_ENV).ok().as_deref())
 }
 
+/// Whether a message carries tool results (the middle of a tool loop, not a user's turn).
+fn is_tool_result_turn(m: &Value) -> bool {
+    m["content"].as_array().is_some_and(|blocks| {
+        blocks
+            .iter()
+            .any(|b| b["type"].as_str() == Some("tool_result"))
+    })
+}
+
 pub(super) fn mark_cache_breakpoint(messages: &mut [Value]) {
+    mark_cache_breakpoint_with(
+        messages,
+        std::env::var(crate::pricing::CACHE_TTL_ENV).ok().as_deref(),
+    );
+}
+
+fn mark_cache_breakpoint_with(messages: &mut [Value], ttl: Option<&str>) {
     let Some(last) = messages.last_mut() else {
         return;
     };
-    let marker = ephemeral();
+    // Inside a tool loop the next request follows within seconds: the default five-minute
+    // lifetime (written at 1.25x) is enough, instead of an hour (2x) for every round. A user's
+    // message keeps the configured lifetime, since the next turn may be minutes away. One-hour
+    // breakpoints (the system prompt) come first, as the API requires.
+    let marker = if is_tool_result_turn(last) {
+        ephemeral_for(None)
+    } else {
+        ephemeral_for(ttl)
+    };
     match &mut last["content"] {
         Value::String(text) if !text.is_empty() => {
             last["content"] = serde_json::json!([
@@ -86,6 +110,24 @@ mod tests {
             })
             .map(|(i, _)| i)
             .collect()
+    }
+
+    #[test]
+    fn a_tool_loop_round_is_cached_for_minutes_a_user_turn_for_the_configured_time() {
+        let mut tool_round = vec![serde_json::json!({ "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": "t1", "content": "a" }
+        ]})];
+        mark_cache_breakpoint_with(&mut tool_round, Some("1h"));
+        assert_eq!(
+            tool_round[0]["content"][0]["cache_control"],
+            serde_json::json!({ "type": "ephemeral" })
+        );
+        let mut user_turn = vec![serde_json::json!({ "role": "user", "content": "next task" })];
+        mark_cache_breakpoint_with(&mut user_turn, Some("1h"));
+        assert_eq!(
+            user_turn[0]["content"][0]["cache_control"],
+            serde_json::json!({ "type": "ephemeral", "ttl": "1h" })
+        );
     }
 
     #[test]

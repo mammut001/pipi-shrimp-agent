@@ -334,6 +334,7 @@ impl LlmClient for EngineLlmClient {
                         output_tokens: resp.usage.output_tokens.max(0) as u64,
                         cache_read_tokens: resp.usage.cache_read_tokens.max(0) as u64,
                         cache_write_tokens: resp.usage.cache_write_tokens.max(0) as u64,
+                        cache_write_1h_tokens: resp.usage.cache_write_1h_tokens.max(0) as u64,
                         model: Some(if resp.model.is_empty() {
                             model
                         } else {

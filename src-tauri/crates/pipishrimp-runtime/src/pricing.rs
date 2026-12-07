@@ -60,14 +60,8 @@ impl EnginePricing {
     }
 }
 
-/// Cache writes with the one-hour lifetime are billed at twice the input price (the table only
-/// lists the five-minute write price).
-fn for_cache_lifetime(mut price: ModelPrice, one_hour: bool) -> ModelPrice {
-    if one_hour && price.cache_write_per_million.is_some() {
-        price.cache_write_per_million = Some(price.input_per_million * 2.0);
-    }
-    price
-}
+// One-hour cache writes are priced from `TokenUsage::cache_write_1h_tokens` (twice the input
+// price, see `ModelPrice::usage_cost_usd`); the table's write price is the five-minute one.
 
 impl PricingProvider for EnginePricing {
     fn price(&self, model: &str) -> Option<ModelPrice> {
@@ -75,7 +69,6 @@ impl PricingProvider for EnginePricing {
             .get(&model.trim().to_ascii_lowercase())
             .or_else(|| self.normalized.get(&normalize(model)))
             .copied()
-            .map(|p| for_cache_lifetime(p, pipishrimp_engine::pricing::one_hour_cache()))
     }
 }
 
@@ -158,15 +151,23 @@ mod tests {
     }
 
     #[test]
-    fn a_one_hour_cache_write_is_priced_at_twice_the_input_price() {
-        let five = ModelPrice::new(2.0, 10.0).with_cache(0.1, 2.5);
-        assert_eq!(for_cache_lifetime(five, false), five);
-        assert_eq!(
-            for_cache_lifetime(five, true).cache_write_per_million,
-            Some(4.0)
-        );
-        // no published cache price: nothing to adjust
-        let none = ModelPrice::new(2.0, 10.0);
-        assert_eq!(for_cache_lifetime(none, true), none);
+    fn one_hour_cache_writes_are_priced_at_twice_the_input_price_the_rest_at_the_table_price() {
+        let p = ModelPrice::new(2.0, 10.0).with_cache(0.1, 2.5);
+        let u = |w: u64, w1h: u64| pipishrimp_protocol::TokenUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 0,
+            model: None,
+            cache_read_tokens: 0,
+            cache_write_tokens: w,
+            cache_write_1h_tokens: w1h,
+        };
+        // all plain input
+        assert!((p.usage_cost_usd(&u(0, 0)) - 2.0).abs() < 1e-9);
+        // all five-minute writes: 2.5 / M
+        assert!((p.usage_cost_usd(&u(1_000_000, 0)) - 2.5).abs() < 1e-9);
+        // all one-hour writes: 2 x 2.0 / M
+        assert!((p.usage_cost_usd(&u(1_000_000, 1_000_000)) - 4.0).abs() < 1e-9);
+        // half and half
+        assert!((p.usage_cost_usd(&u(1_000_000, 500_000)) - 3.25).abs() < 1e-9);
     }
 }

@@ -81,6 +81,7 @@ impl ProviderAdapter for AnthropicAdapter {
             output_tokens: body["usage"]["output_tokens"].as_i64().unwrap_or(0) as i32,
             cache_read_tokens: cache_read_tokens(&body["usage"]),
             cache_write_tokens: cache_write_tokens(&body["usage"]),
+            cache_write_1h_tokens: cache_write_1h_tokens(&body["usage"]),
         };
 
         let mut tool_calls = Vec::new();
@@ -138,6 +139,7 @@ impl ProviderAdapter for AnthropicAdapter {
                     ctx.usage.input_tokens = prompt_tokens(usage);
                     ctx.usage.cache_read_tokens = cache_read_tokens(usage);
                     ctx.usage.cache_write_tokens = cache_write_tokens(usage);
+                    ctx.usage.cache_write_1h_tokens = cache_write_1h_tokens(usage);
                 }
             }
             "content_block_delta" => {
@@ -195,6 +197,8 @@ impl ProviderAdapter for AnthropicAdapter {
                         ctx.usage.input_tokens = prompt;
                         ctx.usage.cache_read_tokens = cache_read_tokens(usage);
                         ctx.usage.cache_write_tokens = cache_write_tokens(usage);
+                        ctx.usage.cache_write_1h_tokens = cache_write_1h_tokens(usage);
+                    ctx.usage.cache_write_1h_tokens = cache_write_1h_tokens(usage);
                     }
                     ctx.usage.output_tokens = usage["output_tokens"].as_i64().unwrap_or(0) as i32;
                     ctx.emit_usage();
@@ -284,6 +288,13 @@ fn log_raw_usage(kind: &str, usage: &serde_json::Value) {
 
 pub(crate) fn cache_read_tokens(usage: &serde_json::Value) -> i32 {
     usage["cache_read_input_tokens"].as_i64().unwrap_or(0) as i32
+}
+
+/// One-hour cache writes (`cache_creation.ephemeral_1h_input_tokens`; 0 when not reported).
+pub(crate) fn cache_write_1h_tokens(usage: &serde_json::Value) -> i32 {
+    usage["cache_creation"]["ephemeral_1h_input_tokens"]
+        .as_i64()
+        .unwrap_or(0) as i32
 }
 
 pub(crate) fn cache_write_tokens(usage: &serde_json::Value) -> i32 {
