@@ -303,6 +303,10 @@ pub async fn run_headless<O: Write, E: Write>(
         }
     }
     let mut prompt = opts.prompt.clone();
+    if prompt.trim() == "/init" {
+        // The chat's /init, for scripts: write an AGENTS.md for this project.
+        prompt = crate::tui::state::INIT_PROMPT.to_string();
+    }
     if let Some(x) = plugins.expand_command(&prompt) {
         if !opts.quiet {
             rep.error(&x.notice);

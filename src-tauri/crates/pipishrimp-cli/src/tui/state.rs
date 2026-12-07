@@ -125,6 +125,8 @@ pub enum Command {
     Export(Option<String>),
     /// `/undo`: put back the files the last turn wrote.
     Undo,
+    /// `/init`: have the agent write an AGENTS.md for this project.
+    Init,
     Quit,
     Unknown(String),
 }
@@ -317,6 +319,18 @@ impl ChatMode {
     }
 }
 
+/// What `/init` asks the agent to do.
+pub const INIT_PROMPT: &str = "Write an AGENTS.md at the root of this project: the instructions a coding agent reads \
+before working here (pipishrimp, Claude Code, Codex and others load it). Look at the project first (README, \
+manifests such as package.json / Cargo.toml / pyproject.toml, CI config, Makefile, existing docs) and include only \
+what you verified there:
+- how to build, run the tests (also a single test) and lint or format, as exact commands;
+- the layout: the main folders and what lives where;
+- conventions an agent would otherwise get wrong (style, naming, error handling, commit messages);
+- gotchas: generated files not to edit, required environment, slow or flaky steps.
+Keep it short (well under 100 lines), concrete, and in Markdown. If an AGENTS.md (or CLAUDE.md) already exists, \
+improve it and keep what is still right instead of replacing it. Finish by saying what you wrote.";
+
 /// Most characters of one `!command` output sent to the model (the end is kept).
 pub const SHELL_CONTEXT_CHARS: usize = 8000;
 
@@ -416,6 +430,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
         ("diff", arg) => Command::Diff(arg.map(str::to_string)),
         ("export", arg) => Command::Export(arg.map(str::to_string)),
         ("undo", _) => Command::Undo,
+        ("init", _) => Command::Init,
         ("mouse", None) => Command::Mouse(None),
         ("mouse", Some("on" | "true" | "enable")) => Command::Mouse(Some(true)),
         ("mouse", Some("off" | "false" | "disable")) => Command::Mouse(Some(false)),

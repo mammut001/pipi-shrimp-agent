@@ -1263,6 +1263,9 @@ async fn handle_action(
                 chat.blocks.push(super::state::Block::Usage(r));
             }
             Command::Mode(arg) => chat.mode_command(arg.as_deref()),
+            Command::Init => {
+                send_user_turn(chat, client, "/init", super::state::INIT_PROMPT).await;
+            }
             Command::Undo => {
                 if chat.busy {
                     chat.notice("a turn is running: /undo when it is done");

@@ -209,6 +209,9 @@ field) can still restrict a run:
   `!cargo test` then "fix what fails" works.
 - `@path` in a message attaches that file (up to 40,000 characters) or a folder listing: "explain
   @src/main.rs". Only words that start with `@` and name an existing path count, so `me@example.com` stays text.
+- `/init` has the agent look at the project and write an `AGENTS.md` (build and test commands, layout,
+  conventions, gotchas) that pipishrimp and other agents load; it improves an existing one instead of replacing it.
+  `pipishrimp run "/init"` does the same headless.
 - `/undo` puts back the files the last turn changed with `write_file` / `edit_file` (files it created are deleted);
   `/undo` again goes one more turn back. Your next message tells the agent what was undone. Changes made by shell
   commands are not tracked: use git for those (`/diff` shows them). Checkpoints live in the data folder under

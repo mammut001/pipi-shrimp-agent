@@ -209,6 +209,14 @@ const BUILTIN_DEFS: &[Def] = &[
         arg: ArgDef::Free,
     },
     Def {
+        name: "init",
+        aliases: &[],
+        hint: None,
+        required: false,
+        desc: "have the agent write an AGENTS.md for this project (build/test commands, layout, conventions)",
+        arg: ArgDef::None,
+    },
+    Def {
         name: "undo",
         aliases: &[],
         hint: None,
