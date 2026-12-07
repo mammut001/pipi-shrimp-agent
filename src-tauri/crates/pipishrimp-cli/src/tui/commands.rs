@@ -201,6 +201,14 @@ const BUILTIN_DEFS: &[Def] = &[
         arg: ArgDef::Free,
     },
     Def {
+        name: "export",
+        aliases: &[],
+        hint: Some("[file]"),
+        required: false,
+        desc: "save this conversation as Markdown (default: pipishrimp-<session>.md here)",
+        arg: ArgDef::Free,
+    },
+    Def {
         name: "mode",
         aliases: &["permissions"],
         hint: Some("[turbo|plan|ask|read-only]"),

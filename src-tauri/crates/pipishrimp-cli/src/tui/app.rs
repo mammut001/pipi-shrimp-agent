@@ -341,6 +341,12 @@ async fn run(
                     match ev {
                         Some(env) => {
                             chat.apply_event(env);
+                            if std::mem::take(&mut chat.bell) && bell_enabled() {
+                                use std::io::Write;
+                                let mut out = std::io::stdout();
+                                let _ = out.write_all(b"\x07");
+                                let _ = out.flush();
+                            }
                             // `/goal`: a finished turn that did not reach the goal gets another.
                             if let Some(prompt) = chat.goal_after_turn() {
                                 let n = chat.goal.as_ref().map_or(0, |g| g.turns);
@@ -524,6 +530,11 @@ async fn send_user_turn(
     prompt: &str,
 ) {
     try_send_user_turn(chat, client, display, prompt).await;
+}
+
+/// The bell rings unless `PIPISHRIMP_BELL=0`.
+fn bell_enabled() -> bool {
+    std::env::var("PIPISHRIMP_BELL").map_or(true, |v| v != "0")
 }
 
 /// `!command`: the user's own command, in the working folder, with a 2-minute limit. Output is
@@ -1138,6 +1149,28 @@ async fn handle_action(
                 chat.blocks.push(super::state::Block::Usage(r));
             }
             Command::Mode(arg) => chat.mode_command(arg.as_deref()),
+            Command::Export(arg) => {
+                let dir = chat
+                    .cwd
+                    .clone()
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_default();
+                let name = arg.unwrap_or_else(|| {
+                    let sid: String = chat
+                        .session_id
+                        .as_deref()
+                        .unwrap_or("chat")
+                        .chars()
+                        .take(8)
+                        .collect();
+                    format!("pipishrimp-{sid}.md")
+                });
+                let path = dir.join(name);
+                match std::fs::write(&path, chat.transcript_markdown()) {
+                    Ok(()) => chat.notice(format!("saved the conversation to {}", path.display())),
+                    Err(e) => chat.notice(format!("could not write {}: {e}", path.display())),
+                }
+            }
             Command::Diff(arg) => {
                 let dir = chat
                     .cwd

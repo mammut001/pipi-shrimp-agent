@@ -121,6 +121,8 @@ pub enum Command {
     Mode(Option<String>),
     /// `/diff [path|all]`: what changed in the working folder.
     Diff(Option<String>),
+    /// `/export [file]`: the conversation as Markdown.
+    Export(Option<String>),
     Quit,
     Unknown(String),
 }
@@ -230,7 +232,12 @@ pub struct ChatState {
     pub pending_more: std::collections::VecDeque<PendingPermission>,
     /// Output of `!command`s run since the last message: sent with the next one as context.
     pub shell_context: Vec<String>,
+    /// Ring the terminal bell at the next draw (a long turn ended, or a prompt waits).
+    pub bell: bool,
 }
+
+/// A turn at least this long rings the bell when it ends (you may have switched windows).
+pub const BELL_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// The chat's permission mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -401,6 +408,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
         }
         ("mode", arg) => Command::Mode(arg.map(str::to_string)),
         ("diff", arg) => Command::Diff(arg.map(str::to_string)),
+        ("export", arg) => Command::Export(arg.map(str::to_string)),
         ("mouse", None) => Command::Mouse(None),
         ("mouse", Some("on" | "true" | "enable")) => Command::Mouse(Some(true)),
         ("mouse", Some("off" | "false" | "disable")) => Command::Mouse(Some(false)),
@@ -535,8 +543,46 @@ impl ChatState {
         format!("I ran these commands myself:\n{ctx}\n\n{prompt}")
     }
 
+    /// The conversation shown in the transcript as Markdown (`/export`).
+    pub fn transcript_markdown(&self) -> String {
+        let mut out = String::from("# pipishrimp conversation\n");
+        if let Some(sid) = &self.session_id {
+            out.push_str(&format!("\nSession `{sid}`"));
+            if let Some(m) = self.usage.model.as_ref().or(self.model.as_ref()) {
+                out.push_str(&format!(", model `{m}`"));
+            }
+            out.push('\n');
+        }
+        for b in &self.blocks {
+            match b {
+                Block::User(t) => out.push_str(&format!("\n## You\n\n{}\n", t.trim_end())),
+                Block::Assistant(t) => out.push_str(&format!("\n## Agent\n\n{}\n", t.trim_end())),
+                Block::Reasoning(_) | Block::Usage(_) => {}
+                Block::Tool {
+                    name, args, result, ..
+                } => {
+                    let mark = match result {
+                        Some((_, true)) => "failed",
+                        Some((_, false)) => "ok",
+                        None => "no result",
+                    };
+                    let summary = super::tools::summarize_tool(name, args).replace('`', "'");
+                    out.push_str(&format!("\n- `{summary}` ({mark})\n"));
+                }
+                Block::Notice(t) => out.push_str(&format!("\n> {}\n", t.replace('\n', "\n> "))),
+                Block::Error(t) => {
+                    out.push_str(&format!("\n> **error:** {}\n", t.replace('\n', "\n> ")))
+                }
+                Block::Agent { text, .. } => out.push_str(&format!("\n> {text}\n")),
+                Block::Diff(p) => out.push_str(&format!("\n```diff\n{}\n```\n", p.trim_end())),
+            }
+        }
+        out
+    }
+
     /// Show a permission prompt now, or after the one already showing.
     fn ask_permission(&mut self, p: PendingPermission) {
+        self.bell = true;
         if self.pending.is_none() {
             self.pending = Some(p);
         } else {
@@ -784,6 +830,11 @@ impl ChatState {
                 }
             }
             Event::TurnComplete { token_usage } => {
+                if !self.cancel_requested
+                    && self.turn_started.is_some_and(|t| t.elapsed() >= BELL_AFTER)
+                {
+                    self.bell = true;
+                }
                 if self.cancel_requested {
                     self.restore_queued("the turn was cancelled");
                 }
@@ -1534,6 +1585,66 @@ mod tests {
         s.input.clear();
         type_str(&mut s, "!");
         assert_eq!(s.on_key(key(KeyCode::Enter)), Action::None);
+    }
+
+    #[test]
+    fn a_long_turn_or_a_prompt_rings_the_bell_a_short_or_cancelled_one_does_not() {
+        let mut s = st();
+        s.begin_turn("quick");
+        s.apply_event(env(Event::TurnComplete { token_usage: None }));
+        assert!(!s.bell);
+        s.begin_turn("slow");
+        s.turn_started = Some(Instant::now() - BELL_AFTER);
+        s.apply_event(env(Event::TurnComplete { token_usage: None }));
+        assert!(std::mem::take(&mut s.bell));
+        s.begin_turn("slow, cancelled");
+        s.turn_started = Some(Instant::now() - BELL_AFTER);
+        s.on_key(ctrl('c'));
+        s.apply_event(env(Event::TurnComplete { token_usage: None }));
+        assert!(!s.bell);
+        s.apply_event(env(Event::PermissionRequest {
+            request_id: "r".into(),
+            tool: ToolCall {
+                id: "c".into(),
+                name: "write_file".into(),
+                arguments: "{}".into(),
+            },
+            risk: RiskLevel::Medium,
+            suggested_scope: None,
+        }));
+        assert!(s.bell);
+    }
+
+    #[test]
+    fn the_transcript_exports_as_markdown() {
+        let mut s = st();
+        s.session_id = Some("abc".into());
+        s.blocks = vec![
+            Block::User("fix the bug".into()),
+            Block::Reasoning("thinking".into()),
+            Block::Tool {
+                id: "1".into(),
+                name: "execute_command".into(),
+                args: r#"{"command":"cargo test"}"#.into(),
+                result: Some(("...".into(), true)),
+                collapsed: true,
+            },
+            Block::Assistant("Fixed it.".into()),
+            Block::Diff("-a\n+b".into()),
+        ];
+        let md = s.transcript_markdown();
+        assert!(
+            md.starts_with("# pipishrimp conversation\n\nSession `abc`"),
+            "{md}"
+        );
+        assert!(md.contains("\n## You\n\nfix the bug\n"), "{md}");
+        assert!(
+            md.contains("- `execute_command: cargo test` (failed)"),
+            "{md}"
+        );
+        assert!(md.contains("\n## Agent\n\nFixed it.\n"), "{md}");
+        assert!(md.contains("```diff\n-a\n+b\n```"), "{md}");
+        assert!(!md.contains("thinking"));
     }
 
     #[test]

@@ -207,6 +207,9 @@ field) can still restrict a run:
   @src/main.rs". Only words that start with `@` and name an existing path count, so `me@example.com` stays text.
 - `/diff` lists the files changed since the last commit with their line counts; `/diff <path>` or `/diff all`
   shows the diff.
+- `/export [file]` saves the conversation as Markdown (default `pipishrimp-<session>.md` in the working folder).
+- When a turn that took 15 seconds or more ends, or a permission prompt appears, the terminal bell rings
+  (`PIPISHRIMP_BELL=0` turns it off).
 - Enter while the agent is working queues the message; it is sent when the turn ends (Up takes it back).
 - Ctrl-C cancels a running turn; when idle it clears the input, and twice on an empty input quits. Esc on an
   empty input also cancels.
