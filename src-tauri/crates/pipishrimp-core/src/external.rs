@@ -367,6 +367,25 @@ impl Worktree {
         git(&self.path, &["commit", "-q", "--allow-empty", "-m", label]);
     }
 
+    /// If the agent left the worktree on another branch (it made its own and committed there) or
+    /// detached, move our branch to where it ended up, so the branch we report holds its work. The
+    /// agent's own branch name, if it used one.
+    pub fn adopt_head(&self) -> Option<String> {
+        let at = git(&self.path, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .trim()
+            .to_string();
+        if at.is_empty() || at == self.branch {
+            return None;
+        }
+        let sha = git(&self.path, &["rev-parse", "HEAD"]).trim().to_string();
+        git(&self.path, &["checkout", "-q", "-B", &self.branch, &sha]);
+        Some(if at == "HEAD" {
+            "(a detached commit)".to_string()
+        } else {
+            at
+        })
+    }
+
     /// Files changed since the base commit.
     pub fn changed_files(&self) -> Vec<String> {
         git(&self.path, &["diff", "--name-only", &self.base, "HEAD"])
@@ -523,7 +542,9 @@ pub fn run_task(
             return fail(format!("could not start {}: {e}", found.agent.binary));
         }
     };
+    // whatever it left uncommitted is committed where it is; then our branch follows its HEAD
     wt.checkpoint(&format!("{} worker", found.agent.binary));
+    let own_branch = wt.adopt_head();
     let files = wt.changed_files();
     let name = found.agent.binary;
     // The handoff keeps two things apart: what the tool said about its work (it may be wrong,
@@ -553,8 +574,16 @@ pub fn run_task(
         wt.discard();
         summary.push_str("it changed no files, so nothing was kept.");
     } else {
+        let moved = own_branch
+            .map(|b| {
+                format!(
+                    " ({name} committed on its own branch {b}; the same commits are on {} too)",
+                    wt.branch
+                )
+            })
+            .unwrap_or_default();
         summary.push_str(&format!(
-            "it changed {} file(s). They are committed on branch {} (worktree {}), not in your checkout.\n{}\nReview: git diff {}..{}\nKeep:   git merge {}",
+            "it changed {} file(s). They are committed on branch {}{moved} (worktree {}), not in your checkout.\n{}\nReview: git diff {}..{}\nKeep:   git merge {}",
             files.len(),
             wt.branch,
             wt.path.display(),
@@ -727,6 +756,21 @@ mod tests {
             r.summary
         );
         let r = run_fake("echo nothing to change here");
+        assert_eq!(r.status, TaskStatus::Done);
+        // the agent makes its own branch and commits there: our branch must hold that work
+        let r = run_fake(
+            "git checkout -q -b my-fix && echo y > a.txt && git -c user.name=a -c user.email=a@a commit -qam fix && echo fixed it",
+        );
+        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
+        assert!(
+            r.summary
+                .contains("it changed 1 file(s). They are committed on branch relay/")
+                && r.summary.contains("committed on its own branch my-fix"),
+            "{}",
+            r.summary
+        );
+        // the diff stat is computed on the reported branch: it shows the agent's change
+        assert!(r.summary.contains("a.txt | 2 +-"), "{}", r.summary);
         assert_eq!(
             r.status,
             TaskStatus::Done,
