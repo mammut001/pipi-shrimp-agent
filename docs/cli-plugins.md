@@ -24,6 +24,27 @@ pipishrimp plugin remove docs-skills
 A complete example package lives in
 `src-tauri/crates/pipishrimp-plugins/tests/fixtures/docs-skills/` (it is also the test fixture).
 
+## Your own slash commands (no plugin)
+
+A Markdown file is a slash command, no manifest or install needed:
+
+- `~/.config/pipishrimp/commands/<name>.md` (or `$PIPISHRIMP_CONFIG_DIR/commands/`): yours, in every folder.
+- `.pipishrimp/commands/<name>.md` in the working folder: the project's (commit it to share it). It wins over a
+  personal command of the same name.
+
+```markdown
+---
+description: Review a change for bugs
+argument-hint: <path or branch>
+---
+Review $ARGUMENTS for correctness bugs. Read the surrounding code first and list each finding with file:line.
+```
+
+`/review src/auth.rs` then sends the body with `$ARGUMENTS` (or `{{args}}`) replaced; `{{workdir}}` is the working
+folder. Without a placeholder the arguments are appended. Names use lowercase letters, digits, `-` and `_` and may
+not shadow a built-in command. They work in the chat (Tab completes them), in `pipishrimp run "/review ..."` and in
+the desktop app. The files are prompt text only: nothing in them is executed. `--no-plugins` turns them off too.
+
 ## Commands
 
 | Command | What it does |
