@@ -557,20 +557,24 @@ impl Orchestrator {
                 .or_else(|| s.orch_model.clone());
             // The worker is another coding agent when the profile says so (`agent`), or when the
             // model chosen for it reads `agent:<name>` (the panel and `workerModels` write that).
-            // `agent:<name>:<model>` (or a profile's `model` next to its `agent`) picks the model the
-            // agent itself runs with; without one it uses its own default.
+            // Whether a worker is an external agent is the user's choice (`/orchestrate`, config),
+            // never the main agent's: it would start a tool with no permission limits.
+            if args
+                .model
+                .as_deref()
+                .is_some_and(|m| external::parse_agent_model(m.trim()).is_some())
+            {
+                return Err(
+                    "spawn_agent: external agents (agent:<name>) are chosen by the user in /orchestrate, not with the model argument; omit model to use what the user configured"
+                        .to_string(),
+                );
+            }
+            // `agent:<name>:<model>`, or a profile's `model` next to its `agent`, is the model the
+            // tool itself runs with; without one it uses its own default. The main agent's model
+            // argument names one of our models, so it is never passed on to an external tool.
             let agent_choice: Option<(String, Option<String>)> =
                 match profile.and_then(|p| p.agent.clone()) {
-                    // only a model meant for this worker, never the inherited default worker model
-                    Some(name) => Some((
-                        name,
-                        args.model
-                            .clone()
-                            .filter(|m| {
-                                !m.trim().is_empty() && external::parse_agent_model(m).is_none()
-                            })
-                            .or_else(|| profile.and_then(|p| p.model.clone())),
-                    )),
+                    Some(name) => Some((name, profile.and_then(|p| p.model.clone()))),
                     None => model
                         .as_deref()
                         .and_then(external::parse_agent_model)

@@ -270,6 +270,9 @@ pub fn run_limited(
     let start = Instant::now();
     let (exit, timed_out, cancelled) = loop {
         if let Some(status) = child.try_wait()? {
+            // a background process it started (a dev server, a watcher) would otherwise hold the
+            // output pipe open and keep us waiting for ever
+            kill_group(child.id());
             break (status.code(), false, false);
         }
         let cancelled = cancel.is_some_and(|c| c.load(Ordering::Relaxed));
@@ -293,6 +296,7 @@ pub fn run_limited(
 pub fn git(dir: &Path, args: &[&str]) -> String {
     let mut c = Command::new("git");
     c.current_dir(dir)
+        .stdin(Stdio::null())
         .args([
             "-c",
             "user.name=pipishrimp-relay",
@@ -312,6 +316,23 @@ pub struct Worktree {
     pub path: PathBuf,
     pub branch: String,
     pub base: String,
+    /// Uncommitted changes in the user's checkout when it was made: the agent cannot see them.
+    pub user_uncommitted: usize,
+}
+
+/// Where the agent's work ended up, as checked after it stopped.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Settled {
+    /// On our branch (committed by it or by our checkpoint).
+    Ours,
+    /// It committed on a branch it made (named), or a detached commit; our branch now holds it.
+    Adopted(String),
+    /// It switched the worktree to an existing branch of the user's: nothing was committed there.
+    UserBranch(String),
+    /// It left HEAD on a commit that does not come from where it started: nothing was taken.
+    Unrelated,
+    /// Our commit of what it left was refused (a hook, signing): its edits are uncommitted.
+    CommitFailed,
 }
 
 impl Worktree {
@@ -353,37 +374,72 @@ impl Worktree {
         if !path.exists() {
             return Err(format!("could not create a worktree: {}", made.trim()));
         }
+        let user_uncommitted = git(&repo, &["status", "--porcelain"]).lines().count();
         Ok(Worktree {
             repo,
             path,
             branch,
             base,
+            user_uncommitted,
         })
     }
 
-    /// Commit whatever the agent left, so each stage's changes are one commit.
+    /// Commit whatever the agent left where it is, so each stage's changes are one commit. Hooks
+    /// and signing are the user's settings for their own commits, not for this bookkeeping one.
     pub fn checkpoint(&self, label: &str) {
         git(&self.path, &["add", "-A"]);
-        git(&self.path, &["commit", "-q", "--allow-empty", "-m", label]);
+        git(
+            &self.path,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--no-verify",
+                "-q",
+                "--allow-empty",
+                "-m",
+                label,
+            ],
+        );
     }
 
-    /// If the agent left the worktree on another branch (it made its own and committed there) or
-    /// detached, move our branch to where it ended up, so the branch we report holds its work. The
-    /// agent's own branch name, if it used one.
-    pub fn adopt_head(&self) -> Option<String> {
+    /// After the agent stopped: commit what it left and make our branch hold its work, whatever it
+    /// did with branches. `before` = the branch names before it started.
+    pub fn settle(&self, before: &[String], label: &str) -> Settled {
         let at = git(&self.path, &["rev-parse", "--abbrev-ref", "HEAD"])
             .trim()
             .to_string();
-        if at.is_empty() || at == self.branch {
-            return None;
+        if !at.is_empty() && at != "HEAD" && at != self.branch && before.contains(&at) {
+            // the user's own branch: never commit on it or report its history as the agent's
+            return Settled::UserBranch(at);
         }
-        let sha = git(&self.path, &["rev-parse", "HEAD"]).trim().to_string();
-        git(&self.path, &["checkout", "-q", "-B", &self.branch, &sha]);
-        Some(if at == "HEAD" {
-            "(a detached commit)".to_string()
-        } else {
-            at
-        })
+        if at == "HEAD" && !self.descends_from_base("HEAD") {
+            return Settled::Unrelated;
+        }
+        self.checkpoint(label);
+        if !git(&self.path, &["status", "--porcelain"])
+            .trim()
+            .is_empty()
+        {
+            return Settled::CommitFailed;
+        }
+        if at != self.branch {
+            let sha = git(&self.path, &["rev-parse", "HEAD"]).trim().to_string();
+            git(&self.path, &["checkout", "-q", "-B", &self.branch, &sha]);
+            return Settled::Adopted(if at == "HEAD" {
+                "(a detached commit)".to_string()
+            } else {
+                at
+            });
+        }
+        if self.changed_files().is_empty() {
+            if let Some(b) = self.branch_it_made(before) {
+                let sha = git(&self.path, &["rev-parse", &b]).trim().to_string();
+                git(&self.path, &["checkout", "-q", "-B", &self.branch, &sha]);
+                return Settled::Adopted(b);
+            }
+        }
+        Settled::Ours
     }
 
     /// The branch names of the repository (shared by every worktree), to see which ones a run made.
@@ -397,16 +453,32 @@ impl Worktree {
         .collect()
     }
 
-    /// When our branch holds no work but the agent left commits on a branch it made (and then
-    /// switched back), move our branch there: the newest such branch. Its name, if one was taken.
-    pub fn adopt_new_branch(&self, before: &[String]) -> Option<String> {
-        if !self.changed_files().is_empty() {
-            return None;
-        }
-        let newest = self
-            .branch_names()
+    fn descends_from_base(&self, rev: &str) -> bool {
+        let mut c = Command::new("git");
+        c.current_dir(&self.path).stdin(Stdio::null()).args([
+            "merge-base",
+            "--is-ancestor",
+            &self.base,
+            rev,
+        ]);
+        run_limited(c, Duration::from_secs(30), None).is_ok_and(|o| o.exit == Some(0))
+    }
+
+    /// A branch this agent made in this worktree and committed on before switching back to ours:
+    /// new since `before`, checked out here (this worktree's own HEAD log says so, which rules
+    /// out branches other workers or the user made meanwhile), descending from where it started
+    /// and holding changes. The newest if several.
+    fn branch_it_made(&self, before: &[String]) -> Option<String> {
+        let visited = git(&self.path, &["reflog", "show", "--format=%gs", "HEAD"]);
+        self.branch_names()
             .into_iter()
             .filter(|b| *b != self.branch && !before.contains(b))
+            .filter(|b| {
+                visited
+                    .lines()
+                    .any(|l| l.contains(&format!(" to {b}")) || l.ends_with(&format!(" {b}")))
+            })
+            .filter(|b| self.descends_from_base(b))
             .filter(|b| {
                 !git(&self.path, &["diff", "--name-only", &self.base, b])
                     .trim()
@@ -417,10 +489,7 @@ impl Worktree {
                     .trim()
                     .parse::<u64>()
                     .unwrap_or(0)
-            })?;
-        let sha = git(&self.path, &["rev-parse", &newest]).trim().to_string();
-        git(&self.path, &["checkout", "-q", "-B", &self.branch, &sha]);
-        Some(newest)
+            })
     }
 
     /// Files changed since the base commit.
@@ -580,13 +649,12 @@ pub fn run_task(
             return fail(format!("could not start {}: {e}", found.agent.binary));
         }
     };
-    // whatever it left uncommitted is committed where it is; then our branch follows its HEAD
-    wt.checkpoint(&format!("{} worker", found.agent.binary));
-    let own_branch = wt
-        .adopt_head()
-        .or_else(|| wt.adopt_new_branch(&branches_before));
-    let files = wt.changed_files();
     let name = found.agent.binary;
+    let settled = wt.settle(&branches_before, &format!("{name} worker"));
+    let files = match settled {
+        Settled::UserBranch(_) | Settled::Unrelated | Settled::CommitFailed => Vec::new(),
+        _ => wt.changed_files(),
+    };
     // The handoff keeps two things apart: what the tool said about its work (it may be wrong,
     // e.g. about what is committed) and what pipishrimp checked itself afterwards.
     let said = outcome.stdout.trim();
@@ -610,27 +678,60 @@ pub fn run_task(
         }
     };
     summary.push_str(&format!("Checked by pipishrimp: {how}; "));
-    if files.is_empty() {
-        wt.discard();
-        summary.push_str("it changed no files, so nothing was kept.");
-    } else {
-        let moved = own_branch
-            .map(|b| {
-                format!(
+    let kept_as_is = |why: String| {
+        format!(
+            "{why} Its worktree is left as it is for you to look at: {}",
+            wt.path.display()
+        )
+    };
+    let mut broken = false;
+    match &settled {
+        Settled::UserBranch(b) => {
+            broken = true;
+            summary.push_str(&kept_as_is(format!(
+                "it switched its worktree to your existing branch {b}, so pipishrimp committed nothing there and took nothing from it."
+            )));
+        }
+        Settled::Unrelated => {
+            broken = true;
+            summary.push_str(&kept_as_is(
+                "it left its worktree on a commit that does not come from where it started, so pipishrimp took nothing from it.".to_string(),
+            ));
+        }
+        Settled::CommitFailed => {
+            broken = true;
+            summary.push_str(&kept_as_is(
+                "pipishrimp could not commit what it left (a hook or setting refused the commit), so its edits are uncommitted.".to_string(),
+            ));
+        }
+        _ if files.is_empty() => {
+            wt.discard();
+            summary.push_str("it changed no files, so nothing was kept.");
+        }
+        _ => {
+            let moved = match &settled {
+                Settled::Adopted(b) => format!(
                     " ({name} committed on its own branch {b}; the same commits are on {} too)",
                     wt.branch
-                )
-            })
-            .unwrap_or_default();
+                ),
+                _ => String::new(),
+            };
+            summary.push_str(&format!(
+                "it changed {} file(s). They are committed on branch {}{moved} (worktree {}), not in your checkout.\n{}\nReview: git diff {}..{}\nKeep:   git merge {}",
+                files.len(),
+                wt.branch,
+                wt.path.display(),
+                wt.diff_stat().trim(),
+                wt.base,
+                wt.branch,
+                wt.branch,
+            ));
+        }
+    }
+    if wt.user_uncommitted > 0 {
         summary.push_str(&format!(
-            "it changed {} file(s). They are committed on branch {}{moved} (worktree {}), not in your checkout.\n{}\nReview: git diff {}..{}\nKeep:   git merge {}",
-            files.len(),
-            wt.branch,
-            wt.path.display(),
-            wt.diff_stat().trim(),
-            wt.base,
-            wt.branch,
-            wt.branch,
+            "\nNote: it started from your last commit; the {} uncommitted change(s) in your checkout were not visible to it.",
+            wt.user_uncommitted
         ));
     }
     let err = outcome.stderr.trim();
@@ -638,8 +739,10 @@ pub fn run_task(
     // and the tool may even exit 0 after saying so.
     // Its error output always counts; its answer only when it failed or did nothing and said
     // little: a task about rate limits mentions them in a perfectly good answer.
-    let answer_counts = outcome.exit != Some(0) || (files.is_empty() && said.chars().count() < 400);
-    let limit = limit_notice(err).or_else(|| answer_counts.then(|| limit_notice(said)).flatten());
+    let counts = outcome.exit != Some(0) || (files.is_empty() && said.chars().count() < 400);
+    let limit = counts
+        .then(|| limit_notice(err).or_else(|| limit_notice(said)))
+        .flatten();
     if let Some(line) = &limit {
         summary = format!(
             "{name} says your account is out of usage or rate-limited: \"{line}\". Nothing it did can be relied on; top up or wait, or choose another agent or model.\n\n{summary}"
@@ -656,7 +759,7 @@ pub fn run_task(
         TaskStatus::Cancelled
     } else if outcome.timed_out {
         TaskStatus::TimedOut
-    } else if outcome.exit == Some(0) && limit.is_none() && !silent {
+    } else if outcome.exit == Some(0) && limit.is_none() && !silent && !broken {
         TaskStatus::Done
     } else {
         TaskStatus::Failed
@@ -838,6 +941,129 @@ mod tests {
         assert!(!unattended_argv_with_model(agy, "task", None).contains(&"--model".to_string()));
         assert!(
             !unattended_argv_with_model(agy, "task", Some(" ")).contains(&"--model".to_string())
+        );
+    }
+
+    /// `run_fake`, with `setup` run on the repository first; the repository is returned too.
+    #[cfg(unix)]
+    fn run_fake_in(setup: impl Fn(&Path), script: &str) -> (TaskResult, tempfile::TempDir) {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("a.txt"), "x\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "-A"],
+            &["commit", "-q", "-m", "base"],
+        ] {
+            git(repo.path(), args);
+        }
+        setup(repo.path());
+        let bin = tempfile::tempdir().unwrap();
+        let path = bin.path().join("agy");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let found = Found {
+            agent: known("agy").unwrap(),
+            path,
+            version: None,
+        };
+        let stop = AtomicBool::new(false);
+        let r = run_task(
+            &found,
+            "do it",
+            None,
+            repo.path(),
+            Duration::from_secs(20),
+            &stop,
+        );
+        (r, repo)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn switching_to_the_users_own_branch_commits_nothing_there() {
+        let (r, repo) = run_fake_in(
+            |p| {
+                git(p, &["branch", "develop"]);
+            },
+            "git checkout -q develop && echo y > a.txt && echo done on develop",
+        );
+        assert_eq!(r.status, TaskStatus::Failed, "{}", r.summary);
+        assert!(
+            r.summary.contains("your existing branch develop"),
+            "{}",
+            r.summary
+        );
+        let commits = git(repo.path(), &["rev-list", "--count", "develop"]);
+        assert_eq!(
+            commits.trim(),
+            "1",
+            "nothing was committed on the user's branch"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refusing_hook_or_signing_setting_does_not_lose_the_work() {
+        use std::os::unix::fs::PermissionsExt;
+        let (r, _repo) = run_fake_in(
+            |p| {
+                let hook = p.join(".git/hooks/pre-commit");
+                std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+                git(p, &["config", "commit.gpgsign", "true"]);
+                git(p, &["config", "gpg.program", "false"]);
+            },
+            "echo y > a.txt && echo edited",
+        );
+        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
+        assert!(r.summary.contains("a.txt | 2 +-"), "{}", r.summary);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_branch_someone_else_made_meanwhile_is_not_taken() {
+        // a commit put on a new branch without this worktree ever checking it out (as another
+        // worker or the user would), while this agent only answers
+        let script = "echo z > b.txt && git add b.txt && T=$(git write-tree) && \
+            C=$(echo m | git -c user.name=a -c user.email=a@a commit-tree $T -p HEAD) && \
+            git update-ref refs/heads/relay/someone-else $C && git reset -q && rm b.txt && echo answered";
+        let (r, _repo) = run_fake_in(|_| {}, script);
+        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
+        assert!(r.summary.contains("it changed no files"), "{}", r.summary);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_background_process_it_left_running_does_not_hold_us() {
+        let t = std::time::Instant::now();
+        let (r, _repo) = run_fake_in(|_| {}, "sleep 30 & echo y > a.txt; echo started a server");
+        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rate_limit_warning_in_a_run_that_did_its_work_is_not_a_failure() {
+        let (r, _repo) = run_fake_in(
+            |_| {},
+            "echo 'warning: rate limit approaching' >&2; echo y > a.txt; echo done",
+        );
+        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uncommitted_changes_in_the_users_checkout_are_mentioned() {
+        let (r, _repo) = run_fake_in(
+            |p| std::fs::write(p.join("draft.txt"), "wip").unwrap(),
+            "echo y > a.txt; echo done",
+        );
+        assert!(
+            r.summary
+                .contains("the 1 uncommitted change(s) in your checkout were not visible to it"),
+            "{}",
+            r.summary
         );
     }
 }

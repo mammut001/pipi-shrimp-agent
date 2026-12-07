@@ -92,7 +92,17 @@ impl OrchPanel {
                 &data.models
             };
             let mut out: Vec<String> = ["sonnet", "opus", "haiku"].map(String::from).to_vec();
-            out.extend(base.iter().filter(|m| m.contains("claude")).cloned());
+            // only ids the claude CLI takes as they are (`claude-sonnet-5-5`), not a gateway's
+            // `anthropic/claude-sonnet-5.5`
+            out.extend(
+                base.iter()
+                    .filter(|m| {
+                        m.starts_with("claude-")
+                            && m.chars()
+                                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                    })
+                    .cloned(),
+            );
             return Some(out);
         }
         self.agent_models
@@ -411,7 +421,12 @@ impl OrchPanel {
             }
             0 => orchestrator::set_main_model(&mut s, id.unwrap_or("none")),
             1 => {
-                let _ = orchestrator::set_worker_model(&mut s, "default", id.unwrap_or("none"));
+                if let Err(e) =
+                    orchestrator::set_worker_model(&mut s, "default", id.unwrap_or("none"))
+                {
+                    self.status = Some(e);
+                    return self.settings.clone();
+                }
                 // An explicit `inherit` is a choice too: no suggestion comes back.
                 s.worker_model_chosen = true;
             }
@@ -553,7 +568,17 @@ impl ChatState {
                     return Action::None;
                 }
                 let pick = match e.get(p.sel) {
-                    Some(x) if x.id.is_none() && p.agent_menu.is_some() => None, // "asking…" row
+                    // the "asking…" row while the list loads: a typed model is still taken
+                    Some(x) if x.id.is_none() && p.agent_menu.is_some() => {
+                        orchestrator::clean_model_id(&p.filter).and_then(|m| {
+                            p.agent_menu.map(|a| {
+                                Some(format!(
+                                    "{}{a}:{m}",
+                                    pipishrimp_protocol::EXTERNAL_AGENT_PREFIX
+                                ))
+                            })
+                        })
+                    }
                     Some(x) => Some(x.id.clone()),
                     // A filter that matches nothing: the typed text is a custom id (in an agent's
                     // menu: a model for that agent).
@@ -1558,6 +1583,70 @@ mod tests {
         assert_eq!(
             (p.agent.as_deref(), p.model.as_deref()),
             (Some("agy"), Some("gemini-4-neon-high"))
+        );
+    }
+
+    #[test]
+    fn panel_review_fixes_subs_errors_typing_while_loading_and_claude_ids() {
+        let _d = temp_cfg();
+        let mut s = chat(0);
+        s.arg_data.models = vec![
+            "claude-opus-5-5".into(),
+            "anthropic/claude-sonnet-5.5".into(),
+            "gpt-5.5".into(),
+        ];
+        s.orch_panel.as_mut().unwrap().agents =
+            vec![("claude", "Claude Code"), ("agy", "Antigravity")];
+        // subs: a refused choice is said, not silently dropped
+        s.orch_panel.as_mut().unwrap().tab = 1;
+        for c in "agent:opencode".chars() {
+            s.on_key(key(KeyCode::Char(c)));
+        }
+        s.on_key(key(KeyCode::Enter));
+        assert!(
+            panel(&s)
+                .status
+                .as_deref()
+                .unwrap_or("")
+                .contains("no verified unattended mode"),
+            "{:?}",
+            panel(&s).status
+        );
+        assert_eq!(config::load_orchestrator().default_worker_model, None);
+        // agy's list has not arrived yet: a model typed in its menu is still taken
+        s.orch_panel.as_mut().unwrap().tab = 3;
+        s.orch_panel.as_mut().unwrap().sel = 2; // inherit, agent:claude, agent:agy
+        s.on_key(key(KeyCode::Enter));
+        assert_eq!(panel(&s).agent_menu, Some("agy"));
+        for c in "my-model".chars() {
+            s.on_key(key(KeyCode::Char(c)));
+        }
+        assert!(matches!(s.on_key(key(KeyCode::Enter)), Action::OrchSync(_)));
+        assert_eq!(
+            config::load_orchestrator()
+                .worker_models
+                .get("code")
+                .map(String::as_str),
+            Some("agent:agy:my-model")
+        );
+        // claude's menu: its aliases and plain claude ids, not a gateway's anthropic/... names
+        s.orch_panel.as_mut().unwrap().sel = 1;
+        s.on_key(key(KeyCode::Enter));
+        assert_eq!(panel(&s).agent_menu, Some("claude"));
+        let data = s.arg_data();
+        let ids: Vec<String> = panel(&s)
+            .entries(&data, None)
+            .into_iter()
+            .filter_map(|e| e.id)
+            .collect();
+        assert!(
+            ids.contains(&"agent:claude:claude-opus-5-5".to_string()),
+            "{ids:?}"
+        );
+        assert!(ids.contains(&"agent:claude:sonnet".to_string()), "{ids:?}");
+        assert!(
+            !ids.iter().any(|i| i.contains('/') || i.contains("gpt")),
+            "{ids:?}"
         );
     }
 }

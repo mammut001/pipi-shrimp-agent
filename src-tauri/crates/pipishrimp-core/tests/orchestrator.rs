@@ -2143,6 +2143,15 @@ async fn an_agent_chosen_as_a_role_model_runs_that_agent_with_its_model() {
     let mut c = cfg();
     c.worker_models
         .insert("code".into(), "agent:agy:gemini-4-neon-high".into());
+    c.worker_profiles.insert(
+        "helper".into(),
+        WorkerProfile {
+            role: AgentRole::Explore,
+            model: None,
+            prompt: None,
+            agent: Some("agy".into()),
+        },
+    );
     assert!(c.validate().is_ok());
     let r = profile_rig(c).await;
     let ctx = ToolContext {
@@ -2161,11 +2170,38 @@ async fn an_agent_chosen_as_a_role_model_runs_that_agent_with_its_model() {
                 .unwrap()
         }
     };
+    // the main agent cannot start an external agent on its own through the model argument
+    let refused = exec(
+        "spawn_agent",
+        json!({"role":"general","task":"x","model":"agent:agy"}),
+    )
+    .await;
+    assert!(
+        refused.is_error
+            && refused
+                .content
+                .contains("chosen by the user in /orchestrate"),
+        "{}",
+        refused.content
+    );
     // the code role was given agent:agy: no profile needed
     let spawned = exec("spawn_agent", json!({"role":"code","task":"fix it"})).await;
     assert!(!spawned.is_error, "{}", spawned.content);
     let waited = exec("wait_agents", json!({"timeoutSecs": 60})).await;
+    // a profile running agy, spawned with one of OUR model names: that is not passed to agy
+    let second = exec(
+        "spawn_agent",
+        json!({"profile":"helper","task":"look","model":"claude-haiku-5-5"}),
+    )
+    .await;
+    assert!(!second.is_error, "{}", second.content);
+    let waited2 = exec("wait_agents", json!({"timeoutSecs": 60})).await;
     std::env::set_var("PATH", old_path);
+    assert!(
+        waited2.content.contains("done by agy") && !waited2.content.contains("--model"),
+        "{}",
+        waited2.content
+    );
     assert!(waited.content.contains("done by agy"), "{}", waited.content);
     assert!(
         waited.content.contains("--model gemini-4-neon-high"),
