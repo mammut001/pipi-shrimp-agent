@@ -1604,3 +1604,81 @@ async fn undo_puts_back_what_the_last_turn_wrote() {
     assert_eq!((u.restored.len(), u.removed.len()), (1, 1));
     assert!(r.rt.undo_last_turn(&r.session).await.unwrap().is_none());
 }
+
+fn slow_tools() -> MockTools {
+    MockTools::new().tool("slow", true, RiskLevel::Low, |_| {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        ToolOutput::ok("slow done")
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_injected_during_a_tool_round_reaches_the_model_with_its_results() {
+    let r = rig(
+        vec![
+            MockStep::tool("c1", "slow", "{}"),
+            MockStep::text("ok, using tabs"),
+        ],
+        slow_tools(),
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "format the file", allow_all())
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(r.rt.inject(&r.session, "use tabs, not spaces"));
+    let ev = collect_turn(&mut rx, &r.session).await;
+    assert!(ev.iter().any(
+        |e| matches!(&e.event, Event::StatusUpdate { message } if message == INJECTED_STATUS)
+    ));
+    let reqs = r.llm.requests();
+    let last_result = reqs[1]
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.tool_call_id.is_some())
+        .unwrap();
+    assert!(
+        last_result
+            .content
+            .contains("the user wrote while you were working:]\nuse tabs, not spaces"),
+        "{}",
+        last_result.content
+    );
+    assert_eq!(strip_round_note(&last_result.content), "slow done");
+    // no turn running: not accepted
+    wait_idle(&r.rt, &r.session).await;
+    assert!(!r.rt.inject(&r.session, "late"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_injected_while_the_answer_streams_gets_its_own_answer_in_the_same_turn() {
+    let llm_steps = vec![
+        MockStep::Chunks(vec![LlmChunk::Text("first answer".into())]),
+        MockStep::text("second answer"),
+    ];
+    let r = rig(llm_steps, echo_tools()).await;
+    let mut rx = r.rt.subscribe();
+    // Inject before the turn's model call finishes: the mock answers at once, so inject from
+    // a task racing the turn and accept either delivery path.
+    r.rt.send_turn(&r.session, "hi", allow_all()).await.unwrap();
+    let accepted = r.rt.inject(&r.session, "and one more thing");
+    let ev = collect_turn(&mut rx, &r.session).await;
+    if accepted {
+        let delivered = ev.iter().any(
+            |e| matches!(&e.event, Event::StatusUpdate { message } if message == INJECTED_STATUS),
+        );
+        let dropped = ev.iter().any(|e| matches!(&e.event, Event::StatusUpdate { message } if message.starts_with(NOT_INJECTED_PREFIX)));
+        assert!(
+            delivered ^ dropped,
+            "every accepted message is either delivered or reported"
+        );
+        if delivered {
+            let stored = r.store.load_messages(&r.session).await.unwrap();
+            assert!(stored
+                .iter()
+                .any(|m| m.role == Role::User && m.content == "and one more thing"));
+        }
+    }
+}

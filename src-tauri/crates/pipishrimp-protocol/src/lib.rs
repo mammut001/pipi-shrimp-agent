@@ -137,6 +137,10 @@ pub mod method {
     pub const SESSION_DELETE: &str = "session.delete";
     /// `{sessionId, turnId?}` -> `{cancelled: bool}`.
     pub const TURN_CANCEL: &str = "turn.cancel";
+    /// `{sessionId, text}` -> `{accepted}`. A message for the running turn: the agent gets it at
+    /// the next step (after the current tool round, or right after its answer, as a new user
+    /// message in the same turn). `accepted: false` when no turn is running.
+    pub const TURN_INJECT: &str = "turn.inject";
     /// `{requestId, decision: "allow_once"|"allow_session"|"deny"}` -> `{}`.
     pub const PERMISSION_RESPOND: &str = "permission.respond";
     /// `{key}` -> `{key, value}`; secrets (provider `apiKey`) come back as `"<redacted>"`.
@@ -190,9 +194,11 @@ pub mod method_all {
         SESSION_MESSAGES,
         TURN_SEND,
         SESSION_COMPACT,
+        SESSION_UNDO,
         SESSION_RENAME,
         SESSION_DELETE,
         TURN_CANCEL,
+        TURN_INJECT,
         PERMISSION_RESPOND,
         CONFIG_GET,
         CONFIG_SET,
@@ -1141,6 +1147,20 @@ pub struct SessionCompactResult {
     pub summarized_messages: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// Params of `turn.inject`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnInjectParams {
+    pub session_id: String,
+    pub text: String,
+}
+
+/// Result of `turn.inject`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TurnInjectResult {
+    pub accepted: bool,
 }
 
 /// Result of `session.undo`.

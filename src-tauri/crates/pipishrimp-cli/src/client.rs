@@ -305,6 +305,17 @@ impl Client {
             .await
     }
 
+    /// Hand a message to the running turn; `false` when none is running.
+    pub async fn turn_inject(&self, session_id: &str, text: &str) -> Result<bool, ClientError> {
+        let r: pipishrimp_protocol::TurnInjectResult = self
+            .call_typed(
+                method::TURN_INJECT,
+                serde_json::json!({ "sessionId": session_id, "text": text }),
+            )
+            .await?;
+        Ok(r.accepted)
+    }
+
     pub async fn session_undo(
         &self,
         session_id: &str,

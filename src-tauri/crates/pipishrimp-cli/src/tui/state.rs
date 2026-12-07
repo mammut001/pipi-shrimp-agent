@@ -146,6 +146,8 @@ pub enum Action {
     OrchSync(crate::onboarding::config::OrchestratorSettings),
     /// `!command`: run it in the working folder now (the user's own command, not the agent's).
     Shell(String),
+    /// A message typed while the agent works: hand it to the running turn (`turn.inject`).
+    Steer(String),
 }
 
 /// What a cache read costs relative to a normal input token (Anthropic: 10%).
@@ -335,7 +337,7 @@ Keys
   Ctrl-G           focus the agents panel (orchestrator): Up/Down select, Enter opens the
                    worker's live transcript (Esc back), x cancels it, Space folds, Esc/Tab leaves
   /mouse on        click agents-panel rows, wheel scrolls (Shift/Option-drag then selects text)
-  Enter while busy queue the message: it is sent when the turn ends (Up takes it back)
+  Enter while busy the agent gets the message at its next step (queued when the turn has ended)
   Ctrl-C           cancel the turn; when idle clear the input, twice on an empty input quits
   Ctrl-D           quit (when the input is empty)
 Command menu (type /)
@@ -462,6 +464,16 @@ impl ChatState {
                 + u.output_tokens as f64 * output)
                 / 1e6
         })
+    }
+
+    /// What became of a message typed while the agent worked: in the running turn (shown in the
+    /// transcript now), or queued for when the turn ends.
+    pub fn steered(&mut self, text: String, accepted: bool) {
+        if accepted {
+            self.blocks.push(Block::User(text));
+        } else {
+            self.queued.push(text);
+        }
     }
 
     /// After a turn ended normally (and no goal turn follows): the queued messages as one
@@ -671,7 +683,7 @@ impl ChatState {
         if self.busy && q > 0 {
             format!(" message ({q} queued, sent when this turn ends · Up edits · Ctrl-C cancels) ")
         } else if self.busy {
-            " message (Enter queues · Esc/Ctrl-C cancels) ".into()
+            " message (Enter sends it to the agent now · Esc/Ctrl-C cancels) ".into()
         } else if self.quit_armed.is_some_and(|t| t.elapsed() < QUIT_WINDOW) {
             " press Ctrl-C again to quit ".into()
         } else {
@@ -861,6 +873,14 @@ impl ChatState {
             }
             // The permission prompt already says why a deleting call needs confirmation.
             Event::StatusUpdate { message } if message.starts_with("⚠ destructive:") => {}
+            Event::StatusUpdate { message }
+                if message.starts_with(pipishrimp_core::NOT_INJECTED_PREFIX) =>
+            {
+                // The turn ended before it read the message: back to the input to send again.
+                let text = message[pipishrimp_core::NOT_INJECTED_PREFIX.len()..].to_string();
+                self.queued.insert(0, text);
+                self.restore_queued("the turn ended before your message reached it");
+            }
             Event::StatusUpdate { message } => self.status = Some(message),
             Event::Compaction { before_tokens, after_tokens, summarized_messages } => self.notice(format!(
                 "context compacted: ~{before_tokens} -> ~{after_tokens} tokens ({summarized_messages} messages summarised)"
@@ -1355,9 +1375,8 @@ impl ChatState {
                 }
                 if self.busy {
                     self.history.push(&text);
-                    self.queued.push(text);
                     self.input.clear();
-                    return Action::None;
+                    return Action::Steer(text);
                 }
                 self.input.clear();
                 Action::Submit(text)
@@ -1702,6 +1721,24 @@ mod tests {
     }
 
     #[test]
+    fn a_steered_message_shows_at_once_and_one_the_turn_missed_comes_back() {
+        let mut s = st();
+        s.begin_turn("work");
+        type_str(&mut s, "use tabs");
+        let Action::Steer(t) = s.on_key(key(KeyCode::Enter)) else {
+            panic!("not steered")
+        };
+        s.steered(t, true);
+        assert!(matches!(s.blocks.last(), Some(Block::User(u)) if u == "use tabs"));
+        assert!(s.queued.is_empty());
+        s.apply_event(env(Event::StatusUpdate {
+            message: format!("{}use tabs", pipishrimp_core::NOT_INJECTED_PREFIX),
+        }));
+        assert_eq!(s.input.text(), "use tabs");
+        assert!(s.input_title().contains("sends it to the agent now") || !s.busy);
+    }
+
+    #[test]
     fn ctrl_c_clears_typed_text_first_and_up_brings_it_back() {
         let mut s = st();
         type_str(&mut s, "half a thought");
@@ -1728,9 +1765,15 @@ mod tests {
         let mut s = st();
         s.begin_turn("first");
         type_str(&mut s, "also do b");
-        assert_eq!(s.on_key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(
+            s.on_key(key(KeyCode::Enter)),
+            Action::Steer("also do b".into())
+        );
+        // the core had no running turn to take it: queued
+        s.steered("also do b".into(), false);
         type_str(&mut s, "and c");
-        assert_eq!(s.on_key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(s.on_key(key(KeyCode::Enter)), Action::Steer("and c".into()));
+        s.steered("and c".into(), false);
         assert!(s.input.is_empty());
         assert!(s.input_title().contains("2 queued"));
         assert_eq!(s.queued_after_turn(), None, "not while the turn runs");
@@ -1744,7 +1787,9 @@ mod tests {
         let mut s = st();
         s.begin_turn("first");
         type_str(&mut s, "oops, typo");
-        s.on_key(key(KeyCode::Enter));
+        if let Action::Steer(t) = s.on_key(key(KeyCode::Enter)) {
+            s.steered(t, false);
+        }
         s.on_key(key(KeyCode::Up));
         assert_eq!(s.input.text(), "oops, typo");
         assert!(s.queued.is_empty());
@@ -1755,7 +1800,9 @@ mod tests {
         let mut s = st();
         s.begin_turn("first");
         type_str(&mut s, "next");
-        s.on_key(key(KeyCode::Enter));
+        if let Action::Steer(t) = s.on_key(key(KeyCode::Enter)) {
+            s.steered(t, false);
+        }
         assert_eq!(s.on_key(ctrl('c')), Action::Cancel);
         s.apply_event(env(Event::TurnComplete { token_usage: None }));
         assert_eq!(s.queued_after_turn(), None);
@@ -1764,7 +1811,9 @@ mod tests {
         let mut s = st();
         s.begin_turn("first");
         type_str(&mut s, "next");
-        s.on_key(key(KeyCode::Enter));
+        if let Action::Steer(t) = s.on_key(key(KeyCode::Enter)) {
+            s.steered(t, false);
+        }
         s.apply_event(env(Event::Error {
             error: "boom".into(),
         }));
@@ -1807,7 +1856,9 @@ mod tests {
         let mut s = st();
         s.begin_turn("first");
         type_str(&mut s, "do it in this session");
-        s.on_key(key(KeyCode::Enter));
+        if let Action::Steer(t) = s.on_key(key(KeyCode::Enter)) {
+            s.steered(t, false);
+        }
         s.reset_session("other".into());
         assert!(s.queued.is_empty());
         assert_eq!(s.input.text(), "do it in this session");

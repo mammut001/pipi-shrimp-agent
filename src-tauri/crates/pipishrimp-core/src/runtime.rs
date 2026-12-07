@@ -169,6 +169,8 @@ struct SessionState {
     meta: Mutex<SessionMeta>,
     log: Mutex<EventLog>,
     active: Mutex<Option<ActiveTurn>>,
+    /// Messages for the running turn (`turn.inject`), taken at its next step.
+    inbox: Mutex<Vec<String>>,
     /// Tool names and grant groups granted with `allow_session`.
     grants: Mutex<HashSet<String>>,
     /// `ToolSpec::deferred` keys that are on: those tools are offered from now on.
@@ -396,6 +398,7 @@ impl SessionRuntime {
                 cap: self.inner.config.replay_capacity.max(1),
             }),
             active: Mutex::new(None),
+            inbox: Mutex::new(Vec::new()),
             grants: Mutex::new(HashSet::new()),
             tools_on: Mutex::new(HashSet::new()),
             env_block: Mutex::new(None),
@@ -865,6 +868,19 @@ impl SessionRuntime {
 
     /// Cancel the running turn. With `turn_id`, only if it is the active one.
     /// Returns whether a turn was signalled.
+    /// Hand a message to the session's running turn (see `turn.inject`). `false` when no turn
+    /// is running.
+    pub fn inject(&self, session_id: &str, text: &str) -> bool {
+        let Some(state) = self.inner.sessions.lock().unwrap().get(session_id).cloned() else {
+            return false;
+        };
+        let running = state.active.lock().unwrap().is_some();
+        if running && !text.trim().is_empty() {
+            state.inbox.lock().unwrap().push(text.to_string());
+        }
+        running
+    }
+
     pub fn cancel_turn(&self, session_id: &str, turn_id: Option<&str>) -> bool {
         let Some(state) = self.inner.sessions.lock().unwrap().get(session_id).cloned() else {
             return false;
@@ -1016,6 +1032,14 @@ impl SessionRuntime {
             self.inner
                 .hub
                 .record_orchestrator_turn(&sid, &usage, resolved_model.as_deref());
+        }
+        // Messages sent to the turn that it never got to (it failed, was cancelled, or ended
+        // right after they came in): say so, so the client can offer them again.
+        let left = std::mem::take(&mut *ctx.state.inbox.lock().unwrap());
+        if !left.is_empty() {
+            emitter.emit(Event::StatusUpdate {
+                message: format!("{NOT_INJECTED_PREFIX}{}", left.join("\n\n")),
+            });
         }
         match outcome {
             Outcome::Done => {
@@ -1660,7 +1684,18 @@ impl TurnCtx {
                 });
             }
             if calls.is_empty() {
-                return LoopEnd::Final(text);
+                // A message that came in while the model wrote its answer: answer it too.
+                let inbox = std::mem::take(&mut *self.state.inbox.lock().unwrap());
+                if inbox.is_empty() {
+                    return LoopEnd::Final(text);
+                }
+                self.emitter.emit(Event::StatusUpdate {
+                    message: INJECTED_STATUS.into(),
+                });
+                if let Err(e) = self.persist(ChatMessage::user(inbox.join("\n\n"))).await {
+                    return LoopEnd::Failed(e);
+                }
+                continue;
             }
             rounds_here += 1;
             self.tool_rounds += 1;
@@ -1782,10 +1817,23 @@ impl TurnCtx {
                 }
                 // The note is for the model only: clients parse results (a command's JSON
                 // envelope) and must see them as the tool returned them.
-                let for_model = match round_note.as_ref().filter(|_| i + 1 == calls.len()) {
+                let mut for_model = match round_note.as_ref().filter(|_| i + 1 == calls.len()) {
                     Some(note) => format!("{content}{ROUND_NOTE_SEP}{note}"),
                     None => content.clone(),
                 };
+                if i + 1 == calls.len() {
+                    // Messages the user sent during this round go with its last result.
+                    let inbox = std::mem::take(&mut *self.state.inbox.lock().unwrap());
+                    if !inbox.is_empty() {
+                        self.emitter.emit(Event::StatusUpdate {
+                            message: INJECTED_STATUS.into(),
+                        });
+                        for_model.push_str(&format!(
+                            "{ROUND_NOTE_SEP}the user wrote while you were working:]\n{}",
+                            inbox.join("\n\n")
+                        ));
+                    }
+                }
                 self.emitter.emit(Event::ToolResult {
                     id: call.id.clone(),
                     content,
@@ -2018,15 +2066,20 @@ impl TurnCtx {
     }
 }
 
+/// `status_update` when a `turn.inject` message reached the model.
+pub const INJECTED_STATUS: &str = "your message was passed to the agent";
+/// `status_update` prefix for `turn.inject` messages the turn ended without: the text follows.
+pub const NOT_INJECTED_PREFIX: &str = "not delivered (the turn ended first): ";
+
 /// Separates a tool result from the round-budget note appended for the model. Clients that
 /// re-render stored results strip it with [`strip_round_note`].
 pub const ROUND_NOTE_SEP: &str = "\n\n[pipishrimp: ";
 
 /// A stored tool result without the round-budget note the core added for the model.
 pub fn strip_round_note(content: &str) -> &str {
-    match content.rfind(ROUND_NOTE_SEP) {
-        Some(i) if content.ends_with(']') => &content[..i],
-        _ => content,
+    match content.find(ROUND_NOTE_SEP) {
+        Some(i) => &content[..i],
+        None => content,
     }
 }
 

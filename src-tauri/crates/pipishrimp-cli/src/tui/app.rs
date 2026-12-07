@@ -308,6 +308,8 @@ async fn run(
                                 input::append_history(p, text);
                             } else if let (Action::Shell(cmd), Some(p)) = (&action, &hist_path) {
                                 input::append_history(p, &format!("!{cmd}"));
+                            } else if let (Action::Steer(text), Some(p)) = (&action, &hist_path) {
+                                input::append_history(p, text);
                             } else if chat.queued.len() > queued_before {
                                 if let (Some(p), Some(t)) = (&hist_path, chat.queued.last()) {
                                     input::append_history(p, t);
@@ -1095,6 +1097,13 @@ async fn handle_action(
         Action::Offer(effect) => handle_offer_effect(effect, chat, client, svc).await,
         Action::OrchSync(s) => sync_orchestrator(chat, client.as_ref(), &s).await,
         Action::Submit(text) => send_user_turn(chat, client, &text, &text).await,
+        Action::Steer(text) => {
+            let accepted = match (client.as_ref(), chat.session_id.clone()) {
+                (Some(c), Some(sid)) => c.turn_inject(&sid, &text).await.unwrap_or(false),
+                _ => false,
+            };
+            chat.steered(text, accepted);
+        }
         Action::Shell(cmd) => {
             let dir = chat
                 .cwd

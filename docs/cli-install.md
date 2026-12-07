@@ -218,7 +218,9 @@ field) can still restrict a run:
 - `/export [file]` saves the conversation as Markdown (default `pipishrimp-<session>.md` in the working folder).
 - When a turn that took 15 seconds or more ends, or a permission prompt appears, the terminal bell rings
   (`PIPISHRIMP_BELL=0` turns it off).
-- Enter while the agent is working queues the message; it is sent when the turn ends (Up takes it back).
+- Enter while the agent is working hands the message to it at its next step (after the current tool round, or
+  as a follow-up right after its answer), so you can steer without cancelling. If the turn has already ended the
+  message is queued and sent next; Up takes a queued message back.
 - Ctrl-C cancels a running turn; when idle it clears the input, and twice on an empty input quits. Esc on an
   empty input also cancels.
 
