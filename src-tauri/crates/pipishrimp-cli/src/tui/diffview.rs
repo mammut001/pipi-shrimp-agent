@@ -28,12 +28,30 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Untracked files below `dir`, relative to it (NUL-separated, so odd names are not quoted).
 fn untracked(dir: &Path) -> Vec<String> {
-    git(dir, &["ls-files", "--others", "--exclude-standard"])
+    git(dir, &["ls-files", "-z", "--others", "--exclude-standard"])
         .unwrap_or_default()
-        .lines()
+        .split('\0')
+        .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+/// Lines of a new file: regular text files up to 8 MB only (anything else is just "new").
+fn new_file_lines(path: &Path) -> Option<usize> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 8 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    Some(
+        bytes.iter().filter(|&&c| c == b'\n').count()
+            + usize::from(bytes.last().is_some_and(|&c| c != b'\n')),
+    )
 }
 
 pub fn view(dir: &Path, arg: Option<&str>) -> DiffView {
@@ -45,16 +63,26 @@ pub fn view(dir: &Path, arg: Option<&str>) -> DiffView {
     }
     let has_head =
         git(dir, &["rev-parse", "--verify", "-q", "HEAD"]).is_some_and(|s| !s.is_empty());
-    let base: &[&str] = if has_head { &["HEAD"] } else { &[] };
+    // Without a commit yet, compare with the empty tree: staged files then show up too.
+    let base = if has_head {
+        "HEAD".to_string()
+    } else {
+        git(dir, &["hash-object", "-t", "tree", "/dev/null"])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "4b825dc642cb6eb9a060e54bf8d69288fbee4904".into())
+    };
+    let base = [base.as_str()];
     match arg.map(str::trim).filter(|a| !a.is_empty()) {
-        None => summary(dir, base),
-        Some("all") => patch(dir, base, None),
-        Some(path) => patch(dir, base, Some(path)),
+        None => summary(dir, &base),
+        Some("all") => patch(dir, &base, None),
+        Some(path) => patch(dir, &base, Some(path)),
     }
 }
 
 fn summary(dir: &Path, base: &[&str]) -> DiffView {
-    let mut args = vec!["diff", "--numstat"];
+    // `--relative`: paths relative to the folder, like the untracked list and `/diff <path>`.
+    let mut args = vec!["diff", "--numstat", "--relative"];
     args.extend_from_slice(base);
     let numstat = git(dir, &args).unwrap_or_default();
     let mut rows: Vec<(String, String)> = numstat
@@ -71,9 +99,7 @@ fn summary(dir: &Path, base: &[&str]) -> DiffView {
         })
         .collect();
     for f in untracked(dir) {
-        let n = std::fs::read_to_string(dir.join(&f))
-            .map(|t| t.lines().count())
-            .ok();
+        let n = new_file_lines(&dir.join(&f));
         rows.push((
             f,
             n.map(|n| format!("+{n} (new)"))
@@ -104,16 +130,23 @@ fn summary(dir: &Path, base: &[&str]) -> DiffView {
 }
 
 fn patch(dir: &Path, base: &[&str], path: Option<&str>) -> DiffView {
-    let mut args = vec!["diff", "--no-color", "--no-ext-diff"];
+    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--relative"];
     args.extend_from_slice(base);
     if let Some(p) = path {
         args.extend(["--", p]);
     }
     let mut text = git(dir, &args).unwrap_or_default();
-    // Untracked files: shown as new files.
+    // Untracked text files: shown as new files, until the cap is reached.
     for f in untracked(dir).into_iter().filter(|f| {
         path.is_none_or(|p| f == p || f.starts_with(&format!("{}/", p.trim_end_matches('/'))))
     }) {
+        if text.lines().count() > MAX_LINES {
+            break;
+        }
+        if new_file_lines(&dir.join(&f)).is_none() {
+            text.push_str(&format!("new file {f} (binary or large, not shown)\n"));
+            continue;
+        }
         if let Some(d) = git(
             dir,
             &["diff", "--no-color", "--no-index", "--", "/dev/null", &f],
@@ -229,5 +262,62 @@ mod tests {
             }
             DiffView::Text(t) => panic!("{t}"),
         }
+    }
+
+    #[test]
+    fn no_commit_yet_shows_staged_files_and_odd_names_survive() {
+        let d = tempfile::tempdir().unwrap();
+        let g = |args: &[&str]| {
+            assert!(Command::new("git")
+                .args(args)
+                .current_dir(d.path())
+                .output()
+                .unwrap()
+                .status
+                .success());
+        };
+        g(&["init", "-q"]);
+        std::fs::write(d.path().join("staged.txt"), "a\n").unwrap();
+        g(&["add", "staged.txt"]);
+        std::fs::write(d.path().join("café.txt"), "b\n").unwrap();
+        match view(d.path(), None) {
+            DiffView::Text(t) => {
+                assert!(t.contains("staged.txt  +1 -0"), "{t}");
+                assert!(t.contains("café.txt    +1 (new)"), "{t}");
+            }
+            DiffView::Patch(p) => panic!("{p}"),
+        }
+    }
+
+    #[test]
+    fn from_a_subfolder_paths_are_relative_to_it() {
+        let d = repo();
+        std::fs::create_dir_all(d.path().join("sub")).unwrap();
+        std::fs::write(d.path().join("sub/x.txt"), "1\n").unwrap();
+        let g = |args: &[&str]| {
+            Command::new("git")
+                .args(args)
+                .current_dir(d.path())
+                .output()
+                .unwrap()
+        };
+        g(&["add", "sub/x.txt"]);
+        g(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "x",
+        ]);
+        std::fs::write(d.path().join("sub/x.txt"), "2\n").unwrap();
+        let sub = d.path().join("sub");
+        match view(&sub, None) {
+            DiffView::Text(t) => assert!(t.contains("\n  x.txt  +1 -1"), "{t}"),
+            DiffView::Patch(p) => panic!("{p}"),
+        }
+        assert!(matches!(view(&sub, Some("x.txt")), DiffView::Patch(p) if p.contains("+2")));
     }
 }

@@ -71,6 +71,8 @@ enum Internal {
     Sessions(Vec<(String, String)>),
     /// A line from the background research loop.
     Note(String),
+    /// A `!command` finished: (command, output, exit code).
+    ShellDone(String, String, Option<i32>),
 }
 
 pub async fn run_tui(
@@ -336,6 +338,10 @@ async fn run(
                         Internal::Models(r) => chat.set_models(r),
                         Internal::Sessions(l) => chat.set_sessions(l),
                         Internal::Note(line) => chat.notice(line),
+                        Internal::ShellDone(cmd, out, code) => {
+                            chat.shell_running = None;
+                            chat.shell_done(&cmd, &out, code);
+                        }
                         Internal::Validation(r) => {
                             if let Mode::Onboard(o) = &mut mode {
                                 o.set_validation(r);
@@ -547,40 +553,121 @@ fn bell_enabled() -> bool {
     std::env::var("PIPISHRIMP_BELL").map_or(true, |v| v != "0")
 }
 
-/// `!command`: the user's own command, in the working folder, with a 2-minute limit. Output is
-/// stdout and stderr together, without terminal colours.
-async fn run_user_shell(dir: &std::path::Path, cmd: &str) -> (String, Option<i32>) {
+/// `!command`: the user's own command in the working folder, in its own process group (killed
+/// whole on Ctrl-C or after 2 minutes). stdout and stderr share one pipe, so the output of every
+/// part of a pipeline or list is kept, in order. At most [`SHELL_OUTPUT_MAX`] bytes are kept (the
+/// end), the rest is drained.
+fn run_user_shell(
+    dir: &std::path::Path,
+    cmd: &str,
+    stop: &std::sync::atomic::AtomicBool,
+) -> (String, Option<i32>) {
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-    let child = tokio::process::Command::new(shell)
-        .arg("-c")
-        .arg(format!("{cmd} 2>&1"))
+    let (mut reader, writer) = match std::io::pipe() {
+        Ok(p) => p,
+        Err(e) => return (format!("could not run it: {e}"), None),
+    };
+    let writer2 = match writer.try_clone() {
+        Ok(w) => w,
+        Err(e) => return (format!("could not run it: {e}"), None),
+    };
+    let mut c = std::process::Command::new(shell);
+    c.arg("-c")
+        .arg(cmd)
         .current_dir(dir)
         .env("NO_COLOR", "1")
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(std::time::Duration::from_secs(120), child).await {
-        Ok(Ok(out)) => {
-            let text = String::from_utf8_lossy(&out.stdout).into_owned();
-            const MAX: usize = 20_000;
-            let n = text.chars().count();
-            let text = if n > MAX {
-                format!(
-                    "[{} characters cut]\n{}",
-                    n - MAX,
-                    text.chars().skip(n - MAX).collect::<String>()
-                )
-            } else {
-                text
-            };
-            (text, out.status.code())
+        .stdout(writer)
+        .stderr(writer2);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    let mut child = match c.spawn() {
+        Ok(ch) => ch,
+        Err(e) => return (format!("could not run it: {e}"), None),
+    };
+    // The write ends live in `c`: without dropping it the reader never sees end-of-file.
+    drop(c);
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16 * 1024];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
         }
-        Ok(Err(e)) => (format!("could not run it: {e}"), None),
-        Err(_) => ("stopped after 2 minutes".into(), None),
+    });
+    let mut bytes: Vec<u8> = Vec::new();
+    let take = |chunk: Vec<u8>, bytes: &mut Vec<u8>| {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() > 2 * SHELL_OUTPUT_MAX {
+            bytes.drain(..bytes.len() - SHELL_OUTPUT_MAX);
+        }
+    };
+    let kill_group = || {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    };
+    let started = std::time::Instant::now();
+    let (code, why) = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break (st.code(), None),
+            Ok(None) => {}
+            Err(e) => break (None, Some(format!("could not wait for it: {e}"))),
+        }
+        if stop.load(Ordering::SeqCst) {
+            kill_group();
+            let _ = child.wait();
+            break (None, Some("stopped (Ctrl-C)".to_string()));
+        }
+        if started.elapsed() > std::time::Duration::from_secs(120) {
+            kill_group();
+            let _ = child.wait();
+            break (None, Some("stopped after 2 minutes".to_string()));
+        }
+        while let Ok(chunk) = rx.try_recv() {
+            take(chunk, &mut bytes);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    };
+    // A background job (`server &`) may hold the pipe open: take what arrives within a moment
+    // and go on.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(chunk) => take(chunk, &mut bytes),
+            Err(_) => break,
+        }
+    }
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if bytes.len() > SHELL_OUTPUT_MAX {
+        let cut = text.len().saturating_sub(SHELL_OUTPUT_MAX);
+        let cut = (cut..text.len())
+            .find(|i| text.is_char_boundary(*i))
+            .unwrap_or(text.len());
+        text = format!("[earlier output cut]\n{}", &text[cut..]);
+    }
+    // No terminal control sequences in the transcript.
+    let text: String = text
+        .chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .collect();
+    match why {
+        Some(w) => (format!("{text}\n[{w}]"), code),
+        None => (text, code),
     }
 }
+
+/// Most bytes of one `!command` output kept for display.
+const SHELL_OUTPUT_MAX: usize = 20_000;
 
 /// [`send_user_turn`] that says whether the turn was sent.
 async fn try_send_user_turn(
@@ -601,6 +688,7 @@ async fn try_send_user_turn(
         }
     }
     chat.begin_turn(display);
+    let saved_shell = chat.shell_context.clone();
     let prompt = chat.with_shell_context(prompt);
     // `@path` attaches that file (the transcript shows what was typed).
     let cwd = chat
@@ -608,12 +696,13 @@ async fn try_send_user_turn(
         .clone()
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_default();
-    let attached = super::mentions::mentioned(&prompt, &cwd);
+    // Only what the user typed counts: not command output, goal prompts or plugin templates.
+    let attached = super::mentions::mentioned(display, &cwd);
     if !attached.is_empty() {
         let names: Vec<&str> = attached.iter().map(|(r, _)| r.as_str()).collect();
         chat.notice(format!("attached: {}", names.join(", ")));
     }
-    let prompt = super::mentions::expand(&prompt, &cwd);
+    let prompt = format!("{prompt}{}", super::mentions::attachments(display, &cwd));
     let mut params = turn_params(&sid, &prompt, Some(chat.mode.permission()), vec![]);
     params.model = chat.model.clone();
     params.overrides.system_prompt = chat.context.system_prompt();
@@ -623,6 +712,8 @@ async fn try_send_user_turn(
         chat.agents.enabled().then(|| chat.agents.cfg.clone()),
     );
     if let Err(e) = c.turn_send_after_turn(params).await {
+        // The `!command` outputs go with the next attempt instead.
+        chat.shell_context = saved_shell;
         chat.busy = false;
         chat.blocks.push(super::state::Block::Error(e.to_string()));
         return false;
@@ -1016,8 +1107,14 @@ async fn handle_action(
                 .clone()
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_default();
-            let (output, code) = run_user_shell(&dir, &cmd).await;
-            chat.shell_done(&cmd, &output, code);
+            // Off the event loop: the chat stays responsive and Ctrl-C can stop it.
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            chat.shell_running = Some((cmd.clone(), stop.clone()));
+            let tx = svc.int_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let (out, code) = run_user_shell(&dir, &cmd, &stop);
+                let _ = tx.send(Internal::ShellDone(cmd, out, code));
+            });
         }
         Action::Command(cmd) => match cmd {
             Command::Help => {
@@ -1849,5 +1946,39 @@ mod sweep_tests {
             ["runner"]
         );
         config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bang_command_keeps_every_parts_output_and_can_be_stopped() {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let dir = std::env::temp_dir();
+        let (out, code) = run_user_shell(&dir, "echo one; echo two >&2; echo three | cat", &stop);
+        assert_eq!((out.as_str(), code), ("one\ntwo\nthree\n", Some(0)));
+        let (out, code) = run_user_shell(&dir, "printf 'x\\033[31my'; exit 4", &stop);
+        assert_eq!(
+            (out.as_str(), code),
+            ("x[31my", Some(4)),
+            "no control characters"
+        );
+        // A background job holding the pipe does not hold the result for long.
+        let t = std::time::Instant::now();
+        let (out, _) = run_user_shell(&dir, "(sleep 30; echo late) & echo now", &stop);
+        assert!(out.starts_with("now"), "{out}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(10));
+        // Ctrl-C: stopped at once, the whole group.
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let t = std::time::Instant::now();
+        let (out, code) = run_user_shell(&dir, "sleep 30", &stop);
+        assert!(
+            out.ends_with("[stopped (Ctrl-C)]") && code.is_none(),
+            "{out}"
+        );
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
     }
 }

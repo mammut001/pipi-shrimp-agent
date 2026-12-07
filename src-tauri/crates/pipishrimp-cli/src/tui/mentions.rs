@@ -38,14 +38,17 @@ pub fn mentioned(text: &str, cwd: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
-/// The message with the mentioned files' contents appended. Unreadable or binary files are
-/// noted, not attached.
+/// The message with the mentioned files' contents appended.
 pub fn expand(text: &str, cwd: &Path) -> String {
+    format!("{text}{}", attachments(text, cwd))
+}
+
+/// The blocks to append for the mentions in `text` (empty when there are none). Only regular
+/// files are read, and never more than a few times [`MAX_FILE_CHARS`]; unreadable or binary
+/// files are noted, not attached.
+pub fn attachments(text: &str, cwd: &Path) -> String {
     let found = mentioned(text, cwd);
-    if found.is_empty() {
-        return text.to_string();
-    }
-    let mut out = text.to_string();
+    let mut out = String::new();
     for (raw, path) in found {
         let name = raw.replace('"', "'");
         if path.is_dir() {
@@ -75,7 +78,18 @@ pub fn expand(text: &str, cwd: &Path) -> String {
             ));
             continue;
         }
-        match std::fs::read(&path) {
+        let read = match std::fs::metadata(&path) {
+            Ok(m) if !m.is_file() => Err(std::io::Error::other("not a regular file")),
+            Ok(_) => std::fs::File::open(&path).and_then(|f| {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                f.take((MAX_FILE_CHARS * 4 + 1) as u64)
+                    .read_to_end(&mut buf)?;
+                Ok(buf)
+            }),
+            Err(e) => Err(e),
+        };
+        match read {
             Ok(bytes) if bytes.contains(&0) => {
                 out.push_str(&format!(
                     "\n\n<file path=\"{name}\">(binary file, not attached)</file>"
@@ -150,5 +164,14 @@ mod tests {
             &out[out.len() - 200..]
         );
         assert!(out.contains("<file path=\"img.bin\">(binary file, not attached)</file>"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn special_files_are_not_read() {
+        let d = tempfile::tempdir().unwrap();
+        let out = attachments("@/dev/zero", d.path());
+        assert!(out.contains("could not read: not a regular file"), "{out}");
+        assert_eq!(attachments("nothing here", d.path()), "");
     }
 }

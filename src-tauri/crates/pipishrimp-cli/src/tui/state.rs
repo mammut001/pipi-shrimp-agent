@@ -234,6 +234,8 @@ pub struct ChatState {
     pub shell_context: Vec<String>,
     /// Ring the terminal bell at the next draw (a long turn ended, or a prompt waits).
     pub bell: bool,
+    /// A `!command` running in the background, and the flag that stops it.
+    pub shell_running: Option<(String, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
 }
 
 /// A turn at least this long rings the bell when it ends (you may have switched windows).
@@ -618,6 +620,10 @@ impl ChatState {
 
     /// Title of the input box: what Ctrl-C / Enter do right now.
     pub fn input_title(&self) -> String {
+        if let Some((cmd, _)) = &self.shell_running {
+            let cmd: String = cmd.chars().take(40).collect();
+            return format!(" running !{cmd} (Ctrl-C stops it) ");
+        }
         let q = self.queued.len();
         if self.busy && q > 0 {
             format!(" message ({q} queued, sent when this turn ends · Up edits · Ctrl-C cancels) ")
@@ -715,6 +721,7 @@ impl ChatState {
         self.session_id = Some(id);
         self.restore_queued("switched session");
         self.queue_due = false;
+        self.shell_context.clear();
         self.busy = false;
         self.pending = None;
         self.pending_more.clear();
@@ -1137,6 +1144,10 @@ impl ChatState {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if ctrl && key.code == KeyCode::Char('c') {
+            if let Some((_, stop)) = &self.shell_running {
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                return Action::None;
+            }
             if self.busy && !self.cancel_requested {
                 self.cancel_requested = true;
                 return Action::Cancel;
@@ -1277,8 +1288,8 @@ impl ChatState {
                     if cmd.is_empty() {
                         return Action::None;
                     }
-                    if self.busy {
-                        self.notice("a turn is running: run ! commands between turns");
+                    if self.busy || self.shell_running.is_some() {
+                        self.notice("something is running: run ! commands when it is done");
                         return Action::None;
                     }
                     let cmd = cmd.to_string();
