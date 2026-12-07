@@ -800,6 +800,26 @@ async fn dispatch(
                 reason: o.reason,
             })
         }
+        method::SESSION_UNDO => {
+            let r: SessionRef = params(p)?;
+            require_owned(runtime, conn, &r.session_id)?;
+            let out = runtime.undo_last_turn(&r.session_id).await?;
+            let s = |p: &std::path::PathBuf| p.to_string_lossy().into_owned();
+            to_json(match out {
+                None => pipishrimp_protocol::SessionUndoResult::default(),
+                Some(u) => pipishrimp_protocol::SessionUndoResult {
+                    undone: true,
+                    turn_id: Some(u.turn_id),
+                    restored: u.restored.iter().map(s).collect(),
+                    removed: u.removed.iter().map(s).collect(),
+                    failed: u
+                        .failed
+                        .iter()
+                        .map(|(p, why)| format!("{}: {why}", p.display()))
+                        .collect(),
+                },
+            })
+        }
         method::SESSION_MESSAGES => {
             let r: SessionRef = params(p)?;
             require_owned(runtime, conn, &r.session_id)?;

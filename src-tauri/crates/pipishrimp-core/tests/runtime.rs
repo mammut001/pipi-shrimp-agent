@@ -1550,3 +1550,57 @@ async fn the_environment_block_does_not_change_within_a_session() {
     );
     assert!(reqs[0].system.as_deref().unwrap().contains("branch main"));
 }
+
+#[tokio::test]
+async fn undo_puts_back_what_the_last_turn_wrote() {
+    let work = tempfile::tempdir().unwrap();
+    let cps = tempfile::tempdir().unwrap();
+    let folder = work.path().to_string_lossy().to_string();
+    std::fs::write(work.path().join("a.txt"), "original").unwrap();
+    let w = folder.clone();
+    let tools = MockTools::new().tool("write_file", false, RiskLevel::Medium, move |c| {
+        let v: serde_json::Value = serde_json::from_str(&c.arguments).unwrap();
+        let p = std::path::Path::new(&w).join(v["path"].as_str().unwrap());
+        std::fs::write(p, v["content"].as_str().unwrap()).unwrap();
+        ToolOutput::ok("written")
+    });
+    let cfg = RuntimeConfig {
+        checkpoint_dir: Some(cps.path().to_path_buf()),
+        ..Default::default()
+    };
+    let r = rig_with(
+        vec![
+            MockStep::tool(
+                "c1",
+                "write_file",
+                r#"{"path":"a.txt","content":"changed"}"#,
+            ),
+            MockStep::tool("c2", "write_file", r#"{"path":"b.txt","content":"new"}"#),
+            MockStep::text("done"),
+        ],
+        tools,
+        Arc::new(PolicyGate),
+        cfg,
+        Some(folder),
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "edit", allow_all())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    wait_idle(&r.rt, &r.session).await;
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("a.txt")).unwrap(),
+        "changed"
+    );
+
+    let u = r.rt.undo_last_turn(&r.session).await.unwrap().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("a.txt")).unwrap(),
+        "original"
+    );
+    assert!(!work.path().join("b.txt").exists());
+    assert_eq!((u.restored.len(), u.removed.len()), (1, 1));
+    assert!(r.rt.undo_last_turn(&r.session).await.unwrap().is_none());
+}

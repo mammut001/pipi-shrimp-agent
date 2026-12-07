@@ -145,6 +145,11 @@ Params `{sessionId, turnId?}`. With `turnId`, cancels only if it is the active t
 A cancelled turn emits `status_update "turn cancelled"` then `turn_complete`.
 
 ### session.compact
+
+`session.undo {sessionId}` -> `{undone, turnId?, restored[], removed[], failed[]}`: puts back the files the
+session's latest file-changing turn wrote with write_file / edit_file (the core saves each file before a turn's
+first write to it, when the host gave it a checkpoint folder). Refused while a turn runs. Shell commands are not
+tracked.
 Params `{sessionId, instructions?}`. Manual context compaction (see section 7): the older part of the
 session's model context is summarised with one model call; stored history is untouched. `-32001` while
 a turn is running. Emits a `compaction` event and a `status_update`.

@@ -206,6 +206,10 @@ field) can still restrict a run:
   `!cargo test` then "fix what fails" works.
 - `@path` in a message attaches that file (up to 40,000 characters) or a folder listing: "explain
   @src/main.rs". Only words that start with `@` and name an existing path count, so `me@example.com` stays text.
+- `/undo` puts back the files the last turn changed with `write_file` / `edit_file` (files it created are deleted);
+  `/undo` again goes one more turn back. Your next message tells the agent what was undone. Changes made by shell
+  commands are not tracked: use git for those (`/diff` shows them). Checkpoints live in the data folder under
+  `checkpoints/` and are deleted after 14 days or with the session.
 - `/diff` lists the files changed since the last commit with their line counts; `/diff <path>` or `/diff all`
   shows the diff.
 - `/export [file]` saves the conversation as Markdown (default `pipishrimp-<session>.md` in the working folder).

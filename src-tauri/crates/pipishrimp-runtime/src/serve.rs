@@ -93,6 +93,7 @@ where
     // Orchestrator cost accounting prices tokens from the engine pricing table.
     let config = RuntimeConfig {
         environment_prompt: true,
+        checkpoint_dir: Some(pipishrimp_engine::database::get_data_directory().join("checkpoints")),
         ..RuntimeConfig::default()
     };
     let runtime = SessionRuntime::new(deps, config)

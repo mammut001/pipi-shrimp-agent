@@ -86,6 +86,8 @@ pub struct RuntimeConfig {
     /// prompt. Off by default (embedders and tests get exactly their own prompt); the CLI core
     /// turns it on. `PIPISHRIMP_NO_ENV_PROMPT=1` turns it off again.
     pub environment_prompt: bool,
+    /// Where file checkpoints for `session.undo` are kept; `None` keeps none.
+    pub checkpoint_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for RuntimeConfig {
@@ -104,6 +106,7 @@ impl Default for RuntimeConfig {
             orchestrator_max_auto_continuations: orchestrator::DEFAULT_MAX_AUTO_CONTINUATIONS,
             orchestrator_continue_debounce: orchestrator::DEFAULT_CONTINUE_DEBOUNCE,
             environment_prompt: false,
+            checkpoint_dir: None,
         }
     }
 }
@@ -216,6 +219,8 @@ struct Inner {
     hub: Arc<Orchestrator>,
     /// Sessions created by plugin connections (all others are the primary client's).
     owners: Arc<crate::scope::SessionOwners>,
+    /// File checkpoints for `session.undo` (`None`: not kept).
+    checkpoints: Option<crate::checkpoint::Checkpoints>,
 }
 
 /// Non-owning handle (the orchestrator hub lives inside the runtime).
@@ -262,12 +267,16 @@ impl SessionRuntime {
         let rt = Self {
             inner: Arc::new(Inner {
                 deps,
-                config,
                 sessions: Mutex::new(HashMap::new()),
                 tx,
                 client: RwLock::new(None),
                 hub: hub.clone(),
                 owners,
+                checkpoints: config
+                    .checkpoint_dir
+                    .clone()
+                    .map(crate::checkpoint::Checkpoints::open),
+                config,
             }),
         };
         hub.bind(rt.downgrade());
@@ -635,7 +644,27 @@ impl SessionRuntime {
         }
         store.delete_session(id).await?;
         self.inner.sessions.lock().unwrap().remove(id);
+        if let Some(cp) = &self.inner.checkpoints {
+            cp.forget(id);
+        }
         Ok(())
+    }
+
+    /// Put back the files the session's most recent file-changing turn wrote with write_file or
+    /// edit_file. `Ok(None)` when there is nothing to undo; refused while a turn runs.
+    pub async fn undo_last_turn(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::checkpoint::Undone>, RuntimeError> {
+        let state = self.ensure_state(session_id).await?;
+        if state.active.lock().unwrap().is_some() {
+            return Err(RuntimeError::SessionBusy(session_id.to_string()));
+        }
+        Ok(self
+            .inner
+            .checkpoints
+            .as_ref()
+            .and_then(|cp| cp.undo_last(session_id)))
     }
 
     pub async fn list_sessions(&self) -> Result<Vec<SessionMeta>, RuntimeError> {
@@ -1710,6 +1739,16 @@ impl TurnCtx {
                             cancel: self.cancel.clone(),
                         };
                         self.turn_on(self.deferred_key(&exec_call.name));
+                        if let Some(cp) = &self.rt.inner.checkpoints {
+                            if let Some(f) = crate::checkpoint::written_file(
+                                &exec_call.name,
+                                &exec_call.arguments,
+                                tctx.work_dir.as_deref(),
+                            ) {
+                                // Best effort: a failed snapshot never blocks the write.
+                                let _ = cp.record(&tctx.session_id, &tctx.turn_id, &f);
+                            }
+                        }
                         let tools = self.deps().tools.clone();
                         let out = tokio::select! {
                             biased;

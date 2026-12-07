@@ -1260,6 +1260,19 @@ async fn handle_action(
                 chat.blocks.push(super::state::Block::Usage(r));
             }
             Command::Mode(arg) => chat.mode_command(arg.as_deref()),
+            Command::Undo => {
+                if chat.busy {
+                    chat.notice("a turn is running: /undo when it is done");
+                } else if let (Some(c), Some(sid)) = (client.as_ref(), chat.session_id.clone()) {
+                    match c.session_undo(&sid).await {
+                        Ok(r) => chat.undone(&r),
+                        Err(e) => chat.notice(format!("/undo failed: {e}")),
+                    }
+                } else {
+                    let m = chat.not_connected_text();
+                    chat.notice(m);
+                }
+            }
             Command::Export(arg) => {
                 let dir = chat
                     .cwd

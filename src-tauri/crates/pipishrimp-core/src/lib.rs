@@ -8,6 +8,7 @@
 //! * [`mock`]: scripted implementations for tests and dry runs.
 
 pub mod capability;
+pub mod checkpoint;
 pub mod compaction;
 pub mod completion;
 pub mod config;

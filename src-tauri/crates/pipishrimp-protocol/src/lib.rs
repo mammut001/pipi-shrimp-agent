@@ -126,6 +126,10 @@ pub mod method {
     /// context (the stored history is untouched). `SESSION_BUSY` while a turn runs. Emits a
     /// `compaction` event when something was compacted; `compacted: false` + `reason` otherwise.
     pub const SESSION_COMPACT: &str = "session.compact";
+    /// `{sessionId}` -> `{undone, turnId?, restored, removed, failed}`. Puts back the files the
+    /// session's latest file-changing turn wrote with write_file / edit_file (shell commands are
+    /// not tracked). Refused while a turn runs.
+    pub const SESSION_UNDO: &str = "session.undo";
     /// `{sessionId, title}` -> `{}`. Renames the session (empty titles are `INVALID_PARAMS`).
     pub const SESSION_RENAME: &str = "session.rename";
     /// `{sessionId}` -> `{deleted: true}`. Removes the session and its stored messages for good.
@@ -1137,6 +1141,23 @@ pub struct SessionCompactResult {
     pub summarized_messages: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// Result of `session.undo`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionUndoResult {
+    /// `false`: nothing to undo.
+    pub undone: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub restored: Vec<String>,
+    #[serde(default)]
+    pub removed: Vec<String>,
+    /// `path: why` for files that could not be put back.
+    #[serde(default)]
+    pub failed: Vec<String>,
 }
 
 /// Result of `turn.cancel`: `{cancelled}`.

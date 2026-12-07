@@ -209,6 +209,14 @@ const BUILTIN_DEFS: &[Def] = &[
         arg: ArgDef::Free,
     },
     Def {
+        name: "undo",
+        aliases: &[],
+        hint: None,
+        required: false,
+        desc: "put back the files the last turn changed (write/edit; not shell commands)",
+        arg: ArgDef::None,
+    },
+    Def {
         name: "mode",
         aliases: &["permissions"],
         hint: Some("[turbo|plan|ask|read-only]"),

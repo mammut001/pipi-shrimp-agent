@@ -305,6 +305,17 @@ impl Client {
             .await
     }
 
+    pub async fn session_undo(
+        &self,
+        session_id: &str,
+    ) -> Result<pipishrimp_protocol::SessionUndoResult, ClientError> {
+        self.call_typed(
+            method::SESSION_UNDO,
+            serde_json::json!({ "sessionId": session_id }),
+        )
+        .await
+    }
+
     pub async fn turn_send(&self, params: TurnSendParams) -> Result<TurnSendResult, ClientError> {
         self.call_typed(method::TURN_SEND, serde_json::to_value(params)?)
             .await

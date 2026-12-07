@@ -123,6 +123,8 @@ pub enum Command {
     Diff(Option<String>),
     /// `/export [file]`: the conversation as Markdown.
     Export(Option<String>),
+    /// `/undo`: put back the files the last turn wrote.
+    Undo,
     Quit,
     Unknown(String),
 }
@@ -411,6 +413,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
         ("mode", arg) => Command::Mode(arg.map(str::to_string)),
         ("diff", arg) => Command::Diff(arg.map(str::to_string)),
         ("export", arg) => Command::Export(arg.map(str::to_string)),
+        ("undo", _) => Command::Undo,
         ("mouse", None) => Command::Mouse(None),
         ("mouse", Some("on" | "true" | "enable")) => Command::Mouse(Some(true)),
         ("mouse", Some("off" | "false" | "disable")) => Command::Mouse(Some(false)),
@@ -580,6 +583,46 @@ impl ChatState {
             }
         }
         out
+    }
+
+    /// Report a `/undo` and tell the model with the next message (the conversation still shows
+    /// the undone changes).
+    pub fn undone(&mut self, r: &pipishrimp_protocol::SessionUndoResult) {
+        if !r.undone {
+            self.notice("/undo: no file changes to undo in this session (changes made by shell commands are not tracked)");
+            return;
+        }
+        let home = super::cwd::home_dir();
+        let short = |p: &String| {
+            let cwd = self.cwd.as_deref().and_then(|c| c.to_str());
+            match cwd.and_then(|c| p.strip_prefix(&format!("{c}/"))) {
+                Some(rel) => rel.to_string(),
+                None => super::cwd::display_path(std::path::Path::new(p), home.as_deref()),
+            }
+        };
+        let mut parts = Vec::new();
+        if !r.restored.is_empty() {
+            parts.push(format!(
+                "restored {}",
+                r.restored.iter().map(short).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !r.removed.is_empty() {
+            parts.push(format!(
+                "deleted {} (created by that turn)",
+                r.removed.iter().map(short).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        let mut text = format!("undid the last turn's file changes: {}", parts.join("; "));
+        if !r.failed.is_empty() {
+            text.push_str(&format!("; could not undo: {}", r.failed.join("; ")));
+        }
+        text.push_str(" (changes made by shell commands are not undone; /undo again goes one turn further back)");
+        self.shell_context.push(format!(
+            "<undo>I undid the file changes of an earlier turn: {}. Those edits are gone from the files now.</undo>",
+            parts.join("; ")
+        ));
+        self.notice(text);
     }
 
     /// Show a permission prompt now, or after the one already showing.
