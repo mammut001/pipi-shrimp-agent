@@ -1771,13 +1771,23 @@ impl TurnCtx {
                 let inbox = std::mem::take(&mut *self.state.inbox.lock().unwrap());
                 if inbox.is_empty() {
                     // One reminder per turn when the answer claims what nothing showed.
-                    if !self.finish_checked {
-                        if let Some(reminder) =
-                            finish_check(&text, self.edited_since_command, &self.plan)
+                    // Not when an acceptance gate checks the work anyway, nor without room for one
+                    // more round and an answer. The plan reminder is skipped when the agent stops
+                    // on purpose: to ask the user, or to wait for its workers.
+                    let gated = self
+                        .options
+                        .completion
+                        .as_ref()
+                        .is_some_and(|c| !c.acceptance_commands.is_empty());
+                    let waiting = self.orch && self.tool_names.iter().any(|n| n == "spawn_agent");
+                    let asks = text.trim_end().ends_with('?');
+                    let plan: &[(String, String)] = if waiting || asks { &[] } else { &self.plan };
+                    if !self.finish_checked && !gated && rounds_here + 1 < max_rounds {
+                        if let Some(reminder) = finish_check(&text, self.edited_since_command, plan)
                         {
                             self.finish_checked = true;
                             self.emitter.emit(Event::StatusUpdate {
-                                message: "checking the answer: one more step".into(),
+                                message: FINISH_CHECK_STATUS.into(),
                             });
                             if let Err(e) = self.persist(ChatMessage::user(reminder)).await {
                                 return LoopEnd::Failed(e);
@@ -2212,6 +2222,7 @@ pub fn finish_check(
     let hedged = [
         "not verified",
         "unverified",
+        "not been verified",
         "could not run",
         "couldn't run",
         "did not run",
@@ -2220,7 +2231,18 @@ pub fn finish_check(
         "haven't run",
         "not run",
         "could not verify",
+        "couldn't verify",
+        "cannot verify",
+        "can't verify",
+        "did not verify",
+        "didn't verify",
+        "haven't verified",
+        "have not verified",
         "untested",
+        "not tested",
+        "didn't test",
+        "did not test",
+        "haven't tested",
     ]
     .iter()
     .any(|h| lower.contains(h));
@@ -2232,7 +2254,9 @@ pub fn finish_check(
         "tests are passing",
         "build passes",
         "build succeeds",
-        "verified",
+        "verified that",
+        "verified it",
+        "verified the fix",
         "works now",
         "now works",
         "all green",
@@ -2240,7 +2264,7 @@ pub fn finish_check(
     .iter()
     .any(|c| lower.contains(c));
     if edited_since_command && claims && !hedged {
-        return Some("[pipishrimp check] Your answer says it passes or works, but nothing ran after your last edit. Run the relevant test or command now and report its real result (or say plainly that it is unverified).".into());
+        return Some("[pipishrimp check] Your answer says it passes or works, but nothing ran after your last edit. Run the relevant test or command now and report its real result (or say plainly that it is unverified). Then write your complete final answer again: it replaces the previous one.".into());
     }
     let open: Vec<&str> = plan
         .iter()
@@ -2249,12 +2273,16 @@ pub fn finish_check(
         .collect();
     if !open.is_empty() {
         return Some(format!(
-            "[pipishrimp check] Your plan still has unfinished steps: {}. Finish them, or say which you are skipping and why.",
+            "[pipishrimp check] Your plan still has unfinished steps: {}. Finish them, or say which you are skipping and why. Then write your complete final answer again: it replaces the previous one.",
             open.join("; ")
         ));
     }
     None
 }
+
+/// `status_update` when the finish check asked for one more step: the answer that follows
+/// replaces the one before it.
+pub const FINISH_CHECK_STATUS: &str = "checking the answer: one more step";
 
 /// `status_update` when a `turn.inject` message reached the model.
 pub const INJECTED_STATUS: &str = "your message was passed to the agent";
@@ -2339,6 +2367,16 @@ mod guard_tests {
         );
         assert!(finish_check("Fixed; tests pass? I could not run them.", true, &[]).is_none());
         assert!(finish_check("Here is the explanation.", true, &[]).is_none());
+        assert!(finish_check("Fixed. I haven't verified it.", true, &[]).is_none());
+        assert!(
+            finish_check(
+                "Wrote AGENTS.md with only what I verified in the repo.",
+                true,
+                &[]
+            )
+            .is_none(),
+            "a bare 'verified' is not a claim that something passes"
+        );
         let plan = vec![
             ("read".to_string(), "completed".to_string()),
             ("fix".to_string(), "in_progress".to_string()),

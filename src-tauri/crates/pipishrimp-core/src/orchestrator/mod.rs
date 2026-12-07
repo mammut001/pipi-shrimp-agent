@@ -799,6 +799,8 @@ impl Orchestrator {
                 base_system.as_deref(),
                 w.profile.as_deref().zip(profile_prompt.as_deref()),
             )),
+            // The suffix (the desktop's persona, `run --append-system-prompt`) is the main
+            // agent's alone, by design.
             system_prompt_suffix: None,
             allowed_tools: role_allowlist(w.role),
             max_tool_rounds: Some(cfg.worker_max_tool_rounds),

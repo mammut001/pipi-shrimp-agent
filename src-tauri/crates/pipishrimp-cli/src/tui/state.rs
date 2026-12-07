@@ -188,7 +188,7 @@ pub struct GoalState {
 pub struct ChatState {
     pub blocks: Vec<Block>,
     /// Tool calls shown elsewhere (orchestrator `spawn_agent` has its own `↳ spawned` notice).
-    pub hidden_tool_ids: std::collections::HashSet<String>,
+    pub hidden_tool_ids: std::collections::HashMap<String, String>,
     pub input: InputBuffer,
     pub history: History,
     pub pending: Option<PendingPermission>,
@@ -898,11 +898,11 @@ impl ChatState {
                 _ => self.blocks.push(Block::Reasoning(content)),
             },
             Event::ToolCall { tool } if tool.name == "spawn_agent" => {
-                self.hidden_tool_ids.insert(tool.id);
+                self.hidden_tool_ids.insert(tool.id, tool.name);
             }
             Event::ToolCall { tool } if tool.name == "update_plan" => {
                 if let Some(steps) = plan_steps(&tool.arguments) {
-                    self.hidden_tool_ids.insert(tool.id);
+                    self.hidden_tool_ids.insert(tool.id, tool.name);
                     self.blocks.push(Block::Plan(steps));
                 } else {
                     self.blocks.push(Block::Tool {
@@ -921,10 +921,16 @@ impl ChatState {
                 result: None,
                 collapsed: true,
             }),
-            Event::ToolResult { id, content, is_error, .. } if self.hidden_tool_ids.remove(&id) => {
-                // The `↳ spawned ...` notice covers success; a failed spawn must stay visible.
+            Event::ToolResult { id, content, is_error, .. }
+                if self.hidden_tool_ids.contains_key(&id) =>
+            {
+                let name = self.hidden_tool_ids.remove(&id).unwrap_or_default();
+                // The `↳ spawned ...` notice or the plan block covers success; a failure stays visible.
                 if is_error {
-                    self.notice(format!("spawn_agent failed: {}", content.lines().next().unwrap_or("")));
+                    self.notice(format!(
+                        "{name} failed: {}",
+                        content.lines().next().unwrap_or("")
+                    ));
                 }
             }
             Event::ToolResult { id, content, is_error, .. } => {

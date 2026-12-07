@@ -9,7 +9,7 @@ pub const MAX_FILE_CHARS: usize = 40_000;
 /// Most mentions attached per message.
 pub const MAX_MENTIONS: usize = 10;
 /// Largest image attached (bigger ones are refused with a note).
-pub const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: u64 = 2_600_000;
 
 /// The image type of a path by its extension, if it is one models read.
 pub fn image_mime(path: &Path) -> Option<&'static str> {
@@ -35,11 +35,11 @@ pub fn load_image(path: &Path) -> Result<pipishrimp_protocol::ToolImage, String>
             MAX_IMAGE_BYTES / 1024 / 1024
         ));
     }
+    let _ = mime;
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(pipishrimp_protocol::ToolImage {
-        mime_type: mime.to_string(),
-        data: base64::engine::general_purpose::STANDARD.encode(bytes),
-    })
+    // The same checks as tool images: real type from the bytes, size, pixel limits.
+    pipishrimp_runtime::tool_image::check(&base64::engine::general_purpose::STANDARD.encode(bytes))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The images mentioned in `text` (`@shot.png`), loaded; problems as notes.
@@ -230,7 +230,11 @@ mod tests {
     #[test]
     fn image_mentions_become_images_not_text() {
         let d = tempfile::tempdir().unwrap();
-        std::fs::write(d.path().join("shot.png"), [0x89, b'P', b'N', b'G']).unwrap();
+        use base64::Engine;
+        let png = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+            .unwrap();
+        std::fs::write(d.path().join("shot.png"), png).unwrap();
         let (imgs, notes) = images("look at @shot.png please", d.path());
         assert_eq!(imgs.len(), 1);
         assert_eq!(imgs[0].mime_type, "image/png");

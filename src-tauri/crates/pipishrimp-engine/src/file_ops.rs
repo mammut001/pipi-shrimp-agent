@@ -246,14 +246,31 @@ pub fn elision_marker(text: &str) -> Option<&str> {
         "other code",
         "as before",
     ];
-    text.lines().find(|l| {
-        let t = l.trim();
-        let comment = ["//", "#", "/*", "<!--", "--", "*"]
+    // The comment part of a line: a whole-line comment, or a trailing `//` / `/*` / `#` one.
+    fn comment_of(t: &str) -> Option<&str> {
+        for opener in ["{/*", "//", "/*", "<!--", "#", "--", "*"] {
+            if let Some(rest) = t.strip_prefix(opener) {
+                return Some(rest);
+            }
+        }
+        [" // ", " /* ", " # "]
             .iter()
-            .any(|c| t.starts_with(c));
-        let lower = t.to_ascii_lowercase();
-        comment
-            && (lower.contains("...") || lower.contains('…'))
+            .find_map(|o| t.find(o).map(|i| &t[i + o.len()..]))
+    }
+    text.lines().find(|l| {
+        let Some(body) = comment_of(l.trim()) else {
+            return false;
+        };
+        // The ellipsis must be the comment's own content (`// ... existing code ...`), not
+        // a word in a real comment (`// see the docs... existing users are migrated`).
+        let body = body
+            .trim()
+            .trim_end_matches("*/}")
+            .trim_end_matches("*/")
+            .trim_end_matches("-->")
+            .trim();
+        let lower = body.to_ascii_lowercase();
+        (lower.starts_with("...") || lower.starts_with('…'))
             && WORDS.iter().any(|w| lower.contains(w))
     })
 }
@@ -335,10 +352,18 @@ mod elision_tests {
             assert!(elision_marker(t).is_some(), "{t}");
         }
         for t in [
+            "      {/* ... existing JSX ... */}",
+            "  foo(); // ... rest unchanged",
+        ] {
+            assert!(elision_marker(t).is_some(), "{t}");
+        }
+        for t in [
             "x = ...  # Ellipsis is fine",
             "def stub(): ...",
             "// existing users are migrated below",
             "print('...')",
+            "// Note: the cache keeps existing entries... see below",
+            "/// The rest of the file is unchanged... by design",
         ] {
             assert!(elision_marker(t).is_none(), "{t}");
         }

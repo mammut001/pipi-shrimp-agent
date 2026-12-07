@@ -197,8 +197,10 @@ impl ProviderAdapter for AnthropicAdapter {
                         ctx.usage.input_tokens = prompt;
                         ctx.usage.cache_read_tokens = cache_read_tokens(usage);
                         ctx.usage.cache_write_tokens = cache_write_tokens(usage);
-                        ctx.usage.cache_write_1h_tokens = cache_write_1h_tokens(usage);
-                    ctx.usage.cache_write_1h_tokens = cache_write_1h_tokens(usage);
+                        // Only when this event carries the split (else keep message_start's).
+                        if usage.get("cache_creation").is_some_and(|v| v.is_object()) {
+                            ctx.usage.cache_write_1h_tokens = cache_write_1h_tokens(usage);
+                        }
                     }
                     ctx.usage.output_tokens = usage["output_tokens"].as_i64().unwrap_or(0) as i32;
                     ctx.emit_usage();

@@ -812,6 +812,14 @@ fn plan_reply(arguments: &str) -> ToolOutput {
             .unwrap_or("")
             .to_string()
     };
+    if let Some(bad) = steps.iter().find(|s| {
+        s.get("step").and_then(|x| x.as_str()).is_none()
+            || !["pending", "in_progress", "completed"].contains(&status(s).as_str())
+    }) {
+        return ToolOutput::error(format!(
+            "update_plan: every step needs a `step` text and a status of pending, in_progress or completed (got {bad})"
+        ));
+    }
     let done = steps.iter().filter(|s| status(s) == "completed").count();
     let active = steps.iter().filter(|s| status(s) == "in_progress").count();
     let mut text = format!("plan updated: {done} of {} steps completed", steps.len());

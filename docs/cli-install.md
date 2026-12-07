@@ -131,7 +131,7 @@ the options of each command; this document may lag behind it.
   in the `--json` record and in `/sessions`): `pipishrimp run "add a parser"` then `pipishrimp run -c "now add
   tests for it"`.
 - **`-C <dir>`** runs in another folder (its AGENTS.md, tools and session), like `git -C`;
-  **`--append-system-prompt "<text>"`** adds instructions for this run.
+  **`--append-system-prompt "<text>"`** adds instructions for this run (the main agent's, not orchestrator workers').
 - **`--max-rounds N`** (default 50) caps tool-using rounds. Near the end the agent is told how many
   rounds are left; at the limit it writes a summary of what is done and what is left, and the run
   exits 1.

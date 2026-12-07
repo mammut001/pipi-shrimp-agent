@@ -503,6 +503,17 @@ pub async fn run_headless<O: Write, E: Write>(
                 {
                     rep.error(&format!("  ! {message}"));
                 }
+                // The answer after a finish-check reminder replaces the one before it.
+                Event::StatusUpdate { message }
+                    if message == pipishrimp_core::FINISH_CHECK_STATUS =>
+                {
+                    last_text.clear();
+                    reply.clear();
+                    if human {
+                        rep.close_line();
+                    }
+                    rep.note(&format!("  . {message}"));
+                }
                 Event::StatusUpdate { message } if opts.verbose => {
                     rep.note(&format!("  . {message}"));
                 }

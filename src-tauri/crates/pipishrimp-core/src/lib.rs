@@ -41,7 +41,8 @@ pub use permission::{InteractiveGate, PolicyGate};
 pub use run::run_start;
 pub use runtime::{
     strip_round_note, CompactOutcome, RuntimeConfig, RuntimeDeps, RuntimeError, SessionRuntime,
-    TurnOptions, WeakRuntime, INJECTED_STATUS, NOT_INJECTED_PREFIX, ROUND_NOTE_SEP,
+    TurnOptions, WeakRuntime, FINISH_CHECK_STATUS, INJECTED_STATUS, NOT_INJECTED_PREFIX,
+    ROUND_NOTE_SEP,
 };
 pub use scope::{
     clamp_mode, valid_plugin_name, Access, ConnectionRole, PluginLimits, PluginScope, SessionOwners,

@@ -102,8 +102,10 @@ fn similarity(a: &str, b: &str) -> f64 {
 /// try can copy it: lines equal to old_text's first line except for whitespace, or else the most
 /// similar line. `None` when nothing is close.
 fn closest_hint(text: &str, old: &str) -> Option<String> {
-    let first = old.lines().find(|l| !l.trim().is_empty())?.trim();
-    if first.chars().count() < 4 {
+    let raw = old.lines().find(|l| !l.trim().is_empty())?;
+    let first = raw.trim();
+    // Very long lines (minified code) would make the comparison slow: no hint for them.
+    if first.chars().count() < 4 || first.len() > 1000 {
         return None;
     }
     let lines: Vec<&str> = text.lines().collect();
@@ -115,11 +117,22 @@ fn closest_hint(text: &str, old: &str) -> Option<String> {
         .take(3)
         .collect();
     let (at, label) = if !same.is_empty() {
-        (same, "differs only in whitespace or indentation from")
+        let label = if same.iter().any(|&i| lines[i] == raw) {
+            "matches (the difference is in a later line of old_text)"
+        } else {
+            "differs only in whitespace or indentation from"
+        };
+        (same, label)
     } else {
+        let flen = first.chars().count();
         let best = lines
             .iter()
             .enumerate()
+            // A line can only reach 0.6 if its length is within reach of the first line's.
+            .filter(|(_, l)| {
+                let n = l.trim().chars().count();
+                n <= 1000 && 2.0 * n.min(flen) as f64 / (n + flen).max(1) as f64 >= 0.6
+            })
             .map(|(i, l)| (i, similarity(l.trim(), first)))
             .filter(|(_, s)| *s >= 0.6)
             .max_by(|a, b| a.1.total_cmp(&b.1))?;

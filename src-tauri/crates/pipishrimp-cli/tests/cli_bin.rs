@@ -1127,7 +1127,7 @@ async fn an_image_is_sent_with_the_task() {
     let work = tempfile::tempdir().unwrap();
     std::fs::write(
         work.path().join("shot.png"),
-        [0x89u8, b'P', b'N', b'G', 1, 2, 3],
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, PNG_1X1).unwrap(),
     )
     .unwrap();
     std::fs::write(
@@ -1164,7 +1164,7 @@ async fn an_image_is_sent_with_the_task() {
     let body =
         String::from_utf8_lossy(&server.received_requests().await.unwrap()[0].body).into_owned();
     assert!(
-        body.contains("data:image/png;base64,iVBORwECAw=="),
+        body.contains(&format!("data:image/png;base64,{PNG_1X1}")),
         "{body}"
     );
 
@@ -1179,3 +1179,6 @@ async fn an_image_is_sent_with_the_task() {
         .unwrap();
     assert_eq!(bad.status.code(), Some(2));
 }
+
+/// A real 1x1 PNG (images are checked by their bytes, not their name).
+const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";

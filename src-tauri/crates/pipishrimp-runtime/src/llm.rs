@@ -90,8 +90,16 @@ fn convert_messages(request: &ChatRequest) -> (Vec<Message>, Option<String>) {
             Role::System => system.push(m.content.clone()),
             Role::User => {
                 let mut msg = plain("user", m.content.clone());
-                if !m.images.is_empty() {
-                    msg.attachments = Some(m.images.iter().map(attachment).collect());
+                // Checked like tool images: one a provider rejects would fail every request.
+                let mut ok = Vec::new();
+                for img in &m.images {
+                    match crate::tool_image::check(&img.data) {
+                        Ok(checked) => ok.push(checked),
+                        Err(why) => msg.content.push_str(&format!("\n[image not shown: {why}]")),
+                    }
+                }
+                if !ok.is_empty() {
+                    msg.attachments = Some(ok.iter().map(attachment).collect());
                 }
                 out.push(msg);
             }
