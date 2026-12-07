@@ -423,25 +423,19 @@ tokio::task_local! {
     pub static EXTRA_TOOLS: Vec<Value>;
 }
 
-/// Append `extras` (Anthropic shape) to `body["tools"]` in the provider's wire format. Tools whose
-/// name is already present (the catalog wins) are skipped, as are malformed entries. Returns how
-/// many tools were added. Creates `body["tools"]` if absent.
+/// Put `extras` (Anthropic shape) into `body["tools"]` in the provider's wire format. An extra
+/// replaces a catalog tool of the same name in place: the caller (the CLI core) sends the schema
+/// its executor validates against, and a catalog schema that differs (other or missing
+/// parameters) would make the model call the tool wrongly. Later duplicates and malformed entries
+/// are skipped. Returns how many tools were added or replaced. Creates `body["tools"]` if absent.
 pub fn append_extra_tools(body: &mut Value, extras: &[Value], openai_format: bool) -> usize {
-    let existing: HashSet<String> = body
-        .get("tools")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|t| {
-                    t.get("name")
-                        .or_else(|| t.get("function").and_then(|f| f.get("name")))
-                        .and_then(|n| n.as_str())
-                        .map(str::to_string)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut seen = existing;
+    let name_of = |t: &Value| -> Option<String> {
+        t.get("name")
+            .or_else(|| t.get("function").and_then(|f| f.get("name")))
+            .and_then(|n| n.as_str())
+            .map(str::to_string)
+    };
+    let mut seen: HashSet<String> = HashSet::new();
     let fresh: Vec<Value> = extras
         .iter()
         .filter(|t| {
@@ -455,19 +449,34 @@ pub fn append_extra_tools(body: &mut Value, extras: &[Value], openai_format: boo
     if fresh.is_empty() {
         return 0;
     }
+    // Only a spec with an object schema may replace a catalog entry.
+    let usable: Vec<bool> = fresh
+        .iter()
+        .map(|t| t.get("input_schema").is_some_and(|v| v.is_object()))
+        .collect();
     let converted = if openai_format {
         convert_tools_to_openai_format(&fresh, false)
     } else {
-        fresh.clone()
+        fresh
     };
-    let added = converted.len();
-    match body.get_mut("tools").and_then(|v| v.as_array_mut()) {
-        Some(arr) => arr.extend(converted),
-        None => {
-            body["tools"] = Value::Array(converted);
-        }
+    if !body.get("tools").is_some_and(|v| v.is_array()) {
+        body["tools"] = Value::Array(vec![]);
     }
-    added
+    let arr = body["tools"].as_array_mut().expect("tools is an array");
+    let mut changed = 0;
+    for (tool, usable) in converted.into_iter().zip(usable) {
+        let name = name_of(&tool);
+        match arr
+            .iter()
+            .position(|t| name.is_some() && name_of(t) == name)
+        {
+            Some(_) if !usable => continue,
+            Some(i) => arr[i] = tool,
+            None => arr.push(tool),
+        }
+        changed += 1;
+    }
+    changed
 }
 
 pub fn convert_tools_to_openai_format(tools: &[Value], strict: bool) -> Vec<Value> {
@@ -502,7 +511,7 @@ mod extra_tools_tests {
     }
 
     #[test]
-    fn appends_to_anthropic_body_without_duplicating_catalog_tools() {
+    fn caller_specs_replace_catalog_tools_in_place_and_duplicates_are_dropped() {
         let mut body =
             json!({"tools": [{"name": "read_file", "description": "r", "input_schema": {}}]});
         let n = append_extra_tools(
@@ -510,7 +519,23 @@ mod extra_tools_tests {
             &[extra("read_file"), extra("edit_file"), extra("edit_file")],
             false,
         );
-        assert_eq!(n, 1, "catalog wins and duplicates are dropped");
+        assert_eq!(n, 2);
+        assert_eq!(
+            body["tools"][0]["description"], "d",
+            "the caller's schema wins"
+        );
+        // ...unless it has no schema to offer.
+        let mut keep =
+            json!({"tools": [{"name": "read_file", "description": "r", "input_schema": {}}]});
+        let n = append_extra_tools(
+            &mut keep,
+            &[json!({"name": "read_file", "description": "x"})],
+            false,
+        );
+        assert_eq!(
+            (n, keep["tools"][0]["description"].as_str()),
+            (0, Some("r"))
+        );
         let names: Vec<_> = body["tools"]
             .as_array()
             .unwrap()

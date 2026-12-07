@@ -271,3 +271,53 @@ async fn search_tools_cap_results_skip_dependencies_and_answer_with_relative_pat
 
     let _ = std::fs::remove_dir_all(work_dir);
 }
+
+/// With or without ripgrep installed, `search_files` answers (grep stands in for a missing rg),
+/// and the optional `glob` narrows the files searched.
+#[tokio::test]
+async fn search_files_works_with_or_without_ripgrep_and_honours_glob() {
+    let mut registry = ToolRegistry::new();
+    register_builtin_tools(&mut registry);
+    let work_dir = std::env::temp_dir().join(format!("pipi-registry-rg-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(work_dir.join("src")).unwrap();
+    std::fs::write(work_dir.join("src/a.rs"), "fn needle() {}\n").unwrap();
+    std::fs::write(work_dir.join("src/b.py"), "needle = 1\n").unwrap();
+    let run = |args: serde_json::Value| {
+        let mut request = make_request("search_files", args);
+        request.work_dir = Some(work_dir.to_string_lossy().to_string());
+        request.source = super::super::ToolExecutionSource::AssistantToolCall;
+        request
+    };
+    let all = registry
+        .execute_with_context(&run(serde_json::json!({"pattern": "needle"})), None)
+        .await
+        .unwrap();
+    assert!(!all.is_error, "{}", all.content);
+    assert!(
+        all.content.contains("src/a.rs:1:") && all.content.contains("src/b.py:1:"),
+        "{}",
+        all.content
+    );
+    let rs = registry
+        .execute_with_context(
+            &run(serde_json::json!({"pattern": "needle", "glob": "*.rs"})),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        rs.content.contains("src/a.rs:1:") && !rs.content.contains("b.py"),
+        "{}",
+        rs.content
+    );
+    let dash = registry
+        .execute_with_context(&run(serde_json::json!({"pattern": "-x"})), None)
+        .await
+        .unwrap();
+    assert!(
+        !dash.is_error && dash.content.starts_with("No matches"),
+        "a pattern starting with - is not an option: {}",
+        dash.content
+    );
+    let _ = std::fs::remove_dir_all(work_dir);
+}

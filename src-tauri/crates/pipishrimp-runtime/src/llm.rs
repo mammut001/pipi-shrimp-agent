@@ -563,6 +563,54 @@ mod tests {
         );
     }
 
+    /// The core's schema of a tool reaches the model, not the engine catalog's older one
+    /// (`read_file` there has no offset/limit, `search_files` an `extensions` the tool rejects).
+    #[tokio::test]
+    async fn the_cores_tool_schema_replaces_the_catalog_one() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse(&[
+                r#"data: {"type":"message_start","message":{"id":"m","model":"test-model","usage":{"input_tokens":1,"output_tokens":0}}}"#,
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
+                r#"data: {"type":"message_stop"}"#,
+            ]))
+            .mount(&server)
+            .await;
+        let c = client(
+            ProviderStyle::Anthropic,
+            "anthropic",
+            format!("{}/v1", server.uri()),
+        );
+        let tools = pipishrimp_core::ToolExecutor::list_tools(&crate::tools::EngineToolExecutor::new());
+        let mut s = c
+            .stream_chat(ChatRequest {
+                model: None,
+                system: None,
+                messages: vec![ChatMessage::user("hi")],
+                tools,
+                provider: None,
+            })
+            .await
+            .unwrap();
+        while s.next().await.is_some() {}
+        let sent = sent_tools(&server).await;
+        let read = sent.iter().find(|t| t["name"] == "read_file").unwrap();
+        assert!(
+            read["input_schema"]["properties"]["offset"].is_object(),
+            "{read}"
+        );
+        let search = sent.iter().find(|t| t["name"] == "search_files").unwrap();
+        assert!(
+            search["input_schema"]["properties"]["extensions"].is_null(),
+            "{search}"
+        );
+        assert!(
+            search["input_schema"]["properties"]["glob"].is_object(),
+            "{search}"
+        );
+    }
+
     #[tokio::test]
     async fn openai_request_includes_core_defined_tools() {
         let server = MockServer::start().await;

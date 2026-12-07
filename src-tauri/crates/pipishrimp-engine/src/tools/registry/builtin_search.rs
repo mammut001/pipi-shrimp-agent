@@ -37,28 +37,32 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
             let resolved = resolve_tool_path(path, work_dir)
                 .map_err(|e| anyhow::anyhow!(e.to_string()))?;
 
-            // Use Rust's regex engine (no PCRE) and a hard timeout. If the
-            // installed `rg` doesn't support `--engine` (very old versions),
-            // we still get a per-process timeout from std::process.
-            let output = std::process::Command::new("rg")
-                .arg("--line-number")
+            let glob = args.get("glob").and_then(|v| v.as_str()).filter(|g| !g.trim().is_empty());
+
+            // Use Rust's regex engine (no PCRE). Without ripgrep the same search runs through grep.
+            let mut cmd = std::process::Command::new("rg");
+            cmd.arg("--line-number")
                 .arg("--no-heading")
                 .arg("--max-count")
                 .arg("50")
                 .arg("--engine")
-                .arg("rust")
-                .arg(pattern)
-                .arg(&resolved)
-                .output()
-                .map_err(|e| anyhow::anyhow!("Cannot run ripgrep: {}. Is rg installed?", e))?;
+                .arg("rust");
+            if let Some(g) = glob {
+                cmd.arg("--glob").arg(g);
+            }
+            let output = match cmd.arg("--").arg(pattern).arg(&resolved).output() {
+                Ok(o) => o,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return grep_search(pattern, path, &resolved, work_dir, glob)
+                        .map(|t| ToolHandlerOutput::success(format!("{t}\n(ripgrep is not installed: searched with grep, .gitignore not applied)")));
+                }
+                Err(e) => return Err(anyhow::anyhow!("Cannot run ripgrep: {e}")),
+            };
 
             if output.status.success() {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 if stdout.is_empty() {
-                    Ok(ToolHandlerOutput::success(format!(
-                        "No matches found for '{}' in {}",
-                        pattern, path
-                    )))
+                    Ok(ToolHandlerOutput::success(no_matches(pattern, path)))
                 } else {
                     Ok(ToolHandlerOutput::success(cap_matches(
                         &stdout,
@@ -70,10 +74,7 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 // rg returns exit code 1 for no matches (not an error)
                 if output.status.code() == Some(1) {
-                    Ok(ToolHandlerOutput::success(format!(
-                        "No matches found for '{}' in {}",
-                        pattern, path
-                    )))
+                    Ok(ToolHandlerOutput::success(no_matches(pattern, path)))
                 } else {
                     Err(anyhow::anyhow!("ripgrep error: {}", stderr))
                 }
@@ -94,6 +95,10 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
                     "path": {
                         "type": "string",
                         "description": "Directory or file to search in (default: current directory)"
+                    },
+                    "glob": {
+                        "type": "string",
+                        "description": "Only files matching this glob, e.g. `*.rs` or `src/**/*.ts`"
                     }
                 },
                 "required": ["pattern"],
@@ -126,7 +131,7 @@ pub(super) fn register_glob_and_grep(registry: &mut ToolRegistry) {
                 .map_err(|e| anyhow::anyhow!("Invalid glob pattern: {}", e))?
                 .flatten()
             {
-                if path.is_file() && !in_skipped_dir(&path, &expanded_path) {
+                if path.is_file() && !in_skipped_dir(&path, &expanded_path, pattern) {
                     total += 1;
                     if files.len() < MAX_GLOB_PATHS {
                         files.push(relative_to(&path, work_dir.map(std::path::Path::new)));
@@ -176,32 +181,7 @@ pub(super) fn register_glob_and_grep(registry: &mut ToolRegistry) {
             let work_dir = args.get("work_dir").and_then(|v| v.as_str());
             let expanded_path =
                 resolve_tool_path(path, work_dir).map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            let output = std::process::Command::new("grep")
-                .arg("-n")
-                .arg("--binary-files=without-match")
-                .arg("-r")
-                .args(SKIPPED_DIRS.iter().map(|d| format!("--exclude-dir={d}")))
-                .arg(pattern)
-                .arg(&expanded_path)
-                .output()
-                .map_err(|e| anyhow::anyhow!("Cannot run grep: {}", e))?;
-            if output.status.success() {
-                Ok(ToolHandlerOutput::success(cap_matches(
-                    &String::from_utf8_lossy(&output.stdout),
-                    work_dir.map(std::path::Path::new),
-                    MAX_MATCH_LINES,
-                )))
-            } else if output.status.code() == Some(1) {
-                Ok(ToolHandlerOutput::success(format!(
-                    "No matches found for '{}' in {}",
-                    pattern, path
-                )))
-            } else {
-                Err(anyhow::anyhow!(
-                    "grep error: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                ))
-            }
+            grep_search(pattern, path, &expanded_path, work_dir, None).map(ToolHandlerOutput::success)
         }),
         ToolMetadata {
             name: "grep_files".to_string(),
@@ -231,11 +211,69 @@ const MAX_LINE_CHARS: usize = 300;
 /// Never worth searching: version control and dependency or build output.
 const SKIPPED_DIRS: &[&str] = &[".git", "node_modules", "target", ".venv", "__pycache__"];
 
-fn in_skipped_dir(path: &std::path::Path, base: &std::path::Path) -> bool {
+/// Below `base`, inside a dependency/VCS dir that the glob `pattern` does not name itself
+/// (`node_modules/react/package.json` still finds that file; `**/*.js` skips node_modules).
+fn in_skipped_dir(path: &std::path::Path, base: &std::path::Path, pattern: &str) -> bool {
+    let named: Vec<&str> = pattern.split(['/', '\\']).collect();
     path.strip_prefix(base)
         .unwrap_or(path)
         .components()
-        .any(|c| SKIPPED_DIRS.iter().any(|d| c.as_os_str() == *d))
+        .any(|c| {
+            SKIPPED_DIRS
+                .iter()
+                .any(|d| c.as_os_str() == *d && !named.contains(d))
+        })
+}
+
+fn no_matches(pattern: &str, path: &str) -> String {
+    format!("No matches found for '{pattern}' in {path}")
+}
+
+/// `grep -rn` with the same output shape and cap as ripgrep's. Dependency/VCS dirs are excluded,
+/// except the one being searched (grep would otherwise skip the starting dir itself).
+fn grep_search(
+    pattern: &str,
+    path: &str,
+    expanded: &std::path::Path,
+    work_dir: Option<&str>,
+    glob: Option<&str>,
+) -> anyhow::Result<String> {
+    let own = expanded.file_name().and_then(|n| n.to_str());
+    let mut cmd = std::process::Command::new("grep");
+    cmd.arg("-n")
+        .arg("--binary-files=without-match")
+        .arg("-r")
+        .args(
+            SKIPPED_DIRS
+                .iter()
+                .filter(|d| Some(**d) != own)
+                .map(|d| format!("--exclude-dir={d}")),
+        );
+    if let Some(g) = glob {
+        // grep matches --include against the file name only.
+        let name = g.rsplit('/').next().unwrap_or(g);
+        cmd.arg(format!("--include={name}"));
+    }
+    let output = cmd
+        .arg("-e")
+        .arg(pattern)
+        .arg(expanded)
+        .output()
+        .map_err(|e| anyhow::anyhow!("Cannot run grep: {}", e))?;
+    if output.status.success() {
+        Ok(cap_matches(
+            &String::from_utf8_lossy(&output.stdout),
+            work_dir.map(std::path::Path::new),
+            MAX_MATCH_LINES,
+        ))
+    } else if output.status.code() == Some(1) {
+        Ok(no_matches(pattern, path))
+    } else {
+        Err(anyhow::anyhow!(
+            "grep error: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    }
 }
 
 /// The work dir as given and canonicalized (the tools resolve paths canonically, and on macOS
@@ -249,12 +287,14 @@ fn work_dir_prefixes(work_dir: Option<&std::path::Path>) -> Vec<String> {
         .into_iter()
         .flatten()
     {
-        let mut s = p.to_string_lossy().into_owned();
-        if !s.ends_with('/') {
-            s.push('/');
-        }
-        if !out.contains(&s) {
-            out.push(s);
+        let s = p.to_string_lossy().into_owned();
+        let s = s.trim_end_matches(['/', '\\']);
+        // rg/grep print `/` on Unix and `\` on Windows.
+        for sep in ['/', std::path::MAIN_SEPARATOR] {
+            let with = format!("{s}{sep}");
+            if !out.contains(&with) {
+                out.push(with);
+            }
         }
     }
     out
@@ -274,22 +314,37 @@ fn relative_to(path: &std::path::Path, work_dir: Option<&std::path::Path>) -> St
     strip_work_dir(&full, &work_dir_prefixes(work_dir)).to_string()
 }
 
+/// The file of a `path:line:text` match: up to the first `:<digits>:` (a Windows drive letter or
+/// a `:` in a file name stays part of the path).
+fn match_file(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while let Some(off) = line[i..].find(':') {
+        let colon = i + off;
+        let digits = bytes[colon + 1..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digits > 0 && bytes.get(colon + 1 + digits) == Some(&b':') {
+            return &line[..colon];
+        }
+        i = colon + 1;
+    }
+    line
+}
+
 /// `path:line:text` lines from rg/grep: paths made relative to the searched directory, long lines
 /// cut, and past `max` lines a count with the files that hold most of the matches, so the next
 /// search can be narrowed instead of paging through everything.
 fn cap_matches(output: &str, work_dir: Option<&std::path::Path>, max: usize) -> String {
     let prefixes = work_dir_prefixes(work_dir);
     let mut kept = Vec::new();
-    let mut per_file: Vec<(String, usize)> = Vec::new();
+    let mut per_file: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     let mut total = 0usize;
     for line in output.lines().filter(|l| !l.is_empty()) {
         total += 1;
         let line = strip_work_dir(line, &prefixes);
-        let file = line.split(':').next().unwrap_or("").to_string();
-        match per_file.iter_mut().find(|(f, _)| *f == file) {
-            Some((_, n)) => *n += 1,
-            None => per_file.push((file, 1)),
-        }
+        *per_file.entry(match_file(line)).or_insert(0) += 1;
         if kept.len() < max {
             if line.chars().count() > MAX_LINE_CHARS {
                 let cut: String = line.chars().take(MAX_LINE_CHARS).collect();
@@ -301,7 +356,8 @@ fn cap_matches(output: &str, work_dir: Option<&std::path::Path>, max: usize) -> 
     }
     let mut text = kept.join("\n");
     if total > kept.len() {
-        per_file.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut per_file: Vec<(&str, usize)> = per_file.into_iter().collect();
+        per_file.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
         let top: Vec<String> = per_file
             .iter()
             .take(8)
@@ -361,9 +417,33 @@ mod cap_tests {
     #[test]
     fn dependency_and_vcs_dirs_are_skipped() {
         let base = Path::new("/repo");
-        assert!(in_skipped_dir(Path::new("/repo/node_modules/x/a.js"), base));
-        assert!(in_skipped_dir(Path::new("/repo/sub/.git/HEAD"), base));
-        assert!(!in_skipped_dir(Path::new("/repo/src/targets.rs"), base));
+        assert!(in_skipped_dir(
+            Path::new("/repo/node_modules/x/a.js"),
+            base,
+            "**/*.js"
+        ));
+        assert!(in_skipped_dir(
+            Path::new("/repo/sub/.git/HEAD"),
+            base,
+            "**/HEAD"
+        ));
+        assert!(!in_skipped_dir(
+            Path::new("/repo/src/targets.rs"),
+            base,
+            "**/*.rs"
+        ));
+        // Named in the pattern: looked at on purpose.
+        assert!(!in_skipped_dir(
+            Path::new("/repo/node_modules/react/package.json"),
+            base,
+            "node_modules/react/package.json"
+        ));
+        // The base itself may be one of them (a project folder called `target`).
+        assert!(!in_skipped_dir(
+            Path::new("/w/target/src/a.rs"),
+            Path::new("/w/target"),
+            "**/*.rs"
+        ));
         assert_eq!(
             relative_to(Path::new("/repo/src/a.rs"), Some(base)),
             "src/a.rs"
@@ -383,6 +463,66 @@ mod cap_tests {
         let canon = dir.canonicalize().unwrap();
         let out = format!("{}/src/a.rs:1:hit\n", canon.display());
         assert_eq!(cap_matches(&out, Some(&dir), 100), "src/a.rs:1:hit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_file_of_a_match_line() {
+        assert_eq!(match_file("src/a.rs:12:let x = 1;"), "src/a.rs");
+        assert_eq!(match_file("C:\\repo\\a.rs:3:fn main()"), "C:\\repo\\a.rs");
+        assert_eq!(match_file("odd:name.txt:7:a:1:b"), "odd:name.txt");
+        assert_eq!(match_file("no line number"), "no line number");
+    }
+
+    #[test]
+    fn many_files_are_counted_quickly() {
+        let mut out = String::new();
+        for f in 0..20_000 {
+            for l in 0..20 {
+                out.push_str(&format!("/repo/pkg{}/file{f}.ts:{l}:e\n", f % 50));
+            }
+        }
+        let t = std::time::Instant::now();
+        let text = cap_matches(&out, Some(Path::new("/repo")), 100);
+        assert!(
+            text.contains("of 400000 matching lines shown, in 20000 files"),
+            "{}",
+            &text[text.len() - 300..]
+        );
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            t.elapsed()
+        );
+    }
+
+    #[test]
+    fn grep_finds_matches_inside_a_skipped_dir_it_was_pointed_at() {
+        let dir = std::env::temp_dir().join(format!("grep-own-{}", std::process::id()));
+        let nm = dir.join("node_modules/dep");
+        std::fs::create_dir_all(&nm).unwrap();
+        std::fs::write(nm.join("x.js"), "needle\n").unwrap();
+        let canon = dir.canonicalize().unwrap();
+        let text = grep_search(
+            "needle",
+            "node_modules",
+            &canon.join("node_modules"),
+            dir.to_str(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(text, "node_modules/dep/x.js:1:needle");
+        let none = grep_search("needle", ".", &canon, dir.to_str(), None).unwrap();
+        assert!(none.starts_with("No matches"), "{none}");
+        let only_rs = grep_search(
+            "needle",
+            "node_modules",
+            &canon.join("node_modules"),
+            dir.to_str(),
+            Some("*.rs"),
+        )
+        .unwrap();
+        assert!(only_rs.starts_with("No matches"), "{only_rs}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
