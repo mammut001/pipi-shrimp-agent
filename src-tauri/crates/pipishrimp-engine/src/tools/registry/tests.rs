@@ -207,3 +207,67 @@ fn test_barrier_tool_runtime_metadata_is_cancellable_and_concurrent() {
     );
     assert_eq!(meta.default_timeout_ms, 300_000);
 }
+
+#[tokio::test]
+async fn search_tools_cap_results_skip_dependencies_and_answer_with_relative_paths() {
+    let mut registry = ToolRegistry::new();
+    register_builtin_tools(&mut registry);
+    let work_dir = std::env::temp_dir().join(format!("pipi-registry-search-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(work_dir.join("src")).unwrap();
+    std::fs::create_dir_all(work_dir.join("node_modules/dep")).unwrap();
+    let many: String = (0..150).map(|i| format!("needle {i}\n")).collect();
+    std::fs::write(work_dir.join("src/big.txt"), &many).unwrap();
+    std::fs::write(work_dir.join("src/one.txt"), "needle once\n").unwrap();
+    std::fs::write(work_dir.join("node_modules/dep/x.txt"), "needle in a dep\n").unwrap();
+
+    let run = |name: &str, args: serde_json::Value| {
+        let mut request = make_request(name, args);
+        request.work_dir = Some(work_dir.to_string_lossy().to_string());
+        request.source = super::super::ToolExecutionSource::AssistantToolCall;
+        request
+    };
+    let grep = registry
+        .execute_with_context(
+            &run(
+                "grep_files",
+                serde_json::json!({"pattern": "needle", "path": "."}),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!grep.is_error, "{}", grep.content);
+    assert!(!grep.content.contains("node_modules"), "{}", grep.content);
+    assert!(
+        grep.content
+            .contains("[100 of 151 matching lines shown, in 2 files; most in: "),
+        "{}",
+        grep.content
+    );
+    assert!(
+        !grep.content.contains(&*work_dir.to_string_lossy()),
+        "{}",
+        grep.content
+    );
+    assert!(
+        grep.content.lines().next().unwrap().contains("src/"),
+        "{}",
+        grep.content
+    );
+
+    let glob = registry
+        .execute_with_context(
+            &run(
+                "glob_search",
+                serde_json::json!({"pattern": "**/*.txt", "path": "."}),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!glob.is_error, "{}", glob.content);
+    assert!(glob.content.contains("\"src/one.txt\""), "{}", glob.content);
+    assert!(!glob.content.contains("node_modules"), "{}", glob.content);
+
+    let _ = std::fs::remove_dir_all(work_dir);
+}
