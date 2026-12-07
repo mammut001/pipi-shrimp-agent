@@ -1690,3 +1690,42 @@ async fn a_message_injected_while_the_answer_streams_gets_its_own_answer_in_the_
         }
     }
 }
+
+#[tokio::test]
+async fn an_unrun_claim_of_success_gets_one_reminder() {
+    let tools = MockTools::new()
+        .tool("write_file", false, RiskLevel::Medium, |_| {
+            ToolOutput::ok("written")
+        })
+        .tool("execute_command", false, RiskLevel::High, |_| {
+            ToolOutput::ok(r#"{"exit_code":0,"stdout":"ok"}"#)
+        });
+    let r = rig(
+        vec![
+            MockStep::tool("c1", "write_file", r#"{"path":"a.py","content":"x"}"#),
+            MockStep::text("Fixed. All tests pass."),
+            MockStep::tool("c2", "execute_command", r#"{"command":"pytest"}"#),
+            MockStep::text("Ran pytest: all tests pass."),
+        ],
+        tools,
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "fix it", allow_all())
+        .await
+        .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    assert!(matches!(
+        ev.last().unwrap().event,
+        Event::TurnComplete { .. }
+    ));
+    let reqs = r.llm.requests();
+    assert_eq!(reqs.len(), 4, "one extra round after the reminder");
+    let reminder = reqs[2].messages.last().unwrap();
+    assert!(
+        reminder.content.starts_with("[pipishrimp check]"),
+        "{}",
+        reminder.content
+    );
+    assert_eq!(r.tools.executed().len(), 2);
+}

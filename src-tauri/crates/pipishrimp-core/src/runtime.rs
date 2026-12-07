@@ -1068,6 +1068,9 @@ impl SessionRuntime {
             specs,
             usage: TokenUsage::default(),
             tool_names: Vec::new(),
+            edited_since_command: false,
+            plan: Vec::new(),
+            finish_checked: false,
             tool_rounds: 0,
         };
         ctx.flush_notices();
@@ -1211,6 +1214,12 @@ struct TurnCtx {
     usage: TokenUsage,
     tool_names: Vec<String>,
     tool_rounds: u32,
+    /// A file was written after the last command ran (nothing checked it since).
+    edited_since_command: bool,
+    /// Steps of the latest `update_plan` call: (step, status).
+    plan: Vec<(String, String)>,
+    /// The finish check ([`finish_check`]) already sent its one reminder this turn.
+    finish_checked: bool,
 }
 
 impl TurnCtx {
@@ -1753,6 +1762,21 @@ impl TurnCtx {
                 // A message that came in while the model wrote its answer: answer it too.
                 let inbox = std::mem::take(&mut *self.state.inbox.lock().unwrap());
                 if inbox.is_empty() {
+                    // One reminder per turn when the answer claims what nothing showed.
+                    if !self.finish_checked {
+                        if let Some(reminder) =
+                            finish_check(&text, self.edited_since_command, &self.plan)
+                        {
+                            self.finish_checked = true;
+                            self.emitter.emit(Event::StatusUpdate {
+                                message: "checking the answer: one more step".into(),
+                            });
+                            if let Err(e) = self.persist(ChatMessage::user(reminder)).await {
+                                return LoopEnd::Failed(e);
+                            }
+                            continue;
+                        }
+                    }
                     return LoopEnd::Final(text);
                 }
                 self.emitter.emit(Event::StatusUpdate {
@@ -1878,6 +1902,16 @@ impl TurnCtx {
                         }
                     }
                 };
+                match call.name.as_str() {
+                    "write_file" | "edit_file" if !is_error => self.edited_since_command = true,
+                    "execute_command" => self.edited_since_command = false,
+                    "update_plan" => {
+                        if let Some(steps) = plan_steps(&call.arguments) {
+                            self.plan = steps;
+                        }
+                    }
+                    _ => {}
+                }
                 if is_error {
                     let entry = failed_calls.entry(key).or_insert((0, String::new()));
                     entry.0 += 1;
@@ -2141,6 +2175,79 @@ impl TurnCtx {
     }
 }
 
+/// The steps of an `update_plan` call: (step, status).
+fn plan_steps(arguments: &str) -> Option<Vec<(String, String)>> {
+    let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    Some(
+        v.get("steps")?
+            .as_array()?
+            .iter()
+            .filter_map(|s| {
+                Some((
+                    s.get("step")?.as_str()?.to_string(),
+                    s.get("status")?.as_str()?.to_string(),
+                ))
+            })
+            .collect(),
+    )
+}
+
+/// The final answer claims a check passed although nothing ran after the last edit, or the
+/// agent's own plan still has open steps: the reminder to send (once), else `None`. Decided from
+/// the turn's tool calls alone, no model call.
+pub fn finish_check(
+    answer: &str,
+    edited_since_command: bool,
+    plan: &[(String, String)],
+) -> Option<String> {
+    let lower = answer.to_ascii_lowercase();
+    let hedged = [
+        "not verified",
+        "unverified",
+        "could not run",
+        "couldn't run",
+        "did not run",
+        "didn't run",
+        "have not run",
+        "haven't run",
+        "not run",
+        "could not verify",
+        "untested",
+    ]
+    .iter()
+    .any(|h| lower.contains(h));
+    let claims = [
+        "tests pass",
+        "test passes",
+        "tests passed",
+        "all tests pass",
+        "tests are passing",
+        "build passes",
+        "build succeeds",
+        "verified",
+        "works now",
+        "now works",
+        "all green",
+    ]
+    .iter()
+    .any(|c| lower.contains(c));
+    if edited_since_command && claims && !hedged {
+        return Some("[pipishrimp check] Your answer says it passes or works, but nothing ran after your last edit. Run the relevant test or command now and report its real result (or say plainly that it is unverified).".into());
+    }
+    let open: Vec<&str> = plan
+        .iter()
+        .filter(|(_, st)| st != "completed")
+        .map(|(s, _)| s.as_str())
+        .collect();
+    if !open.is_empty() {
+        return Some(format!(
+            "[pipishrimp check] Your plan still has unfinished steps: {}. Finish them, or say which you are skipping and why.",
+            open.join("; ")
+        ));
+    }
+    None
+}
+
 /// `status_update` when a `turn.inject` message reached the model.
 pub const INJECTED_STATUS: &str = "your message was passed to the agent";
 /// `status_update` prefix for `turn.inject` messages the turn ended without: the text follows.
@@ -2213,6 +2320,25 @@ mod guard_tests {
             strip_round_note("text [pipishrimp: x"),
             "text [pipishrimp: x"
         );
+    }
+
+    #[test]
+    fn the_finish_check_catches_unrun_claims_and_open_plan_steps() {
+        assert!(finish_check("Fixed. All tests pass.", true, &[]).is_some());
+        assert!(
+            finish_check("Fixed. All tests pass.", false, &[]).is_none(),
+            "a command ran after the edit"
+        );
+        assert!(finish_check("Fixed; tests pass? I could not run them.", true, &[]).is_none());
+        assert!(finish_check("Here is the explanation.", true, &[]).is_none());
+        let plan = vec![
+            ("read".to_string(), "completed".to_string()),
+            ("fix".to_string(), "in_progress".to_string()),
+        ];
+        let r = finish_check("Done.", false, &plan).unwrap();
+        assert!(r.contains("unfinished steps: fix"), "{r}");
+        let done = vec![("read".to_string(), "completed".to_string())];
+        assert!(finish_check("Done.", false, &done).is_none());
     }
 
     #[test]
