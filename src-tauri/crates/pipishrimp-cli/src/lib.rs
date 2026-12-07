@@ -22,5 +22,6 @@ pub mod research;
 pub mod session;
 pub mod stdin_ctx;
 pub mod tui;
+pub mod update_check;
 
 pub use model_hint::{error_hint, model_error_hint};

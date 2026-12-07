@@ -476,6 +476,11 @@ async fn real_main(cli: Cli) -> i32 {
             if cli.continue_session {
                 tui::app::request_continue();
             }
+            let version = env!("CARGO_PKG_VERSION");
+            if let Some(n) = pipishrimp_cli::update_check::notice(version) {
+                tui::app::set_startup_notice(n);
+            }
+            pipishrimp_cli::update_check::refresh_in_background(version);
             let store: Arc<dyn secrets::SecretStore> = Arc::from(secrets::default_store());
             pipishrimp_cli::cost::use_chat_cache_ttl();
             report(async {

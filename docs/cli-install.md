@@ -341,6 +341,15 @@ the panel (a worker opens its transcript, a standby node or `main` opens the mod
 transcript header or footer to go back, and scroll with the wheel. While it is on, hold Shift (Option in
 Terminal.app and iTerm2) and drag to select text; `/mouse off` restores plain selection.
 
+## Update notice
+
+When the chat opens, pipishrimp checks the public GitHub releases at most once a day, in the background, and the
+next start says when a newer version is out (with `brew upgrade pipishrimp` for a Homebrew install). The request is
+an anonymous GET with a `pipishrimp/<version>` user agent; nothing about you or your projects is sent. `doctor`
+shows the result. Off with `PIPISHRIMP_NO_UPDATE_CHECK=1`; it never runs when `CI` is set or with `--offline`.
+No other telemetry exists: besides your model provider, pipishrimp only contacts the plugin registry (plugin
+commands), the pricing catalog (`pricing update`) and GitHub releases (this check).
+
 ## Files, data and uninstall
 
 | What | Where |

@@ -483,6 +483,10 @@ fn doctor_tools(c: &mut Check<'_>) {
             "install git to use `pipishrimp research`",
         );
     }
+    c.pass(
+        "updates",
+        &crate::update_check::status(env!("CARGO_PKG_VERSION")),
+    );
     if have("rg", "--version") {
         c.pass("ripgrep", "found (fast, .gitignore-aware code search)");
     } else {

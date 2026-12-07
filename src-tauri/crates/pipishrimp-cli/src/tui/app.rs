@@ -58,6 +58,13 @@ pub fn request_continue() {
     CONTINUE_LATEST.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// A line to show when the chat opens (set by `main`, e.g. "a newer version is out").
+static STARTUP_NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn set_startup_notice(text: String) {
+    *STARTUP_NOTICE.lock().unwrap() = Some(text);
+}
+
 enum Internal {
     Validation(Result<(), String>),
     Models(Result<Vec<String>, String>),
@@ -146,6 +153,9 @@ async fn run(
             chat.notice(line);
         }
         chat.cwd = std::env::current_dir().ok();
+        if let Some(n) = STARTUP_NOTICE.lock().unwrap().take() {
+            chat.notice(n);
+        }
     }
     let hist_path = input::history_path();
     if let Some(p) = &hist_path {
