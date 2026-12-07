@@ -174,7 +174,12 @@ fn read_cap_chars() -> usize {
 /// The part of `content` starting at 1-based line `offset`, at most `limit` lines and `cap` characters
 /// (`cap` 0 = unlimited). A file that fits is returned unchanged; otherwise the slice ends with a line
 /// saying which lines were shown and how to read on.
-pub fn slice_for_read(content: &str, offset: Option<usize>, limit: Option<usize>, cap: usize) -> String {
+pub fn slice_for_read(
+    content: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    cap: usize,
+) -> String {
     let total = content.lines().count();
     let start = offset.unwrap_or(1).max(1);
     if offset.is_none() && limit.is_none() && (cap == 0 || content.chars().count() <= cap) {
@@ -205,7 +210,10 @@ pub fn slice_for_read(content: &str, offset: Option<usize>, limit: Option<usize>
         }
         out.push_str(&format!("[showing lines {start}-{last} of {total}"));
         if last < total {
-            out.push_str(&format!("; call read_file again with offset={} to continue", last + 1));
+            out.push_str(&format!(
+                "; call read_file again with offset={} to continue",
+                last + 1
+            ));
         }
         out.push(']');
     }
@@ -223,6 +231,45 @@ pub fn read_file_range_for_tool(
     Ok(response)
 }
 
+/// A placeholder line a model writes instead of code it means to keep (`// ... existing code
+/// ...`, `# rest of the file unchanged`). Write and edit tools put text in literally, so such a
+/// line would delete the code it stands for.
+pub fn elision_marker(text: &str) -> Option<&str> {
+    const WORDS: [&str; 9] = [
+        "existing",
+        "rest of",
+        "unchanged",
+        "remaining",
+        "same as before",
+        "omitted",
+        "previous code",
+        "other code",
+        "as before",
+    ];
+    text.lines().find(|l| {
+        let t = l.trim();
+        let comment = ["//", "#", "/*", "<!--", "--", "*"]
+            .iter()
+            .any(|c| t.starts_with(c));
+        let lower = t.to_ascii_lowercase();
+        comment
+            && (lower.contains("...") || lower.contains('…'))
+            && WORDS.iter().any(|w| lower.contains(w))
+    })
+}
+
+/// The error for new content that elides code with a placeholder the old content did not have.
+pub fn elision_error(new_text: &str, old_text: &str) -> Option<String> {
+    let line = elision_marker(new_text)?;
+    if old_text.contains(line.trim()) {
+        return None;
+    }
+    Some(format!(
+        "the new text contains the placeholder `{}`; the text is written literally, so the code it stands for would be deleted. Write the full text (or edit a smaller part with edit_file).",
+        line.trim()
+    ))
+}
+
 pub fn write_file_for_tool(
     path: &str,
     content: &str,
@@ -230,6 +277,12 @@ pub fn write_file_for_tool(
 ) -> Result<String, LocalFileToolError> {
     let expanded_path = resolve_path(path, work_dir)
         .map_err(|e| build_local_file_tool_error(path, "write file", e.to_string()))?;
+    // Overwriting a file with "// ... existing code ..." would delete that code.
+    if let Ok(old) = fs::read_to_string(&expanded_path) {
+        if let Some(e) = elision_error(content, &old) {
+            return Err(build_local_file_tool_error(path, "write file", e));
+        }
+    }
 
     if let Some(parent) = expanded_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -266,3 +319,32 @@ pub fn create_directory_for_tool(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod elision_tests {
+    use super::*;
+
+    #[test]
+    fn placeholders_for_kept_code_are_caught() {
+        for t in [
+            "fn a() {}\n// ... existing code ...\nfn b() {}",
+            "    # ... rest of the file unchanged",
+            "/* ... remaining methods omitted ... */",
+            "<!-- … same as before … -->",
+        ] {
+            assert!(elision_marker(t).is_some(), "{t}");
+        }
+        for t in [
+            "x = ...  # Ellipsis is fine",
+            "def stub(): ...",
+            "// existing users are migrated below",
+            "print('...')",
+        ] {
+            assert!(elision_marker(t).is_none(), "{t}");
+        }
+        // A marker the file already had is not new.
+        let old = "a\n// ... existing code ...\nb";
+        assert!(elision_error(old, old).is_none());
+        assert!(elision_error("// ... existing code ...", "a").is_some());
+    }
+}

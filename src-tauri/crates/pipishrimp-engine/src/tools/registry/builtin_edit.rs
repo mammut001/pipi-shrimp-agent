@@ -176,6 +176,9 @@ fn locate(original: &str, edits: &[Edit]) -> Result<(String, Vec<Span>, bool), S
         }
         let old = norm(&e.old_text);
         let new = norm(&e.new_text);
+        if let Some(why) = crate::file_ops::elision_error(&new, &old) {
+            return Err(format!("edit {n}: {why}"));
+        }
         if old == new {
             return Err(format!(
                 "edit {n}: old_text and new_text are identical (no-op)."
