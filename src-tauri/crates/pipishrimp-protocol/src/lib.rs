@@ -1178,6 +1178,9 @@ pub struct SessionUndoResult {
     /// `path: why` for files that could not be put back.
     #[serde(default)]
     pub failed: Vec<String>,
+    /// Files changed again after that turn: left as they are.
+    #[serde(default)]
+    pub changed: Vec<String>,
 }
 
 /// Result of `turn.cancel`: `{cancelled}`.

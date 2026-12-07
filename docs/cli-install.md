@@ -213,8 +213,10 @@ field) can still restrict a run:
   conventions, gotchas) that pipishrimp and other agents load; it improves an existing one instead of replacing it.
   `pipishrimp run "/init"` does the same headless.
 - `/undo` puts back the files the last turn changed with `write_file` / `edit_file` (files it created are deleted);
-  `/undo` again goes one more turn back. Your next message tells the agent what was undone. Changes made by shell
-  commands are not tracked: use git for those (`/diff` shows them). Checkpoints live in the data folder under
+  `/undo` again goes one more turn back. A file changed again since that turn (by you, a command or a later turn)
+  is left alone and named. Edits by orchestrator workers count as the main session's. The agent is told what was
+  undone (the note is kept in the session). Changes made by shell commands are not tracked: use git for those
+  (`/diff` shows them). Checkpoints live in the data folder under
   `checkpoints/` and are deleted after 14 days or with the session.
 - `/diff` lists the files changed since the last commit with their line counts; `/diff <path>` or `/diff all`
   shows the diff.

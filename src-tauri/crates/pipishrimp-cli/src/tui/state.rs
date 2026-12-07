@@ -242,6 +242,8 @@ pub struct ChatState {
     pub bell: bool,
     /// A `!command` running in the background, and the flag that stops it.
     pub shell_running: Option<(String, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    /// Steered messages shown in the transcript that the agent has not confirmed yet.
+    pub steered_shown: Vec<String>,
 }
 
 /// A turn at least this long rings the bell when it ends (you may have switched windows).
@@ -485,6 +487,7 @@ impl ChatState {
     /// transcript now), or queued for when the turn ends.
     pub fn steered(&mut self, text: String, accepted: bool) {
         if accepted {
+            self.steered_shown.push(text.clone());
             self.blocks.push(Block::User(text));
         } else {
             self.queued.push(text);
@@ -640,15 +643,20 @@ impl ChatState {
                 r.removed.iter().map(short).collect::<Vec<_>>().join(", ")
             ));
         }
+        if parts.is_empty() {
+            parts.push("nothing put back".to_string());
+        }
         let mut text = format!("undid the last turn's file changes: {}", parts.join("; "));
+        if !r.changed.is_empty() {
+            text.push_str(&format!(
+                "; left alone because they changed since: {}",
+                r.changed.iter().map(short).collect::<Vec<_>>().join(", ")
+            ));
+        }
         if !r.failed.is_empty() {
             text.push_str(&format!("; could not undo: {}", r.failed.join("; ")));
         }
         text.push_str(" (changes made by shell commands are not undone; /undo again goes one turn further back)");
-        self.shell_context.push(format!(
-            "<undo>I undid the file changes of an earlier turn: {}. Those edits are gone from the files now.</undo>",
-            parts.join("; ")
-        ));
         self.notice(text);
     }
 
@@ -891,10 +899,24 @@ impl ChatState {
             Event::StatusUpdate { message }
                 if message.starts_with(pipishrimp_core::NOT_INJECTED_PREFIX) =>
             {
-                // The turn ended before it read the message: back to the input to send again.
+                // The turn ended before it read the message: take it out of the transcript and
+                // back to the input to send again.
+                for t in std::mem::take(&mut self.steered_shown) {
+                    if let Some(i) = self
+                        .blocks
+                        .iter()
+                        .rposition(|b| matches!(b, Block::User(u) if *u == t))
+                    {
+                        self.blocks.remove(i);
+                    }
+                }
                 let text = message[pipishrimp_core::NOT_INJECTED_PREFIX.len()..].to_string();
                 self.queued.insert(0, text);
                 self.restore_queued("the turn ended before your message reached it");
+            }
+            Event::StatusUpdate { message } if message == pipishrimp_core::INJECTED_STATUS => {
+                self.steered_shown.clear();
+                self.status = Some(message);
             }
             Event::StatusUpdate { message } => self.status = Some(message),
             Event::Compaction { before_tokens, after_tokens, summarized_messages } => self.notice(format!(
@@ -1750,7 +1772,12 @@ mod tests {
             message: format!("{}use tabs", pipishrimp_core::NOT_INJECTED_PREFIX),
         }));
         assert_eq!(s.input.text(), "use tabs");
-        assert!(s.input_title().contains("sends it to the agent now") || !s.busy);
+        assert!(
+            !s.blocks
+                .iter()
+                .any(|b| matches!(b, Block::User(u) if u == "use tabs")),
+            "an undelivered message leaves the transcript"
+        );
     }
 
     #[test]

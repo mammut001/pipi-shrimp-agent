@@ -20,6 +20,15 @@ pub const SUMMARY_HEADER: &str =
 /// Replacement for a dropped tool-result body.
 pub const TOOL_PLACEHOLDER: &str = "[tool output omitted to save context]";
 
+/// Starts a message the user sent while a tool round ran (`turn.inject`), appended to the
+/// round's last result. It is the user's, not tool output: masking and summaries keep it.
+pub const INJECTED_MARKER: &str = "\n\n[pipishrimp: the user wrote while you were working:]\n";
+
+/// A tool result's injected user message (with its marker), or "".
+fn injected_part(content: &str) -> &str {
+    content.find(INJECTED_MARKER).map_or("", |i| &content[i..])
+}
+
 /// What replaces an old tool output in the request: which call it was, so the model can run it
 /// again when it still needs the result.
 pub fn masked_placeholder(tool: &str, arguments: &str) -> String {
@@ -277,10 +286,11 @@ impl SessionContext {
                 && (m.content.len() > TOOL_PLACEHOLDER.len() || !m.images.is_empty())
             {
                 let mut t = m.clone();
-                t.content = match m.tool_call_id.as_deref().and_then(|id| calls.get(id)) {
+                let placeholder = match m.tool_call_id.as_deref().and_then(|id| calls.get(id)) {
                     Some(c) => masked_placeholder(&c.name, &c.arguments),
                     None => TOOL_PLACEHOLDER.into(),
                 };
+                t.content = format!("{placeholder}{}", injected_part(&m.content));
                 t.images.clear();
                 out.push(t);
             } else if images_kept[i] < m.images.len() {
@@ -368,11 +378,22 @@ pub fn render_transcript(msgs: &[ChatMessage], per_msg_cap: usize) -> String {
                 }
                 out.push('\n');
             }
-            Role::Tool => out.push_str(&format!(
-                "[tool_result{}]\n{}\n\n",
-                if m.is_error { " (error)" } else { "" },
-                truncate_chars(&m.content, per_msg_cap.min(1500))
-            )),
+            Role::Tool => {
+                let injected = injected_part(&m.content);
+                let output = &m.content[..m.content.len() - injected.len()];
+                out.push_str(&format!(
+                    "[tool_result{}]\n{}\n\n",
+                    if m.is_error { " (error)" } else { "" },
+                    truncate_chars(output, per_msg_cap.min(1500))
+                ));
+                if !injected.is_empty() {
+                    // The user's words, whole.
+                    out.push_str(&format!(
+                        "[user, while the tools ran]\n{}\n\n",
+                        injected[INJECTED_MARKER.len()..].trim()
+                    ));
+                }
+            }
         }
     }
     out
@@ -598,6 +619,30 @@ mod tests {
         }
         // Budget fitting only the tail results lands on the assistant call.
         assert_eq!(choose_cut(&msgs, 210), Some(1));
+    }
+
+    #[test]
+    fn masking_and_summaries_keep_a_message_the_user_injected() {
+        let ctx = SessionContext {
+            raw: vec![
+                ChatMessage::user("q"),
+                ChatMessage::assistant("", vec![tc("1")]),
+                ChatMessage::tool_result(
+                    "1",
+                    format!("{}{INJECTED_MARKER}use tabs", "y".repeat(5000)),
+                    false,
+                ),
+            ],
+            marker: None,
+        };
+        let masked = &ctx.view(3)[2].content;
+        assert!(masked.starts_with("[output of t omitted"), "{masked}");
+        assert!(
+            masked.ends_with(&format!("{INJECTED_MARKER}use tabs")),
+            "{masked}"
+        );
+        let t = render_transcript(&ctx.raw, 300);
+        assert!(t.contains("[user, while the tools ran]\nuse tabs"), "{t}");
     }
 
     #[test]

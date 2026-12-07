@@ -213,6 +213,11 @@ impl Orchestrator {
         self.state.lock().unwrap().by_session.get(sid).cloned()
     }
 
+    /// The orchestrator session a worker session belongs to.
+    pub(crate) fn parent_of(&self, sid: &str) -> Option<String> {
+        self.worker_for_session(sid).map(|w| w.parent.clone())
+    }
+
     pub(crate) fn locks_for(&self, parent: &str) -> Option<Arc<LockRegistry>> {
         self.state
             .lock()

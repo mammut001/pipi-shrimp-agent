@@ -1,10 +1,11 @@
 //! File checkpoints for `/undo`: before a turn's first write to a file (write_file, edit_file),
-//! its content (or that it did not exist) is saved; undoing a turn puts every file it touched
-//! back. Changes made by shell commands are not tracked.
+//! its content (or that it did not exist) is saved, and after the write how the turn left it.
+//! Undoing a turn puts every file it touched back, except files changed again since (those are
+//! left alone and reported). Changes made by shell commands are not tracked.
 //!
 //! Layout: `<root>/<session>/<millis>-<turn>/manifest.json` plus one blob per file. Turns are
-//! ordered by the time of their first checkpoint. Checkpoints older than [`KEEP_DAYS`] are
-//! removed when the store is opened.
+//! ordered by the time of their first checkpoint; at most [`KEEP_TURNS`] per session, and turns
+//! older than [`KEEP_DAYS`] are removed when the store is opened.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -12,14 +13,21 @@ use std::path::{Path, PathBuf};
 /// Files larger than this are not saved (their undo is reported as impossible).
 pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 pub const KEEP_DAYS: u64 = 14;
+/// Most turns kept per session (the oldest go first).
+pub const KEEP_TURNS: usize = 30;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct Entry {
     path: PathBuf,
     /// The file existed before the turn changed it.
     existed: bool,
-    /// Blob file name in the turn dir; `None` when the file was too large to save.
+    /// Blob file name in the turn dir; `None` when the file could not be saved (too large, not
+    /// a regular file).
     blob: Option<String>,
+    /// The file as the turn left it (`None`: not known, e.g. the write never finished). Undo only
+    /// touches a file that still looks like this, so later edits are never overwritten.
+    #[serde(default)]
+    after: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -38,6 +46,8 @@ pub struct Undone {
     pub removed: Vec<PathBuf>,
     /// Files that could not be put back, with why.
     pub failed: Vec<(PathBuf, String)>,
+    /// Files changed again after that turn (by you, a command or a later turn): left alone.
+    pub changed_since: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +66,23 @@ fn safe(id: &str) -> String {
         })
         .take(80)
         .collect()
+}
+
+/// Length plus an FNV-1a hash of the content; `None` for a missing or unreadable file.
+fn fingerprint(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in &bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    Some(format!("{}:{h:016x}", bytes.len()))
+}
+
+fn now_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
 }
 
 impl Checkpoints {
@@ -83,19 +110,28 @@ impl Checkpoints {
         dirs
     }
 
-    fn turn_dir(&self, session: &str, turn: &str) -> PathBuf {
+    /// The turn's dir if it has one.
+    fn existing_turn_dir(&self, session: &str, turn: &str) -> Option<PathBuf> {
         let suffix = format!("-{}", safe(turn));
-        if let Some(d) = self.turn_dirs(session).into_iter().find(|d| {
+        self.turn_dirs(session).into_iter().find(|d| {
             d.file_name()
                 .is_some_and(|n| n.to_string_lossy().ends_with(&suffix))
-        }) {
+        })
+    }
+
+    /// The turn's dir, named for a new turn when it has none (making room under the cap).
+    fn turn_dir(&self, session: &str, turn: &str) -> PathBuf {
+        if let Some(d) = self.existing_turn_dir(session, turn) {
             return d;
         }
-        let millis = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis());
+        let dirs = self.turn_dirs(session);
+        if dirs.len() >= KEEP_TURNS {
+            for d in &dirs[..dirs.len() + 1 - KEEP_TURNS] {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
         self.session_dir(session)
-            .join(format!("{millis:015}{suffix}"))
+            .join(format!("{:015}-{}", now_millis(), safe(turn)))
     }
 
     fn read_manifest(dir: &Path) -> Manifest {
@@ -103,6 +139,10 @@ impl Checkpoints {
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default()
+    }
+
+    fn write_manifest(dir: &Path, m: &Manifest) -> std::io::Result<()> {
+        std::fs::write(dir.join("manifest.json"), serde_json::to_string(m)?)
     }
 
     /// Save `file` as it is now, unless this turn already saved it. Call before the write.
@@ -114,34 +154,49 @@ impl Checkpoints {
         }
         std::fs::create_dir_all(&dir)?;
         m.turn_id = turn.to_string();
-        let entry = match std::fs::symlink_metadata(file) {
+        let entry = |existed: bool, blob: Option<String>| Entry {
+            path: file.to_path_buf(),
+            existed,
+            blob,
+            after: None,
+        };
+        // Through symlinks: the content is what matters (a copy writes through a link too).
+        let e = match std::fs::metadata(file) {
             Ok(meta) if meta.is_file() && meta.len() <= MAX_FILE_BYTES => {
                 let blob = format!("{}.bin", m.entries.len());
                 std::fs::copy(file, dir.join(&blob))?;
-                Entry {
-                    path: file.to_path_buf(),
-                    existed: true,
-                    blob: Some(blob),
-                }
+                entry(true, Some(blob))
             }
-            Ok(_) => Entry {
-                path: file.to_path_buf(),
-                existed: true,
-                blob: None,
-            },
-            Err(_) => Entry {
-                path: file.to_path_buf(),
-                existed: false,
-                blob: None,
-            },
+            Ok(_) => entry(true, None),
+            Err(_) => entry(false, None),
         };
-        m.entries.push(entry);
-        std::fs::write(dir.join("manifest.json"), serde_json::to_string(&m)?)?;
-        Ok(())
+        m.entries.push(e);
+        Self::write_manifest(&dir, &m)
+    }
+
+    /// After the write: note how the file looks now (what undo will expect to find). An entry
+    /// for a file the write did not create after all is dropped.
+    pub fn written(&self, session: &str, turn: &str, file: &Path) {
+        let Some(dir) = self.existing_turn_dir(session, turn) else {
+            return;
+        };
+        let mut m = Self::read_manifest(&dir);
+        let now = fingerprint(file);
+        m.entries
+            .retain(|e| e.path != file || e.existed || now.is_some());
+        for e in m.entries.iter_mut().filter(|e| e.path == file) {
+            e.after = now.clone();
+        }
+        if m.entries.is_empty() {
+            let _ = std::fs::remove_dir_all(&dir);
+        } else {
+            let _ = Self::write_manifest(&dir, &m);
+        }
     }
 
     /// Undo the most recent turn that changed files: restore, delete what it created, and forget
-    /// the checkpoint. `None` when there is nothing to undo.
+    /// the checkpoint (except entries that failed, kept for another try). A file changed again
+    /// since is left alone. `None` when there is nothing to undo.
     pub fn undo_last(&self, session: &str) -> Option<Undone> {
         let dir = self.turn_dirs(session).pop()?;
         let m = Self::read_manifest(&dir);
@@ -149,18 +204,28 @@ impl Checkpoints {
             turn_id: m.turn_id.clone(),
             ..Default::default()
         };
+        let mut retry: Vec<Entry> = Vec::new();
         for e in m.entries.iter().rev() {
+            if e.after.is_none() || fingerprint(&e.path) != e.after {
+                out.changed_since.push(e.path.clone());
+                continue;
+            }
             if !e.existed {
                 match std::fs::remove_file(&e.path) {
                     Ok(()) => out.removed.push(e.path.clone()),
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) => out.failed.push((e.path.clone(), err.to_string())),
+                    Err(err) => {
+                        out.failed.push((e.path.clone(), err.to_string()));
+                        retry.push(e.clone());
+                    }
                 }
                 continue;
             }
             let Some(blob) = &e.blob else {
-                out.failed
-                    .push((e.path.clone(), "too large to have been saved".into()));
+                out.failed.push((
+                    e.path.clone(),
+                    "it could not be saved (too large or not a regular file)".into(),
+                ));
                 continue;
             };
             let res = e
@@ -170,10 +235,24 @@ impl Checkpoints {
                 .and_then(|_| std::fs::copy(dir.join(blob), &e.path).map(|_| ()));
             match res {
                 Ok(()) => out.restored.push(e.path.clone()),
-                Err(err) => out.failed.push((e.path.clone(), err.to_string())),
+                Err(err) => {
+                    out.failed.push((e.path.clone(), err.to_string()));
+                    retry.push(e.clone());
+                }
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        if retry.is_empty() {
+            let _ = std::fs::remove_dir_all(&dir);
+        } else {
+            // Keep what could not be put back (and its saved copy) for another /undo.
+            let _ = Self::write_manifest(
+                &dir,
+                &Manifest {
+                    turn_id: m.turn_id.clone(),
+                    entries: retry,
+                },
+            );
+        }
         Some(out)
     }
 
@@ -182,25 +261,34 @@ impl Checkpoints {
         let _ = std::fs::remove_dir_all(self.session_dir(session));
     }
 
+    /// Remove turns older than `older_than` (by the time in their name), and empty sessions.
     fn prune(&self, older_than: std::time::Duration) {
         let Ok(rd) = std::fs::read_dir(&self.root) else {
             return;
         };
-        for s in rd.flatten() {
-            let old = s
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age > older_than);
-            if old {
+        let now = now_millis();
+        for s in rd.flatten().filter(|s| s.path().is_dir()) {
+            let Ok(turns) = std::fs::read_dir(s.path()) else {
+                continue;
+            };
+            let mut left = 0;
+            for t in turns.flatten() {
+                let name = t.file_name().to_string_lossy().into_owned();
+                let born: Option<u128> = name.split('-').next().and_then(|n| n.parse().ok());
+                if born.is_some_and(|b| now.saturating_sub(b) > older_than.as_millis()) {
+                    let _ = std::fs::remove_dir_all(t.path());
+                } else {
+                    left += 1;
+                }
+            }
+            if left == 0 {
                 let _ = std::fs::remove_dir_all(s.path());
             }
         }
     }
 }
 
-/// The file a write tool call will change, resolved against the work dir.
+/// The file a write tool call will change, resolved against the work dir (never relative).
 pub fn written_file(tool: &str, arguments: &str, work_dir: Option<&str>) -> Option<PathBuf> {
     if !matches!(tool, "write_file" | "edit_file") {
         return None;
@@ -209,16 +297,36 @@ pub fn written_file(tool: &str, arguments: &str, work_dir: Option<&str>) -> Opti
     let raw = ["path", "file_path", "filePath"]
         .iter()
         .find_map(|k| v.get(*k)?.as_str())?;
-    let p = Path::new(raw);
-    Some(match (p.is_absolute(), work_dir) {
-        (true, _) | (false, None) => p.to_path_buf(),
-        (false, Some(w)) => Path::new(w).join(p),
+    // `~/x` the way the file tools expand it.
+    let expanded = match raw.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            match std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+                Some(home) => PathBuf::from(format!("{}{rest}", home.to_string_lossy())),
+                None => PathBuf::from(raw),
+            }
+        }
+        _ => PathBuf::from(raw),
+    };
+    // Never a relative path: undo may run with another current folder.
+    Some(match (expanded.is_absolute(), work_dir) {
+        (true, _) => expanded,
+        (false, Some(w)) => Path::new(w).join(expanded),
+        (false, None) => std::env::current_dir().ok()?.join(expanded),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write(cp: &Checkpoints, s: &str, t: &str, f: &Path, text: &str) {
+        cp.record(s, t, f).unwrap();
+        if let Some(p) = f.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(f, text).unwrap();
+        cp.written(s, t, f);
+    }
 
     #[test]
     fn undo_restores_changed_files_and_removes_created_ones() {
@@ -228,14 +336,10 @@ mod tests {
         let b = work.path().join("new/b.txt");
         std::fs::write(&a, "before").unwrap();
         let cp = Checkpoints::open(root.path().to_path_buf());
-        cp.record("s1", "t1", &a).unwrap();
-        cp.record("s1", "t1", &b).unwrap();
-        std::fs::write(&a, "after").unwrap();
+        write(&cp, "s1", "t1", &a, "after");
+        write(&cp, "s1", "t1", &b, "created");
         // a second write in the same turn keeps the first snapshot
-        cp.record("s1", "t1", &a).unwrap();
-        std::fs::write(&a, "after again").unwrap();
-        std::fs::create_dir_all(b.parent().unwrap()).unwrap();
-        std::fs::write(&b, "created").unwrap();
+        write(&cp, "s1", "t1", &a, "after again");
 
         let u = cp.undo_last("s1").unwrap();
         assert_eq!(u.turn_id, "t1");
@@ -255,17 +359,70 @@ mod tests {
         let f = work.path().join("f.txt");
         std::fs::write(&f, "v1").unwrap();
         let cp = Checkpoints::open(root.path().to_path_buf());
-        cp.record("s", "t1", &f).unwrap();
-        std::fs::write(&f, "v2").unwrap();
+        write(&cp, "s", "t1", &f, "v2");
         std::thread::sleep(std::time::Duration::from_millis(5));
-        cp.record("s", "t2", &f).unwrap();
-        std::fs::write(&f, "v3").unwrap();
-        cp.record("other", "x", &f).unwrap();
+        write(&cp, "s", "t2", &f, "v3");
+        let g = work.path().join("g.txt");
+        write(&cp, "other", "x", &g, "g");
         assert_eq!(cp.undo_last("s").unwrap().turn_id, "t2");
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "v2");
         assert_eq!(cp.undo_last("s").unwrap().turn_id, "t1");
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "v1");
         assert!(cp.undo_last("other").is_some());
+    }
+
+    #[test]
+    fn a_file_changed_since_is_left_alone_and_a_failed_write_is_forgotten() {
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let f = work.path().join("f.txt");
+        std::fs::write(&f, "v1").unwrap();
+        let cp = Checkpoints::open(root.path().to_path_buf());
+        write(&cp, "s", "t", &f, "agent");
+        // a write that failed: the file it would have created does not exist
+        let ghost = work.path().join("ghost.txt");
+        cp.record("s", "t", &ghost).unwrap();
+        cp.written("s", "t", &ghost);
+        // the user edits the file afterwards
+        std::fs::write(&f, "user work").unwrap();
+        let u = cp.undo_last("s").unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "user work");
+        assert_eq!(u.changed_since, std::slice::from_ref(&f));
+        assert!(u.removed.is_empty() && u.restored.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_behind_a_symlink_is_saved_and_restored() {
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let real = work.path().join("real.txt");
+        let link = work.path().join("link.txt");
+        std::fs::write(&real, "before").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let cp = Checkpoints::open(root.path().to_path_buf());
+        write(&cp, "s", "t", &link, "after");
+        let u = cp.undo_last("s").unwrap();
+        assert_eq!(u.restored, std::slice::from_ref(&link));
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "before");
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[test]
+    fn old_turns_beyond_the_cap_are_dropped() {
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let f = work.path().join("f.txt");
+        std::fs::write(&f, "x").unwrap();
+        let cp = Checkpoints::open(root.path().to_path_buf());
+        for i in 0..KEEP_TURNS + 5 {
+            cp.record("s", &format!("t{i}"), &f).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(cp.turn_dirs("s").len(), KEEP_TURNS);
     }
 
     #[test]
@@ -286,5 +443,13 @@ mod tests {
             written_file("read_file", r#"{"path":"a"}"#, Some("/w")),
             None
         );
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(
+            written_file("write_file", r#"{"path":"~/n.txt"}"#, Some("/w")),
+            Some(PathBuf::from(format!("{home}/n.txt")))
+        );
+        assert!(written_file("write_file", r#"{"path":"rel.txt"}"#, None)
+            .unwrap()
+            .is_absolute());
     }
 }

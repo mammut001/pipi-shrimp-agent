@@ -819,6 +819,7 @@ async fn dispatch(
                         .iter()
                         .map(|(p, why)| format!("{}: {why}", p.display()))
                         .collect(),
+                    changed: u.changed_since.iter().map(s).collect(),
                 },
             })
         }

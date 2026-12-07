@@ -39,6 +39,18 @@ pub fn write_package(a: &McpAdd, dir: &Path) -> Result<(), String> {
     let Some((cmd, args)) = a.command.split_first() else {
         return Err("give the server's command after --, e.g. `pipishrimp mcp add github -- npx -y @modelcontextprotocol/server-github`".into());
     };
+    for k in &a.pass_env {
+        let b = k.as_bytes();
+        let ok = !b.is_empty()
+            && b.len() <= 64
+            && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+            && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_');
+        if !ok {
+            return Err(format!(
+                "--pass-env {k}: not a variable name (letters, digits and _, not starting with a digit)"
+            ));
+        }
+    }
     let mut env_lines = Vec::new();
     for kv in &a.env {
         let Some((k, v)) = kv.split_once('=') else {
@@ -50,19 +62,26 @@ pub fn write_package(a: &McpAdd, dir: &Path) -> Result<(), String> {
     let command = if cmd.contains('/') || cmd.contains('\\') {
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
-        let run = bin.join("run");
-        std::fs::write(
-            &run,
-            format!("#!/bin/sh\nexec {} \"$@\"\n", shell_quote(cmd)),
-        )
-        .map_err(|e| e.to_string())?;
+        let (file, body) = if cfg!(windows) {
+            (
+                "run.cmd",
+                format!("@echo off\r\n\"{}\" %*\r\n", cmd.replace('"', "")),
+            )
+        } else {
+            (
+                "run",
+                format!("#!/bin/sh\nexec {} \"$@\"\n", shell_quote(cmd)),
+            )
+        };
+        let run = bin.join(file);
+        std::fs::write(&run, body).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755))
                 .map_err(|e| e.to_string())?;
         }
-        "./bin/run".to_string()
+        format!("./bin/{file}")
     } else {
         cmd.clone()
     };
@@ -71,7 +90,7 @@ pub fn write_package(a: &McpAdd, dir: &Path) -> Result<(), String> {
     t.push_str(&format!(
         "[plugin]\nname = {}\nversion = \"1.0.0\"\ndescription = {}\n\n[compat]\npipishrimp = \">=0.1.0\"\nprotocol = 1\n\n",
         toml_str(&a.name),
-        toml_str(&format!("MCP server added with `pipishrimp mcp add`: {line}"))
+        toml_str(&format!("{MADE_BY}: {line}"))
     ));
     t.push_str(&format!(
         "[[mcp_servers]]\nname = \"mcp\"\ncommand = {}\nargs = [{}]\ntimeout_secs = {}\n",
@@ -100,16 +119,76 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// The marker in the description of a plugin made by `mcp add` (only those are replaced).
+const MADE_BY: &str = "MCP server added with `pipishrimp mcp add`";
+
+/// A path given to `mcp add` relative to where it ran, made absolute: the server later starts
+/// in each session's folder, where a relative path would point somewhere else.
+fn absolute(cmd: &str) -> Result<String, String> {
+    let p = Path::new(cmd);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(|e| e.to_string())?.join(p)
+    };
+    std::fs::canonicalize(&abs)
+        .map(|p| p.to_string_lossy().into_owned())
+        .map_err(|e| format!("{cmd}: {e}"))
+}
+
 /// Generate the package and install it (replacing an earlier `mcp add` of the same name).
 pub fn add(a: &McpAdd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let paths = match crate::plugin_cmds::paths_or_err(err) {
         Ok(p) => p,
         Err(code) => return code,
     };
-    let tmp =
-        std::env::temp_dir().join(format!("pipishrimp-mcp-{}-{}", a.name, std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    let dir = tmp.join(&a.name);
+    // Never replace a plugin that `mcp add` did not make.
+    if let Some(existing) = pipishrimp_plugins::inspect_all(&paths, crate::plugin_cmds::CLI_VERSION)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|s| s.name == a.name)
+    {
+        let ours = existing
+            .manifest
+            .as_ref()
+            .is_some_and(|m| m.plugin.description.starts_with(MADE_BY));
+        if !ours {
+            let _ = writeln!(
+                err,
+                "error: a plugin named '{}' is already installed (from {}); pick another name, or `pipishrimp plugin remove {}` first",
+                a.name, existing.source, a.name
+            );
+            return 1;
+        }
+    }
+    let mut command = a.command.clone();
+    if let Some(cmd) = command.first_mut() {
+        if cmd.contains('/') || cmd.contains('\\') {
+            match absolute(cmd) {
+                Ok(abs) => *cmd = abs,
+                Err(e) => {
+                    let _ = writeln!(err, "error: {e}");
+                    return 2;
+                }
+            }
+        }
+    }
+    let a = &McpAdd {
+        name: a.name.clone(),
+        command,
+        env: a.env.clone(),
+        pass_env: a.pass_env.clone(),
+        timeout_secs: a.timeout_secs,
+    };
+    // A private folder of its own (not a predictable name in the shared temp dir).
+    let tmp = match tempfile::Builder::new().prefix("pipishrimp-mcp-").tempdir() {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = writeln!(err, "error: {e}");
+            return 1;
+        }
+    };
+    let dir = tmp.path().join(&a.name);
     if let Err(e) = write_package(a, &dir) {
         let _ = writeln!(err, "error: {e}");
         return 2;
@@ -123,7 +202,7 @@ pub fn add(a: &McpAdd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         out,
         err,
     );
-    let _ = std::fs::remove_dir_all(&tmp);
+    drop(tmp);
     if code == 0 {
         let _ = writeln!(
             out,
@@ -201,5 +280,10 @@ mod tests {
         let mut a = add_of(&["npx"]);
         a.env = vec!["NOEQUALS".into()];
         assert!(write_package(&a, &d.path().join("z")).is_err());
+        let mut a = add_of(&["npx"]);
+        a.pass_env = vec!["1BAD".into()];
+        assert!(write_package(&a, &d.path().join("w"))
+            .unwrap_err()
+            .contains("--pass-env"));
     }
 }

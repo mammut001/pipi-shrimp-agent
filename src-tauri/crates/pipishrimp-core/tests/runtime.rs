@@ -1602,6 +1602,14 @@ async fn undo_puts_back_what_the_last_turn_wrote() {
     );
     assert!(!work.path().join("b.txt").exists());
     assert_eq!((u.restored.len(), u.removed.len()), (1, 1));
+    // The model learns about it from the session itself (kept across restarts).
+    let stored = r.store.load_messages(&r.session).await.unwrap();
+    let note = &stored.last().unwrap().content;
+    assert!(
+        note.starts_with("[pipishrimp note] The user undid"),
+        "{note}"
+    );
+    assert!(note.contains("a.txt") && note.contains("b.txt"), "{note}");
     assert!(r.rt.undo_last_turn(&r.session).await.unwrap().is_none());
 }
 

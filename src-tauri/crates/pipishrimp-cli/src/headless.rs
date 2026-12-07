@@ -339,6 +339,8 @@ pub async fn run_headless<O: Write, E: Write>(
     let orch = opts.orchestrator.as_ref().is_some_and(|c| c.enabled);
     let build_params = |text: &str| {
         let mut params = turn_params(&sid, text, Some(opts.permission_mode), opts.accept.clone());
+        // A continued session runs on the model chosen now, not the one stored with it.
+        params.model = opts.resolved.as_ref().map(|r| r.model.clone());
         params.overrides.system_prompt = opts.context.system_prompt();
         params.overrides.max_tool_rounds = opts.max_tool_rounds;
         crate::client::with_orchestrator(params, opts.orchestrator.clone())

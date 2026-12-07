@@ -1098,7 +1098,10 @@ async fn handle_action(
         Action::OrchSync(s) => sync_orchestrator(chat, client.as_ref(), &s).await,
         Action::Submit(text) => send_user_turn(chat, client, &text, &text).await,
         Action::Steer(text) => {
-            let accepted = match (client.as_ref(), chat.session_id.clone()) {
+            // A goal turn's answer is checked for "GOAL MET": a follow-up in the same turn would
+            // hide it, so during a goal messages wait in the queue.
+            let accepted = chat.goal.is_none()
+                && match (client.as_ref(), chat.session_id.clone()) {
                 (Some(c), Some(sid)) => c.turn_inject(&sid, &text).await.unwrap_or(false),
                 _ => false,
             };

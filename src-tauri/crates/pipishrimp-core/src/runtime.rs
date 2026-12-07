@@ -162,6 +162,8 @@ struct EventLog {
 struct ActiveTurn {
     turn_id: String,
     cancel: CancellationToken,
+    /// The turn is ending: `turn.inject` no longer accepts messages for it.
+    closed: bool,
 }
 
 struct SessionState {
@@ -171,6 +173,9 @@ struct SessionState {
     active: Mutex<Option<ActiveTurn>>,
     /// Messages for the running turn (`turn.inject`), taken at its next step.
     inbox: Mutex<Vec<String>>,
+    /// Tool results below this raw index are masked in requests; kept across turns so the
+    /// masked prefix (and the prompt cache) stays the same from one turn to the next.
+    mask_upto: Mutex<usize>,
     /// Tool names and grant groups granted with `allow_session`.
     grants: Mutex<HashSet<String>>,
     /// `ToolSpec::deferred` keys that are on: those tools are offered from now on.
@@ -399,6 +404,7 @@ impl SessionRuntime {
             }),
             active: Mutex::new(None),
             inbox: Mutex::new(Vec::new()),
+            mask_upto: Mutex::new(0),
             grants: Mutex::new(HashSet::new()),
             tools_on: Mutex::new(HashSet::new()),
             env_block: Mutex::new(None),
@@ -663,11 +669,44 @@ impl SessionRuntime {
         if state.active.lock().unwrap().is_some() {
             return Err(RuntimeError::SessionBusy(session_id.to_string()));
         }
-        Ok(self
+        let Some(u) = self
             .inner
             .checkpoints
             .as_ref()
-            .and_then(|cp| cp.undo_last(session_id)))
+            .and_then(|cp| cp.undo_last(session_id))
+        else {
+            return Ok(None);
+        };
+        // The conversation still shows the undone edits: tell the model in the session itself
+        // (kept across restarts), as a note before the user's next message.
+        if !u.restored.is_empty() || !u.removed.is_empty() {
+            let names = |v: &[std::path::PathBuf]| {
+                v.iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let mut parts = Vec::new();
+            if !u.restored.is_empty() {
+                parts.push(format!("restored {}", names(&u.restored)));
+            }
+            if !u.removed.is_empty() {
+                parts.push(format!(
+                    "deleted {} (created by that turn)",
+                    names(&u.removed)
+                ));
+            }
+            let note = format!(
+                "[pipishrimp note] The user undid the file changes of an earlier turn: {}. Those edits no longer exist in the files.",
+                parts.join("; ")
+            );
+            self.inner
+                .deps
+                .store
+                .append_messages(session_id, &[ChatMessage::user(note)])
+                .await?;
+        }
+        Ok(Some(u))
     }
 
     pub async fn list_sessions(&self) -> Result<Vec<SessionMeta>, RuntimeError> {
@@ -759,6 +798,7 @@ impl SessionRuntime {
             *active = Some(ActiveTurn {
                 turn_id: turn_id.clone(),
                 cancel: cancel.clone(),
+                closed: false,
             });
         }
         let guard = ActiveGuard(state.clone());
@@ -793,6 +833,8 @@ impl SessionRuntime {
             *active = Some(ActiveTurn {
                 turn_id: String::new(),
                 cancel: cancel.clone(),
+                // A compaction is not a turn: nothing to inject into.
+                closed: true,
             });
         }
         let _guard = ActiveGuard(state.clone());
@@ -874,11 +916,18 @@ impl SessionRuntime {
         let Some(state) = self.inner.sessions.lock().unwrap().get(session_id).cloned() else {
             return false;
         };
-        let running = state.active.lock().unwrap().is_some();
-        if running && !text.trim().is_empty() {
-            state.inbox.lock().unwrap().push(text.to_string());
+        // Checked and queued under the turn-slot lock: a turn that is closing (see the end of
+        // run_turn) takes the inbox after setting `closed`, so nothing slips in between.
+        let active = state.active.lock().unwrap();
+        match active.as_ref() {
+            Some(t) if !t.closed => {
+                if !text.trim().is_empty() {
+                    state.inbox.lock().unwrap().push(text.to_string());
+                }
+                true
+            }
+            _ => false,
         }
-        running
     }
 
     pub fn cancel_turn(&self, session_id: &str, turn_id: Option<&str>) -> bool {
@@ -995,6 +1044,7 @@ impl SessionRuntime {
             }
         }
         let specs = filter_specs(listed, options.allowed_tools.as_deref());
+        let mask_upto = *state.mask_upto.lock().unwrap();
         let mut ctx = TurnCtx {
             orch,
             orch_profiles: orch_cfg
@@ -1005,12 +1055,12 @@ impl SessionRuntime {
             orch_model: orch_cfg.and_then(|c| c.orchestrator_model).filter(|_| orch),
             continuation: options.continuation,
             rt: self.clone(),
+            trunc_upto: mask_upto,
             state,
             emitter: emitter.clone(),
             cancel,
             options,
             ctx: SessionContext::default(),
-            trunc_upto: 0,
             last_prompt: None,
             summary_failed: false,
             specs,
@@ -1035,7 +1085,13 @@ impl SessionRuntime {
         }
         // Messages sent to the turn that it never got to (it failed, was cancelled, or ended
         // right after they came in): say so, so the client can offer them again.
-        let left = std::mem::take(&mut *ctx.state.inbox.lock().unwrap());
+        let left = {
+            let mut active = ctx.state.active.lock().unwrap();
+            if let Some(t) = active.as_mut() {
+                t.closed = true;
+            }
+            std::mem::take(&mut *ctx.state.inbox.lock().unwrap())
+        };
         if !left.is_empty() {
             emitter.emit(Event::StatusUpdate {
                 message: format!("{NOT_INJECTED_PREFIX}{}", left.join("\n\n")),
@@ -1342,6 +1398,7 @@ impl TurnCtx {
         if changed {
             // The provider-reported size no longer describes this request.
             self.last_prompt = None;
+            *self.state.mask_upto.lock().unwrap() = self.trunc_upto;
         }
         est
     }
@@ -1774,22 +1831,33 @@ impl TurnCtx {
                             cancel: self.cancel.clone(),
                         };
                         self.turn_on(self.deferred_key(&exec_call.name));
-                        if let Some(cp) = &self.rt.inner.checkpoints {
-                            if let Some(f) = crate::checkpoint::written_file(
+                        // Checkpoint for /undo. A worker's edits belong to its orchestrator's
+                        // session, the one the user undoes in.
+                        let checkpoint = self.rt.inner.checkpoints.as_ref().and_then(|cp| {
+                            let f = crate::checkpoint::written_file(
                                 &exec_call.name,
                                 &exec_call.arguments,
                                 tctx.work_dir.as_deref(),
-                            ) {
-                                // Best effort: a failed snapshot never blocks the write.
-                                let _ = cp.record(&tctx.session_id, &tctx.turn_id, &f);
-                            }
-                        }
+                            )?;
+                            let owner = self
+                                .rt
+                                .inner
+                                .hub
+                                .parent_of(&tctx.session_id)
+                                .unwrap_or_else(|| tctx.session_id.clone());
+                            // Best effort: a failed snapshot never blocks the write.
+                            let _ = cp.record(&owner, &tctx.turn_id, &f);
+                            Some((cp.clone(), owner, f))
+                        });
                         let tools = self.deps().tools.clone();
                         let out = tokio::select! {
                             biased;
                             _ = self.cancel.cancelled() => None,
                             r = tools.execute(&exec_call, &tctx) => Some(r),
                         };
+                        if let Some((cp, owner, f)) = &checkpoint {
+                            cp.written(owner, &tctx.turn_id, f);
+                        }
                         self.flush_notices();
                         match out {
                             None => return self.cancel_remaining(&calls[i..]).await,
@@ -1828,10 +1896,8 @@ impl TurnCtx {
                         self.emitter.emit(Event::StatusUpdate {
                             message: INJECTED_STATUS.into(),
                         });
-                        for_model.push_str(&format!(
-                            "{ROUND_NOTE_SEP}the user wrote while you were working:]\n{}",
-                            inbox.join("\n\n")
-                        ));
+                        for_model.push_str(compaction::INJECTED_MARKER);
+                        for_model.push_str(&inbox.join("\n\n"));
                     }
                 }
                 self.emitter.emit(Event::ToolResult {
