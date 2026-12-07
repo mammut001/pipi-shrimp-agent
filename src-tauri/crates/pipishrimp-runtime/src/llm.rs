@@ -582,7 +582,8 @@ mod tests {
             "anthropic",
             format!("{}/v1", server.uri()),
         );
-        let tools = pipishrimp_core::ToolExecutor::list_tools(&crate::tools::EngineToolExecutor::new());
+        let tools =
+            pipishrimp_core::ToolExecutor::list_tools(&crate::tools::EngineToolExecutor::new());
         let mut s = c
             .stream_chat(ChatRequest {
                 model: None,
