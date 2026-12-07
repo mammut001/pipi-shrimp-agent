@@ -1064,6 +1064,7 @@ impl SessionRuntime {
             options,
             ctx: SessionContext::default(),
             last_prompt: None,
+            window: 0,
             summary_failed: false,
             specs,
             usage: TokenUsage::default(),
@@ -1082,6 +1083,8 @@ impl SessionRuntime {
             cache_read_tokens: ctx.usage.cache_read_tokens,
             cache_write_tokens: ctx.usage.cache_write_tokens,
             cache_write_1h_tokens: ctx.usage.cache_write_1h_tokens,
+            context_tokens: ctx.last_prompt.map_or(0, |(n, _)| n),
+            context_window: ctx.window,
         };
         *ctx.state.last_usage.lock().unwrap() = usage.clone();
         if orch {
@@ -1209,6 +1212,8 @@ struct TurnCtx {
     trunc_upto: usize,
     /// Provider-reported prompt tokens of the last call and the raw length then.
     last_prompt: Option<(u64, usize)>,
+    /// The context window used by the latest request (for clients' "context full" display).
+    window: u64,
     /// A summary call failed this turn: do not retry it every round.
     summary_failed: bool,
     specs: Vec<ToolSpec>,
@@ -1293,6 +1298,7 @@ impl TurnCtx {
             provider_model.as_deref(),
             model.as_deref(),
         );
+        self.window = window;
         let threshold = cfg.threshold(window);
         let overhead = compaction::estimate_overhead_tokens(system, &self.offered_specs());
         let est_now = self.estimate_request(overhead);

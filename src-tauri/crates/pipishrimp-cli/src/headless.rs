@@ -1509,6 +1509,8 @@ more",
                 cache_write_tokens: 1_000,
                 model: model.map(Into::into),
                 cache_write_1h_tokens: 0,
+                context_tokens: 0,
+                context_window: 0,
             }),
         };
         let (code, _, err, _) = run(

@@ -604,6 +604,12 @@ pub struct TokenUsage {
     /// price instead of 1.25 times; omitted when 0).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_write_1h_tokens: u64,
+    /// How full the context is: the size of the turn's last request (all input, cached or not),
+    /// and the model's context window (both omitted when unknown).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub context_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub context_window: u64,
 }
 
 fn is_zero(n: &u64) -> bool {

@@ -340,6 +340,8 @@ impl LlmClient for EngineLlmClient {
                         } else {
                             resp.model
                         }),
+                        context_tokens: 0,
+                        context_window: 0,
                     })));
                 }
                 Err(e) => {

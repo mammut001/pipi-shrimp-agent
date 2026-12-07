@@ -160,6 +160,8 @@ mod tests {
             cache_read_tokens: 0,
             cache_write_tokens: w,
             cache_write_1h_tokens: w1h,
+            context_tokens: 0,
+            context_window: 0,
         };
         // all plain input
         assert!((p.usage_cost_usd(&u(0, 0)) - 2.0).abs() < 1e-9);

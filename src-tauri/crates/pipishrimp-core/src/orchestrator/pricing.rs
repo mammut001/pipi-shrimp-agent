@@ -104,6 +104,8 @@ mod usage_cost_tests {
             cache_write_tokens: write,
             model: None,
             cache_write_1h_tokens: 0,
+            context_tokens: 0,
+            context_window: 0,
         }
     }
 

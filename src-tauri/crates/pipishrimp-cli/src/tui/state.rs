@@ -492,6 +492,9 @@ impl ChatState {
             let read = u.cache_read_tokens.min(u.input_tokens);
             let write = u.cache_write_tokens.min(u.input_tokens - read);
             let plain = u.input_tokens - read - write;
+            // One-hour writes cost twice the input price; the rest is the five-minute price.
+            let write_1h = u.cache_write_1h_tokens.min(write);
+            let write = write - write_1h;
             let read_price = self.cache_price.0.unwrap_or(input * CACHE_READ_PRICE_RATIO);
             let write_price = self
                 .cache_price
@@ -500,6 +503,7 @@ impl ChatState {
             (plain as f64 * input
                 + read as f64 * read_price
                 + write as f64 * write_price
+                + write_1h as f64 * input * 2.0
                 + u.output_tokens as f64 * output)
                 / 1e6
         })
@@ -1001,6 +1005,13 @@ impl ChatState {
                     self.usage.input_tokens += u.input_tokens;
                     self.usage.output_tokens += u.output_tokens;
                     self.usage.cache_read_tokens += u.cache_read_tokens;
+                    self.usage.cache_write_tokens += u.cache_write_tokens;
+                    self.usage.cache_write_1h_tokens += u.cache_write_1h_tokens;
+                    // How full the context is now (not a sum).
+                    if u.context_window > 0 {
+                        self.usage.context_tokens = u.context_tokens;
+                        self.usage.context_window = u.context_window;
+                    }
                     if u.model.is_some() {
                         self.usage.model = u.model;
                     }

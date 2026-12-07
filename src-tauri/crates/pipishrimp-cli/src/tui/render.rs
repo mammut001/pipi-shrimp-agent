@@ -344,6 +344,18 @@ fn status_spans_in(
             fg(Color::Magenta),
         ));
     }
+    if s.usage.context_window > 0 {
+        let p = pct(s.usage.context_tokens, s.usage.context_window);
+        let c = if p >= 85 {
+            Color::Red
+        } else if p >= 60 {
+            Color::Yellow
+        } else {
+            Color::Green
+        };
+        out.push(sep());
+        out.push(Span::styled(format!("ctx {p}%"), fg(c)));
+    }
     out.push(sep());
     out.push(Span::raw(completion_label(s)));
     // Orchestrator mode reports its own (more detailed) cost below.
@@ -1159,6 +1171,16 @@ mod tests {
                 && out.contains("orch $0.42 · workers $0.06 · saved ≈ $0.31"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn status_line_shows_how_full_the_context_is() {
+        use crate::tui::state::ChatState;
+        let mut s = ChatState::default();
+        assert!(!status_line(&s).contains("ctx"));
+        s.usage.context_tokens = 90_000;
+        s.usage.context_window = 200_000;
+        assert!(status_line(&s).contains("ctx 45%"), "{}", status_line(&s));
     }
 
     #[test]

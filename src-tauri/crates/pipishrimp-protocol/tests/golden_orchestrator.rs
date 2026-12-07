@@ -56,6 +56,8 @@ fn usage(i: u64, o: u64, model: Option<&str>, cache: u64) -> TokenUsage {
         cache_read_tokens: cache,
         cache_write_tokens: 0,
         cache_write_1h_tokens: 0,
+        context_tokens: 0,
+        context_window: 0,
     }
 }
 
