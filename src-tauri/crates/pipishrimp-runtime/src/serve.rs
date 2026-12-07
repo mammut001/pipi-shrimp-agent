@@ -91,7 +91,11 @@ where
     let (proxy_end, core_end) = duplex(1 << 16);
     let (core_r, core_w) = tokio::io::split(core_end);
     // Orchestrator cost accounting prices tokens from the engine pricing table.
-    let runtime = SessionRuntime::new(deps, RuntimeConfig::default())
+    let config = RuntimeConfig {
+        environment_prompt: true,
+        ..RuntimeConfig::default()
+    };
+    let runtime = SessionRuntime::new(deps, config)
         .with_pricing(std::sync::Arc::new(crate::EnginePricing::load()));
     let options = ServeOptions::default()
         .with_models(Arc::new(crate::models::ProviderModelCatalog(

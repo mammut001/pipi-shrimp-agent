@@ -82,6 +82,10 @@ pub struct RuntimeConfig {
     pub orchestrator_max_auto_continuations: u32,
     /// Orchestrator: delay batching near-simultaneous worker finishes into one continuation.
     pub orchestrator_continue_debounce: Duration,
+    /// Append the environment block and working rules ([`crate::envinfo`]) to the system
+    /// prompt. Off by default (embedders and tests get exactly their own prompt); the CLI core
+    /// turns it on. `PIPISHRIMP_NO_ENV_PROMPT=1` turns it off again.
+    pub environment_prompt: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -99,6 +103,7 @@ impl Default for RuntimeConfig {
             compaction: CompactionConfig::default(),
             orchestrator_max_auto_continuations: orchestrator::DEFAULT_MAX_AUTO_CONTINUATIONS,
             orchestrator_continue_debounce: orchestrator::DEFAULT_CONTINUE_DEBOUNCE,
+            environment_prompt: false,
         }
     }
 }
@@ -1465,6 +1470,14 @@ impl TurnCtx {
                 system = Some(match system {
                     Some(s) => format!("{s}\n\n{guide}"),
                     None => guide,
+                });
+            }
+            if self.rt.inner.config.environment_prompt && !crate::envinfo::disabled() {
+                let folder = self.state.meta.lock().unwrap().project_folder.clone();
+                let block = crate::envinfo::system_block(folder.as_deref());
+                system = Some(match system {
+                    Some(s) => format!("{s}\n\n{block}"),
+                    None => block,
                 });
             }
             if let Some(sfx) = self

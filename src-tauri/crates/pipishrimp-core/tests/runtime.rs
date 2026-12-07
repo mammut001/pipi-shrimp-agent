@@ -1475,3 +1475,40 @@ async fn a_running_session_cannot_be_deleted() {
     wait_idle(&r.rt, &r.session).await;
     r.rt.delete_session(&r.session).await.unwrap();
 }
+
+#[tokio::test]
+async fn the_environment_block_is_added_when_the_host_turns_it_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().to_string_lossy().to_string();
+    for on in [false, true] {
+        let cfg = RuntimeConfig {
+            environment_prompt: on,
+            system_prompt: Some("base".into()),
+            ..Default::default()
+        };
+        let r = rig_with(
+            vec![MockStep::text("ok")],
+            echo_tools(),
+            Arc::new(PolicyGate),
+            cfg,
+            Some(folder.clone()),
+        )
+        .await;
+        let mut rx = r.rt.subscribe();
+        r.rt.send_turn(&r.session, "hi", TurnOptions::default())
+            .await
+            .unwrap();
+        collect_turn(&mut rx, &r.session).await;
+        let sys = r.llm.requests()[0].system.clone().unwrap();
+        if on {
+            assert!(sys.starts_with("base\n\n## Environment"), "{sys}");
+            assert!(
+                sys.contains(&format!("- Working folder: {folder}")),
+                "{sys}"
+            );
+            assert!(sys.contains("## Working on code"), "{sys}");
+        } else {
+            assert_eq!(sys, "base");
+        }
+    }
+}

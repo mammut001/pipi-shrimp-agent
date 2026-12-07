@@ -12,6 +12,7 @@ pub mod compaction;
 pub mod completion;
 pub mod config;
 pub mod destructive;
+pub mod envinfo;
 pub mod external;
 pub mod mock;
 pub mod orchestrator;
