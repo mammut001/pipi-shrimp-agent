@@ -1100,3 +1100,41 @@ fn a_profile_can_name_an_external_agent_only_for_code_and_general() {
     };
     assert!(!serde_json::to_string(&plain).unwrap().contains("agent"));
 }
+
+#[test]
+fn agent_models_are_only_valid_for_the_code_and_general_roles() {
+    let with = |f: &dyn Fn(&mut OrchestratorConfig)| {
+        let mut c = OrchestratorConfig::default();
+        f(&mut c);
+        c.validate()
+    };
+    assert!(with(&|c| {
+        c.worker_models.insert("code".into(), "agent:claude".into());
+        c.worker_models.insert("general".into(), "agent:agy".into());
+    })
+    .is_ok());
+    assert!(with(&|c| {
+        c.worker_models
+            .insert("explore".into(), "agent:claude".into());
+    })
+    .is_err());
+    assert!(with(&|c| {
+        c.worker_models
+            .insert("review".into(), "agent:claude".into());
+    })
+    .is_err());
+    assert!(with(&|c| c.default_worker_model = Some("agent:claude".into())).is_err());
+    assert!(with(&|c| c.orchestrator_model = Some("agent:claude".into())).is_err());
+    assert!(with(&|c| {
+        c.worker_profiles.insert(
+            "p".into(),
+            WorkerProfile {
+                role: AgentRole::Code,
+                model: Some("agent:claude".into()),
+                prompt: None,
+                agent: None,
+            },
+        );
+    })
+    .is_err());
+}

@@ -791,6 +791,10 @@ pub struct WorkerProfile {
     pub agent: Option<String>,
 }
 
+/// A worker model written `agent:claude` means: run that external coding agent (in a git worktree)
+/// instead of calling a model. Only for the roles `code` and `general`.
+pub const EXTERNAL_AGENT_PREFIX: &str = "agent:";
+
 fn default_max_concurrent() -> u32 {
     4
 }
@@ -861,6 +865,25 @@ impl OrchestratorConfig {
                 "workerModels: unknown role '{k}' (expected explore, code, review or general)"
             ));
         }
+        let external = |m: &str| m.starts_with(EXTERNAL_AGENT_PREFIX);
+        if self.orchestrator_model.as_deref().is_some_and(external)
+            || self.default_worker_model.as_deref().is_some_and(external)
+        {
+            return Err(
+                "an external agent (agent:<name>) can only be chosen for the roles code and general, not for the main agent or the default worker"
+                    .to_string(),
+            );
+        }
+        if let Some(role) = self
+            .worker_models
+            .iter()
+            .find(|(role, m)| external(m) && !matches!(role.as_str(), "code" | "general"))
+            .map(|(role, _)| role)
+        {
+            return Err(format!(
+                "workerModels.{role}: an external agent's permissions cannot be limited, so only the roles code and general can use one"
+            ));
+        }
         self.validate_profiles()
     }
 
@@ -904,6 +927,14 @@ impl OrchestratorConfig {
                         "workerProfiles.{name}: an external agent's permissions cannot be limited, so only the roles code and general can use one"
                     ));
                 }
+            }
+            if p.model
+                .as_deref()
+                .is_some_and(|m| m.starts_with(EXTERNAL_AGENT_PREFIX))
+            {
+                return Err(format!(
+                    "workerProfiles.{name}.model: to run an external agent set `agent`, not a model"
+                ));
             }
             if let Some(m) = &p.model {
                 if m.is_empty()

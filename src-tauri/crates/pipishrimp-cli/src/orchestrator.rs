@@ -46,6 +46,21 @@ pub fn set_worker_model(
     let role = role.trim().to_lowercase();
     let model = model.trim();
     let clear = matches!(model.to_lowercase().as_str(), "" | "none" | "unset");
+    if let Some(agent) = model.strip_prefix(pipishrimp_protocol::EXTERNAL_AGENT_PREFIX) {
+        if !matches!(role.as_str(), "code" | "general") {
+            return Err(
+                "an external agent can only run the roles code and general (its permissions cannot be limited)"
+                    .to_string(),
+            );
+        }
+        if !external_agent_usable(agent) {
+            return Err(format!(
+                "'{}' cannot run a worker: it has no verified unattended mode; usable: {}",
+                agent.chars().take(40).collect::<String>(),
+                usable_agents().join(", ")
+            ));
+        }
+    }
     match role.as_str() {
         "default" => {
             s.default_worker_model = (!clear).then(|| model.to_string());
@@ -66,6 +81,19 @@ pub fn set_worker_model(
         }
     }
     Ok(())
+}
+
+/// The external agents that can run a worker (a verified unattended mode).
+pub fn usable_agents() -> Vec<&'static str> {
+    pipishrimp_core::external::KNOWN
+        .iter()
+        .filter(|k| k.unattended.is_some())
+        .map(|k| k.binary)
+        .collect()
+}
+
+pub fn external_agent_usable(name: &str) -> bool {
+    usable_agents().contains(&name)
 }
 
 /// Model id as the user (or a provider list) gave it: trimmed, no whitespace or control
@@ -320,16 +348,11 @@ pub fn apply_profile(s: &mut OrchestratorSettings, cmd: &ProfileCmd) -> Result<S
         ProfileCmd::Agent { name, agent } => {
             known(s, name)?;
             if let Some(a) = agent {
-                let usable: Vec<&str> = pipishrimp_core::external::KNOWN
-                    .iter()
-                    .filter(|k| k.unattended.is_some())
-                    .map(|k| k.binary)
-                    .collect();
-                if !usable.contains(&a.as_str()) {
+                if !external_agent_usable(a) {
                     return Err(format!(
                         "'{}' cannot run a worker: it has no verified unattended mode; usable: {}",
                         a.chars().take(40).collect::<String>(),
-                        usable.join(", ")
+                        usable_agents().join(", ")
                     ));
                 }
             }

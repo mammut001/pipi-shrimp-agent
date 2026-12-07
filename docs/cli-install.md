@@ -239,6 +239,11 @@ the four roles, an optional model and an optional prompt: `/orchestrate profile 
 main agent is told which profiles exist and can start one with `spawn_agent profile=tester`. `profile list`,
 `rm`, `model` and `prompt` manage them.
 
+You can also choose one in the `/orchestrate` panel: on the `code` and `general` tabs (and on the tab of a
+profile with one of those roles) the coding agents found on this machine are listed right after `inherit`
+(`agent:claude`, `agent:agy`, `agent:cursor-agent`); pick one with Enter. The other tabs do not offer them. In the
+config this is `workerModels.code = "agent:claude"`.
+
 A profile can also run another coding agent instead of a model: `/orchestrate profile agent tester claude`
 (`claude`, `agy` or `cursor-agent`; `none` goes back to a model; only for the roles `code` and `general`,
 because those tools' own permissions cannot be limited). When the main agent spawns it, pipishrimp starts that

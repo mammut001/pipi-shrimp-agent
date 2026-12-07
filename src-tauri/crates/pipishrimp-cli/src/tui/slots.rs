@@ -41,7 +41,10 @@ pub fn slots(cfg: &OrchestratorConfig) -> Vec<Slot> {
     let profiles = cfg.worker_profiles.iter().map(|(name, p)| Slot {
         key: name.clone(),
         role: p.role,
-        model: p.model.clone(),
+        model: match &p.agent {
+            Some(a) => Some(format!("{}{a}", pipishrimp_protocol::EXTERNAL_AGENT_PREFIX)),
+            None => p.model.clone(),
+        },
         is_profile: true,
     });
     roles.chain(profiles).collect()

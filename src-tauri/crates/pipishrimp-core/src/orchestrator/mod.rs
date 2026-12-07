@@ -532,24 +532,6 @@ impl Orchestrator {
                     }
                 })?),
             };
-            let profile_agent = match profile.and_then(|p| p.agent.as_deref()) {
-                None => None,
-                Some(name) => {
-                    let path = std::env::var_os("PATH").unwrap_or_default();
-                    Some(
-                        external::scan(&path)
-                            .into_iter()
-                            .find(|f| f.agent.binary == name)
-                            .filter(|f| f.agent.unattended.is_some())
-                            .ok_or_else(|| {
-                                format!(
-                                    "spawn_agent: profile '{}' needs the external agent '{name}', which is not installed here or has no verified unattended mode (see `pipishrimp agents`)",
-                                    args.profile.as_deref().unwrap_or_default()
-                                )
-                            })?,
-                    )
-                }
-            };
             let role = match (args.role, profile) {
                 (Some(r), Some(p)) if r != p.role => {
                     return Err(format!(
@@ -565,7 +547,6 @@ impl Orchestrator {
             };
             let profile_model = profile.and_then(|p| p.model.clone());
             let profile_prompt = profile.and_then(|p| p.prompt.clone());
-            s.spawned_this_user_turn += 1;
             let model = args
                 .model
                 .clone()
@@ -574,6 +555,39 @@ impl Orchestrator {
                 .or_else(|| s.config.worker_models.get(role_name(role)).cloned())
                 .or_else(|| s.config.default_worker_model.clone())
                 .or_else(|| s.orch_model.clone());
+            // The worker is another coding agent when the profile says so (`agent`), or when the
+            // model chosen for it reads `agent:<name>` (the panel and `workerModels` write that).
+            let agent_name = profile.and_then(|p| p.agent.clone()).or_else(|| {
+                model
+                    .as_deref()
+                    .and_then(|m| m.strip_prefix(pipishrimp_protocol::EXTERNAL_AGENT_PREFIX))
+                    .map(str::to_string)
+            });
+            let profile_agent = match agent_name {
+                None => None,
+                Some(name) => {
+                    if !matches!(role, AgentRole::Code | AgentRole::General) {
+                        return Err(format!(
+                            "spawn_agent: an external agent cannot run the role {} (its permissions cannot be limited); use code or general",
+                            role_name(role)
+                        ));
+                    }
+                    let path = std::env::var_os("PATH").unwrap_or_default();
+                    Some(
+                        external::scan(&path)
+                            .into_iter()
+                            .find(|f| f.agent.binary == name)
+                            .filter(|f| f.agent.unattended.is_some())
+                            .ok_or_else(|| {
+                                format!(
+                                    "spawn_agent: the external agent '{name}' is not installed here or has no verified unattended mode (see `pipishrimp agents`)"
+                                )
+                            })?,
+                    )
+                }
+            };
+            let model = if profile_agent.is_some() { None } else { model };
+            s.spawned_this_user_turn += 1;
             let cfg = s.config.clone();
             let options = s.options.clone();
             let orch_model = s.orch_model.clone();

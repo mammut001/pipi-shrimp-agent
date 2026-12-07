@@ -36,6 +36,8 @@ pub struct OrchPanel {
     pub status: Option<String>,
     /// What is saved right now (the panel is the writer while it is open).
     pub settings: OrchestratorSettings,
+    /// External coding agents found on PATH that can run a worker: (binary, display name).
+    pub agents: Vec<(&'static str, &'static str)>,
 }
 
 /// One row of the model list; `id` is `None` for the `inherit` entry.
@@ -46,13 +48,40 @@ pub struct Entry {
 
 impl OrchPanel {
     pub fn new(settings: OrchestratorSettings) -> Self {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let agents = pipishrimp_core::external::scan(&path)
+            .into_iter()
+            .filter(|f| f.agent.unattended.is_some())
+            .map(|f| (f.agent.binary, f.agent.name))
+            .collect();
         OrchPanel {
             tab: 0,
             sel: 0,
             filter: String::new(),
             status: None,
             settings,
+            agents,
         }
+    }
+
+    /// The role the tab stands for: a fixed role tab, or the profile's role. `None` for main/subs.
+    fn role_of(&self, tab: usize) -> Option<AgentRole> {
+        if let Some((_, p)) = self.profile(tab) {
+            return Some(p.role);
+        }
+        match tab {
+            3 => Some(AgentRole::Code),
+            5 => Some(AgentRole::General),
+            _ => None,
+        }
+    }
+
+    /// Whether the tab may run an external agent (the roles code and general only).
+    fn takes_agents(&self, tab: usize) -> bool {
+        matches!(
+            self.role_of(tab),
+            Some(AgentRole::Code | AgentRole::General)
+        )
     }
 
     /// Number of tabs: the six fixed ones plus one per profile.
@@ -80,7 +109,10 @@ impl OrchPanel {
     pub fn assigned(&self, tab: usize) -> Option<String> {
         let s = &self.settings;
         if let Some((_, p)) = self.profile(tab) {
-            return p.model.clone();
+            return match &p.agent {
+                Some(a) => Some(format!("{}{a}", pipishrimp_protocol::EXTERNAL_AGENT_PREFIX)),
+                None => p.model.clone(),
+            };
         }
         match tab {
             0 => s.orchestrator_model.clone(),
@@ -103,7 +135,11 @@ impl OrchPanel {
     fn tab_value(&self, tab: usize) -> String {
         if let Some((_, p)) = self.profile(tab) {
             let role = super::agents::role_name(p.role);
-            return format!("{role} · {}", p.model.as_deref().unwrap_or("inherit"));
+            let chosen = match &p.agent {
+                Some(a) => format!("{}{a}", pipishrimp_protocol::EXTERNAL_AGENT_PREFIX),
+                None => p.model.clone().unwrap_or_else(|| "inherit".into()),
+            };
+            return format!("{role} · {chosen}");
         }
         match (self.assigned(tab), self.suggested(tab)) {
             (Some(m), _) => m,
@@ -153,7 +189,40 @@ impl OrchPanel {
                 ),
             });
         }
-        for id in ids.into_iter().filter(|i| i.to_lowercase().contains(&f)) {
+        if self.takes_agents(self.tab) {
+            for (binary, name) in &self.agents {
+                let id = format!("{}{binary}", pipishrimp_protocol::EXTERNAL_AGENT_PREFIX);
+                if !format!("{id} {name}").to_lowercase().contains(&f) {
+                    continue;
+                }
+                let mark = if cur.as_ref() == Some(&id) {
+                    "✓ "
+                } else {
+                    "  "
+                };
+                out.push(Entry {
+                    text: format!("{mark}{id}  ({name}: runs in its own worktree, your own login)"),
+                    id: Some(id),
+                });
+            }
+        }
+        // a saved agent choice that is not installed (any more) stays visible, so it can be changed
+        if let Some(id) = cur.as_ref().filter(|c| {
+            c.starts_with(pipishrimp_protocol::EXTERNAL_AGENT_PREFIX)
+                && !self.agents.iter().any(|(b, _)| {
+                    format!("{}{b}", pipishrimp_protocol::EXTERNAL_AGENT_PREFIX) == **c
+                })
+                && c.to_lowercase().contains(&f)
+        }) {
+            out.push(Entry {
+                text: format!("✓ {id}  (not installed here)"),
+                id: Some(id.clone()),
+            });
+        }
+        for id in ids.into_iter().filter(|i| {
+            i.to_lowercase().contains(&f)
+                && !i.starts_with(pipishrimp_protocol::EXTERNAL_AGENT_PREFIX)
+        }) {
             let mark = if cur.as_ref() == Some(&id) {
                 "✓ "
             } else {
@@ -194,13 +263,30 @@ impl OrchPanel {
         let mut s = self.settings.clone();
         match self.tab {
             _ if self.profile(self.tab).is_some() => {
-                let cmd = orchestrator::ProfileCmd::Model {
-                    name: name.to_string(),
-                    model: id.map(str::to_string),
+                let external =
+                    id.and_then(|i| i.strip_prefix(pipishrimp_protocol::EXTERNAL_AGENT_PREFIX));
+                let cmds = match external {
+                    Some(a) => vec![orchestrator::ProfileCmd::Agent {
+                        name: name.to_string(),
+                        agent: Some(a.to_string()),
+                    }],
+                    // a model (or inherit) also turns an earlier agent choice off
+                    None => vec![
+                        orchestrator::ProfileCmd::Agent {
+                            name: name.to_string(),
+                            agent: None,
+                        },
+                        orchestrator::ProfileCmd::Model {
+                            name: name.to_string(),
+                            model: id.map(str::to_string),
+                        },
+                    ],
                 };
-                if let Err(e) = orchestrator::apply_profile(&mut s, &cmd) {
-                    self.status = Some(e);
-                    return self.settings.clone();
+                for cmd in &cmds {
+                    if let Err(e) = orchestrator::apply_profile(&mut s, cmd) {
+                        self.status = Some(e);
+                        return self.settings.clone();
+                    }
                 }
             }
             0 => orchestrator::set_main_model(&mut s, id.unwrap_or("none")),
@@ -210,7 +296,10 @@ impl OrchPanel {
                 s.worker_model_chosen = true;
             }
             _ => {
-                let _ = orchestrator::set_worker_model(&mut s, name, id.unwrap_or("none"));
+                if let Err(e) = orchestrator::set_worker_model(&mut s, name, id.unwrap_or("none")) {
+                    self.status = Some(e);
+                    return self.settings.clone();
+                }
             }
         }
         s.worker_hint_shown = true;
@@ -545,6 +634,8 @@ mod tests {
         };
         s.arg_data.models = (0..models).map(|i| format!("model-{i:02}")).collect();
         s.orch_open();
+        // the panel scans this machine's PATH; tests must not depend on what is installed here
+        s.orch_panel.as_mut().unwrap().agents.clear();
         s
     }
     fn panel(s: &ChatState) -> &OrchPanel {
@@ -1129,6 +1220,73 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("○ review") && r.contains("haiku-5-5")),
             "{after:#?}"
+        );
+    }
+
+    #[test]
+    fn external_agents_are_choices_for_code_general_and_their_profiles_only() {
+        let _d = temp_cfg();
+        with_profiles(&[("runner", "code"), ("tester", "review")]);
+        let mut s = chat(3);
+        s.orch_panel.as_mut().unwrap().agents =
+            vec![("claude", "Claude Code"), ("agy", "Antigravity")];
+        let list = |s: &ChatState| {
+            let data = s.arg_data();
+            panel(s)
+                .entries(&data, None)
+                .into_iter()
+                .map(|e| e.text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        // main, subs, explore, review and a review profile never offer one
+        for tab in [0usize, 1, 2, 4, 7] {
+            s.orch_panel.as_mut().unwrap().tab = tab;
+            assert!(!list(&s).contains("agent:"), "tab {tab}: {}", list(&s));
+        }
+        // the code tab: the agents come right after inherit, with what they are
+        s.orch_panel.as_mut().unwrap().tab = 3;
+        let l = list(&s);
+        assert!(
+            l.contains("agent:claude  (Claude Code") && l.contains("agent:agy"),
+            "{l}"
+        );
+        s.on_key(key(KeyCode::Down));
+        assert!(matches!(s.on_key(key(KeyCode::Enter)), Action::OrchSync(_)));
+        assert_eq!(
+            config::load_orchestrator()
+                .worker_models
+                .get("code")
+                .map(String::as_str),
+            Some("agent:claude")
+        );
+        assert!(list(&s).contains("✓ agent:claude"), "{}", list(&s));
+        // a code profile: choosing an agent sets `agent`; choosing a model turns it off again
+        s.orch_panel.as_mut().unwrap().tab = 6;
+        s.orch_panel.as_mut().unwrap().sel = 0;
+        s.on_key(key(KeyCode::Down));
+        s.on_key(key(KeyCode::Down));
+        assert!(matches!(s.on_key(key(KeyCode::Enter)), Action::OrchSync(_)));
+        let saved = config::load_orchestrator();
+        assert_eq!(
+            saved.worker_profiles["runner"].agent.as_deref(),
+            Some("agy")
+        );
+        let (text, _) = dump(&s, 100, 24);
+        assert!(text.contains("code · agent:agy"), "{text}");
+        let data = s.arg_data();
+        let at = panel(&s)
+            .entries(&data, None)
+            .iter()
+            .position(|e| e.id.as_deref() == Some("model-01"))
+            .unwrap();
+        s.orch_panel.as_mut().unwrap().sel = at;
+        s.on_key(key(KeyCode::Enter));
+        let saved = config::load_orchestrator();
+        assert_eq!(saved.worker_profiles["runner"].agent, None);
+        assert_eq!(
+            saved.worker_profiles["runner"].model.as_deref(),
+            Some("model-01")
         );
     }
 }
