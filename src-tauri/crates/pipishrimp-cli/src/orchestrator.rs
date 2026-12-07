@@ -47,12 +47,6 @@ pub fn set_worker_model(
     let model = model.trim();
     let clear = matches!(model.to_lowercase().as_str(), "" | "none" | "unset");
     if let Some((agent, _)) = pipishrimp_core::external::parse_agent_model(model) {
-        if !matches!(role.as_str(), "code" | "general") {
-            return Err(
-                "an external agent can only run the roles code and general (its permissions cannot be limited)"
-                    .to_string(),
-            );
-        }
         if !external_agent_usable(agent) {
             return Err(format!(
                 "'{}' cannot run a worker: it has no verified unattended mode; usable: {}",
@@ -851,7 +845,7 @@ mod tests {
         .unwrap_err();
         assert!(e.contains("no verified unattended mode"), "{e}");
         assert_eq!(s.worker_profiles["helper"].agent.as_deref(), Some("claude"));
-        // an exploring (read-only) role cannot use one
+        // any role can use one (the handoff says what it changed and where)
         apply_profile(&mut s, &parse_profile("add scout explore")).unwrap();
         assert!(apply_profile(
             &mut s,
@@ -860,7 +854,7 @@ mod tests {
                 agent: Some("claude".into())
             }
         )
-        .is_err());
+        .is_ok());
         apply_profile(
             &mut s,
             &ProfileCmd::Agent {

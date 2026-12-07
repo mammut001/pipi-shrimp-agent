@@ -525,25 +525,43 @@ pub fn run_task(
     };
     wt.checkpoint(&format!("{} worker", found.agent.binary));
     let files = wt.changed_files();
+    let name = found.agent.binary;
+    // The handoff keeps two things apart: what the tool said about its work (it may be wrong,
+    // e.g. about what is committed) and what pipishrimp checked itself afterwards.
     let said = outcome.stdout.trim();
     let mut summary = if said.is_empty() {
-        String::new()
+        format!("{name} gave no final message.\n\n")
     } else {
-        format!("{}\n\n", tail(said, 3000))
+        format!(
+            "What {name} said (its own words, not checked):\n{}\n\n",
+            tail(said, 3000)
+        )
     };
+    let how = if outcome.cancelled {
+        "it was cancelled".to_string()
+    } else if outcome.timed_out {
+        format!("it was stopped at the time limit ({}s)", limit.as_secs())
+    } else {
+        match outcome.exit {
+            Some(0) => "it finished normally".to_string(),
+            Some(c) => format!("it exited with code {c}"),
+            None => "it ended without an exit status".to_string(),
+        }
+    };
+    summary.push_str(&format!("Checked by pipishrimp: {how}; "));
     if files.is_empty() {
         wt.discard();
-        summary.push_str("It changed no files.");
+        summary.push_str("it changed no files, so nothing was kept.");
     } else {
         summary.push_str(&format!(
-            "It changed {} file(s), on branch {} (worktree {}), not in your checkout. Review: git diff {}..{}   Keep: git merge {}\n{}",
+            "it changed {} file(s). They are committed on branch {} (worktree {}), not in your checkout.\n{}\nReview: git diff {}..{}\nKeep:   git merge {}",
             files.len(),
             wt.branch,
             wt.path.display(),
+            wt.diff_stat().trim(),
             wt.base,
             wt.branch,
             wt.branch,
-            wt.diff_stat().trim()
         ));
     }
     let status = if outcome.cancelled {
@@ -553,15 +571,10 @@ pub fn run_task(
     } else if outcome.exit == Some(0) {
         TaskStatus::Done
     } else {
-        summary = format!(
-            "{} exited with {}.\n{}\n\n{}",
-            found.agent.binary,
-            outcome
-                .exit
-                .map_or("no status".to_string(), |c| c.to_string()),
-            tail(outcome.stderr.trim(), 1500),
-            summary
-        );
+        let err = outcome.stderr.trim();
+        if !err.is_empty() {
+            summary.push_str(&format!("\n\n{name}'s error output:\n{}", tail(err, 1500)));
+        }
         TaskStatus::Failed
     };
     TaskResult { status, summary }

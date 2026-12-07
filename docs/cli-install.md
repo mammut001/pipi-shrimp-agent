@@ -240,16 +240,18 @@ main agent is told which profiles exist and can start one with `spawn_agent prof
 `rm`, `model` and `prompt` manage them.
 
 A worker can also be another coding agent installed on this machine instead of a model. In the `/orchestrate`
-panel, on the `code` and `general` tabs (and on the tab of a profile with one of those roles), the agents found
-here are listed right after `inherit` (`agent:claude`, `agent:agy`, `agent:cursor-agent`). Enter on one opens
+panel, on every worker tab (`subs`, the four roles and your profiles; not `main`), the agents found here are
+listed right after `inherit` (`agent:claude`, `agent:agy`, `agent:cursor-agent`). Enter on one opens
 that agent's own model list: its default first, then the models it offers (`agy` and `cursor-agent` print their
 own list, fetched in the background; `claude` offers `sonnet`, `opus`, `haiku` and your provider's claude ids; you
-can also type any model id). The other tabs do not offer agents, because those tools' own permissions cannot be
-limited. In the config this is `workerModels.code = "agent:claude"` or `"agent:agy:claude-sonnet-5-5-medium"`.
+can also type any model id). In the config this is `workerModels.code = "agent:claude"` or
+`"agent:agy:claude-sonnet-5-5-medium"`. Such a worker can edit files whatever its role (those tools' own permissions
+are not limited by the role), which is why it always works in its own worktree.
 
 When the main agent spawns such a worker, pipishrimp starts that tool with your own login, in a new git worktree of
-the working folder, and stops it on cancel or timeout. What the tool said comes back as the worker's report,
-together with the branch its changes are on (`git diff` to review, `git merge` to keep); your own checkout is not
+the working folder, and stops it on cancel or timeout. Its report has two parts kept apart: what the tool said (its
+own words, not checked) and what pipishrimp checked afterwards (how it ended, which files it changed, and the branch
+they are committed on, with the `git diff` to review and the `git merge` to keep them); your own checkout is not
 touched, and nothing is left behind when it changed no file. Its cost is not known (it may be your subscription),
 so none is shown. The working folder must be a git repository.
 

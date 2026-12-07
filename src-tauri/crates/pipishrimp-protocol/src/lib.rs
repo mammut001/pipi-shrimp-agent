@@ -786,13 +786,14 @@ pub struct WorkerProfile {
     pub prompt: Option<String>,
     /// Run this worker as another coding agent installed on the machine (`claude`, `agy`,
     /// `cursor-agent`; see `pipishrimp agents`) instead of calling a model directly. It works in a
-    /// git worktree and its changes come back on a branch. Only for the roles `code` and `general`.
+    /// git worktree and its changes come back on a branch; `model` is then the model that tool runs with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
 }
 
 /// A worker model written `agent:claude` means: run that external coding agent (in a git worktree)
-/// instead of calling a model. Only for the roles `code` and `general`.
+/// instead of calling a model (`agent:<name>:<model>` also picks that tool's model). Any worker,
+/// never the main agent.
 pub const EXTERNAL_AGENT_PREFIX: &str = "agent:";
 
 fn default_max_concurrent() -> u32 {
@@ -866,23 +867,12 @@ impl OrchestratorConfig {
             ));
         }
         let external = |m: &str| m.starts_with(EXTERNAL_AGENT_PREFIX);
-        if self.orchestrator_model.as_deref().is_some_and(external)
-            || self.default_worker_model.as_deref().is_some_and(external)
-        {
+        // the main agent is pipishrimp's own; every worker (any role, or the default) may be one
+        if self.orchestrator_model.as_deref().is_some_and(external) {
             return Err(
-                "an external agent (agent:<name>) can only be chosen for the roles code and general, not for the main agent or the default worker"
+                "orchestratorModel: an external agent (agent:<name>) can run a worker, not the main agent"
                     .to_string(),
             );
-        }
-        if let Some(role) = self
-            .worker_models
-            .iter()
-            .find(|(role, m)| external(m) && !matches!(role.as_str(), "code" | "general"))
-            .map(|(role, _)| role)
-        {
-            return Err(format!(
-                "workerModels.{role}: an external agent's permissions cannot be limited, so only the roles code and general can use one"
-            ));
         }
         self.validate_profiles()
     }
@@ -920,11 +910,6 @@ impl OrchestratorConfig {
                 if !ok {
                     return Err(format!(
                         "workerProfiles.{name}.agent: 1 to 24 characters of a-z, 0-9 or -"
-                    ));
-                }
-                if !matches!(p.role, AgentRole::Code | AgentRole::General) {
-                    return Err(format!(
-                        "workerProfiles.{name}: an external agent's permissions cannot be limited, so only the roles code and general can use one"
                     ));
                 }
             }

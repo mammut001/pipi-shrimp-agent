@@ -461,12 +461,13 @@ summaries. All of it is optional and additive; nothing changes unless it is enab
   the profile (a conflicting `role` is a tool error; an unknown name is a tool error listing the valid names),
   appends the prompt to the worker system prompt under "Profile instructions (name)", and the orchestrator's
   own prompt lists each profile as `name: role, first line of prompt`.
-  A profile may set `agent` (`^[a-z0-9-]{1,24}$`, only with role `code` or `general`): the worker is then that external coding
-  agent run in a git worktree of the working folder instead of a model call; its `model` is shown as `external: <agent>`,
-  its summary says which branch holds its changes, and no usage or cost is recorded.
-  The same choice can be written as a worker model `agent:<name>` (`workerModels.code`, `workerModels.general`, or the
-  `model` argument of `spawn_agent` for those roles); it is rejected for explore/review, for `orchestratorModel`,
-  `defaultWorkerModel` and a profile's `model` (use `agent` there).
+  A profile may set `agent` (`^[a-z0-9-]{1,24}$`, any role): the worker is then that external coding agent run in a git
+  worktree of the working folder instead of a model call (with the profile's `model`, if any, passed as the tool's
+  `--model`); its `model` is shown as `external: <agent>[ · <model>]`, its summary separates the tool's own words
+  ("not checked") from what pipishrimp checked (exit, files changed, the branch they are committed on), and no usage
+  or cost is recorded. The same choice can be written as a worker model `agent:<name>[:<model>]` (`workerModels.<role>`,
+  `defaultWorkerModel`, or the `model` argument of `spawn_agent`); it is rejected for `orchestratorModel` (the main
+  agent) and for a profile's `model` (use `agent` there).
 * `orchestratorModel`, when set, is the model of the orchestrating thread and wins over the turn's
   `model`. Worker model: `spawn_agent.model` -> `workerModels[role]` -> `defaultWorkerModel` -> the
   orchestrator model; with a profile, `profile.model` comes right after `spawn_agent.model`.

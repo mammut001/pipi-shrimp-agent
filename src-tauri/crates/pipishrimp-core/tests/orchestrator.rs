@@ -2112,7 +2112,7 @@ async fn an_external_profile_runs_the_agent_in_a_worktree_and_reports_where_the_
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_agent_chosen_as_a_role_model_runs_that_agent_and_read_only_roles_refuse() {
+async fn an_agent_chosen_as_a_role_model_runs_that_agent_with_its_model() {
     let _path_guard = PATH_LOCK.lock().await;
     use std::os::unix::fs::PermissionsExt;
     let git = |dir: &std::path::Path, args: &[&str]| {
@@ -2161,17 +2161,6 @@ async fn an_agent_chosen_as_a_role_model_runs_that_agent_and_read_only_roles_ref
                 .unwrap()
         }
     };
-    // a read-only role cannot be given an external agent, even by an explicit model argument
-    let refused = exec(
-        "spawn_agent",
-        json!({"role":"explore","task":"look","model":"agent:agy"}),
-    )
-    .await;
-    assert!(
-        refused.is_error && refused.content.contains("cannot run the role explore"),
-        "{}",
-        refused.content
-    );
     // the code role was given agent:agy: no profile needed
     let spawned = exec("spawn_agent", json!({"role":"code","task":"fix it"})).await;
     assert!(!spawned.is_error, "{}", spawned.content);
@@ -2185,6 +2174,15 @@ async fn an_agent_chosen_as_a_role_model_runs_that_agent_and_read_only_roles_ref
     );
     assert!(
         waited.content.contains("on branch relay/"),
+        "{}",
+        waited.content
+    );
+    // the handoff keeps the tool's own words apart from what pipishrimp checked
+    assert!(
+        waited.content.contains("What agy said (its own words, not checked)")
+            && waited.content.contains(
+                "Checked by pipishrimp: it finished normally; it changed 1 file(s). They are committed on branch relay/"
+            ),
         "{}",
         waited.content
     );

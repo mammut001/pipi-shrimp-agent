@@ -579,12 +579,6 @@ impl Orchestrator {
             let profile_agent = match agent_choice {
                 None => None,
                 Some((name, agent_model)) => {
-                    if !matches!(role, AgentRole::Code | AgentRole::General) {
-                        return Err(format!(
-                            "spawn_agent: an external agent cannot run the role {} (its permissions cannot be limited); use code or general",
-                            role_name(role)
-                        ));
-                    }
                     let path = std::env::var_os("PATH").unwrap_or_default();
                     Some(
                         external::scan(&path)

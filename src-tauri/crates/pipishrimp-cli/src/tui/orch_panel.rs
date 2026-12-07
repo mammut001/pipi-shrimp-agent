@@ -58,7 +58,12 @@ pub struct Entry {
 
 impl OrchPanel {
     pub fn new(settings: OrchestratorSettings) -> Self {
-        let path = std::env::var_os("PATH").unwrap_or_default();
+        // tests never depend on (or start) what happens to be installed on the machine
+        let path = if cfg!(test) {
+            Default::default()
+        } else {
+            std::env::var_os("PATH").unwrap_or_default()
+        };
         let agents = pipishrimp_core::external::scan(&path)
             .into_iter()
             .filter(|f| f.agent.unattended.is_some())
@@ -73,7 +78,7 @@ impl OrchPanel {
             agents,
             agent_menu: None,
             agent_models: Default::default(),
-            fetch_agent_models: true,
+            fetch_agent_models: !cfg!(test),
         }
     }
 
@@ -159,24 +164,10 @@ impl OrchPanel {
         out
     }
 
-    /// The role the tab stands for: a fixed role tab, or the profile's role. `None` for main/subs.
-    fn role_of(&self, tab: usize) -> Option<AgentRole> {
-        if let Some((_, p)) = self.profile(tab) {
-            return Some(p.role);
-        }
-        match tab {
-            3 => Some(AgentRole::Code),
-            5 => Some(AgentRole::General),
-            _ => None,
-        }
-    }
-
-    /// Whether the tab may run an external agent (the roles code and general only).
+    /// Whether the tab may run an external agent: every worker tab (`subs`, the roles, the
+    /// profiles), not the main agent.
     fn takes_agents(&self, tab: usize) -> bool {
-        matches!(
-            self.role_of(tab),
-            Some(AgentRole::Code | AgentRole::General)
-        )
+        tab != 0
     }
 
     /// Number of tabs: the six fixed ones plus one per profile.
@@ -1402,7 +1393,7 @@ mod tests {
     }
 
     #[test]
-    fn external_agents_are_choices_for_code_general_and_their_profiles_only() {
+    fn external_agents_are_choices_for_every_worker_tab_but_not_the_main_agent() {
         let _d = temp_cfg();
         with_profiles(&[("runner", "code"), ("tester", "review")]);
         let mut s = chat(3);
@@ -1417,10 +1408,12 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        // main, subs, explore, review and a review profile never offer one
-        for tab in [0usize, 1, 2, 4, 7] {
+        // only the main agent never offers one; every worker tab does
+        s.orch_panel.as_mut().unwrap().tab = 0;
+        assert!(!list(&s).contains("agent:"), "main: {}", list(&s));
+        for tab in [1usize, 2, 3, 4, 5, 6, 7] {
             s.orch_panel.as_mut().unwrap().tab = tab;
-            assert!(!list(&s).contains("agent:"), "tab {tab}: {}", list(&s));
+            assert!(list(&s).contains("agent:claude"), "tab {tab}: {}", list(&s));
         }
         // the code tab: the agents come right after inherit, with what they are
         s.orch_panel.as_mut().unwrap().tab = 3;
