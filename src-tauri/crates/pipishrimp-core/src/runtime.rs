@@ -1448,7 +1448,7 @@ impl TurnCtx {
         // Calls that failed this turn, by tool and arguments: (failures, last error).
         let mut failed_calls: HashMap<(String, String), (u32, String)> = HashMap::new();
         loop {
-            // Past the limit the model gets one more request, without tools, to sum up.
+            // Past the limit the model gets one more request to sum up; its tool calls are not run.
             let out_of_rounds = rounds_here >= max_rounds;
             let model = self
                 .orch_model
@@ -1485,11 +1485,9 @@ impl TurnCtx {
                 model,
                 system,
                 messages: self.ctx.view(self.trunc_upto),
-                tools: if out_of_rounds {
-                    vec![]
-                } else {
-                    self.offered_specs()
-                },
+                // Still offered past the limit: a history with tool calls but no tool definitions
+                // is refused by some providers. Calls made now are dropped below, never run.
+                tools: self.offered_specs(),
                 provider: self.options.provider.clone(),
             };
             let prompt_raw_len = self.ctx.raw.len();
@@ -1545,8 +1543,18 @@ impl TurnCtx {
                 }
             }
             drop(stream);
-            if out_of_rounds {
-                // No tools were offered; a call anyway would leave history unanswered.
+            if out_of_rounds && !calls.is_empty() {
+                // Not run (and not stored, so history has no unanswered call).
+                self.emitter.emit(Event::ToolsCancelled {
+                    tools: calls
+                        .iter()
+                        .map(|c| ToolRef {
+                            id: c.id.clone(),
+                            name: c.name.clone(),
+                        })
+                        .collect(),
+                    reason: CancelReason::Aborted,
+                });
                 calls.clear();
             }
 

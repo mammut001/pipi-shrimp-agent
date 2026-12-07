@@ -749,7 +749,7 @@ async fn replay_buffer_is_bounded() {
 }
 
 #[tokio::test]
-async fn max_tool_rounds_ends_with_a_summary_request_without_tools_then_an_error() {
+async fn max_tool_rounds_ends_with_a_summary_request_then_an_error() {
     let steps = vec![
         MockStep::tool("c0", "echo", "{\"n\":0}"),
         MockStep::tool("c1", "echo", "{\"n\":1}"),
@@ -776,11 +776,7 @@ async fn max_tool_rounds_ends_with_a_summary_request_without_tools_then_an_error
         .any(|e| matches!(&e.event, Event::TextDelta { content } if content.contains("did half"))));
     let reqs = r.llm.requests();
     assert_eq!(reqs.len(), 3);
-    assert!(!reqs[1].tools.is_empty());
-    assert!(
-        reqs[2].tools.is_empty(),
-        "the summary request offers no tools"
-    );
+    assert_eq!(r.tools.executed().len(), 2);
     let last_result = reqs[2]
         .messages
         .iter()
@@ -796,7 +792,7 @@ async fn max_tool_rounds_ends_with_a_summary_request_without_tools_then_an_error
 
 #[tokio::test]
 async fn a_tool_call_from_the_summary_request_is_dropped() {
-    // A provider that answers with a call although no tools were offered.
+    // The model ignores the "no more tools" note: its call is not run.
     let steps = vec![
         MockStep::tool("c0", "echo", "{}"),
         MockStep::tool("c1", "echo", "{\"again\":1}"),
