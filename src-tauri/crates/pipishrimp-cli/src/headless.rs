@@ -344,6 +344,11 @@ pub async fn run_headless<O: Write, E: Write>(
     let mut reply = String::new();
     let mut goal_turns = 1u32;
     let mut goal_end: Option<crate::goal::Step> = None;
+    // For the final record: the text after the last tool call, and the files written.
+    let mut last_text = String::new();
+    let mut write_paths: HashMap<String, String> = HashMap::new();
+    let mut files_changed: Vec<String> = Vec::new();
+    let mut tool_calls = 0usize;
     'turns: loop {
         loop {
             let next = if grace {
@@ -413,11 +418,17 @@ pub async fn run_headless<O: Write, E: Write>(
                     if opts.goal.is_some() {
                         reply.push_str(&content);
                     }
+                    last_text.push_str(&content);
                     if human {
                         rep.text(&content);
                     }
                 }
                 Event::ToolCall { tool } => {
+                    last_text.clear();
+                    tool_calls += 1;
+                    if let Some(p) = written_path(&tool.name, &tool.arguments) {
+                        write_paths.insert(tool.id.clone(), p);
+                    }
                     order.push(tool.id.clone());
                     let name = crate::tui::tools::short_tool_name(&tool.name).to_string();
                     pending.insert(tool.id, (name, summarize_args(&tool.arguments)));
@@ -433,6 +444,11 @@ pub async fn run_headless<O: Write, E: Write>(
                         .unwrap_or_else(|| ("tool".into(), String::new()));
                     order.retain(|x| x != &id);
                     let (failed, msg) = tool_outcome(&content, is_error);
+                    if let Some(p) = write_paths.remove(&id).filter(|_| !failed) {
+                        if !files_changed.contains(&p) {
+                            files_changed.push(p);
+                        }
+                    }
                     let mark = if failed { "\u{2717}" } else { "\u{2713}" };
                     let mut line = format!("  {mark} {name}");
                     if !summary.is_empty() {
@@ -577,6 +593,7 @@ pub async fn run_headless<O: Write, E: Write>(
                     crate::goal::MAX_TURNS
                 ));
                 reply.clear();
+                last_text.clear();
                 state = None;
                 finished = false;
                 grace = false;
@@ -604,9 +621,29 @@ pub async fn run_headless<O: Write, E: Write>(
             rep.note(&format!("  - {name} {summary} (no result)"));
         }
     }
+    let record = |code: i32, status: &str| RunRecord {
+        session_id: &sid,
+        exit_code: code,
+        status: status.to_string(),
+        result: &last_text,
+        files_changed: &files_changed,
+        tool_calls,
+        usage: usage.as_ref(),
+        cost_usd: cost
+            .as_ref()
+            .map(|c| c.orchestrator_usd + c.workers_usd)
+            .or_else(|| {
+                let u = usage.as_ref()?;
+                Some(crate::cost::list_price(u.model.as_deref()?)?.usage_cost_usd(u))
+            }),
+        duration_ms: started.elapsed().as_millis() as u64,
+    };
     if failed || !finished {
         if !finished && !failed {
             rep.error("error: core closed before the turn completed");
+        }
+        if opts.json {
+            record(EXIT_FAILED, "failed").write(rep.out);
         }
         return EXIT_FAILED;
     }
@@ -627,6 +664,9 @@ pub async fn run_headless<O: Write, E: Write>(
         Some(CompletionState::Accepted) => (EXIT_OK, "accepted".to_string()),
         _ if !opts.accept.is_empty() => {
             rep.error("error: acceptance was not confirmed");
+            if opts.json {
+                record(EXIT_FAILED, "unconfirmed").write(rep.out);
+            }
             return EXIT_FAILED;
         }
         _ => (EXIT_OK, "complete".to_string()),
@@ -660,8 +700,67 @@ pub async fn run_headless<O: Write, E: Write>(
         summary.push_str(&format!(" \u{b7} {}", crate::cost::money(est)));
     }
     summary.push_str(&format!(" \u{b7} {:.1}s", started.elapsed().as_secs_f64()));
+    if !files_changed.is_empty() {
+        rep.note(&format!(
+            "  files changed: {}",
+            files_changed
+                .iter()
+                .map(|f| clip(f))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     rep.note(&summary);
+    if opts.json {
+        record(code, &label).write(rep.out);
+    }
     code
+}
+
+/// Path a `write_file` / `edit_file` call writes (as the model gave it).
+fn written_path(tool: &str, arguments: &str) -> Option<String> {
+    let short = crate::tui::tools::short_tool_name(tool);
+    if !matches!(short, "write_file" | "edit_file") {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    ["path", "file_path", "filePath"]
+        .iter()
+        .find_map(|k| v.get(*k)?.as_str())
+        .map(str::to_string)
+}
+
+/// The last line of `run --json`: one object a script can read without replaying the events.
+struct RunRecord<'a> {
+    session_id: &'a str,
+    exit_code: i32,
+    status: String,
+    result: &'a str,
+    files_changed: &'a [String],
+    tool_calls: usize,
+    usage: Option<&'a pipishrimp_protocol::TokenUsage>,
+    cost_usd: Option<f64>,
+    duration_ms: u64,
+}
+
+impl RunRecord<'_> {
+    fn write(&self, out: &mut impl Write) {
+        let v = serde_json::json!({
+            "type": "result",
+            "sessionId": self.session_id,
+            "exitCode": self.exit_code,
+            "isError": self.exit_code != EXIT_OK,
+            "status": self.status,
+            "result": self.result,
+            "filesChanged": self.files_changed,
+            "toolCalls": self.tool_calls,
+            "usage": self.usage,
+            "costUsd": self.cost_usd,
+            "durationMs": self.duration_ms,
+        });
+        let _ = writeln!(out, "{v}");
+        let _ = out.flush();
+    }
 }
 
 #[cfg(test)]
@@ -734,10 +833,77 @@ mod tests {
         .await;
         assert_eq!(code, 0);
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 3);
         let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(v["type"], "text_delta");
         assert_eq!(v["seq"], 1);
+        let last: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+        assert_eq!(last["type"], "result");
+        assert_eq!(last["result"], "x");
+    }
+
+    #[tokio::test]
+    async fn json_ends_with_a_result_record() {
+        let (code, out, _, _) = run(
+            vec![
+                text("Let me edit."),
+                call("t1", "write_file", r#"{"path":"src/a.rs","content":"x"}"#),
+                result("t1", "ok", false),
+                call(
+                    "t2",
+                    "edit_file",
+                    r#"{"path":"src/b.rs","old_text":"a","new_text":"b"}"#,
+                ),
+                result("t2", "no match", true),
+                call(
+                    "t3",
+                    "edit_file",
+                    r#"{"path":"src/a.rs","old_text":"x","new_text":"y"}"#,
+                ),
+                result("t3", "ok", false),
+                text("Changed a.rs."),
+                usage(10, 5),
+            ],
+            PermissionMode::AllowAll,
+            vec![],
+            true,
+        )
+        .await;
+        assert_eq!(code, 0);
+        let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(last["type"], "result");
+        assert_eq!(last["exitCode"], 0);
+        assert_eq!(last["isError"], false);
+        assert_eq!(last["status"], "complete");
+        assert_eq!(
+            last["result"], "Changed a.rs.",
+            "only the text after the last tool call"
+        );
+        assert_eq!(last["filesChanged"], serde_json::json!(["src/a.rs"]));
+        assert_eq!(last["toolCalls"], 3);
+        assert_eq!(last["usage"]["inputTokens"], 10);
+        assert!(last["sessionId"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(last["durationMs"].is_u64());
+    }
+
+    #[tokio::test]
+    async fn a_failed_run_still_ends_with_a_result_record() {
+        let (code, out, _, _) = run(
+            vec![Event::Error {
+                error: "model request failed: 401".into(),
+            }],
+            PermissionMode::AllowAll,
+            vec![],
+            true,
+        )
+        .await;
+        assert_eq!(code, EXIT_FAILED);
+        let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(
+            (last["type"].as_str(), last["exitCode"].as_i64()),
+            (Some("result"), Some(1))
+        );
+        assert_eq!(last["isError"], true);
     }
 
     #[tokio::test]
@@ -898,12 +1064,13 @@ more",
             lines[1],
             "  \u{2717} execute_command cargo test --all  (error: boom)"
         );
+        assert_eq!(lines[2], "  files changed: src/a.rs");
         assert!(
-            lines[2].starts_with("\u{2713} complete \u{b7} 1,234 in / 56 out tokens \u{b7} "),
+            lines[3].starts_with("\u{2713} complete \u{b7} 1,234 in / 56 out tokens \u{b7} "),
             "{}",
-            lines[2]
+            lines[3]
         );
-        assert!(lines[2].ends_with('s'));
+        assert!(lines[3].ends_with('s'));
         assert!(!err.contains("[tool]") && !err.contains("[completion]"));
     }
 
@@ -991,7 +1158,13 @@ more",
             .collect();
         assert_eq!(
             types,
-            ["tool_call", "tool_result", "text_delta", "turn_complete"]
+            [
+                "tool_call",
+                "tool_result",
+                "text_delta",
+                "turn_complete",
+                "result"
+            ]
         );
     }
 
@@ -1216,7 +1389,8 @@ more",
                 "agent_started",
                 "text_delta",
                 "agent_finished",
-                "turn_complete"
+                "turn_complete",
+                "result"
             ]
         );
         assert!(

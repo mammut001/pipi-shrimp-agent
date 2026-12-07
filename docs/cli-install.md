@@ -99,6 +99,31 @@ pipishrimp completions fish > ~/.config/fish/completions/pipishrimp.fish
 `elvish` and `powershell` work the same way. `pipishrimp <command> --help` is the source of truth for
 the options of each command; this document may lag behind it.
 
+## Scripting `run`
+
+- **Piped input** is attached to the task as context: `git diff | pipishrimp run "review this change"`,
+  `cat build.log | pipishrimp run "why does this fail?"`. It is read only from a pipe or a file, up
+  to 1 MB; a pipe that sends nothing for 3 seconds is skipped (redirect `< /dev/null` to skip the
+  wait). `pipishrimp run -` reads the task itself from stdin instead.
+- **`--json`** prints every event as one JSON line, and as the last line one record of the run:
+
+  ```json
+  {"type":"result","sessionId":"...","exitCode":0,"isError":false,"status":"complete",
+   "result":"<the final answer>","filesChanged":["src/a.rs"],"toolCalls":3,
+   "usage":{"inputTokens":1234,"outputTokens":56,...},"costUsd":0.0042,"durationMs":8100}
+  ```
+
+  `status` is `complete`, `accepted`, `rejected`, `goal met`, `goal blocked: ...`, `failed`, ...;
+  `result` is the text after the last tool call; `filesChanged` lists paths written with
+  `write_file` / `edit_file` (changes made by shell commands are not tracked); `costUsd` is an
+  estimate from the price table (`null` when the model is not in it).
+  `pipishrimp run "..." --json | tail -1 | jq -r .result` gets the answer alone.
+- **`--max-rounds N`** (default 50) caps tool-using rounds. Near the end the agent is told how many
+  rounds are left; at the limit it writes a summary of what is done and what is left, and the run
+  exits 1.
+- A call that failed twice with the same arguments is not run a third time until something has
+  changed (a file was written, a command succeeded); the agent is told to try something else.
+
 ## First run: the setup screens
 
 `pipishrimp` (first run), `pipishrimp login` and `/provider` open the same five steps; the title bar says which one

@@ -22,6 +22,7 @@ Examples:
   pipishrimp run \"make the flaky tests stable\" --goal \"npm test passes 3 times in a row\"
                                      run a task headless; exit code 0 only if the command passes
   pipishrimp run \"summarize README.md\" --quiet > summary.txt
+  git diff | pipishrimp run \"review this change\"   piped input is attached as context
   pipishrimp run \"fix the bug\" --json | jq .type
   pipishrimp config show             show provider, model, base URL and whether a key is stored
   pipishrimp models                  list available models (newest first)
@@ -259,7 +260,8 @@ enum PricingCmd {
 enum Command {
     /// Run a task headless and exit (exit code reflects acceptance result)
     Run {
-        /// The task; `-` reads it from stdin
+        /// The task; `-` reads it from stdin. Piped input with a task is attached to it as
+        /// context (`git diff | pipishrimp run "review this"`).
         prompt: String,
         /// Print each event as one JSON line on stdout
         #[arg(long)]
@@ -694,6 +696,25 @@ async fn real_main(cli: Cli) -> i32 {
                     Err(e) => {
                         eprintln!("error: could not read the prompt from stdin: {e}");
                         return EXIT_USAGE;
+                    }
+                }
+            } else if pipishrimp_cli::stdin_ctx::stdin_is_piped() {
+                // `cat log | pipishrimp run "explain this"`: the input is context for the task.
+                use pipishrimp_cli::stdin_ctx as sc;
+                match sc::read_piped(std::io::stdin(), sc::FIRST_DATA_TIMEOUT, sc::CAP_BYTES) {
+                    sc::Piped::Data(input, cut) => {
+                        if cut {
+                            eprintln!(
+                                "note: piped input is longer than {} KB; only the start is used",
+                                sc::CAP_BYTES / 1024
+                            );
+                        }
+                        sc::with_context(&prompt, &input, cut)
+                    }
+                    sc::Piped::Nothing => prompt,
+                    sc::Piped::Silent => {
+                        eprintln!("note: no piped input arrived within 3s; continuing without it (use `< /dev/null` to skip the wait)");
+                        prompt
                     }
                 }
             } else {

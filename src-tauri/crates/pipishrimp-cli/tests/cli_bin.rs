@@ -182,10 +182,17 @@ async fn json_mode_keeps_stdout_pure_and_stderr_empty() {
     let (code, out, err) = run_bin(&["--json"], &[]).await;
     assert_eq!(code, 0);
     assert!(err.is_empty(), "{err}");
-    for l in out.lines() {
-        let v: serde_json::Value = serde_json::from_str(l).unwrap();
-        assert!(v["type"].is_string() && v["seq"].is_number());
+    let lines: Vec<serde_json::Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let (last, events) = lines.split_last().unwrap();
+    for v in events {
+        assert!(v["type"].is_string() && v["seq"].is_number(), "{v}");
     }
+    // The last line is the run's result record.
+    assert_eq!(last["type"], "result", "{last}");
+    assert_eq!(last["exitCode"], 0, "{last}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -455,7 +462,8 @@ async fn max_rounds_stops_a_run_that_never_finishes() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("exceeded max tool rounds (3)"), "{err}");
     assert!(err.contains("--max-rounds"), "{err}");
-    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    // Three tool rounds, then one request to sum up (whose tool calls are not run).
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
 }
 
 /// Killing `research run` must not leave its agent running: the agent sits in its own process
@@ -821,5 +829,61 @@ async fn pricing_update_saves_a_table_and_a_failed_update_keeps_it() {
     assert!(
         out.contains("saved table") && out.contains("(2 active)"),
         "{out}"
+    );
+}
+
+/// `printf ... | pipishrimp run "<task>"`: the piped text reaches the model as context.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn piped_input_is_attached_to_the_task() {
+    use tokio::io::AsyncWriteExt;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(final_turn())
+        .mount(&server)
+        .await;
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args(["run", "why does this fail?", "--no-plugins", "-q"])
+        .current_dir(work.path())
+        .env("HOME", data.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(b"thread main panicked: index out of bounds\n")
+        .await
+        .unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().await.unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reqs = server.received_requests().await.unwrap();
+    let body = String::from_utf8_lossy(&reqs[0].body);
+    assert!(
+        body.contains(
+            r"why does this fail?\n\n<stdin>\nthread main panicked: index out of bounds\n</stdin>"
+        ),
+        "{body}"
     );
 }

@@ -20,6 +20,7 @@ pub mod plugin_trust;
 pub mod relay;
 pub mod research;
 pub mod session;
+pub mod stdin_ctx;
 pub mod tui;
 
 pub use model_hint::model_error_hint;
