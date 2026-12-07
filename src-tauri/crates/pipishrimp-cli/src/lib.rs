@@ -8,6 +8,7 @@ pub mod demo;
 pub mod goal;
 pub mod headless;
 pub mod launcher;
+pub mod mcp_add;
 #[cfg(test)]
 pub mod mock;
 pub mod model_hint;

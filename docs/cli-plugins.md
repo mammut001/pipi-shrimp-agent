@@ -196,6 +196,21 @@ Review the following in {{workdir}}: {{args}}
 
 ## MCP server plugins
 
+**The quick way:** `pipishrimp mcp add <name> [options] -- <command> [args...]` wraps one MCP server in a plugin
+and installs it (it asks nothing: you typed the command). Its tools appear as `<name>__mcp__<tool>`; manage it with
+`pipishrimp plugin info|disable|remove <name>`; running `mcp add` again with the same name replaces it.
+
+```sh
+pipishrimp mcp add github --pass-env GITHUB_TOKEN -- npx -y @modelcontextprotocol/server-github
+pipishrimp mcp add notes -e NOTES_DIR=/home/me/notes -- /opt/notes-mcp/bin/server --stdio
+```
+
+`-e KEY=VALUE` stores a value in the installed manifest; `--pass-env KEY` passes your own variable through when the
+server starts (use it for tokens). `--timeout <secs>` sets the per-call limit (default 60). A command given as a path
+gets a small wrapper script inside the package. Everything below about servers (environment, permissions, logs,
+failures) applies to it.
+
+
 A plugin can ship [MCP](https://modelcontextprotocol.io) servers. Each `[[mcp_servers]]` entry:
 
 ```toml

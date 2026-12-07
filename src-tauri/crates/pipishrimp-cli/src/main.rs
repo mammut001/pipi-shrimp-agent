@@ -39,6 +39,8 @@ Examples:
   pipishrimp plugin update --check   show which installed plugins have a newer version
   pipishrimp plugin list             installed plugins; also: info|enable|disable|remove|update|refresh|pack
   pipishrimp run \"/review the auth module\"   run a plugin slash command headless (--no-plugins disables)
+  pipishrimp mcp add github --pass-env GITHUB_TOKEN -- npx -y @modelcontextprotocol/server-github
+                                     use an MCP server (installed as a plugin)
   pipishrimp doctor                  check config, keychain, provider reachability and storage
   pipishrimp logout --provider groq  forget a saved key
   pipishrimp completions zsh         print tab completion for bash, zsh, fish, elvish or powershell
@@ -258,6 +260,27 @@ enum TrustCmd {
 }
 
 #[derive(Subcommand)]
+enum McpCmd {
+    /// Add (or replace) an MCP server, installed as a one-server plugin named <NAME>
+    Add {
+        /// Name for the server (lowercase letters, digits, -); its tools are <NAME>__mcp__<tool>
+        name: String,
+        /// `-e KEY=VALUE`: a variable for the server (stored in its plugin.toml)
+        #[arg(short = 'e', long = "env", value_name = "KEY=VALUE")]
+        env: Vec<String>,
+        /// A variable passed through from your environment (for tokens and keys)
+        #[arg(long = "pass-env", value_name = "KEY")]
+        pass_env: Vec<String>,
+        /// Seconds one tool call may take (1-300)
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+        /// The server's command and arguments, after `--`
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum PricingCmd {
     /// Which price table is in use and how old it is
     Status,
@@ -393,6 +416,11 @@ enum Command {
     Research {
         #[command(subcommand)]
         action: ResearchCmd,
+    },
+    /// Use an MCP server: `pipishrimp mcp add github -- npx -y @modelcontextprotocol/server-github`
+    Mcp {
+        #[command(subcommand)]
+        action: McpCmd,
     },
     /// Print the man page (roff): `pipishrimp man | man -l -`
     Man,
@@ -684,6 +712,26 @@ async fn real_main(cli: Cli) -> i32 {
         ),
         Some(Command::Plugin { action }) => plugin(action).await,
         Some(Command::Research { action }) => research(action).await,
+        Some(Command::Mcp {
+            action:
+                McpCmd::Add {
+                    name,
+                    env,
+                    pass_env,
+                    timeout,
+                    command,
+                },
+        }) => pipishrimp_cli::mcp_add::add(
+            &pipishrimp_cli::mcp_add::McpAdd {
+                name,
+                command,
+                env,
+                pass_env,
+                timeout_secs: timeout,
+            },
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        ),
         Some(Command::Man) => {
             use clap::CommandFactory;
             let mut buf = Vec::new();
