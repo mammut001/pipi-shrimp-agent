@@ -1051,3 +1051,64 @@ async fn run_continue_and_session_pick_up_a_conversation() {
         body.contains("PINEAPPLE") && body.contains("which word?") && body.contains("and now?")
     );
 }
+
+/// `run -C <dir>` works in that folder (its AGENTS.md, tools and session folder) and
+/// `--append-system-prompt` reaches the system prompt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn run_in_another_folder_with_extra_instructions() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(final_turn())
+        .mount(&server)
+        .await;
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(other.path().join("AGENTS.md"), "Always answer in haiku.").unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .arg("run")
+        .arg("hi")
+        .arg("--no-plugins")
+        .arg("-C")
+        .arg(other.path())
+        .args(["--append-system-prompt", "Reply in French."])
+        .current_dir(elsewhere.path())
+        .env("HOME", data.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .env_remove("PIPISHRIMP_NO_CONTEXT_FILES")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body =
+        String::from_utf8_lossy(&server.received_requests().await.unwrap()[0].body).into_owned();
+    assert!(
+        body.contains("Always answer in haiku."),
+        "AGENTS.md of the -C folder"
+    );
+    assert!(body.contains("Reply in French."));
+    let other_path = other.path().canonicalize().unwrap();
+    assert!(
+        body.contains(&*other_path.to_string_lossy())
+            || body.contains(&*other.path().to_string_lossy()),
+        "work folder in the environment block"
+    );
+}

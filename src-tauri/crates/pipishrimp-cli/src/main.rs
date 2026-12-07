@@ -307,6 +307,12 @@ enum Command {
         /// Continue this session (an id from `/sessions` or a `--json` result's sessionId)
         #[arg(long, value_name = "ID")]
         session: Option<String>,
+        /// Run in this folder instead of the current one (like `git -C`)
+        #[arg(short = 'C', long = "cd", value_name = "DIR")]
+        cd: Option<std::path::PathBuf>,
+        /// Extra instructions added to the system prompt for this run
+        #[arg(long, value_name = "TEXT")]
+        append_system_prompt: Option<String>,
         /// Do not attach piped stdin to the task (for `while read` loops and wrappers that leave
         /// stdin open; also PIPISHRIMP_NO_STDIN=1)
         #[arg(long)]
@@ -770,6 +776,8 @@ async fn real_main(cli: Cli) -> i32 {
             json,
             continue_session,
             session,
+            cd,
+            append_system_prompt,
             no_stdin,
             accept,
             permission_mode,
@@ -783,6 +791,12 @@ async fn real_main(cli: Cli) -> i32 {
             max_rounds,
             goal,
         }) => {
+            if let Some(dir) = &cd {
+                if let Err(e) = std::env::set_current_dir(dir) {
+                    eprintln!("error: cannot work in {}: {e}", dir.display());
+                    return EXIT_USAGE;
+                }
+            }
             let prompt = if prompt == "-" {
                 let mut text = String::new();
                 match std::io::Read::read_to_string(&mut std::io::stdin(), &mut text) {
@@ -834,6 +848,7 @@ async fn real_main(cli: Cli) -> i32 {
                     (quiet, verbose),
                     (orchestrate, worker_model),
                     (max_rounds, goal.filter(|g| !g.trim().is_empty())),
+                    append_system_prompt.filter(|t| !t.trim().is_empty()),
                     match (continue_session, session) {
                         (_, Some(id)) => pipishrimp_cli::session::SessionPick::Id(id),
                         (true, None) => pipishrimp_cli::session::SessionPick::Latest,
@@ -1141,6 +1156,7 @@ async fn run(
     (quiet, verbose): (bool, bool),
     (orchestrate, worker_model): (bool, Option<String>),
     (max_rounds, goal): (Option<u32>, Option<String>),
+    append_system_prompt: Option<String>,
     session: pipishrimp_cli::session::SessionPick,
 ) -> i32 {
     let store = secrets::default_store();
@@ -1188,6 +1204,7 @@ async fn run(
         max_tool_rounds: max_rounds,
         goal,
         session,
+        append_system_prompt,
         ..RunOptions::new(prompt, permission_mode)
     };
     run_headless(

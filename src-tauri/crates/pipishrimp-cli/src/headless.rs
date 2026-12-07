@@ -41,6 +41,8 @@ pub struct RunOptions {
     pub goal: Option<String>,
     /// `-c` / `--session <id>`: continue a session instead of starting one.
     pub session: session::SessionPick,
+    /// `--append-system-prompt`: added to the system prompt of every turn of this run.
+    pub append_system_prompt: Option<String>,
 }
 
 impl RunOptions {
@@ -59,6 +61,7 @@ impl RunOptions {
             max_tool_rounds: None,
             goal: None,
             session: Default::default(),
+            append_system_prompt: None,
         }
     }
 }
@@ -343,6 +346,7 @@ pub async fn run_headless<O: Write, E: Write>(
         params.model = opts.resolved.as_ref().map(|r| r.model.clone());
         params.overrides.system_prompt = opts.context.system_prompt();
         params.overrides.max_tool_rounds = opts.max_tool_rounds;
+        params.overrides.system_prompt_suffix = opts.append_system_prompt.clone();
         crate::client::with_orchestrator(params, opts.orchestrator.clone())
     };
     if let Err(e) = client.turn_send(build_params(&prompt)).await {
