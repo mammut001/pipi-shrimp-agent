@@ -9,6 +9,18 @@ use std::time::Duration;
 
 pub const CAP_BYTES: usize = 1024 * 1024;
 pub const FIRST_DATA_TIMEOUT: Duration = Duration::from_secs(3);
+/// `PIPISHRIMP_STDIN_WAIT=<seconds>`: wait longer for a slow producer
+/// (`cargo test 2>&1 | pipishrimp run "why does it fail?"`).
+pub const WAIT_ENV: &str = "PIPISHRIMP_STDIN_WAIT";
+
+/// How long to wait for the first piped byte.
+pub fn first_data_timeout() -> Duration {
+    std::env::var(WAIT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(FIRST_DATA_TIMEOUT)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Piped {

@@ -33,6 +33,12 @@ pub fn error_hint(error_text: &str, model: &str) -> Option<String> {
     if let Some(h) = model_error_hint(error_text, model) {
         return Some(h);
     }
+    // The core's own limits are not provider errors (and their numbers are not HTTP statuses).
+    if error_text.contains("exceeded max tool rounds")
+        || error_text.contains("context window exceeded")
+    {
+        return None;
+    }
     let t = error_text.to_lowercase();
     let status = |code: &str| {
         t.match_indices(code).any(|(i, _)| {
@@ -55,10 +61,14 @@ pub fn error_hint(error_text: &str, model: &str) -> Option<String> {
         return Some("hint: the provider rejected the API key. Run `pipishrimp login` to enter it again (or check the key's environment variable).".into());
     }
     if any(&[
-        "insufficient",
+        "insufficient_quota",
+        "insufficient balance",
+        "insufficient credit",
+        "insufficient funds",
         "credit balance",
-        "billing",
-        "quota",
+        "billing details",
+        "billing account",
+        "exceeded your current quota",
         "payment required",
     ]) || status("402")
     {
@@ -115,6 +125,11 @@ mod tests {
         // numbers inside other numbers or words are not statuses
         assert_eq!(error_hint("wrote 14012 bytes to file4011", "m"), None);
         assert_eq!(error_hint("tool failed: exit 1", "m"), None);
+        assert_eq!(error_hint("exceeded max tool rounds (500)", "m"), None);
+        assert!(h("HTTP 403: insufficient permissions for this model").contains("not allowed"));
+        assert!(
+            h("You exceeded your current quota, please check your plan").contains("out of credit")
+        );
     }
 
     #[test]

@@ -106,7 +106,8 @@ the options of each command; this document may lag behind it.
 
 - **Piped input** is attached to the task as context: `git diff | pipishrimp run "review this change"`,
   `cat build.log | pipishrimp run "why does this fail?"`. It is read only from a pipe or a file, up
-  to 1 MB; a pipe that sends nothing for 3 seconds is skipped. In a shell loop that feeds tasks
+  to 1 MB; a pipe that sends nothing for 3 seconds is skipped (`PIPISHRIMP_STDIN_WAIT=600` waits longer, for
+  `cargo test 2>&1 | pipishrimp run "why does it fail?"`). In a shell loop that feeds tasks
   through stdin (`while read t; do pipishrimp run "$t"; done < tasks.txt`) pass `--no-stdin` (or set
   `PIPISHRIMP_NO_STDIN=1`, or redirect `< /dev/null`), otherwise the first run takes the remaining
   lines as its context. `pipishrimp run -` reads the task itself from stdin instead. Commands the

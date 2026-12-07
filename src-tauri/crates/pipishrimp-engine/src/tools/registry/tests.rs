@@ -321,3 +321,33 @@ async fn search_files_works_with_or_without_ripgrep_and_honours_glob() {
     );
     let _ = std::fs::remove_dir_all(work_dir);
 }
+
+/// With ripgrep installed, the rg path itself must work (it used to fail on every call with an
+/// option rg does not have). Skipped where rg is missing.
+#[tokio::test]
+async fn search_files_through_ripgrep_when_it_is_installed() {
+    if std::process::Command::new("rg")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("rg not installed: skipped");
+        return;
+    }
+    let mut registry = ToolRegistry::new();
+    register_builtin_tools(&mut registry);
+    let work_dir = std::env::temp_dir().join(format!("pipi-registry-rg-real-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&work_dir).unwrap();
+    std::fs::write(work_dir.join("a.rs"), "fn needle() {}\n").unwrap();
+    let mut request = make_request("search_files", serde_json::json!({"pattern": "needle"}));
+    request.work_dir = Some(work_dir.to_string_lossy().to_string());
+    request.source = super::super::ToolExecutionSource::AssistantToolCall;
+    let r = registry.execute_with_context(&request, None).await.unwrap();
+    assert!(!r.is_error, "{}", r.content);
+    assert!(
+        r.content.contains("a.rs:1:fn needle()") && !r.content.contains("ripgrep is not installed"),
+        "{}",
+        r.content
+    );
+    let _ = std::fs::remove_dir_all(work_dir);
+}

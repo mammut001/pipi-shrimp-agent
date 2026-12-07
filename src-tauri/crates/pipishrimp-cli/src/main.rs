@@ -741,7 +741,7 @@ async fn real_main(cli: Cli) -> i32 {
             {
                 // `cat log | pipishrimp run "explain this"`: the input is context for the task.
                 use pipishrimp_cli::stdin_ctx as sc;
-                match sc::read_piped(std::io::stdin(), sc::FIRST_DATA_TIMEOUT, sc::CAP_BYTES) {
+                match sc::read_piped(std::io::stdin(), sc::first_data_timeout(), sc::CAP_BYTES) {
                     sc::Piped::Data(input, cut) => {
                         if cut {
                             eprintln!(
@@ -753,7 +753,7 @@ async fn real_main(cli: Cli) -> i32 {
                     }
                     sc::Piped::Nothing => prompt,
                     sc::Piped::Silent => {
-                        eprintln!("note: no piped input arrived within 3s; continuing without it (--no-stdin or `< /dev/null` skips the wait)");
+                        eprintln!("note: no piped input arrived in time; continuing without it (PIPISHRIMP_STDIN_WAIT=<seconds> waits longer for a slow command; --no-stdin or `< /dev/null` skips the wait)");
                         prompt
                     }
                 }

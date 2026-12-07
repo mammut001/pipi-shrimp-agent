@@ -39,14 +39,15 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
 
             let glob = args.get("glob").and_then(|v| v.as_str()).filter(|g| !g.trim().is_empty());
 
-            // Use Rust's regex engine (no PCRE). Without ripgrep the same search runs through grep.
+            // ripgrep's default engine is the linear-time Rust regex engine (there is no
+            // `--engine rust`: that value made every search fail). Without ripgrep the same
+            // search runs through grep.
             let mut cmd = std::process::Command::new("rg");
             cmd.arg("--line-number")
                 .arg("--no-heading")
+                .arg("--color=never")
                 .arg("--max-count")
-                .arg("50")
-                .arg("--engine")
-                .arg("rust");
+                .arg("50");
             if let Some(g) = glob {
                 cmd.arg("--glob").arg(g);
             }

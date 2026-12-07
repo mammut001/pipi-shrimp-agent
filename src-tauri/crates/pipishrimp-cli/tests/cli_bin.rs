@@ -855,6 +855,8 @@ async fn piped_input_is_attached_to_the_task() {
     .unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
         .args(["run", "why does this fail?", "--no-plugins", "-q"])
+        // A loaded test machine can be slow to start the child.
+        .env("PIPISHRIMP_STDIN_WAIT", "60")
         .current_dir(work.path())
         .env("HOME", data.path())
         .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
