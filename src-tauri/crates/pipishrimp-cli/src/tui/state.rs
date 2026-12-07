@@ -140,6 +140,8 @@ pub enum Action {
     Offer(super::offer::OfferEffect),
     /// The orchestrator panel saved new settings: tell the core.
     OrchSync(crate::onboarding::config::OrchestratorSettings),
+    /// `!command`: run it in the working folder now (the user's own command, not the agent's).
+    Shell(String),
 }
 
 /// What a cache read costs relative to a normal input token (Anthropic: 10%).
@@ -226,6 +228,8 @@ pub struct ChatState {
     pub mode: ChatMode,
     /// Permission prompts waiting behind `pending` (several workers can ask at once).
     pub pending_more: std::collections::VecDeque<PendingPermission>,
+    /// Output of `!command`s run since the last message: sent with the next one as context.
+    pub shell_context: Vec<String>,
 }
 
 /// The chat's permission mode.
@@ -300,6 +304,9 @@ impl ChatMode {
     }
 }
 
+/// Most characters of one `!command` output sent to the model (the end is kept).
+pub const SHELL_CONTEXT_CHARS: usize = 8000;
+
 /// How long a first Ctrl-C waits for the second one that quits.
 pub const QUIT_WINDOW: std::time::Duration = std::time::Duration::from_millis(2000);
 
@@ -312,6 +319,7 @@ Keys
   Esc              clear input (cancels the turn when the input is empty)
   Ctrl-L           redraw          Ctrl-T  expand/collapse tool output
   Shift-Tab        cycle the mode: turbo, plan, ask, read-only (also /mode)
+  !command         run a shell command here; its output goes with your next message
   PageUp/PageDown  scroll
   Ctrl-G           focus the agents panel (orchestrator): Up/Down select, Enter opens the
                    worker's live transcript (Esc back), x cancels it, Space folds, Esc/Tab leaves
@@ -486,6 +494,45 @@ impl ChatState {
         self.notice(format!(
             "{why}: your queued message is back in the input (Enter sends it)"
         ));
+    }
+
+    /// Record a finished `!command`: shown as a tool block, and kept for the next message.
+    pub fn shell_done(&mut self, cmd: &str, output: &str, code: Option<i32>) {
+        let failed = code != Some(0);
+        let status = match code {
+            Some(0) => String::new(),
+            Some(c) => format!("exit {c}\n"),
+            None => "did not finish (timed out or killed)\n".into(),
+        };
+        self.blocks.push(Block::Tool {
+            id: format!("shell-{}", self.blocks.len()),
+            name: "!".into(),
+            args: cmd.to_string(),
+            result: Some((format!("{status}{output}"), failed)),
+            collapsed: true,
+        });
+        let tail: String = {
+            let n = output.chars().count();
+            output
+                .chars()
+                .skip(n.saturating_sub(SHELL_CONTEXT_CHARS))
+                .collect()
+        };
+        let exit = code.map_or("none".to_string(), |c| c.to_string());
+        self.shell_context.push(format!(
+            "<shell command=\"{}\" exit=\"{exit}\">\n{}\n</shell>",
+            cmd.replace('"', "'"),
+            tail.trim_end()
+        ));
+    }
+
+    /// The prompt with the `!command` outputs since the last message in front (and forgets them).
+    pub fn with_shell_context(&mut self, prompt: &str) -> String {
+        if self.shell_context.is_empty() {
+            return prompt.to_string();
+        }
+        let ctx = std::mem::take(&mut self.shell_context).join("\n");
+        format!("I ran these commands myself:\n{ctx}\n\n{prompt}")
     }
 
     /// Show a permission prompt now, or after the one already showing.
@@ -1175,6 +1222,19 @@ impl ChatState {
                 if text.is_empty() {
                     return Action::None;
                 }
+                if let Some(cmd) = text.strip_prefix('!').map(str::trim) {
+                    if cmd.is_empty() {
+                        return Action::None;
+                    }
+                    if self.busy {
+                        self.notice("a turn is running: run ! commands between turns");
+                        return Action::None;
+                    }
+                    let cmd = cmd.to_string();
+                    self.history.push(&text);
+                    self.input.clear();
+                    return Action::Shell(cmd);
+                }
                 if let Some(cmd) = parse_command(&text) {
                     self.input.clear();
                     if let Command::Mode(arg) = &cmd {
@@ -1446,6 +1506,34 @@ mod tests {
         );
         // Typing is unaffected: Shift-Tab never inserts anything.
         assert!(s.input.is_empty());
+    }
+
+    #[test]
+    fn bang_runs_a_shell_command_and_its_output_rides_with_the_next_message() {
+        let mut s = st();
+        type_str(&mut s, "!git status");
+        assert_eq!(
+            s.on_key(key(KeyCode::Enter)),
+            Action::Shell("git status".into())
+        );
+        assert!(s.input.is_empty());
+        s.shell_done("git status", "On branch main\nnothing to commit\n", Some(0));
+        assert!(
+            matches!(s.blocks.last(), Some(Block::Tool { name, result: Some((_, false)), .. }) if name == "!")
+        );
+        let p = s.with_shell_context("why is it clean?");
+        assert!(p.starts_with("I ran these commands myself:\n<shell command=\"git status\" exit=\"0\">\nOn branch main"), "{p}");
+        assert!(p.ends_with("</shell>\n\nwhy is it clean?"), "{p}");
+        assert_eq!(s.with_shell_context("again"), "again", "sent once");
+        // while a turn runs: not run
+        s.begin_turn("x");
+        type_str(&mut s, "!ls");
+        assert_eq!(s.on_key(key(KeyCode::Enter)), Action::None);
+        // a lone ! is nothing
+        s.busy = false;
+        s.input.clear();
+        type_str(&mut s, "!");
+        assert_eq!(s.on_key(key(KeyCode::Enter)), Action::None);
     }
 
     #[test]

@@ -294,6 +294,8 @@ async fn run(
                             request_arg_data(&mut chat, client.as_ref(), &int_tx);
                             if let (Action::Submit(text), Some(p)) = (&action, &hist_path) {
                                 input::append_history(p, text);
+                            } else if let (Action::Shell(cmd), Some(p)) = (&action, &hist_path) {
+                                input::append_history(p, &format!("!{cmd}"));
                             } else if chat.queued.len() > queued_before {
                                 if let (Some(p), Some(t)) = (&hist_path, chat.queued.last()) {
                                     input::append_history(p, t);
@@ -524,6 +526,41 @@ async fn send_user_turn(
     try_send_user_turn(chat, client, display, prompt).await;
 }
 
+/// `!command`: the user's own command, in the working folder, with a 2-minute limit. Output is
+/// stdout and stderr together, without terminal colours.
+async fn run_user_shell(dir: &std::path::Path, cmd: &str) -> (String, Option<i32>) {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+    let child = tokio::process::Command::new(shell)
+        .arg("-c")
+        .arg(format!("{cmd} 2>&1"))
+        .current_dir(dir)
+        .env("NO_COLOR", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(std::time::Duration::from_secs(120), child).await {
+        Ok(Ok(out)) => {
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            const MAX: usize = 20_000;
+            let n = text.chars().count();
+            let text = if n > MAX {
+                format!(
+                    "[{} characters cut]\n{}",
+                    n - MAX,
+                    text.chars().skip(n - MAX).collect::<String>()
+                )
+            } else {
+                text
+            };
+            (text, out.status.code())
+        }
+        Ok(Err(e)) => (format!("could not run it: {e}"), None),
+        Err(_) => ("stopped after 2 minutes".into(), None),
+    }
+}
+
 /// [`send_user_turn`] that says whether the turn was sent.
 async fn try_send_user_turn(
     chat: &mut ChatState,
@@ -543,7 +580,8 @@ async fn try_send_user_turn(
         }
     }
     chat.begin_turn(display);
-    let mut params = turn_params(&sid, prompt, Some(chat.mode.permission()), vec![]);
+    let prompt = chat.with_shell_context(prompt);
+    let mut params = turn_params(&sid, &prompt, Some(chat.mode.permission()), vec![]);
     params.model = chat.model.clone();
     params.overrides.system_prompt = chat.context.system_prompt();
     params.overrides.system_prompt_suffix = chat.mode.prompt_suffix().map(str::to_string);
@@ -935,6 +973,15 @@ async fn handle_action(
         Action::Offer(effect) => handle_offer_effect(effect, chat, client, svc).await,
         Action::OrchSync(s) => sync_orchestrator(chat, client.as_ref(), &s).await,
         Action::Submit(text) => send_user_turn(chat, client, &text, &text).await,
+        Action::Shell(cmd) => {
+            let dir = chat
+                .cwd
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_default();
+            let (output, code) = run_user_shell(&dir, &cmd).await;
+            chat.shell_done(&cmd, &output, code);
+        }
         Action::Command(cmd) => match cmd {
             Command::Help => {
                 let t = super::state::help_text(&chat.catalog);

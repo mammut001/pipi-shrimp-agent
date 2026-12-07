@@ -195,6 +195,17 @@ field) can still restrict a run:
 | `deny` | Every tool call is refused; the model can only answer in text. |
 | `ask` | Risky tools need an approval; `run` has nobody to ask, so they are refused. |
 
+## In the chat
+
+- `!command` runs a shell command in the working folder right away (your command, not the agent's: no
+  confirmation). Its output is shown and goes with your next message as context, so
+  `!cargo test` then "fix what fails" works.
+- `/diff` lists the files changed since the last commit with their line counts; `/diff <path>` or `/diff all`
+  shows the diff.
+- Enter while the agent is working queues the message; it is sent when the turn ends (Up takes it back).
+- Ctrl-C cancels a running turn; when idle it clears the input, and twice on an empty input quits. Esc on an
+  empty input also cancels.
+
 ## Sessions
 
 Every chat is saved (the same database the desktop app uses). `pipishrimp -c` (`--continue`) picks up the
