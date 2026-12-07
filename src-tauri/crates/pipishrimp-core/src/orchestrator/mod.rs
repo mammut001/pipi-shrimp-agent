@@ -557,15 +557,28 @@ impl Orchestrator {
                 .or_else(|| s.orch_model.clone());
             // The worker is another coding agent when the profile says so (`agent`), or when the
             // model chosen for it reads `agent:<name>` (the panel and `workerModels` write that).
-            let agent_name = profile.and_then(|p| p.agent.clone()).or_else(|| {
-                model
-                    .as_deref()
-                    .and_then(|m| m.strip_prefix(pipishrimp_protocol::EXTERNAL_AGENT_PREFIX))
-                    .map(str::to_string)
-            });
-            let profile_agent = match agent_name {
+            // `agent:<name>:<model>` (or a profile's `model` next to its `agent`) picks the model the
+            // agent itself runs with; without one it uses its own default.
+            let agent_choice: Option<(String, Option<String>)> =
+                match profile.and_then(|p| p.agent.clone()) {
+                    // only a model meant for this worker, never the inherited default worker model
+                    Some(name) => Some((
+                        name,
+                        args.model
+                            .clone()
+                            .filter(|m| {
+                                !m.trim().is_empty() && external::parse_agent_model(m).is_none()
+                            })
+                            .or_else(|| profile.and_then(|p| p.model.clone())),
+                    )),
+                    None => model
+                        .as_deref()
+                        .and_then(external::parse_agent_model)
+                        .map(|(name, m)| (name.to_string(), m.map(str::to_string))),
+                };
+            let profile_agent = match agent_choice {
                 None => None,
-                Some(name) => {
+                Some((name, agent_model)) => {
                     if !matches!(role, AgentRole::Code | AgentRole::General) {
                         return Err(format!(
                             "spawn_agent: an external agent cannot run the role {} (its permissions cannot be limited); use code or general",
@@ -582,7 +595,8 @@ impl Orchestrator {
                                 format!(
                                     "spawn_agent: the external agent '{name}' is not installed here or has no verified unattended mode (see `pipishrimp agents`)"
                                 )
-                            })?,
+                            })
+                            .map(|f| (f, agent_model))?,
                     )
                 }
             };
@@ -628,7 +642,8 @@ impl Orchestrator {
             role,
             profile: args.profile.clone(),
             model: match &profile_agent {
-                Some(f) => format!("external: {}", f.agent.binary),
+                Some((f, Some(m))) => format!("external: {} · {m}", f.agent.binary),
+                Some((f, None)) => format!("external: {}", f.agent.binary),
                 None => model_str
                     .clone()
                     .or(orch_model.clone())
@@ -746,7 +761,7 @@ impl Orchestrator {
         w.state.lock().unwrap().started_at = Some(Instant::now());
         throttle.offer(AgentActivityKind::Status, "started".into());
 
-        if let Some(found) = external {
+        if let Some((found, agent_model)) = external {
             let mut message = prompts::worker_user_message(&w.task, &context);
             if let Some(extra) = profile_prompt.as_deref().filter(|t| !t.trim().is_empty()) {
                 message = format!("{}\n\n{message}", extra.trim());
@@ -759,6 +774,7 @@ impl Orchestrator {
                 .run_external(
                     &w,
                     found,
+                    agent_model,
                     message,
                     work_dir,
                     Duration::from_secs(cfg.worker_timeout_secs),
@@ -890,6 +906,7 @@ impl Orchestrator {
         &self,
         w: &Arc<Worker>,
         found: Found,
+        agent_model: Option<String>,
         message: String,
         work_dir: Option<String>,
         limit: Duration,
@@ -901,7 +918,7 @@ impl Orchestrator {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let mut handle = tokio::task::spawn_blocking(move || {
-            external::run_task(&found, &message, &dir, limit, &flag)
+            external::run_task(&found, &message, agent_model.as_deref(), &dir, limit, &flag)
         });
         let joined = tokio::select! {
             r = &mut handle => r,
@@ -1101,8 +1118,8 @@ struct WorkerJob {
     context: Vec<String>,
     sem: Arc<Semaphore>,
     locks: Arc<LockRegistry>,
-    /// Set when the profile runs another coding agent instead of a model.
-    external: Option<Found>,
+    /// Set when the worker is another coding agent instead of a model (and the model it runs with).
+    external: Option<(Found, Option<String>)>,
     work_dir: Option<String>,
 }
 

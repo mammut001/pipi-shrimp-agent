@@ -2132,7 +2132,8 @@ async fn an_agent_chosen_as_a_role_model_runs_that_agent_and_read_only_roles_ref
     let fake = bin.path().join("agy");
     std::fs::write(
         &fake,
-        "#!/bin/sh\necho fixed > state.txt\necho done by agy\n",
+        // reports the arguments it got, so the model flag can be checked
+        "#!/bin/sh\necho fixed > state.txt\necho \"done by agy with $*\"\n",
     )
     .unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2140,7 +2141,8 @@ async fn an_agent_chosen_as_a_role_model_runs_that_agent_and_read_only_roles_ref
     std::env::set_var("PATH", format!("{}:{old_path}", bin.path().display()));
 
     let mut c = cfg();
-    c.worker_models.insert("code".into(), "agent:agy".into());
+    c.worker_models
+        .insert("code".into(), "agent:agy:gemini-4-neon-high".into());
     assert!(c.validate().is_ok());
     let r = profile_rig(c).await;
     let ctx = ToolContext {
@@ -2177,11 +2179,19 @@ async fn an_agent_chosen_as_a_role_model_runs_that_agent_and_read_only_roles_ref
     std::env::set_var("PATH", old_path);
     assert!(waited.content.contains("done by agy"), "{}", waited.content);
     assert!(
+        waited.content.contains("--model gemini-4-neon-high"),
+        "{}",
+        waited.content
+    );
+    assert!(
         waited.content.contains("on branch relay/"),
         "{}",
         waited.content
     );
-    assert_eq!(r.rt.agents(&r.session)[0].model, "external: agy");
+    assert_eq!(
+        r.rt.agents(&r.session)[0].model,
+        "external: agy · gemini-4-neon-high"
+    );
     assert_eq!(
         std::fs::read_to_string(repo.path().join("state.txt")).unwrap(),
         "broken\n"

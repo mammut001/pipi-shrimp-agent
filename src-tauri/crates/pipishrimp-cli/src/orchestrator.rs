@@ -46,7 +46,7 @@ pub fn set_worker_model(
     let role = role.trim().to_lowercase();
     let model = model.trim();
     let clear = matches!(model.to_lowercase().as_str(), "" | "none" | "unset");
-    if let Some(agent) = model.strip_prefix(pipishrimp_protocol::EXTERNAL_AGENT_PREFIX) {
+    if let Some((agent, _)) = pipishrimp_core::external::parse_agent_model(model) {
         if !matches!(role.as_str(), "code" | "general") {
             return Err(
                 "an external agent can only run the roles code and general (its permissions cannot be limited)"

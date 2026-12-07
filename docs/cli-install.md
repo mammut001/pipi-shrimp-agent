@@ -241,8 +241,11 @@ main agent is told which profiles exist and can start one with `spawn_agent prof
 
 You can also choose one in the `/orchestrate` panel: on the `code` and `general` tabs (and on the tab of a
 profile with one of those roles) the coding agents found on this machine are listed right after `inherit`
-(`agent:claude`, `agent:agy`, `agent:cursor-agent`); pick one with Enter. The other tabs do not offer them. In the
-config this is `workerModels.code = "agent:claude"`.
+(`agent:claude`, `agent:agy`, `agent:cursor-agent`). Enter on one opens that agent's own model list: its default
+first, then the models it offers (`agy` and `cursor-agent` print their own list, fetched in the background;
+`claude` offers `sonnet`, `opus`, `haiku` and your provider's claude ids; you can also type any model id). The
+other tabs do not offer agents. In the config this is `workerModels.code = "agent:claude"` or
+`"agent:agy:claude-sonnet-5-5-medium"`; for a profile, `agent` plus `model`.
 
 A profile can also run another coding agent instead of a model: `/orchestrate profile agent tester claude`
 (`claude`, `agy` or `cursor-agent`; `none` goes back to a model; only for the roles `code` and `general`,

@@ -30,6 +30,9 @@ pub struct KnownAgent {
     /// standing for the task. Only filled in for tools this was actually run with; `pipishrimp relay`
     /// refuses the others rather than guess flags that give a stranger write access.
     pub unattended: Option<&'static [&'static str]>,
+    /// The flag that picks the model for one run (`--model`), for the tools that have one and
+    /// were checked to accept the names their own model list prints.
+    pub model_flag: Option<&'static str>,
 }
 
 pub const KNOWN: &[KnownAgent] = &[
@@ -40,6 +43,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: None,
         models: None,
         unattended: Some(&["-p", "{prompt}", "--permission-mode", "auto"]),
+        model_flag: Some("--model"),
     },
     KnownAgent {
         name: "Antigravity",
@@ -48,6 +52,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: Some("agy acp"),
         models: Some("agy models"),
         unattended: Some(&["-p", "{prompt}", "--mode", "auto"]),
+        model_flag: Some("--model"),
     },
     KnownAgent {
         name: "Command Code",
@@ -56,6 +61,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: Some("cmd acp"),
         models: Some("cmd --list-models"),
         unattended: None,
+        model_flag: None,
     },
     KnownAgent {
         name: "Grok",
@@ -64,6 +70,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: None,
         models: Some("grok models"),
         unattended: None,
+        model_flag: None,
     },
     KnownAgent {
         name: "opencode",
@@ -72,6 +79,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: Some("opencode acp"),
         models: Some("opencode models"),
         unattended: None,
+        model_flag: None,
     },
     KnownAgent {
         name: "Cursor Agent",
@@ -80,6 +88,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: None,
         models: Some("cursor-agent models"),
         unattended: Some(&["-p", "{prompt}", "--force", "--sandbox", "enabled"]),
+        model_flag: Some("--model"),
     },
     KnownAgent {
         name: "Qwen Code",
@@ -88,6 +97,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: None,
         models: None,
         unattended: None,
+        model_flag: None,
     },
     KnownAgent {
         name: "GitHub Copilot CLI",
@@ -96,6 +106,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: Some("copilot --acp"),
         models: None,
         unattended: None,
+        model_flag: None,
     },
 ];
 
@@ -415,12 +426,74 @@ pub fn unattended_argv(agent: &KnownAgent, prompt: &str) -> Vec<String> {
         .collect()
 }
 
+/// Like [`unattended_argv`], plus the model flag when a model was chosen and the tool has one.
+pub fn unattended_argv_with_model(
+    agent: &KnownAgent,
+    prompt: &str,
+    model: Option<&str>,
+) -> Vec<String> {
+    let mut argv = unattended_argv(agent, prompt);
+    if let (Some(flag), Some(m)) = (agent.model_flag, model.filter(|m| !m.trim().is_empty())) {
+        argv.push(flag.to_string());
+        argv.push(m.trim().to_string());
+    }
+    argv
+}
+
+/// `agent:<name>` or `agent:<name>:<model>` (a worker model naming an external agent): the name
+/// and the optional model. `None` for an ordinary model id.
+pub fn parse_agent_model(model: &str) -> Option<(&str, Option<&str>)> {
+    let rest = model.strip_prefix(pipishrimp_protocol::EXTERNAL_AGENT_PREFIX)?;
+    Some(match rest.split_once(':') {
+        Some((name, m)) if !m.is_empty() => (name, Some(m)),
+        Some((name, _)) => (name, None),
+        None => (rest, None),
+    })
+}
+
+/// The models an agent's own list command prints (`agy models`, `cursor-agent models`), as ids.
+/// Lines look like `id<TAB>Name` or `id - Name`; anything else (headers, notes) is skipped.
+pub fn parse_model_list(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let id = match (line.split_once('\t'), line.split_once(" - ")) {
+            (Some((id, _)), _) | (None, Some((id, _))) => id.trim(),
+            _ => continue,
+        };
+        let ok = !id.is_empty()
+            && id.len() <= 128
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '/' | ':'));
+        if ok && !out.iter().any(|x: &String| x == id) {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
+/// Run the agent's own model-list command (no stdin, session credentials removed) and parse it.
+/// Empty when the tool has none, fails, or takes longer than `limit`.
+pub fn list_models(found: &Found, limit: Duration) -> Vec<String> {
+    let Some(cmd) = found.agent.models else {
+        return Vec::new();
+    };
+    let mut command = clean_command(&found.path);
+    command.args(cmd.split_whitespace().skip(1));
+    match run_limited(command, limit, None) {
+        Ok(o) if o.exit == Some(0) => parse_model_list(&o.stdout),
+        _ => Vec::new(),
+    }
+}
+
 /// Run `task` with an external agent in a fresh worktree of the git repository at `work_dir`.
 /// Blocking; call it from a blocking thread. The user's checkout is never touched: the changes
 /// are left on a branch (or nothing is left when the agent changed no file).
 pub fn run_task(
     found: &Found,
     task: &str,
+    model: Option<&str>,
     work_dir: &Path,
     limit: Duration,
     cancel: &AtomicBool,
@@ -442,7 +515,7 @@ pub fn run_task(
     let mut command = clean_command(&found.path);
     command
         .current_dir(&wt.path)
-        .args(unattended_argv(found.agent, task));
+        .args(unattended_argv_with_model(found.agent, task, model));
     let outcome = match run_limited(command, limit, Some(cancel)) {
         Ok(o) => o,
         Err(e) => {
@@ -492,4 +565,38 @@ pub fn run_task(
         TaskStatus::Failed
     };
     TaskResult { status, summary }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_models_and_model_lists_parse() {
+        assert_eq!(parse_agent_model("agent:claude"), Some(("claude", None)));
+        assert_eq!(
+            parse_agent_model("agent:agy:claude-sonnet-5-5-medium"),
+            Some(("agy", Some("claude-sonnet-5-5-medium")))
+        );
+        assert_eq!(parse_agent_model("agent:claude:"), Some(("claude", None)));
+        assert_eq!(parse_agent_model("claude-sonnet-5-5"), None);
+        // agy prints "id<TAB>Name", cursor-agent prints "id - Name" under a header
+        let agy = "gemini-4-neon-high\tGemini 4 Neon (High)\nFetching available models...\n";
+        assert_eq!(parse_model_list(agy), ["gemini-4-neon-high"]);
+        let cursor =
+            "Available models\n\nauto - Auto (current, default)\ngpt-5.3-codex - Codex 5.3\n";
+        assert_eq!(parse_model_list(cursor), ["auto", "gpt-5.3-codex"]);
+        assert!(parse_model_list("weird line with spaces - x\n").is_empty());
+    }
+
+    #[test]
+    fn the_model_flag_is_added_only_when_a_model_was_chosen() {
+        let agy = known("agy").unwrap();
+        let with = unattended_argv_with_model(agy, "task", Some("gemini-4-neon-high"));
+        assert_eq!(&with[with.len() - 2..], ["--model", "gemini-4-neon-high"]);
+        assert!(!unattended_argv_with_model(agy, "task", None).contains(&"--model".to_string()));
+        assert!(
+            !unattended_argv_with_model(agy, "task", Some(" ")).contains(&"--model".to_string())
+        );
+    }
 }
