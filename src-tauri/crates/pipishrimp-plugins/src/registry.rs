@@ -318,6 +318,13 @@ impl PluginRegistry {
                 continue;
             }
             let Some(m) = &st.manifest else { continue };
+            if st.name == LOCAL_PROJECT || st.name == LOCAL_USER {
+                self.warnings.push(format!(
+                    "plugin {} skipped: the name is reserved for command files",
+                    st.name
+                ));
+                continue;
+            }
             self.add_plugin(&st, m, opts);
         }
     }

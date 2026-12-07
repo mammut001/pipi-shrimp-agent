@@ -28,7 +28,8 @@ A complete example package lives in
 
 A Markdown file is a slash command, no manifest or install needed:
 
-- `~/.config/pipishrimp/commands/<name>.md` (or `$PIPISHRIMP_CONFIG_DIR/commands/`): yours, in every folder.
+- `commands/<name>.md` in the pipishrimp config folder (`~/Library/Application Support/pipishrimp/` on macOS,
+  `~/.config/pipishrimp/` on Linux, or `$PIPISHRIMP_CONFIG_DIR`; next to `config.toml`): yours, in every folder.
 - `.pipishrimp/commands/<name>.md` in the working folder: the project's (commit it to share it). It wins over a
   personal command of the same name.
 

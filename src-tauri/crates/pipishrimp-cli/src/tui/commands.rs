@@ -281,6 +281,14 @@ const BUILTIN_DEFS: &[Def] = &[
     },
 ];
 
+/// Every built-in command name and alias.
+pub fn builtin_names_and_aliases() -> Vec<&'static str> {
+    BUILTIN_DEFS
+        .iter()
+        .flat_map(|d| std::iter::once(d.name).chain(d.aliases.iter().copied()))
+        .collect()
+}
+
 /// Canonical built-in name for a typed word (name or alias), used by `parse_command`.
 pub fn canonical_builtin(word: &str) -> Option<&'static str> {
     BUILTIN_DEFS

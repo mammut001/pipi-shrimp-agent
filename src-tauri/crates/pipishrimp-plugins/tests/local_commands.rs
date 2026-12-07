@@ -109,3 +109,12 @@ fn no_plugins_turns_them_off_too_and_missing_dirs_are_fine() {
     write(&cfg.path().join("commands/x.md"), "x\n");
     assert!(load(cfg.path(), work.path(), true).commands().is_empty());
 }
+
+#[test]
+fn every_builtin_listed_as_reserved_is_refused() {
+    let cfg = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    write(&cfg.path().join("commands/model.md"), "x\n");
+    let reg = load(cfg.path(), work.path(), false);
+    assert!(reg.commands().is_empty());
+}

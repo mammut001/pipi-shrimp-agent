@@ -760,6 +760,10 @@ async fn change_folder(req: super::cwd::CdRequest, chat: &mut ChatState, client:
             chat.empty_new_session = Some(r.session_id.clone());
             chat.reset_session(r.session_id);
             chat.context = session::ContextLoader::from_process();
+            // The new folder's own `.pipishrimp/commands` replace the old folder's.
+            let mut entries = crate::plugin_cmds::tui_command_entries(chat.context.plugins());
+            entries.extend(crate::plugin_cmds::tui_installable_entries());
+            chat.catalog.reset_plugin_entries(entries);
             chat.cwd = Some(dir);
             chat.notice(if created {
                 format!("created {shown}: new project, new session here")
