@@ -289,10 +289,15 @@ async fn run(
                         }
                         (Mode::Chat, TermEvent::Mouse(m)) => chat.on_mouse(m),
                         (Mode::Chat, TermEvent::Key(k)) if k.kind != KeyEventKind::Release => {
+                            let queued_before = chat.queued.len();
                             let action = chat.on_key(k);
                             request_arg_data(&mut chat, client.as_ref(), &int_tx);
                             if let (Action::Submit(text), Some(p)) = (&action, &hist_path) {
                                 input::append_history(p, text);
+                            } else if chat.queued.len() > queued_before {
+                                if let (Some(p), Some(t)) = (&hist_path, chat.queued.last()) {
+                                    input::append_history(p, t);
+                                }
                             }
                             if action == Action::Redraw {
                                 let _ = terminal.clear();
@@ -337,15 +342,26 @@ async fn run(
                             // `/goal`: a finished turn that did not reach the goal gets another.
                             if let Some(prompt) = chat.goal_after_turn() {
                                 let n = chat.goal.as_ref().map_or(0, |g| g.turns);
-                                let shown = format!(
+                                let mut shown = format!(
                                     "\u{21bb} goal not met yet; continuing (turn {n}/{})",
                                     crate::goal::MAX_TURNS
                                 );
+                                let mut prompt = prompt;
+                                // Typed during the goal turn: goes with the next one, not after
+                                // the whole goal.
+                                if let Some(q) = chat.queued_after_turn() {
+                                    shown = format!("{q}\n\n{shown}");
+                                    prompt = format!("{q}\n\n{prompt}");
+                                }
                                 send_user_turn(&mut chat, &client, &shown, &prompt).await;
                             } else if let Some(text) = chat.queued_after_turn() {
                                 // Typed while the turn ran; already in the input history.
                                 chat.auto_turn = true;
-                                send_user_turn(&mut chat, &client, &text, &text).await;
+                                if !try_send_user_turn(&mut chat, &client, &text, &text).await {
+                                    // A turn the core started itself (orchestrator results) is
+                                    // running: wait for its end instead of dropping the message.
+                                    chat.requeue_after_failed_send(text);
+                                }
                             }
                         }
                         None => {
@@ -505,10 +521,20 @@ async fn send_user_turn(
     display: &str,
     prompt: &str,
 ) {
+    try_send_user_turn(chat, client, display, prompt).await;
+}
+
+/// [`send_user_turn`] that says whether the turn was sent.
+async fn try_send_user_turn(
+    chat: &mut ChatState,
+    client: &Option<Client>,
+    display: &str,
+    prompt: &str,
+) -> bool {
     let (Some(c), Some(sid)) = (client.as_ref(), chat.session_id.clone()) else {
         let m = chat.not_connected_text();
         chat.notice(m);
-        return;
+        return false;
     };
     if chat.context.refresh() {
         chat.notice("context files changed:");
@@ -528,7 +554,9 @@ async fn send_user_turn(
     if let Err(e) = c.turn_send_after_turn(params).await {
         chat.busy = false;
         chat.blocks.push(super::state::Block::Error(e.to_string()));
+        return false;
     }
+    true
 }
 
 /// Sessions nobody ever wrote to: still the default title, never touched since creation, and old

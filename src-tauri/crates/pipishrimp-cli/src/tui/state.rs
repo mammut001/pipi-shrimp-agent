@@ -54,6 +54,8 @@ pub struct PendingPermission {
     pub request_id: String,
     pub tool: ToolCall,
     pub risk: RiskLevel,
+    /// The worker (agent id) that asks, when it is not the main agent.
+    pub worker: Option<String>,
 }
 
 impl PendingPermission {
@@ -218,6 +220,8 @@ pub struct ChatState {
     pub quit_armed: Option<Instant>,
     /// What tools may run without asking (`/mode`, Shift-Tab). Session only, turbo at start.
     pub mode: ChatMode,
+    /// Permission prompts waiting behind `pending` (several workers can ask at once).
+    pub pending_more: std::collections::VecDeque<PendingPermission>,
 }
 
 /// The chat's permission mode.
@@ -443,6 +447,27 @@ impl ChatState {
         Some(std::mem::take(&mut self.queued).join("\n\n"))
     }
 
+    /// A queued message could not be sent (the core is running a turn it started itself, such as
+    /// an orchestrator continuation): drop the failed attempt from the transcript and keep the
+    /// message queued for the end of that turn.
+    pub fn requeue_after_failed_send(&mut self, text: String) {
+        let busy_core = matches!(self.blocks.last(),
+            Some(Block::Error(e)) if e.contains("already has a running turn"));
+        if !busy_core {
+            // Any other failure (no connection, core gone): the message goes back to the input.
+            self.queued.insert(0, text);
+            self.restore_queued("the queued message could not be sent");
+            return;
+        }
+        self.blocks.pop();
+        if matches!(self.blocks.last(), Some(Block::User(u)) if *u == text) {
+            self.blocks.pop();
+        }
+        self.queued.insert(0, text);
+        // That turn is under way: its events flow and its turn_complete sends the queue.
+        self.busy = true;
+    }
+
     /// The turn did not end normally: queued messages go back to the input instead of being sent.
     fn restore_queued(&mut self, why: &str) {
         if self.queued.is_empty() {
@@ -456,6 +481,15 @@ impl ChatState {
         self.notice(format!(
             "{why}: your queued message is back in the input (Enter sends it)"
         ));
+    }
+
+    /// Show a permission prompt now, or after the one already showing.
+    fn ask_permission(&mut self, p: PendingPermission) {
+        if self.pending.is_none() {
+            self.pending = Some(p);
+        } else {
+            self.pending_more.push_back(p);
+        }
     }
 
     /// Switch mode; it applies from the next message on.
@@ -581,8 +615,11 @@ impl ChatState {
     pub fn reset_session(&mut self, id: String) {
         self.blocks.clear();
         self.session_id = Some(id);
+        self.restore_queued("switched session");
+        self.queue_due = false;
         self.busy = false;
         self.pending = None;
+        self.pending_more.clear();
         self.usage = TokenUsage::default();
         self.agents.reset();
         self.orch_panel = None;
@@ -595,6 +632,32 @@ impl ChatState {
     }
 
     pub fn apply_event(&mut self, env: EventEnvelope) {
+        // A worker that asks for permission (ask mode) is answered here, in the main prompt:
+        // its transcript is not interactive, and unanswered it would wait until its timeout.
+        if let Event::PermissionRequest {
+            request_id,
+            tool,
+            risk,
+            ..
+        } = &env.event
+        {
+            if let Some(w) = self.agents.worker_by_session(&env.session_id) {
+                let worker = Some(w.id.clone());
+                self.agents.route_worker_event(
+                    &env.session_id,
+                    &Event::StatusUpdate {
+                        message: format!("waiting for your answer: {}", tool.name),
+                    },
+                );
+                self.ask_permission(PendingPermission {
+                    request_id: request_id.clone(),
+                    tool: tool.clone(),
+                    risk: *risk,
+                    worker,
+                });
+                return;
+            }
+        }
         // A worker's own events flow under its own session id: they only feed its transcript.
         if self.agents.route_worker_event(&env.session_id, &env.event) {
             return;
@@ -655,7 +718,12 @@ impl ChatState {
                 "context compacted: ~{before_tokens} -> ~{after_tokens} tokens ({summarized_messages} messages summarised)"
             )),
             Event::PermissionRequest { request_id, tool, risk, .. } => {
-                self.pending = Some(PendingPermission { request_id, tool, risk });
+                self.ask_permission(PendingPermission {
+                    request_id,
+                    tool,
+                    risk,
+                    worker: None,
+                });
             }
             Event::CompletionUpdate { state, detail } => {
                 self.completion = Some(state);
@@ -672,7 +740,10 @@ impl ChatState {
                 self.queue_due = true;
                 self.turn_started = None;
                 self.cancel_requested = false;
-                self.pending = None;
+                // The main agent's prompt ends with its turn; a worker's waits for an answer.
+                if self.pending.as_ref().is_some_and(|p| p.worker.is_none()) {
+                    self.pending = self.pending_more.pop_front();
+                }
                 if let Some(u) = token_usage {
                     self.usage.input_tokens += u.input_tokens;
                     self.usage.output_tokens += u.output_tokens;
@@ -1001,7 +1072,7 @@ impl ChatState {
             return match d {
                 Some(d) => {
                     let id = p.request_id.clone();
-                    self.pending = None;
+                    self.pending = self.pending_more.pop_front();
                     Action::Permission(id, d)
                 }
                 None => Action::None,
@@ -1441,6 +1512,106 @@ mod tests {
         }));
         assert_eq!(s.input.text(), "next");
         assert!(s.queued.is_empty());
+    }
+
+    #[test]
+    fn a_queue_that_meets_a_core_started_turn_waits_for_its_end() {
+        let mut s = st();
+        s.queued.push("next".into());
+        // what try_send_user_turn leaves behind when the core is busy with its own turn
+        s.begin_turn("next");
+        s.queued.clear();
+        s.busy = false;
+        s.blocks
+            .push(Block::Error("session x already has a running turn".into()));
+        s.requeue_after_failed_send("next".into());
+        assert_eq!(s.queued, vec!["next".to_string()]);
+        assert!(s.busy);
+        assert!(!s
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::Error(_) | Block::User(_))));
+        s.apply_event(env(Event::TurnComplete { token_usage: None }));
+        assert_eq!(s.queued_after_turn().as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn a_queue_that_cannot_be_sent_for_another_reason_goes_back_to_the_input() {
+        let mut s = st();
+        s.blocks.push(Block::Error("not connected".into()));
+        s.requeue_after_failed_send("next".into());
+        assert!(s.queued.is_empty() && !s.busy);
+        assert_eq!(s.input.text(), "next");
+    }
+
+    #[test]
+    fn switching_session_puts_the_queue_back_in_the_input() {
+        let mut s = st();
+        s.begin_turn("first");
+        type_str(&mut s, "do it in this session");
+        s.on_key(key(KeyCode::Enter));
+        s.reset_session("other".into());
+        assert!(s.queued.is_empty());
+        assert_eq!(s.input.text(), "do it in this session");
+        s.apply_event(EventEnvelope {
+            session_id: "other".into(),
+            ..env(Event::TurnComplete { token_usage: None })
+        });
+        assert_eq!(s.queued_after_turn(), None);
+    }
+
+    #[test]
+    fn a_workers_permission_request_is_asked_in_the_main_prompt_and_queued_behind_others() {
+        let mut s = st();
+        s.session_id = Some("main".into());
+        s.agents.started_as(
+            "a1",
+            "w1",
+            pipishrimp_protocol::AgentRole::Code,
+            None,
+            "m",
+            "task one",
+        );
+        s.agents.started_as(
+            "a2",
+            "w2",
+            pipishrimp_protocol::AgentRole::Code,
+            None,
+            "m",
+            "task two",
+        );
+        let ask = |sid: &str, rid: &str| EventEnvelope {
+            session_id: sid.into(),
+            ..env(Event::PermissionRequest {
+                request_id: rid.into(),
+                tool: ToolCall {
+                    id: "c".into(),
+                    name: "write_file".into(),
+                    arguments: "{}".into(),
+                },
+                risk: RiskLevel::Medium,
+                suggested_scope: None,
+            })
+        };
+        s.apply_event(ask("w1", "r1"));
+        s.apply_event(ask("w2", "r2"));
+        assert_eq!(s.pending.as_ref().unwrap().worker.as_deref(), Some("a1"));
+        // the main turn ending does not drop a worker's question
+        s.apply_event(EventEnvelope {
+            session_id: "main".into(),
+            ..env(Event::TurnComplete { token_usage: None })
+        });
+        assert_eq!(s.pending.as_ref().unwrap().request_id, "r1");
+        assert_eq!(
+            s.on_key(key(KeyCode::Char('y'))),
+            Action::Permission("r1".into(), PermissionDecision::AllowOnce)
+        );
+        assert_eq!(s.pending.as_ref().unwrap().request_id, "r2");
+        assert_eq!(
+            s.on_key(key(KeyCode::Char('n'))),
+            Action::Permission("r2".into(), PermissionDecision::Deny)
+        );
+        assert!(s.pending.is_none());
     }
 
     #[test]

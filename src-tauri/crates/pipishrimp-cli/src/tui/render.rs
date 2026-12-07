@@ -640,12 +640,12 @@ fn draw_screen(f: &mut Frame, s: &ChatState) {
             Line::from(truncate(&first, area.width as usize)),
             Line::from(Span::styled(keys, Style::default().fg(Color::Yellow))),
         ];
+        let title = match &p.worker {
+            Some(w) => format!(" permission · worker {w} "),
+            None => " permission ".to_string(),
+        };
         f.render_widget(
-            Paragraph::new(text).block(
-                UiBlock::default()
-                    .borders(Borders::TOP)
-                    .title(" permission "),
-            ),
+            Paragraph::new(text).block(UiBlock::default().borders(Borders::TOP).title(title)),
             perm_area,
         );
     }
@@ -938,6 +938,7 @@ mod tests {
     fn renders_permission_prompt() {
         let s = ChatState {
             pending: Some(super::super::state::PendingPermission {
+                worker: None,
                 request_id: "p".into(),
                 tool: ToolCall {
                     id: "c".into(),
@@ -1404,6 +1405,7 @@ mod tests {
             s.session_id = (next() % 2 == 0).then(|| "abcdef0123456789".to_string());
             if next() % 4 == 0 {
                 s.pending = Some(super::super::state::PendingPermission {
+                    worker: None,
                     request_id: "p".into(),
                     tool: ToolCall {
                         id: "c".into(),
