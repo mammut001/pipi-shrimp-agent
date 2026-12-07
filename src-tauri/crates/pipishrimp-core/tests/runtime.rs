@@ -749,10 +749,12 @@ async fn replay_buffer_is_bounded() {
 }
 
 #[tokio::test]
-async fn max_tool_rounds_ends_with_error() {
-    let steps: Vec<_> = (0..10)
-        .map(|i| MockStep::tool(&format!("c{i}"), "echo", "{}"))
-        .collect();
+async fn max_tool_rounds_ends_with_a_summary_request_without_tools_then_an_error() {
+    let steps = vec![
+        MockStep::tool("c0", "echo", "{\"n\":0}"),
+        MockStep::tool("c1", "echo", "{\"n\":1}"),
+        MockStep::text("did half; the rest is left"),
+    ];
     let cfg = RuntimeConfig {
         max_tool_rounds: 2,
         ..Default::default()
@@ -764,10 +766,159 @@ async fn max_tool_rounds_ends_with_error() {
         .unwrap();
     let ev = collect_turn(&mut rx, &r.session).await;
     match &ev.last().unwrap().event {
-        Event::Error { error } => assert!(error.contains("max tool rounds")),
+        Event::Error { error } => {
+            assert!(error.contains("exceeded max tool rounds (2)"), "{error}")
+        }
         e => panic!("{e:?}"),
     }
-    assert_eq!(r.llm.requests().len(), 2);
+    assert!(ev
+        .iter()
+        .any(|e| matches!(&e.event, Event::TextDelta { content } if content.contains("did half"))));
+    let reqs = r.llm.requests();
+    assert_eq!(reqs.len(), 3);
+    assert!(!reqs[1].tools.is_empty());
+    assert!(
+        reqs[2].tools.is_empty(),
+        "the summary request offers no tools"
+    );
+    let last_result = reqs[2]
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.tool_call_id.is_some())
+        .unwrap();
+    assert!(
+        last_result.content.contains("last tool round"),
+        "{}",
+        last_result.content
+    );
+}
+
+#[tokio::test]
+async fn a_tool_call_from_the_summary_request_is_dropped() {
+    // A provider that answers with a call although no tools were offered.
+    let steps = vec![
+        MockStep::tool("c0", "echo", "{}"),
+        MockStep::tool("c1", "echo", "{\"again\":1}"),
+    ];
+    let cfg = RuntimeConfig {
+        max_tool_rounds: 1,
+        ..Default::default()
+    };
+    let r = rig_with(steps, echo_tools(), Arc::new(PolicyGate), cfg, None).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "loop", TurnOptions::default())
+        .await
+        .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    assert!(matches!(&ev.last().unwrap().event, Event::Error { .. }));
+    assert_eq!(r.tools.executed().len(), 1);
+    // History stays valid: every stored call has its result.
+    let stored = r.store.load_messages(&r.session).await.unwrap();
+    let calls: usize = stored.iter().map(|m| m.tool_calls.len()).sum();
+    let results = stored.iter().filter(|m| m.tool_call_id.is_some()).count();
+    assert_eq!(calls, results);
+}
+
+#[tokio::test]
+async fn the_model_is_warned_before_the_round_limit() {
+    let mut steps: Vec<_> = (0..5)
+        .map(|i| MockStep::tool(&format!("c{i}"), "echo", &format!("{{\"n\":{i}}}")))
+        .collect();
+    steps.push(MockStep::text("wrapped up"));
+    let cfg = RuntimeConfig {
+        max_tool_rounds: 10,
+        ..Default::default()
+    };
+    let r = rig_with(steps, echo_tools(), Arc::new(PolicyGate), cfg, None).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "go", TurnOptions::default())
+        .await
+        .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    assert!(matches!(
+        ev.last().unwrap().event,
+        Event::TurnComplete { .. }
+    ));
+    let warned: Vec<_> = ev
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::ToolResult { id, content, .. } if content.contains("tool rounds left") => {
+                Some(id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    // 10 rounds: warned after round 8; this run ended after 5, so not at all.
+    assert!(warned.is_empty(), "{warned:?}");
+
+    let steps: Vec<_> = (0..9)
+        .map(|i| MockStep::tool(&format!("d{i}"), "echo", &format!("{{\"n\":{i}}}")))
+        .chain([MockStep::text("ok")])
+        .collect();
+    let cfg = RuntimeConfig {
+        max_tool_rounds: 10,
+        ..Default::default()
+    };
+    let r = rig_with(steps, echo_tools(), Arc::new(PolicyGate), cfg, None).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "go", TurnOptions::default())
+        .await
+        .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    let warned: Vec<_> = ev
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::ToolResult { id, content, .. } if content.contains("2 tool rounds left") => {
+                Some(id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(warned, vec!["d7".to_string()]);
+}
+
+fn failing_tools() -> MockTools {
+    MockTools::new()
+        .tool("run", false, RiskLevel::Low, |_| {
+            ToolOutput::error("exit 1: test failed")
+        })
+        .tool("look", true, RiskLevel::Low, |_| ToolOutput::ok("contents"))
+        .tool("edit", false, RiskLevel::Low, |_| ToolOutput::ok("edited"))
+}
+
+#[tokio::test]
+async fn an_identical_failing_call_is_not_run_a_third_time_until_something_changes() {
+    let steps = vec![
+        MockStep::tool("a", "run", "{\"cmd\":\"make test\"}"),
+        MockStep::tool("b", "run", "{ \"cmd\": \"make test\" }"),
+        MockStep::tool("c", "run", "{\"cmd\":\"make test\"}"),
+        // A read does not count as a change...
+        MockStep::tool("d", "look", "{}"),
+        MockStep::tool("e", "run", "{\"cmd\":\"make test\"}"),
+        // ...an edit does.
+        MockStep::tool("f", "edit", "{}"),
+        MockStep::tool("g", "run", "{\"cmd\":\"make test\"}"),
+        MockStep::text("gave up"),
+    ];
+    let r = rig(steps, failing_tools()).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "fix it", allow_all())
+        .await
+        .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    let ran: Vec<_> = r.tools.executed().iter().map(|c| c.id.clone()).collect();
+    assert_eq!(ran, vec!["a", "b", "d", "f", "g"]);
+    for skipped in ["c", "e"] {
+        assert!(
+            ev.iter().any(|e| matches!(&e.event,
+                Event::ToolResult { id, content, is_error: true, .. }
+                    if id == skipped && content.contains("already failed 2 times") && content.contains("exit 1: test failed"))),
+            "{skipped}"
+        );
+    }
+    assert!(ev.iter().any(|e| matches!(&e.event,
+        Event::StatusUpdate { message } if message.contains("skipped a repeat of a run call"))));
 }
 
 #[tokio::test]

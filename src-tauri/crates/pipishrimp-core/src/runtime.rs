@@ -1444,10 +1444,12 @@ impl TurnCtx {
             .max_tool_rounds
             .unwrap_or(self.rt.inner.config.max_tool_rounds);
         let mut rounds_here = 0u32;
+        let warn_at = round_budget_warning_at(max_rounds);
+        // Calls that failed this turn, by tool and arguments: (failures, last error).
+        let mut failed_calls: HashMap<(String, String), (u32, String)> = HashMap::new();
         loop {
-            if rounds_here >= max_rounds {
-                return LoopEnd::Failed(format!("exceeded max tool rounds ({max_rounds})"));
-            }
+            // Past the limit the model gets one more request, without tools, to sum up.
+            let out_of_rounds = rounds_here >= max_rounds;
             let model = self
                 .orch_model
                 .clone()
@@ -1483,7 +1485,11 @@ impl TurnCtx {
                 model,
                 system,
                 messages: self.ctx.view(self.trunc_upto),
-                tools: self.offered_specs(),
+                tools: if out_of_rounds {
+                    vec![]
+                } else {
+                    self.offered_specs()
+                },
                 provider: self.options.provider.clone(),
             };
             let prompt_raw_len = self.ctx.raw.len();
@@ -1539,6 +1545,10 @@ impl TurnCtx {
                 }
             }
             drop(stream);
+            if out_of_rounds {
+                // No tools were offered; a call anyway would leave history unanswered.
+                calls.clear();
+            }
 
             if cancelled {
                 // Keep the partial text for context; announced-but-unrun calls are dropped.
@@ -1566,16 +1576,59 @@ impl TurnCtx {
             {
                 return LoopEnd::Failed(e);
             }
+            if out_of_rounds {
+                return LoopEnd::Failed(format!(
+                    "exceeded max tool rounds ({max_rounds}); the agent's summary is above (raise the limit with --max-rounds)"
+                ));
+            }
             if calls.is_empty() {
                 return LoopEnd::Final(text);
             }
             rounds_here += 1;
             self.tool_rounds += 1;
+            let round_note = if rounds_here >= max_rounds {
+                Some(format!(
+                    "[pipishrimp: this was the last tool round of this turn ({max_rounds}). No more tools: reply now with what is done, what is left, and the files you changed.]"
+                ))
+            } else if Some(rounds_here) == warn_at {
+                Some(format!(
+                    "[pipishrimp: {} tool rounds left in this turn. Finish the essential part, verify it, and wrap up.]",
+                    max_rounds - rounds_here
+                ))
+            } else {
+                None
+            };
 
             for (i, call) in calls.iter().enumerate() {
                 self.tool_names.push(call.name.clone());
                 if self.cancel.is_cancelled() {
                     return self.cancel_remaining(&calls[i..]).await;
+                }
+                let key = (call.name.clone(), canonical_args(&call.arguments));
+                if let Some((n, last)) = failed_calls.get(&key).filter(|(n, _)| *n >= 2) {
+                    let mut content = repeated_failure_message(*n, last);
+                    if let Some(note) = round_note.as_ref().filter(|_| i + 1 == calls.len()) {
+                        content = format!("{content}\n\n{note}");
+                    }
+                    self.emitter.emit(Event::StatusUpdate {
+                        message: format!(
+                            "skipped a repeat of a {} call that already failed {n} times",
+                            call.name
+                        ),
+                    });
+                    self.emitter.emit(Event::ToolResult {
+                        id: call.id.clone(),
+                        content: content.clone(),
+                        is_error: true,
+                        images: vec![],
+                    });
+                    if let Err(e) = self
+                        .persist(ChatMessage::tool_result(&call.id, content, true))
+                        .await
+                    {
+                        return LoopEnd::Failed(e);
+                    }
+                    continue;
                 }
                 // Path rewrites first, then the client's gate, then permissions:
                 // every later check (and the engine's path_security) sees the
@@ -1625,6 +1678,24 @@ impl TurnCtx {
                         }
                     }
                 };
+                if is_error {
+                    let entry = failed_calls.entry(key).or_insert((0, String::new()));
+                    entry.0 += 1;
+                    entry.1 = content.clone();
+                } else if !self
+                    .specs
+                    .iter()
+                    .any(|s| s.name == call.name && s.read_only)
+                {
+                    // Something changed (a write, a command): earlier failures may pass now.
+                    failed_calls.clear();
+                }
+                let mut content = content;
+                if i + 1 == calls.len() {
+                    if let Some(note) = &round_note {
+                        content = format!("{content}\n\n{note}");
+                    }
+                }
                 self.emitter.emit(Event::ToolResult {
                     id: call.id.clone(),
                     content: content.clone(),
@@ -1853,5 +1924,69 @@ impl TurnCtx {
                 call.name
             )),
         }
+    }
+}
+
+/// The tool round after which the model is told its budget is running out: about the last fifth,
+/// at least two rounds before the end. Short budgets (< 5) get no warning.
+fn round_budget_warning_at(max_rounds: u32) -> Option<u32> {
+    (max_rounds >= 5).then(|| max_rounds - (max_rounds / 5).max(2))
+}
+
+/// Arguments as compact JSON with sorted keys, so `{"a":1, "b":2}` and `{"b":2,"a":1}` match.
+fn canonical_args(arguments: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(arguments) {
+        Ok(v) => sorted_json(&v).to_string(),
+        Err(_) => arguments.trim().to_string(),
+    }
+}
+
+fn sorted_json(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(m) => {
+            let mut keys: Vec<_> = m.keys().collect();
+            keys.sort();
+            serde_json::Value::Object(
+                keys.into_iter()
+                    .map(|k| (k.clone(), sorted_json(&m[k])))
+                    .collect(),
+            )
+        }
+        serde_json::Value::Array(a) => {
+            serde_json::Value::Array(a.iter().map(sorted_json).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// What the model gets instead of running a call that failed the same way twice already.
+fn repeated_failure_message(failures: u32, last_error: &str) -> String {
+    let last: String = last_error.chars().take(600).collect();
+    format!(
+        "Not run: this exact call already failed {failures} times in this turn and nothing was changed since. \
+         Last error:\n{last}\n\nDo something different: fix the cause first, change the arguments, or use another tool."
+    )
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[test]
+    fn warning_round_is_near_the_end() {
+        assert_eq!(round_budget_warning_at(50), Some(40));
+        assert_eq!(round_budget_warning_at(10), Some(8));
+        assert_eq!(round_budget_warning_at(5), Some(3));
+        assert_eq!(round_budget_warning_at(4), None);
+    }
+
+    #[test]
+    fn argument_order_and_spacing_do_not_matter() {
+        assert_eq!(
+            canonical_args(r#"{"b": 2, "a": {"y": 1, "x": [1, 2]}}"#),
+            canonical_args(r#"{"a":{"x":[1,2],"y":1},"b":2}"#)
+        );
+        assert_ne!(canonical_args(r#"{"a":1}"#), canonical_args(r#"{"a":2}"#));
+        assert_eq!(canonical_args(" not json "), "not json");
     }
 }
