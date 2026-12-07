@@ -250,3 +250,43 @@ async fn registry_executes_and_validates_schema() {
     assert!(!r.is_error, "{}", r.content);
     assert_eq!(fs::read_to_string(d.join("a.txt")).unwrap(), "bye there\n");
 }
+
+#[test]
+fn a_miss_points_at_the_text_the_model_meant() {
+    let file =
+        "fn main() {\n    let total = items.iter().sum::<u32>();\n    println!(\"{total}\");\n}\n";
+    // wrong indentation
+    let e = apply_edits(
+        file,
+        &[Edit {
+            old_text: "\tlet total = items.iter().sum::<u32>();".into(),
+            new_text: "x".into(),
+        }],
+    )
+    .unwrap_err();
+    assert!(e.contains("line 2 differs only in whitespace"), "{e}");
+    assert!(
+        e.contains("    2|     let total = items.iter().sum::<u32>();"),
+        "{e}"
+    );
+    // a small typo
+    let e = apply_edits(
+        file,
+        &[Edit {
+            old_text: "let totl = items.iter().sum::<u32>();".into(),
+            new_text: "x".into(),
+        }],
+    )
+    .unwrap_err();
+    assert!(e.contains("line 2 is the closest"), "{e}");
+    // nothing close: no hint
+    let e = apply_edits(
+        file,
+        &[Edit {
+            old_text: "completely unrelated text here".into(),
+            new_text: "x".into(),
+        }],
+    )
+    .unwrap_err();
+    assert!(!e.contains("closest"), "{e}");
+}

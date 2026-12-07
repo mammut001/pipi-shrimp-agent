@@ -77,6 +77,70 @@ fn match_offsets(haystack: &str, needle: &str) -> Vec<usize> {
     out
 }
 
+/// Character-bigram similarity of two strings (Dice coefficient, 0.0..=1.0).
+fn similarity(a: &str, b: &str) -> f64 {
+    let grams = |s: &str| -> Vec<(char, char)> {
+        let c: Vec<char> = s.chars().collect();
+        c.windows(2).map(|w| (w[0], w[1])).collect()
+    };
+    let (ga, mut gb) = (grams(a), grams(b));
+    if ga.is_empty() || gb.is_empty() {
+        return if a == b { 1.0 } else { 0.0 };
+    }
+    let total = ga.len() + gb.len();
+    let mut common = 0;
+    for g in ga {
+        if let Some(i) = gb.iter().position(|x| *x == g) {
+            gb.swap_remove(i);
+            common += 1;
+        }
+    }
+    2.0 * common as f64 / total as f64
+}
+
+/// Where the file has what `old` probably meant, shown with the file's exact text so the next
+/// try can copy it: lines equal to old_text's first line except for whitespace, or else the most
+/// similar line. `None` when nothing is close.
+fn closest_hint(text: &str, old: &str) -> Option<String> {
+    let first = old.lines().find(|l| !l.trim().is_empty())?.trim();
+    if first.chars().count() < 4 {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let same: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.trim() == first)
+        .map(|(i, _)| i)
+        .take(3)
+        .collect();
+    let (at, label) = if !same.is_empty() {
+        (same, "differs only in whitespace or indentation from")
+    } else {
+        let best = lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (i, similarity(l.trim(), first)))
+            .filter(|(_, s)| *s >= 0.6)
+            .max_by(|a, b| a.1.total_cmp(&b.1))?;
+        (vec![best.0], "is the closest to")
+    };
+    let span = old.lines().count().clamp(1, 8);
+    let mut out = format!(
+        " The file text at line {} {label} the first line of old_text; it reads (copy it exactly):",
+        at.iter()
+            .map(|i| (i + 1).to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let i = at[0];
+    for (n, l) in lines.iter().enumerate().skip(i).take(span) {
+        let l: String = l.chars().take(200).collect();
+        out.push_str(&format!("\n{:>5}| {l}", n + 1));
+    }
+    Some(out)
+}
+
 /// A validated edit located in the (LF-normalised for pure-CRLF files) text.
 struct Span {
     start: usize,
@@ -126,6 +190,9 @@ fn locate(original: &str, edits: &[Edit]) -> Result<(String, Vec<Span>, bool), S
                 );
                 if mixed {
                     msg.push_str(" Note: the file has mixed CRLF/LF line endings, so multi-line old_text must use the file's exact line endings.");
+                }
+                if let Some(hint) = closest_hint(&text, &old) {
+                    msg.push_str(&hint);
                 }
                 return Err(msg);
             }
