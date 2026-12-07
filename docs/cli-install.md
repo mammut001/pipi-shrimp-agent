@@ -96,7 +96,10 @@ pipishrimp completions bash > ~/.local/share/bash-completion/completions/pipishr
 pipishrimp completions fish > ~/.config/fish/completions/pipishrimp.fish
 ```
 
-`elvish` and `powershell` work the same way. `pipishrimp <command> --help` is the source of truth for
+`elvish` and `powershell` work the same way.
+
+Homebrew also installs the man page (`man pipishrimp`); elsewhere `pipishrimp man > /usr/local/share/man/man1/pipishrimp.1`.
+`pipishrimp --version` prints the commit and target the binary was built from (`-V` only the version). `pipishrimp <command> --help` is the source of truth for
 the options of each command; this document may lag behind it.
 
 ## Scripting `run`

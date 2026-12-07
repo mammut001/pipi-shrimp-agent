@@ -806,7 +806,7 @@ impl ChatState {
                 }
             }
             Event::Error { error } => {
-                let hint = crate::model_hint::model_error_hint(
+                let hint = crate::model_hint::error_hint(
                     &error,
                     self.model.as_deref().unwrap_or_default(),
                 );

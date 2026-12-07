@@ -45,10 +45,21 @@ Examples:
 Exit codes for `run`: 0 ok/accepted, 1 failed/rejected, 2 usage error.
 Set PIPISHRIMP_VERBOSE=1 to see engine diagnostics on stderr.";
 
+/// `pipishrimp --version`: the version, then the commit and target it was built from.
+const LONG_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "\ncommit: ",
+    env!("PIPISHRIMP_GIT_SHA"),
+    "\ntarget: ",
+    env!("PIPISHRIMP_BUILD_TARGET"),
+    "\nhomepage: https://github.com/mammut001/pipi-shrimp-agent"
+);
+
 #[derive(Parser)]
 #[command(
     name = "pipishrimp",
     version,
+    long_version = LONG_VERSION,
     about = "pipishrimp agent CLI: chat with a coding agent in your terminal, or run tasks headless",
     after_help = HELP_EXAMPLES
 )]
@@ -376,6 +387,8 @@ enum Command {
         #[command(subcommand)]
         action: ResearchCmd,
     },
+    /// Print the man page (roff): `pipishrimp man | man -l -`
+    Man,
     /// Print a shell completion script (`pipishrimp completions zsh > ~/.zfunc/_pipishrimp`)
     Completions {
         #[arg(value_enum)]
@@ -659,6 +672,20 @@ async fn real_main(cli: Cli) -> i32 {
         ),
         Some(Command::Plugin { action }) => plugin(action).await,
         Some(Command::Research { action }) => research(action).await,
+        Some(Command::Man) => {
+            use clap::CommandFactory;
+            let mut buf = Vec::new();
+            match clap_mangen::Man::new(Cli::command()).render(&mut buf) {
+                Ok(()) => {
+                    let _ = std::io::stdout().write_all(&buf);
+                    EXIT_OK
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    EXIT_FAILED
+                }
+            }
+        }
         Some(Command::Completions { shell }) => {
             use clap::CommandFactory;
             let mut cmd = Cli::command();
@@ -1108,6 +1135,27 @@ async fn run(
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn man_page_renders_with_the_commands() {
+        let mut buf = Vec::new();
+        clap_mangen::Man::new(Cli::command())
+            .render(&mut buf)
+            .unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(
+            text.starts_with(".ie \\n(.g .ds Aq") || text.contains(".TH pipishrimp"),
+            "{}",
+            &text[..200]
+        );
+        assert!(text.contains("completions") && text.contains("doctor"));
+    }
+
+    #[test]
+    fn long_version_names_the_build() {
+        assert!(LONG_VERSION.starts_with(env!("CARGO_PKG_VERSION")));
+        assert!(LONG_VERSION.contains("\ntarget: "));
+    }
 
     #[test]
     fn cli_definition_is_consistent() {

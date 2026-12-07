@@ -27,9 +27,95 @@ pub fn model_error_hint(error_text: &str, model: &str) -> Option<String> {
     ))
 }
 
+/// A one-line hint for a failed model request: the model hint above, else what an HTTP status or
+/// a network failure in `error_text` usually means and what to do about it.
+pub fn error_hint(error_text: &str, model: &str) -> Option<String> {
+    if let Some(h) = model_error_hint(error_text, model) {
+        return Some(h);
+    }
+    let t = error_text.to_lowercase();
+    let status = |code: &str| {
+        t.match_indices(code).any(|(i, _)| {
+            let before = t[..i].chars().last();
+            let after = t[i + code.len()..].chars().next();
+            !before.is_some_and(|c| c.is_ascii_alphanumeric())
+                && !after.is_some_and(|c| c.is_ascii_alphanumeric())
+        })
+    };
+    let any = |ws: &[&str]| ws.iter().any(|w| t.contains(w));
+    if status("401")
+        || any(&[
+            "invalid x-api-key",
+            "invalid api key",
+            "incorrect api key",
+            "authentication_error",
+            "unauthorized",
+        ])
+    {
+        return Some("hint: the provider rejected the API key. Run `pipishrimp login` to enter it again (or check the key's environment variable).".into());
+    }
+    if any(&[
+        "insufficient",
+        "credit balance",
+        "billing",
+        "quota",
+        "payment required",
+    ]) || status("402")
+    {
+        return Some("hint: the provider account is out of credit or quota. Add credit in the provider's console, or switch provider/model.".into());
+    }
+    if status("403") || any(&["permission_error", "forbidden"]) {
+        return Some("hint: the key is valid but not allowed to use this model or endpoint. Check the key's permissions, or pick another model (`pipishrimp models`).".into());
+    }
+    if status("429") || any(&["rate limit", "rate_limit", "too many requests"]) {
+        return Some("hint: rate limited by the provider. Wait a minute and retry, or use a cheaper/less busy model.".into());
+    }
+    if status("529")
+        || any(&["overloaded"])
+        || ["500", "502", "503", "504"].iter().any(|c| status(c))
+    {
+        return Some("hint: the provider is having trouble right now. Retry in a moment.".into());
+    }
+    if any(&[
+        "connection refused",
+        "dns error",
+        "failed to lookup",
+        "error sending request",
+        "connect timeout",
+        "timed out",
+        "network is unreachable",
+        "certificate",
+    ]) {
+        return Some("hint: could not reach the provider. Check the network or proxy (HTTPS_PROXY is honoured) and the base URL (`pipishrimp config show`); `pipishrimp doctor` tests the connection.".into());
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_errors_get_a_hint() {
+        let h = |e: &str| error_hint(e, "m").unwrap_or_default();
+        assert!(
+            h("model request failed: HTTP 401 {\"type\":\"authentication_error\"}")
+                .contains("pipishrimp login")
+        );
+        assert!(h("status 429 Too Many Requests").contains("rate limited"));
+        assert!(h("Your credit balance is too low").contains("out of credit"));
+        assert!(h("HTTP 403: permission_error").contains("not allowed"));
+        assert!(h("529 overloaded_error").contains("having trouble"));
+        assert!(
+            h("error sending request for url (https://x): connection refused")
+                .contains("HTTPS_PROXY")
+        );
+        // the model hint still comes first
+        assert!(h("model: x was not found").contains("is unavailable"));
+        // numbers inside other numbers or words are not statuses
+        assert_eq!(error_hint("wrote 14012 bytes to file4011", "m"), None);
+        assert_eq!(error_hint("tool failed: exit 1", "m"), None);
+    }
 
     #[test]
     fn matches_known_patterns() {
