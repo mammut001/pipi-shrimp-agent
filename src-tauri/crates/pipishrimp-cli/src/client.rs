@@ -428,6 +428,7 @@ pub fn turn_params(
         accept_commands: accept,
         max_repair_turns: None,
         overrides: Default::default(),
+        images: vec![],
     }
 }
 

@@ -141,6 +141,8 @@ pub struct TurnOptions {
     /// Internal: an automatic continuation turn that delivers queued worker results
     /// (no user text). Clients leave this `false`.
     pub continuation: bool,
+    /// Images sent with the user's message (`turn.send` `images`).
+    pub images: Vec<pipishrimp_protocol::ToolImage>,
 }
 
 #[derive(Debug, Clone)]
@@ -1436,7 +1438,14 @@ impl TurnCtx {
                 None => {}
             }
         }
-        if let Err(e) = self.persist(ChatMessage::user(text)).await {
+        let images = std::mem::take(&mut self.options.images);
+        if let Err(e) = self
+            .persist(ChatMessage {
+                images,
+                ..ChatMessage::user(text)
+            })
+            .await
+        {
             return Outcome::Failed(e);
         }
 

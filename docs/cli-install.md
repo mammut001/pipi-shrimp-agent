@@ -209,6 +209,8 @@ field) can still restrict a run:
 - `!command` runs a shell command in the working folder right away (your command, not the agent's: no
   confirmation). Its output is shown and goes with your next message as context, so
   `!cargo test` then "fix what fails" works.
+- `@shot.png` (png, jpg, gif, webp, up to 5 MB) sends the image itself to models that read images;
+  `pipishrimp run "what is wrong on this page?" --image shot.png` does the same headless.
 - `@path` in a message attaches that file (up to 40,000 characters) or a folder listing: "explain
   @src/main.rs". Only words that start with `@` and name an existing path count, so `me@example.com` stays text.
 - `/init` has the agent look at the project and write an `AGENTS.md` (build and test commands, layout,

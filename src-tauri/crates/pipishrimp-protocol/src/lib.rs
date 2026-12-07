@@ -366,6 +366,9 @@ pub struct TurnSendParams {
     /// Per-turn agent overrides (system prompt, tool allowlist, ...).
     #[serde(flatten)]
     pub overrides: TurnOverrides,
+    /// Images sent with the message (a screenshot, a diagram): shown to models that read images.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ToolImage>,
 }
 
 /// Acceptance command with an optional per-command timeout.

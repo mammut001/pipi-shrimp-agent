@@ -310,6 +310,9 @@ enum Command {
         /// Run in this folder instead of the current one (like `git -C`)
         #[arg(short = 'C', long = "cd", value_name = "DIR")]
         cd: Option<std::path::PathBuf>,
+        /// An image to send with the task (png, jpg, gif, webp; repeatable)
+        #[arg(long = "image", value_name = "FILE")]
+        images: Vec<std::path::PathBuf>,
         /// Extra instructions added to the system prompt for this run
         #[arg(long, value_name = "TEXT")]
         append_system_prompt: Option<String>,
@@ -777,6 +780,7 @@ async fn real_main(cli: Cli) -> i32 {
             continue_session,
             session,
             cd,
+            images,
             append_system_prompt,
             no_stdin,
             accept,
@@ -849,6 +853,19 @@ async fn real_main(cli: Cli) -> i32 {
                     (orchestrate, worker_model),
                     (max_rounds, goal.filter(|g| !g.trim().is_empty())),
                     append_system_prompt.filter(|t| !t.trim().is_empty()),
+                    {
+                        let mut loaded = Vec::new();
+                        for p in &images {
+                            match pipishrimp_cli::tui::mentions::load_image(p) {
+                                Ok(i) => loaded.push(i),
+                                Err(e) => {
+                                    eprintln!("error: --image {e}");
+                                    return EXIT_USAGE;
+                                }
+                            }
+                        }
+                        loaded
+                    },
                     match (continue_session, session) {
                         (_, Some(id)) => pipishrimp_cli::session::SessionPick::Id(id),
                         (true, None) => pipishrimp_cli::session::SessionPick::Latest,
@@ -1157,6 +1174,7 @@ async fn run(
     (orchestrate, worker_model): (bool, Option<String>),
     (max_rounds, goal): (Option<u32>, Option<String>),
     append_system_prompt: Option<String>,
+    images: Vec<pipishrimp_protocol::ToolImage>,
     session: pipishrimp_cli::session::SessionPick,
 ) -> i32 {
     let store = secrets::default_store();
@@ -1205,6 +1223,7 @@ async fn run(
         goal,
         session,
         append_system_prompt,
+        images,
         ..RunOptions::new(prompt, permission_mode)
     };
     run_headless(

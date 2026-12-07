@@ -808,6 +808,7 @@ impl Orchestrator {
             context_window: options.context_window,
             orchestrator: None,
             continuation: false,
+            images: vec![],
         };
         let message = prompts::worker_user_message(&w.task, &context);
         if let Err(e) = rt.send_turn(&w.session_id, &message, topts).await {

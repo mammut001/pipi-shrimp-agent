@@ -88,7 +88,13 @@ fn convert_messages(request: &ChatRequest) -> (Vec<Message>, Option<String>) {
     for m in &request.messages {
         match m.role {
             Role::System => system.push(m.content.clone()),
-            Role::User => out.push(plain("user", m.content.clone())),
+            Role::User => {
+                let mut msg = plain("user", m.content.clone());
+                if !m.images.is_empty() {
+                    msg.attachments = Some(m.images.iter().map(attachment).collect());
+                }
+                out.push(msg);
+            }
             Role::Assistant => {
                 let mut msg = plain("assistant", m.content.clone());
                 if !m.tool_calls.is_empty() {

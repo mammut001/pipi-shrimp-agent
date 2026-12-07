@@ -444,6 +444,7 @@ fn turn_messages() {
         accept_commands: vec!["cargo test".into()],
         max_repair_turns: None,
         overrides: TurnOverrides::default(),
+        images: vec![],
     };
     assert_eq!(
         serde_json::to_value(&p).unwrap(),

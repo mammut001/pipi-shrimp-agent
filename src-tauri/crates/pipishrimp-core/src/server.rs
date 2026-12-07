@@ -783,6 +783,7 @@ async fn dispatch(
                         context_window: t.overrides.context_window,
                         orchestrator,
                         continuation: false,
+                        images: t.images,
                     },
                 )
                 .await?;

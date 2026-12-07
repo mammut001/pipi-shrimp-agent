@@ -8,6 +8,55 @@ use std::path::{Path, PathBuf};
 pub const MAX_FILE_CHARS: usize = 40_000;
 /// Most mentions attached per message.
 pub const MAX_MENTIONS: usize = 10;
+/// Largest image attached (bigger ones are refused with a note).
+pub const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+
+/// The image type of a path by its extension, if it is one models read.
+pub fn image_mime(path: &Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// An image file as a message attachment.
+pub fn load_image(path: &Path) -> Result<pipishrimp_protocol::ToolImage, String> {
+    use base64::Engine;
+    let mime = image_mime(path)
+        .ok_or_else(|| format!("{}: not an image (png, jpg, gif or webp)", path.display()))?;
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() || meta.len() > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "{}: not a regular file of at most {} MB",
+            path.display(),
+            MAX_IMAGE_BYTES / 1024 / 1024
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(pipishrimp_protocol::ToolImage {
+        mime_type: mime.to_string(),
+        data: base64::engine::general_purpose::STANDARD.encode(bytes),
+    })
+}
+
+/// The images mentioned in `text` (`@shot.png`), loaded; problems as notes.
+pub fn images(text: &str, cwd: &Path) -> (Vec<pipishrimp_protocol::ToolImage>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut notes = Vec::new();
+    for (raw, path) in mentioned(text, cwd) {
+        if image_mime(&path).is_none() {
+            continue;
+        }
+        match load_image(&path) {
+            Ok(img) => out.push(img),
+            Err(e) => notes.push(format!("@{raw}: {e}")),
+        }
+    }
+    (out, notes)
+}
 
 /// The paths mentioned in `text` that exist under (or relative to) `cwd`, in order, once each.
 pub fn mentioned(text: &str, cwd: &Path) -> Vec<(String, PathBuf)> {
@@ -50,6 +99,9 @@ pub fn attachments(text: &str, cwd: &Path) -> String {
     let found = mentioned(text, cwd);
     let mut out = String::new();
     for (raw, path) in found {
+        if image_mime(&path).is_some() {
+            continue; // sent as an image, not as text
+        }
         let name = raw.replace('"', "'");
         if path.is_dir() {
             let mut names: Vec<String> = std::fs::read_dir(&path)
@@ -173,5 +225,20 @@ mod tests {
         let out = attachments("@/dev/zero", d.path());
         assert!(out.contains("could not read: not a regular file"), "{out}");
         assert_eq!(attachments("nothing here", d.path()), "");
+    }
+
+    #[test]
+    fn image_mentions_become_images_not_text() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("shot.png"), [0x89, b'P', b'N', b'G']).unwrap();
+        let (imgs, notes) = images("look at @shot.png please", d.path());
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].mime_type, "image/png");
+        assert!(notes.is_empty());
+        assert_eq!(
+            attachments("look at @shot.png", d.path()),
+            "",
+            "not attached as text"
+        );
     }
 }

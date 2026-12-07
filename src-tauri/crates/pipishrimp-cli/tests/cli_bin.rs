@@ -1112,3 +1112,70 @@ async fn run_in_another_folder_with_extra_instructions() {
         "work folder in the environment block"
     );
 }
+
+/// `run --image`: the image goes to the model with the task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_image_is_sent_with_the_task() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(final_turn())
+        .mount(&server)
+        .await;
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(
+        work.path().join("shot.png"),
+        [0x89u8, b'P', b'N', b'G', 1, 2, 3],
+    )
+    .unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"gpt-5.5\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args([
+            "run",
+            "what is in this picture?",
+            "--no-plugins",
+            "--image",
+            "shot.png",
+        ])
+        .current_dir(work.path())
+        .env("HOME", data.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body =
+        String::from_utf8_lossy(&server.received_requests().await.unwrap()[0].body).into_owned();
+    assert!(
+        body.contains("data:image/png;base64,iVBORwECAw=="),
+        "{body}"
+    );
+
+    let bad = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args(["run", "x", "--image", "notes.txt"])
+        .current_dir(work.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+}
