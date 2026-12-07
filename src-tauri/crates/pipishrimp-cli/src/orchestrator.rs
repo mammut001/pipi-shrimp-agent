@@ -175,6 +175,7 @@ pub enum ProfileCmd {
         model: Option<String>,
     },
     /// `agent: None` goes back to calling a model; `Some` runs that external coding agent instead.
+    /// Not a typed command: the `/orchestrate` panel sends it when an agent is chosen for a profile.
     Agent {
         name: String,
         agent: Option<String>,
@@ -188,7 +189,7 @@ pub enum ProfileCmd {
     Bad(String),
 }
 
-pub const PROFILE_USAGE: &str = "usage: /orchestrate profile list | add <name> <role> [model] | rm <name> | model <name> <model|none> | agent <name> <claude|agy|cursor-agent|none> | prompt <name> <text|none>";
+pub const PROFILE_USAGE: &str = "usage: /orchestrate profile list | add <name> <role> [model] | rm <name> | model <name> <model|none> | prompt <name> <text|none>";
 
 fn split_word(s: &str) -> (&str, &str) {
     let s = s.trim_start();
@@ -231,16 +232,6 @@ pub fn parse_profile(args: &str) -> ProfileCmd {
             ProfileCmd::Model {
                 name,
                 model: (!is_none_word(model)).then(|| model.to_string()),
-            }
-        }
-        "agent" => {
-            let (agent, extra) = split_word(r);
-            if name.is_empty() || agent.is_empty() || !extra.is_empty() {
-                return bad();
-            }
-            ProfileCmd::Agent {
-                name,
-                agent: (!is_none_word(agent)).then(|| agent.to_string()),
             }
         }
         "prompt" if !name.is_empty() && !r.is_empty() => ProfileCmd::Prompt {
@@ -360,9 +351,7 @@ pub fn apply_profile(s: &mut OrchestratorSettings, cmd: &ProfileCmd) -> Result<S
                 p.agent = agent.clone();
             }
             match agent {
-                Some(a) => format!(
-                    "profile '{name}' now runs the external agent {a}: it works in its own git worktree and its changes come back on a branch (needs the role code or general)"
-                ),
+                Some(a) => format!("profile '{name}' now runs the external agent {a}"),
                 None => format!("profile '{name}' calls a model again"),
             }
         }
@@ -840,18 +829,52 @@ mod tests {
     fn a_profile_can_be_pointed_at_an_external_agent_and_back() {
         let mut s = OrchestratorSettings::default();
         apply_profile(&mut s, &parse_profile("add helper code")).unwrap();
-        let said = apply_profile(&mut s, &parse_profile("agent helper claude")).unwrap();
+        let said = apply_profile(
+            &mut s,
+            &ProfileCmd::Agent {
+                name: "helper".into(),
+                agent: Some("claude".into()),
+            },
+        )
+        .unwrap();
         assert!(said.contains("external agent claude"));
         assert_eq!(s.worker_profiles["helper"].agent.as_deref(), Some("claude"));
         assert!(profiles_text(&s).contains("external agent claude"));
         // an agent with no verified unattended mode is refused, and nothing changes
-        let e = apply_profile(&mut s, &parse_profile("agent helper opencode")).unwrap_err();
+        let e = apply_profile(
+            &mut s,
+            &ProfileCmd::Agent {
+                name: "helper".into(),
+                agent: Some("opencode".into()),
+            },
+        )
+        .unwrap_err();
         assert!(e.contains("no verified unattended mode"), "{e}");
         assert_eq!(s.worker_profiles["helper"].agent.as_deref(), Some("claude"));
         // an exploring (read-only) role cannot use one
         apply_profile(&mut s, &parse_profile("add scout explore")).unwrap();
-        assert!(apply_profile(&mut s, &parse_profile("agent scout claude")).is_err());
-        apply_profile(&mut s, &parse_profile("agent helper none")).unwrap();
+        assert!(apply_profile(
+            &mut s,
+            &ProfileCmd::Agent {
+                name: "scout".into(),
+                agent: Some("claude".into())
+            }
+        )
+        .is_err());
+        apply_profile(
+            &mut s,
+            &ProfileCmd::Agent {
+                name: "helper".into(),
+                agent: None,
+            },
+        )
+        .unwrap();
         assert_eq!(s.worker_profiles["helper"].agent, None);
+        // there is no typed command for it: the panel is where an agent is chosen
+        assert!(matches!(
+            parse_profile("agent helper claude"),
+            ProfileCmd::Bad(_)
+        ));
+        assert!(!PROFILE_USAGE.contains("agent"));
     }
 }
