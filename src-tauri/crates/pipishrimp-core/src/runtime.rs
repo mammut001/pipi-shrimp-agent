@@ -1522,10 +1522,14 @@ impl TurnCtx {
                         self.emitter.emit(Event::ReasoningDelta { content: t });
                     }
                     Some(Ok(LlmChunk::ToolCall(c))) => {
-                        // Observers see the call as it will run (after path rewrites).
-                        self.emitter.emit(Event::ToolCall {
-                            tool: self.rewritten(&c),
-                        });
+                        // Observers see the call as it will run (after path rewrites). Past the
+                        // round limit calls are dropped unrun: announcing them would make clients
+                        // treat the summary before them as an intermediate step.
+                        if !out_of_rounds {
+                            self.emitter.emit(Event::ToolCall {
+                                tool: self.rewritten(&c),
+                            });
+                        }
                         calls.push(c);
                     }
                     Some(Ok(LlmChunk::Usage(u))) => {
@@ -1543,18 +1547,8 @@ impl TurnCtx {
                 }
             }
             drop(stream);
-            if out_of_rounds && !calls.is_empty() {
-                // Not run (and not stored, so history has no unanswered call).
-                self.emitter.emit(Event::ToolsCancelled {
-                    tools: calls
-                        .iter()
-                        .map(|c| ToolRef {
-                            id: c.id.clone(),
-                            name: c.name.clone(),
-                        })
-                        .collect(),
-                    reason: CancelReason::Aborted,
-                });
+            if out_of_rounds {
+                // Not run, not announced and not stored: history has no unanswered call.
                 calls.clear();
             }
 
@@ -1578,16 +1572,22 @@ impl TurnCtx {
                 return LoopEnd::Cancelled;
             }
 
-            if let Err(e) = self
-                .persist(ChatMessage::assistant(text.clone(), calls.clone()))
-                .await
-            {
-                return LoopEnd::Failed(e);
+            // A summary request answered with nothing but (dropped) calls leaves no message:
+            // an empty assistant message makes some providers refuse the whole history.
+            if !(out_of_rounds && text.trim().is_empty()) {
+                if let Err(e) = self
+                    .persist(ChatMessage::assistant(text.clone(), calls.clone()))
+                    .await
+                {
+                    return LoopEnd::Failed(e);
+                }
             }
             if out_of_rounds {
-                return LoopEnd::Failed(format!(
-                    "exceeded max tool rounds ({max_rounds}); the agent's summary is above (raise the limit with --max-rounds)"
-                ));
+                return LoopEnd::Failed(if text.trim().is_empty() {
+                    format!("exceeded max tool rounds ({max_rounds})")
+                } else {
+                    format!("exceeded max tool rounds ({max_rounds}); the agent's summary is above")
+                });
             }
             if calls.is_empty() {
                 return LoopEnd::Final(text);
@@ -1596,11 +1596,11 @@ impl TurnCtx {
             self.tool_rounds += 1;
             let round_note = if rounds_here >= max_rounds {
                 Some(format!(
-                    "[pipishrimp: this was the last tool round of this turn ({max_rounds}). No more tools: reply now with what is done, what is left, and the files you changed.]"
+                    "this was the last tool round of this turn ({max_rounds}). No more tools: reply now with what is done, what is left, and the files you changed.]"
                 ))
             } else if Some(rounds_here) == warn_at {
                 Some(format!(
-                    "[pipishrimp: {} tool rounds left in this turn. Finish the essential part, verify it, and wrap up.]",
+                    "{} tool rounds left in this turn. Finish the essential part, verify it, and wrap up.]",
                     max_rounds - rounds_here
                 ))
             } else {
@@ -1616,7 +1616,7 @@ impl TurnCtx {
                 if let Some((n, last)) = failed_calls.get(&key).filter(|(n, _)| *n >= 2) {
                     let mut content = repeated_failure_message(*n, last);
                     if let Some(note) = round_note.as_ref().filter(|_| i + 1 == calls.len()) {
-                        content = format!("{content}\n\n{note}");
+                        content = format!("{content}{ROUND_NOTE_SEP}{note}");
                     }
                     self.emitter.emit(Event::StatusUpdate {
                         message: format!(
@@ -1690,26 +1690,29 @@ impl TurnCtx {
                     let entry = failed_calls.entry(key).or_insert((0, String::new()));
                     entry.0 += 1;
                     entry.1 = content.clone();
-                } else if !self
-                    .specs
-                    .iter()
-                    .any(|s| s.name == call.name && s.read_only)
+                } else if (self.orch && orchestrator::tools::is_orchestrator_tool(&call.name))
+                    || !self
+                        .specs
+                        .iter()
+                        .any(|s| s.name == call.name && s.read_only)
                 {
-                    // Something changed (a write, a command): earlier failures may pass now.
+                    // Something changed (a write, a command, workers that edit the same folder):
+                    // earlier failures may pass now.
                     failed_calls.clear();
                 }
-                let mut content = content;
-                if i + 1 == calls.len() {
-                    if let Some(note) = &round_note {
-                        content = format!("{content}\n\n{note}");
-                    }
-                }
+                // The note is for the model only: clients parse results (a command's JSON
+                // envelope) and must see them as the tool returned them.
+                let for_model = match round_note.as_ref().filter(|_| i + 1 == calls.len()) {
+                    Some(note) => format!("{content}{ROUND_NOTE_SEP}{note}"),
+                    None => content.clone(),
+                };
                 self.emitter.emit(Event::ToolResult {
                     id: call.id.clone(),
-                    content: content.clone(),
+                    content,
                     is_error,
                     images: images.clone(),
                 });
+                let content = for_model;
                 if let Err(e) = self
                     .persist(ChatMessage {
                         images,
@@ -1935,6 +1938,18 @@ impl TurnCtx {
     }
 }
 
+/// Separates a tool result from the round-budget note appended for the model. Clients that
+/// re-render stored results strip it with [`strip_round_note`].
+pub const ROUND_NOTE_SEP: &str = "\n\n[pipishrimp: ";
+
+/// A stored tool result without the round-budget note the core added for the model.
+pub fn strip_round_note(content: &str) -> &str {
+    match content.rfind(ROUND_NOTE_SEP) {
+        Some(i) if content.ends_with(']') => &content[..i],
+        _ => content,
+    }
+}
+
 /// The tool round after which the model is told its budget is running out: about the last fifth,
 /// at least two rounds before the end. Short budgets (< 5) get no warning.
 fn round_budget_warning_at(max_rounds: u32) -> Option<u32> {
@@ -1979,6 +1994,18 @@ fn repeated_failure_message(failures: u32, last_error: &str) -> String {
 #[cfg(test)]
 mod guard_tests {
     use super::*;
+
+    #[test]
+    fn the_round_note_can_be_stripped_again() {
+        let json = r#"{"exit_code":1,"stdout":""}"#;
+        let noted = format!("{json}{ROUND_NOTE_SEP}2 tool rounds left in this turn.]");
+        assert_eq!(strip_round_note(&noted), json);
+        assert_eq!(strip_round_note(json), json);
+        assert_eq!(
+            strip_round_note("text [pipishrimp: x"),
+            "text [pipishrimp: x"
+        );
+    }
 
     #[test]
     fn warning_round_is_near_the_end() {

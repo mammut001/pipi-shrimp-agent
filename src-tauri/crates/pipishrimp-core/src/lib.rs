@@ -38,8 +38,8 @@ pub use orchestrator::{
 pub use permission::{InteractiveGate, PolicyGate};
 pub use run::run_start;
 pub use runtime::{
-    CompactOutcome, RuntimeConfig, RuntimeDeps, RuntimeError, SessionRuntime, TurnOptions,
-    WeakRuntime,
+    strip_round_note, CompactOutcome, RuntimeConfig, RuntimeDeps, RuntimeError, SessionRuntime,
+    TurnOptions, WeakRuntime, ROUND_NOTE_SEP,
 };
 pub use scope::{
     clamp_mode, valid_plugin_name, Access, ConnectionRole, PluginLimits, PluginScope, SessionOwners,

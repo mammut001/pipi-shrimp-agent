@@ -136,6 +136,8 @@ pub fn result_preview(content: &str, max: usize) -> String {
 /// `execute_command` results are JSON (`{"status":..,"stdout":..,"exit_code":..}`): show what a
 /// person wants to see (the output, or why it failed) instead of the raw object.
 fn command_result_text(content: &str) -> Option<String> {
+    // A resumed transcript may carry the core's round-budget note after the JSON.
+    let content = pipishrimp_core::strip_round_note(content);
     let v: serde_json::Value = serde_json::from_str(content.trim()).ok()?;
     let obj = v.as_object()?;
     if !obj.contains_key("status") || !(obj.contains_key("stdout") || obj.contains_key("stderr")) {

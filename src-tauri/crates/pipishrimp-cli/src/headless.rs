@@ -112,6 +112,7 @@ fn clip(s: &str) -> String {
 /// noise, and a non-zero exit arrives with `is_error == false`. A plugin reply is shown without
 /// its untrusted-data wrapper (`Error: ...` rather than `[Output of plugin ...]`).
 fn tool_outcome(content: &str, is_error: bool) -> (bool, String) {
+    let content = pipishrimp_core::strip_round_note(content);
     if let Some(reply) = crate::tui::tools::plugin_reply(content) {
         let gist = crate::tui::tools::glance_lines(&reply).next().unwrap_or("");
         return (is_error, clip(gist));

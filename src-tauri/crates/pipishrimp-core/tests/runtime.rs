@@ -792,7 +792,7 @@ async fn max_tool_rounds_ends_with_a_summary_request_then_an_error() {
 
 #[tokio::test]
 async fn a_tool_call_from_the_summary_request_is_dropped() {
-    // The model ignores the "no more tools" note: its call is not run.
+    // The model ignores the "no more tools" note: its call is not run, announced or stored.
     let steps = vec![
         MockStep::tool("c0", "echo", "{}"),
         MockStep::tool("c1", "echo", "{\"again\":1}"),
@@ -807,13 +807,27 @@ async fn a_tool_call_from_the_summary_request_is_dropped() {
         .await
         .unwrap();
     let ev = collect_turn(&mut rx, &r.session).await;
-    assert!(matches!(&ev.last().unwrap().event, Event::Error { .. }));
+    match &ev.last().unwrap().event {
+        Event::Error { error } => assert_eq!(error, "exceeded max tool rounds (1)"),
+        e => panic!("{e:?}"),
+    }
     assert_eq!(r.tools.executed().len(), 1);
-    // History stays valid: every stored call has its result.
+    assert!(
+        !ev.iter()
+            .any(|e| matches!(&e.event, Event::ToolCall { tool } if tool.id == "c1")),
+        "a dropped call is not announced"
+    );
+    // History stays valid: every stored call has its result, and no empty assistant message.
     let stored = r.store.load_messages(&r.session).await.unwrap();
     let calls: usize = stored.iter().map(|m| m.tool_calls.len()).sum();
     let results = stored.iter().filter(|m| m.tool_call_id.is_some()).count();
     assert_eq!(calls, results);
+    assert!(
+        !stored.iter().any(|m| m.role == Role::Assistant
+            && m.content.trim().is_empty()
+            && m.tool_calls.is_empty()),
+        "{stored:?}"
+    );
 }
 
 #[tokio::test]
@@ -862,16 +876,21 @@ async fn the_model_is_warned_before_the_round_limit() {
         .await
         .unwrap();
     let ev = collect_turn(&mut rx, &r.session).await;
-    let warned: Vec<_> = ev
+    // The note goes to the model only; clients get the result as the tool returned it.
+    assert!(!ev.iter().any(|e| matches!(&e.event,
+        Event::ToolResult { content, .. } if content.contains("tool rounds left"))));
+    let stored = r.store.load_messages(&r.session).await.unwrap();
+    let warned: Vec<_> = stored
         .iter()
-        .filter_map(|e| match &e.event {
-            Event::ToolResult { id, content, .. } if content.contains("2 tool rounds left") => {
-                Some(id.clone())
-            }
-            _ => None,
-        })
+        .filter(|m| m.content.contains("2 tool rounds left"))
+        .filter_map(|m| m.tool_call_id.clone())
         .collect();
     assert_eq!(warned, vec!["d7".to_string()]);
+    let d7 = stored
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("d7"))
+        .unwrap();
+    assert_eq!(strip_round_note(&d7.content), r#"echoed {"n":7}"#);
 }
 
 fn failing_tools() -> MockTools {
@@ -1134,7 +1153,9 @@ mod completion {
             .rev()
             .find(|m| m.role == Role::User)
             .unwrap();
-        assert!(last_user.content.contains("没有通过完成检查"));
+        assert!(last_user
+            .content
+            .contains("did not pass the completion check"));
         assert!(last_user.content.contains("acceptance_failed"));
         let ledger = r.rt.completion_ledger(&r.session).unwrap();
         assert_eq!(
@@ -1231,7 +1252,7 @@ mod completion {
             .rev()
             .find(|m| m.role == Role::User)
             .unwrap();
-        assert!(repair.content.contains("检测到任务可能卡住"));
+        assert!(repair.content.contains("looks stuck"));
         assert!(repair.content.contains("delivery_invalid"));
         match &ev.last().unwrap().event {
             Event::Error { error } => assert!(error.contains("stalled_tools")),
