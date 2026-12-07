@@ -564,20 +564,62 @@ pub fn run_task(
             wt.branch,
         ));
     }
+    let err = outcome.stderr.trim();
+    // An account out of usage or rate-limited is said first and plainly: the user has to act on it,
+    // and the tool may even exit 0 after saying so.
+    // Its error output always counts; its answer only when it failed or did nothing and said
+    // little: a task about rate limits mentions them in a perfectly good answer.
+    let answer_counts = outcome.exit != Some(0) || (files.is_empty() && said.chars().count() < 400);
+    let limit = limit_notice(err).or_else(|| answer_counts.then(|| limit_notice(said)).flatten());
+    if let Some(line) = &limit {
+        summary = format!(
+            "{name} says your account is out of usage or rate-limited: \"{line}\". Nothing it did can be relied on; top up or wait, or choose another agent or model.\n\n{summary}"
+        );
+    }
+    // Exit 0 with nothing said and nothing changed is not success: it did no work.
+    let silent = outcome.exit == Some(0) && said.is_empty() && files.is_empty();
+    if silent && limit.is_none() {
+        summary = format!(
+            "{name} ended without saying anything and changed no file, so it did no work. That usually means it could not run the task (for example its account is out of usage or not logged in); run `{name}` yourself to see why.\n\n{summary}"
+        );
+    }
     let status = if outcome.cancelled {
         TaskStatus::Cancelled
     } else if outcome.timed_out {
         TaskStatus::TimedOut
-    } else if outcome.exit == Some(0) {
+    } else if outcome.exit == Some(0) && limit.is_none() && !silent {
         TaskStatus::Done
     } else {
-        let err = outcome.stderr.trim();
-        if !err.is_empty() {
-            summary.push_str(&format!("\n\n{name}'s error output:\n{}", tail(err, 1500)));
-        }
         TaskStatus::Failed
     };
+    if status == TaskStatus::Failed && !err.is_empty() {
+        summary.push_str(&format!("\n\n{name}'s error output:\n{}", tail(err, 1500)));
+    }
     TaskResult { status, summary }
+}
+
+/// The line of `text` that says the account ran out of usage, credits or quota, or hit a rate
+/// limit (the wording of claude, agy, cursor-agent and the providers behind them). Trimmed to 200 chars.
+pub fn limit_notice(text: &str) -> Option<String> {
+    const SIGNS: [&str; 10] = [
+        "out of usage",
+        "usage limit",
+        "rate limit",
+        "rate-limit",
+        "quota",
+        "out of credits",
+        "insufficient credit",
+        "credit balance",
+        "limit reached",
+        "too many requests",
+    ];
+    text.lines()
+        .map(str::trim)
+        .find(|l| {
+            let l = l.to_lowercase();
+            SIGNS.iter().any(|s| l.contains(s))
+        })
+        .map(|l| l.chars().take(200).collect())
 }
 
 #[cfg(test)]
@@ -600,6 +642,97 @@ mod tests {
             "Available models\n\nauto - Auto (current, default)\ngpt-5.3-codex - Codex 5.3\n";
         assert_eq!(parse_model_list(cursor), ["auto", "gpt-5.3-codex"]);
         assert!(parse_model_list("weird line with spaces - x\n").is_empty());
+    }
+
+    #[test]
+    fn limit_messages_are_recognised() {
+        let cursor = "ActionRequiredError: Increase limits for faster responses You're out of usage. Switch to Auto";
+        assert!(limit_notice(cursor).unwrap().contains("out of usage"));
+        assert!(limit_notice("Error: 429 Too Many Requests").is_some());
+        assert!(limit_notice("You have reached your usage limit for today").is_some());
+        assert!(limit_notice("Fixed calc.py; all good").is_none());
+    }
+
+    #[cfg(unix)]
+    fn run_fake(script: &str) -> TaskResult {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("a.txt"), "x\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "-A"],
+            &["commit", "-q", "-m", "base"],
+        ] {
+            git(repo.path(), args);
+        }
+        let bin = tempfile::tempdir().unwrap();
+        let path = bin.path().join("agy");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let found = Found {
+            agent: known("agy").unwrap(),
+            path,
+            version: None,
+        };
+        let stop = AtomicBool::new(false);
+        run_task(
+            &found,
+            "do it",
+            None,
+            repo.path(),
+            Duration::from_secs(20),
+            &stop,
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_account_out_of_usage_is_a_failure_said_first() {
+        let r = run_fake("echo \"You're out of usage. Switch to Auto\" >&2; exit 1");
+        assert_eq!(r.status, TaskStatus::Failed);
+        assert!(
+            r.summary
+                .starts_with("agy says your account is out of usage or rate-limited"),
+            "{}",
+            r.summary
+        );
+        // even when the tool exits 0 after saying so
+        let r = run_fake("echo 'Rate limit exceeded, try later'; exit 0");
+        assert_eq!(r.status, TaskStatus::Failed, "{}", r.summary);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_silent_run_that_changed_nothing_is_not_success() {
+        let r = run_fake("exit 0");
+        assert_eq!(r.status, TaskStatus::Failed);
+        assert!(
+            r.summary.contains("did no work") && r.summary.contains("run `agy` yourself"),
+            "{}",
+            r.summary
+        );
+        // a normal run is still done
+        let r = run_fake("echo y > a.txt; echo changed a.txt");
+        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
+        assert!(
+            r.summary.contains("committed on branch relay/"),
+            "{}",
+            r.summary
+        );
+        let r = run_fake("echo y > a.txt; echo 'Added rate limit handling to the client'");
+        assert_eq!(
+            r.status,
+            TaskStatus::Done,
+            "a task about rate limits: {}",
+            r.summary
+        );
+        let r = run_fake("echo nothing to change here");
+        assert_eq!(
+            r.status,
+            TaskStatus::Done,
+            "a run that answered but changed nothing is fine: {}",
+            r.summary
+        );
     }
 
     #[test]
