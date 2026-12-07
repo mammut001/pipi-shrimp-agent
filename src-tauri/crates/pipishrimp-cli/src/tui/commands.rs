@@ -193,6 +193,14 @@ const BUILTIN_DEFS: &[Def] = &[
         arg: ArgDef::Fixed(&[("--new", "create the folder and start a new project in it")]),
     },
     Def {
+        name: "diff",
+        aliases: &[],
+        hint: Some("[path|all]"),
+        required: false,
+        desc: "what changed since the last commit (a path or all shows the diff)",
+        arg: ArgDef::Free,
+    },
+    Def {
         name: "mode",
         aliases: &["permissions"],
         hint: Some("[turbo|plan|ask|read-only]"),

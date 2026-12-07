@@ -141,7 +141,8 @@ fn est_lines(b: &Block) -> usize {
         | Block::Assistant(t)
         | Block::Reasoning(t)
         | Block::Notice(t)
-        | Block::Error(t) => t.matches('\n').count() + 1,
+        | Block::Error(t)
+        | Block::Diff(t) => t.matches('\n').count() + 1,
         Block::Tool { .. } => 2,
         Block::Agent { .. } => 1,
         Block::Usage(_) => 5,

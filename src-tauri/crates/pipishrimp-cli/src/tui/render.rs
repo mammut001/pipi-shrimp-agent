@@ -132,6 +132,7 @@ pub fn scrollback_lines(
             ),
             Block::Notice(t) => push_wrapped(&mut lines, "• ", t, width, dim),
             Block::Usage(r) => lines.extend(usage_lines(r, width)),
+            Block::Diff(p) => lines.extend(diff_lines(p, width)),
             Block::Error(t) => push_wrapped(
                 &mut lines,
                 "error: ",
@@ -429,6 +430,33 @@ pub fn usage_bar(r: &UsageReport, width: usize) -> Option<Line<'static>> {
         }
     }
     Some(Line::from(spans))
+}
+
+/// A unified diff: additions green, deletions red, hunk headers cyan, file headers bold. Long
+/// lines are cut to the width (a diff is read line by line, wrapping would break the columns).
+fn diff_lines(patch: &str, width: usize) -> Vec<Line<'static>> {
+    patch
+        .lines()
+        .map(|l| {
+            let style = if l.starts_with("+++") || l.starts_with("---") || l.starts_with("diff ") {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else if l.starts_with('+') {
+                Style::default().fg(Color::Green)
+            } else if l.starts_with('-') {
+                Style::default().fg(Color::Red)
+            } else if l.starts_with("@@") {
+                Style::default().fg(Color::Cyan)
+            } else if l.starts_with("index ") || l.starts_with("new file") || l.starts_with("...") {
+                Style::default().add_modifier(Modifier::DIM)
+            } else {
+                Style::default()
+            };
+            Line::from(Span::styled(
+                truncate(&l.replace('\t', "    "), width.max(1)),
+                style,
+            ))
+        })
+        .collect()
 }
 
 fn usage_lines(r: &UsageReport, width: usize) -> Vec<Line<'static>> {

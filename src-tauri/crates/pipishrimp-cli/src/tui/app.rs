@@ -1079,6 +1079,19 @@ async fn handle_action(
                 chat.blocks.push(super::state::Block::Usage(r));
             }
             Command::Mode(arg) => chat.mode_command(arg.as_deref()),
+            Command::Diff(arg) => {
+                let dir = chat
+                    .cwd
+                    .clone()
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_default();
+                match super::diffview::view(&dir, arg.as_deref()) {
+                    super::diffview::DiffView::Text(t) => chat.notice(t),
+                    super::diffview::DiffView::Patch(p) => {
+                        chat.blocks.push(super::state::Block::Diff(p));
+                    }
+                }
+            }
             Command::Mouse(None) => {
                 let t = chat.mouse_text();
                 chat.notice(t);

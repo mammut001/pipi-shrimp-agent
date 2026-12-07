@@ -35,6 +35,8 @@ pub enum Block {
     },
     /// `/usage` report: numbers only, rendered with colours and a bar.
     Usage(UsageReport),
+    /// `/diff <path>`: a unified diff, rendered with colours.
+    Diff(String),
 }
 
 /// Snapshot behind `/usage` (no free text from the model besides the model name).
@@ -117,6 +119,8 @@ pub enum Command {
     Mouse(Option<bool>),
     /// `/mode [turbo|plan|ask|read-only]`: no argument shows the current mode.
     Mode(Option<String>),
+    /// `/diff [path|all]`: what changed in the working folder.
+    Diff(Option<String>),
     Quit,
     Unknown(String),
 }
@@ -388,6 +392,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
             }
         }
         ("mode", arg) => Command::Mode(arg.map(str::to_string)),
+        ("diff", arg) => Command::Diff(arg.map(str::to_string)),
         ("mouse", None) => Command::Mouse(None),
         ("mouse", Some("on" | "true" | "enable")) => Command::Mouse(Some(true)),
         ("mouse", Some("off" | "false" | "disable")) => Command::Mouse(Some(false)),
