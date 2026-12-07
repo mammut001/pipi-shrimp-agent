@@ -39,6 +39,8 @@ pub struct RunOptions {
     pub max_tool_rounds: Option<u32>,
     /// `--goal`: keep sending turns until the agent reports this condition as met.
     pub goal: Option<String>,
+    /// `-c` / `--session <id>`: continue a session instead of starting one.
+    pub session: session::SessionPick,
 }
 
 impl RunOptions {
@@ -56,6 +58,7 @@ impl RunOptions {
             orchestrate_grace: Duration::from_secs(3),
             max_tool_rounds: None,
             goal: None,
+            session: Default::default(),
         }
     }
 }
@@ -263,15 +266,21 @@ pub async fn run_headless<O: Write, E: Write>(
         notes: human && !opts.quiet,
         open_line: false,
     };
-    let sid = match session::start(
+    let sid = match session::start_with(
         &client,
         ClientKind::Headless,
         vec![],
         opts.resolved.as_ref(),
+        &opts.session,
     )
     .await
     {
-        Ok(s) => s,
+        Ok((s, note)) => {
+            if let Some(n) = note.filter(|_| !opts.quiet && !opts.json) {
+                rep.error(&n);
+            }
+            s
+        }
         Err(e) => {
             rep.error(&format!("error: {e}"));
             if opts.json {

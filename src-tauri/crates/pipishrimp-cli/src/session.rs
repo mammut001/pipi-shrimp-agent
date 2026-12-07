@@ -143,6 +143,69 @@ pub async fn apply_provider(client: &Client, r: &Resolved) -> Result<(), ClientE
 }
 
 /// initialize + (optional) provider config + session.create. Returns session id.
+/// Which session a headless run works in.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum SessionPick {
+    /// A new session (the default).
+    #[default]
+    New,
+    /// `run -c`: this folder's most recently used session (a new one when there is none).
+    Latest,
+    /// `run --session <id>`.
+    Id(String),
+}
+
+/// Whether a session belongs to the folder the CLI was started in.
+pub fn in_this_folder(s: &crate::client::SessionSummary) -> bool {
+    let (Some(folder), Ok(cwd)) = (s.project_folder.as_deref(), std::env::current_dir()) else {
+        return false;
+    };
+    let norm = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    norm(std::path::Path::new(folder)) == norm(&cwd)
+}
+
+/// Like [`start`], continuing an existing session when `pick` says so. Returns the session id
+/// and a note for the user (which session was continued, or why a new one was made).
+pub async fn start_with(
+    client: &Client,
+    kind: ClientKind,
+    capabilities: Vec<String>,
+    resolved: Option<&Resolved>,
+    pick: &SessionPick,
+) -> Result<(String, Option<String>), ClientError> {
+    let id = match pick {
+        SessionPick::New => None,
+        SessionPick::Id(id) => Some(id.clone()),
+        SessionPick::Latest => {
+            client.initialize(kind, capabilities.clone()).await?;
+            client
+                .session_list()
+                .await?
+                .into_iter()
+                .filter(in_this_folder)
+                .max_by_key(|s| s.updated_at.unwrap_or(0))
+                .map(|s| s.session_id)
+        }
+    };
+    let Some(id) = id else {
+        let note = (*pick == SessionPick::Latest)
+            .then(|| "no earlier session in this folder: starting a new one".to_string());
+        return Ok((start(client, kind, capabilities, resolved).await?, note));
+    };
+    client.initialize(kind, capabilities).await?;
+    if let Some(r) = resolved {
+        apply_provider(client, r).await?;
+    }
+    let info = client.session_resume(&id).await?;
+    Ok((
+        id.clone(),
+        Some(format!(
+            "continuing session {id} ({} earlier messages)",
+            info.message_count
+        )),
+    ))
+}
+
 pub async fn start(
     client: &Client,
     kind: ClientKind,

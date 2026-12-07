@@ -22,6 +22,7 @@ Examples:
   pipishrimp run \"make the flaky tests stable\" --goal \"npm test passes 3 times in a row\"
                                      run a task headless; exit code 0 only if the command passes
   pipishrimp run \"summarize README.md\" --quiet > summary.txt
+  pipishrimp run -c \"now add tests for it\"   continue this folder's last session
   git diff | pipishrimp run \"review this change\"   piped input is attached as context
   pipishrimp run \"fix the bug\" --json | jq .type
   pipishrimp config show             show provider, model, base URL and whether a key is stored
@@ -277,6 +278,12 @@ enum Command {
         /// Print each event as one JSON line on stdout, then one `{"type":"result",...}` record
         #[arg(long)]
         json: bool,
+        /// Continue this folder's most recent session (its conversation is the context)
+        #[arg(short = 'c', long = "continue", conflicts_with = "session")]
+        continue_session: bool,
+        /// Continue this session (an id from `/sessions` or a `--json` result's sessionId)
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
         /// Do not attach piped stdin to the task (for `while read` loops and wrappers that leave
         /// stdin open; also PIPISHRIMP_NO_STDIN=1)
         #[arg(long)]
@@ -713,6 +720,8 @@ async fn real_main(cli: Cli) -> i32 {
         Some(Command::Run {
             prompt,
             json,
+            continue_session,
+            session,
             no_stdin,
             accept,
             permission_mode,
@@ -777,6 +786,11 @@ async fn real_main(cli: Cli) -> i32 {
                     (quiet, verbose),
                     (orchestrate, worker_model),
                     (max_rounds, goal.filter(|g| !g.trim().is_empty())),
+                    match (continue_session, session) {
+                        (_, Some(id)) => pipishrimp_cli::session::SessionPick::Id(id),
+                        (true, None) => pipishrimp_cli::session::SessionPick::Latest,
+                        _ => pipishrimp_cli::session::SessionPick::New,
+                    },
                 )
                 .await
             }
@@ -1079,6 +1093,7 @@ async fn run(
     (quiet, verbose): (bool, bool),
     (orchestrate, worker_model): (bool, Option<String>),
     (max_rounds, goal): (Option<u32>, Option<String>),
+    session: pipishrimp_cli::session::SessionPick,
 ) -> i32 {
     let store = secrets::default_store();
     let cfg = config::load().ok().flatten();
@@ -1124,6 +1139,7 @@ async fn run(
         ),
         max_tool_rounds: max_rounds,
         goal,
+        session,
         ..RunOptions::new(prompt, permission_mode)
     };
     run_headless(

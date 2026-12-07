@@ -127,6 +127,9 @@ the options of each command; this document may lag behind it.
   `pipishrimp run "..." --json | tail -1 | jq -r .result` gets the answer alone. A run that cannot
   start (no provider, no core) still prints the record, with `status` `failed` and the reason in
   `error`.
+- **`-c` / `--continue`** continues this folder's most recent session, **`--session <id>`** a given one (the id is
+  in the `--json` record and in `/sessions`): `pipishrimp run "add a parser"` then `pipishrimp run -c "now add
+  tests for it"`.
 - **`--max-rounds N`** (default 50) caps tool-using rounds. Near the end the agent is told how many
   rounds are left; at the limit it writes a summary of what is done and what is left, and the run
   exits 1.

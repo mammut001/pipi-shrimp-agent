@@ -964,3 +964,90 @@ async fn no_stdin_leaves_piped_input_alone() {
         "{body}"
     );
 }
+
+/// `run -c` continues this folder's last session: the second request carries the first
+/// exchange; `--session <id>` picks one by id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn run_continue_and_session_pick_up_a_conversation() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(final_turn())
+        .mount(&server)
+        .await;
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let run = |args: Vec<&'static str>| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pipishrimp"));
+        c.arg("run")
+            .args(args)
+            .current_dir(work.path())
+            .env("HOME", data.path())
+            .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+            .env("PIPI_SHRIMP_DATA_DIR", data.path())
+            .env("OPENAI_API_KEY", "sk-fake")
+            .stdin(Stdio::null());
+        c
+    };
+    let first = run(vec![
+        "remember the word PINEAPPLE",
+        "--no-plugins",
+        "--json",
+    ])
+    .output()
+    .await
+    .unwrap();
+    assert_eq!(first.status.code(), Some(0));
+    let rec: serde_json::Value = serde_json::from_str(
+        String::from_utf8_lossy(&first.stdout)
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
+    let sid = rec["sessionId"].as_str().unwrap().to_string();
+
+    let second = run(vec!["which word?", "--no-plugins", "-c"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(second.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains(&format!("continuing session {sid}")),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let reqs = server.received_requests().await.unwrap();
+    let body = String::from_utf8_lossy(&reqs[1].body).into_owned();
+    assert!(
+        body.contains("PINEAPPLE") && body.contains("which word?"),
+        "{body}"
+    );
+
+    let third = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args(["run", "and now?", "--no-plugins", "--session", &sid])
+        .current_dir(work.path())
+        .env("HOME", data.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(third.status.code(), Some(0));
+    let reqs = server.received_requests().await.unwrap();
+    let body = String::from_utf8_lossy(&reqs[2].body).into_owned();
+    assert!(
+        body.contains("PINEAPPLE") && body.contains("which word?") && body.contains("and now?")
+    );
+}

@@ -885,13 +885,7 @@ async fn flush_discards(c: &Client, chat: &mut ChatState) {
 }
 
 /// Same folder as the process working directory (symlinks resolved on both sides).
-fn in_this_folder(s: &crate::client::SessionSummary) -> bool {
-    let (Some(folder), Ok(cwd)) = (s.project_folder.as_deref(), std::env::current_dir()) else {
-        return false;
-    };
-    let norm = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    norm(std::path::Path::new(folder)) == norm(&cwd)
-}
+use crate::session::in_this_folder;
 
 fn age(updated_ms: i64, now_ms: i64) -> String {
     let s = ((now_ms - updated_ms) / 1000).max(0);
