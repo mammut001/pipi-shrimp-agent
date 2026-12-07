@@ -2,7 +2,7 @@ mod common;
 
 use common::*;
 use pipishrimp_core::compaction::{
-    CompactionMarker, SessionContext, SUMMARY_HEADER, SUMMARY_SYSTEM_PROMPT, TOOL_PLACEHOLDER,
+    CompactionMarker, SessionContext, SUMMARY_HEADER, SUMMARY_SYSTEM_PROMPT,
 };
 use pipishrimp_core::mock::{call, MockLlm, MockStep, MockTools};
 use pipishrimp_core::*;
@@ -203,17 +203,13 @@ async fn compaction_inside_a_tool_loop_never_orphans_tool_results() {
 }
 
 #[tokio::test]
-async fn failed_summary_falls_back_to_dropping_tool_output() {
-    let r = rig_small(
-        vec![MockStep::Fail("boom".into()), MockStep::text("ok")],
-        MockTools::new(),
-    )
-    .await;
+async fn old_tool_output_is_dropped_before_a_summary_is_asked_for() {
+    let r = rig_small(vec![MockStep::text("ok")], MockTools::new()).await;
     preload(
         &r,
         &[
             ChatMessage::user("start"),
-            ChatMessage::assistant("", vec![call("c1", "read", "{}")]),
+            ChatMessage::assistant("", vec![call("c1", "read", "{\"path\":\"big.log\"}")]),
             ChatMessage::tool_result("c1", "z".repeat(1600), false),
             ChatMessage::assistant(big("A2"), vec![]),
         ],
@@ -226,17 +222,20 @@ async fn failed_summary_falls_back_to_dropping_tool_output() {
         "{:?}",
         kinds(&ev)
     );
-    assert!(!kinds(&ev).contains(&"compaction"));
-    assert!(ev.iter().any(|e| matches!(&e.event, Event::StatusUpdate { message } if message.contains("compaction failed"))));
+    assert!(!kinds(&ev).contains(&"compaction"), "no summary needed");
+    assert!(ev.iter().any(|e| matches!(&e.event, Event::StatusUpdate { message } if message.contains("old tool output dropped"))));
     let reqs = r.llm.requests();
-    assert_eq!(reqs.len(), 2);
-    let tool = reqs[1]
+    assert_eq!(reqs.len(), 1, "no summary request");
+    let tool = reqs[0]
         .messages
         .iter()
         .find(|m| m.role == Role::Tool)
         .unwrap();
-    assert_eq!(tool.content, TOOL_PLACEHOLDER);
-    assert_tool_pairs(&reqs[1]);
+    assert_eq!(
+        tool.content,
+        "[output of read big.log omitted to save context; run it again if you still need it]"
+    );
+    assert_tool_pairs(&reqs[0]);
     // The store still has the full body and no marker.
     let stored = r.store.load_messages(&r.session).await.unwrap();
     assert_eq!(stored[2].content.len(), 1600);

@@ -1174,6 +1174,20 @@ impl TurnCtx {
         if est_now <= threshold {
             return Ok(());
         }
+        // First drop old tool outputs (free, and studies of coding agents find it about as good as
+        // summarising): well below the threshold, in one go, so the cached prefix changes once
+        // rather than every round. Only when that is not enough is the older part summarised.
+        if !self.summary_failed {
+            let est = self.truncate_old_tool_results(est_now, threshold * 6 / 10);
+            if est <= threshold {
+                self.emitter.emit(Event::StatusUpdate {
+                    message: format!(
+                        "context: old tool output dropped (~{est_now} -> ~{est} tokens)"
+                    ),
+                });
+                return Ok(());
+            }
+        }
 
         // The kept tail is sized with the chars/4 estimate, which undercounts dense text (hex,
         // base64, minified code) by 2-3x: the tail then really holds far more than its budget and

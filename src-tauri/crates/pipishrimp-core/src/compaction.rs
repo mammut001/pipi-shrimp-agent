@@ -19,6 +19,28 @@ pub const SUMMARY_HEADER: &str =
     "[Conversation summary: earlier messages were compacted to save context]";
 /// Replacement for a dropped tool-result body.
 pub const TOOL_PLACEHOLDER: &str = "[tool output omitted to save context]";
+
+/// What replaces an old tool output in the request: which call it was, so the model can run it
+/// again when it still needs the result.
+pub fn masked_placeholder(tool: &str, arguments: &str) -> String {
+    let hint = serde_json::from_str::<serde_json::Value>(arguments)
+        .ok()
+        .and_then(|v| {
+            ["path", "command", "pattern", "query", "url", "name"]
+                .iter()
+                .find_map(|k| v.get(*k).and_then(|x| x.as_str()).map(str::to_string))
+        })
+        .map(|h| {
+            let one: String = h.split_whitespace().collect::<Vec<_>>().join(" ");
+            if one.chars().count() > 80 {
+                format!(" {}...", one.chars().take(77).collect::<String>())
+            } else {
+                format!(" {one}")
+            }
+        })
+        .unwrap_or_default();
+    format!("[output of {tool}{hint} omitted to save context; run it again if you still need it]")
+}
 /// Images (tool screenshots) kept in a model request, newest first.
 pub const MAX_IMAGES_IN_VIEW: usize = 4;
 /// Appended to a tool result whose image was dropped by that limit.
@@ -236,6 +258,13 @@ impl SessionContext {
         if let Some(m) = &self.marker {
             out.push(m.summary_message());
         }
+        // Which call each result answers, to say what a dropped output was.
+        let calls: std::collections::HashMap<&str, &pipishrimp_protocol::ToolCall> = self.raw
+            [start..]
+            .iter()
+            .flat_map(|m| m.tool_calls.iter())
+            .map(|c| (c.id.as_str(), c))
+            .collect();
         let mut images_kept = vec![0; self.raw.len()];
         let mut budget = MAX_IMAGES_IN_VIEW;
         for i in (start..self.raw.len()).rev() {
@@ -248,7 +277,10 @@ impl SessionContext {
                 && (m.content.len() > TOOL_PLACEHOLDER.len() || !m.images.is_empty())
             {
                 let mut t = m.clone();
-                t.content = TOOL_PLACEHOLDER.into();
+                t.content = match m.tool_call_id.as_deref().and_then(|id| calls.get(id)) {
+                    Some(c) => masked_placeholder(&c.name, &c.arguments),
+                    None => TOOL_PLACEHOLDER.into(),
+                };
                 t.images.clear();
                 out.push(t);
             } else if images_kept[i] < m.images.len() {
@@ -569,6 +601,20 @@ mod tests {
     }
 
     #[test]
+    fn the_placeholder_names_the_call() {
+        assert_eq!(
+            masked_placeholder("read_file", r#"{"path":"src/main.rs","offset":10}"#),
+            "[output of read_file src/main.rs omitted to save context; run it again if you still need it]"
+        );
+        assert!(masked_placeholder(
+            "execute_command",
+            &format!(r#"{{"command":"{}"}}"#, "x".repeat(200))
+        )
+        .contains(&format!(" {}...", "x".repeat(77))));
+        assert!(masked_placeholder("odd", "not json").starts_with("[output of odd omitted"));
+    }
+
+    #[test]
     fn tool_truncation_in_view() {
         let ctx = SessionContext {
             raw: vec![
@@ -578,7 +624,10 @@ mod tests {
             ],
             marker: None,
         };
-        assert_eq!(ctx.view(3)[2].content, TOOL_PLACEHOLDER);
+        assert_eq!(
+            ctx.view(3)[2].content,
+            "[output of t omitted to save context; run it again if you still need it]"
+        );
         assert_eq!(ctx.view(0)[2].content.len(), 500);
     }
 
@@ -612,7 +661,7 @@ mod tests {
         // A dropped tool body takes its images with it.
         let v = ctx.view(4);
         assert_eq!((v[2].images.len(), v[3].images.len()), (0, 0));
-        assert_eq!(v[3].content, TOOL_PLACEHOLDER);
+        assert!(v[3].content.starts_with("[output of t"), "{}", v[3].content);
         // Each image counts as a fixed cost, not as its base64 length.
         assert_eq!(
             estimate_message_tokens(&shot("4", 2)),
