@@ -342,6 +342,10 @@ async fn run(
                                     crate::goal::MAX_TURNS
                                 );
                                 send_user_turn(&mut chat, &client, &shown, &prompt).await;
+                            } else if let Some(text) = chat.queued_after_turn() {
+                                // Typed while the turn ran; already in the input history.
+                                chat.auto_turn = true;
+                                send_user_turn(&mut chat, &client, &text, &text).await;
                             }
                         }
                         None => {

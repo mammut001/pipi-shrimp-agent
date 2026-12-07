@@ -645,11 +645,7 @@ fn draw_screen(f: &mut Frame, s: &ChatState) {
     }
 
     let menu = s.menu_view();
-    let title = if s.busy {
-        " message (Ctrl-C cancels) "
-    } else {
-        " message (/help for commands) "
-    };
+    let title = s.input_title();
     let top = crow
         .saturating_sub(visible - 1)
         .min(rows.len().saturating_sub(visible));

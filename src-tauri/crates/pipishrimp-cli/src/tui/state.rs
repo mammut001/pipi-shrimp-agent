@@ -208,7 +208,16 @@ pub struct ChatState {
     pub offer: Option<super::offer::Offer>,
     /// Plugins already offered in this session (offered at most once).
     pub offered: std::collections::HashSet<String>,
+    /// Messages typed while a turn was running: sent together when it ends normally.
+    pub queued: Vec<String>,
+    /// Set by `turn_complete`, taken by [`Self::queued_after_turn`].
+    pub queue_due: bool,
+    /// A first Ctrl-C on an empty, idle input: a second one within [`QUIT_WINDOW`] quits.
+    pub quit_armed: Option<Instant>,
 }
+
+/// How long a first Ctrl-C waits for the second one that quits.
+pub const QUIT_WINDOW: std::time::Duration = std::time::Duration::from_millis(2000);
 
 const KEYS_TEXT: &str = "\
 Keys
@@ -216,12 +225,14 @@ Keys
   Left/Right       move cursor     Home/End, Ctrl-A/Ctrl-E            line start/end
   Ctrl-U / Ctrl-K  kill to line start / end      Ctrl-W  delete word
   Up/Down          move between lines; at the first/last line recall history
-  Esc              clear input     Ctrl-L  redraw      Ctrl-T  expand/collapse tool output
+  Esc              clear input (cancels the turn when the input is empty)
+  Ctrl-L           redraw          Ctrl-T  expand/collapse tool output
   PageUp/PageDown  scroll
   Ctrl-G           focus the agents panel (orchestrator): Up/Down select, Enter opens the
                    worker's live transcript (Esc back), x cancels it, Space folds, Esc/Tab leaves
   /mouse on        click agents-panel rows, wheel scrolls (Shift/Option-drag then selects text)
-  Ctrl-C           cancel the turn (again to quit)
+  Enter while busy queue the message: it is sent when the turn ends (Up takes it back)
+  Ctrl-C           cancel the turn; when idle clear the input, twice on an empty input quits
   Ctrl-D           quit (when the input is empty)
 Command menu (type /)
   Tab              complete (common prefix first)      Up/Down, Ctrl-P/Ctrl-N   select
@@ -343,6 +354,44 @@ impl ChatState {
                 + u.output_tokens as f64 * output)
                 / 1e6
         })
+    }
+
+    /// After a turn ended normally (and no goal turn follows): the queued messages as one
+    /// prompt, to send now.
+    pub fn queued_after_turn(&mut self) -> Option<String> {
+        if !std::mem::take(&mut self.queue_due) || self.busy || self.queued.is_empty() {
+            return None;
+        }
+        Some(std::mem::take(&mut self.queued).join("\n\n"))
+    }
+
+    /// The turn did not end normally: queued messages go back to the input instead of being sent.
+    fn restore_queued(&mut self, why: &str) {
+        if self.queued.is_empty() {
+            return;
+        }
+        let mut parts = std::mem::take(&mut self.queued);
+        if !self.input.is_empty() {
+            parts.push(self.input.text().to_string());
+        }
+        self.input.set(&parts.join("\n\n"));
+        self.notice(format!(
+            "{why}: your queued message is back in the input (Enter sends it)"
+        ));
+    }
+
+    /// Title of the input box: what Ctrl-C / Enter do right now.
+    pub fn input_title(&self) -> String {
+        let q = self.queued.len();
+        if self.busy && q > 0 {
+            format!(" message ({q} queued, sent when this turn ends · Up edits · Ctrl-C cancels) ")
+        } else if self.busy {
+            " message (Enter queues · Esc/Ctrl-C cancels) ".into()
+        } else if self.quit_armed.is_some_and(|t| t.elapsed() < QUIT_WINDOW) {
+            " press Ctrl-C again to quit ".into()
+        } else {
+            " message (/help for commands) ".into()
+        }
     }
 
     pub fn begin_turn(&mut self, text: &str) {
@@ -511,8 +560,12 @@ impl ChatState {
                 }
             }
             Event::TurnComplete { token_usage } => {
+                if self.cancel_requested {
+                    self.restore_queued("the turn was cancelled");
+                }
                 self.busy = false;
                 self.finished_turn = true;
+                self.queue_due = true;
                 self.turn_started = None;
                 self.cancel_requested = false;
                 self.pending = None;
@@ -537,6 +590,7 @@ impl ChatState {
                 if self.goal.take().is_some() {
                     self.notice("goal stopped by the error (/goal <condition> to resume)");
                 }
+                self.restore_queued("the turn failed");
                 self.busy = false;
                 self.turn_started = None;
                 self.cancel_requested = false;
@@ -809,8 +863,24 @@ impl ChatState {
                 self.cancel_requested = true;
                 return Action::Cancel;
             }
-            return Action::Quit;
+            if self.busy {
+                return Action::Quit; // the cancel did not take: a way out
+            }
+            if !self.input.is_empty() {
+                // Clear, but keep it reachable with Up.
+                let t = self.input.text().to_string();
+                self.history.push(&t);
+                self.input.clear();
+                self.quit_armed = None;
+                return Action::None;
+            }
+            if self.quit_armed.is_some_and(|t| t.elapsed() < QUIT_WINDOW) {
+                return Action::Quit;
+            }
+            self.quit_armed = Some(Instant::now());
+            return Action::None;
         }
+        self.quit_armed = None;
         if ctrl && key.code == KeyCode::Char('l') {
             return Action::Redraw;
         }
@@ -896,6 +966,10 @@ impl ChatState {
                 self.input.word_right();
                 Action::None
             }
+            KeyCode::Esc if self.input.is_empty() && self.busy && !self.cancel_requested => {
+                self.cancel_requested = true;
+                Action::Cancel
+            }
             KeyCode::Esc => {
                 self.input.clear();
                 Action::None
@@ -927,7 +1001,9 @@ impl ChatState {
                     return Action::Command(cmd);
                 }
                 if self.busy {
-                    self.notice("a turn is in progress (Ctrl-C to cancel)");
+                    self.history.push(&text);
+                    self.queued.push(text);
+                    self.input.clear();
                     return Action::None;
                 }
                 self.input.clear();
@@ -967,6 +1043,12 @@ impl ChatState {
             }
             KeyCode::End => {
                 self.input.end();
+                Action::None
+            }
+            KeyCode::Up if self.input.is_empty() && !self.queued.is_empty() => {
+                // Take the last queued message back to edit it.
+                let t = self.queued.pop().unwrap_or_default();
+                self.input.set(&t);
                 Action::None
             }
             KeyCode::Up => {
@@ -1135,7 +1217,91 @@ mod tests {
         assert_eq!(s.on_key(ctrl('c')), Action::Cancel);
         assert_eq!(s.on_key(ctrl('c')), Action::Quit);
         let mut idle = st();
+        assert_eq!(idle.on_key(ctrl('c')), Action::None);
+        assert!(idle.input_title().contains("again to quit"));
         assert_eq!(idle.on_key(ctrl('c')), Action::Quit);
+    }
+
+    #[test]
+    fn ctrl_c_clears_typed_text_first_and_up_brings_it_back() {
+        let mut s = st();
+        type_str(&mut s, "half a thought");
+        assert_eq!(s.on_key(ctrl('c')), Action::None);
+        assert!(s.input.is_empty());
+        // Clearing does not arm the quit: one more press only arms it.
+        assert_eq!(s.on_key(ctrl('c')), Action::None);
+        s.on_key(key(KeyCode::Up));
+        assert_eq!(s.input.text(), "half a thought");
+    }
+
+    #[test]
+    fn a_key_between_two_ctrl_c_disarms_the_quit() {
+        let mut s = st();
+        assert_eq!(s.on_key(ctrl('c')), Action::None);
+        s.on_key(key(KeyCode::Left));
+        assert_eq!(s.on_key(ctrl('c')), Action::None);
+        s.quit_armed = Some(Instant::now() - QUIT_WINDOW);
+        assert_eq!(s.on_key(ctrl('c')), Action::None, "too late: arms again");
+    }
+
+    #[test]
+    fn enter_while_busy_queues_and_the_queue_is_sent_after_the_turn() {
+        let mut s = st();
+        s.begin_turn("first");
+        type_str(&mut s, "also do b");
+        assert_eq!(s.on_key(key(KeyCode::Enter)), Action::None);
+        type_str(&mut s, "and c");
+        assert_eq!(s.on_key(key(KeyCode::Enter)), Action::None);
+        assert!(s.input.is_empty());
+        assert!(s.input_title().contains("2 queued"));
+        assert_eq!(s.queued_after_turn(), None, "not while the turn runs");
+        s.apply_event(env(Event::TurnComplete { token_usage: None }));
+        assert_eq!(s.queued_after_turn().as_deref(), Some("also do b\n\nand c"));
+        assert_eq!(s.queued_after_turn(), None);
+    }
+
+    #[test]
+    fn up_on_an_empty_input_takes_the_queued_message_back() {
+        let mut s = st();
+        s.begin_turn("first");
+        type_str(&mut s, "oops, typo");
+        s.on_key(key(KeyCode::Enter));
+        s.on_key(key(KeyCode::Up));
+        assert_eq!(s.input.text(), "oops, typo");
+        assert!(s.queued.is_empty());
+    }
+
+    #[test]
+    fn a_cancelled_or_failed_turn_puts_the_queue_back_in_the_input() {
+        let mut s = st();
+        s.begin_turn("first");
+        type_str(&mut s, "next");
+        s.on_key(key(KeyCode::Enter));
+        assert_eq!(s.on_key(ctrl('c')), Action::Cancel);
+        s.apply_event(env(Event::TurnComplete { token_usage: None }));
+        assert_eq!(s.queued_after_turn(), None);
+        assert_eq!(s.input.text(), "next");
+
+        let mut s = st();
+        s.begin_turn("first");
+        type_str(&mut s, "next");
+        s.on_key(key(KeyCode::Enter));
+        s.apply_event(env(Event::Error {
+            error: "boom".into(),
+        }));
+        assert_eq!(s.input.text(), "next");
+        assert!(s.queued.is_empty());
+    }
+
+    #[test]
+    fn esc_cancels_a_running_turn_only_when_the_input_is_empty() {
+        let mut s = st();
+        s.begin_turn("first");
+        type_str(&mut s, "draft");
+        assert_eq!(s.on_key(key(KeyCode::Esc)), Action::None);
+        assert!(s.input.is_empty());
+        assert_eq!(s.on_key(key(KeyCode::Esc)), Action::Cancel);
+        assert_eq!(s.on_key(key(KeyCode::Esc)), Action::None, "only once");
     }
 
     #[test]
@@ -1611,7 +1777,8 @@ mod tests {
         assert_eq!(s.agents.view.as_deref(), Some("a2"));
         s.on_key(key(KeyCode::Right));
         assert_eq!(s.agents.view.as_deref(), Some("a1"));
-        // Ctrl-C still works from the overlay
+        // Ctrl-C still works from the overlay (twice to quit)
+        assert_eq!(s.on_key(ctrl('c')), Action::None);
         assert_eq!(s.on_key(ctrl('c')), Action::Quit);
     }
 
