@@ -103,8 +103,11 @@ the options of each command; this document may lag behind it.
 
 - **Piped input** is attached to the task as context: `git diff | pipishrimp run "review this change"`,
   `cat build.log | pipishrimp run "why does this fail?"`. It is read only from a pipe or a file, up
-  to 1 MB; a pipe that sends nothing for 3 seconds is skipped (redirect `< /dev/null` to skip the
-  wait). `pipishrimp run -` reads the task itself from stdin instead.
+  to 1 MB; a pipe that sends nothing for 3 seconds is skipped. In a shell loop that feeds tasks
+  through stdin (`while read t; do pipishrimp run "$t"; done < tasks.txt`) pass `--no-stdin` (or set
+  `PIPISHRIMP_NO_STDIN=1`, or redirect `< /dev/null`), otherwise the first run takes the remaining
+  lines as its context. `pipishrimp run -` reads the task itself from stdin instead. Commands the
+  agent runs never see pipishrimp's own stdin (they read end-of-file).
 - **`--json`** prints every event as one JSON line, and as the last line one record of the run:
 
   ```json
@@ -117,7 +120,9 @@ the options of each command; this document may lag behind it.
   `result` is the text after the last tool call; `filesChanged` lists paths written with
   `write_file` / `edit_file` (changes made by shell commands are not tracked); `costUsd` is an
   estimate from the price table (`null` when the model is not in it).
-  `pipishrimp run "..." --json | tail -1 | jq -r .result` gets the answer alone.
+  `pipishrimp run "..." --json | tail -1 | jq -r .result` gets the answer alone. A run that cannot
+  start (no provider, no core) still prints the record, with `status` `failed` and the reason in
+  `error`.
 - **`--max-rounds N`** (default 50) caps tool-using rounds. Near the end the agent is told how many
   rounds are left; at the limit it writes a summary of what is done and what is left, and the run
   exits 1.

@@ -887,3 +887,78 @@ async fn piped_input_is_attached_to_the_task() {
         "{body}"
     );
 }
+
+/// `--json` still ends with a result record when the run cannot even start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn json_without_a_provider_still_prints_a_result_record() {
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args(["run", "hi", "--json"])
+        .env("HOME", data.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("one JSON line");
+    assert_eq!(
+        (v["type"].as_str(), v["exitCode"].as_i64()),
+        (Some("result"), Some(2))
+    );
+    assert!(v["error"].as_str().unwrap().contains("provider"), "{v}");
+}
+
+/// `--no-stdin`: piped input is left alone (shell loops keep their input).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_stdin_leaves_piped_input_alone() {
+    use tokio::io::AsyncWriteExt;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(final_turn())
+        .mount(&server)
+        .await;
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args(["run", "task one", "--no-plugins", "-q", "--no-stdin"])
+        .env("HOME", data.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"task two\ntask three\n").await.unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().await.unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body =
+        String::from_utf8_lossy(&server.received_requests().await.unwrap()[0].body).into_owned();
+    assert!(
+        body.contains("task one") && !body.contains("task two"),
+        "{body}"
+    );
+}

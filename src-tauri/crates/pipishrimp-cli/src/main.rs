@@ -263,9 +263,13 @@ enum Command {
         /// The task; `-` reads it from stdin. Piped input with a task is attached to it as
         /// context (`git diff | pipishrimp run "review this"`).
         prompt: String,
-        /// Print each event as one JSON line on stdout
+        /// Print each event as one JSON line on stdout, then one `{"type":"result",...}` record
         #[arg(long)]
         json: bool,
+        /// Do not attach piped stdin to the task (for `while read` loops and wrappers that leave
+        /// stdin open; also PIPISHRIMP_NO_STDIN=1)
+        #[arg(long)]
+        no_stdin: bool,
         /// Command that must pass for the run to count as accepted (repeatable)
         #[arg(long = "accept", value_name = "CMD")]
         accept: Vec<String>,
@@ -677,6 +681,7 @@ async fn real_main(cli: Cli) -> i32 {
         Some(Command::Run {
             prompt,
             json,
+            no_stdin,
             accept,
             permission_mode,
             provider,
@@ -698,7 +703,10 @@ async fn real_main(cli: Cli) -> i32 {
                         return EXIT_USAGE;
                     }
                 }
-            } else if pipishrimp_cli::stdin_ctx::stdin_is_piped() {
+            } else if !no_stdin
+                && std::env::var("PIPISHRIMP_NO_STDIN").map_or(true, |v| v != "1")
+                && pipishrimp_cli::stdin_ctx::stdin_is_piped()
+            {
                 // `cat log | pipishrimp run "explain this"`: the input is context for the task.
                 use pipishrimp_cli::stdin_ctx as sc;
                 match sc::read_piped(std::io::stdin(), sc::FIRST_DATA_TIMEOUT, sc::CAP_BYTES) {
@@ -713,7 +721,7 @@ async fn real_main(cli: Cli) -> i32 {
                     }
                     sc::Piped::Nothing => prompt,
                     sc::Piped::Silent => {
-                        eprintln!("note: no piped input arrived within 3s; continuing without it (use `< /dev/null` to skip the wait)");
+                        eprintln!("note: no piped input arrived within 3s; continuing without it (--no-stdin or `< /dev/null` skips the wait)");
                         prompt
                     }
                 }
@@ -1042,6 +1050,13 @@ async fn run(
 ) -> i32 {
     let store = secrets::default_store();
     let cfg = config::load().ok().flatten();
+    let setup_failed = |code: i32, msg: String| {
+        eprintln!("error: {msg}");
+        if json {
+            pipishrimp_cli::headless::write_failure_record(&mut std::io::stdout(), code, &msg);
+        }
+        code
+    };
     let resolved = match resolve(
         &ov,
         cfg.as_ref(),
@@ -1050,24 +1065,17 @@ async fn run(
     ) {
         Ok(r) => r,
         Err(e @ (ResolveError::NotConfigured(_) | ResolveError::Invalid(_))) => {
-            eprintln!("error: {e}");
-            return EXIT_USAGE;
+            return setup_failed(EXIT_USAGE, e.to_string());
         }
     };
     exit_on_signal();
     let launcher = match default_launcher() {
         Ok(l) => l,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return EXIT_FAILED;
-        }
+        Err(e) => return setup_failed(EXIT_FAILED, e.to_string()),
     };
     let transport = match launcher.launch() {
         Ok(t) => t,
-        Err(e) => {
-            eprintln!("error: could not start core: {e}");
-            return EXIT_FAILED;
-        }
+        Err(e) => return setup_failed(EXIT_FAILED, format!("could not start core: {e}")),
     };
     let (client, events) = Client::connect(transport);
     let opts = RunOptions {

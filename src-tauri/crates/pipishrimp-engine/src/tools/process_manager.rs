@@ -230,7 +230,12 @@ pub fn spawn_shell_process(
             child_command.env(key, value);
         }
     }
-    child_command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Never the agent's own stdin: under `serve` that is the client's protocol pipe, in the chat
+    // the terminal. A command that reads input gets end-of-file instead of stealing either.
+    child_command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     prepare_command(&mut child_command);
 
     let child = child_command
@@ -399,6 +404,16 @@ mod tests {
         assert_eq!(output.output.stdout.len(), 200_000);
         assert_eq!(output.output.stderr.len(), 100_000);
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_command_that_reads_stdin_gets_end_of_file_not_the_agents_input() {
+        let handle = spawn_bash_process("cat; echo after", "/tmp", Some("stdin-eof-test"))
+            .expect("spawn should succeed");
+        let started = Instant::now();
+        let output = wait_for_managed_process(handle, 20).expect("wait should finish");
+        assert_eq!(String::from_utf8_lossy(&output.output.stdout), "after\n");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

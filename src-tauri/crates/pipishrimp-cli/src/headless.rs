@@ -274,6 +274,9 @@ pub async fn run_headless<O: Write, E: Write>(
         Ok(s) => s,
         Err(e) => {
             rep.error(&format!("error: {e}"));
+            if opts.json {
+                write_failure_record(rep.out, EXIT_FAILED, &e.to_string());
+            }
             return EXIT_FAILED;
         }
     };
@@ -329,6 +332,9 @@ pub async fn run_headless<O: Write, E: Write>(
     };
     if let Err(e) = client.turn_send(build_params(&prompt)).await {
         rep.error(&format!("error: {e}"));
+        if opts.json {
+            write_failure_record(rep.out, EXIT_FAILED, &e.to_string());
+        }
         return EXIT_FAILED;
     }
 
@@ -374,7 +380,10 @@ pub async fn run_headless<O: Write, E: Write>(
                 env.event,
                 Event::TextDelta { .. } | Event::ToolCall { .. } | Event::ReasoningDelta { .. }
             ) {
-                // A continuation turn started after the first one ended.
+                // A continuation turn started after the first one ended: its text is the answer.
+                if finished {
+                    last_text.clear();
+                }
                 grace = false;
                 finished = false;
             }
@@ -716,6 +725,27 @@ pub async fn run_headless<O: Write, E: Write>(
         record(code, &label).write(rep.out);
     }
     code
+}
+
+/// The `--json` result record of a run that failed before it started (no provider, no core,
+/// no session): same shape as a normal one, `status` "failed" and the reason in `error`.
+pub fn write_failure_record(out: &mut impl Write, exit_code: i32, error: &str) {
+    let v = serde_json::json!({
+        "type": "result",
+        "sessionId": null,
+        "exitCode": exit_code,
+        "isError": true,
+        "status": "failed",
+        "error": error,
+        "result": "",
+        "filesChanged": [],
+        "toolCalls": 0,
+        "usage": null,
+        "costUsd": null,
+        "durationMs": 0,
+    });
+    let _ = writeln!(out, "{v}");
+    let _ = out.flush();
 }
 
 /// Path a `write_file` / `edit_file` call writes (as the model gave it).
@@ -1398,6 +1428,37 @@ more",
             !err.contains("explore started"),
             "no human lifecycle lines in --json mode: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_result_record_of_an_orchestrated_run_is_the_continuation_answer() {
+        let o = |e| (None, e);
+        let (code, out, _, _) = orchestrated(
+            vec![
+                o(started("a1", "w1")),
+                o(text("Workers are running.")),
+                o(Event::TurnComplete { token_usage: None }),
+                o(finished("a1", AgentStatus::Done)),
+                o(text("All workers reported back.")),
+                o(Event::TurnComplete { token_usage: None }),
+            ],
+            true,
+        )
+        .await;
+        assert_eq!(code, EXIT_OK);
+        let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(last["result"], "All workers reported back.");
+    }
+
+    #[test]
+    fn a_failure_record_has_the_result_shape() {
+        let mut out = Vec::new();
+        write_failure_record(&mut out, EXIT_USAGE, "no provider configured");
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["type"], "result");
+        assert_eq!(v["exitCode"], 2);
+        assert_eq!(v["isError"], true);
+        assert_eq!(v["error"], "no provider configured");
     }
 
     #[tokio::test]
