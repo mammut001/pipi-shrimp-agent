@@ -386,6 +386,43 @@ impl Worktree {
         })
     }
 
+    /// The branch names of the repository (shared by every worktree), to see which ones a run made.
+    pub fn branch_names(&self) -> Vec<String> {
+        git(
+            &self.path,
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+        )
+        .lines()
+        .map(str::to_string)
+        .collect()
+    }
+
+    /// When our branch holds no work but the agent left commits on a branch it made (and then
+    /// switched back), move our branch there: the newest such branch. Its name, if one was taken.
+    pub fn adopt_new_branch(&self, before: &[String]) -> Option<String> {
+        if !self.changed_files().is_empty() {
+            return None;
+        }
+        let newest = self
+            .branch_names()
+            .into_iter()
+            .filter(|b| *b != self.branch && !before.contains(b))
+            .filter(|b| {
+                !git(&self.path, &["diff", "--name-only", &self.base, b])
+                    .trim()
+                    .is_empty()
+            })
+            .max_by_key(|b| {
+                git(&self.path, &["log", "-1", "--format=%ct", b])
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(0)
+            })?;
+        let sha = git(&self.path, &["rev-parse", &newest]).trim().to_string();
+        git(&self.path, &["checkout", "-q", "-B", &self.branch, &sha]);
+        Some(newest)
+    }
+
     /// Files changed since the base commit.
     pub fn changed_files(&self) -> Vec<String> {
         git(&self.path, &["diff", "--name-only", &self.base, "HEAD"])
@@ -531,6 +568,7 @@ pub fn run_task(
         Ok(w) => w,
         Err(e) => return fail(e),
     };
+    let branches_before = wt.branch_names();
     let mut command = clean_command(&found.path);
     command
         .current_dir(&wt.path)
@@ -544,7 +582,9 @@ pub fn run_task(
     };
     // whatever it left uncommitted is committed where it is; then our branch follows its HEAD
     wt.checkpoint(&format!("{} worker", found.agent.binary));
-    let own_branch = wt.adopt_head();
+    let own_branch = wt
+        .adopt_head()
+        .or_else(|| wt.adopt_new_branch(&branches_before));
     let files = wt.changed_files();
     let name = found.agent.binary;
     // The handoff keeps two things apart: what the tool said about its work (it may be wrong,
@@ -771,6 +811,17 @@ mod tests {
         );
         // the diff stat is computed on the reported branch: it shows the agent's change
         assert!(r.summary.contains("a.txt | 2 +-"), "{}", r.summary);
+        // it commits on its own branch and then switches back to ours, which looks untouched
+        let r = run_fake(
+            "git checkout -q -b back-again && echo z > a.txt && git -c user.name=a -c user.email=a@a commit -qam fix && git checkout -q - && echo fixed it",
+        );
+        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
+        assert!(
+            r.summary.contains("committed on its own branch back-again")
+                && r.summary.contains("a.txt | 2 +-"),
+            "{}",
+            r.summary
+        );
         assert_eq!(
             r.status,
             TaskStatus::Done,
