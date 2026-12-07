@@ -84,7 +84,19 @@ pipishrimp --help          # authoritative list of commands and flags
 ```
 
 Other commands: `login`, `logout`, `config` (`show`, `export`, `set`), `models`,
-`context`, `plugin`. `pipishrimp <command> --help` is the source of truth for
+`context`, `plugin`, `completions`.
+
+### Tab completion
+
+Homebrew installs completion for bash, zsh and fish by itself. Otherwise generate it once:
+
+```sh
+pipishrimp completions zsh  > "${fpath[1]}/_pipishrimp"            # zsh (then restart the shell)
+pipishrimp completions bash > ~/.local/share/bash-completion/completions/pipishrimp
+pipishrimp completions fish > ~/.config/fish/completions/pipishrimp.fish
+```
+
+`elvish` and `powershell` work the same way. `pipishrimp <command> --help` is the source of truth for
 the options of each command; this document may lag behind it.
 
 ## First run: the setup screens

@@ -39,6 +39,7 @@ Examples:
   pipishrimp run \"/review the auth module\"   run a plugin slash command headless (--no-plugins disables)
   pipishrimp doctor                  check config, keychain, provider reachability and storage
   pipishrimp logout --provider groq  forget a saved key
+  pipishrimp completions zsh         print tab completion for bash, zsh, fish, elvish or powershell
 
 Exit codes for `run`: 0 ok/accepted, 1 failed/rejected, 2 usage error.
 Set PIPISHRIMP_VERBOSE=1 to see engine diagnostics on stderr.";
@@ -369,6 +370,11 @@ enum Command {
         #[command(subcommand)]
         action: ResearchCmd,
     },
+    /// Print a shell completion script (`pipishrimp completions zsh > ~/.zfunc/_pipishrimp`)
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
     /// Serve the core protocol over stdio for GUI clients
     Serve,
     /// Hidden: the chat UI against a scripted fake orchestrator core (no model, no network)
@@ -647,6 +653,15 @@ async fn real_main(cli: Cli) -> i32 {
         ),
         Some(Command::Plugin { action }) => plugin(action).await,
         Some(Command::Research { action }) => research(action).await,
+        Some(Command::Completions { shell }) => {
+            use clap::CommandFactory;
+            let mut cmd = Cli::command();
+            let mut buf = Vec::new();
+            clap_complete::generate(shell, &mut cmd, "pipishrimp", &mut buf);
+            // `| head` closing the pipe early is not an error worth a panic.
+            let _ = std::io::stdout().write_all(&buf);
+            EXIT_OK
+        }
         Some(Command::Serve) => {
             // stdout carries the protocol; diagnostics go to stderr.
             report(async {
@@ -1058,4 +1073,33 @@ async fn run(
         &mut std::io::stderr(),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn completions_cover_every_shell_and_subcommand() {
+        for shell in [
+            clap_complete::Shell::Bash,
+            clap_complete::Shell::Zsh,
+            clap_complete::Shell::Fish,
+            clap_complete::Shell::Elvish,
+            clap_complete::Shell::PowerShell,
+        ] {
+            let mut buf = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "pipishrimp", &mut buf);
+            let text = String::from_utf8(buf).unwrap();
+            for sub in ["run", "doctor", "plugin", "completions"] {
+                assert!(text.contains(sub), "{shell}: {sub}");
+            }
+        }
+    }
 }
