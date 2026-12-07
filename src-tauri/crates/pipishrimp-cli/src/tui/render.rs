@@ -133,6 +133,26 @@ pub fn scrollback_lines(
             Block::Notice(t) => push_wrapped(&mut lines, "• ", t, width, dim),
             Block::Usage(r) => lines.extend(usage_lines(r, width)),
             Block::Diff(p) => lines.extend(diff_lines(p, width)),
+            Block::Plan(steps) => {
+                for (step, status) in steps {
+                    let (mark, style) = match status.as_str() {
+                        "completed" => (
+                            "☑",
+                            Style::default()
+                                .fg(Color::Green)
+                                .add_modifier(Modifier::DIM),
+                        ),
+                        "in_progress" => (
+                            "◐",
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        _ => ("☐", Style::default()),
+                    };
+                    push_wrapped(&mut lines, &format!("  {mark} "), step, width, style);
+                }
+            }
             Block::Error(t) => push_wrapped(
                 &mut lines,
                 "error: ",

@@ -37,6 +37,28 @@ pub enum Block {
     Usage(UsageReport),
     /// `/diff <path>`: a unified diff, rendered with colours.
     Diff(String),
+    /// The agent's checklist (`update_plan`): (step, status) with status pending,
+    /// in_progress or completed.
+    Plan(Vec<(String, String)>),
+}
+
+/// The steps of an `update_plan` call.
+pub fn plan_steps(arguments: &str) -> Option<Vec<(String, String)>> {
+    let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    let steps = v.get("steps")?.as_array()?;
+    let out: Vec<(String, String)> = steps
+        .iter()
+        .filter_map(|s| {
+            Some((
+                s.get("step")?.as_str()?.to_string(),
+                s.get("status")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("pending")
+                    .to_string(),
+            ))
+        })
+        .collect();
+    (!out.is_empty()).then_some(out)
 }
 
 /// Snapshot behind `/usage` (no free text from the model besides the model name).
@@ -610,6 +632,13 @@ impl ChatState {
                 }
                 Block::Agent { text, .. } => out.push_str(&format!("\n> {text}\n")),
                 Block::Diff(p) => out.push_str(&format!("\n```diff\n{}\n```\n", p.trim_end())),
+                Block::Plan(steps) => {
+                    out.push('\n');
+                    for (step, status) in steps {
+                        let mark = if status == "completed" { "x" } else { " " };
+                        out.push_str(&format!("- [{mark}] {step}\n"));
+                    }
+                }
             }
         }
         out
@@ -866,6 +895,20 @@ impl ChatState {
             },
             Event::ToolCall { tool } if tool.name == "spawn_agent" => {
                 self.hidden_tool_ids.insert(tool.id);
+            }
+            Event::ToolCall { tool } if tool.name == "update_plan" => {
+                if let Some(steps) = plan_steps(&tool.arguments) {
+                    self.hidden_tool_ids.insert(tool.id);
+                    self.blocks.push(Block::Plan(steps));
+                } else {
+                    self.blocks.push(Block::Tool {
+                        id: tool.id,
+                        name: tool.name,
+                        args: tool.arguments,
+                        result: None,
+                        collapsed: true,
+                    });
+                }
             }
             Event::ToolCall { tool } => self.blocks.push(Block::Tool {
                 id: tool.id,
@@ -1778,6 +1821,35 @@ mod tests {
                 .any(|b| matches!(b, Block::User(u) if u == "use tabs")),
             "an undelivered message leaves the transcript"
         );
+    }
+
+    #[test]
+    fn a_plan_call_shows_as_a_checklist_and_its_result_is_hidden() {
+        let mut s = st();
+        s.apply_event(env(Event::ToolCall {
+            tool: ToolCall {
+                id: "p1".into(),
+                name: "update_plan".into(),
+                arguments: r#"{"steps":[{"step":"read the code","status":"completed"},{"step":"fix it","status":"in_progress"}]}"#.into(),
+            },
+        }));
+        assert_eq!(
+            s.blocks.last(),
+            Some(&Block::Plan(vec![
+                ("read the code".into(), "completed".into()),
+                ("fix it".into(), "in_progress".into())
+            ]))
+        );
+        s.apply_event(env(Event::ToolResult {
+            id: "p1".into(),
+            content: "plan updated".into(),
+            is_error: false,
+            images: vec![],
+        }));
+        assert!(matches!(s.blocks.last(), Some(Block::Plan(_))));
+        assert!(s
+            .transcript_markdown()
+            .contains("- [x] read the code\n- [ ] fix it"));
     }
 
     #[test]

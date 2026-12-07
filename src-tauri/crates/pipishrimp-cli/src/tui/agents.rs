@@ -146,6 +146,7 @@ fn est_lines(b: &Block) -> usize {
         Block::Tool { .. } => 2,
         Block::Agent { .. } => 1,
         Block::Usage(_) => 5,
+        Block::Plan(steps) => steps.len(),
     }
 }
 
