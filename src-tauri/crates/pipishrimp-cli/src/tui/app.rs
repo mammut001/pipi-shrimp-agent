@@ -581,6 +581,18 @@ async fn try_send_user_turn(
     }
     chat.begin_turn(display);
     let prompt = chat.with_shell_context(prompt);
+    // `@path` attaches that file (the transcript shows what was typed).
+    let cwd = chat
+        .cwd
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    let attached = super::mentions::mentioned(&prompt, &cwd);
+    if !attached.is_empty() {
+        let names: Vec<&str> = attached.iter().map(|(r, _)| r.as_str()).collect();
+        chat.notice(format!("attached: {}", names.join(", ")));
+    }
+    let prompt = super::mentions::expand(&prompt, &cwd);
     let mut params = turn_params(&sid, &prompt, Some(chat.mode.permission()), vec![]);
     params.model = chat.model.clone();
     params.overrides.system_prompt = chat.context.system_prompt();

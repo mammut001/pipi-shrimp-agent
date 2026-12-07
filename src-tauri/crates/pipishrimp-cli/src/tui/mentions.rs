@@ -1,0 +1,154 @@
+//! `@path` in a chat message attaches that file (or a folder listing) to what the model gets, so
+//! "explain @src/main.rs" needs no read_file round trip. Only a word that starts with `@` and
+//! names something that exists counts: `user@example.com` and `@someone` stay plain text.
+
+use std::path::{Path, PathBuf};
+
+/// Most characters attached per file (the start is kept).
+pub const MAX_FILE_CHARS: usize = 40_000;
+/// Most mentions attached per message.
+pub const MAX_MENTIONS: usize = 10;
+
+/// The paths mentioned in `text` that exist under (or relative to) `cwd`, in order, once each.
+pub fn mentioned(text: &str, cwd: &Path) -> Vec<(String, PathBuf)> {
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    for word in text.split_whitespace() {
+        let Some(raw) = word.strip_prefix('@') else {
+            continue;
+        };
+        let raw = raw.trim_end_matches([',', '.', ';', ':', ')', '!', '?', '"', '\'']);
+        if raw.is_empty() {
+            continue;
+        }
+        let expanded = match raw.strip_prefix("~/") {
+            Some(rest) => dirs::home_dir().map(|h| h.join(rest)),
+            None => Some(cwd.join(raw)),
+        };
+        let Some(path) = expanded.filter(|p| p.exists()) else {
+            continue;
+        };
+        if out.iter().any(|(r, _)| r == raw) {
+            continue;
+        }
+        out.push((raw.to_string(), path));
+        if out.len() == MAX_MENTIONS {
+            break;
+        }
+    }
+    out
+}
+
+/// The message with the mentioned files' contents appended. Unreadable or binary files are
+/// noted, not attached.
+pub fn expand(text: &str, cwd: &Path) -> String {
+    let found = mentioned(text, cwd);
+    if found.is_empty() {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    for (raw, path) in found {
+        let name = raw.replace('"', "'");
+        if path.is_dir() {
+            let mut names: Vec<String> = std::fs::read_dir(&path)
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| {
+                            let n = e.file_name().to_string_lossy().into_owned();
+                            if e.path().is_dir() {
+                                format!("{n}/")
+                            } else {
+                                n
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            let more = names.len().saturating_sub(200);
+            names.truncate(200);
+            let mut listing = names.join("\n");
+            if more > 0 {
+                listing.push_str(&format!("\n... and {more} more"));
+            }
+            out.push_str(&format!(
+                "\n\n<folder path=\"{name}\">\n{listing}\n</folder>"
+            ));
+            continue;
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) if bytes.contains(&0) => {
+                out.push_str(&format!(
+                    "\n\n<file path=\"{name}\">(binary file, not attached)</file>"
+                ));
+            }
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                let n = text.chars().count();
+                let (body, note) = if n > MAX_FILE_CHARS {
+                    (
+                        text.chars().take(MAX_FILE_CHARS).collect::<String>(),
+                        format!(
+                            "\n... [{} more characters: read_file with offset/limit for the rest]",
+                            n - MAX_FILE_CHARS
+                        ),
+                    )
+                } else {
+                    (text.into_owned(), String::new())
+                };
+                out.push_str(&format!(
+                    "\n\n<file path=\"{name}\">\n{}{note}\n</file>",
+                    body.trim_end()
+                ));
+            }
+            Err(e) => {
+                out.push_str(&format!(
+                    "\n\n<file path=\"{name}\">(could not read: {e})</file>"
+                ));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_files_and_folders_are_attached_others_stay_text() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("src")).unwrap();
+        std::fs::write(d.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        let t = "explain @src/main.rs, and mail me@example.com or ping @someone about @src";
+        let out = expand(t, d.path());
+        assert!(out.starts_with(t));
+        assert!(
+            out.contains("<file path=\"src/main.rs\">\nfn main() {}\n</file>"),
+            "{out}"
+        );
+        assert!(
+            out.contains("<folder path=\"src\">\nmain.rs\n</folder>"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("someone\">") && !out.contains("example.com\">"),
+            "{out}"
+        );
+        assert_eq!(expand("no mentions here", d.path()), "no mentions here");
+    }
+
+    #[test]
+    fn duplicates_large_and_binary_files() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("big.txt"), "x".repeat(MAX_FILE_CHARS + 10)).unwrap();
+        std::fs::write(d.path().join("img.bin"), [0u8, 1, 2]).unwrap();
+        let out = expand("@big.txt @big.txt @img.bin", d.path());
+        assert_eq!(out.matches("<file path=\"big.txt\">").count(), 1);
+        assert!(
+            out.contains("[10 more characters"),
+            "{}",
+            &out[out.len() - 200..]
+        );
+        assert!(out.contains("<file path=\"img.bin\">(binary file, not attached)</file>"));
+    }
+}

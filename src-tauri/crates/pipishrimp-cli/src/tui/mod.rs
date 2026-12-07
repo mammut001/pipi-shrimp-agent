@@ -8,6 +8,7 @@ pub mod diffview;
 pub mod graph;
 pub mod input;
 pub mod markdown;
+pub mod mentions;
 pub mod menu;
 pub mod offer;
 pub mod orch_panel;

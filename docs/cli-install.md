@@ -200,6 +200,8 @@ field) can still restrict a run:
 - `!command` runs a shell command in the working folder right away (your command, not the agent's: no
   confirmation). Its output is shown and goes with your next message as context, so
   `!cargo test` then "fix what fails" works.
+- `@path` in a message attaches that file (up to 40,000 characters) or a folder listing: "explain
+  @src/main.rs". Only words that start with `@` and name an existing path count, so `me@example.com` stays text.
 - `/diff` lists the files changed since the last commit with their line counts; `/diff <path>` or `/diff all`
   shows the diff.
 - Enter while the agent is working queues the message; it is sent when the turn ends (Up takes it back).
