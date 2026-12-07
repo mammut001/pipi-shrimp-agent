@@ -287,7 +287,24 @@ fn status_spans_in(
         .clone()
         .or(s.model.clone())
         .unwrap_or_else(|| "-".into());
-    let mut out = vec![
+    let mut out = vec![];
+    // Anything but the default is worth seeing at all times.
+    let tag = match s.mode {
+        super::state::ChatMode::Turbo => None,
+        super::state::ChatMode::Plan => Some(("PLAN", Color::Magenta)),
+        super::state::ChatMode::Ask => Some(("ASK", Color::Yellow)),
+        super::state::ChatMode::ReadOnly => Some(("READ-ONLY", Color::Blue)),
+    };
+    if let Some((t, c)) = tag {
+        out.push(Span::styled(
+            format!(" {t} "),
+            Style::default()
+                .fg(Color::Black)
+                .bg(c)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    out.extend([
         Span::styled(
             format!(" {model}"),
             Style::default().add_modifier(Modifier::BOLD | Modifier::DIM),
@@ -296,7 +313,7 @@ fn status_spans_in(
         Span::styled(format!("in {}", s.usage.input_tokens), fg(Color::Cyan)),
         Span::raw(" "),
         Span::styled(format!("out {}", s.usage.output_tokens), fg(Color::Green)),
-    ];
+    ]);
     if s.usage.cache_read_tokens > 0 {
         out.push(Span::styled(
             format!(
@@ -1093,6 +1110,21 @@ mod tests {
                 && out.contains("orch $0.42 · workers $0.06 · saved ≈ $0.31"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn status_line_tags_every_mode_but_turbo() {
+        use crate::tui::state::{ChatMode, ChatState};
+        let mut s = ChatState::default();
+        assert!(!status_line(&s).contains("PLAN"));
+        for (m, tag) in [
+            (ChatMode::Plan, " PLAN "),
+            (ChatMode::Ask, " ASK "),
+            (ChatMode::ReadOnly, " READ-ONLY "),
+        ] {
+            s.mode = m;
+            assert!(status_line(&s).starts_with(tag), "{}", status_line(&s));
+        }
     }
 
     #[test]

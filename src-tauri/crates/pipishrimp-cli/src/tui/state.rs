@@ -113,6 +113,8 @@ pub enum Command {
     Cd(super::cwd::CdRequest),
     /// `/mouse [on|off]`: click and wheel support (`None` = report the state).
     Mouse(Option<bool>),
+    /// `/mode [turbo|plan|ask|read-only]`: no argument shows the current mode.
+    Mode(Option<String>),
     Quit,
     Unknown(String),
 }
@@ -214,6 +216,80 @@ pub struct ChatState {
     pub queue_due: bool,
     /// A first Ctrl-C on an empty, idle input: a second one within [`QUIT_WINDOW`] quits.
     pub quit_armed: Option<Instant>,
+    /// What tools may run without asking (`/mode`, Shift-Tab). Session only, turbo at start.
+    pub mode: ChatMode,
+}
+
+/// The chat's permission mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatMode {
+    #[default]
+    Turbo,
+    Plan,
+    Ask,
+    ReadOnly,
+}
+
+/// Added to the system prompt in plan mode.
+pub const PLAN_MODE_PROMPT: &str = "PLAN MODE: tools that write files or run commands are refused in this mode. \
+Look around with the read-only tools as much as the task needs, then reply with a concise plan: the files to change, \
+the steps in order, and how the result will be checked. Do not write code into files and do not claim anything was \
+changed. End with any question the user must answer before the plan can be carried out.";
+
+impl ChatMode {
+    pub const ALL: [ChatMode; 4] = [
+        ChatMode::Turbo,
+        ChatMode::Plan,
+        ChatMode::Ask,
+        ChatMode::ReadOnly,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ChatMode::Turbo => "turbo",
+            ChatMode::Plan => "plan",
+            ChatMode::Ask => "ask",
+            ChatMode::ReadOnly => "read-only",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ChatMode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "turbo" | "auto" | "allow-all" | "yolo" => Some(ChatMode::Turbo),
+            "plan" => Some(ChatMode::Plan),
+            "ask" | "default" => Some(ChatMode::Ask),
+            "read-only" | "readonly" | "ro" | "allow-read-only" => Some(ChatMode::ReadOnly),
+            _ => None,
+        }
+    }
+
+    pub fn next(self) -> ChatMode {
+        let i = Self::ALL.iter().position(|m| *m == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+
+    pub fn permission(self) -> pipishrimp_protocol::PermissionMode {
+        match self {
+            ChatMode::Turbo => pipishrimp_protocol::PermissionMode::AllowAll,
+            ChatMode::Ask => pipishrimp_protocol::PermissionMode::Ask,
+            ChatMode::Plan | ChatMode::ReadOnly => {
+                pipishrimp_protocol::PermissionMode::AllowReadOnly
+            }
+        }
+    }
+
+    pub fn prompt_suffix(self) -> Option<&'static str> {
+        (self == ChatMode::Plan).then_some(PLAN_MODE_PROMPT)
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            ChatMode::Turbo => "turbo: every tool runs without asking (deleting commands are still confirmed)",
+            ChatMode::Plan => "plan: the agent looks around with read-only tools and answers with a plan; nothing is changed. /mode turbo (or Shift-Tab) to carry it out",
+            ChatMode::Ask => "ask: file writes and commands ask first (y once, a for the session, n deny)",
+            ChatMode::ReadOnly => "read-only: only read-only tools run; writes and commands are refused",
+        }
+    }
 }
 
 /// How long a first Ctrl-C waits for the second one that quits.
@@ -227,6 +303,7 @@ Keys
   Up/Down          move between lines; at the first/last line recall history
   Esc              clear input (cancels the turn when the input is empty)
   Ctrl-L           redraw          Ctrl-T  expand/collapse tool output
+  Shift-Tab        cycle the mode: turbo, plan, ask, read-only (also /mode)
   PageUp/PageDown  scroll
   Ctrl-G           focus the agents panel (orchestrator): Up/Down select, Enter opens the
                    worker's live transcript (Esc back), x cancels it, Space folds, Esc/Tab leaves
@@ -306,6 +383,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
                 None => Command::Unknown(t.to_string()),
             }
         }
+        ("mode", arg) => Command::Mode(arg.map(str::to_string)),
         ("mouse", None) => Command::Mouse(None),
         ("mouse", Some("on" | "true" | "enable")) => Command::Mouse(Some(true)),
         ("mouse", Some("off" | "false" | "disable")) => Command::Mouse(Some(false)),
@@ -378,6 +456,32 @@ impl ChatState {
         self.notice(format!(
             "{why}: your queued message is back in the input (Enter sends it)"
         ));
+    }
+
+    /// Switch mode; it applies from the next message on.
+    pub fn set_mode(&mut self, m: ChatMode) {
+        self.mode = m;
+        let when = if self.busy {
+            " (from the next message)"
+        } else {
+            ""
+        };
+        self.notice(format!("mode {}{when}", m.describe()));
+    }
+
+    pub fn mode_command(&mut self, arg: Option<&str>) {
+        match arg.map(ChatMode::parse) {
+            None => {
+                let all: Vec<&str> = ChatMode::ALL.iter().map(|m| m.name()).collect();
+                self.notice(format!(
+                    "mode {} (Shift-Tab cycles; /mode {})",
+                    self.mode.describe(),
+                    all.join("|")
+                ));
+            }
+            Some(Some(m)) => self.set_mode(m),
+            Some(None) => self.notice("unknown mode: use turbo, plan, ask or read-only"),
+        }
     }
 
     /// Title of the input box: what Ctrl-C / Enter do right now.
@@ -966,6 +1070,10 @@ impl ChatState {
                 self.input.word_right();
                 Action::None
             }
+            KeyCode::BackTab => {
+                self.set_mode(self.mode.next());
+                Action::None
+            }
             KeyCode::Esc if self.input.is_empty() && self.busy && !self.cancel_requested => {
                 self.cancel_requested = true;
                 Action::Cancel
@@ -993,6 +1101,10 @@ impl ChatState {
                 }
                 if let Some(cmd) = parse_command(&text) {
                     self.input.clear();
+                    if let Command::Mode(arg) = &cmd {
+                        self.mode_command(arg.as_deref());
+                        return Action::None;
+                    }
                     if cmd == Command::Help {
                         let t = help_text(&self.catalog);
                         self.notice(t);
@@ -1220,6 +1332,44 @@ mod tests {
         assert_eq!(idle.on_key(ctrl('c')), Action::None);
         assert!(idle.input_title().contains("again to quit"));
         assert_eq!(idle.on_key(ctrl('c')), Action::Quit);
+    }
+
+    #[test]
+    fn shift_tab_and_slash_mode_switch_the_permission_mode() {
+        use pipishrimp_protocol::PermissionMode as P;
+        let mut s = st();
+        assert_eq!(s.mode, ChatMode::Turbo);
+        assert_eq!(s.mode.permission(), P::AllowAll);
+        assert_eq!(s.mode.prompt_suffix(), None);
+        s.on_key(key(KeyCode::BackTab));
+        assert_eq!(s.mode, ChatMode::Plan);
+        assert_eq!(s.mode.permission(), P::AllowReadOnly);
+        assert!(s.mode.prompt_suffix().unwrap().contains("PLAN MODE"));
+        s.on_key(key(KeyCode::BackTab));
+        assert_eq!((s.mode, s.mode.permission()), (ChatMode::Ask, P::Ask));
+        s.on_key(key(KeyCode::BackTab));
+        assert_eq!(
+            (s.mode, s.mode.permission()),
+            (ChatMode::ReadOnly, P::AllowReadOnly)
+        );
+        s.on_key(key(KeyCode::BackTab));
+        assert_eq!(s.mode, ChatMode::Turbo);
+
+        type_str(&mut s, "/mode plan");
+        assert_eq!(s.on_key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(s.mode, ChatMode::Plan);
+        assert!(matches!(s.blocks.last(), Some(Block::Notice(n)) if n.starts_with("mode plan:")));
+        type_str(&mut s, "/mode sideways");
+        s.on_key(key(KeyCode::Enter));
+        assert_eq!(s.mode, ChatMode::Plan, "an unknown mode changes nothing");
+        assert!(matches!(s.blocks.last(), Some(Block::Notice(n)) if n.contains("unknown mode")));
+        type_str(&mut s, "/mode");
+        s.on_key(key(KeyCode::Enter));
+        assert!(
+            matches!(s.blocks.last(), Some(Block::Notice(n)) if n.contains("Shift-Tab cycles"))
+        );
+        // Typing is unaffected: Shift-Tab never inserts anything.
+        assert!(s.input.is_empty());
     }
 
     #[test]

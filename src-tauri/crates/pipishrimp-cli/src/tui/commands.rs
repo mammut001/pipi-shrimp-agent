@@ -193,6 +193,19 @@ const BUILTIN_DEFS: &[Def] = &[
         arg: ArgDef::Fixed(&[("--new", "create the folder and start a new project in it")]),
     },
     Def {
+        name: "mode",
+        aliases: &["permissions"],
+        hint: Some("[turbo|plan|ask|read-only]"),
+        required: false,
+        desc: "what the agent may do without asking (Shift-Tab cycles); plan = look around and propose, change nothing",
+        arg: ArgDef::Fixed(&[
+            ("turbo", "every tool runs without asking (default)"),
+            ("plan", "read-only tools; the agent answers with a plan and changes nothing"),
+            ("ask", "file writes and commands ask first"),
+            ("read-only", "only read-only tools run"),
+        ]),
+    },
+    Def {
         name: "mouse",
         aliases: &[],
         hint: Some("[on|off]"),
@@ -757,7 +770,8 @@ mod tests {
         // Alias prefix matches too.
         assert!(names("ex").contains(&"quit".to_string()));
         // Case-insensitive.
-        assert_eq!(names("MOD"), vec!["model".to_string()]);
+        assert_eq!(names("MODE"), vec!["model".to_string(), "mode".to_string()]);
+        assert_eq!(names("MODEL"), vec!["model".to_string()]);
     }
 
     #[test]

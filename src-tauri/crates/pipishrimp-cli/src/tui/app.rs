@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use pipishrimp_protocol::{ClientKind, PermissionMode, SessionCreateParams};
+use pipishrimp_protocol::{ClientKind, SessionCreateParams};
 use ratatui::crossterm::event::{EnableBracketedPaste, Event as TermEvent, KeyEventKind};
 use ratatui::crossterm::execute;
 use tokio::sync::mpsc;
@@ -517,9 +517,10 @@ async fn send_user_turn(
         }
     }
     chat.begin_turn(display);
-    let mut params = turn_params(&sid, prompt, Some(PermissionMode::AllowAll), vec![]);
+    let mut params = turn_params(&sid, prompt, Some(chat.mode.permission()), vec![]);
     params.model = chat.model.clone();
     params.overrides.system_prompt = chat.context.system_prompt();
+    params.overrides.system_prompt_suffix = chat.mode.prompt_suffix().map(str::to_string);
     let params = with_orchestrator(
         params,
         chat.agents.enabled().then(|| chat.agents.cfg.clone()),
@@ -1049,6 +1050,7 @@ async fn handle_action(
                 let r = chat.usage_report();
                 chat.blocks.push(super::state::Block::Usage(r));
             }
+            Command::Mode(arg) => chat.mode_command(arg.as_deref()),
             Command::Mouse(None) => {
                 let t = chat.mouse_text();
                 chat.notice(t);

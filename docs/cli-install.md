@@ -168,6 +168,18 @@ and a session grant never covers these calls. Where nobody can answer
 A bound project folder still confines file tools to that folder (the
 orchestrator relies on it to scope workers).
 
+In the chat, **Shift-Tab** cycles the mode for the next messages (also `/mode <name>`); the status
+line shows a tag for anything but turbo:
+
+| Chat mode | What runs without asking |
+| --- | --- |
+| `turbo` (default) | Everything (deleting calls are still confirmed). |
+| `plan` (`PLAN`) | Read-only tools only, and the agent is told to answer with a plan (files, steps, how to check) instead of changing anything. Switch to turbo and say "go" to carry it out. |
+| `ask` (`ASK`) | File writes and commands ask first: `y` once, `a` for the rest of the session, `n` deny. |
+| `read-only` (`READ-ONLY`) | Read-only tools only; writes and commands are refused. |
+
+The chat mode is not saved: every chat starts in turbo.
+
 `pipishrimp run --permission-mode <mode>` (and the `permissionMode` protocol
 field) can still restrict a run:
 
@@ -176,7 +188,7 @@ field) can still restrict a run:
 | `allow-all` (default) | Everything runs without asking. |
 | `allow-read-only` | Only read-only tools run; writes and commands are refused. |
 | `deny` | Every tool call is refused; the model can only answer in text. |
-| `ask` | Opt-in: risky tools prompt for approval (TUI/desktop only). |
+| `ask` | Risky tools need an approval; `run` has nobody to ask, so they are refused. |
 
 ## Sessions
 
