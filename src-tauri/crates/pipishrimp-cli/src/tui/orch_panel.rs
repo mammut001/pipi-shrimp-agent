@@ -36,7 +36,19 @@ pub struct OrchPanel {
     pub status: Option<String>,
     /// What is saved right now (the panel is the writer while it is open).
     pub settings: OrchestratorSettings,
+    /// External coding agents found on PATH that can run a worker: (binary, display name).
+    pub agents: Vec<(&'static str, &'static str)>,
+    /// Set after Enter on an agent: the list shows that agent's own models.
+    pub agent_menu: Option<&'static str>,
+    /// Each agent's own model list, fetched in the background the first time its menu opens.
+    pub agent_models: AgentModels,
+    /// Whether opening an agent's menu may run its model-list command (off in tests).
+    pub fetch_agent_models: bool,
 }
+
+/// `None` while the list is being fetched.
+pub type AgentModels =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<&'static str, Option<Vec<String>>>>>;
 
 /// One row of the model list; `id` is `None` for the `inherit` entry.
 pub struct Entry {
@@ -46,13 +58,126 @@ pub struct Entry {
 
 impl OrchPanel {
     pub fn new(settings: OrchestratorSettings) -> Self {
+        // tests never depend on (or start) what happens to be installed on the machine
+        let path = if cfg!(test) {
+            Default::default()
+        } else {
+            std::env::var_os("PATH").unwrap_or_default()
+        };
+        let agents = pipishrimp_core::external::scan(&path)
+            .into_iter()
+            .filter(|f| f.agent.unattended.is_some())
+            .map(|f| (f.agent.binary, f.agent.name))
+            .collect();
         OrchPanel {
             tab: 0,
             sel: 0,
             filter: String::new(),
             status: None,
             settings,
+            agents,
+            agent_menu: None,
+            agent_models: Default::default(),
+            fetch_agent_models: !cfg!(test),
         }
+    }
+
+    /// The models offered for `agent`: `claude` takes its aliases and the provider's claude ids;
+    /// the others print their own list (`None` while it is being fetched).
+    fn models_for(&self, agent: &str, data: &ArgData) -> Option<Vec<String>> {
+        if agent == "claude" {
+            let base = if data.models.is_empty() {
+                &data.model_fallback
+            } else {
+                &data.models
+            };
+            let mut out: Vec<String> = ["sonnet", "opus", "haiku"].map(String::from).to_vec();
+            // only ids the claude CLI takes as they are (`claude-sonnet-5-5`), not a gateway's
+            // `anthropic/claude-sonnet-5.5`
+            out.extend(
+                base.iter()
+                    .filter(|m| {
+                        m.starts_with("claude-")
+                            && m.chars()
+                                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                    })
+                    .cloned(),
+            );
+            return Some(out);
+        }
+        self.agent_models
+            .lock()
+            .unwrap()
+            .get(agent)
+            .cloned()
+            .flatten()
+    }
+
+    /// Start fetching `agent`'s model list once (a background thread; the list fills in later).
+    fn fetch_models(&self, agent: &'static str) {
+        if agent == "claude" || !self.fetch_agent_models {
+            return;
+        }
+        let mut cache = self.agent_models.lock().unwrap();
+        if cache.contains_key(agent) {
+            return;
+        }
+        cache.insert(agent, None);
+        let cache = self.agent_models.clone();
+        std::thread::spawn(move || {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let list = pipishrimp_core::external::scan(&path)
+                .into_iter()
+                .find(|f| f.agent.binary == agent)
+                .map(|f| {
+                    pipishrimp_core::external::list_models(&f, std::time::Duration::from_secs(30))
+                })
+                .unwrap_or_default();
+            cache.lock().unwrap().insert(agent, Some(list));
+        });
+    }
+
+    /// The rows of an agent's model menu: its own default first, then its models.
+    fn agent_entries(&self, agent: &str, data: &ArgData) -> Vec<Entry> {
+        let cur = self.assigned(self.tab);
+        let f = self.filter.to_lowercase();
+        let mark = |id: &str| {
+            if cur.as_deref() == Some(id) {
+                "✓ "
+            } else {
+                "  "
+            }
+        };
+        let mut out = Vec::new();
+        let plain = format!("{}{agent}", pipishrimp_protocol::EXTERNAL_AGENT_PREFIX);
+        if f.is_empty() {
+            out.push(Entry {
+                text: format!("{}default · {agent} picks its own model", mark(&plain)),
+                id: Some(plain.clone()),
+            });
+        }
+        match self.models_for(agent, data) {
+            None => out.push(Entry {
+                text: format!("  … asking {agent} for its models"),
+                id: None,
+            }),
+            Some(list) => {
+                for m in list.iter().filter(|m| m.to_lowercase().contains(&f)) {
+                    let id = format!("{plain}:{m}");
+                    out.push(Entry {
+                        text: format!("{}{m}", mark(&id)),
+                        id: Some(id),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the tab may run an external agent: every worker tab (`subs`, the roles, the
+    /// profiles), not the main agent.
+    fn takes_agents(&self, tab: usize) -> bool {
+        tab != 0
     }
 
     /// Number of tabs: the six fixed ones plus one per profile.
@@ -80,7 +205,16 @@ impl OrchPanel {
     pub fn assigned(&self, tab: usize) -> Option<String> {
         let s = &self.settings;
         if let Some((_, p)) = self.profile(tab) {
-            return p.model.clone();
+            return match (&p.agent, &p.model) {
+                (Some(a), Some(m)) => Some(format!(
+                    "{}{a}:{m}",
+                    pipishrimp_protocol::EXTERNAL_AGENT_PREFIX
+                )),
+                (Some(a), None) => {
+                    Some(format!("{}{a}", pipishrimp_protocol::EXTERNAL_AGENT_PREFIX))
+                }
+                (None, m) => m.clone(),
+            };
         }
         match tab {
             0 => s.orchestrator_model.clone(),
@@ -103,7 +237,14 @@ impl OrchPanel {
     fn tab_value(&self, tab: usize) -> String {
         if let Some((_, p)) = self.profile(tab) {
             let role = super::agents::role_name(p.role);
-            return format!("{role} · {}", p.model.as_deref().unwrap_or("inherit"));
+            let chosen = match (&p.agent, &p.model) {
+                (Some(a), Some(m)) => {
+                    format!("{}{a}:{m}", pipishrimp_protocol::EXTERNAL_AGENT_PREFIX)
+                }
+                (Some(a), None) => format!("{}{a}", pipishrimp_protocol::EXTERNAL_AGENT_PREFIX),
+                (None, m) => m.clone().unwrap_or_else(|| "inherit".into()),
+            };
+            return format!("{role} · {chosen}");
         }
         match (self.assigned(tab), self.suggested(tab)) {
             (Some(m), _) => m,
@@ -115,6 +256,9 @@ impl OrchPanel {
     /// `inherit` first, then the models (live list, or the built-in suggestions), filtered by
     /// what was typed. The current and suggested ids are always present.
     pub fn entries(&self, data: &ArgData, session: Option<&str>) -> Vec<Entry> {
+        if let Some(agent) = self.agent_menu {
+            return self.agent_entries(agent, data);
+        }
         let (cur, sug) = (self.assigned(self.tab), self.suggested(self.tab));
         let base = if data.models.is_empty() {
             &data.model_fallback
@@ -153,7 +297,43 @@ impl OrchPanel {
                 ),
             });
         }
-        for id in ids.into_iter().filter(|i| i.to_lowercase().contains(&f)) {
+        if self.takes_agents(self.tab) {
+            for (binary, name) in &self.agents {
+                let id = format!("{}{binary}", pipishrimp_protocol::EXTERNAL_AGENT_PREFIX);
+                if !format!("{id} {name}").to_lowercase().contains(&f) {
+                    continue;
+                }
+                // `agent:claude` or `agent:claude:<model>` both count as this agent being chosen
+                let chosen = cur
+                    .as_deref()
+                    .and_then(pipishrimp_core::external::parse_agent_model);
+                let (mark, model) = match chosen {
+                    Some((a, m)) if a == *binary => {
+                        ("✓ ", m.map(|m| format!(" · {m}")).unwrap_or_default())
+                    }
+                    _ => ("  ", String::new()),
+                };
+                out.push(Entry {
+                    text: format!("{mark}{id}{model}  ({name}: own worktree, your own login; Enter picks its model)"),
+                    id: Some(id),
+                });
+            }
+        }
+        // a saved agent choice that is not installed (any more) stays visible, so it can be changed
+        if let Some(id) = cur.as_ref().filter(|c| {
+            pipishrimp_core::external::parse_agent_model(c)
+                .is_some_and(|(a, _)| !self.agents.iter().any(|(b, _)| *b == a))
+                && c.to_lowercase().contains(&f)
+        }) {
+            out.push(Entry {
+                text: format!("✓ {id}  (not installed here)"),
+                id: Some(id.clone()),
+            });
+        }
+        for id in ids.into_iter().filter(|i| {
+            i.to_lowercase().contains(&f)
+                && !i.starts_with(pipishrimp_protocol::EXTERNAL_AGENT_PREFIX)
+        }) {
             let mark = if cur.as_ref() == Some(&id) {
                 "✓ "
             } else {
@@ -177,11 +357,24 @@ impl OrchPanel {
         let cur = self.assigned(self.tab).or_else(|| self.suggested(self.tab));
         let e = self.entries(data, session);
         self.sel = cur
-            .and_then(|c| e.iter().position(|x| x.id.as_ref() == Some(&c)))
+            .and_then(|c| {
+                e.iter()
+                    .position(|x| x.id.as_ref() == Some(&c))
+                    .or_else(|| {
+                        // `agent:claude:<model>` highlights the `agent:claude` row
+                        e.iter().position(|x| {
+                            x.id.as_deref().is_some_and(|id| {
+                                id.starts_with(pipishrimp_protocol::EXTERNAL_AGENT_PREFIX)
+                                    && c.starts_with(&format!("{id}:"))
+                            })
+                        })
+                    })
+            })
             .unwrap_or(0);
     }
 
     fn switch(&mut self, to: usize, data: &ArgData, session: Option<&str>) {
+        self.agent_menu = None;
         self.tab = to % self.count();
         self.filter.clear();
         self.select_current(data, session);
@@ -194,23 +387,54 @@ impl OrchPanel {
         let mut s = self.settings.clone();
         match self.tab {
             _ if self.profile(self.tab).is_some() => {
-                let cmd = orchestrator::ProfileCmd::Model {
-                    name: name.to_string(),
-                    model: id.map(str::to_string),
+                let external = id.and_then(pipishrimp_core::external::parse_agent_model);
+                let cmds = match external {
+                    // the agent, and the model it runs with (its own default when none)
+                    Some((a, m)) => vec![
+                        orchestrator::ProfileCmd::Agent {
+                            name: name.to_string(),
+                            agent: Some(a.to_string()),
+                        },
+                        orchestrator::ProfileCmd::Model {
+                            name: name.to_string(),
+                            model: m.map(str::to_string),
+                        },
+                    ],
+                    // a model (or inherit) also turns an earlier agent choice off
+                    None => vec![
+                        orchestrator::ProfileCmd::Agent {
+                            name: name.to_string(),
+                            agent: None,
+                        },
+                        orchestrator::ProfileCmd::Model {
+                            name: name.to_string(),
+                            model: id.map(str::to_string),
+                        },
+                    ],
                 };
-                if let Err(e) = orchestrator::apply_profile(&mut s, &cmd) {
-                    self.status = Some(e);
-                    return self.settings.clone();
+                for cmd in &cmds {
+                    if let Err(e) = orchestrator::apply_profile(&mut s, cmd) {
+                        self.status = Some(e);
+                        return self.settings.clone();
+                    }
                 }
             }
             0 => orchestrator::set_main_model(&mut s, id.unwrap_or("none")),
             1 => {
-                let _ = orchestrator::set_worker_model(&mut s, "default", id.unwrap_or("none"));
+                if let Err(e) =
+                    orchestrator::set_worker_model(&mut s, "default", id.unwrap_or("none"))
+                {
+                    self.status = Some(e);
+                    return self.settings.clone();
+                }
                 // An explicit `inherit` is a choice too: no suggestion comes back.
                 s.worker_model_chosen = true;
             }
             _ => {
-                let _ = orchestrator::set_worker_model(&mut s, name, id.unwrap_or("none"));
+                if let Err(e) = orchestrator::set_worker_model(&mut s, name, id.unwrap_or("none")) {
+                    self.status = Some(e);
+                    return self.settings.clone();
+                }
             }
         }
         s.worker_hint_shown = true;
@@ -291,6 +515,11 @@ impl ChatState {
         let mut keep = true;
         match key.code {
             KeyCode::Char('c') if ctrl => keep = false,
+            // in an agent's model menu, Esc goes back to the tab's list first
+            KeyCode::Esc if p.filter.is_empty() && p.agent_menu.is_some() => {
+                p.agent_menu = None;
+                p.select_current(&data, session);
+            }
             KeyCode::Esc if p.filter.is_empty() => keep = false,
             KeyCode::Esc => {
                 p.filter.clear();
@@ -312,21 +541,70 @@ impl ChatState {
             KeyCode::End => p.sel = n.saturating_sub(1),
             KeyCode::Enter => {
                 let e = p.entries(&data, session);
+                // Enter on an agent opens its own model list instead of saving at once
+                let opens = p
+                    .agent_menu
+                    .is_none()
+                    .then(|| e.get(p.sel).and_then(|x| x.id.as_deref()))
+                    .flatten()
+                    .and_then(|id| id.strip_prefix(pipishrimp_protocol::EXTERNAL_AGENT_PREFIX))
+                    .and_then(|a| p.agents.iter().find(|(b, _)| *b == a).map(|(b, _)| *b));
+                if let Some(agent) = opens {
+                    p.agent_menu = Some(agent);
+                    p.filter.clear();
+                    p.fetch_models(agent);
+                    p.select_current(&data, session);
+                    if p.agent_menu.is_some() {
+                        let cur = p.assigned(p.tab);
+                        let rows = p.entries(&data, session);
+                        p.sel = cur
+                            .and_then(|c| {
+                                rows.iter()
+                                    .position(|x| x.id.as_deref() == Some(c.as_str()))
+                            })
+                            .unwrap_or(0);
+                    }
+                    self.orch_panel = Some(p);
+                    return Action::None;
+                }
                 let pick = match e.get(p.sel) {
+                    // the "asking…" row while the list loads: a typed model is still taken
+                    Some(x) if x.id.is_none() && p.agent_menu.is_some() => {
+                        orchestrator::clean_model_id(&p.filter).and_then(|m| {
+                            p.agent_menu.map(|a| {
+                                Some(format!(
+                                    "{}{a}:{m}",
+                                    pipishrimp_protocol::EXTERNAL_AGENT_PREFIX
+                                ))
+                            })
+                        })
+                    }
                     Some(x) => Some(x.id.clone()),
-                    // A filter that matches nothing: the typed text is a custom id.
-                    None => orchestrator::clean_model_id(&p.filter).map(Some),
+                    // A filter that matches nothing: the typed text is a custom id (in an agent's
+                    // menu: a model for that agent).
+                    None => orchestrator::clean_model_id(&p.filter).map(|m| {
+                        Some(match p.agent_menu {
+                            Some(a) => {
+                                format!("{}{a}:{m}", pipishrimp_protocol::EXTERNAL_AGENT_PREFIX)
+                            }
+                            None => m,
+                        })
+                    }),
                 };
                 match pick {
                     Some(id) => {
                         action = Action::OrchSync(p.apply(id.as_deref()));
+                        p.agent_menu = None;
                         p.filter.clear();
                         p.select_current(&data, session);
                     }
                     None => p.status = Some("not a usable model id".into()),
                 }
             }
-            KeyCode::Delete => action = Action::OrchSync(p.apply(None)),
+            KeyCode::Delete => {
+                p.agent_menu = None;
+                action = Action::OrchSync(p.apply(None));
+            }
             KeyCode::Backspace => {
                 p.filter.pop();
                 p.sel = 0;
@@ -418,6 +696,10 @@ pub fn panel_lines(
     let name = match p.profile(p.tab) {
         Some((n, pr)) => format!("{n} ({})", super::agents::role_name(pr.role)),
         None => p.name(p.tab).to_string(),
+    };
+    let name = match p.agent_menu {
+        Some(a) => format!("{name} · {a}'s own models (Esc back)"),
+        None => name,
     };
     let header_text = if !p.filter.is_empty() {
         format!("model for {name}  filter: {}", p.filter)
@@ -545,6 +827,9 @@ mod tests {
         };
         s.arg_data.models = (0..models).map(|i| format!("model-{i:02}")).collect();
         s.orch_open();
+        // the panel scans this machine's PATH; tests must not depend on what is installed here
+        s.orch_panel.as_mut().unwrap().agents.clear();
+        s.orch_panel.as_mut().unwrap().fetch_agent_models = false;
         s
     }
     fn panel(s: &ChatState) -> &OrchPanel {
@@ -1129,6 +1414,239 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("○ review") && r.contains("haiku-5-5")),
             "{after:#?}"
+        );
+    }
+
+    #[test]
+    fn external_agents_are_choices_for_every_worker_tab_but_not_the_main_agent() {
+        let _d = temp_cfg();
+        with_profiles(&[("runner", "code"), ("tester", "review")]);
+        let mut s = chat(3);
+        s.orch_panel.as_mut().unwrap().agents =
+            vec![("claude", "Claude Code"), ("agy", "Antigravity")];
+        let list = |s: &ChatState| {
+            let data = s.arg_data();
+            panel(s)
+                .entries(&data, None)
+                .into_iter()
+                .map(|e| e.text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        // only the main agent never offers one; every worker tab does
+        s.orch_panel.as_mut().unwrap().tab = 0;
+        assert!(!list(&s).contains("agent:"), "main: {}", list(&s));
+        for tab in [1usize, 2, 3, 4, 5, 6, 7] {
+            s.orch_panel.as_mut().unwrap().tab = tab;
+            assert!(list(&s).contains("agent:claude"), "tab {tab}: {}", list(&s));
+        }
+        // the code tab: the agents come right after inherit, with what they are
+        s.orch_panel.as_mut().unwrap().tab = 3;
+        let l = list(&s);
+        assert!(
+            l.contains("agent:claude  (Claude Code") && l.contains("agent:agy"),
+            "{l}"
+        );
+        s.on_key(key(KeyCode::Down));
+        // Enter on an agent opens its model menu; the first row is its own default
+        assert!(matches!(s.on_key(key(KeyCode::Enter)), Action::None));
+        assert_eq!(panel(&s).agent_menu, Some("claude"));
+        assert!(matches!(s.on_key(key(KeyCode::Enter)), Action::OrchSync(_)));
+        assert_eq!(panel(&s).agent_menu, None);
+        assert_eq!(
+            config::load_orchestrator()
+                .worker_models
+                .get("code")
+                .map(String::as_str),
+            Some("agent:claude")
+        );
+        assert!(list(&s).contains("✓ agent:claude"), "{}", list(&s));
+        // a code profile: choosing an agent sets `agent`; choosing a model turns it off again
+        s.orch_panel.as_mut().unwrap().tab = 6;
+        s.orch_panel.as_mut().unwrap().sel = 0;
+        s.on_key(key(KeyCode::Down));
+        s.on_key(key(KeyCode::Down));
+        s.orch_panel
+            .as_mut()
+            .unwrap()
+            .agent_models
+            .lock()
+            .unwrap()
+            .insert("agy", Some(vec![]));
+        assert!(matches!(s.on_key(key(KeyCode::Enter)), Action::None));
+        assert!(matches!(s.on_key(key(KeyCode::Enter)), Action::OrchSync(_)));
+        let saved = config::load_orchestrator();
+        assert_eq!(
+            saved.worker_profiles["runner"].agent.as_deref(),
+            Some("agy")
+        );
+        let (text, _) = dump(&s, 100, 24);
+        assert!(text.contains("code · agent:agy"), "{text}");
+        let data = s.arg_data();
+        let at = panel(&s)
+            .entries(&data, None)
+            .iter()
+            .position(|e| e.id.as_deref() == Some("model-01"))
+            .unwrap();
+        s.orch_panel.as_mut().unwrap().sel = at;
+        s.on_key(key(KeyCode::Enter));
+        let saved = config::load_orchestrator();
+        assert_eq!(saved.worker_profiles["runner"].agent, None);
+        assert_eq!(
+            saved.worker_profiles["runner"].model.as_deref(),
+            Some("model-01")
+        );
+    }
+
+    #[test]
+    fn after_choosing_an_agent_its_own_models_can_be_picked() {
+        let _d = temp_cfg();
+        with_profiles(&[("runner", "code")]);
+        let mut s = chat(2);
+        {
+            let p = s.orch_panel.as_mut().unwrap();
+            p.agents = vec![("claude", "Claude Code"), ("agy", "Antigravity")];
+            p.agent_models.lock().unwrap().insert(
+                "agy",
+                Some(vec![
+                    "gemini-4-neon-high".into(),
+                    "claude-sonnet-5-5-medium".into(),
+                ]),
+            );
+            p.tab = 3;
+            p.sel = 2; // inherit, agent:claude, agent:agy
+        }
+        s.on_key(key(KeyCode::Enter));
+        assert_eq!(panel(&s).agent_menu, Some("agy"));
+        let (text, _) = dump(&s, 100, 24);
+        assert!(
+            text.contains("agy's own models") && text.contains("default · agy picks its own model"),
+            "{text}"
+        );
+        assert!(text.contains("claude-sonnet-5-5-medium"), "{text}");
+        // typing filters the agent's models; Enter saves agent:agy:<model>
+        for c in "sonnet".chars() {
+            s.on_key(key(KeyCode::Char(c)));
+        }
+        assert!(matches!(s.on_key(key(KeyCode::Enter)), Action::OrchSync(_)));
+        assert_eq!(
+            config::load_orchestrator()
+                .worker_models
+                .get("code")
+                .map(String::as_str),
+            Some("agent:agy:claude-sonnet-5-5-medium")
+        );
+        // back on the tab's list the agent row is ticked and shows the model
+        let (text, _) = dump(&s, 140, 24);
+        assert!(
+            text.contains("✓ agent:agy · claude-sonnet-5-5-medium"),
+            "{text}"
+        );
+        // Esc in a menu goes back to the list, not out of the panel
+        s.orch_panel.as_mut().unwrap().sel = 1;
+        s.on_key(key(KeyCode::Enter));
+        assert_eq!(panel(&s).agent_menu, Some("claude"));
+        let data = s.arg_data();
+        let rows: Vec<String> = panel(&s)
+            .entries(&data, None)
+            .into_iter()
+            .map(|e| e.text)
+            .collect();
+        assert!(
+            rows.iter().any(|r| r.contains("sonnet")) && rows.iter().any(|r| r.contains("opus")),
+            "{rows:?}"
+        );
+        s.on_key(key(KeyCode::Esc));
+        assert!(s.orch_panel.is_some() && panel(&s).agent_menu.is_none());
+        // a model typed that is not in the list is taken as that agent's model
+        s.orch_panel.as_mut().unwrap().sel = 1;
+        s.on_key(key(KeyCode::Enter));
+        for c in "claude-opus-5-5".chars() {
+            s.on_key(key(KeyCode::Char(c)));
+        }
+        s.on_key(key(KeyCode::Enter));
+        assert_eq!(
+            config::load_orchestrator()
+                .worker_models
+                .get("code")
+                .map(String::as_str),
+            Some("agent:claude:claude-opus-5-5")
+        );
+        // a profile keeps the agent in `agent` and its model in `model`
+        s.orch_panel.as_mut().unwrap().tab = 6;
+        s.orch_panel.as_mut().unwrap().sel = 2;
+        s.on_key(key(KeyCode::Enter));
+        assert_eq!(panel(&s).agent_menu, Some("agy"));
+        s.orch_panel.as_mut().unwrap().sel = 1; // gemini-4-neon-high
+        s.on_key(key(KeyCode::Enter));
+        let p = &config::load_orchestrator().worker_profiles["runner"];
+        assert_eq!(
+            (p.agent.as_deref(), p.model.as_deref()),
+            (Some("agy"), Some("gemini-4-neon-high"))
+        );
+    }
+
+    #[test]
+    fn panel_review_fixes_subs_errors_typing_while_loading_and_claude_ids() {
+        let _d = temp_cfg();
+        let mut s = chat(0);
+        s.arg_data.models = vec![
+            "claude-opus-5-5".into(),
+            "anthropic/claude-sonnet-5.5".into(),
+            "gpt-5.5".into(),
+        ];
+        s.orch_panel.as_mut().unwrap().agents =
+            vec![("claude", "Claude Code"), ("agy", "Antigravity")];
+        // subs: a refused choice is said, not silently dropped
+        s.orch_panel.as_mut().unwrap().tab = 1;
+        for c in "agent:opencode".chars() {
+            s.on_key(key(KeyCode::Char(c)));
+        }
+        s.on_key(key(KeyCode::Enter));
+        assert!(
+            panel(&s)
+                .status
+                .as_deref()
+                .unwrap_or("")
+                .contains("no verified unattended mode"),
+            "{:?}",
+            panel(&s).status
+        );
+        assert_eq!(config::load_orchestrator().default_worker_model, None);
+        // agy's list has not arrived yet: a model typed in its menu is still taken
+        s.orch_panel.as_mut().unwrap().tab = 3;
+        s.orch_panel.as_mut().unwrap().sel = 2; // inherit, agent:claude, agent:agy
+        s.on_key(key(KeyCode::Enter));
+        assert_eq!(panel(&s).agent_menu, Some("agy"));
+        for c in "my-model".chars() {
+            s.on_key(key(KeyCode::Char(c)));
+        }
+        assert!(matches!(s.on_key(key(KeyCode::Enter)), Action::OrchSync(_)));
+        assert_eq!(
+            config::load_orchestrator()
+                .worker_models
+                .get("code")
+                .map(String::as_str),
+            Some("agent:agy:my-model")
+        );
+        // claude's menu: its aliases and plain claude ids, not a gateway's anthropic/... names
+        s.orch_panel.as_mut().unwrap().sel = 1;
+        s.on_key(key(KeyCode::Enter));
+        assert_eq!(panel(&s).agent_menu, Some("claude"));
+        let data = s.arg_data();
+        let ids: Vec<String> = panel(&s)
+            .entries(&data, None)
+            .into_iter()
+            .filter_map(|e| e.id)
+            .collect();
+        assert!(
+            ids.contains(&"agent:claude:claude-opus-5-5".to_string()),
+            "{ids:?}"
+        );
+        assert!(ids.contains(&"agent:claude:sonnet".to_string()), "{ids:?}");
+        assert!(
+            !ids.iter().any(|i| i.contains('/') || i.contains("gpt")),
+            "{ids:?}"
         );
     }
 }

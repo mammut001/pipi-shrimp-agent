@@ -2010,9 +2010,13 @@ async fn system_prompt_suffix_reaches_the_main_agent_last_and_never_the_workers(
 
 // ------------------------------------------------------- external agent workers
 
+/// These tests put a fake agent on PATH, which is process-wide: they take turns.
+static PATH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_external_profile_runs_the_agent_in_a_worktree_and_reports_where_the_changes_are() {
+    let _path_guard = PATH_LOCK.lock().await;
     use std::os::unix::fs::PermissionsExt;
     let git = |dir: &std::path::Path, args: &[&str]| {
         std::process::Command::new("git")
@@ -2104,4 +2108,126 @@ async fn an_external_profile_runs_the_agent_in_a_worktree_and_reports_where_the_
     let agents = r.rt.agents(&r.session);
     assert_eq!(agents[0].model, "external: agy");
     assert_eq!(agents[0].profile.as_deref(), Some("helper"));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_chosen_as_a_role_model_runs_that_agent_with_its_model() {
+    let _path_guard = PATH_LOCK.lock().await;
+    use std::os::unix::fs::PermissionsExt;
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(repo.path().join("state.txt"), "broken\n").unwrap();
+    git(repo.path(), &["init", "-q"]);
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-q", "-m", "base"]);
+    let bin = tempfile::tempdir().unwrap();
+    let fake = bin.path().join("agy");
+    std::fs::write(
+        &fake,
+        // reports the arguments it got, so the model flag can be checked
+        "#!/bin/sh\necho fixed > state.txt\necho \"done by agy with $*\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    std::env::set_var("PATH", format!("{}:{old_path}", bin.path().display()));
+
+    let mut c = cfg();
+    c.worker_models
+        .insert("code".into(), "agent:agy:gemini-4-neon-high".into());
+    c.worker_profiles.insert(
+        "helper".into(),
+        WorkerProfile {
+            role: AgentRole::Explore,
+            model: None,
+            prompt: None,
+            agent: Some("agy".into()),
+        },
+    );
+    assert!(c.validate().is_ok());
+    let r = profile_rig(c).await;
+    let ctx = ToolContext {
+        session_id: r.session.clone(),
+        turn_id: String::new(),
+        work_dir: Some(repo.path().to_string_lossy().into_owned()),
+        cancel: CancellationToken::new(),
+    };
+    let exec = |name: &'static str, args: Value| {
+        let (r, ctx) = (&r, &ctx);
+        async move {
+            r.rt.deps()
+                .tools
+                .execute(&call("x", name, &args.to_string()), ctx)
+                .await
+                .unwrap()
+        }
+    };
+    // the main agent cannot start an external agent on its own through the model argument
+    let refused = exec(
+        "spawn_agent",
+        json!({"role":"general","task":"x","model":"agent:agy"}),
+    )
+    .await;
+    assert!(
+        refused.is_error
+            && refused
+                .content
+                .contains("chosen by the user in /orchestrate"),
+        "{}",
+        refused.content
+    );
+    // the code role was given agent:agy: no profile needed
+    let spawned = exec("spawn_agent", json!({"role":"code","task":"fix it"})).await;
+    assert!(!spawned.is_error, "{}", spawned.content);
+    let waited = exec("wait_agents", json!({"timeoutSecs": 60})).await;
+    // a profile running agy, spawned with one of OUR model names: that is not passed to agy
+    let second = exec(
+        "spawn_agent",
+        json!({"profile":"helper","task":"look","model":"claude-haiku-5-5"}),
+    )
+    .await;
+    assert!(!second.is_error, "{}", second.content);
+    let waited2 = exec("wait_agents", json!({"timeoutSecs": 60})).await;
+    std::env::set_var("PATH", old_path);
+    assert!(
+        waited2.content.contains("done by agy") && !waited2.content.contains("--model"),
+        "{}",
+        waited2.content
+    );
+    assert!(waited.content.contains("done by agy"), "{}", waited.content);
+    assert!(
+        waited.content.contains("--model gemini-4-neon-high"),
+        "{}",
+        waited.content
+    );
+    assert!(
+        waited.content.contains("on branch relay/"),
+        "{}",
+        waited.content
+    );
+    // the handoff keeps the tool's own words apart from what pipishrimp checked
+    assert!(
+        waited.content.contains("What agy said (its own words, not checked)")
+            && waited.content.contains(
+                "Checked by pipishrimp: it finished normally; it changed 1 file(s). They are committed on branch relay/"
+            ),
+        "{}",
+        waited.content
+    );
+    assert_eq!(
+        r.rt.agents(&r.session)[0].model,
+        "external: agy · gemini-4-neon-high"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("state.txt")).unwrap(),
+        "broken\n"
+    );
 }

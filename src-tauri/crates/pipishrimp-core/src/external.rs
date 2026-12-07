@@ -30,6 +30,9 @@ pub struct KnownAgent {
     /// standing for the task. Only filled in for tools this was actually run with; `pipishrimp relay`
     /// refuses the others rather than guess flags that give a stranger write access.
     pub unattended: Option<&'static [&'static str]>,
+    /// The flag that picks the model for one run (`--model`), for the tools that have one and
+    /// were checked to accept the names their own model list prints.
+    pub model_flag: Option<&'static str>,
 }
 
 pub const KNOWN: &[KnownAgent] = &[
@@ -40,6 +43,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: None,
         models: None,
         unattended: Some(&["-p", "{prompt}", "--permission-mode", "auto"]),
+        model_flag: Some("--model"),
     },
     KnownAgent {
         name: "Antigravity",
@@ -48,6 +52,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: Some("agy acp"),
         models: Some("agy models"),
         unattended: Some(&["-p", "{prompt}", "--mode", "auto"]),
+        model_flag: Some("--model"),
     },
     KnownAgent {
         name: "Command Code",
@@ -56,6 +61,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: Some("cmd acp"),
         models: Some("cmd --list-models"),
         unattended: None,
+        model_flag: None,
     },
     KnownAgent {
         name: "Grok",
@@ -64,6 +70,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: None,
         models: Some("grok models"),
         unattended: None,
+        model_flag: None,
     },
     KnownAgent {
         name: "opencode",
@@ -72,6 +79,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: Some("opencode acp"),
         models: Some("opencode models"),
         unattended: None,
+        model_flag: None,
     },
     KnownAgent {
         name: "Cursor Agent",
@@ -80,6 +88,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: None,
         models: Some("cursor-agent models"),
         unattended: Some(&["-p", "{prompt}", "--force", "--sandbox", "enabled"]),
+        model_flag: Some("--model"),
     },
     KnownAgent {
         name: "Qwen Code",
@@ -88,6 +97,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: None,
         models: None,
         unattended: None,
+        model_flag: None,
     },
     KnownAgent {
         name: "GitHub Copilot CLI",
@@ -96,6 +106,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: Some("copilot --acp"),
         models: None,
         unattended: None,
+        model_flag: None,
     },
 ];
 
@@ -259,6 +270,9 @@ pub fn run_limited(
     let start = Instant::now();
     let (exit, timed_out, cancelled) = loop {
         if let Some(status) = child.try_wait()? {
+            // a background process it started (a dev server, a watcher) would otherwise hold the
+            // output pipe open and keep us waiting for ever
+            kill_group(child.id());
             break (status.code(), false, false);
         }
         let cancelled = cancel.is_some_and(|c| c.load(Ordering::Relaxed));
@@ -282,6 +296,7 @@ pub fn run_limited(
 pub fn git(dir: &Path, args: &[&str]) -> String {
     let mut c = Command::new("git");
     c.current_dir(dir)
+        .stdin(Stdio::null())
         .args([
             "-c",
             "user.name=pipishrimp-relay",
@@ -301,6 +316,23 @@ pub struct Worktree {
     pub path: PathBuf,
     pub branch: String,
     pub base: String,
+    /// Uncommitted changes in the user's checkout when it was made: the agent cannot see them.
+    pub user_uncommitted: usize,
+}
+
+/// Where the agent's work ended up, as checked after it stopped.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Settled {
+    /// On our branch (committed by it or by our checkpoint).
+    Ours,
+    /// It committed on a branch it made (named), or a detached commit; our branch now holds it.
+    Adopted(String),
+    /// It switched the worktree to an existing branch of the user's: nothing was committed there.
+    UserBranch(String),
+    /// It left HEAD on a commit that does not come from where it started: nothing was taken.
+    Unrelated,
+    /// Our commit of what it left was refused (a hook, signing): its edits are uncommitted.
+    CommitFailed,
 }
 
 impl Worktree {
@@ -342,18 +374,122 @@ impl Worktree {
         if !path.exists() {
             return Err(format!("could not create a worktree: {}", made.trim()));
         }
+        let user_uncommitted = git(&repo, &["status", "--porcelain"]).lines().count();
         Ok(Worktree {
             repo,
             path,
             branch,
             base,
+            user_uncommitted,
         })
     }
 
-    /// Commit whatever the agent left, so each stage's changes are one commit.
+    /// Commit whatever the agent left where it is, so each stage's changes are one commit. Hooks
+    /// and signing are the user's settings for their own commits, not for this bookkeeping one.
     pub fn checkpoint(&self, label: &str) {
         git(&self.path, &["add", "-A"]);
-        git(&self.path, &["commit", "-q", "--allow-empty", "-m", label]);
+        git(
+            &self.path,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--no-verify",
+                "-q",
+                "--allow-empty",
+                "-m",
+                label,
+            ],
+        );
+    }
+
+    /// After the agent stopped: commit what it left and make our branch hold its work, whatever it
+    /// did with branches. `before` = the branch names before it started.
+    pub fn settle(&self, before: &[String], label: &str) -> Settled {
+        let at = git(&self.path, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .trim()
+            .to_string();
+        if !at.is_empty() && at != "HEAD" && at != self.branch && before.contains(&at) {
+            // the user's own branch: never commit on it or report its history as the agent's
+            return Settled::UserBranch(at);
+        }
+        if at == "HEAD" && !self.descends_from_base("HEAD") {
+            return Settled::Unrelated;
+        }
+        self.checkpoint(label);
+        if !git(&self.path, &["status", "--porcelain"])
+            .trim()
+            .is_empty()
+        {
+            return Settled::CommitFailed;
+        }
+        if at != self.branch {
+            let sha = git(&self.path, &["rev-parse", "HEAD"]).trim().to_string();
+            git(&self.path, &["checkout", "-q", "-B", &self.branch, &sha]);
+            return Settled::Adopted(if at == "HEAD" {
+                "(a detached commit)".to_string()
+            } else {
+                at
+            });
+        }
+        if self.changed_files().is_empty() {
+            if let Some(b) = self.branch_it_made(before) {
+                let sha = git(&self.path, &["rev-parse", &b]).trim().to_string();
+                git(&self.path, &["checkout", "-q", "-B", &self.branch, &sha]);
+                return Settled::Adopted(b);
+            }
+        }
+        Settled::Ours
+    }
+
+    /// The branch names of the repository (shared by every worktree), to see which ones a run made.
+    pub fn branch_names(&self) -> Vec<String> {
+        git(
+            &self.path,
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+        )
+        .lines()
+        .map(str::to_string)
+        .collect()
+    }
+
+    fn descends_from_base(&self, rev: &str) -> bool {
+        let mut c = Command::new("git");
+        c.current_dir(&self.path).stdin(Stdio::null()).args([
+            "merge-base",
+            "--is-ancestor",
+            &self.base,
+            rev,
+        ]);
+        run_limited(c, Duration::from_secs(30), None).is_ok_and(|o| o.exit == Some(0))
+    }
+
+    /// A branch this agent made in this worktree and committed on before switching back to ours:
+    /// new since `before`, checked out here (this worktree's own HEAD log says so, which rules
+    /// out branches other workers or the user made meanwhile), descending from where it started
+    /// and holding changes. The newest if several.
+    fn branch_it_made(&self, before: &[String]) -> Option<String> {
+        let visited = git(&self.path, &["reflog", "show", "--format=%gs", "HEAD"]);
+        self.branch_names()
+            .into_iter()
+            .filter(|b| *b != self.branch && !before.contains(b))
+            .filter(|b| {
+                visited
+                    .lines()
+                    .any(|l| l.contains(&format!(" to {b}")) || l.ends_with(&format!(" {b}")))
+            })
+            .filter(|b| self.descends_from_base(b))
+            .filter(|b| {
+                !git(&self.path, &["diff", "--name-only", &self.base, b])
+                    .trim()
+                    .is_empty()
+            })
+            .max_by_key(|b| {
+                git(&self.path, &["log", "-1", "--format=%ct", b])
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(0)
+            })
     }
 
     /// Files changed since the base commit.
@@ -415,12 +551,74 @@ pub fn unattended_argv(agent: &KnownAgent, prompt: &str) -> Vec<String> {
         .collect()
 }
 
+/// Like [`unattended_argv`], plus the model flag when a model was chosen and the tool has one.
+pub fn unattended_argv_with_model(
+    agent: &KnownAgent,
+    prompt: &str,
+    model: Option<&str>,
+) -> Vec<String> {
+    let mut argv = unattended_argv(agent, prompt);
+    if let (Some(flag), Some(m)) = (agent.model_flag, model.filter(|m| !m.trim().is_empty())) {
+        argv.push(flag.to_string());
+        argv.push(m.trim().to_string());
+    }
+    argv
+}
+
+/// `agent:<name>` or `agent:<name>:<model>` (a worker model naming an external agent): the name
+/// and the optional model. `None` for an ordinary model id.
+pub fn parse_agent_model(model: &str) -> Option<(&str, Option<&str>)> {
+    let rest = model.strip_prefix(pipishrimp_protocol::EXTERNAL_AGENT_PREFIX)?;
+    Some(match rest.split_once(':') {
+        Some((name, m)) if !m.is_empty() => (name, Some(m)),
+        Some((name, _)) => (name, None),
+        None => (rest, None),
+    })
+}
+
+/// The models an agent's own list command prints (`agy models`, `cursor-agent models`), as ids.
+/// Lines look like `id<TAB>Name` or `id - Name`; anything else (headers, notes) is skipped.
+pub fn parse_model_list(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let id = match (line.split_once('\t'), line.split_once(" - ")) {
+            (Some((id, _)), _) | (None, Some((id, _))) => id.trim(),
+            _ => continue,
+        };
+        let ok = !id.is_empty()
+            && id.len() <= 128
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '/' | ':'));
+        if ok && !out.iter().any(|x: &String| x == id) {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
+/// Run the agent's own model-list command (no stdin, session credentials removed) and parse it.
+/// Empty when the tool has none, fails, or takes longer than `limit`.
+pub fn list_models(found: &Found, limit: Duration) -> Vec<String> {
+    let Some(cmd) = found.agent.models else {
+        return Vec::new();
+    };
+    let mut command = clean_command(&found.path);
+    command.args(cmd.split_whitespace().skip(1));
+    match run_limited(command, limit, None) {
+        Ok(o) if o.exit == Some(0) => parse_model_list(&o.stdout),
+        _ => Vec::new(),
+    }
+}
+
 /// Run `task` with an external agent in a fresh worktree of the git repository at `work_dir`.
 /// Blocking; call it from a blocking thread. The user's checkout is never touched: the changes
 /// are left on a branch (or nothing is left when the agent changed no file).
 pub fn run_task(
     found: &Found,
     task: &str,
+    model: Option<&str>,
     work_dir: &Path,
     limit: Duration,
     cancel: &AtomicBool,
@@ -439,10 +637,11 @@ pub fn run_task(
         Ok(w) => w,
         Err(e) => return fail(e),
     };
+    let branches_before = wt.branch_names();
     let mut command = clean_command(&found.path);
     command
         .current_dir(&wt.path)
-        .args(unattended_argv(found.agent, task));
+        .args(unattended_argv_with_model(found.agent, task, model));
     let outcome = match run_limited(command, limit, Some(cancel)) {
         Ok(o) => o,
         Err(e) => {
@@ -450,46 +649,421 @@ pub fn run_task(
             return fail(format!("could not start {}: {e}", found.agent.binary));
         }
     };
-    wt.checkpoint(&format!("{} worker", found.agent.binary));
-    let files = wt.changed_files();
+    let name = found.agent.binary;
+    let settled = wt.settle(&branches_before, &format!("{name} worker"));
+    let files = match settled {
+        Settled::UserBranch(_) | Settled::Unrelated | Settled::CommitFailed => Vec::new(),
+        _ => wt.changed_files(),
+    };
+    // The handoff keeps two things apart: what the tool said about its work (it may be wrong,
+    // e.g. about what is committed) and what pipishrimp checked itself afterwards.
     let said = outcome.stdout.trim();
     let mut summary = if said.is_empty() {
-        String::new()
+        format!("{name} gave no final message.\n\n")
     } else {
-        format!("{}\n\n", tail(said, 3000))
+        format!(
+            "What {name} said (its own words, not checked):\n{}\n\n",
+            tail(said, 3000)
+        )
     };
-    if files.is_empty() {
-        wt.discard();
-        summary.push_str("It changed no files.");
+    let how = if outcome.cancelled {
+        "it was cancelled".to_string()
+    } else if outcome.timed_out {
+        format!("it was stopped at the time limit ({}s)", limit.as_secs())
     } else {
+        match outcome.exit {
+            Some(0) => "it finished normally".to_string(),
+            Some(c) => format!("it exited with code {c}"),
+            None => "it ended without an exit status".to_string(),
+        }
+    };
+    summary.push_str(&format!("Checked by pipishrimp: {how}; "));
+    let kept_as_is = |why: String| {
+        format!(
+            "{why} Its worktree is left as it is for you to look at: {}",
+            wt.path.display()
+        )
+    };
+    let mut broken = false;
+    match &settled {
+        Settled::UserBranch(b) => {
+            broken = true;
+            summary.push_str(&kept_as_is(format!(
+                "it switched its worktree to your existing branch {b}, so pipishrimp committed nothing there and took nothing from it."
+            )));
+        }
+        Settled::Unrelated => {
+            broken = true;
+            summary.push_str(&kept_as_is(
+                "it left its worktree on a commit that does not come from where it started, so pipishrimp took nothing from it.".to_string(),
+            ));
+        }
+        Settled::CommitFailed => {
+            broken = true;
+            summary.push_str(&kept_as_is(
+                "pipishrimp could not commit what it left (a hook or setting refused the commit), so its edits are uncommitted.".to_string(),
+            ));
+        }
+        _ if files.is_empty() => {
+            wt.discard();
+            summary.push_str("it changed no files, so nothing was kept.");
+        }
+        _ => {
+            let moved = match &settled {
+                Settled::Adopted(b) => format!(
+                    " ({name} committed on its own branch {b}; the same commits are on {} too)",
+                    wt.branch
+                ),
+                _ => String::new(),
+            };
+            summary.push_str(&format!(
+                "it changed {} file(s). They are committed on branch {}{moved} (worktree {}), not in your checkout.\n{}\nReview: git diff {}..{}\nKeep:   git merge {}",
+                files.len(),
+                wt.branch,
+                wt.path.display(),
+                wt.diff_stat().trim(),
+                wt.base,
+                wt.branch,
+                wt.branch,
+            ));
+        }
+    }
+    if wt.user_uncommitted > 0 {
         summary.push_str(&format!(
-            "It changed {} file(s), on branch {} (worktree {}), not in your checkout. Review: git diff {}..{}   Keep: git merge {}\n{}",
-            files.len(),
-            wt.branch,
-            wt.path.display(),
-            wt.base,
-            wt.branch,
-            wt.branch,
-            wt.diff_stat().trim()
+            "\nNote: it started from your last commit; the {} uncommitted change(s) in your checkout were not visible to it.",
+            wt.user_uncommitted
         ));
+    }
+    let err = outcome.stderr.trim();
+    // An account out of usage or rate-limited is said first and plainly: the user has to act on it,
+    // and the tool may even exit 0 after saying so.
+    // Its error output always counts; its answer only when it failed or did nothing and said
+    // little: a task about rate limits mentions them in a perfectly good answer.
+    let counts = outcome.exit != Some(0) || (files.is_empty() && said.chars().count() < 400);
+    let limit = counts
+        .then(|| limit_notice(err).or_else(|| limit_notice(said)))
+        .flatten();
+    if let Some(line) = &limit {
+        summary = format!(
+            "{name} says your account is out of usage or rate-limited: \"{line}\". Nothing it did can be relied on; top up or wait, or choose another agent or model.\n\n{summary}"
+        );
+    }
+    // Exit 0 with nothing said and nothing changed is not success: it did no work.
+    let silent = outcome.exit == Some(0) && said.is_empty() && files.is_empty();
+    if silent && limit.is_none() {
+        summary = format!(
+            "{name} ended without saying anything and changed no file, so it did no work. That usually means it could not run the task (for example its account is out of usage or not logged in); run `{name}` yourself to see why.\n\n{summary}"
+        );
     }
     let status = if outcome.cancelled {
         TaskStatus::Cancelled
     } else if outcome.timed_out {
         TaskStatus::TimedOut
-    } else if outcome.exit == Some(0) {
+    } else if outcome.exit == Some(0) && limit.is_none() && !silent && !broken {
         TaskStatus::Done
     } else {
-        summary = format!(
-            "{} exited with {}.\n{}\n\n{}",
-            found.agent.binary,
-            outcome
-                .exit
-                .map_or("no status".to_string(), |c| c.to_string()),
-            tail(outcome.stderr.trim(), 1500),
-            summary
-        );
         TaskStatus::Failed
     };
+    if status == TaskStatus::Failed && !err.is_empty() {
+        summary.push_str(&format!("\n\n{name}'s error output:\n{}", tail(err, 1500)));
+    }
     TaskResult { status, summary }
+}
+
+/// The line of `text` that says the account ran out of usage, credits or quota, or hit a rate
+/// limit (the wording of claude, agy, cursor-agent and the providers behind them). Trimmed to 200 chars.
+pub fn limit_notice(text: &str) -> Option<String> {
+    const SIGNS: [&str; 10] = [
+        "out of usage",
+        "usage limit",
+        "rate limit",
+        "rate-limit",
+        "quota",
+        "out of credits",
+        "insufficient credit",
+        "credit balance",
+        "limit reached",
+        "too many requests",
+    ];
+    text.lines()
+        .map(str::trim)
+        .find(|l| {
+            let l = l.to_lowercase();
+            SIGNS.iter().any(|s| l.contains(s))
+        })
+        .map(|l| l.chars().take(200).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_models_and_model_lists_parse() {
+        assert_eq!(parse_agent_model("agent:claude"), Some(("claude", None)));
+        assert_eq!(
+            parse_agent_model("agent:agy:claude-sonnet-5-5-medium"),
+            Some(("agy", Some("claude-sonnet-5-5-medium")))
+        );
+        assert_eq!(parse_agent_model("agent:claude:"), Some(("claude", None)));
+        assert_eq!(parse_agent_model("claude-sonnet-5-5"), None);
+        // agy prints "id<TAB>Name", cursor-agent prints "id - Name" under a header
+        let agy = "gemini-4-neon-high\tGemini 4 Neon (High)\nFetching available models...\n";
+        assert_eq!(parse_model_list(agy), ["gemini-4-neon-high"]);
+        let cursor =
+            "Available models\n\nauto - Auto (current, default)\ngpt-5.3-codex - Codex 5.3\n";
+        assert_eq!(parse_model_list(cursor), ["auto", "gpt-5.3-codex"]);
+        assert!(parse_model_list("weird line with spaces - x\n").is_empty());
+    }
+
+    #[test]
+    fn limit_messages_are_recognised() {
+        let cursor = "ActionRequiredError: Increase limits for faster responses You're out of usage. Switch to Auto";
+        assert!(limit_notice(cursor).unwrap().contains("out of usage"));
+        assert!(limit_notice("Error: 429 Too Many Requests").is_some());
+        assert!(limit_notice("You have reached your usage limit for today").is_some());
+        assert!(limit_notice("Fixed calc.py; all good").is_none());
+    }
+
+    #[cfg(unix)]
+    fn run_fake(script: &str) -> TaskResult {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("a.txt"), "x\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "-A"],
+            &["commit", "-q", "-m", "base"],
+        ] {
+            git(repo.path(), args);
+        }
+        let bin = tempfile::tempdir().unwrap();
+        let path = bin.path().join("agy");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let found = Found {
+            agent: known("agy").unwrap(),
+            path,
+            version: None,
+        };
+        let stop = AtomicBool::new(false);
+        run_task(
+            &found,
+            "do it",
+            None,
+            repo.path(),
+            Duration::from_secs(20),
+            &stop,
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_account_out_of_usage_is_a_failure_said_first() {
+        let r = run_fake("echo \"You're out of usage. Switch to Auto\" >&2; exit 1");
+        assert_eq!(r.status, TaskStatus::Failed);
+        assert!(
+            r.summary
+                .starts_with("agy says your account is out of usage or rate-limited"),
+            "{}",
+            r.summary
+        );
+        // even when the tool exits 0 after saying so
+        let r = run_fake("echo 'Rate limit exceeded, try later'; exit 0");
+        assert_eq!(r.status, TaskStatus::Failed, "{}", r.summary);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_silent_run_that_changed_nothing_is_not_success() {
+        let r = run_fake("exit 0");
+        assert_eq!(r.status, TaskStatus::Failed);
+        assert!(
+            r.summary.contains("did no work") && r.summary.contains("run `agy` yourself"),
+            "{}",
+            r.summary
+        );
+        // a normal run is still done
+        let r = run_fake("echo y > a.txt; echo changed a.txt");
+        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
+        assert!(
+            r.summary.contains("committed on branch relay/"),
+            "{}",
+            r.summary
+        );
+        let r = run_fake("echo y > a.txt; echo 'Added rate limit handling to the client'");
+        assert_eq!(
+            r.status,
+            TaskStatus::Done,
+            "a task about rate limits: {}",
+            r.summary
+        );
+        let r = run_fake("echo nothing to change here");
+        assert_eq!(r.status, TaskStatus::Done);
+        // the agent makes its own branch and commits there: our branch must hold that work
+        let r = run_fake(
+            "git checkout -q -b my-fix && echo y > a.txt && git -c user.name=a -c user.email=a@a commit -qam fix && echo fixed it",
+        );
+        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
+        assert!(
+            r.summary
+                .contains("it changed 1 file(s). They are committed on branch relay/")
+                && r.summary.contains("committed on its own branch my-fix"),
+            "{}",
+            r.summary
+        );
+        // the diff stat is computed on the reported branch: it shows the agent's change
+        assert!(r.summary.contains("a.txt | 2 +-"), "{}", r.summary);
+        // it commits on its own branch and then switches back to ours, which looks untouched
+        let r = run_fake(
+            "git checkout -q -b back-again && echo z > a.txt && git -c user.name=a -c user.email=a@a commit -qam fix && git checkout -q - && echo fixed it",
+        );
+        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
+        assert!(
+            r.summary.contains("committed on its own branch back-again")
+                && r.summary.contains("a.txt | 2 +-"),
+            "{}",
+            r.summary
+        );
+        assert_eq!(
+            r.status,
+            TaskStatus::Done,
+            "a run that answered but changed nothing is fine: {}",
+            r.summary
+        );
+    }
+
+    #[test]
+    fn the_model_flag_is_added_only_when_a_model_was_chosen() {
+        let agy = known("agy").unwrap();
+        let with = unattended_argv_with_model(agy, "task", Some("gemini-4-neon-high"));
+        assert_eq!(&with[with.len() - 2..], ["--model", "gemini-4-neon-high"]);
+        assert!(!unattended_argv_with_model(agy, "task", None).contains(&"--model".to_string()));
+        assert!(
+            !unattended_argv_with_model(agy, "task", Some(" ")).contains(&"--model".to_string())
+        );
+    }
+
+    /// `run_fake`, with `setup` run on the repository first; the repository is returned too.
+    #[cfg(unix)]
+    fn run_fake_in(setup: impl Fn(&Path), script: &str) -> (TaskResult, tempfile::TempDir) {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("a.txt"), "x\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "-A"],
+            &["commit", "-q", "-m", "base"],
+        ] {
+            git(repo.path(), args);
+        }
+        setup(repo.path());
+        let bin = tempfile::tempdir().unwrap();
+        let path = bin.path().join("agy");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let found = Found {
+            agent: known("agy").unwrap(),
+            path,
+            version: None,
+        };
+        let stop = AtomicBool::new(false);
+        let r = run_task(
+            &found,
+            "do it",
+            None,
+            repo.path(),
+            Duration::from_secs(20),
+            &stop,
+        );
+        (r, repo)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn switching_to_the_users_own_branch_commits_nothing_there() {
+        let (r, repo) = run_fake_in(
+            |p| {
+                git(p, &["branch", "develop"]);
+            },
+            "git checkout -q develop && echo y > a.txt && echo done on develop",
+        );
+        assert_eq!(r.status, TaskStatus::Failed, "{}", r.summary);
+        assert!(
+            r.summary.contains("your existing branch develop"),
+            "{}",
+            r.summary
+        );
+        let commits = git(repo.path(), &["rev-list", "--count", "develop"]);
+        assert_eq!(
+            commits.trim(),
+            "1",
+            "nothing was committed on the user's branch"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refusing_hook_or_signing_setting_does_not_lose_the_work() {
+        use std::os::unix::fs::PermissionsExt;
+        let (r, _repo) = run_fake_in(
+            |p| {
+                let hook = p.join(".git/hooks/pre-commit");
+                std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+                git(p, &["config", "commit.gpgsign", "true"]);
+                git(p, &["config", "gpg.program", "false"]);
+            },
+            "echo y > a.txt && echo edited",
+        );
+        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
+        assert!(r.summary.contains("a.txt | 2 +-"), "{}", r.summary);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_branch_someone_else_made_meanwhile_is_not_taken() {
+        // a commit put on a new branch without this worktree ever checking it out (as another
+        // worker or the user would), while this agent only answers
+        let script = "echo z > b.txt && git add b.txt && T=$(git write-tree) && \
+            C=$(echo m | git -c user.name=a -c user.email=a@a commit-tree $T -p HEAD) && \
+            git update-ref refs/heads/relay/someone-else $C && git reset -q && rm b.txt && echo answered";
+        let (r, _repo) = run_fake_in(|_| {}, script);
+        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
+        assert!(r.summary.contains("it changed no files"), "{}", r.summary);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_background_process_it_left_running_does_not_hold_us() {
+        let t = std::time::Instant::now();
+        let (r, _repo) = run_fake_in(|_| {}, "sleep 30 & echo y > a.txt; echo started a server");
+        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rate_limit_warning_in_a_run_that_did_its_work_is_not_a_failure() {
+        let (r, _repo) = run_fake_in(
+            |_| {},
+            "echo 'warning: rate limit approaching' >&2; echo y > a.txt; echo done",
+        );
+        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uncommitted_changes_in_the_users_checkout_are_mentioned() {
+        let (r, _repo) = run_fake_in(
+            |p| std::fs::write(p.join("draft.txt"), "wip").unwrap(),
+            "echo y > a.txt; echo done",
+        );
+        assert!(
+            r.summary
+                .contains("the 1 uncommitted change(s) in your checkout were not visible to it"),
+            "{}",
+            r.summary
+        );
+    }
 }
