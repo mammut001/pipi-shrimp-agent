@@ -133,10 +133,11 @@ the options of each command; this document may lag behind it.
 - **`-C <dir>`** runs in another folder (its AGENTS.md, tools and session), like `git -C`;
   **`--append-system-prompt "<text>"`** adds instructions for this run (the main agent's, not orchestrator workers').
 - **`--model <id>`** picks the model for this run; **`--effort low|medium|high|xhigh|max`** its thinking
-  effort (Claude models with adaptive thinking; others ignore it). Without it: `effort = "..."` in
-  `config.toml`, then `PIPISHRIMP_EFFORT`, then the model's default (`medium` for Sonnet 5.5, which costs about
+  effort (Claude models with adaptive thinking; others ignore it). Without it: `PIPISHRIMP_EFFORT`, then
+  `effort = "..."` in `config.toml`, then pipishrimp's default for the model (`medium` for Sonnet 5.5, which costs about
   half of `high` for the same results). In the chat, `/effort` shows it, `/effort <level>` sets and saves it,
-  `/effort default` clears it; `pipishrimp config show` prints it.
+  `/effort default` clears it (`/effort` also says where the level in effect comes from); `pipishrimp config
+  show` prints it.
 - **`--max-rounds N`** (default 50) caps tool-using rounds. Near the end the agent is told how many
   rounds are left; at the limit it writes a summary of what is done and what is left, and the run
   exits 1.

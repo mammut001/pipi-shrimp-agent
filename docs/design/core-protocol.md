@@ -123,7 +123,7 @@ from the wire when unset; older cores ignore them, so no protocol version bump.
 | `provider` | `ProviderConfig` for this turn only; missing `baseUrl`/`model`/`apiKey` fall back to the global `config.set "provider"`. Lets concurrent agents use different keys / endpoints. `Debug` never prints the key |
 | `pathRewrites` | `[{from, to, except?: string[]}]`. The core rewrites path-like tool arguments before the call is gated, permission-checked and executed (section 5.2) |
 | `contextWindow` | Context window in tokens used for this turn's automatic compaction threshold (overrides the per-model table) |
-| `effort` | Thinking effort `low\|medium\|high\|xhigh\|max` for adaptive-thinking Anthropic models (Sonnet/Opus/Haiku 4.6+, 5.x). Unset: env `PIPISHRIMP_EFFORT`, then the model default (Sonnet 5.5: `medium`); an invalid value is ignored. Other models ignore it |
+| `effort` | Thinking effort `low\|medium\|high\|xhigh\|max` for adaptive-thinking Anthropic models (Sonnet/Opus 4.6+, all 5.x). Unset: env `PIPISHRIMP_EFFORT`, then the model default (Sonnet 5.5: `medium`); an invalid value is ignored. Other models ignore it |
 | `toolGate` | `true`: the core asks the client (`tool.gate`, section 5.1) before every tool call and fails closed. Needs the `tool_gate` capability, else `turn.send` is `-32602` |
 
 ```json

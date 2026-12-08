@@ -1229,12 +1229,8 @@ async fn run(
         ),
         max_tool_rounds: max_rounds,
         goal,
-        // `--effort`, else the saved `effort` (an unknown saved value is ignored).
-        effort: effort.or_else(|| {
-            cfg.as_ref()
-                .and_then(|c| c.effort.clone())
-                .filter(|e| config::EFFORTS.contains(&e.as_str()))
-        }),
+        // `--effort`, else PIPISHRIMP_EFFORT (read by the engine), else the saved `effort`.
+        effort: effort.or_else(|| config::saved_effort(cfg.as_ref())),
         session,
         append_system_prompt,
         images,

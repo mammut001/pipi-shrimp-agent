@@ -420,6 +420,8 @@ pub struct AcceptanceCommandSpec {
 /// * `unattended`: nobody can answer questions during this turn (`pipishrimp
 ///   run` sets it); the core nudges a final answer that asks for input and
 ///   changed no file. Interactive clients leave it unset.
+/// * `effort`: thinking effort for adaptive-thinking Anthropic models; unset =
+///   env `PIPISHRIMP_EFFORT`, then the model default (Sonnet 5.5: `medium`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnOverrides {

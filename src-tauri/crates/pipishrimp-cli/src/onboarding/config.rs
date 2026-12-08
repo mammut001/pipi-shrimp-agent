@@ -36,6 +36,23 @@ pub struct Config {
 /// Thinking effort levels (adaptive-thinking Claude models; others ignore the setting).
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
+/// A valid `PIPISHRIMP_EFFORT`: the environment wins over the saved `effort`.
+pub fn env_effort() -> Option<String> {
+    std::env::var("PIPISHRIMP_EFFORT")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| EFFORTS.contains(&v.as_str()))
+}
+
+/// The saved `effort` to send, unless the environment sets one (the engine reads that itself).
+pub fn saved_effort(cfg: Option<&Config>) -> Option<String> {
+    if env_effort().is_some() {
+        return None;
+    }
+    cfg.and_then(|c| c.effort.clone())
+        .filter(|e| EFFORTS.contains(&e.as_str()))
+}
+
 /// Non-secret plugin settings persisted under `[plugins]`:
 ///
 /// ```toml

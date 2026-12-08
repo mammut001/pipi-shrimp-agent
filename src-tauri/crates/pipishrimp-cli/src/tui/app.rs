@@ -173,12 +173,8 @@ async fn run(
     let mut events: Option<EventRx> = None;
     let mut mode = Mode::Chat;
 
-    // The saved thinking effort (`/effort`), sent with every turn.
-    chat.effort = config::load()
-        .ok()
-        .flatten()
-        .and_then(|c| c.effort)
-        .filter(|e| config::EFFORTS.contains(&e.as_str()));
+    // The saved thinking effort (`/effort`), sent with every turn; PIPISHRIMP_EFFORT wins.
+    chat.effort = config::saved_effort(config::load().ok().flatten().as_ref());
     let first = try_resolve(store.as_ref());
     match &first {
         _ if login_only => mode = Mode::Onboard(Box::new(OnboardState::from_process_env())),
@@ -1240,11 +1236,30 @@ async fn handle_action(
                     format!("model set to {id} for this session")
                 });
             }
-            Command::Effort(None) => chat.notice(format!(
-                "effort: {}  (choices: {} default)",
-                chat.effort.as_deref().unwrap_or("default (the model's own)"),
-                config::EFFORTS.join(" ")
-            )),
+            Command::Effort(None) => {
+                // What is actually sent: the chosen level, else PIPISHRIMP_EFFORT, else
+                // pipishrimp's per-model default, else the model's own.
+                let env = config::env_effort();
+                let effective = pipishrimp_engine::claude::http::request_builder::pick_effort(
+                    chat.effort.as_deref(),
+                    env.as_deref(),
+                    chat.model.as_deref().unwrap_or(""),
+                );
+                let source = if chat.effort.is_some() {
+                    "set with /effort"
+                } else if env.is_some() {
+                    "from PIPISHRIMP_EFFORT"
+                } else if effective.is_some() {
+                    "pipishrimp's default for this model"
+                } else {
+                    "the model's own default"
+                };
+                chat.notice(format!(
+                    "effort: {} ({source})  choices: {} default",
+                    effective.as_deref().unwrap_or("model default"),
+                    config::EFFORTS.join(" ")
+                ))
+            }
             Command::Effort(Some(level))
                 if level == "default" || config::EFFORTS.contains(&level.as_str()) =>
             {
