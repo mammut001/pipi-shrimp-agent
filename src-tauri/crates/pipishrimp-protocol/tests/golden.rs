@@ -979,6 +979,20 @@ fn system_prompt_suffix_wire_and_validation() {
 }
 
 #[test]
+fn unattended_is_omitted_unless_set() {
+    assert_eq!(
+        serde_json::to_value(TurnOverrides::default()).unwrap(),
+        json!({})
+    );
+    let o: TurnOverrides = serde_json::from_value(json!({"unattended": true})).unwrap();
+    assert!(o.unattended);
+    assert_eq!(
+        serde_json::to_value(&o).unwrap(),
+        json!({"unattended": true})
+    );
+}
+
+#[test]
 fn orchestrator_config_validation_and_config_key() {
     assert_eq!(CONFIG_KEY_ORCHESTRATOR, "orchestrator");
     assert!(OrchestratorConfig::default().validate().is_ok());

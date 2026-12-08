@@ -352,6 +352,7 @@ pub async fn run_headless<O: Write, E: Write>(
         params.overrides.system_prompt = opts.context.system_prompt();
         params.overrides.max_tool_rounds = opts.max_tool_rounds;
         params.overrides.system_prompt_suffix = opts.append_system_prompt.clone();
+        params.overrides.unattended = true;
         crate::client::with_orchestrator(params, opts.orchestrator.clone())
     };
     let mut first = build_params(&prompt);
@@ -920,6 +921,7 @@ mod tests {
         let sent = rec.lock().unwrap();
         let turn = sent.iter().find(|(m, _)| m == "turn.send").unwrap();
         assert_eq!(turn.1["permissionMode"], "deny");
+        assert_eq!(turn.1["unattended"], true, "headless runs are unattended");
     }
 
     #[tokio::test]

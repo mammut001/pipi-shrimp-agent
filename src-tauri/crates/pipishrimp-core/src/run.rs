@@ -91,6 +91,7 @@ pub async fn run_start(
                 orchestrator: p.overrides.orchestrator,
                 continuation: false,
                 images: vec![],
+                unattended: p.overrides.unattended,
             },
         )
         .await?;

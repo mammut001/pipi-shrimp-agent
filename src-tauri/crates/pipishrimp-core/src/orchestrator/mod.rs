@@ -811,6 +811,7 @@ impl Orchestrator {
             orchestrator: None,
             continuation: false,
             images: vec![],
+            unattended: false,
         };
         let message = prompts::worker_user_message(&w.task, &context);
         if let Err(e) = rt.send_turn(&w.session_id, &message, topts).await {

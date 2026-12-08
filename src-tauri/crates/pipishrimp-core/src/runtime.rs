@@ -149,6 +149,9 @@ pub struct TurnOptions {
     pub continuation: bool,
     /// Images sent with the user's message (`turn.send` `images`).
     pub images: Vec<pipishrimp_protocol::ToolImage>,
+    /// Nobody can answer questions during this turn (`TurnOverrides.unattended`):
+    /// the prompt says so and one nudge replaces a final question.
+    pub unattended: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1112,6 +1115,7 @@ impl SessionRuntime {
             usage: TokenUsage::default(),
             tool_names: Vec::new(),
             edited_since_command: false,
+            changed_files: false,
             plan: Vec::new(),
             finish_checked: false,
             tool_rounds: 0,
@@ -1225,6 +1229,12 @@ const READ_ONLY_PROMPT: &str =
     "READ-ONLY MODE: only read-only tools are available in this session \
 (no shell commands, no file edits); do not try to change anything.";
 
+/// Appended to the system prompt of an unattended turn (`TurnOptions::unattended`).
+pub const UNATTENDED_PROMPT: &str = "Nobody can answer questions during this run: if you cannot reproduce the problem, make the most plausible change consistent with the task and the repository's own precedent (changelog, sibling code), state your assumption, and finish.";
+
+/// The one nudge an unattended turn gets when its final answer asks for input and no file changed.
+pub const UNATTENDED_REMINDER: &str = "[pipishrimp check] Nobody can answer this run. Make the most plausible change now (state the assumption), check it, then give the final answer. If the task needs no change, give the final answer without asking anything.";
+
 /// Apply a turn's tool allowlist to the advertised tool specs. Orchestrator
 /// tools are exempt: they only appear when orchestrator mode is on for the turn.
 fn filter_specs(specs: Vec<ToolSpec>, allowed: Option<&[String]>) -> Vec<ToolSpec> {
@@ -1284,6 +1294,8 @@ struct TurnCtx {
     tool_rounds: u32,
     /// A file was written after the last command ran (nothing checked it since).
     edited_since_command: bool,
+    /// A file was written or edited during this turn (a successful `write_file` / `edit_file`).
+    changed_files: bool,
     /// Steps of the latest `update_plan` call: (step, status).
     plan: Vec<(String, String)>,
     /// The finish check ([`finish_check`]) already sent its one reminder this turn.
@@ -1727,6 +1739,12 @@ impl TurnCtx {
                     None => sfx.to_string(),
                 });
             }
+            if self.options.unattended {
+                system = Some(match system {
+                    Some(s) => format!("{s}\n\n{UNATTENDED_PROMPT}"),
+                    None => UNATTENDED_PROMPT.to_string(),
+                });
+            }
             if self.permission_mode() == PermissionMode::AllowReadOnly {
                 system = Some(match system {
                     Some(s) => format!("{s}\n\n{READ_ONLY_PROMPT}"),
@@ -1875,8 +1893,18 @@ impl TurnCtx {
                         .any(|l| l.trim_end().ends_with(['?', '？']));
                     let plan: &[(String, String)] = if waiting || asks { &[] } else { &self.plan };
                     if !self.finish_checked && !gated && rounds_here + 1 < max_rounds {
-                        if let Some(reminder) = finish_check(&text, self.edited_since_command, plan)
-                        {
+                        let reminder = finish_check(&text, self.edited_since_command, plan)
+                            .or_else(|| {
+                                // Read-only turns cannot change a file: nothing to nudge toward.
+                                if self.options.unattended
+                                    && self.permission_mode() != PermissionMode::AllowReadOnly
+                                {
+                                    unattended_check(&text, self.changed_files)
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(reminder) = reminder {
                             self.finish_checked = true;
                             self.emitter.emit(Event::StatusUpdate {
                                 message: FINISH_CHECK_STATUS.into(),
@@ -2013,7 +2041,10 @@ impl TurnCtx {
                     }
                 };
                 match call.name.as_str() {
-                    "write_file" | "edit_file" if !is_error => self.edited_since_command = true,
+                    "write_file" | "edit_file" if !is_error => {
+                        self.edited_since_command = true;
+                        self.changed_files = true;
+                    }
                     "execute_command" => self.edited_since_command = false,
                     "update_plan" if !is_error => {
                         if let Some(steps) = plan_steps(&call.arguments) {
@@ -2303,6 +2334,32 @@ fn plan_steps(arguments: &str) -> Option<Vec<(String, String)>> {
     )
 }
 
+/// The final answer asks the user for something (no one can answer in an unattended run) and the
+/// turn changed no file: the reminder to send (once), else `None`. Decided from the answer text alone.
+pub fn unattended_check(answer: &str, changed_files: bool) -> Option<String> {
+    if changed_files {
+        return None;
+    }
+    let lower = answer.to_ascii_lowercase();
+    let asks = [
+        "please share",
+        "could you share",
+        "can you share",
+        "if you can share",
+        "can you provide",
+        "could you provide",
+        "please provide",
+        "let me know",
+        "would you like me to",
+        "do you want me to",
+        "please send",
+        "please paste",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    asks.then(|| UNATTENDED_REMINDER.to_string())
+}
+
 /// The final answer claims a check passed although nothing ran after the last edit, or the
 /// agent's own plan still has open steps: the reminder to send (once), else `None`. Decided from
 /// the turn's tool calls alone, no model call.
@@ -2449,6 +2506,23 @@ mod guard_tests {
             strip_round_note("text [pipishrimp: x"),
             "text [pipishrimp: x"
         );
+    }
+
+    #[test]
+    fn unattended_check_nudges_a_question_only_when_nothing_changed() {
+        assert_eq!(
+            unattended_check(
+                "I could not reproduce it. Please share the failing input.",
+                false
+            )
+            .as_deref(),
+            Some(UNATTENDED_REMINDER)
+        );
+        assert!(
+            unattended_check("Would you like me to also add tests?", true).is_none(),
+            "a file changed: the question is not a stall"
+        );
+        assert!(unattended_check("Changed x; assumption: y. Done.", false).is_none());
     }
 
     #[test]

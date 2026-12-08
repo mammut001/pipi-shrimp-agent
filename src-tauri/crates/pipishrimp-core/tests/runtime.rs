@@ -1746,6 +1746,150 @@ async fn an_unrun_claim_of_success_gets_one_reminder() {
     assert_eq!(r.tools.executed().len(), 2);
 }
 
+/// A headless (unattended) turn whose first answer asks for input and changes nothing.
+fn asking_first(unattended: bool) -> Vec<MockStep> {
+    vec![
+        MockStep::text("I could not reproduce it. Please share the failing input."),
+        MockStep::tool("c1", "write_file", r#"{"path":"a.py","content":"x"}"#),
+        MockStep::text("Changed x; assumption: the failing input is empty."),
+    ]
+    .into_iter()
+    .take(if unattended { 3 } else { 1 })
+    .collect()
+}
+
+#[tokio::test]
+async fn an_unattended_question_gets_one_nudge_and_the_turn_changes_a_file() {
+    let tools = MockTools::new().tool("write_file", false, RiskLevel::Medium, |_| {
+        ToolOutput::ok("written")
+    });
+    let r = rig(asking_first(true), tools).await;
+    let mut rx = r.rt.subscribe();
+    let opts = TurnOptions {
+        unattended: true,
+        ..allow_all()
+    };
+    r.rt.send_turn(&r.session, "fix it", opts).await.unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    let reqs = r.llm.requests();
+    assert_eq!(
+        reqs.len(),
+        3,
+        "the question is nudged once, then the change"
+    );
+    let nudge = reqs[1].messages.last().unwrap();
+    assert!(
+        nudge
+            .content
+            .starts_with("[pipishrimp check] Nobody can answer"),
+        "{}",
+        nudge.content
+    );
+    assert!(reqs[0]
+        .system
+        .as_deref()
+        .unwrap()
+        .contains("Nobody can answer questions during this run"));
+    assert_eq!(r.tools.executed().len(), 1);
+}
+
+#[tokio::test]
+async fn an_interactive_question_is_left_alone() {
+    let r = rig(
+        asking_first(false),
+        MockTools::new().tool("write_file", false, RiskLevel::Medium, |_| {
+            ToolOutput::ok("written")
+        }),
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "fix it", allow_all())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    let reqs = r.llm.requests();
+    assert_eq!(reqs.len(), 1, "no nudge for an interactive turn");
+    assert!(!reqs[0]
+        .system
+        .as_deref()
+        .unwrap_or_default()
+        .contains("Nobody can answer questions during this run"));
+}
+
+#[tokio::test]
+async fn an_unattended_turn_that_changed_a_file_is_not_nudged() {
+    let tools = MockTools::new().tool("write_file", false, RiskLevel::Medium, |_| {
+        ToolOutput::ok("written")
+    });
+    let r = rig(
+        vec![
+            MockStep::tool("c1", "write_file", r#"{"path":"a.py","content":"x"}"#),
+            MockStep::text("Changed it. Let me know if you want more."),
+        ],
+        tools,
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    let opts = TurnOptions {
+        unattended: true,
+        ..allow_all()
+    };
+    r.rt.send_turn(&r.session, "fix it", opts).await.unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    assert_eq!(r.llm.requests().len(), 2, "no reminder after a change");
+}
+
+#[tokio::test]
+async fn an_unattended_turn_nudges_at_most_once() {
+    let r = rig(
+        vec![
+            MockStep::text("Could you provide the log file?"),
+            MockStep::text("Please share the failing input."),
+        ],
+        MockTools::new(),
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    let opts = TurnOptions {
+        unattended: true,
+        ..allow_all()
+    };
+    r.rt.send_turn(&r.session, "fix it", opts).await.unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    let reqs = r.llm.requests();
+    assert_eq!(
+        reqs.len(),
+        2,
+        "one nudge, and the second question ends the turn"
+    );
+    let nudges = reqs
+        .iter()
+        .flat_map(|q| q.messages.iter())
+        .filter(|m| m.content.starts_with("[pipishrimp check]"))
+        .count();
+    assert_eq!(nudges, 1);
+}
+
+#[tokio::test]
+async fn an_unattended_read_only_turn_is_not_nudged() {
+    let r = rig(asking_first(false), MockTools::new()).await;
+    let mut rx = r.rt.subscribe();
+    let opts = TurnOptions {
+        unattended: true,
+        permission_mode: Some(PermissionMode::AllowReadOnly),
+        ..allow_all()
+    };
+    r.rt.send_turn(&r.session, "look at it", opts)
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    assert_eq!(
+        r.llm.requests().len(),
+        1,
+        "a read-only turn cannot change a file"
+    );
+}
+
 #[tokio::test]
 async fn a_session_running_in_another_process_is_refused() {
     let locks = tempfile::tempdir().unwrap();

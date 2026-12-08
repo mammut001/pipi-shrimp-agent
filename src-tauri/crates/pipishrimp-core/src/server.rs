@@ -786,6 +786,7 @@ async fn dispatch(
                         orchestrator,
                         continuation: false,
                         images: t.images,
+                        unattended: t.overrides.unattended,
                     },
                 )
                 .await?;
