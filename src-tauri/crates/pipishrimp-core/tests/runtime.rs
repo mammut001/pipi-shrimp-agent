@@ -302,6 +302,9 @@ async fn interactive_permission_allow_once_session_and_deny() {
         // turn 3: grant persists across turns
         MockStep::tool("c4", "write", "{}"),
         MockStep::text("t3"),
+        // turn 4: read-only mode, the session grant does not reach a tool that writes
+        MockStep::tool("c5", "write", "{}"),
+        MockStep::text("t4"),
     ];
     let gate = Arc::new(InteractiveGate::new());
     let r = rig_with(
@@ -380,6 +383,19 @@ async fn interactive_permission_allow_once_session_and_deny() {
         .unwrap();
     let ev = collect_turn(&mut rx, &r.session).await;
     assert!(!kinds(&ev).contains(&"permission_request"));
+    assert_eq!(r.tools.executed().len(), 3);
+    wait_idle(&r.rt, &r.session).await;
+
+    // Turn 4: read-only mode refuses it although it was allowed for the session.
+    let read_only = TurnOptions {
+        permission_mode: Some(PermissionMode::AllowReadOnly),
+        ..Default::default()
+    };
+    r.rt.send_turn(&r.session, "four", read_only).await.unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    assert!(ev
+        .iter()
+        .any(|e| matches!(&e.event, Event::ToolResult { is_error: true, .. })));
     assert_eq!(r.tools.executed().len(), 3);
 }
 
@@ -1779,6 +1795,14 @@ async fn a_session_running_in_another_process_is_refused() {
 /// Runs a one-text-step turn under `mode` with the runtime's real tool names and risks;
 /// returns the first request sent to the provider.
 async fn first_request_under(mode: PermissionMode) -> ChatRequest {
+    first_request_with(TurnOptions {
+        permission_mode: Some(mode),
+        ..Default::default()
+    })
+    .await
+}
+
+async fn first_request_with(opts: TurnOptions) -> ChatRequest {
     let ok = |_: &pipishrimp_protocol::ToolCall| ToolOutput::ok("ok");
     let tools = MockTools::new()
         .tool("read_file", true, RiskLevel::Low, ok)
@@ -1787,10 +1811,6 @@ async fn first_request_under(mode: PermissionMode) -> ChatRequest {
         .tool("execute_command", false, RiskLevel::High, ok);
     let r = rig(vec![MockStep::text("ok")], tools).await;
     let mut rx = r.rt.subscribe();
-    let opts = TurnOptions {
-        permission_mode: Some(mode),
-        ..Default::default()
-    };
     r.rt.send_turn(&r.session, "hi", opts).await.unwrap();
     collect_turn(&mut rx, &r.session).await;
     r.llm.requests()[0].clone()
@@ -1810,4 +1830,13 @@ async fn read_only_mode_offers_only_read_only_tools_and_says_so() {
         ["read_file", "write_file", "edit_file", "execute_command"]
     );
     assert!(!req.system.as_deref().unwrap_or("").contains("READ-ONLY"));
+
+    // A turn that names its tools (orchestrator review workers do) is filtered the same way.
+    let req = first_request_with(TurnOptions {
+        permission_mode: Some(PermissionMode::AllowReadOnly),
+        allowed_tools: Some(vec!["read_file".into(), "execute_command".into()]),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(offered(&req), ["read_file"]);
 }

@@ -2220,8 +2220,12 @@ impl TurnCtx {
             }
         }
         if destructive.is_none() {
+            // In read-only mode a session grant ("allow for this session", given earlier in
+            // another mode) does not reach tools that change things: those are not offered and
+            // must not run either.
+            let grants_apply = mode != PermissionMode::AllowReadOnly || read_only;
             let grants = self.state.grants.lock().unwrap();
-            if grants.contains(&call.name) || grants.contains(&scope) {
+            if grants_apply && (grants.contains(&call.name) || grants.contains(&scope)) {
                 return Ok(());
             }
             drop(grants);

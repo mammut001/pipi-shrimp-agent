@@ -73,6 +73,8 @@ impl RunOptions {
 pub fn auto_decision(mode: PermissionMode, risk: RiskLevel) -> PermissionDecision {
     match mode {
         PermissionMode::AllowAll => PermissionDecision::AllowOnce,
+        // The core decides allow-read-only itself (read-only tools run, at any risk; the rest is
+        // neither offered nor run), so this arm only covers a request that still arrives.
         PermissionMode::AllowReadOnly if risk == RiskLevel::Low => PermissionDecision::AllowOnce,
         _ => PermissionDecision::Deny,
     }
