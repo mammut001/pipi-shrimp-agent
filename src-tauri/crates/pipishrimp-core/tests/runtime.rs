@@ -1900,7 +1900,10 @@ async fn an_unattended_turn_nudges_at_most_once() {
             MockStep::text("Could you provide the log file?"),
             MockStep::text("Please share the failing input."),
         ],
-        MockTools::new(),
+        // A turn that could change a file (the nudge is only for those).
+        MockTools::new().tool("write_file", false, RiskLevel::Medium, |_| {
+            ToolOutput::ok("written")
+        }),
     )
     .await;
     let mut rx = r.rt.subscribe();
@@ -1925,23 +1928,35 @@ async fn an_unattended_turn_nudges_at_most_once() {
 }
 
 #[tokio::test]
-async fn an_unattended_read_only_turn_is_not_nudged() {
-    let r = rig(asking_first(false), MockTools::new()).await;
-    let mut rx = r.rt.subscribe();
-    let opts = TurnOptions {
-        unattended: true,
-        permission_mode: Some(PermissionMode::AllowReadOnly),
-        ..allow_all()
-    };
-    r.rt.send_turn(&r.session, "look at it", opts)
-        .await
-        .unwrap();
-    collect_turn(&mut rx, &r.session).await;
-    assert_eq!(
-        r.llm.requests().len(),
-        1,
-        "a read-only turn cannot change a file"
-    );
+async fn an_unattended_turn_that_cannot_write_is_not_nudged() {
+    // Read-only and deny turns cannot change a file (the write tool is offered by the mock but
+    // the mode refuses it): no nudge, and no "make a change" line next to "change nothing".
+    for mode in [PermissionMode::AllowReadOnly, PermissionMode::Deny] {
+        let tools = MockTools::new().tool("write_file", false, RiskLevel::Medium, |_| {
+            ToolOutput::ok("written")
+        });
+        let r = rig(asking_first(false), tools).await;
+        let mut rx = r.rt.subscribe();
+        let opts = TurnOptions {
+            unattended: true,
+            permission_mode: Some(mode),
+            ..allow_all()
+        };
+        r.rt.send_turn(&r.session, "look at it", opts)
+            .await
+            .unwrap();
+        collect_turn(&mut rx, &r.session).await;
+        let reqs = r.llm.requests();
+        assert_eq!(reqs.len(), 1, "{mode:?} cannot change a file");
+        assert!(
+            !reqs[0]
+                .system
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Nobody can answer questions during this run"),
+            "{mode:?}"
+        );
+    }
 }
 
 #[tokio::test]
