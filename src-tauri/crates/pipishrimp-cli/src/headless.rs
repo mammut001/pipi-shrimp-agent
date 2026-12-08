@@ -377,6 +377,9 @@ pub async fn run_headless<O: Write, E: Write>(
     let mut goal_end: Option<crate::goal::Step> = None;
     // For the final record: the text after the last tool call, and the files written.
     let mut last_text = String::new();
+    // The last non-empty text block, for -q when the answer is followed by one more tool call
+    // (a plan update, say) and the closing message has no text.
+    let mut last_block = String::new();
     let mut write_paths: HashMap<String, String> = HashMap::new();
     let mut files_changed: Vec<String> = Vec::new();
     let mut tool_calls = 0usize;
@@ -407,6 +410,7 @@ pub async fn run_headless<O: Write, E: Write>(
                 // A continuation turn started after the first one ended: its text is the answer.
                 if finished {
                     last_text.clear();
+                    last_block.clear();
                 }
                 grace = false;
                 finished = false;
@@ -460,6 +464,9 @@ pub async fn run_headless<O: Write, E: Write>(
                 Event::ToolCall { tool } => {
                     // Narration before a tool call ends its line on stdout.
                     rep.close_line();
+                    if !last_text.trim().is_empty() {
+                        last_block = std::mem::take(&mut last_text);
+                    }
                     last_text.clear();
                     tool_calls += 1;
                     if let Some(p) = written_path(&tool.name, &tool.arguments) {
@@ -510,6 +517,7 @@ pub async fn run_headless<O: Write, E: Write>(
                     if message == pipishrimp_core::FINISH_CHECK_STATUS =>
                 {
                     last_text.clear();
+                    last_block.clear();
                     reply.clear();
                     if human {
                         rep.close_line();
@@ -550,6 +558,16 @@ pub async fn run_headless<O: Write, E: Write>(
                 }
                 Event::CompletionUpdate { state: s, detail } => {
                     match s {
+                        // A repair round after a failed acceptance check: a new answer follows
+                        // in the same turn and replaces the one before it.
+                        CompletionState::Running => {
+                            last_text.clear();
+                            last_block.clear();
+                            reply.clear();
+                            if human {
+                                rep.close_line();
+                            }
+                        }
                         CompletionState::Verifying => {
                             rep.note("  . verifying acceptance commands...")
                         }
@@ -665,7 +683,11 @@ pub async fn run_headless<O: Write, E: Write>(
     }
     // Quiet mode: stdout carries only the final answer.
     if opts.quiet && human {
-        let answer = last_text.trim_end_matches('\n');
+        let answer = if last_text.trim().is_empty() {
+            last_block.trim()
+        } else {
+            last_text.trim()
+        };
         if !answer.is_empty() {
             let _ = writeln!(rep.out, "{answer}");
         }
@@ -1207,6 +1229,45 @@ more",
         assert!(e.is_empty(), "{}", String::from_utf8_lossy(&e));
         let (_, _, err, _) = run(script(), PermissionMode::AllowAll, vec![], true).await;
         assert!(err.is_empty());
+    }
+
+    #[tokio::test]
+    async fn quiet_prints_the_answer_after_a_repair_round_or_before_a_last_tool_call() {
+        let quiet = |script: Vec<Event>| async move {
+            let (t, _) = mock::spawn(script);
+            let (c, ev) = Client::connect(Box::new(t));
+            let (mut o, mut e) = (Vec::new(), Vec::new());
+            let opts = RunOptions {
+                quiet: true,
+                ..RunOptions::new("go", PermissionMode::AllowAll)
+            };
+            run_headless(c, ev, opts, &mut o, &mut e).await;
+            String::from_utf8(o).unwrap()
+        };
+        let update = |state, detail: Option<&str>| Event::CompletionUpdate {
+            state,
+            detail: detail.map(str::to_string),
+        };
+        // A failed acceptance check starts a repair round: only the new answer is printed.
+        let out = quiet(vec![
+            text("first answer"),
+            update(CompletionState::Verifying, None),
+            update(CompletionState::Running, Some("repair 1/2: tests failed")),
+            text("\nsecond answer\r\n"),
+            update(CompletionState::Accepted, None),
+            usage(1, 1),
+        ])
+        .await;
+        assert_eq!(out, "second answer\n");
+        // The answer, then one more tool call and no closing text: the answer is still printed.
+        let out = quiet(vec![
+            text("the answer"),
+            call("p", "update_plan", r#"{"steps":[]}"#),
+            result("p", "ok", false),
+            usage(1, 1),
+        ])
+        .await;
+        assert_eq!(out, "the answer\n");
     }
 
     #[tokio::test]

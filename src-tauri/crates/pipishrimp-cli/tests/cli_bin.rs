@@ -166,7 +166,8 @@ async fn human_output_is_clean_and_engine_is_quiet() {
 async fn quiet_prints_nothing_on_stderr() {
     let (code, out, err) = run_bin(&["--quiet"], &[]).await;
     assert_eq!(code, 0);
-    assert!(out.contains("All done."));
+    // Only the final answer: the narration before the tool call ("Creating the file.") is not on stdout.
+    assert_eq!(out, "All done.\n");
     assert!(err.is_empty(), "{err}");
 }
 
