@@ -175,7 +175,7 @@ There is no sandbox around the agent: the old blocklists for system directories,
 engine, so commands and file paths run as written (the shell is yours). (The
 desktop app keeps path checks only for the commands its webview can call, such as
 the terminal folder and database export.) The
-one guard is that **destructive calls are confirmed every single time**, in
+main guard is that **destructive calls are confirmed every single time**, in
 every mode including turbo: `rm`/`rmdir`/`unlink`/`shred`, `find -delete`,
 `git clean`, `git reset --hard`, force pushes, `git branch -D`, discarding
 checkouts, `dd`, `rsync --remove-source-files`, scripting one-liners that call a deletion API
@@ -187,6 +187,17 @@ and a session grant never covers these calls. Where nobody can answer
 (`pipishrimp run`, orchestrator workers without a client) they are refused.
 A bound project folder still confines file tools to that folder (the
 orchestrator relies on it to scope workers).
+
+Commands the agent runs are also **stopped automatically when they threaten to exhaust the
+machine's memory** (a script reading an infinite iterator once grew to 284 GB and froze a 24 GB
+Mac). There is no limit to set: twice a second the watchdog compares the resident memory of the
+command's process group and children with the machine's own total and currently available memory,
+and kills the group when the command holds more than three quarters of the machine, holds a fifth of
+it while less than a tenth is left, or holds a tenth and is growing fast enough to use up the rest
+within five seconds. The call then fails and the model reads the reason in the command's stderr,
+for example `pipishrimp stopped this command: it was using 18.2 GB of this machine's 24.0 GB and
+growing 2.1 GB/s with 1.3 GB left. If it builds a huge structure or reads an infinite iterator,
+bound it (islice, a limit, a smaller input).`
 
 In the chat, **Shift-Tab** cycles the mode for the next messages (also `/mode <name>`); the status
 line shows a tag for anything but turbo:

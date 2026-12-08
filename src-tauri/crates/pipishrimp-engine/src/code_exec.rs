@@ -76,6 +76,9 @@ pub fn execute_bash_for_tool(
             ),
         );
     }
+    if let Some(reason) = managed.memory_stopped.as_deref() {
+        append_warning(&mut stderr, reason);
+    }
 
     Ok(build_execute_code_response(
         &output.stdout,
