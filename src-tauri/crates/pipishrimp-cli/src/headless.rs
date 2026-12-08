@@ -453,11 +453,13 @@ pub async fn run_headless<O: Write, E: Write>(
                         reply.push_str(&content);
                     }
                     last_text.push_str(&content);
-                    if human {
+                    if human && !opts.quiet {
                         rep.text(&content);
                     }
                 }
                 Event::ToolCall { tool } => {
+                    // Narration before a tool call ends its line on stdout.
+                    rep.close_line();
                     last_text.clear();
                     tool_calls += 1;
                     if let Some(p) = written_path(&tool.name, &tool.arguments) {
@@ -660,6 +662,13 @@ pub async fn run_headless<O: Write, E: Write>(
     }
     if human {
         rep.close_line();
+    }
+    // Quiet mode: stdout carries only the final answer.
+    if opts.quiet && human {
+        let answer = last_text.trim_end_matches('\n');
+        if !answer.is_empty() {
+            let _ = writeln!(rep.out, "{answer}");
+        }
     }
     // Calls that never reported a result (e.g. cancelled).
     for id in std::mem::take(&mut order) {
@@ -1198,6 +1207,35 @@ more",
         assert!(e.is_empty(), "{}", String::from_utf8_lossy(&e));
         let (_, _, err, _) = run(script(), PermissionMode::AllowAll, vec![], true).await;
         assert!(err.is_empty());
+    }
+
+    #[tokio::test]
+    async fn narration_before_tool_call_is_on_its_own_line() {
+        let script = || {
+            vec![
+                text("looking."),
+                call("t", "read_file", r#"{"path":"a"}"#),
+                result("t", "x", false),
+                text("done"),
+                usage(1, 1),
+            ]
+        };
+        let (t, _) = mock::spawn(script());
+        let (c, ev) = Client::connect(Box::new(t));
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let opts = RunOptions {
+            quiet: true,
+            ..RunOptions::new("go", PermissionMode::AllowAll)
+        };
+        assert_eq!(run_headless(c, ev, opts, &mut o, &mut e).await, 0);
+        assert_eq!(String::from_utf8(o).unwrap(), "done\n");
+
+        let (t, _) = mock::spawn(script());
+        let (c, ev) = Client::connect(Box::new(t));
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let opts = RunOptions::new("go", PermissionMode::AllowAll);
+        assert_eq!(run_headless(c, ev, opts, &mut o, &mut e).await, 0);
+        assert_eq!(String::from_utf8(o).unwrap(), "looking.\ndone\n");
     }
 
     #[tokio::test]
