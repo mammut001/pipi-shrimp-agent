@@ -1909,10 +1909,7 @@ impl TurnCtx {
                     let asks = ends_with_question(&text);
                     let plan: &[(String, String)] = if waiting || asks { &[] } else { &self.plan };
                     if !self.finish_checked && !gated && rounds_here + 1 < max_rounds {
-                        // A gap is worth one more step only in a turn that changed files and can
-                        // change more, and not while workers are still on it.
-                        let gap_ok = self.changed_files && self.can_write(false) && !waiting;
-                        let reminder = finish_check(&text, self.edited_since_command, plan, gap_ok)
+                        let reminder = finish_check(&text, self.edited_since_command, plan)
                             .or_else(|| {
                                 // Only where a change is possible: allow-all with a write tool
                                 // offered; not while workers work or in a continuation turn.
@@ -2456,18 +2453,13 @@ pub fn ends_with_question(answer: &str) -> bool {
         .any(|l| l.trim_end().ends_with(['?', '？']))
 }
 
-/// Sent by [`finish_check`] when the answer names a gap it did not close.
-pub const GAP_REMINDER: &str = "[pipishrimp check] Your answer names a gap. Close it now (run the missing check, cover the remaining case) or keep the previous behaviour where the task did not ask for a change. Then write your complete final answer again: it replaces the previous one.";
-
-/// The final answer claims a check passed although nothing ran after the last edit, the agent's
-/// own plan still has open steps, or the answer admits an unclosed gap: the reminder to send
-/// (once, in that order of precedence), else `None`. Decided from the answer text and what the
-/// turn did (`gap_ok`: it changed files and can change more), no model call.
+/// The final answer claims a check passed although nothing ran after the last edit, or the
+/// agent's own plan still has open steps: the reminder to send (once), else `None`. Decided from
+/// the turn's tool calls alone, no model call.
 pub fn finish_check(
     answer: &str,
     edited_since_command: bool,
     plan: &[(String, String)],
-    gap_ok: bool,
 ) -> Option<String> {
     let lower = answer.to_ascii_lowercase();
     let hedged = [
@@ -2528,39 +2520,7 @@ pub fn finish_check(
             open.join("; ")
         ));
     }
-    let gaps = [
-        "may expect",
-        "may exercise",
-        "not every possible",
-        "judgment call",
-        "did not add a test",
-        "didn't add a test",
-        "didn’t add a test",
-        "not covered",
-        "remaining case",
-        "edge case may",
-        "now raises",
-        "i assumed",
-    ]
-    .iter()
-    .any(|g| admits(&lower, g));
-    if gap_ok && gaps && !ends_with_question(answer) {
-        return Some(GAP_REMINDER.to_string());
-    }
     None
-}
-
-/// `phrase` occurs in `lower` other than right after a negation ("no", "without", "previously",
-/// "now"): "previously not covered, now tested" closes a gap instead of admitting one.
-fn admits(lower: &str, phrase: &str) -> bool {
-    lower.match_indices(phrase).any(|(i, _)| {
-        let before = lower[..i].trim_end();
-        let last = before
-            .rsplit(|c: char| !c.is_alphanumeric())
-            .next()
-            .unwrap_or("");
-        !matches!(last, "no" | "without" | "previously" | "now")
-    })
 }
 
 /// `status_update` when the finish check asked for one more step: the answer that follows
@@ -2671,22 +2631,19 @@ mod guard_tests {
 
     #[test]
     fn the_finish_check_catches_unrun_claims_and_open_plan_steps() {
-        assert!(finish_check("Fixed. All tests pass.", true, &[], true).is_some());
+        assert!(finish_check("Fixed. All tests pass.", true, &[]).is_some());
         assert!(
-            finish_check("Fixed. All tests pass.", false, &[], true).is_none(),
+            finish_check("Fixed. All tests pass.", false, &[]).is_none(),
             "a command ran after the edit"
         );
-        assert!(
-            finish_check("Fixed; tests pass? I could not run them.", true, &[], true).is_none()
-        );
-        assert!(finish_check("Here is the explanation.", true, &[], true).is_none());
-        assert!(finish_check("Fixed. I haven't verified it.", true, &[], true).is_none());
+        assert!(finish_check("Fixed; tests pass? I could not run them.", true, &[]).is_none());
+        assert!(finish_check("Here is the explanation.", true, &[]).is_none());
+        assert!(finish_check("Fixed. I haven't verified it.", true, &[]).is_none());
         assert!(
             finish_check(
                 "Wrote AGENTS.md with only what I verified in the repo.",
                 true,
-                &[],
-                true
+                &[]
             )
             .is_none(),
             "a bare 'verified' is not a claim that something passes"
@@ -2695,66 +2652,10 @@ mod guard_tests {
             ("read".to_string(), "completed".to_string()),
             ("fix".to_string(), "in_progress".to_string()),
         ];
-        let r = finish_check("Done.", false, &plan, true).unwrap();
+        let r = finish_check("Done.", false, &plan).unwrap();
         assert!(r.contains("unfinished steps: fix"), "{r}");
         let done = vec![("read".to_string(), "completed".to_string())];
-        assert!(finish_check("Done.", false, &done, true).is_none());
-    }
-
-    #[test]
-    fn the_finish_check_names_admitted_gaps_last() {
-        let gap = "Fixed. The hidden test may expect different edge-case behaviour.";
-        assert_eq!(
-            finish_check(gap, false, &[], true).as_deref(),
-            Some(GAP_REMINDER)
-        );
-        for phrase in [
-            "This may exercise the old path.",
-            "It is not every possible input.",
-            "That was a judgment call.",
-            "I did not add a test for it.",
-            "I didn’t add a test for it.",
-            "I didn't add a test for it.",
-            "The parser is not covered.",
-            "One remaining case is the empty file.",
-            "The edge case may still fail.",
-            "Now raises ValueError on empty input.",
-            "I assumed the input is UTF-8.",
-        ] {
-            assert_eq!(
-                finish_check(phrase, false, &[], true).as_deref(),
-                Some(GAP_REMINDER),
-                "{phrase}"
-            );
-        }
-        assert!(finish_check("Here is the explanation.", false, &[], true).is_none());
-        assert!(
-            finish_check(
-                "The hidden test may expect other behaviour. Want me to cover it?",
-                false,
-                &[],
-                true
-            )
-            .is_none(),
-            "a question at the end hands the decision back"
-        );
-        let unverified = "Fixed. All tests pass. I did not add a test for the remaining case.";
-        assert!(finish_check(unverified, true, &[], true)
-            .unwrap()
-            .contains("nothing ran after your last edit"));
-        let plan = vec![("fix".to_string(), "in_progress".to_string())];
-        let r = finish_check(gap, false, &plan, true).unwrap();
-        assert!(r.contains("unfinished steps: fix"), "{r}");
-        // Not for a turn that changed nothing (a chat answer) or cannot change more.
-        assert!(finish_check(gap, false, &[], false).is_none());
-        // Negated or closed gaps are not admissions.
-        for closed in [
-            "No behaviour change. The parser was previously not covered; now tested.",
-            "Handled without remaining case analysis: no remaining case is left.",
-        ] {
-            assert!(finish_check(closed, false, &[], true).is_none(), "{closed}");
-        }
-        assert!(GAP_REMINDER.contains("replaces the previous one"));
+        assert!(finish_check("Done.", false, &done).is_none());
     }
 
     #[test]
