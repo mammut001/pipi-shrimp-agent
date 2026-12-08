@@ -1775,3 +1775,39 @@ async fn a_session_running_in_another_process_is_refused() {
             .is_some()
     );
 }
+
+/// Runs a one-text-step turn under `mode` with the runtime's real tool names and risks;
+/// returns the first request sent to the provider.
+async fn first_request_under(mode: PermissionMode) -> ChatRequest {
+    let ok = |_: &pipishrimp_protocol::ToolCall| ToolOutput::ok("ok");
+    let tools = MockTools::new()
+        .tool("read_file", true, RiskLevel::Low, ok)
+        .tool("write_file", false, RiskLevel::Medium, ok)
+        .tool("edit_file", false, RiskLevel::Medium, ok)
+        .tool("execute_command", false, RiskLevel::High, ok);
+    let r = rig(vec![MockStep::text("ok")], tools).await;
+    let mut rx = r.rt.subscribe();
+    let opts = TurnOptions {
+        permission_mode: Some(mode),
+        ..Default::default()
+    };
+    r.rt.send_turn(&r.session, "hi", opts).await.unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    r.llm.requests()[0].clone()
+}
+
+#[tokio::test]
+async fn read_only_mode_offers_only_read_only_tools_and_says_so() {
+    // The gate refuses the others in this mode: offering them only wasted requests.
+    let req = first_request_under(PermissionMode::AllowReadOnly).await;
+    assert_eq!(offered(&req), ["read_file"]);
+    assert!(req.system.as_deref().unwrap().contains("READ-ONLY"));
+
+    // Other modes keep offering everything and carry no read-only line.
+    let req = first_request_under(PermissionMode::AllowAll).await;
+    assert_eq!(
+        offered(&req),
+        ["read_file", "write_file", "edit_file", "execute_command"]
+    );
+    assert!(!req.system.as_deref().unwrap_or("").contains("READ-ONLY"));
+}

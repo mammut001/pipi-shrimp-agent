@@ -295,7 +295,7 @@ Follow up with `events.replay` using the last `seq` you processed.
 |---|---|
 | `ask` | read-only low-risk tools run; everything else emits `permission_request` and blocks for `permission.respond`. Headless gates (nobody to ask) deny. |
 | `deny` | **every** tool call is refused, read-only tools included (even low-risk) and regardless of earlier `allow_session` grants. The model can only answer in text. |
-| `allow-read-only` | tools whose spec is `readOnly` run (any risk level); all others are refused. |
+| `allow-read-only` | tools whose spec is `readOnly` run (any risk level); all others are refused. The others are also left out of the tools sent to the model, and one system-prompt line says the session is read-only, so the model does not spend requests on calls that would be refused. |
 | `allow-all` | everything runs without asking. |
 
 A refused call is fed back to the model as an error tool result
