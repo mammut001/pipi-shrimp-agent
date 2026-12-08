@@ -2240,13 +2240,22 @@ impl TurnCtx {
         }
         // Unattended turns have nobody to ask and must not search or fetch outside the working
         // folder (see `confine`). Interactive turns are not checked here.
-        if self.options.unattended && call.name == "execute_command" {
-            let command = serde_json::from_str::<serde_json::Value>(&call.arguments)
-                .ok()
+        // Workers have nobody to ask either (their questions go to the orchestrator).
+        let is_worker = self.state.meta.lock().unwrap().parent_session_id.is_some();
+        if (self.options.unattended || is_worker) && call.name == "execute_command" {
+            let parsed = serde_json::from_str::<serde_json::Value>(&call.arguments).ok();
+            let command = parsed
+                .as_ref()
                 .and_then(|args| args.get("command")?.as_str().map(str::to_string));
             if let Some(command) = command {
                 let folder = self.state.meta.lock().unwrap().project_folder.clone();
                 let work_dir = folder.as_deref().map(std::path::Path::new);
+                // The call's `cwd` (inside the folder): where a relative `..` starts.
+                let cwd = parsed
+                    .as_ref()
+                    .and_then(|a| a.get("cwd")?.as_str().map(str::to_string))
+                    .zip(work_dir)
+                    .map(|(c, w)| w.join(c));
                 let home = std::env::var_os("HOME");
                 // The manifests are read only when the command can install something.
                 let names = work_dir
@@ -2257,6 +2266,7 @@ impl TurnCtx {
                     work_dir,
                     home: home.as_deref().map(std::path::Path::new),
                     project_names: &names,
+                    cwd: cwd.as_deref(),
                 };
                 if crate::confine::refusal(&command, &ctx).is_some() {
                     return Err(crate::confine::REFUSAL.to_string());

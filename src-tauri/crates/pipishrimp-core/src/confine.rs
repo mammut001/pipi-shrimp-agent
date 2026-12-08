@@ -21,14 +21,22 @@ pub struct Ctx<'a> {
     pub home: Option<&'a Path>,
     /// Normalized names of the project's own packages (see [`project_names`]).
     pub project_names: &'a [String],
+    /// Where the command starts (the call's `cwd` inside the folder), when not the folder.
+    pub cwd: Option<&'a Path>,
 }
 
 /// [`REFUSAL`] when the shell command searches outside the working folder or fetches the
 /// project itself, else `None`.
 pub fn refusal(command: &str, ctx: &Ctx) -> Option<&'static str> {
-    simple_commands(command)
+    let commands = simple_commands(command);
+    // After a `cd`, a relative `..` no longer starts from a known folder: leave it alone.
+    let cd = commands.iter().any(|w| {
+        w.first()
+            .is_some_and(|p| matches!(p.as_str(), "cd" | "pushd"))
+    });
+    commands
         .iter()
-        .any(|words| simple_refused(words, ctx))
+        .any(|words| simple_refused(words, ctx, cd))
         .then_some(REFUSAL)
 }
 
@@ -127,7 +135,7 @@ fn is_assignment(word: &str) -> bool {
     }
 }
 
-fn simple_refused(words: &[String], ctx: &Ctx) -> bool {
+fn simple_refused(words: &[String], ctx: &Ctx, cd: bool) -> bool {
     let mut i = 0;
     let mut wrapped = false;
     while let Some(w) = words.get(i) {
@@ -145,24 +153,85 @@ fn simple_refused(words: &[String], ctx: &Ctx) -> bool {
     }
     // After a wrapper its options may precede the real program: `sudo -u root find / ...`.
     let last = if wrapped { words.len() } else { i + 1 };
-    (i..last).any(|start| program_refused(&words[start..], ctx))
+    (i..last).any(|start| program_refused(&words[start..], ctx, cd))
 }
 
 /// `words[0]` is the program.
-fn program_refused(words: &[String], ctx: &Ctx) -> bool {
+fn program_refused(words: &[String], ctx: &Ctx, cd: bool) -> bool {
     let args = &words[1..];
     match base(&words[0]) {
-        "find" => find_refused(args, ctx),
+        "find" => find_refused(args, ctx, cd),
         "grep" | "egrep" => {
-            args.iter().any(|w| is_recursive(w)) && args.iter().any(|w| !is_flag(w) && wide(w, ctx))
+            args.iter().any(|w| is_recursive(w))
+                && search_paths(args, GREP_VALUE_FLAGS)
+                    .iter()
+                    .any(|w| wide(w, ctx, cd))
         }
-        "rg" => args.iter().any(|w| !is_flag(w) && wide(w, ctx)),
+        "rg" => search_paths(args, RG_VALUE_FLAGS)
+            .iter()
+            .any(|w| wide(w, ctx, cd)),
         "bash" | "sh" | "zsh" => shell_script(words).is_some_and(|s| refusal(s, ctx).is_some()),
         _ => pip_refused(words, ctx),
     }
 }
 
-fn find_refused(args: &[String], ctx: &Ctx) -> bool {
+/// grep options whose value is the next word.
+const GREP_VALUE_FLAGS: &[&str] = &["-e", "-f", "-m", "-A", "-B", "-C", "-d", "-D"];
+/// rg options whose value is the next word.
+const RG_VALUE_FLAGS: &[&str] = &[
+    "-e",
+    "-f",
+    "-g",
+    "-t",
+    "-T",
+    "-m",
+    "-A",
+    "-B",
+    "-C",
+    "-j",
+    "-M",
+    "-E",
+    "--glob",
+    "--type",
+    "--type-not",
+    "--max-count",
+    "--regexp",
+    "--file",
+    "--iglob",
+    "--max-depth",
+    "--context",
+];
+
+/// The path operands of a grep/rg command: positional words other than option values and the
+/// pattern (the first positional, unless `-e`/`-f`/`--regexp`/`--file` gave the pattern).
+fn search_paths<'a>(args: &'a [String], value_flags: &[&str]) -> Vec<&'a str> {
+    let mut positional = Vec::new();
+    let mut pattern_given = false;
+    let mut skip = false;
+    for w in args {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if is_flag(w) {
+            if matches!(w.as_str(), "-e" | "-f" | "--regexp" | "--file")
+                || w.starts_with("--regexp=")
+                || w.starts_with("--file=")
+            {
+                pattern_given = true;
+            }
+            skip = value_flags.contains(&w.as_str());
+            continue;
+        }
+        positional.push(w.as_str());
+    }
+    if !pattern_given && !positional.is_empty() {
+        positional.remove(0);
+    }
+    positional
+}
+
+fn find_refused(args: &[String], ctx: &Ctx, cd: bool) -> bool {
     // `-maxdepth N` with N <= 3 keeps the search shallow enough.
     if args
         .windows(2)
@@ -180,7 +249,7 @@ fn find_refused(args: &[String], ctx: &Ctx) -> bool {
         .iter()
         .position(|w| w.starts_with(['-', '(', '!']))
         .unwrap_or(args.len());
-    args[..starts].iter().any(|p| wide(p, ctx))
+    args[..starts].iter().any(|p| wide(p, ctx, cd))
 }
 
 /// `-r`, `-R`, `-rl`, `--recursive`.
@@ -193,16 +262,26 @@ fn is_recursive(word: &str) -> bool {
 
 /// A path that reaches well beyond the working folder: the filesystem root, the home
 /// directory, a parent directory, or an ancestor of the working folder.
-fn wide(path: &str, ctx: &Ctx) -> bool {
+fn wide(path: &str, ctx: &Ctx, cd: bool) -> bool {
     let trimmed = path.trim_end_matches('/');
     if path == "/*" || (path.starts_with('/') && trimmed.is_empty()) {
         return true;
     }
-    if matches!(trimmed, "~" | "$HOME" | "${HOME}") {
-        return true;
-    }
+    // `..`, `../..`: wide only when it leaves the working folder from where the command starts.
     if !trimmed.is_empty() && trimmed.split('/').all(|part| part == "..") {
-        return true;
+        if cd {
+            return false;
+        }
+        let Some(work) = ctx.work_dir else {
+            return true;
+        };
+        let mut at = ctx.cwd.unwrap_or(work).to_path_buf();
+        for _ in trimmed.split('/') {
+            if !at.pop() {
+                break;
+            }
+        }
+        return !at.starts_with(work);
     }
     // `~/x`, `$HOME/x`: compare the expanded path.
     let expanded = ctx.home.and_then(|home| {
@@ -212,7 +291,14 @@ fn wide(path: &str, ctx: &Ctx) -> bool {
             .map(|rest| home.join(rest))
     });
     let p = expanded.as_deref().unwrap_or(Path::new(path));
-    if ctx.home.is_some_and(|home| p == home) {
+    // Inside the working folder (also when the folder is under home): never wide.
+    if ctx
+        .work_dir
+        .is_some_and(|work| p.is_absolute() && p.starts_with(work))
+    {
+        return false;
+    }
+    if matches!(trimmed, "~" | "$HOME" | "${HOME}") || ctx.home.is_some_and(|home| p == home) {
         return true;
     }
     match ctx.work_dir {
@@ -338,6 +424,7 @@ mod tests {
             work_dir: Some(Path::new(WORK)),
             home: Some(Path::new(HOME)),
             project_names: &names,
+            cwd: None,
         };
         refusal(command, &ctx).is_some()
     }
@@ -348,6 +435,7 @@ mod tests {
             work_dir: Some(Path::new(WORK)),
             home: Some(Path::new(HOME)),
             project_names: &[],
+            cwd: None,
         };
         assert_eq!(refusal("find / -name x", &ctx), Some(REFUSAL));
         assert_eq!(refusal("ls", &ctx), None);
@@ -402,9 +490,47 @@ mod tests {
             work_dir: None,
             home: None,
             project_names: &[],
+            cwd: None,
         };
         assert!(refusal("find /Users -name x", &ctx).is_none());
         assert!(refusal("find / -name x", &ctx).is_some());
+    }
+
+    #[test]
+    fn a_pattern_or_option_value_is_not_a_path() {
+        for c in [
+            "grep -rn '$HOME' src",
+            "grep -rn / src",
+            "grep -r -e .. src",
+            "grep -rn -A 3 .. src",
+            "rg -g '..' pattern src",
+            "rg / src",
+            "rg -n '~' .",
+        ] {
+            assert!(!refused(c, &[]), "{c} should be allowed");
+        }
+        for c in ["grep -rn -e foo /", "rg -e foo ~", "grep -r foo /"] {
+            assert!(refused(c, &[]), "{c} should be refused");
+        }
+    }
+
+    #[test]
+    fn parent_paths_count_from_where_the_command_starts() {
+        let names: Vec<String> = vec![];
+        let sub = Path::new("/Users/me/proj/src");
+        let ctx = Ctx {
+            work_dir: Some(Path::new(WORK)),
+            home: Some(Path::new(HOME)),
+            project_names: &names,
+            cwd: Some(sub),
+        };
+        // From proj/src, `..` is the project itself; `../..` leaves it.
+        assert!(refusal("find .. -name x", &ctx).is_none());
+        assert!(refusal("find ../.. -name x", &ctx).is_some());
+        // After a `cd`, the start is unknown: not refused on `..`.
+        assert!(!refused("cd src && grep -rn foo ..", &[]));
+        // A path inside the folder, under home, is never wide.
+        assert!(!refused("grep -rn foo ~/proj", &[]));
     }
 
     #[test]

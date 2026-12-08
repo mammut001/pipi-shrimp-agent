@@ -195,12 +195,21 @@ fn analyze(words: &[&str]) -> Option<String> {
             return Some(format!("`{prog} delete` removes cluster resources"))
         }
         "git" => {
-            // `git -C dir clean ...`: the subcommand is the first word that names one.
-            let sub = rest
-                .iter()
-                .find(|w| GIT_SUBS.contains(*w))
-                .copied()
-                .unwrap_or("");
+            // `git -C dir clean ...`: the subcommand is the first word that is neither a global
+            // option nor its value; `git grep stash` is a grep, not a stash.
+            let mut words = rest.iter();
+            let mut sub = "";
+            while let Some(w) = words.next() {
+                if matches!(
+                    *w,
+                    "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
+                ) {
+                    words.next();
+                } else if !w.starts_with('-') {
+                    sub = if GIT_SUBS.contains(w) { w } else { "" };
+                    break;
+                }
+            }
             // Short flags can be combined: `-fu`, `-df`.
             let short_has = |c: char| {
                 rest.iter().any(|w| {
@@ -469,6 +478,9 @@ mod tests {
             "docker run --rm alpine true",
             "kubectl get pods",
             "git stash list",
+            "git grep stash",
+            "git log --grep=reset --hard",
+            "git -c core.pager=cat grep clean",
             "git stash show",
             "git stash pop",
             "git stash apply",
