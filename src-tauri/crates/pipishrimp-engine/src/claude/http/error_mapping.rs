@@ -322,6 +322,15 @@ mod tests {
 
         let header = sanitize_provider_message("echo Authorization: Bearer abc.def-ghi12345");
         assert!(!header.contains("abc.def-ghi12345"), "{header}");
+
+        // A base64 bearer token, and headers echoed as JSON by a gateway.
+        let b64 = sanitize_provider_message("Bearer ab+cd/ef~gh12==");
+        assert!(!b64.contains("ab+cd") && !b64.contains("=="), "{b64}");
+        let json = sanitize_provider_message(
+            r#"{"error":"denied","headers":{"x-api-key":"pk_live_123456789","authorization":"Basic dXNlcjpwYXNz"}}"#,
+        );
+        assert!(!json.contains("pk_live_123456789"), "{json}");
+        assert!(!json.contains("dXNlcjpwYXNz"), "{json}");
     }
 
     #[test]

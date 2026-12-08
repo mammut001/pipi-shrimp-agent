@@ -132,8 +132,8 @@ fn glob_files(
 ) -> anyhow::Result<String> {
     // The glob crate matches a trailing `**` to directories only, and only files are kept,
     // so `dir/**` would find nothing: read it as `dir/**/*`.
-    let trimmed = pattern.trim_end_matches('/');
-    let effective = if trimmed == "**" || trimmed.ends_with("/**") {
+    let trimmed = pattern.trim_end_matches(['/', '\\']);
+    let effective = if trimmed == "**" || trimmed.ends_with("/**") || trimmed.ends_with("\\**") {
         format!("{trimmed}/*")
     } else {
         pattern.to_string()
@@ -146,7 +146,8 @@ fn glob_files(
         .map_err(|e| anyhow::anyhow!("Invalid glob pattern: {}", e))?
         .flatten()
     {
-        saw_dir |= path.is_dir();
+        // Skipped dirs (target, node_modules, ...) do not count: they are left out on purpose.
+        saw_dir |= path.is_dir() && !in_skipped_dir(&path, expanded_path, pattern);
         if path.is_file() && !in_skipped_dir(&path, expanded_path, pattern) {
             total += 1;
             if files.len() < MAX_GLOB_PATHS {
