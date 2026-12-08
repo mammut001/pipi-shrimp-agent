@@ -15,8 +15,7 @@ pub const PAPER_TOOL_NAMES: &[&str] = &["pdf_read", "arxiv_search"];
 
 const ARXIV_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ARXIV_TIMEOUT: Duration = Duration::from_secs(30);
-const ARXIV_TIMEOUT_MESSAGE: &str =
-    "arXiv did not answer within 30 s; try again or narrow the query";
+const ARXIV_TIMEOUT_MESSAGE: &str = "arXiv did not answer in time; try again or narrow the query";
 
 /// One arXiv search hit.
 #[derive(Debug, Clone, Serialize)]
