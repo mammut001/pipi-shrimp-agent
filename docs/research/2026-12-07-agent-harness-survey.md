@@ -374,3 +374,26 @@ If any flag fires:
   - fresh restart on plateau
   - probe-the-oracle
   - AgentDiet-style dedup of re-reads and identical outputs (a cheap add-on to item 8)
+
+## What our own traces showed (2026-12-07, afternoon)
+
+Reading the bench transcripts (190 runs from earlier A/B sets) found three harness bugs that cost more than any
+paper idea would have saved. Each fix was then checked on the 15 real bug-fix tasks, Haiku 5.5, 2 runs each.
+
+| Finding | Evidence | Fix |
+|---|---|---|
+| `edit_file` calls with a nested `edits` list often arrived as a broken, cut-off string | 170 of 374 calls; 0 of 45 flat `old_text`/`new_text` calls | Advertise the flat form only (lists still accepted): 36 schema errors -> 0 |
+| The grep fallback (no ripgrep) used basic regex: `a\|b` searched as text, `\(` opened a group | 24 "parentheses not balanced" errors, plus wrong "no matches" | `grep -E`, `\d \w \s` translated, invalid regex searched as plain text with a note (rg too) |
+| The diff `edit_file` returns marked every line of `old_text` as removed and re-added | 8 of 30 runs spent 1-3 requests hunting for line-ending damage | Line-level diff of each changed region |
+
+| Run set | requests/run | output tokens | $/run | seconds | passed |
+|---|---|---|---|---|---|
+| Baseline (morning HEAD) | 8.0 | 4866 | 0.0046 | 36.0 | 30/30 |
+| + flat edit_file | 8.3 | 4282 | 0.0042 | 23.8 | 30/30 |
+| + grep fixes | 6.2 | 3680 | 0.0036 | 21.7 | 30/30 |
+| + line-level diff | 5.7 | 3576 | 0.0035 | 18.4 | 30/30 |
+
+- **Stop-on-green dropped.** After the fixes, all 28 runs that ended on a passing test answered in the very next
+  request: there is nothing left to cut. The extra requests seen before were the diff bug, not over-verification.
+- **Method worth keeping:** count tool errors and "requests after the last green test" per run before building
+  anything; `tools/bench/` runs leave each run's database for this.
