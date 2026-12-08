@@ -459,9 +459,26 @@ pub fn build_anthropic_body(
                 "budget_tokens": config.capabilities.thinking_budget.unwrap_or(16_000),
             }),
         };
+        // Thinking depth on models with adaptive thinking (older ones reject `effort`). Unset,
+        // the model's own default applies (Sonnet 5.5: high; Haiku 5.5 and Opus 5.5: medium).
+        if matches!(
+            anthropic_thinking(&config.model),
+            Some(AnthropicThinking::Adaptive { .. })
+        ) {
+            if let Some(effort) = effort_override() {
+                body["output_config"] = serde_json::json!({ "effort": effort });
+            }
+        }
     }
 
     body
+}
+
+/// `PIPISHRIMP_EFFORT=low|medium|high|xhigh|max`; anything else is ignored.
+fn effort_override() -> Option<String> {
+    let v = std::env::var("PIPISHRIMP_EFFORT").ok()?;
+    let v = v.trim().to_ascii_lowercase();
+    matches!(v.as_str(), "low" | "medium" | "high" | "xhigh" | "max").then_some(v)
 }
 
 pub fn build_openai_body(
