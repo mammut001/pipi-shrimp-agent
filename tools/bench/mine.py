@@ -120,7 +120,7 @@ def main():
     ap.add_argument("--pythonpath", default=".", help="import root inside the repo (src for a src layout)")
     a = ap.parse_args()
     # The repositories' own test suites run here: never without a memory limit.
-    guard.start(3.0, 10.0)
+    guard.start()
     name, repo_dir = clone(a.repo)
     found = 0
     for cand in candidates(repo_dir, a.src, a.tests, a.scan, a.max_files, a.min_lines, a.max_lines):

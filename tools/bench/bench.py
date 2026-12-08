@@ -197,12 +197,11 @@ def main():
     ap.add_argument("--agents", default="pipishrimp", help="comma list of: pipishrimp, claude")
     ap.add_argument("--claude-bin", default="claude")
     ap.add_argument("--hidden-tests", action="store_true", help="real tasks: hide the failing test, grade with it afterwards")
-    ap.add_argument("--mem-gb", type=float, default=3.0, help="kill any process the benchmark started above this RSS")
-    ap.add_argument("--total-mem-gb", type=float, default=10.0, help="kill the largest while all together are above this")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
-    # Agents run arbitrary commands in third-party code: never without a memory limit.
-    guard.start(a.mem_gb, a.total_mem_gb, log=os.path.join(a.out, "guard.log"))
+    # Agents run arbitrary commands in third-party code: never without the memory watchdog,
+    # which judges from this machine's own memory (no limit to set).
+    guard.start(log=os.path.join(a.out, "guard.log"))
 
     variants = []
     for v in a.variant or ["default="]:
