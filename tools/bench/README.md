@@ -53,3 +53,10 @@ Commit messages often name the faulty function, so these tasks are easier than r
 Mining clones public repositories and runs their test suites, and the benchmark then lets an agent work in
 them with all permissions: that is third-party code executing on your machine. Do it in a throwaway
 environment, and only for repositories you are happy to run.
+
+## Reading the traces
+
+`traces.py <out> [<out> ...]` counts tool errors by kind and the requests that came after the last passing test
+run, from the databases each run leaves behind. Run it before building a harness change: on 2026-12-07 it found
+three tool bugs (broken nested `edit_file` lists, basic-regex grep, an over-wide edit diff) that together cost
+more than a quarter of all requests.
