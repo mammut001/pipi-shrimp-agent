@@ -200,6 +200,9 @@ fn parse_shapes() {
     let b = parse_edits(&json!({"path":"p","old_text":"a","new_text":"b"})).unwrap();
     assert_eq!(b, vec![e("a", "b")]);
     assert!(parse_edits(&json!({"path":"p"})).is_err());
+    // The list sent as a (cut-off) string: the error names the flat form.
+    let e = parse_edits(&json!({"path":"p","edits":"[{\"old_text\">fn main"})).unwrap_err();
+    assert!(e.contains("top-level parameters"), "{e}");
     assert!(parse_edits(&json!({"path":"p","edits":[]})).is_err());
     assert!(parse_edits(&json!({"path":"p","old_text":"a"})).is_err());
     assert!(parse_edits(

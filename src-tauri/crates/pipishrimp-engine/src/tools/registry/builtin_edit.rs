@@ -55,9 +55,14 @@ pub fn parse_edits(args: &serde_json::Value) -> Result<Vec<Edit>, String> {
                 .map(|(i, v)| one(v, &format!("edit {}", i + 1)))
                 .collect()
         }
-        Some(_) => Err("`edits` must be an array of {old_text, new_text}".into()),
+        // Seen in practice: the list sent as a string, often cut short ("[{\"old_text\">...").
+        Some(_) => Err(
+            "pass old_text and new_text as top-level parameters (one edit_file call per \
+             replacement; several calls can go in one reply)"
+                .into(),
+        ),
         None if has_single => Ok(vec![one(args, "edit 1")?]),
-        None => Err("Missing `edits` (array of {old_text, new_text}) or old_text/new_text".into()),
+        None => Err("missing old_text and new_text".into()),
     }
 }
 
@@ -481,34 +486,25 @@ pub(super) fn register_edit_tool(registry: &mut ToolRegistry) {
         }),
         ToolMetadata {
             name: "edit_file".to_string(),
-            description: "Edit an existing text file by exact replacement. `edits` is a list of {old_text, new_text}; \
-each old_text must appear exactly once in the file (add surrounding lines to make it unique) or nothing is changed. \
-Edits apply together; an empty new_text deletes. Returns a diff. Use write_file to create or rewrite files.".to_string(),
+            description: "Edit an existing text file: replace old_text with new_text. old_text must appear exactly \
+once in the file (add surrounding lines to make it unique) or nothing is changed; an empty new_text deletes. \
+For several changes make several edit_file calls (they can go in one reply). Returns a diff. Use write_file to \
+create or rewrite files.".to_string(),
             is_read_only: false,
             is_concurrency_safe: false,
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "File to edit"},
-                    "edits": {
-                        "type": "array",
-                        "minItems": 1,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "old_text": {"type": "string", "description": "Exact text to find, unique in the file"},
-                                "new_text": {"type": "string", "description": "Replacement (empty deletes)"}
-                            },
-                            "required": ["old_text", "new_text"],
-                            "additionalProperties": false
-                        }
-                    },
-                    // Single-edit shorthand, still accepted; not described to keep the prompt short.
-                    "old_text": {"type": "string"},
-                    "new_text": {"type": "string"}
+                    "old_text": {"type": "string", "description": "Exact text to find, unique in the file"},
+                    "new_text": {"type": "string", "description": "Replacement (empty deletes)"}
                 },
                 "required": ["path"],
-                "additionalProperties": false,
+                // Flat on purpose: in bench runs (Haiku, 374 calls) half of the calls that used a
+                // nested `edits` list arrived as a broken, cut-off string; none of the flat ones
+                // did. A list sent anyway (`edits: [{old_text, new_text}]`) is still applied, so
+                // other properties are let through and parse_edits checks the shape.
+                "additionalProperties": true,
             }),
         },
     );
