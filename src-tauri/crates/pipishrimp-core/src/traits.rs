@@ -276,6 +276,11 @@ pub trait SessionStore: Send + Sync {
     async fn delete_session(&self, _id: &str) -> anyhow::Result<bool> {
         anyhow::bail!("this store cannot delete sessions")
     }
+    /// Record a finished turn's token usage against the session. Stores that keep no usage
+    /// ignore it.
+    async fn record_usage(&self, _session_id: &str, _usage: &TokenUsage) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------- permission

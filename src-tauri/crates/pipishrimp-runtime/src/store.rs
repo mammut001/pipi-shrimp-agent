@@ -11,7 +11,7 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use pipishrimp_core::{ChatMessage, Role, SessionMeta, SessionStore};
 use pipishrimp_engine::database::{self, DbMessage, DbSession};
-use pipishrimp_protocol::ToolCall;
+use pipishrimp_protocol::{TokenUsage, ToolCall};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
 
@@ -341,6 +341,52 @@ impl SessionStore for SqliteSessionStore {
                 .into_iter()
                 .map(from_db_message)
                 .collect())
+        })
+        .await
+    }
+
+    async fn record_usage(&self, session_id: &str, usage: &TokenUsage) -> Result<()> {
+        let session_id = session_id.to_string();
+        let usage = usage.clone();
+        blocking(move || {
+            let json =
+                serde_json::to_string(&usage).map_err(|e| anyhow!("token usage json: {e}"))?;
+            let date: String = {
+                let guard = database::get_connection().map_err(|e| anyhow!("database: {e}"))?;
+                let conn = guard.as_ref().ok_or_else(|| anyhow!("database not open"))?;
+                // The usage goes on the assistant reply that closed the turn: the newest
+                // message, ignoring tool results. When that is the user's message (the
+                // turn wrote no reply), no row is touched, so an earlier turn keeps its own.
+                conn.execute(
+                    "UPDATE messages SET token_usage = ?1 WHERE id = (
+                         SELECT id FROM messages
+                         WHERE session_id = ?2 AND role IN ('user', 'assistant')
+                           AND substr(content, 1, ?3) != ?4
+                         ORDER BY created_at DESC LIMIT 1
+                     ) AND role = 'assistant'",
+                    database::rusqlite::params![
+                        json,
+                        session_id,
+                        TOOL_RESULT_PREFIX.len() as i64,
+                        TOOL_RESULT_PREFIX
+                    ],
+                )
+                .map_err(|e| anyhow!("save message usage: {e}"))?;
+                // Local calendar day, as the engine's daily stats group by it.
+                conn.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))
+                    .map_err(|e| anyhow!("local date: {e}"))?
+            };
+            database::save_token_usage(&database::DbTokenUsage {
+                id: uuid::Uuid::new_v4().to_string(),
+                session_id: Some(session_id),
+                date,
+                input_tokens: i32::try_from(usage.input_tokens).unwrap_or(i32::MAX),
+                output_tokens: i32::try_from(usage.output_tokens).unwrap_or(i32::MAX),
+                model: usage.model.unwrap_or_else(|| "unknown".to_string()),
+                api_config_id: None,
+                created_at: now_ms(),
+            })
+            .map_err(|e| anyhow!("save_token_usage: {e}"))
         })
         .await
     }
@@ -681,5 +727,82 @@ mod tests {
         let a = next_ts();
         let b = next_ts();
         assert!(b > a);
+    }
+
+    #[tokio::test]
+    async fn a_turns_usage_lands_on_the_last_assistant_message_and_in_the_table() {
+        let s = store();
+        s.create_session(meta("usage-1")).await.unwrap();
+        s.append_messages(
+            "usage-1",
+            &[
+                ChatMessage::user("hi"),
+                ChatMessage::assistant("first", vec![]),
+                ChatMessage::user("again"),
+                ChatMessage::assistant("second", vec![]),
+            ],
+        )
+        .await
+        .unwrap();
+        let usage = TokenUsage {
+            input_tokens: 120,
+            output_tokens: 30,
+            model: Some("test-model".into()),
+            ..Default::default()
+        };
+        s.record_usage("usage-1", &usage).await.unwrap();
+
+        let rows = database::get_messages_for_session("usage-1").unwrap();
+        let assistants: Vec<&DbMessage> = rows.iter().filter(|m| m.role == "assistant").collect();
+        assert_eq!(assistants.len(), 2);
+        assert!(assistants[0].token_usage.is_none(), "{:?}", assistants[0]);
+        let json = assistants[1]
+            .token_usage
+            .as_deref()
+            .expect("usage on last assistant");
+        let v: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(v["inputTokens"], 120, "{json}");
+        assert_eq!(v["outputTokens"], 30, "{json}");
+
+        let count: i64 = {
+            let guard = database::get_connection().unwrap();
+            guard
+                .as_ref()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM token_usage WHERE session_id = ?1 AND input_tokens = 120 AND output_tokens = 30 AND model = 'test-model'",
+                    ["usage-1"],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(count, 1);
+
+        // A turn that wrote no reply (the user's message is newest) leaves the earlier
+        // turn's usage alone but is still counted in the table.
+        s.append_messages("usage-1", &[ChatMessage::user("third")])
+            .await
+            .unwrap();
+        let usage2 = TokenUsage {
+            input_tokens: 7,
+            ..usage
+        };
+        s.record_usage("usage-1", &usage2).await.unwrap();
+        let rows = database::get_messages_for_session("usage-1").unwrap();
+        let last = rows.iter().rev().find(|m| m.role == "assistant").unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(last.token_usage.as_deref().unwrap()).unwrap();
+        assert_eq!(v["inputTokens"], 120);
+        let count: i64 = database::get_connection()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM token_usage WHERE session_id = 'usage-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
     }
 }

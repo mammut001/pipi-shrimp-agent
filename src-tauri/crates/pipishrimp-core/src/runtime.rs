@@ -1153,6 +1153,15 @@ impl SessionRuntime {
                 message: format!("{NOT_INJECTED_PREFIX}{}", left.join("\n\n")),
             });
         }
+        // Keep what the turn spent (a failed turn spent it too), so its cost can be found
+        // later. Best effort: a storage error is reported, never fails the turn.
+        if usage.input_tokens > 0 || usage.output_tokens > 0 {
+            if let Err(e) = ctx.deps().store.record_usage(&sid, &usage).await {
+                emitter.emit(Event::StatusUpdate {
+                    message: format!("token usage not saved: {e}"),
+                });
+            }
+        }
         match outcome {
             Outcome::Done => {
                 emitter.emit(Event::TurnComplete {
