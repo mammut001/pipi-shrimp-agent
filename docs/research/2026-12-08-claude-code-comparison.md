@@ -54,3 +54,25 @@ therefore understates both agents; per-test scoring or rewritten issue text is t
 9. cwd and shell-made edits visible in results; the final summary must match the real diff.
 10. Refusals name the refused segment; `git stash` / `checkout -- .` / `reset --hard` / `clean` count as destructive.
 11. edit_file and lint hygiene; 12. environment facts (BSD sed, no GNU timeout) and a test baseline before editing.
+
+## What happened when the fixes were built (same day)
+
+Fixes 1, 2, 3, 4, 5, 6 and 10 (above) were built and reviewed, then measured before/after on the same 21 tasks,
+both binaries running side by side (Haiku 105 runs per side, Sonnet 42), paired by task:
+
+| | before | after | after - before |
+|---|---|---|---|
+| Haiku pass rate | 64.8% | 62.9% | -1.9 pp (95% CI -4.8 to 0) |
+| Haiku $/run, median time | 0.0114, 32 s | 0.0130, 50 s | +14%, +58% |
+| Sonnet pass rate | 61.9% | 61.9% | 0 (95% CI +-9.5) |
+| Sonnet $/run | 0.058 | 0.067 | +16% |
+
+The targeted behaviours did change (Haiku: final answers asking the user 3 -> 0, runs with no edit 4 -> 1, all
+`find /` refused instead of running up to 300 s), but the remaining failures are on tasks where the change it now
+makes is still the wrong one. The added working rules (fixes 3, 4, 7, 8) and the admitted-gap reminder (5) add
+steps without moving the pass rate, so they were taken out again. Kept: effort as a setting with Sonnet 5.5 at
+medium (measured), the unattended line and nudge (rarely fires, removes questions nobody can answer), confinement of
+whole-disk searches, `git stash` as destructive and refusals that name the refused segment.
+
+Lesson: on this task set, harness prompt rules derived from failure transcripts did not transfer into passes; a
+change needs a before/after run of this size (one rep per task cannot tell 2 pp apart) before it ships.
