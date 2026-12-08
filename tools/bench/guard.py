@@ -4,25 +4,34 @@ Agents run arbitrary commands in third-party code, and graded tests run the agen
 2026-12-08 one agent's reproduction (`peekable(infinite generator)[2::-1]`, the very bug of its task)
 grew a Python process to 284 GB in two minutes on a 24 GB Mac and froze it.
 
-There is no fixed limit to set: the watchdog reads the machine itself (physical memory and how much
-is still available) and watches what this process's descendants hold and how fast that grows. It
-stops the largest descendant when
+There is no limit to set: the watchdog reads the machine itself and watches what this process's
+descendants hold. The rules match pipishrimp's own guard for agent commands
+(`pipishrimp-engine/src/tools/memory_guard.rs`); each needs the machine itself to be short. It stops
+the largest descendant when
 
-- they hold more than 75% of physical memory, or
-- the machine has less than 10% available and they hold at least 20% (they are the cause), or
-- they hold at least 10% and, at the growth they kept up over the last 2 seconds or more, available
-  memory runs out within 5 s (one big allocation that then stays flat is not a runaway).
+- they hold over 75% of physical memory and under 25% is left, or
+- under 10% is left, they hold 20% or more and they are still growing, or
+- they hold 10% or more, have grown for 2 s while available memory fell, and at that rate what is
+  left lasts under 5 s (one big allocation that then stays flat is not a runaway).
 
-macOS enforces no address-space limit, so it polls `ps`. Every kill is printed and appended to the
-log file given to `start`.
+Measured: per process, private memory (on macOS the physical footprint, compressed pages included;
+elsewhere RSS); for the machine, what the kernel can hand out without squeezing anyone's private
+memory (macOS: free + purgeable + file-backed pages from `vm_stat`; Linux: MemAvailable), so a
+runaway's own pages never count as available. Every kill is printed and appended to the log file
+given to `start`.
 """
-import os, platform, signal, subprocess, threading, time
+import ctypes, os, platform, signal, subprocess, threading, time
 
 KIB = 1024
-WINDOW = 2.0  # seconds of growth before the growth rule may stop anything
+WINDOW = 2.0  # seconds of growth before the growth rules may stop anything
 _lock = threading.Lock()
 _kills = []
 _started = False
+
+try:
+    _libproc = ctypes.CDLL("/usr/lib/libproc.dylib") if platform.system() == "Darwin" else None
+except OSError:
+    _libproc = None
 
 
 def machine_memory():
@@ -30,9 +39,17 @@ def machine_memory():
     try:
         if platform.system() == "Darwin":
             total = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout)
-            level = int(subprocess.run(["sysctl", "-n", "kern.memorystatus_level"], capture_output=True,
-                                       text=True).stdout)  # percent of memory available
-            return total, total * level // 100
+            text = subprocess.run(["vm_stat"], capture_output=True, text=True).stdout
+            page = int(text.split("page size of ")[1].split()[0])
+            pages = {}
+            for line in text.splitlines()[1:]:
+                k, _, v = line.partition(":")
+                v = v.strip().rstrip(".")
+                if v.isdigit():
+                    pages[k.strip()] = int(v)
+            avail = sum(pages.get(k, 0) for k in
+                        ("Pages free", "Pages speculative", "Pages purgeable", "File-backed pages")) * page
+            return total, min(avail, total)
         info = {}
         for line in open("/proc/meminfo"):
             k, v = line.split(":", 1)
@@ -42,18 +59,30 @@ def machine_memory():
         return None
 
 
-def verdict(held, prev_held, dt, total, available):
-    """`prev_held` is what they held `dt` seconds ago (the start of the growth window)."""
-    """Why the descendants must give memory back, or None. All relative to this machine."""
+def verdict(held, available, total, start=None):
+    """Why the descendants must give memory back, or None. `start` is (seconds_ago, held,
+    available) at the start of growth that has gone on since, or None."""
     gb = lambda b: f"{b / 1024 ** 3:.1f} GB"
-    if held > 0.75 * total:
-        return f"they held {gb(held)} of this machine's {gb(total)} (over 75%)"
-    if available < 0.10 * total and held >= 0.20 * total:
-        return f"the machine had {gb(available)} left of {gb(total)} and they held {gb(held)}"
-    rate = (held - prev_held) / dt if dt >= WINDOW else 0
-    if held >= 0.10 * total and rate > 0 and available / rate < 5:
+    dt, start_held, start_avail = start if start else (0, held, available)
+    grew = held - start_held if dt >= WINDOW else 0
+    rate = grew / dt if dt >= WINDOW else 0
+    if held > 0.75 * total and available < 0.25 * total:
+        return f"they held {gb(held)} of this machine's {gb(total)} with {gb(available)} left"
+    if available < 0.10 * total and held >= 0.20 * total and grew >= 0.02 * total:
+        return f"the machine had {gb(available)} left of {gb(total)} and they held {gb(held)}, still growing"
+    if held >= 0.10 * total and available < start_avail and rate > 0 and available / rate < 5:
         return f"they held {gb(held)}, growing {gb(rate)}/s, with {gb(available)} left"
     return None
+
+
+def footprint(pid, rss):
+    """Private memory of a process: the macOS physical footprint (compressed pages included), else RSS."""
+    if _libproc is None:
+        return rss
+    info = (ctypes.c_uint64 * 40)()  # rusage_info_v2; ri_phys_footprint is the 10th u64
+    if _libproc.proc_pid_rusage(pid, 2, ctypes.byref(info)) != 0:
+        return rss
+    return info[9] or rss
 
 
 def _table():
@@ -83,12 +112,12 @@ def _descendants(procs, root):
     return out
 
 
-def _kill(pid, rss, args, why, log):
+def _kill(pid, held, args, why, log):
     try:
         os.kill(pid, signal.SIGKILL)
     except OSError:
         return
-    line = f"{time.strftime('%H:%M:%S')} killed pid {pid} ({rss / 1024 ** 3:.1f} GB; {why}): {args[:300]}"
+    line = f"{time.strftime('%H:%M:%S')} killed pid {pid} ({held / 1024 ** 3:.1f} GB; {why}): {args[:300]}"
     with _lock:
         _kills.append(line)
     print("  [guard] " + line, flush=True)
@@ -107,31 +136,30 @@ def start(log=None, interval=0.5, memory=machine_memory):
     me = os.getpid()
 
     def loop():
-        history = []  # (time, held), the last WINDOW seconds and one sample before
+        history = []  # (time, held, available)
         while True:
             try:
                 mem = memory()
                 if mem:
                     total, available = mem
                     procs = _table()
-                    mine = [(p, procs[p][1], procs[p][2]) for p in _descendants(procs, me) if p in procs]
+                    mine = [(p, footprint(p, procs[p][1]), procs[p][2]) for p in _descendants(procs, me) if p in procs]
                     now = time.time()
                     held = sum(m[1] for m in mine)
-                    # The oldest sample at least WINDOW ago: growth must be sustained.
-                    old = [h for h in history if now - h[0] >= WINDOW]
-                    start_t, start_held = old[-1] if old else (now, held)
-                    # Growth counts only while it kept going: a flat or falling sample in the
-                    # window resets the start (one big allocation is not a runaway).
-                    recent = [h for h in history if h[0] > start_t] + [(now, held)]
-                    if any(b[1] <= a[1] for a, b in zip(recent, recent[1:])):
-                        start_t, start_held = now, held
-                    why = verdict(held, start_held, now - start_t, total, available)
+                    # The start of growth still going on: back from now while every step grew.
+                    start_t, start_held, start_avail = now, held, available
+                    for t, h, a in reversed(history):
+                        if h < start_held:
+                            start_t, start_held, start_avail = t, h, a
+                        else:
+                            break
+                    why = verdict(held, available, total, (now - start_t, start_held, start_avail))
                     if why and mine:
-                        pid, rss, args = max(mine, key=lambda m: m[1])
-                        _kill(pid, rss, args, why, log)
-                        held -= rss
+                        pid, size, args = max(mine, key=lambda m: m[1])
+                        _kill(pid, size, args, why, log)
                         history = []
-                    history = [h for h in history if now - h[0] < WINDOW + interval * 2] + [(now, held)]
+                    else:
+                        history = [h for h in history if now - h[0] < WINDOW * 3] + [(now, held, available)]
             except Exception as e:  # the watchdog must never die silently
                 print(f"  [guard] error: {e}", flush=True)
             time.sleep(interval)

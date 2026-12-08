@@ -54,10 +54,11 @@ Mining clones public repositories and runs their test suites, and the benchmark 
 them with all permissions: that is third-party code executing on your machine. Do it in a throwaway
 environment, and only for repositories you are happy to run.
 
-Everything the benchmark and the miner start runs under `guard.py`. Its watchdog has no limit to set: it reads
-this machine's physical and available memory and stops the largest process the benchmark started when they hold
-over 75% of memory, when the machine is under 10% available while they hold 20% or more, or when their growth
-would use up what is left within 5 seconds. A timeout kills the run's whole process group, background jobs
+Everything the benchmark and the miner start runs under `guard.py`. Its watchdog has no limit to set and uses
+the same rules as pipishrimp's own guard for agent commands: it measures the processes' private memory and what
+the machine can still hand out, and stops the largest process the benchmark started only when the machine itself
+is short and they are the cause (over 75% held with under 25% left; under 10% left while they hold 20% and keep
+growing; or 2 s of growth while free memory falls that would use up the rest within 5 s). A timeout kills the run's whole process group, background jobs
 included. Kills are printed and written to `<out>/guard.log`. Without it, one agent's reproduction script (`peekable` over an
 infinite generator, the very bug of its task) grew to 284 GB in two minutes on a 24 GB Mac on 2026-12-08 and froze
 it; macOS enforces no address-space limit, so the watchdog polls `ps` instead.

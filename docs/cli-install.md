@@ -190,11 +190,15 @@ orchestrator relies on it to scope workers).
 
 Commands the agent runs are also **stopped automatically when they threaten to exhaust the
 machine's memory** (a script reading an infinite iterator once grew to 284 GB and froze a 24 GB
-Mac). There is no limit to set: twice a second the watchdog compares the resident memory of the
-command's process group and children with the machine's own total and currently available memory,
-and kills the group when the command holds more than three quarters of the machine, holds a fifth of
-it while less than a tenth is left, or holds a tenth and is growing fast enough to use up the rest
-within five seconds. The call then fails and the model reads the reason in the command's stderr,
+Mac). There is no limit to set: twice a second the watchdog measures the private memory of the
+command's processes (macOS: their physical footprint, compressed pages included; Linux: PSS, so
+shared pages count once) and what the machine can still hand out without squeezing anyone's private
+memory. It stops the command only when the machine itself is short and the command is the cause:
+it holds over three quarters of memory with under a quarter left; or under a tenth is left while it
+holds a fifth and keeps growing; or it holds a tenth, has kept growing for two seconds while free
+memory fell, and at that rate the rest lasts under five seconds (one big allocation that then stays
+flat is never stopped). Processes a command leaves running in the background (`... &`) stay watched
+after the call returns. The call then fails and the model reads the reason in the command's stderr,
 for example `pipishrimp stopped this command: it was using 18.2 GB of this machine's 24.0 GB and
 growing 2.1 GB/s with 1.3 GB left. If it builds a huge structure or reads an infinite iterator,
 bound it (islice, a limit, a smaller input).`
