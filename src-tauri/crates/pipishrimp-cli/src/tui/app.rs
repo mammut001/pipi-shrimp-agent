@@ -155,6 +155,11 @@ async fn run(
         chat.cwd = std::env::current_dir().ok();
         chat.startup_notices
             .extend(STARTUP_NOTICE.lock().unwrap().take());
+        // Started in the home folder: say how to pick a project. Kept with the other startup
+        // notices so onboarding or /retry, whose first connect clears the transcript, keeps it.
+        if startup_home_hint(chat.cwd.as_deref(), super::cwd::home_dir().as_deref()) {
+            chat.startup_notices.push(super::cwd::HOME_HINT.to_string());
+        }
         // Shown now (onboarding, config problems) and again by the first `connect`.
         for line in chat.startup_notices.clone() {
             chat.notice(line);
@@ -177,10 +182,6 @@ async fn run(
     }
     if let (Mode::Chat, Ok(r)) = (&mode, &first) {
         connect(launcher, &mut chat, &mut client, &mut events, Some(r)).await;
-    }
-    // After connect: starting a session clears the transcript, and this is shown once, at startup.
-    if !login_only && startup_home_hint(chat.cwd.as_deref(), super::cwd::home_dir().as_deref()) {
-        chat.notice(super::cwd::HOME_HINT);
     }
 
     let (key_tx, mut key_rx) = mpsc::unbounded_channel::<TermEvent>();
