@@ -99,7 +99,10 @@ fn first_token_end(text: &str) -> usize {
 type ProfileStage = (usize, ArgKind, Vec<(String, String)>, Option<String>);
 
 fn profile_stage(argtext: &str, data: &ArgData) -> Option<ProfileStage> {
-    let start = argtext.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+    // step past the whole whitespace char: a multi-byte one (e.g. U+3000) would split otherwise
+    let start = argtext.rfind(char::is_whitespace).map_or(0, |i| {
+        i + argtext[i..].chars().next().map_or(1, |c| c.len_utf8())
+    });
     let done: Vec<&str> = argtext[..start].split_whitespace().collect();
     let fixed = |v: Vec<(String, String)>| (start, ArgKind::Fixed(v.clone()), v, None);
     let free = |hint: &str| (start, ArgKind::Free, vec![], Some(hint.to_string()));
@@ -1370,5 +1373,26 @@ mod tests {
         // existing second words are untouched
         s.input.set("/orchestrate bogus ");
         assert!(s.menu_view().is_none());
+    }
+
+    #[test]
+    fn orchestrate_profile_completion_ideographic_space() {
+        let mut s = st();
+        s.arg_data.profiles = vec![("tester".into(), "review".into())];
+        // a multi-byte space (U+3000) must not panic and must match the ASCII-space candidates
+        for (typed, expected) in [
+            (
+                "/orchestrate profile\u{3000}",
+                vec!["list", "add", "rm", "model", "prompt"],
+            ),
+            ("/orchestrate profile\u{3000}rm\u{3000}", vec!["tester"]),
+        ] {
+            let ascii = typed.replace('\u{3000}', " ");
+            s.input.set(&ascii);
+            let want = names(&s);
+            s.input.set(typed);
+            assert_eq!(names(&s), want, "{typed:?} vs {ascii:?}");
+            assert_eq!(want, expected, "{typed:?}");
+        }
     }
 }
