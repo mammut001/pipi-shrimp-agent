@@ -1388,10 +1388,64 @@ async fn destructive_calls_are_confirmed_every_time_even_in_allow_all() {
     };
     assert!(r.rt.respond_permission(&id, PermissionDecision::Deny));
     let ev = collect_turn(&mut rx, &r.session).await;
-    assert!(ev
-        .iter()
-        .any(|e| matches!(&e.event, Event::ToolResult { is_error: true, .. })));
+    // The refusal says which part was refused and that the rest can still run.
+    assert!(ev.iter().any(|e| matches!(&e.event, Event::ToolResult { is_error: true, content, .. }
+        if content.starts_with("Permission denied: the user or policy refused to run tool 'execute_command'.")
+            && content.contains("Refused: `rm -rf build` deletes files.")
+            && content.contains("Run the other parts of the command without it."))));
     assert_eq!(r.tools.executed().len(), 1, "only the confirmed call ran");
+}
+
+/// One turn running `command` (allow-all); returns the tool result and whether it ran.
+async fn run_command(command: &str, unattended: bool) -> (String, bool) {
+    let args = serde_json::json!({ "command": command }).to_string();
+    let tools = MockTools::new().tool("execute_command", false, RiskLevel::High, |_| {
+        ToolOutput::ok("ran")
+    });
+    let r = rig(
+        vec![
+            MockStep::tool("c1", "execute_command", &args),
+            MockStep::text("done"),
+        ],
+        tools,
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    let opts = TurnOptions {
+        unattended,
+        ..allow_all()
+    };
+    r.rt.send_turn(&r.session, "go", opts).await.unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    let content = ev
+        .iter()
+        .find_map(|e| match &e.event {
+            Event::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .unwrap();
+    (content, !r.tools.executed().is_empty())
+}
+
+#[tokio::test]
+async fn an_unattended_turn_refuses_a_whole_disk_search() {
+    for c in [
+        "grep -rl needle / 2>/dev/null",
+        "cd x && find ~ -name setup.py",
+        "pip download boltons",
+    ] {
+        let (content, ran) = run_command(c, true).await;
+        assert!(!ran, "{c} must not run");
+        assert_eq!(content, pipishrimp_core::confine::REFUSAL, "{c}");
+    }
+    let (content, ran) = run_command("grep -rn needle src", true).await;
+    assert!(ran && content == "ran", "a search inside the folder runs");
+}
+
+#[tokio::test]
+async fn an_interactive_turn_may_search_the_whole_disk() {
+    let (content, ran) = run_command("grep -rl needle /", false).await;
+    assert!(ran && content == "ran");
 }
 
 #[tokio::test]

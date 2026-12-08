@@ -216,7 +216,10 @@ fn analyze(words: &[&str]) -> Option<String> {
             // `git push origin :branch` deletes a remote branch.
             let remote_delete = rest.iter().any(|w| w.starts_with(':') && w.len() > 1);
             match sub {
-                "clean" => return Some("`git clean` deletes untracked files".into()),
+                // `git clean -n` and `--dry-run` only list what would be removed.
+                "clean" if !(has("-n") || has("--dry-run")) => {
+                    return Some("`git clean` deletes untracked files".into())
+                }
                 "rm" => return Some("`git rm` deletes files".into()),
                 "reset" if has("--hard") => {
                     return Some("`git reset --hard` discards uncommitted work".into())
@@ -240,6 +243,18 @@ fn analyze(words: &[&str]) -> Option<String> {
                 "stash" if rest.iter().any(|w| matches!(*w, "drop" | "clear")) => {
                     return Some("`git stash` drops stashed work".into())
                 }
+                // `git stash` / `push` / `save` / `-u` / `-m msg` hide uncommitted work; the
+                // subcommands below only read or bring it back.
+                "stash"
+                    if !rest.iter().any(|w| {
+                        matches!(
+                            *w,
+                            "list" | "show" | "pop" | "apply" | "branch" | "create" | "store"
+                        )
+                    }) =>
+                {
+                    return Some("`git stash` sets aside uncommitted work".into())
+                }
                 "tag" if rest.iter().any(|w| matches!(*w, "-d" | "--delete")) => {
                     return Some("`git tag -d` deletes a tag".into())
                 }
@@ -250,6 +265,25 @@ fn analyze(words: &[&str]) -> Option<String> {
         _ => {}
     }
     None
+}
+
+/// The reason with its first backtick-quoted span (the program name) replaced by the simple
+/// command's text: whitespace collapsed, cut to 80 characters.
+fn name_segment(reason: &str, segment: &str) -> String {
+    let text = segment.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = if text.chars().count() > 80 {
+        format!("{}...", text.chars().take(80).collect::<String>())
+    } else {
+        text
+    };
+    let Some(open) = reason.find('`') else {
+        return reason.to_string();
+    };
+    let Some(len) = reason[open + 1..].find('`') else {
+        return reason.to_string();
+    };
+    let close = open + 1 + len;
+    format!("{}`{text}`{}", &reason[..open], &reason[close + 1..])
 }
 
 /// Why the shell command is destructive, or `None`.
@@ -287,7 +321,7 @@ pub fn command_reason(command: &str) -> Option<String> {
         let last = if wrapped { words.len() } else { i + 1 };
         for start in i..last {
             if let Some(r) = analyze(&words[start..]) {
-                return Some(r);
+                return Some(name_segment(&r, segment));
             }
         }
         // Quotes split `find . -name '*.o' -delete`; the check below handles that.
@@ -339,6 +373,12 @@ mod tests {
             "git branch -D old",
             "git checkout -- .",
             "git stash drop",
+            "git stash",
+            "git stash push",
+            "git stash save",
+            "git stash -u",
+            "git stash -m wip",
+            "git -C sub stash push -- a.py",
             "dd if=/dev/zero of=img",
             "$(rm x)",
             "unlink a",
@@ -428,6 +468,13 @@ mod tests {
             "docker ps",
             "docker run --rm alpine true",
             "kubectl get pods",
+            "git stash list",
+            "git stash show",
+            "git stash pop",
+            "git stash apply",
+            "git stash pop stash@{0}",
+            "git clean -n",
+            "git clean --dry-run",
             "rsync -a src/ dst/",
         ] {
             assert!(
@@ -436,6 +483,28 @@ mod tests {
                 cmd(c)
             );
         }
+    }
+
+    #[test]
+    fn reason_names_the_segment() {
+        assert_eq!(
+            cmd("cd x && rm -f /tmp/repro.py").as_deref(),
+            Some("`rm -f /tmp/repro.py` deletes files")
+        );
+        assert_eq!(
+            cmd("rm   -f  a").as_deref(),
+            Some("`rm -f a` deletes files")
+        );
+        let long = format!("rm {}", "a".repeat(100));
+        assert_eq!(
+            cmd(&long),
+            Some(format!("`{}...` deletes files", &long[..80]))
+        );
+        // A reason that names no program keeps its own text.
+        assert_eq!(
+            cmd("python3 -c \"import shutil; shutil.rmtree('b')\"").as_deref(),
+            Some("`shutil.rmtree` deletes files")
+        );
     }
 
     #[test]

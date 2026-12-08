@@ -12,6 +12,7 @@ pub mod checkpoint;
 pub mod compaction;
 pub mod completion;
 pub mod config;
+pub mod confine;
 pub mod destructive;
 pub mod envinfo;
 pub mod external;

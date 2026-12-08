@@ -2211,6 +2211,31 @@ impl TurnCtx {
                 ));
             }
         }
+        // Unattended turns have nobody to ask and must not search or fetch outside the working
+        // folder (see `confine`). Interactive turns are not checked here.
+        if self.options.unattended && call.name == "execute_command" {
+            let command = serde_json::from_str::<serde_json::Value>(&call.arguments)
+                .ok()
+                .and_then(|args| args.get("command")?.as_str().map(str::to_string));
+            if let Some(command) = command {
+                let folder = self.state.meta.lock().unwrap().project_folder.clone();
+                let work_dir = folder.as_deref().map(std::path::Path::new);
+                let home = std::env::var_os("HOME");
+                // The manifests are read only when the command can install something.
+                let names = work_dir
+                    .filter(|_| command.contains("pip"))
+                    .map(crate::confine::project_names)
+                    .unwrap_or_default();
+                let ctx = crate::confine::Ctx {
+                    work_dir,
+                    home: home.as_deref().map(std::path::Path::new),
+                    project_names: &names,
+                };
+                if crate::confine::refusal(&command, &ctx).is_some() {
+                    return Err(crate::confine::REFUSAL.to_string());
+                }
+            }
+        }
         let (read_only, risk, group) = self
             .specs
             .iter()
@@ -2240,8 +2265,13 @@ impl TurnCtx {
         if let Some(why) = &destructive {
             let is_worker = self.state.meta.lock().unwrap().parent_session_id.is_some();
             if is_worker {
+                let hint = if call.name == "execute_command" {
+                    " Run the other parts of the command without it."
+                } else {
+                    ""
+                };
                 return Err(format!(
-                    "Refused: {why}. Worker agents cannot delete or discard data; report what should be removed instead."
+                    "Refused: {why}. Worker agents cannot delete or discard data; report what should be removed instead.{hint}"
                 ));
             }
         }
@@ -2304,10 +2334,19 @@ impl TurnCtx {
                 }
                 Ok(())
             }
-            PermissionDecision::Deny => Err(format!(
-                "Permission denied: the user or policy refused to run tool '{}'.",
-                call.name
-            )),
+            PermissionDecision::Deny => {
+                let mut msg = format!(
+                    "Permission denied: the user or policy refused to run tool '{}'.",
+                    call.name
+                );
+                if let Some(why) = &destructive {
+                    msg.push_str(&format!(" Refused: {why}."));
+                    if call.name == "execute_command" {
+                        msg.push_str(" Run the other parts of the command without it.");
+                    }
+                }
+                Err(msg)
+            }
         }
     }
 }
