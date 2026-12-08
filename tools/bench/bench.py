@@ -24,6 +24,7 @@ import argparse, json, os, random, re, shutil, statistics as st, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import synthetic  # noqa: E402
+import guard  # noqa: E402
 
 PRICING = os.environ.get("BENCH_PRICING") or os.path.expanduser("~/Library/Application Support/pipi-shrimp-agent/model_pricing.json")
 
@@ -90,7 +91,8 @@ def real_task(spec, workdir, python, cache, hidden=False):
                 body = subprocess.run(["git", "show", f"{spec['commit']}:{f}"], cwd=clone, capture_output=True).stdout
                 os.makedirs(os.path.dirname(os.path.join(d, f)) or d, exist_ok=True)
                 open(os.path.join(d, f), "wb").write(body)
-            return subprocess.run(cmd, shell=True, cwd=d, capture_output=True, timeout=300).returncode == 0
+            # The hidden tests run the agent's edits: guarded like the agent itself.
+            return guard.run(cmd, 300, shell=True, cwd=d, stdin=subprocess.DEVNULL)[0] == 0
         return prompt, [], grade
     patch = os.path.join(os.path.dirname(workdir), "test.patch")
     open(patch, "w").write(spec["test_patch"])
@@ -111,12 +113,9 @@ def run_claude(a, model, prompt, work, timeout):
     env = dict(os.environ)
     for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
         env.pop(k, None)
-    try:
-        p = subprocess.run(cmd, cwd=work, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
-        rc, out = p.returncode, p.stdout
-        err = p.stderr
-    except subprocess.TimeoutExpired:
-        return 124, "timeout", None
+    rc, out, err = guard.run(cmd, timeout, cwd=work, env=env, stdin=subprocess.DEVNULL)
+    if rc == 124:
+        return 124, "timeout\n" + out + "\n--stderr--\n" + err, None
     try:
         j = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
     except ValueError:
@@ -140,7 +139,7 @@ def run_one(a, job):
         rc, out, j = run_claude(a, model, prompt, work, a.timeout)
         open(os.path.join(d, "out.txt"), "w").write(out)
         ok = grade(work) if grade else all(
-            subprocess.run(c, shell=True, cwd=work, capture_output=True).returncode == 0 for c in accept)
+            guard.run(c, 300, shell=True, cwd=work, stdin=subprocess.DEVNULL)[0] == 0 for c in accept)
         j = j or {}
         return dict(agent=agent, model=model, variant=variant, task=tid, rep=rep, exit=rc, accepted=ok,
                     secs=round(time.time() - t0, 1), requests=j.get("num_turns", 0),
@@ -154,14 +153,11 @@ def run_one(a, job):
     for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
         env.pop(k, None)
     t0 = time.time()
-    try:
-        p = subprocess.run(cmd, cwd=os.path.join(d, "work"), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=a.timeout)
-        rc, out = p.returncode, p.stdout + "\n--stderr--\n" + p.stderr
-    except subprocess.TimeoutExpired:
-        rc, out = 124, "timeout"
+    rc, out, err = guard.run(cmd, a.timeout, cwd=os.path.join(d, "work"), env=env, stdin=subprocess.DEVNULL)
+    out = ("timeout\n" if rc == 124 else "") + out + "\n--stderr--\n" + err
     open(os.path.join(d, "out.txt"), "w").write(out)
     ok = grade(work) if grade else all(
-        subprocess.run(c, shell=True, cwd=work, capture_output=True).returncode == 0 for c in accept)
+        guard.run(c, 300, shell=True, cwd=work, stdin=subprocess.DEVNULL)[0] == 0 for c in accept)
     rows = usage_rows(log)
     return dict(agent=agent, model=model, variant=variant, task=tid, rep=rep, exit=rc, accepted=ok, secs=round(time.time() - t0, 1),
                 requests=len(rows), out_tokens=sum(r["out"] for r in rows), cost=cost_of(model, rows) if rows else None)
@@ -201,7 +197,12 @@ def main():
     ap.add_argument("--agents", default="pipishrimp", help="comma list of: pipishrimp, claude")
     ap.add_argument("--claude-bin", default="claude")
     ap.add_argument("--hidden-tests", action="store_true", help="real tasks: hide the failing test, grade with it afterwards")
+    ap.add_argument("--mem-gb", type=float, default=3.0, help="kill any process the benchmark started above this RSS")
+    ap.add_argument("--total-mem-gb", type=float, default=10.0, help="kill the largest while all together are above this")
     a = ap.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+    # Agents run arbitrary commands in third-party code: never without a memory limit.
+    guard.start(a.mem_gb, a.total_mem_gb, log=os.path.join(a.out, "guard.log"))
 
     variants = []
     for v in a.variant or ["default="]:

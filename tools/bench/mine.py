@@ -14,6 +14,9 @@ applied) and pass with the fix applied, otherwise it is dropped. Output: one JSO
 """
 import argparse, json, os, re, shutil, subprocess, sys, tempfile
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import guard  # noqa: E402
+
 CACHE = os.environ.get("BENCH_CACHE", os.path.expanduser("~/.cache/pipishrimp-bench"))
 FIXWORDS = re.compile(r"\b(fix|fixes|fixed|bug|crash|wrong|incorrect|regression|raises?|error|broken)\b", re.I)
 
@@ -43,9 +46,11 @@ def export_tree(repo_dir, rev, dest):
 
 def run_tests(python, tree, test_files, timeout=180, pythonpath="."):
     env = dict(os.environ, PYTHONPATH=os.path.join(tree, pythonpath), PYTHONDONTWRITEBYTECODE="1")
-    p = subprocess.run([python, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *test_files], cwd=tree,
-                       capture_output=True, text=True, timeout=timeout, env=env)
-    return p.returncode, p.stdout[-1500:]
+    rc, out, _ = guard.run([python, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *test_files], timeout, cwd=tree,
+                           env=env, stdin=subprocess.DEVNULL)
+    if rc == 124:  # a candidate whose tests hang is not a task
+        raise RuntimeError(f"tests timed out after {timeout} s")
+    return rc, out[-1500:]
 
 
 def candidates(repo_dir, src, tests, limit_scan, max_files=1, min_lines=0, max_lines=40):
@@ -114,6 +119,8 @@ def main():
     ap.add_argument("--max-lines", type=int, default=40, help="most changed source lines")
     ap.add_argument("--pythonpath", default=".", help="import root inside the repo (src for a src layout)")
     a = ap.parse_args()
+    # The repositories' own test suites run here: never without a memory limit.
+    guard.start(3.0, 10.0)
     name, repo_dir = clone(a.repo)
     found = 0
     for cand in candidates(repo_dir, a.src, a.tests, a.scan, a.max_files, a.min_lines, a.max_lines):
