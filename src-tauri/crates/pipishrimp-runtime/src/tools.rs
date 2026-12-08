@@ -27,7 +27,8 @@ pub const EXPOSED_TOOLS: &[(&str, RiskLevel)] = &[
     ("path_exists", RiskLevel::Low),
     ("search_files", RiskLevel::Low),
     ("glob_search", RiskLevel::Low),
-    ("grep_files", RiskLevel::Low),
+    // Not `grep_files`: search_files already falls back to grep, and a second search tool
+    // only gave the model a choice to get wrong.
     ("write_file", RiskLevel::Medium),
     ("edit_file", RiskLevel::Medium),
     ("create_directory", RiskLevel::Medium),
@@ -426,7 +427,6 @@ mod tests {
             "path_exists",
             "search_files",
             "glob_search",
-            "grep_files",
             "pdf_read",
             "arxiv_search",
         ] {
