@@ -42,16 +42,30 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
             // ripgrep's default engine is the linear-time Rust regex engine (there is no
             // `--engine rust`: that value made every search fail). Without ripgrep the same
             // search runs through grep.
-            let mut cmd = std::process::Command::new("rg");
-            cmd.arg("--line-number")
-                .arg("--no-heading")
-                .arg("--color=never")
-                .arg("--max-count")
-                .arg("50");
-            if let Some(g) = glob {
-                cmd.arg("--glob").arg(g);
-            }
-            let output = match cmd.arg("--").arg(pattern).arg(&resolved).output() {
+            let rg = |fixed: bool| {
+                let mut cmd = std::process::Command::new("rg");
+                cmd.arg("--line-number")
+                    .arg("--no-heading")
+                    .arg("--color=never")
+                    .arg("--max-count")
+                    .arg("50");
+                if fixed {
+                    cmd.arg("--fixed-strings");
+                }
+                if let Some(g) = glob {
+                    cmd.arg("--glob").arg(g);
+                }
+                cmd.arg("--").arg(pattern).arg(&resolved).output()
+            };
+            let mut plain = false;
+            let output = match rg(false) {
+                // `foo(` or `{` meant as text: search for it as written instead of failing.
+                Ok(o) if o.status.code() == Some(2)
+                    && String::from_utf8_lossy(&o.stderr).contains("regex parse error") =>
+                {
+                    plain = true;
+                    rg(true).map_err(|e| anyhow::anyhow!("Cannot run ripgrep: {e}"))?
+                }
                 Ok(o) => o,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     return grep_search(pattern, path, &resolved, work_dir, glob)
@@ -60,22 +74,23 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
                 Err(e) => return Err(anyhow::anyhow!("Cannot run ripgrep: {e}")),
             };
 
+            let note = |t: String| if plain { format!("{t}\n{PLAIN_NOTE}") } else { t };
             if output.status.success() {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 if stdout.is_empty() {
-                    Ok(ToolHandlerOutput::success(no_matches(pattern, path)))
+                    Ok(ToolHandlerOutput::success(note(no_matches(pattern, path))))
                 } else {
-                    Ok(ToolHandlerOutput::success(cap_matches(
+                    Ok(ToolHandlerOutput::success(note(cap_matches(
                         &stdout,
                         work_dir.map(std::path::Path::new),
                         MAX_MATCH_LINES,
-                    )))
+                    ))))
                 }
             } else {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 // rg returns exit code 1 for no matches (not an error)
                 if output.status.code() == Some(1) {
-                    Ok(ToolHandlerOutput::success(no_matches(pattern, path)))
+                    Ok(ToolHandlerOutput::success(note(no_matches(pattern, path))))
                 } else {
                     Err(anyhow::anyhow!("ripgrep error: {}", stderr))
                 }
@@ -230,8 +245,58 @@ fn no_matches(pattern: &str, path: &str) -> String {
     format!("No matches found for '{pattern}' in {path}")
 }
 
-/// `grep -rn` with the same output shape and cap as ripgrep's. Dependency/VCS dirs are excluded,
-/// except the one being searched (grep would otherwise skip the starting dir itself).
+/// Added when a pattern was not a valid regex and was searched for as plain text.
+const PLAIN_NOTE: &str = "(not a valid regex: searched for the text as written)";
+
+/// ripgrep's shorthand classes in grep's POSIX syntax (`\d` is not ERE; outside `[...]` only).
+fn posix_classes(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    let mut in_class = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(k) if !in_class && "dDsSwW".contains(k) => out.push_str(match k {
+                    'd' => "[0-9]",
+                    'D' => "[^0-9]",
+                    's' => "[[:space:]]",
+                    'S' => "[^[:space:]]",
+                    'w' => "[[:alnum:]_]",
+                    _ => "[^[:alnum:]_]",
+                }),
+                Some(k) => {
+                    out.push('\\');
+                    out.push(k);
+                }
+                None => out.push('\\'),
+            },
+            '[' if !in_class => {
+                in_class = true;
+                out.push(c);
+                // `[]...]` and `[^]...]`: a leading `]` is part of the class.
+                let rest = chars.as_str();
+                let lead = if rest.starts_with("^]") {
+                    2
+                } else {
+                    usize::from(rest.starts_with(']'))
+                };
+                out.push_str(&rest[..lead]);
+                chars = rest[lead..].chars();
+            }
+            ']' if in_class => {
+                in_class = false;
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// `grep -rnE` with the same output shape and cap as ripgrep's: extended regex, as close to
+/// ripgrep's syntax as grep gets (basic regex read `a|b` as text and `\(` as a group). Dependency
+/// and VCS dirs are excluded, except the one being searched (grep would otherwise skip the
+/// starting dir itself).
 fn grep_search(
     pattern: &str,
     path: &str,
@@ -240,35 +305,61 @@ fn grep_search(
     glob: Option<&str>,
 ) -> anyhow::Result<String> {
     let own = expanded.file_name().and_then(|n| n.to_str());
-    let mut cmd = std::process::Command::new("grep");
-    cmd.arg("-n")
-        .arg("--binary-files=without-match")
-        .arg("-r")
-        .args(
-            SKIPPED_DIRS
-                .iter()
-                .filter(|d| Some(**d) != own)
-                .map(|d| format!("--exclude-dir={d}")),
-        );
-    if let Some(g) = glob {
-        // grep matches --include against the file name only.
-        let name = g.rsplit('/').next().unwrap_or(g);
-        cmd.arg(format!("--include={name}"));
+    let grep = |fixed: bool| {
+        let mut cmd = std::process::Command::new("grep");
+        cmd.arg("-n")
+            .arg("--binary-files=without-match")
+            .arg("-r")
+            .arg(if fixed { "-F" } else { "-E" })
+            .args(
+                SKIPPED_DIRS
+                    .iter()
+                    .filter(|d| Some(**d) != own)
+                    .map(|d| format!("--exclude-dir={d}")),
+            );
+        if let Some(g) = glob {
+            // grep matches --include against the file name only.
+            let name = g.rsplit('/').next().unwrap_or(g);
+            cmd.arg(format!("--include={name}"));
+        }
+        let pat = if fixed {
+            pattern.to_string()
+        } else {
+            posix_classes(pattern)
+        };
+        cmd.arg("-e")
+            .arg(pat)
+            .arg(expanded)
+            .output()
+            .map_err(|e| anyhow::anyhow!("Cannot run grep: {}", e))
+    };
+    let mut output = grep(false)?;
+    let mut plain = false;
+    // Exit 2 with nothing found: most likely the pattern (`foo(`, `{`), so search it as text.
+    // A missing path fails the same way again and is reported below.
+    if output.status.code() == Some(2) && output.stdout.is_empty() {
+        let fixed = grep(true)?;
+        if fixed.status.code() != Some(2) {
+            output = fixed;
+            plain = true;
+        }
     }
-    let output = cmd
-        .arg("-e")
-        .arg(pattern)
-        .arg(expanded)
-        .output()
-        .map_err(|e| anyhow::anyhow!("Cannot run grep: {}", e))?;
-    if output.status.success() {
-        Ok(cap_matches(
+    let note = |t: String| {
+        if plain {
+            format!("{t}\n{PLAIN_NOTE}")
+        } else {
+            t
+        }
+    };
+    // Exit 2 with matches: some file could not be read; the matches are still good.
+    if output.status.success() || !output.stdout.is_empty() {
+        Ok(note(cap_matches(
             &String::from_utf8_lossy(&output.stdout),
             work_dir.map(std::path::Path::new),
             MAX_MATCH_LINES,
-        ))
+        )))
     } else if output.status.code() == Some(1) {
-        Ok(no_matches(pattern, path))
+        Ok(note(no_matches(pattern, path)))
     } else {
         Err(anyhow::anyhow!(
             "grep error: {}",
@@ -524,6 +615,40 @@ mod cap_tests {
         )
         .unwrap();
         assert!(only_rs.starts_with("No matches"), "{only_rs}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn posix_classes_translate_outside_brackets_only() {
+        assert_eq!(posix_classes(r"\d+\s\w"), "[0-9]+[[:space:]][[:alnum:]_]");
+        assert_eq!(posix_classes(r"[\d]x\(y\)"), r"[\d]x\(y\)");
+        assert_eq!(posix_classes(r"[]\d]\D"), r"[]\d][^0-9]");
+        assert_eq!(posix_classes("a\\"), "a\\");
+    }
+
+    #[test]
+    fn grep_reads_alternation_and_falls_back_to_plain_text() {
+        let dir = std::env::temp_dir().join(format!("grep-ere-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("a.py"),
+            "def write(self, s):\n    raise TypeError\nn = 42\n",
+        )
+        .unwrap();
+        let w = dir.to_str();
+        let canon = dir.canonicalize().unwrap();
+        // Basic regex read `|` as text: this used to find nothing.
+        let alt = grep_search(r"TypeError|write\(", ".", &canon, w, None).unwrap();
+        assert_eq!(alt.lines().count(), 2, "{alt}");
+        assert!(!alt.contains(PLAIN_NOTE), "{alt}");
+        let digits = grep_search(r"n = \d+", ".", &canon, w, None).unwrap();
+        assert!(digits.ends_with("a.py:3:n = 42"), "{digits}");
+        // Not a valid regex: searched as written, and said so.
+        let plain = grep_search("write(", ".", &canon, w, None).unwrap();
+        assert!(plain.starts_with("a.py:1:def write("), "{plain}");
+        assert!(plain.ends_with(PLAIN_NOTE), "{plain}");
+        // A missing path is still an error.
+        assert!(grep_search("x", "nope", &canon.join("nope"), w, None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
