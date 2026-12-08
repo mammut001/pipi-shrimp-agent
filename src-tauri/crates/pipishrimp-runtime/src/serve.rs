@@ -94,6 +94,7 @@ where
     let config = RuntimeConfig {
         environment_prompt: true,
         checkpoint_dir: Some(pipishrimp_engine::database::get_data_directory().join("checkpoints")),
+        lock_dir: Some(pipishrimp_engine::database::get_data_directory().join("locks")),
         ..RuntimeConfig::default()
     };
     let runtime = SessionRuntime::new(deps, config)

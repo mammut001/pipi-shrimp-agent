@@ -41,6 +41,8 @@ pub enum RuntimeError {
     SessionNotFound(String),
     #[error("session {0} already has a running turn")]
     SessionBusy(String),
+    #[error("session {0} is running in another pipishrimp process (a chat, the desktop app or a run); wait for it or use another session")]
+    SessionInUse(String),
     #[error("storage error: {0}")]
     Store(#[from] anyhow::Error),
     #[error("compaction failed: {0}")]
@@ -88,6 +90,9 @@ pub struct RuntimeConfig {
     pub environment_prompt: bool,
     /// Where file checkpoints for `session.undo` are kept; `None` keeps none.
     pub checkpoint_dir: Option<std::path::PathBuf>,
+    /// Where per-session turn locks live (one process runs a session's turn at a time);
+    /// `None`: no cross-process lock.
+    pub lock_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for RuntimeConfig {
@@ -107,6 +112,7 @@ impl Default for RuntimeConfig {
             orchestrator_continue_debounce: orchestrator::DEFAULT_CONTINUE_DEBOUNCE,
             environment_prompt: false,
             checkpoint_dir: None,
+            lock_dir: None,
         }
     }
 }
@@ -249,7 +255,11 @@ pub struct SessionRuntime {
 }
 
 /// Clears the session's active-turn slot when the turn task ends (even on panic).
-struct ActiveGuard(Arc<SessionState>);
+/// Frees the turn slot (and the cross-process turn lock it holds) when dropped.
+struct ActiveGuard(
+    Arc<SessionState>,
+    #[allow(dead_code)] Option<crate::session_lock::TurnLock>,
+);
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
@@ -803,7 +813,39 @@ impl SessionRuntime {
                 closed: false,
             });
         }
-        let guard = ActiveGuard(state.clone());
+        // One process at a time per session.
+        let lock = match &self.inner.config.lock_dir {
+            Some(dir) => {
+                // A few tries: a child process being started elsewhere in this process holds a
+                // copy of the lock file for a moment between its fork and its exec.
+                let mut got = None;
+                let mut held = false;
+                for attempt in 0..10 {
+                    match crate::session_lock::try_lock(dir, session_id) {
+                        Ok(Some(l)) => {
+                            got = Some(l);
+                            held = false;
+                            break;
+                        }
+                        Ok(None) => held = true,
+                        Err(_) => {
+                            held = false;
+                            break;
+                        }
+                    }
+                    if attempt < 9 {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                }
+                if held {
+                    *state.active.lock().unwrap() = None;
+                    return Err(RuntimeError::SessionInUse(session_id.to_string()));
+                }
+                got
+            }
+            None => None,
+        };
+        let guard = ActiveGuard(state.clone(), lock);
         let runtime = self.clone();
         let text = text.to_string();
         let tid = turn_id.clone();
@@ -839,7 +881,7 @@ impl SessionRuntime {
                 closed: true,
             });
         }
-        let _guard = ActiveGuard(state.clone());
+        let _guard = ActiveGuard(state.clone(), None);
         let emitter = Emitter {
             state: state.clone(),
             tx: self.inner.tx.clone(),

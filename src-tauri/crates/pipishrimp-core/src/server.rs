@@ -374,7 +374,9 @@ impl From<RuntimeError> for RpcFail {
             RuntimeError::SessionNotFound(_) | RuntimeError::InvalidOptions(_) => {
                 error_code::INVALID_PARAMS
             }
-            RuntimeError::SessionBusy(_) => error_code::SESSION_BUSY,
+            RuntimeError::SessionBusy(_) | RuntimeError::SessionInUse(_) => {
+                error_code::SESSION_BUSY
+            }
             RuntimeError::SessionLimit(_) => error_code::LIMIT_EXCEEDED,
             RuntimeError::Store(_) | RuntimeError::Compaction(_) => error_code::INTERNAL_ERROR,
         };

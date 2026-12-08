@@ -23,6 +23,7 @@ pub mod run;
 pub mod runtime;
 pub mod scope;
 pub mod server;
+pub mod session_lock;
 pub mod traits;
 
 pub use capability::{

@@ -1729,3 +1729,49 @@ async fn an_unrun_claim_of_success_gets_one_reminder() {
     );
     assert_eq!(r.tools.executed().len(), 2);
 }
+
+#[tokio::test]
+async fn a_session_running_in_another_process_is_refused() {
+    let locks = tempfile::tempdir().unwrap();
+    let cfg = RuntimeConfig {
+        lock_dir: Some(locks.path().to_path_buf()),
+        ..Default::default()
+    };
+    let r = rig_with(
+        vec![MockStep::HangAfter(vec![]), MockStep::text("ok")],
+        echo_tools(),
+        Arc::new(PolicyGate),
+        cfg,
+        None,
+    )
+    .await;
+    // Another process holds the session: refused, and the slot is free again afterwards.
+    let other = pipishrimp_core::session_lock::try_lock(locks.path(), &r.session)
+        .unwrap()
+        .unwrap();
+    let err =
+        r.rt.send_turn(&r.session, "hi", allow_all())
+            .await
+            .unwrap_err();
+    assert!(
+        err.to_string().contains("another pipishrimp process"),
+        "{err}"
+    );
+    drop(other);
+    // Our own running turn holds it, and lets go when it ends.
+    r.rt.send_turn(&r.session, "long", allow_all())
+        .await
+        .unwrap();
+    assert!(
+        pipishrimp_core::session_lock::try_lock(locks.path(), &r.session)
+            .unwrap()
+            .is_none()
+    );
+    r.rt.cancel_turn(&r.session, None);
+    wait_idle(&r.rt, &r.session).await;
+    assert!(
+        pipishrimp_core::session_lock::try_lock(locks.path(), &r.session)
+            .unwrap()
+            .is_some()
+    );
+}
