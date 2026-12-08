@@ -99,7 +99,10 @@ fn first_token_end(text: &str) -> usize {
 type ProfileStage = (usize, ArgKind, Vec<(String, String)>, Option<String>);
 
 fn profile_stage(argtext: &str, data: &ArgData) -> Option<ProfileStage> {
-    let start = argtext.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+    // step past the whole whitespace char: a multi-byte one (e.g. U+3000) would split otherwise
+    let start = argtext.rfind(char::is_whitespace).map_or(0, |i| {
+        i + argtext[i..].chars().next().map_or(1, |c| c.len_utf8())
+    });
     let done: Vec<&str> = argtext[..start].split_whitespace().collect();
     let fixed = |v: Vec<(String, String)>| (start, ArgKind::Fixed(v.clone()), v, None);
     let free = |hint: &str| (start, ArgKind::Free, vec![], Some(hint.to_string()));
@@ -851,13 +854,23 @@ mod tests {
         type_str(&mut s, "/res");
         assert_eq!(press(&mut s, key(KeyCode::Enter)), Action::None);
         assert_eq!(s.input.text(), "/resume ");
-        // Exactly a command: just runs it (even `/model`, which takes an optional arg).
+        // Exactly a command: just runs it. Bare `/model` with nothing to pick from (no provider,
+        // no model) runs too, so the app can say why; with a model it opens the picker.
         let mut s = st();
         type_str(&mut s, "/model");
         assert_eq!(
             press(&mut s, key(KeyCode::Enter)),
             Action::Command(super::super::state::Command::Model(None))
         );
+        let mut s = st();
+        s.model = Some("m-cur".into());
+        type_str(&mut s, "/model");
+        assert_eq!(press(&mut s, key(KeyCode::Enter)), Action::None);
+        assert_eq!(s.input.text(), "/model ");
+        assert!(matches!(
+            s.menu_view(),
+            Some(v) if matches!(&v.menu.kind, Kind::Args { arg: ArgKind::Models, .. })
+        ));
         // Alias exactly typed runs as typed.
         let mut s = st();
         type_str(&mut s, "/exit");
@@ -865,6 +878,33 @@ mod tests {
             press(&mut s, key(KeyCode::Enter)),
             Action::Command(super::super::state::Command::Quit)
         );
+    }
+
+    #[test]
+    fn model_enter_without_arg_opens_picker() {
+        let mut s = st();
+        s.arg_data.models = vec!["m-a".into(), "m-b".into()];
+        s.model = Some("m-cur".into());
+        type_str(&mut s, "/model");
+        assert_eq!(press(&mut s, key(KeyCode::Enter)), Action::None);
+        assert_eq!(s.input.text(), "/model ");
+        assert!(s.menu_ui.dismissed.is_none());
+        // Opening it asks for the live list, as typing `/model ` does.
+        assert_eq!(s.models_fetch, Fetch::Wanted);
+        assert_eq!(names(&s), ["m-cur", "m-a", "m-b"]);
+        press(&mut s, key(KeyCode::Down));
+        assert_eq!(
+            press(&mut s, key(KeyCode::Enter)),
+            Action::Command(super::super::state::Command::Model(Some("m-a".into())))
+        );
+        // Esc closes an open picker.
+        let mut s = st();
+        s.arg_data.models = vec!["m-a".into(), "m-b".into()];
+        type_str(&mut s, "/model");
+        press(&mut s, key(KeyCode::Enter));
+        assert!(s.menu_view().is_some());
+        assert_eq!(press(&mut s, key(KeyCode::Esc)), Action::None);
+        assert!(s.menu_view().is_none());
     }
 
     #[test]
@@ -1135,7 +1175,7 @@ mod tests {
                 "popup must sit above the input box:\n{}",
                 rows.join("\n")
             );
-            assert!(rows[pop].contains("[id]") && rows[pop].contains("show or switch the model"));
+            assert!(rows[pop].contains("[id]") && rows[pop].contains("pick or switch the model"));
             // Input box intact: typed text visible inside it.
             assert!(rows[input_top + 1].contains("/m"));
             // Ghost suffix next to the typed text.
@@ -1370,5 +1410,26 @@ mod tests {
         // existing second words are untouched
         s.input.set("/orchestrate bogus ");
         assert!(s.menu_view().is_none());
+    }
+
+    #[test]
+    fn orchestrate_profile_completion_ideographic_space() {
+        let mut s = st();
+        s.arg_data.profiles = vec![("tester".into(), "review".into())];
+        // a multi-byte space (U+3000) must not panic and must match the ASCII-space candidates
+        for (typed, expected) in [
+            (
+                "/orchestrate profile\u{3000}",
+                vec!["list", "add", "rm", "model", "prompt"],
+            ),
+            ("/orchestrate profile\u{3000}rm\u{3000}", vec!["tester"]),
+        ] {
+            let ascii = typed.replace('\u{3000}', " ");
+            s.input.set(&ascii);
+            let want = names(&s);
+            s.input.set(typed);
+            assert_eq!(names(&s), want, "{typed:?} vs {ascii:?}");
+            assert_eq!(want, expected, "{typed:?}");
+        }
     }
 }

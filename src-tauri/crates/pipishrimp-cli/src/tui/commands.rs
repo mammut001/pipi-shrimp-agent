@@ -137,7 +137,7 @@ const BUILTIN_DEFS: &[Def] = &[
         aliases: &[],
         hint: Some("[id]"),
         required: false,
-        desc: "show or switch the model",
+        desc: "pick or switch the model",
         arg: ArgDef::Models,
     },
     Def {

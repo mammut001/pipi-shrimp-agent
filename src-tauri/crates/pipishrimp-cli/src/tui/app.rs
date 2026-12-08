@@ -151,12 +151,18 @@ async fn run(
     if !login_only {
         chat.context = session::ContextLoader::from_process();
         // Repo-supplied context is untrusted: show what was loaded.
-        for line in chat.context.notices() {
-            chat.notice(line);
-        }
+        chat.startup_notices = chat.context.notices();
         chat.cwd = std::env::current_dir().ok();
-        if let Some(n) = STARTUP_NOTICE.lock().unwrap().take() {
-            chat.notice(n);
+        chat.startup_notices
+            .extend(STARTUP_NOTICE.lock().unwrap().take());
+        // Started in the home folder: say how to pick a project. Kept with the other startup
+        // notices so onboarding or /retry, whose first connect clears the transcript, keeps it.
+        if startup_home_hint(chat.cwd.as_deref(), super::cwd::home_dir().as_deref()) {
+            chat.startup_notices.push(super::cwd::HOME_HINT.to_string());
+        }
+        // Shown now (onboarding, config problems) and again by the first `connect`.
+        for line in chat.startup_notices.clone() {
+            chat.notice(line);
         }
     }
     let hist_path = input::history_path();
@@ -176,10 +182,6 @@ async fn run(
     }
     if let (Mode::Chat, Ok(r)) = (&mode, &first) {
         connect(launcher, &mut chat, &mut client, &mut events, Some(r)).await;
-    }
-    // After connect: starting a session clears the transcript, and this is shown once, at startup.
-    if !login_only && startup_home_hint(chat.cwd.as_deref(), super::cwd::home_dir().as_deref()) {
-        chat.notice(super::cwd::HOME_HINT);
     }
 
     let (key_tx, mut key_rx) = mpsc::unbounded_channel::<TermEvent>();
@@ -481,6 +483,10 @@ async fn connect(
         if CONTINUE_LATEST.swap(false, std::sync::atomic::Ordering::SeqCst) {
             continue_latest(c, chat).await;
             flush_discards(c, chat).await;
+        }
+        // The reset above (and a resume) cleared the startup notices: show them again, once.
+        for line in std::mem::take(&mut chat.startup_notices) {
+            chat.notice(line);
         }
         // A saved `[orchestrator] enabled = true` applies to every new session.
 
@@ -1199,10 +1205,16 @@ async fn handle_action(
                     }
                 }
             }
+            // Only reached when there is nothing to pick from (the picker opens otherwise).
             Command::Model(None) => chat.notice(format!(
-                "model: {}  (switch with /model <id>; `pipishrimp models` lists what your key can use)",
+                "model: {}  (no model list yet: set up a provider with /provider, or type /model <id>)",
                 chat.model.as_deref().unwrap_or("(default)")
             )),
+            // Enter on the picker's "current" entry: nothing to switch, and the provider's own
+            // default is not pinned into the config.
+            Command::Model(Some(id)) if chat.model.as_deref() == Some(id.as_str()) => {
+                chat.notice(format!("already using {id}"))
+            }
             Command::Model(Some(id)) => {
                 chat.price = price_of(&id);
                 chat.cache_price = cache_price_of(&id);
@@ -1660,6 +1672,33 @@ async fn orchestrate_model(
 #[cfg(test)]
 mod session_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn startup_notices_survive_the_first_connect_once() {
+        let launcher = crate::demo::DemoLauncher { speed: 0.0 };
+        let notice = "context: ./AGENTS.md (1.2 KiB)";
+        // As `run` sets it up: pushed at start, kept for the first connect.
+        let mut chat = ChatState {
+            startup_notices: vec![notice.into()],
+            ..Default::default()
+        };
+        chat.notice(notice);
+        let (mut client, mut events) = (None, None);
+        let count = |c: &ChatState| {
+            c.blocks
+                .iter()
+                .filter(|b| matches!(b, super::super::state::Block::Notice(t) if t == notice))
+                .count()
+        };
+        connect(&launcher, &mut chat, &mut client, &mut events, None).await;
+        assert!(chat.session_id.is_some(), "{:?}", chat.blocks);
+        assert_eq!(count(&chat), 1);
+        // A later session start does not bring them back.
+        chat.reset_session("s2".into());
+        client = None;
+        connect(&launcher, &mut chat, &mut client, &mut events, None).await;
+        assert_eq!(count(&chat), 0);
+    }
 
     #[tokio::test]
     async fn bare_orchestrate_turns_on_never_off_and_opens_the_panel() {

@@ -103,7 +103,7 @@ pub enum Command {
     Provider,
     /// `/retry` re-reads the saved provider/key and connects (e.g. after approving the keychain dialog).
     Retry,
-    /// `/model` shows the current model, `/model <id>` switches (and saves) it.
+    /// `/model` opens the model picker (Enter in the chat), `/model <id>` switches (and saves) it.
     Model(Option<String>),
     /// `/compact [instructions]` summarises older context now.
     Compact(Option<String>),
@@ -197,6 +197,9 @@ pub struct ChatState {
     /// The session this chat created on its own and nothing was sent to yet. It is removed when the
     /// chat moves on (resume, /new) or quits, so opening and closing the chat leaves no empty sessions.
     pub empty_new_session: Option<String>,
+    /// Startup notices (loaded context files, update notice), shown again once after the first
+    /// session start: starting a session clears the transcript they were first pushed to.
+    pub startup_notices: Vec<String>,
     /// Empty sessions waiting to be deleted by the async side.
     pub discard: Vec<String>,
     pub busy: bool,
@@ -1471,6 +1474,16 @@ impl ChatState {
                     if cmd == Command::Help {
                         let t = help_text(&self.catalog);
                         self.notice(t);
+                        return Action::None;
+                    }
+                    // Bare `/model` opens the model picker (the `/model ` argument menu), when
+                    // there is anything to pick from: a model, built-in suggestions or a provider
+                    // to ask. Otherwise the app explains (no provider set up yet).
+                    let can_pick = self.model_source.is_some()
+                        || !super::commands::model_candidates(&self.arg_data()).is_empty();
+                    if cmd == Command::Model(None) && can_pick {
+                        self.input.set("/model ");
+                        self.menu_ui.dismissed = None;
                         return Action::None;
                     }
                     return Action::Command(cmd);

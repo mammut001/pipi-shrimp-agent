@@ -124,6 +124,55 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
     );
 }
 
+/// Lists the files matching `pattern` below `expanded_path` as a JSON array of paths.
+fn glob_files(
+    pattern: &str,
+    expanded_path: &std::path::Path,
+    work_dir: Option<&str>,
+) -> anyhow::Result<String> {
+    // The glob crate matches a trailing `**` to directories only, and only files are kept,
+    // so `dir/**` would find nothing: read it as `dir/**/*`.
+    let trimmed = pattern.trim_end_matches(['/', '\\']);
+    let effective = if trimmed == "**" || trimmed.ends_with("/**") || trimmed.ends_with("\\**") {
+        format!("{trimmed}/*")
+    } else {
+        pattern.to_string()
+    };
+    let full_pattern = format!("{}/{}", expanded_path.display(), effective);
+    let mut files = Vec::new();
+    let mut total = 0usize;
+    let mut saw_dir = false;
+    for path in glob::glob(&full_pattern)
+        .map_err(|e| anyhow::anyhow!("Invalid glob pattern: {}", e))?
+        .flatten()
+    {
+        // Skipped dirs (target, node_modules, ...) do not count: they are left out on purpose.
+        saw_dir |= path.is_dir() && !in_skipped_dir(&path, expanded_path, pattern);
+        if path.is_file() && !in_skipped_dir(&path, expanded_path, pattern) {
+            total += 1;
+            if files.len() < MAX_GLOB_PATHS {
+                files.push(relative_to(&path, work_dir.map(std::path::Path::new)));
+            }
+        }
+    }
+    let mut text = serde_json::to_string(&files)
+        .map_err(|e| anyhow::anyhow!("Failed to serialize glob results: {}", e))?;
+    if total > files.len() {
+        text.push_str(&format!(
+            "\n({} of {total} files shown; use a more specific pattern or path)",
+            files.len(),
+        ));
+    }
+    // Only directories matched (e.g. `src/tools`): say how to reach the files inside, so the
+    // model does not take `[]` to mean the directory is empty.
+    if files.is_empty() && saw_dir {
+        text.push_str(
+            "\n(no files; a pattern ending in a directory matches nothing, use dir/**/* or dir/*.ext)",
+        );
+    }
+    Ok(text)
+}
+
 pub(super) fn register_glob_and_grep(registry: &mut ToolRegistry) {
     // --- glob_search ---
     registry.register(
@@ -140,28 +189,7 @@ pub(super) fn register_glob_and_grep(registry: &mut ToolRegistry) {
             let work_dir = args.get("work_dir").and_then(|v| v.as_str());
             let expanded_path =
                 resolve_tool_path(path, work_dir).map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            let full_pattern = format!("{}/{}", expanded_path.display(), pattern);
-            let mut files = Vec::new();
-            let mut total = 0usize;
-            for path in glob::glob(&full_pattern)
-                .map_err(|e| anyhow::anyhow!("Invalid glob pattern: {}", e))?
-                .flatten()
-            {
-                if path.is_file() && !in_skipped_dir(&path, &expanded_path, pattern) {
-                    total += 1;
-                    if files.len() < MAX_GLOB_PATHS {
-                        files.push(relative_to(&path, work_dir.map(std::path::Path::new)));
-                    }
-                }
-            }
-            let mut text = serde_json::to_string(&files)
-                .map_err(|e| anyhow::anyhow!("Failed to serialize glob results: {}", e))?;
-            if total > files.len() {
-                text.push_str(&format!(
-                    "\n({} of {total} files shown; use a more specific pattern or path)",
-                    files.len(),
-                ));
-            }
+            let text = glob_files(pattern, &expanded_path, work_dir)?;
             Ok(ToolHandlerOutput::success(text))
         }),
         ToolMetadata {
@@ -615,6 +643,35 @@ mod cap_tests {
         )
         .unwrap();
         assert!(only_rs.starts_with("No matches"), "{only_rs}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glob_trailing_double_star_lists_files_below_a_dir() {
+        let dir = std::env::temp_dir().join(format!("glob-star-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tools/bench/sub")).unwrap();
+        std::fs::write(dir.join("tools/bench/a.txt"), "a").unwrap();
+        std::fs::write(dir.join("tools/bench/sub/b.txt"), "b").unwrap();
+        let w = dir.to_str();
+        let sorted = |t: &str| {
+            let mut v: Vec<String> = serde_json::from_str(t).unwrap();
+            v.sort();
+            v
+        };
+        let expected = vec!["tools/bench/a.txt", "tools/bench/sub/b.txt"];
+        for pattern in ["tools/bench/**", "tools/bench/**/"] {
+            let text = glob_files(pattern, &dir, w).unwrap();
+            assert_eq!(sorted(&text), expected, "{pattern}: {text}");
+        }
+        // A directory name matches no files: empty list plus the hint.
+        let text = glob_files("tools/bench", &dir, w).unwrap();
+        assert_eq!(
+            text,
+            "[]\n(no files; a pattern ending in a directory matches nothing, use dir/**/* or dir/*.ext)"
+        );
+        // A missing file is just an empty list: nothing about directories.
+        assert_eq!(glob_files("tools/missing.txt", &dir, w).unwrap(), "[]");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

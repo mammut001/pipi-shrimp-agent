@@ -1153,6 +1153,15 @@ impl SessionRuntime {
                 message: format!("{NOT_INJECTED_PREFIX}{}", left.join("\n\n")),
             });
         }
+        // Keep what the turn spent (a failed turn spent it too), so its cost can be found
+        // later. Best effort: a storage error is reported, never fails the turn.
+        if usage.input_tokens > 0 || usage.output_tokens > 0 {
+            if let Err(e) = ctx.deps().store.record_usage(&sid, &usage).await {
+                emitter.emit(Event::StatusUpdate {
+                    message: format!("token usage not saved: {e}"),
+                });
+            }
+        }
         match outcome {
             Outcome::Done => {
                 emitter.emit(Event::TurnComplete {
@@ -1209,6 +1218,12 @@ fn tool_disabled_result(tool: &str, message: &str, cause: Option<&str>) -> Strin
         q(cause.unwrap_or(message)),
     )
 }
+
+/// Appended to the system prompt in read-only mode, so the model does not plan edits or
+/// commands that the permission gate would refuse anyway.
+const READ_ONLY_PROMPT: &str =
+    "READ-ONLY MODE: only read-only tools are available in this session \
+(no shell commands, no file edits); do not try to change anything.";
 
 /// Apply a turn's tool allowlist to the advertised tool specs. Orchestrator
 /// tools are exempt: they only appear when orchestrator mode is on for the turn.
@@ -1283,15 +1298,26 @@ impl TurnCtx {
     /// The tools offered to the model now: a deferred one only once its key is on, unless the
     /// turn names its tools (an allowlist offers them all at once).
     fn offered_specs(&self) -> Vec<ToolSpec> {
+        // Read-only mode: the gate refuses every other tool, so do not offer them at all.
+        // `authorize` still looks up the full spec list and refuses (defense in depth).
+        let read_only_mode = self.permission_mode() == PermissionMode::AllowReadOnly;
+        let offered = |s: &ToolSpec| !read_only_mode || s.read_only;
         if self.options.allowed_tools.is_some() {
-            return self.specs.clone();
+            return self.specs.iter().filter(|s| offered(s)).cloned().collect();
         }
         let on = self.state.tools_on.lock().unwrap();
         self.specs
             .iter()
-            .filter(|s| s.deferred.as_ref().is_none_or(|k| on.contains(k)))
+            .filter(|s| offered(s) && s.deferred.as_ref().is_none_or(|k| on.contains(k)))
             .cloned()
             .collect()
+    }
+
+    /// The permission mode of this turn, else the session default.
+    fn permission_mode(&self) -> PermissionMode {
+        self.options
+            .permission_mode
+            .unwrap_or(self.rt.inner.config.default_permission_mode)
     }
 
     fn deferred_key(&self, tool: &str) -> Option<String> {
@@ -1699,6 +1725,12 @@ impl TurnCtx {
                 system = Some(match system {
                     Some(s) => format!("{s}\n\n{sfx}"),
                     None => sfx.to_string(),
+                });
+            }
+            if self.permission_mode() == PermissionMode::AllowReadOnly {
+                system = Some(match system {
+                    Some(s) => format!("{s}\n\n{READ_ONLY_PROMPT}"),
+                    None => READ_ONLY_PROMPT.to_string(),
                 });
             }
             if let Err(end) = self.prepare_context(&model, system.as_deref()).await {
@@ -2165,10 +2197,7 @@ impl TurnCtx {
             Some(g) if risk != RiskLevel::High => g,
             _ => call.name.clone(),
         };
-        let mode = self
-            .options
-            .permission_mode
-            .unwrap_or(self.rt.inner.config.default_permission_mode);
+        let mode = self.permission_mode();
         // `deny` refuses every call: no read-only shortcut, no session grants.
         if mode == PermissionMode::Deny {
             return Err(format!(
@@ -2191,8 +2220,12 @@ impl TurnCtx {
             }
         }
         if destructive.is_none() {
+            // In read-only mode a session grant ("allow for this session", given earlier in
+            // another mode) does not reach tools that change things: those are not offered and
+            // must not run either.
+            let grants_apply = mode != PermissionMode::AllowReadOnly || read_only;
             let grants = self.state.grants.lock().unwrap();
-            if grants.contains(&call.name) || grants.contains(&scope) {
+            if grants_apply && (grants.contains(&call.name) || grants.contains(&scope)) {
                 return Ok(());
             }
             drop(grants);
