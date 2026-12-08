@@ -13,9 +13,9 @@ pub const DISABLE_ENV: &str = "PIPISHRIMP_NO_ENV_PROMPT";
 pub const WORKING_RULES: &str = "\
 ## Working on code
 - Find before reading: search_files (a regex, optionally a glob such as `*.rs`) or glob_search, then read_file with offset/limit around what matters instead of whole large files.
-- Read the code you are about to change; edit_file with an old_text that is unique in the file. Follow the project's existing style. Change only the behaviour the task names as wrong: inputs it does not mention keep their current results, and prefer the smallest change to the existing code path over a redesign.
+- Read the code you are about to change; edit_file with an old_text that is unique in the file. Follow the project's existing style and change only what the task needs; for a bug, only the behaviour it names as wrong: inputs it does not mention keep their current results, and prefer the smallest change to the existing code path over a redesign.
 - For a bug, reproduce it before editing (a test or a one-line command when that is cheap). A reproduction that still fails after the edit means the fix is incomplete; rerun every reproduction before finishing. A test suite that already passed before the edit does not prove the fix.
-- When replacing or rewriting an implementation, keep a copy of the old one in a temp file and compare old vs new outputs on edge cases (empty, boundaries, odd characters) before finishing; keep only the differences the task asks for.
+- When replacing or rewriting an implementation, keep a copy of the old one outside the project (system temp dir, or git show HEAD:path) and compare old vs new outputs on edge cases (empty, boundaries, odd characters) before finishing; keep only the differences the task asks for, and delete the copy.
 - After changing how something is called or what a value means, search for every caller and reader (including attributes that store it) and update them.
 - For a task with several items, keep a checklist: search each item's own words in the code and tests, and report each item's status.
 - After changing code, run the narrowest relevant test or build and read the result. Never say something passes without having run it; if you could not check, say so.
@@ -84,7 +84,7 @@ fn environment(work_dir: Option<&Path>, today: &str) -> String {
 /// The line about BSD tools, only for macOS (`os` is `std::env::consts::OS`).
 fn macos_hint(os: &str) -> Option<&'static str> {
     (os == "macos").then_some(
-        "- macOS tools: sed -i needs an empty suffix (sed -i '' ...); there is no GNU timeout.",
+        "- macOS: sed is usually BSD (sed -i '' ...) and GNU timeout is usually missing; check with sed --version / command -v timeout.",
     )
 }
 
@@ -187,7 +187,7 @@ mod tests {
             "{e}"
         );
         assert_eq!(
-            e.contains("- macOS tools: sed -i needs"),
+            e.contains("- macOS: sed is usually BSD"),
             cfg!(target_os = "macos"),
             "{e}"
         );
@@ -236,7 +236,7 @@ mod tests {
     fn the_macos_line_only_for_macos() {
         let line = macos_hint("macos").expect("macOS line");
         assert!(
-            line.contains("sed -i ''") && line.contains("no GNU timeout"),
+            line.contains("sed -i ''") && line.contains("GNU timeout is usually missing"),
             "{line}"
         );
         assert_eq!(macos_hint("linux"), None);
