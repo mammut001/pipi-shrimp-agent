@@ -1,6 +1,7 @@
 //! Paper-reading tools for the agent: `pdf_read` (poppler's `pdftotext`) and `arxiv_search`.
 
 use std::path::Path;
+use std::time::Duration;
 
 use regex::Regex;
 use serde::Serialize;
@@ -11,6 +12,11 @@ use crate::file_ops::resolve_path;
 use crate::utils::{AppError, AppResult};
 
 pub const PAPER_TOOL_NAMES: &[&str] = &["pdf_read", "arxiv_search"];
+
+const ARXIV_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const ARXIV_TIMEOUT: Duration = Duration::from_secs(30);
+const ARXIV_TIMEOUT_MESSAGE: &str =
+    "arXiv did not answer within 30 s; try again or narrow the query";
 
 /// One arXiv search hit.
 #[derive(Debug, Clone, Serialize)]
@@ -187,20 +193,38 @@ async fn execute_arxiv_search_tool(args: &Value) -> AppResult<String> {
         urlencoding::encode(&query),
         limit
     );
-    let response = reqwest::get(&url)
-        .await
-        .map_err(|error| AppError::ProcessError(format!("arxiv_search failed: {error}")))?;
+    let feed = fetch_arxiv_feed(&url, ARXIV_TIMEOUT).await?;
+    let papers = parse_arxiv_atom_feed(&feed)?;
+    Ok(json!({ "papers": papers }).to_string())
+}
+
+/// GET the arXiv feed; `timeout` bounds the whole request including the body read.
+async fn fetch_arxiv_feed(url: &str, timeout: Duration) -> AppResult<String> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(ARXIV_CONNECT_TIMEOUT)
+        .timeout(timeout)
+        .build()
+        .map_err(|error| AppError::ProcessError(format!("Failed to build HTTP client: {error}")))?;
+    let response = client.get(url).send().await.map_err(|error| {
+        if error.is_timeout() {
+            AppError::ProcessError(ARXIV_TIMEOUT_MESSAGE.to_string())
+        } else {
+            AppError::ProcessError(format!("arxiv_search failed: {error}"))
+        }
+    })?;
     if !response.status().is_success() {
         return Err(AppError::ProcessError(format!(
             "arxiv_search failed with HTTP {}",
             response.status()
         )));
     }
-    let feed = response.text().await.map_err(|error| {
-        AppError::ProcessError(format!("Failed to read arXiv response: {error}"))
-    })?;
-    let papers = parse_arxiv_atom_feed(&feed)?;
-    Ok(json!({ "papers": papers }).to_string())
+    response.text().await.map_err(|error| {
+        if error.is_timeout() {
+            AppError::ProcessError(ARXIV_TIMEOUT_MESSAGE.to_string())
+        } else {
+            AppError::ProcessError(format!("Failed to read arXiv response: {error}"))
+        }
+    })
 }
 
 #[cfg(test)]
@@ -223,6 +247,27 @@ mod tests {
             Some("http://arxiv.org/abs/1")
         );
         assert_eq!(papers[1].title, "Untitled arXiv paper");
+    }
+
+    #[tokio::test]
+    async fn stalled_arxiv_server_times_out_with_a_clear_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Accept and hold connections without ever answering.
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming().flatten() {
+                held.push(stream);
+            }
+        });
+
+        let error = fetch_arxiv_feed(&format!("http://127.0.0.1:{port}/"), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("did not answer"),
+            "unexpected error: {error}"
+        );
     }
 
     #[tokio::test]
