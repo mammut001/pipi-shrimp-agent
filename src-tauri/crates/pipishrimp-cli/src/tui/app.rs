@@ -1204,10 +1204,16 @@ async fn handle_action(
                     }
                 }
             }
+            // Only reached when there is nothing to pick from (the picker opens otherwise).
             Command::Model(None) => chat.notice(format!(
-                "model: {}  (switch with /model <id>; `pipishrimp models` lists what your key can use)",
+                "model: {}  (no model list yet: set up a provider with /provider, or type /model <id>)",
                 chat.model.as_deref().unwrap_or("(default)")
             )),
+            // Enter on the picker's "current" entry: nothing to switch, and the provider's own
+            // default is not pinned into the config.
+            Command::Model(Some(id)) if chat.model.as_deref() == Some(id.as_str()) => {
+                chat.notice(format!("already using {id}"))
+            }
             Command::Model(Some(id)) => {
                 chat.price = price_of(&id);
                 chat.cache_price = cache_price_of(&id);
