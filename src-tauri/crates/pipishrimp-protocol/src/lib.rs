@@ -126,6 +126,10 @@ pub mod method {
     /// context (the stored history is untouched). `SESSION_BUSY` while a turn runs. Emits a
     /// `compaction` event when something was compacted; `compacted: false` + `reason` otherwise.
     pub const SESSION_COMPACT: &str = "session.compact";
+    /// `{sessionId}` -> `{undone, turnId?, restored, removed, failed}`. Puts back the files the
+    /// session's latest file-changing turn wrote with write_file / edit_file (shell commands are
+    /// not tracked). Refused while a turn runs.
+    pub const SESSION_UNDO: &str = "session.undo";
     /// `{sessionId, title}` -> `{}`. Renames the session (empty titles are `INVALID_PARAMS`).
     pub const SESSION_RENAME: &str = "session.rename";
     /// `{sessionId}` -> `{deleted: true}`. Removes the session and its stored messages for good.
@@ -133,6 +137,10 @@ pub mod method {
     pub const SESSION_DELETE: &str = "session.delete";
     /// `{sessionId, turnId?}` -> `{cancelled: bool}`.
     pub const TURN_CANCEL: &str = "turn.cancel";
+    /// `{sessionId, text}` -> `{accepted}`. A message for the running turn: the agent gets it at
+    /// the next step (after the current tool round, or right after its answer, as a new user
+    /// message in the same turn). `accepted: false` when no turn is running.
+    pub const TURN_INJECT: &str = "turn.inject";
     /// `{requestId, decision: "allow_once"|"allow_session"|"deny"}` -> `{}`.
     pub const PERMISSION_RESPOND: &str = "permission.respond";
     /// `{key}` -> `{key, value}`; secrets (provider `apiKey`) come back as `"<redacted>"`.
@@ -186,9 +194,11 @@ pub mod method_all {
         SESSION_MESSAGES,
         TURN_SEND,
         SESSION_COMPACT,
+        SESSION_UNDO,
         SESSION_RENAME,
         SESSION_DELETE,
         TURN_CANCEL,
+        TURN_INJECT,
         PERMISSION_RESPOND,
         CONFIG_GET,
         CONFIG_SET,
@@ -356,6 +366,9 @@ pub struct TurnSendParams {
     /// Per-turn agent overrides (system prompt, tool allowlist, ...).
     #[serde(flatten)]
     pub overrides: TurnOverrides,
+    /// Images sent with the message (a screenshot, a diagram): shown to models that read images.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ToolImage>,
 }
 
 /// Acceptance command with an optional per-command timeout.
@@ -587,6 +600,16 @@ pub struct TokenUsage {
     /// omitted when 0). `input_tokens - cache_read_tokens - cache_write_tokens` is the plain input.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_write_tokens: u64,
+    /// Part of `cache_write_tokens` written with the one-hour lifetime (billed at twice the input
+    /// price instead of 1.25 times; omitted when 0).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_write_1h_tokens: u64,
+    /// How full the context is: the size of the turn's last request (all input, cached or not),
+    /// and the model's context window (both omitted when unknown).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub context_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub context_window: u64,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -1137,6 +1160,40 @@ pub struct SessionCompactResult {
     pub summarized_messages: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// Params of `turn.inject`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnInjectParams {
+    pub session_id: String,
+    pub text: String,
+}
+
+/// Result of `turn.inject`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TurnInjectResult {
+    pub accepted: bool,
+}
+
+/// Result of `session.undo`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionUndoResult {
+    /// `false`: nothing to undo.
+    pub undone: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub restored: Vec<String>,
+    #[serde(default)]
+    pub removed: Vec<String>,
+    /// `path: why` for files that could not be put back.
+    #[serde(default)]
+    pub failed: Vec<String>,
+    /// Files changed again after that turn: left as they are.
+    #[serde(default)]
+    pub changed: Vec<String>,
 }
 
 /// Result of `turn.cancel`: `{cancelled}`.

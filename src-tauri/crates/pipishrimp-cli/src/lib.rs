@@ -8,6 +8,7 @@ pub mod demo;
 pub mod goal;
 pub mod headless;
 pub mod launcher;
+pub mod mcp_add;
 #[cfg(test)]
 pub mod mock;
 pub mod model_hint;
@@ -20,6 +21,8 @@ pub mod plugin_trust;
 pub mod relay;
 pub mod research;
 pub mod session;
+pub mod stdin_ctx;
 pub mod tui;
+pub mod update_check;
 
-pub use model_hint::model_error_hint;
+pub use model_hint::{error_hint, model_error_hint};

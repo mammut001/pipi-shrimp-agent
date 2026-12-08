@@ -39,6 +39,12 @@ pub struct RunOptions {
     pub max_tool_rounds: Option<u32>,
     /// `--goal`: keep sending turns until the agent reports this condition as met.
     pub goal: Option<String>,
+    /// `-c` / `--session <id>`: continue a session instead of starting one.
+    pub session: session::SessionPick,
+    /// `--append-system-prompt`: added to the system prompt of every turn of this run.
+    pub append_system_prompt: Option<String>,
+    /// `--image`: sent with the first message.
+    pub images: Vec<pipishrimp_protocol::ToolImage>,
 }
 
 impl RunOptions {
@@ -56,6 +62,9 @@ impl RunOptions {
             orchestrate_grace: Duration::from_secs(3),
             max_tool_rounds: None,
             goal: None,
+            session: Default::default(),
+            append_system_prompt: None,
+            images: vec![],
         }
     }
 }
@@ -112,6 +121,7 @@ fn clip(s: &str) -> String {
 /// noise, and a non-zero exit arrives with `is_error == false`. A plugin reply is shown without
 /// its untrusted-data wrapper (`Error: ...` rather than `[Output of plugin ...]`).
 fn tool_outcome(content: &str, is_error: bool) -> (bool, String) {
+    let content = pipishrimp_core::strip_round_note(content);
     if let Some(reply) = crate::tui::tools::plugin_reply(content) {
         let gist = crate::tui::tools::glance_lines(&reply).next().unwrap_or("");
         return (is_error, clip(gist));
@@ -262,17 +272,26 @@ pub async fn run_headless<O: Write, E: Write>(
         notes: human && !opts.quiet,
         open_line: false,
     };
-    let sid = match session::start(
+    let sid = match session::start_with(
         &client,
         ClientKind::Headless,
         vec![],
         opts.resolved.as_ref(),
+        &opts.session,
     )
     .await
     {
-        Ok(s) => s,
+        Ok((s, note)) => {
+            if let Some(n) = note.filter(|_| !opts.quiet && !opts.json) {
+                rep.error(&n);
+            }
+            s
+        }
         Err(e) => {
             rep.error(&format!("error: {e}"));
+            if opts.json {
+                write_failure_record(rep.out, EXIT_FAILED, &e.to_string());
+            }
             return EXIT_FAILED;
         }
     };
@@ -290,6 +309,10 @@ pub async fn run_headless<O: Write, E: Write>(
         }
     }
     let mut prompt = opts.prompt.clone();
+    if prompt.trim() == "/init" {
+        // The chat's /init, for scripts: write an AGENTS.md for this project.
+        prompt = crate::tui::state::INIT_PROMPT.to_string();
+    }
     if let Some(x) = plugins.expand_command(&prompt) {
         if !opts.quiet {
             rep.error(&x.notice);
@@ -322,12 +345,20 @@ pub async fn run_headless<O: Write, E: Write>(
     let orch = opts.orchestrator.as_ref().is_some_and(|c| c.enabled);
     let build_params = |text: &str| {
         let mut params = turn_params(&sid, text, Some(opts.permission_mode), opts.accept.clone());
+        // A continued session runs on the model chosen now, not the one stored with it.
+        params.model = opts.resolved.as_ref().map(|r| r.model.clone());
         params.overrides.system_prompt = opts.context.system_prompt();
         params.overrides.max_tool_rounds = opts.max_tool_rounds;
+        params.overrides.system_prompt_suffix = opts.append_system_prompt.clone();
         crate::client::with_orchestrator(params, opts.orchestrator.clone())
     };
-    if let Err(e) = client.turn_send(build_params(&prompt)).await {
+    let mut first = build_params(&prompt);
+    first.images = opts.images.clone();
+    if let Err(e) = client.turn_send(first).await {
         rep.error(&format!("error: {e}"));
+        if opts.json {
+            write_failure_record(rep.out, EXIT_FAILED, &e.to_string());
+        }
         return EXIT_FAILED;
     }
 
@@ -344,6 +375,11 @@ pub async fn run_headless<O: Write, E: Write>(
     let mut reply = String::new();
     let mut goal_turns = 1u32;
     let mut goal_end: Option<crate::goal::Step> = None;
+    // For the final record: the text after the last tool call, and the files written.
+    let mut last_text = String::new();
+    let mut write_paths: HashMap<String, String> = HashMap::new();
+    let mut files_changed: Vec<String> = Vec::new();
+    let mut tool_calls = 0usize;
     'turns: loop {
         loop {
             let next = if grace {
@@ -368,7 +404,10 @@ pub async fn run_headless<O: Write, E: Write>(
                 env.event,
                 Event::TextDelta { .. } | Event::ToolCall { .. } | Event::ReasoningDelta { .. }
             ) {
-                // A continuation turn started after the first one ended.
+                // A continuation turn started after the first one ended: its text is the answer.
+                if finished {
+                    last_text.clear();
+                }
                 grace = false;
                 finished = false;
             }
@@ -413,11 +452,17 @@ pub async fn run_headless<O: Write, E: Write>(
                     if opts.goal.is_some() {
                         reply.push_str(&content);
                     }
+                    last_text.push_str(&content);
                     if human {
                         rep.text(&content);
                     }
                 }
                 Event::ToolCall { tool } => {
+                    last_text.clear();
+                    tool_calls += 1;
+                    if let Some(p) = written_path(&tool.name, &tool.arguments) {
+                        write_paths.insert(tool.id.clone(), p);
+                    }
                     order.push(tool.id.clone());
                     let name = crate::tui::tools::short_tool_name(&tool.name).to_string();
                     pending.insert(tool.id, (name, summarize_args(&tool.arguments)));
@@ -433,6 +478,11 @@ pub async fn run_headless<O: Write, E: Write>(
                         .unwrap_or_else(|| ("tool".into(), String::new()));
                     order.retain(|x| x != &id);
                     let (failed, msg) = tool_outcome(&content, is_error);
+                    if let Some(p) = write_paths.remove(&id).filter(|_| !failed) {
+                        if !files_changed.contains(&p) {
+                            files_changed.push(p);
+                        }
+                    }
                     let mark = if failed { "\u{2717}" } else { "\u{2713}" };
                     let mut line = format!("  {mark} {name}");
                     if !summary.is_empty() {
@@ -452,6 +502,17 @@ pub async fn run_headless<O: Write, E: Write>(
                     if message.starts_with(pipishrimp_plugins::NOTICE_PREFIX) =>
                 {
                     rep.error(&format!("  ! {message}"));
+                }
+                // The answer after a finish-check reminder replaces the one before it.
+                Event::StatusUpdate { message }
+                    if message == pipishrimp_core::FINISH_CHECK_STATUS =>
+                {
+                    last_text.clear();
+                    reply.clear();
+                    if human {
+                        rep.close_line();
+                    }
+                    rep.note(&format!("  . {message}"));
                 }
                 Event::StatusUpdate { message } if opts.verbose => {
                     rep.note(&format!("  . {message}"));
@@ -511,7 +572,7 @@ pub async fn run_headless<O: Write, E: Write>(
                             .as_ref()
                             .map(|r| r.model.as_str())
                             .unwrap_or("");
-                        if let Some(h) = crate::model_hint::model_error_hint(&error, model) {
+                        if let Some(h) = crate::model_hint::error_hint(&error, model) {
                             rep.error(&h);
                         }
                         if error.contains("exceeded max tool rounds") {
@@ -531,6 +592,7 @@ pub async fn run_headless<O: Write, E: Write>(
                         t.output_tokens += u.output_tokens;
                         t.cache_read_tokens += u.cache_read_tokens;
                         t.cache_write_tokens += u.cache_write_tokens;
+                        t.cache_write_1h_tokens += u.cache_write_1h_tokens;
                         if u.model.is_some() {
                             t.model = u.model;
                         }
@@ -577,6 +639,7 @@ pub async fn run_headless<O: Write, E: Write>(
                     crate::goal::MAX_TURNS
                 ));
                 reply.clear();
+                last_text.clear();
                 state = None;
                 finished = false;
                 grace = false;
@@ -604,9 +667,29 @@ pub async fn run_headless<O: Write, E: Write>(
             rep.note(&format!("  - {name} {summary} (no result)"));
         }
     }
+    let record = |code: i32, status: &str| RunRecord {
+        session_id: &sid,
+        exit_code: code,
+        status: status.to_string(),
+        result: &last_text,
+        files_changed: &files_changed,
+        tool_calls,
+        usage: usage.as_ref(),
+        cost_usd: cost
+            .as_ref()
+            .map(|c| c.orchestrator_usd + c.workers_usd)
+            .or_else(|| {
+                let u = usage.as_ref()?;
+                Some(crate::cost::list_price(u.model.as_deref()?)?.usage_cost_usd(u))
+            }),
+        duration_ms: started.elapsed().as_millis() as u64,
+    };
     if failed || !finished {
         if !finished && !failed {
             rep.error("error: core closed before the turn completed");
+        }
+        if opts.json {
+            record(EXIT_FAILED, "failed").write(rep.out);
         }
         return EXIT_FAILED;
     }
@@ -627,6 +710,9 @@ pub async fn run_headless<O: Write, E: Write>(
         Some(CompletionState::Accepted) => (EXIT_OK, "accepted".to_string()),
         _ if !opts.accept.is_empty() => {
             rep.error("error: acceptance was not confirmed");
+            if opts.json {
+                record(EXIT_FAILED, "unconfirmed").write(rep.out);
+            }
             return EXIT_FAILED;
         }
         _ => (EXIT_OK, "complete".to_string()),
@@ -660,8 +746,88 @@ pub async fn run_headless<O: Write, E: Write>(
         summary.push_str(&format!(" \u{b7} {}", crate::cost::money(est)));
     }
     summary.push_str(&format!(" \u{b7} {:.1}s", started.elapsed().as_secs_f64()));
+    if !files_changed.is_empty() {
+        rep.note(&format!(
+            "  files changed: {}",
+            files_changed
+                .iter()
+                .map(|f| clip(f))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     rep.note(&summary);
+    if opts.json {
+        record(code, &label).write(rep.out);
+    }
     code
+}
+
+/// The `--json` result record of a run that failed before it started (no provider, no core,
+/// no session): same shape as a normal one, `status` "failed" and the reason in `error`.
+pub fn write_failure_record(out: &mut impl Write, exit_code: i32, error: &str) {
+    let v = serde_json::json!({
+        "type": "result",
+        "sessionId": null,
+        "exitCode": exit_code,
+        "isError": true,
+        "status": "failed",
+        "error": error,
+        "result": "",
+        "filesChanged": [],
+        "toolCalls": 0,
+        "usage": null,
+        "costUsd": null,
+        "durationMs": 0,
+    });
+    let _ = writeln!(out, "{v}");
+    let _ = out.flush();
+}
+
+/// Path a `write_file` / `edit_file` call writes (as the model gave it).
+fn written_path(tool: &str, arguments: &str) -> Option<String> {
+    let short = crate::tui::tools::short_tool_name(tool);
+    if !matches!(short, "write_file" | "edit_file") {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    ["path", "file_path", "filePath"]
+        .iter()
+        .find_map(|k| v.get(*k)?.as_str())
+        .map(str::to_string)
+}
+
+/// The last line of `run --json`: one object a script can read without replaying the events.
+struct RunRecord<'a> {
+    session_id: &'a str,
+    exit_code: i32,
+    status: String,
+    result: &'a str,
+    files_changed: &'a [String],
+    tool_calls: usize,
+    usage: Option<&'a pipishrimp_protocol::TokenUsage>,
+    cost_usd: Option<f64>,
+    duration_ms: u64,
+}
+
+impl RunRecord<'_> {
+    fn write(&self, out: &mut impl Write) {
+        let v = serde_json::json!({
+            "type": "result",
+            "sessionId": self.session_id,
+            "exitCode": self.exit_code,
+            "isError": self.exit_code != EXIT_OK,
+            "status": self.status,
+            "result": self.result,
+            "filesChanged": self.files_changed,
+            "toolCalls": self.tool_calls,
+            "usage": self.usage,
+            "costUsd": self.cost_usd,
+            "durationMs": self.duration_ms,
+        });
+        let _ = writeln!(out, "{v}");
+        let _ = out.flush();
+    }
 }
 
 #[cfg(test)]
@@ -734,10 +900,77 @@ mod tests {
         .await;
         assert_eq!(code, 0);
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 3);
         let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(v["type"], "text_delta");
         assert_eq!(v["seq"], 1);
+        let last: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+        assert_eq!(last["type"], "result");
+        assert_eq!(last["result"], "x");
+    }
+
+    #[tokio::test]
+    async fn json_ends_with_a_result_record() {
+        let (code, out, _, _) = run(
+            vec![
+                text("Let me edit."),
+                call("t1", "write_file", r#"{"path":"src/a.rs","content":"x"}"#),
+                result("t1", "ok", false),
+                call(
+                    "t2",
+                    "edit_file",
+                    r#"{"path":"src/b.rs","old_text":"a","new_text":"b"}"#,
+                ),
+                result("t2", "no match", true),
+                call(
+                    "t3",
+                    "edit_file",
+                    r#"{"path":"src/a.rs","old_text":"x","new_text":"y"}"#,
+                ),
+                result("t3", "ok", false),
+                text("Changed a.rs."),
+                usage(10, 5),
+            ],
+            PermissionMode::AllowAll,
+            vec![],
+            true,
+        )
+        .await;
+        assert_eq!(code, 0);
+        let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(last["type"], "result");
+        assert_eq!(last["exitCode"], 0);
+        assert_eq!(last["isError"], false);
+        assert_eq!(last["status"], "complete");
+        assert_eq!(
+            last["result"], "Changed a.rs.",
+            "only the text after the last tool call"
+        );
+        assert_eq!(last["filesChanged"], serde_json::json!(["src/a.rs"]));
+        assert_eq!(last["toolCalls"], 3);
+        assert_eq!(last["usage"]["inputTokens"], 10);
+        assert!(last["sessionId"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(last["durationMs"].is_u64());
+    }
+
+    #[tokio::test]
+    async fn a_failed_run_still_ends_with_a_result_record() {
+        let (code, out, _, _) = run(
+            vec![Event::Error {
+                error: "model request failed: 401".into(),
+            }],
+            PermissionMode::AllowAll,
+            vec![],
+            true,
+        )
+        .await;
+        assert_eq!(code, EXIT_FAILED);
+        let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(
+            (last["type"].as_str(), last["exitCode"].as_i64()),
+            (Some("result"), Some(1))
+        );
+        assert_eq!(last["isError"], true);
     }
 
     #[tokio::test]
@@ -898,12 +1131,13 @@ more",
             lines[1],
             "  \u{2717} execute_command cargo test --all  (error: boom)"
         );
+        assert_eq!(lines[2], "  files changed: src/a.rs");
         assert!(
-            lines[2].starts_with("\u{2713} complete \u{b7} 1,234 in / 56 out tokens \u{b7} "),
+            lines[3].starts_with("\u{2713} complete \u{b7} 1,234 in / 56 out tokens \u{b7} "),
             "{}",
-            lines[2]
+            lines[3]
         );
-        assert!(lines[2].ends_with('s'));
+        assert!(lines[3].ends_with('s'));
         assert!(!err.contains("[tool]") && !err.contains("[completion]"));
     }
 
@@ -991,7 +1225,13 @@ more",
             .collect();
         assert_eq!(
             types,
-            ["tool_call", "tool_result", "text_delta", "turn_complete"]
+            [
+                "tool_call",
+                "tool_result",
+                "text_delta",
+                "turn_complete",
+                "result"
+            ]
         );
     }
 
@@ -1216,13 +1456,45 @@ more",
                 "agent_started",
                 "text_delta",
                 "agent_finished",
-                "turn_complete"
+                "turn_complete",
+                "result"
             ]
         );
         assert!(
             !err.contains("explore started"),
             "no human lifecycle lines in --json mode: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_result_record_of_an_orchestrated_run_is_the_continuation_answer() {
+        let o = |e| (None, e);
+        let (code, out, _, _) = orchestrated(
+            vec![
+                o(started("a1", "w1")),
+                o(text("Workers are running.")),
+                o(Event::TurnComplete { token_usage: None }),
+                o(finished("a1", AgentStatus::Done)),
+                o(text("All workers reported back.")),
+                o(Event::TurnComplete { token_usage: None }),
+            ],
+            true,
+        )
+        .await;
+        assert_eq!(code, EXIT_OK);
+        let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(last["result"], "All workers reported back.");
+    }
+
+    #[test]
+    fn a_failure_record_has_the_result_shape() {
+        let mut out = Vec::new();
+        write_failure_record(&mut out, EXIT_USAGE, "no provider configured");
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["type"], "result");
+        assert_eq!(v["exitCode"], 2);
+        assert_eq!(v["isError"], true);
+        assert_eq!(v["error"], "no provider configured");
     }
 
     #[tokio::test]
@@ -1247,6 +1519,9 @@ more",
                 cache_read_tokens: 8_000,
                 cache_write_tokens: 1_000,
                 model: model.map(Into::into),
+                cache_write_1h_tokens: 0,
+                context_tokens: 0,
+                context_window: 0,
             }),
         };
         let (code, _, err, _) = run(

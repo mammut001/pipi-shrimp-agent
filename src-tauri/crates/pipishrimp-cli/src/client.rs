@@ -305,6 +305,28 @@ impl Client {
             .await
     }
 
+    /// Hand a message to the running turn; `false` when none is running.
+    pub async fn turn_inject(&self, session_id: &str, text: &str) -> Result<bool, ClientError> {
+        let r: pipishrimp_protocol::TurnInjectResult = self
+            .call_typed(
+                method::TURN_INJECT,
+                serde_json::json!({ "sessionId": session_id, "text": text }),
+            )
+            .await?;
+        Ok(r.accepted)
+    }
+
+    pub async fn session_undo(
+        &self,
+        session_id: &str,
+    ) -> Result<pipishrimp_protocol::SessionUndoResult, ClientError> {
+        self.call_typed(
+            method::SESSION_UNDO,
+            serde_json::json!({ "sessionId": session_id }),
+        )
+        .await
+    }
+
     pub async fn turn_send(&self, params: TurnSendParams) -> Result<TurnSendResult, ClientError> {
         self.call_typed(method::TURN_SEND, serde_json::to_value(params)?)
             .await
@@ -406,6 +428,7 @@ pub fn turn_params(
         accept_commands: accept,
         max_repair_turns: None,
         overrides: Default::default(),
+        images: vec![],
     }
 }
 

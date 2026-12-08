@@ -749,10 +749,12 @@ async fn replay_buffer_is_bounded() {
 }
 
 #[tokio::test]
-async fn max_tool_rounds_ends_with_error() {
-    let steps: Vec<_> = (0..10)
-        .map(|i| MockStep::tool(&format!("c{i}"), "echo", "{}"))
-        .collect();
+async fn max_tool_rounds_ends_with_a_summary_request_then_an_error() {
+    let steps = vec![
+        MockStep::tool("c0", "echo", "{\"n\":0}"),
+        MockStep::tool("c1", "echo", "{\"n\":1}"),
+        MockStep::text("did half; the rest is left"),
+    ];
     let cfg = RuntimeConfig {
         max_tool_rounds: 2,
         ..Default::default()
@@ -764,10 +766,174 @@ async fn max_tool_rounds_ends_with_error() {
         .unwrap();
     let ev = collect_turn(&mut rx, &r.session).await;
     match &ev.last().unwrap().event {
-        Event::Error { error } => assert!(error.contains("max tool rounds")),
+        Event::Error { error } => {
+            assert!(error.contains("exceeded max tool rounds (2)"), "{error}")
+        }
         e => panic!("{e:?}"),
     }
-    assert_eq!(r.llm.requests().len(), 2);
+    assert!(ev
+        .iter()
+        .any(|e| matches!(&e.event, Event::TextDelta { content } if content.contains("did half"))));
+    let reqs = r.llm.requests();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(r.tools.executed().len(), 2);
+    let last_result = reqs[2]
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.tool_call_id.is_some())
+        .unwrap();
+    assert!(
+        last_result.content.contains("last tool round"),
+        "{}",
+        last_result.content
+    );
+}
+
+#[tokio::test]
+async fn a_tool_call_from_the_summary_request_is_dropped() {
+    // The model ignores the "no more tools" note: its call is not run, announced or stored.
+    let steps = vec![
+        MockStep::tool("c0", "echo", "{}"),
+        MockStep::tool("c1", "echo", "{\"again\":1}"),
+    ];
+    let cfg = RuntimeConfig {
+        max_tool_rounds: 1,
+        ..Default::default()
+    };
+    let r = rig_with(steps, echo_tools(), Arc::new(PolicyGate), cfg, None).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "loop", TurnOptions::default())
+        .await
+        .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    match &ev.last().unwrap().event {
+        Event::Error { error } => assert_eq!(error, "exceeded max tool rounds (1)"),
+        e => panic!("{e:?}"),
+    }
+    assert_eq!(r.tools.executed().len(), 1);
+    assert!(
+        !ev.iter()
+            .any(|e| matches!(&e.event, Event::ToolCall { tool } if tool.id == "c1")),
+        "a dropped call is not announced"
+    );
+    // History stays valid: every stored call has its result, and no empty assistant message.
+    let stored = r.store.load_messages(&r.session).await.unwrap();
+    let calls: usize = stored.iter().map(|m| m.tool_calls.len()).sum();
+    let results = stored.iter().filter(|m| m.tool_call_id.is_some()).count();
+    assert_eq!(calls, results);
+    assert!(
+        !stored.iter().any(|m| m.role == Role::Assistant
+            && m.content.trim().is_empty()
+            && m.tool_calls.is_empty()),
+        "{stored:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_model_is_warned_before_the_round_limit() {
+    let mut steps: Vec<_> = (0..5)
+        .map(|i| MockStep::tool(&format!("c{i}"), "echo", &format!("{{\"n\":{i}}}")))
+        .collect();
+    steps.push(MockStep::text("wrapped up"));
+    let cfg = RuntimeConfig {
+        max_tool_rounds: 10,
+        ..Default::default()
+    };
+    let r = rig_with(steps, echo_tools(), Arc::new(PolicyGate), cfg, None).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "go", TurnOptions::default())
+        .await
+        .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    assert!(matches!(
+        ev.last().unwrap().event,
+        Event::TurnComplete { .. }
+    ));
+    let warned: Vec<_> = ev
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::ToolResult { id, content, .. } if content.contains("tool rounds left") => {
+                Some(id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    // 10 rounds: warned after round 8; this run ended after 5, so not at all.
+    assert!(warned.is_empty(), "{warned:?}");
+
+    let steps: Vec<_> = (0..9)
+        .map(|i| MockStep::tool(&format!("d{i}"), "echo", &format!("{{\"n\":{i}}}")))
+        .chain([MockStep::text("ok")])
+        .collect();
+    let cfg = RuntimeConfig {
+        max_tool_rounds: 10,
+        ..Default::default()
+    };
+    let r = rig_with(steps, echo_tools(), Arc::new(PolicyGate), cfg, None).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "go", TurnOptions::default())
+        .await
+        .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    // The note goes to the model only; clients get the result as the tool returned it.
+    assert!(!ev.iter().any(|e| matches!(&e.event,
+        Event::ToolResult { content, .. } if content.contains("tool rounds left"))));
+    let stored = r.store.load_messages(&r.session).await.unwrap();
+    let warned: Vec<_> = stored
+        .iter()
+        .filter(|m| m.content.contains("2 tool rounds left"))
+        .filter_map(|m| m.tool_call_id.clone())
+        .collect();
+    assert_eq!(warned, vec!["d7".to_string()]);
+    let d7 = stored
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("d7"))
+        .unwrap();
+    assert_eq!(strip_round_note(&d7.content), r#"echoed {"n":7}"#);
+}
+
+fn failing_tools() -> MockTools {
+    MockTools::new()
+        .tool("run", false, RiskLevel::Low, |_| {
+            ToolOutput::error("exit 1: test failed")
+        })
+        .tool("look", true, RiskLevel::Low, |_| ToolOutput::ok("contents"))
+        .tool("edit", false, RiskLevel::Low, |_| ToolOutput::ok("edited"))
+}
+
+#[tokio::test]
+async fn an_identical_failing_call_is_not_run_a_third_time_until_something_changes() {
+    let steps = vec![
+        MockStep::tool("a", "run", "{\"cmd\":\"make test\"}"),
+        MockStep::tool("b", "run", "{ \"cmd\": \"make test\" }"),
+        MockStep::tool("c", "run", "{\"cmd\":\"make test\"}"),
+        // A read does not count as a change...
+        MockStep::tool("d", "look", "{}"),
+        MockStep::tool("e", "run", "{\"cmd\":\"make test\"}"),
+        // ...an edit does.
+        MockStep::tool("f", "edit", "{}"),
+        MockStep::tool("g", "run", "{\"cmd\":\"make test\"}"),
+        MockStep::text("gave up"),
+    ];
+    let r = rig(steps, failing_tools()).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "fix it", allow_all())
+        .await
+        .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    let ran: Vec<_> = r.tools.executed().iter().map(|c| c.id.clone()).collect();
+    assert_eq!(ran, vec!["a", "b", "d", "f", "g"]);
+    for skipped in ["c", "e"] {
+        assert!(
+            ev.iter().any(|e| matches!(&e.event,
+                Event::ToolResult { id, content, is_error: true, .. }
+                    if id == skipped && content.contains("already failed 2 times") && content.contains("exit 1: test failed"))),
+            "{skipped}"
+        );
+    }
+    assert!(ev.iter().any(|e| matches!(&e.event,
+        Event::StatusUpdate { message } if message.contains("skipped a repeat of a run call"))));
 }
 
 #[tokio::test]
@@ -987,7 +1153,9 @@ mod completion {
             .rev()
             .find(|m| m.role == Role::User)
             .unwrap();
-        assert!(last_user.content.contains("没有通过完成检查"));
+        assert!(last_user
+            .content
+            .contains("did not pass the completion check"));
         assert!(last_user.content.contains("acceptance_failed"));
         let ledger = r.rt.completion_ledger(&r.session).unwrap();
         assert_eq!(
@@ -1084,7 +1252,7 @@ mod completion {
             .rev()
             .find(|m| m.role == Role::User)
             .unwrap();
-        assert!(repair.content.contains("检测到任务可能卡住"));
+        assert!(repair.content.contains("looks stuck"));
         assert!(repair.content.contains("delivery_invalid"));
         match &ev.last().unwrap().event {
             Event::Error { error } => assert!(error.contains("stalled_tools")),
@@ -1306,4 +1474,304 @@ async fn a_running_session_cannot_be_deleted() {
     r.rt.cancel_turn(&r.session, None);
     wait_idle(&r.rt, &r.session).await;
     r.rt.delete_session(&r.session).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_environment_block_is_added_when_the_host_turns_it_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().to_string_lossy().to_string();
+    for on in [false, true] {
+        let cfg = RuntimeConfig {
+            environment_prompt: on,
+            system_prompt: Some("base".into()),
+            ..Default::default()
+        };
+        let r = rig_with(
+            vec![MockStep::text("ok")],
+            echo_tools(),
+            Arc::new(PolicyGate),
+            cfg,
+            Some(folder.clone()),
+        )
+        .await;
+        let mut rx = r.rt.subscribe();
+        r.rt.send_turn(&r.session, "hi", TurnOptions::default())
+            .await
+            .unwrap();
+        collect_turn(&mut rx, &r.session).await;
+        let sys = r.llm.requests()[0].system.clone().unwrap();
+        if on {
+            assert!(sys.starts_with("base\n\n## Environment"), "{sys}");
+            assert!(
+                sys.contains(&format!("- Working folder: {folder}")),
+                "{sys}"
+            );
+            assert!(sys.contains("## Working on code"), "{sys}");
+        } else {
+            assert_eq!(sys, "base");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_environment_block_does_not_change_within_a_session() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let cfg = RuntimeConfig {
+        environment_prompt: true,
+        ..Default::default()
+    };
+    let r = rig_with(
+        vec![MockStep::text("one"), MockStep::text("two")],
+        echo_tools(),
+        Arc::new(PolicyGate),
+        cfg,
+        Some(dir.path().to_string_lossy().to_string()),
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "a", TurnOptions::default())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    // the agent switches branch and creates a project file between turns
+    std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/fix-x\n").unwrap();
+    std::fs::write(dir.path().join("Cargo.toml"), "").unwrap();
+    wait_idle(&r.rt, &r.session).await;
+    r.rt.send_turn(&r.session, "b", TurnOptions::default())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    let reqs = r.llm.requests();
+    assert_eq!(
+        reqs[0].system, reqs[1].system,
+        "the cached prefix stays valid"
+    );
+    assert!(reqs[0].system.as_deref().unwrap().contains("branch main"));
+}
+
+#[tokio::test]
+async fn undo_puts_back_what_the_last_turn_wrote() {
+    let work = tempfile::tempdir().unwrap();
+    let cps = tempfile::tempdir().unwrap();
+    let folder = work.path().to_string_lossy().to_string();
+    std::fs::write(work.path().join("a.txt"), "original").unwrap();
+    let w = folder.clone();
+    let tools = MockTools::new().tool("write_file", false, RiskLevel::Medium, move |c| {
+        let v: serde_json::Value = serde_json::from_str(&c.arguments).unwrap();
+        let p = std::path::Path::new(&w).join(v["path"].as_str().unwrap());
+        std::fs::write(p, v["content"].as_str().unwrap()).unwrap();
+        ToolOutput::ok("written")
+    });
+    let cfg = RuntimeConfig {
+        checkpoint_dir: Some(cps.path().to_path_buf()),
+        ..Default::default()
+    };
+    let r = rig_with(
+        vec![
+            MockStep::tool(
+                "c1",
+                "write_file",
+                r#"{"path":"a.txt","content":"changed"}"#,
+            ),
+            MockStep::tool("c2", "write_file", r#"{"path":"b.txt","content":"new"}"#),
+            MockStep::text("done"),
+        ],
+        tools,
+        Arc::new(PolicyGate),
+        cfg,
+        Some(folder),
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "edit", allow_all())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    wait_idle(&r.rt, &r.session).await;
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("a.txt")).unwrap(),
+        "changed"
+    );
+
+    let u = r.rt.undo_last_turn(&r.session).await.unwrap().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("a.txt")).unwrap(),
+        "original"
+    );
+    assert!(!work.path().join("b.txt").exists());
+    assert_eq!((u.restored.len(), u.removed.len()), (1, 1));
+    // The model learns about it from the session itself (kept across restarts).
+    let stored = r.store.load_messages(&r.session).await.unwrap();
+    let note = &stored.last().unwrap().content;
+    assert!(
+        note.starts_with("[pipishrimp note] The user undid"),
+        "{note}"
+    );
+    assert!(note.contains("a.txt") && note.contains("b.txt"), "{note}");
+    assert!(r.rt.undo_last_turn(&r.session).await.unwrap().is_none());
+}
+
+fn slow_tools() -> MockTools {
+    MockTools::new().tool("slow", true, RiskLevel::Low, |_| {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        ToolOutput::ok("slow done")
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_injected_during_a_tool_round_reaches_the_model_with_its_results() {
+    let r = rig(
+        vec![
+            MockStep::tool("c1", "slow", "{}"),
+            MockStep::text("ok, using tabs"),
+        ],
+        slow_tools(),
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "format the file", allow_all())
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(r.rt.inject(&r.session, "use tabs, not spaces"));
+    let ev = collect_turn(&mut rx, &r.session).await;
+    assert!(ev.iter().any(
+        |e| matches!(&e.event, Event::StatusUpdate { message } if message == INJECTED_STATUS)
+    ));
+    let reqs = r.llm.requests();
+    let last_result = reqs[1]
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.tool_call_id.is_some())
+        .unwrap();
+    assert!(
+        last_result
+            .content
+            .contains("the user wrote while you were working:]\nuse tabs, not spaces"),
+        "{}",
+        last_result.content
+    );
+    assert_eq!(strip_round_note(&last_result.content), "slow done");
+    // no turn running: not accepted
+    wait_idle(&r.rt, &r.session).await;
+    assert!(!r.rt.inject(&r.session, "late"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_injected_while_the_answer_streams_gets_its_own_answer_in_the_same_turn() {
+    let llm_steps = vec![
+        MockStep::Chunks(vec![LlmChunk::Text("first answer".into())]),
+        MockStep::text("second answer"),
+    ];
+    let r = rig(llm_steps, echo_tools()).await;
+    let mut rx = r.rt.subscribe();
+    // Inject before the turn's model call finishes: the mock answers at once, so inject from
+    // a task racing the turn and accept either delivery path.
+    r.rt.send_turn(&r.session, "hi", allow_all()).await.unwrap();
+    let accepted = r.rt.inject(&r.session, "and one more thing");
+    let ev = collect_turn(&mut rx, &r.session).await;
+    if accepted {
+        let delivered = ev.iter().any(
+            |e| matches!(&e.event, Event::StatusUpdate { message } if message == INJECTED_STATUS),
+        );
+        let dropped = ev.iter().any(|e| matches!(&e.event, Event::StatusUpdate { message } if message.starts_with(NOT_INJECTED_PREFIX)));
+        assert!(
+            delivered ^ dropped,
+            "every accepted message is either delivered or reported"
+        );
+        if delivered {
+            let stored = r.store.load_messages(&r.session).await.unwrap();
+            assert!(stored
+                .iter()
+                .any(|m| m.role == Role::User && m.content == "and one more thing"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unrun_claim_of_success_gets_one_reminder() {
+    let tools = MockTools::new()
+        .tool("write_file", false, RiskLevel::Medium, |_| {
+            ToolOutput::ok("written")
+        })
+        .tool("execute_command", false, RiskLevel::High, |_| {
+            ToolOutput::ok(r#"{"exit_code":0,"stdout":"ok"}"#)
+        });
+    let r = rig(
+        vec![
+            MockStep::tool("c1", "write_file", r#"{"path":"a.py","content":"x"}"#),
+            MockStep::text("Fixed. All tests pass."),
+            MockStep::tool("c2", "execute_command", r#"{"command":"pytest"}"#),
+            MockStep::text("Ran pytest: all tests pass."),
+        ],
+        tools,
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "fix it", allow_all())
+        .await
+        .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    assert!(matches!(
+        ev.last().unwrap().event,
+        Event::TurnComplete { .. }
+    ));
+    let reqs = r.llm.requests();
+    assert_eq!(reqs.len(), 4, "one extra round after the reminder");
+    let reminder = reqs[2].messages.last().unwrap();
+    assert!(
+        reminder.content.starts_with("[pipishrimp check]"),
+        "{}",
+        reminder.content
+    );
+    assert_eq!(r.tools.executed().len(), 2);
+}
+
+#[tokio::test]
+async fn a_session_running_in_another_process_is_refused() {
+    let locks = tempfile::tempdir().unwrap();
+    let cfg = RuntimeConfig {
+        lock_dir: Some(locks.path().to_path_buf()),
+        ..Default::default()
+    };
+    let r = rig_with(
+        vec![MockStep::HangAfter(vec![]), MockStep::text("ok")],
+        echo_tools(),
+        Arc::new(PolicyGate),
+        cfg,
+        None,
+    )
+    .await;
+    // Another process holds the session: refused, and the slot is free again afterwards.
+    let other = pipishrimp_core::session_lock::try_lock(locks.path(), &r.session)
+        .unwrap()
+        .unwrap();
+    let err =
+        r.rt.send_turn(&r.session, "hi", allow_all())
+            .await
+            .unwrap_err();
+    assert!(
+        err.to_string().contains("another pipishrimp process"),
+        "{err}"
+    );
+    drop(other);
+    // Our own running turn holds it, and lets go when it ends.
+    r.rt.send_turn(&r.session, "long", allow_all())
+        .await
+        .unwrap();
+    assert!(
+        pipishrimp_core::session_lock::try_lock(locks.path(), &r.session)
+            .unwrap()
+            .is_none()
+    );
+    r.rt.cancel_turn(&r.session, None);
+    wait_idle(&r.rt, &r.session).await;
+    assert!(
+        pipishrimp_core::session_lock::try_lock(locks.path(), &r.session)
+            .unwrap()
+            .is_some()
+    );
 }

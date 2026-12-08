@@ -35,6 +35,30 @@ pub enum Block {
     },
     /// `/usage` report: numbers only, rendered with colours and a bar.
     Usage(UsageReport),
+    /// `/diff <path>`: a unified diff, rendered with colours.
+    Diff(String),
+    /// The agent's checklist (`update_plan`): (step, status) with status pending,
+    /// in_progress or completed.
+    Plan(Vec<(String, String)>),
+}
+
+/// The steps of an `update_plan` call.
+pub fn plan_steps(arguments: &str) -> Option<Vec<(String, String)>> {
+    let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    let steps = v.get("steps")?.as_array()?;
+    let out: Vec<(String, String)> = steps
+        .iter()
+        .filter_map(|s| {
+            Some((
+                s.get("step")?.as_str()?.to_string(),
+                s.get("status")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("pending")
+                    .to_string(),
+            ))
+        })
+        .collect();
+    (!out.is_empty()).then_some(out)
 }
 
 /// Snapshot behind `/usage` (no free text from the model besides the model name).
@@ -54,6 +78,8 @@ pub struct PendingPermission {
     pub request_id: String,
     pub tool: ToolCall,
     pub risk: RiskLevel,
+    /// The worker (agent id) that asks, when it is not the main agent.
+    pub worker: Option<String>,
 }
 
 impl PendingPermission {
@@ -113,6 +139,16 @@ pub enum Command {
     Cd(super::cwd::CdRequest),
     /// `/mouse [on|off]`: click and wheel support (`None` = report the state).
     Mouse(Option<bool>),
+    /// `/mode [turbo|plan|ask|read-only]`: no argument shows the current mode.
+    Mode(Option<String>),
+    /// `/diff [path|all]`: what changed in the working folder.
+    Diff(Option<String>),
+    /// `/export [file]`: the conversation as Markdown.
+    Export(Option<String>),
+    /// `/undo`: put back the files the last turn wrote.
+    Undo,
+    /// `/init`: have the agent write an AGENTS.md for this project.
+    Init,
     Quit,
     Unknown(String),
 }
@@ -132,6 +168,10 @@ pub enum Action {
     Offer(super::offer::OfferEffect),
     /// The orchestrator panel saved new settings: tell the core.
     OrchSync(crate::onboarding::config::OrchestratorSettings),
+    /// `!command`: run it in the working folder now (the user's own command, not the agent's).
+    Shell(String),
+    /// A message typed while the agent works: hand it to the running turn (`turn.inject`).
+    Steer(String),
 }
 
 /// What a cache read costs relative to a normal input token (Anthropic: 10%).
@@ -148,7 +188,7 @@ pub struct GoalState {
 pub struct ChatState {
     pub blocks: Vec<Block>,
     /// Tool calls shown elsewhere (orchestrator `spawn_agent` has its own `↳ spawned` notice).
-    pub hidden_tool_ids: std::collections::HashSet<String>,
+    pub hidden_tool_ids: std::collections::HashMap<String, String>,
     pub input: InputBuffer,
     pub history: History,
     pub pending: Option<PendingPermission>,
@@ -208,7 +248,118 @@ pub struct ChatState {
     pub offer: Option<super::offer::Offer>,
     /// Plugins already offered in this session (offered at most once).
     pub offered: std::collections::HashSet<String>,
+    /// Messages typed while a turn was running: sent together when it ends normally.
+    pub queued: Vec<String>,
+    /// Set by `turn_complete`, taken by [`Self::queued_after_turn`].
+    pub queue_due: bool,
+    /// A first Ctrl-C on an empty, idle input: a second one within [`QUIT_WINDOW`] quits.
+    pub quit_armed: Option<Instant>,
+    /// What tools may run without asking (`/mode`, Shift-Tab). Session only, turbo at start.
+    pub mode: ChatMode,
+    /// Permission prompts waiting behind `pending` (several workers can ask at once).
+    pub pending_more: std::collections::VecDeque<PendingPermission>,
+    /// Output of `!command`s run since the last message: sent with the next one as context.
+    pub shell_context: Vec<String>,
+    /// Ring the terminal bell at the next draw (a long turn ended, or a prompt waits).
+    pub bell: bool,
+    /// A `!command` running in the background, and the flag that stops it.
+    pub shell_running: Option<(String, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    /// Steered messages shown in the transcript that the agent has not confirmed yet.
+    pub steered_shown: Vec<String>,
 }
+
+/// A turn at least this long rings the bell when it ends (you may have switched windows).
+pub const BELL_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The chat's permission mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatMode {
+    #[default]
+    Turbo,
+    Plan,
+    Ask,
+    ReadOnly,
+}
+
+/// Added to the system prompt in plan mode.
+pub const PLAN_MODE_PROMPT: &str = "PLAN MODE: tools that write files or run commands are refused in this mode. \
+Look around with the read-only tools as much as the task needs, then reply with a concise plan: the files to change, \
+the steps in order, and how the result will be checked. Do not write code into files and do not claim anything was \
+changed. End with any question the user must answer before the plan can be carried out.";
+
+impl ChatMode {
+    pub const ALL: [ChatMode; 4] = [
+        ChatMode::Turbo,
+        ChatMode::Plan,
+        ChatMode::Ask,
+        ChatMode::ReadOnly,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ChatMode::Turbo => "turbo",
+            ChatMode::Plan => "plan",
+            ChatMode::Ask => "ask",
+            ChatMode::ReadOnly => "read-only",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ChatMode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "turbo" | "auto" | "allow-all" | "yolo" => Some(ChatMode::Turbo),
+            "plan" => Some(ChatMode::Plan),
+            "ask" | "default" => Some(ChatMode::Ask),
+            "read-only" | "readonly" | "ro" | "allow-read-only" => Some(ChatMode::ReadOnly),
+            _ => None,
+        }
+    }
+
+    pub fn next(self) -> ChatMode {
+        let i = Self::ALL.iter().position(|m| *m == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+
+    pub fn permission(self) -> pipishrimp_protocol::PermissionMode {
+        match self {
+            ChatMode::Turbo => pipishrimp_protocol::PermissionMode::AllowAll,
+            ChatMode::Ask => pipishrimp_protocol::PermissionMode::Ask,
+            ChatMode::Plan | ChatMode::ReadOnly => {
+                pipishrimp_protocol::PermissionMode::AllowReadOnly
+            }
+        }
+    }
+
+    pub fn prompt_suffix(self) -> Option<&'static str> {
+        (self == ChatMode::Plan).then_some(PLAN_MODE_PROMPT)
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            ChatMode::Turbo => "turbo: every tool runs without asking (deleting commands are still confirmed)",
+            ChatMode::Plan => "plan: the agent looks around with read-only tools and answers with a plan; nothing is changed. /mode turbo (or Shift-Tab) to carry it out",
+            ChatMode::Ask => "ask: file writes and commands ask first (y once, a for the session, n deny)",
+            ChatMode::ReadOnly => "read-only: only read-only tools run; writes and commands are refused",
+        }
+    }
+}
+
+/// What `/init` asks the agent to do.
+pub const INIT_PROMPT: &str = "Write an AGENTS.md at the root of this project: the instructions a coding agent reads \
+before working here (pipishrimp, Claude Code, Codex and others load it). Look at the project first (README, \
+manifests such as package.json / Cargo.toml / pyproject.toml, CI config, Makefile, existing docs) and include only \
+what you verified there:
+- how to build, run the tests (also a single test) and lint or format, as exact commands;
+- the layout: the main folders and what lives where;
+- conventions an agent would otherwise get wrong (style, naming, error handling, commit messages);
+- gotchas: generated files not to edit, required environment, slow or flaky steps.
+Keep it short (well under 100 lines), concrete, and in Markdown. If an AGENTS.md (or CLAUDE.md) already exists, \
+improve it and keep what is still right instead of replacing it. Finish by saying what you wrote.";
+
+/// Most characters of one `!command` output sent to the model (the end is kept).
+pub const SHELL_CONTEXT_CHARS: usize = 8000;
+
+/// How long a first Ctrl-C waits for the second one that quits.
+pub const QUIT_WINDOW: std::time::Duration = std::time::Duration::from_millis(2000);
 
 const KEYS_TEXT: &str = "\
 Keys
@@ -216,12 +367,16 @@ Keys
   Left/Right       move cursor     Home/End, Ctrl-A/Ctrl-E            line start/end
   Ctrl-U / Ctrl-K  kill to line start / end      Ctrl-W  delete word
   Up/Down          move between lines; at the first/last line recall history
-  Esc              clear input     Ctrl-L  redraw      Ctrl-T  expand/collapse tool output
+  Esc              clear input (cancels the turn when the input is empty)
+  Ctrl-L           redraw          Ctrl-T  expand/collapse tool output
+  Shift-Tab        cycle the mode: turbo, plan, ask, read-only (also /mode)
+  !command         run a shell command here; its output goes with your next message
   PageUp/PageDown  scroll
   Ctrl-G           focus the agents panel (orchestrator): Up/Down select, Enter opens the
                    worker's live transcript (Esc back), x cancels it, Space folds, Esc/Tab leaves
   /mouse on        click agents-panel rows, wheel scrolls (Shift/Option-drag then selects text)
-  Ctrl-C           cancel the turn (again to quit)
+  Enter while busy the agent gets the message at its next step (queued when the turn has ended)
+  Ctrl-C           cancel the turn; when idle clear the input, twice on an empty input quits
   Ctrl-D           quit (when the input is empty)
 Command menu (type /)
   Tab              complete (common prefix first)      Up/Down, Ctrl-P/Ctrl-N   select
@@ -295,6 +450,11 @@ pub fn parse_command(text: &str) -> Option<Command> {
                 None => Command::Unknown(t.to_string()),
             }
         }
+        ("mode", arg) => Command::Mode(arg.map(str::to_string)),
+        ("diff", arg) => Command::Diff(arg.map(str::to_string)),
+        ("export", arg) => Command::Export(arg.map(str::to_string)),
+        ("undo", _) => Command::Undo,
+        ("init", _) => Command::Init,
         ("mouse", None) => Command::Mouse(None),
         ("mouse", Some("on" | "true" | "enable")) => Command::Mouse(Some(true)),
         ("mouse", Some("off" | "false" | "disable")) => Command::Mouse(Some(false)),
@@ -332,6 +492,9 @@ impl ChatState {
             let read = u.cache_read_tokens.min(u.input_tokens);
             let write = u.cache_write_tokens.min(u.input_tokens - read);
             let plain = u.input_tokens - read - write;
+            // One-hour writes cost twice the input price; the rest is the five-minute price.
+            let write_1h = u.cache_write_1h_tokens.min(write);
+            let write = write - write_1h;
             let read_price = self.cache_price.0.unwrap_or(input * CACHE_READ_PRICE_RATIO);
             let write_price = self
                 .cache_price
@@ -340,9 +503,248 @@ impl ChatState {
             (plain as f64 * input
                 + read as f64 * read_price
                 + write as f64 * write_price
+                + write_1h as f64 * input * 2.0
                 + u.output_tokens as f64 * output)
                 / 1e6
         })
+    }
+
+    /// What became of a message typed while the agent worked: in the running turn (shown in the
+    /// transcript now), or queued for when the turn ends.
+    pub fn steered(&mut self, text: String, accepted: bool) {
+        if accepted {
+            self.steered_shown.push(text.clone());
+            self.blocks.push(Block::User(text));
+        } else {
+            self.queued.push(text);
+        }
+    }
+
+    /// After a turn ended normally (and no goal turn follows): the queued messages as one
+    /// prompt, to send now.
+    pub fn queued_after_turn(&mut self) -> Option<String> {
+        if !std::mem::take(&mut self.queue_due) || self.busy || self.queued.is_empty() {
+            return None;
+        }
+        Some(std::mem::take(&mut self.queued).join("\n\n"))
+    }
+
+    /// A queued message could not be sent (the core is running a turn it started itself, such as
+    /// an orchestrator continuation): drop the failed attempt from the transcript and keep the
+    /// message queued for the end of that turn.
+    pub fn requeue_after_failed_send(&mut self, text: String) {
+        let busy_core = matches!(self.blocks.last(),
+            Some(Block::Error(e)) if e.contains("already has a running turn"));
+        if !busy_core {
+            // Any other failure (no connection, core gone): the message goes back to the input.
+            self.queued.insert(0, text);
+            self.restore_queued("the queued message could not be sent");
+            return;
+        }
+        self.blocks.pop();
+        if matches!(self.blocks.last(), Some(Block::User(u)) if *u == text) {
+            self.blocks.pop();
+        }
+        self.queued.insert(0, text);
+        // That turn is under way: its events flow and its turn_complete sends the queue.
+        self.busy = true;
+    }
+
+    /// The turn did not end normally: queued messages go back to the input instead of being sent.
+    fn restore_queued(&mut self, why: &str) {
+        if self.queued.is_empty() {
+            return;
+        }
+        let mut parts = std::mem::take(&mut self.queued);
+        if !self.input.is_empty() {
+            parts.push(self.input.text().to_string());
+        }
+        self.input.set(&parts.join("\n\n"));
+        self.notice(format!(
+            "{why}: your queued message is back in the input (Enter sends it)"
+        ));
+    }
+
+    /// Record a finished `!command`: shown as a tool block, and kept for the next message.
+    pub fn shell_done(&mut self, cmd: &str, output: &str, code: Option<i32>) {
+        let failed = code != Some(0);
+        let status = match code {
+            Some(0) => String::new(),
+            Some(c) => format!("exit {c}\n"),
+            None => "did not finish (timed out or killed)\n".into(),
+        };
+        self.blocks.push(Block::Tool {
+            id: format!("shell-{}", self.blocks.len()),
+            name: "!".into(),
+            args: cmd.to_string(),
+            result: Some((format!("{status}{output}"), failed)),
+            collapsed: true,
+        });
+        let tail: String = {
+            let n = output.chars().count();
+            output
+                .chars()
+                .skip(n.saturating_sub(SHELL_CONTEXT_CHARS))
+                .collect()
+        };
+        let exit = code.map_or("none".to_string(), |c| c.to_string());
+        self.shell_context.push(format!(
+            "<shell command=\"{}\" exit=\"{exit}\">\n{}\n</shell>",
+            cmd.replace('"', "'"),
+            tail.trim_end()
+        ));
+    }
+
+    /// The prompt with the `!command` outputs since the last message in front (and forgets them).
+    pub fn with_shell_context(&mut self, prompt: &str) -> String {
+        if self.shell_context.is_empty() {
+            return prompt.to_string();
+        }
+        let ctx = std::mem::take(&mut self.shell_context).join("\n");
+        format!("I ran these commands myself:\n{ctx}\n\n{prompt}")
+    }
+
+    /// The conversation shown in the transcript as Markdown (`/export`).
+    pub fn transcript_markdown(&self) -> String {
+        let mut out = String::from("# pipishrimp conversation\n");
+        if let Some(sid) = &self.session_id {
+            out.push_str(&format!("\nSession `{sid}`"));
+            if let Some(m) = self.usage.model.as_ref().or(self.model.as_ref()) {
+                out.push_str(&format!(", model `{m}`"));
+            }
+            out.push('\n');
+        }
+        for b in &self.blocks {
+            match b {
+                Block::User(t) => out.push_str(&format!("\n## You\n\n{}\n", t.trim_end())),
+                Block::Assistant(t) => out.push_str(&format!("\n## Agent\n\n{}\n", t.trim_end())),
+                Block::Reasoning(_) | Block::Usage(_) => {}
+                Block::Tool {
+                    name, args, result, ..
+                } => {
+                    let mark = match result {
+                        Some((_, true)) => "failed",
+                        Some((_, false)) => "ok",
+                        None => "no result",
+                    };
+                    let summary = super::tools::summarize_tool(name, args).replace('`', "'");
+                    out.push_str(&format!("\n- `{summary}` ({mark})\n"));
+                }
+                Block::Notice(t) => out.push_str(&format!("\n> {}\n", t.replace('\n', "\n> "))),
+                Block::Error(t) => {
+                    out.push_str(&format!("\n> **error:** {}\n", t.replace('\n', "\n> ")))
+                }
+                Block::Agent { text, .. } => out.push_str(&format!("\n> {text}\n")),
+                Block::Diff(p) => out.push_str(&format!("\n```diff\n{}\n```\n", p.trim_end())),
+                Block::Plan(steps) => {
+                    out.push('\n');
+                    for (step, status) in steps {
+                        let mark = if status == "completed" { "x" } else { " " };
+                        out.push_str(&format!("- [{mark}] {step}\n"));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Report a `/undo` and tell the model with the next message (the conversation still shows
+    /// the undone changes).
+    pub fn undone(&mut self, r: &pipishrimp_protocol::SessionUndoResult) {
+        if !r.undone {
+            self.notice("/undo: no file changes to undo in this session (changes made by shell commands are not tracked)");
+            return;
+        }
+        let home = super::cwd::home_dir();
+        let short = |p: &String| {
+            let cwd = self.cwd.as_deref().and_then(|c| c.to_str());
+            match cwd.and_then(|c| p.strip_prefix(&format!("{c}/"))) {
+                Some(rel) => rel.to_string(),
+                None => super::cwd::display_path(std::path::Path::new(p), home.as_deref()),
+            }
+        };
+        let mut parts = Vec::new();
+        if !r.restored.is_empty() {
+            parts.push(format!(
+                "restored {}",
+                r.restored.iter().map(short).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !r.removed.is_empty() {
+            parts.push(format!(
+                "deleted {} (created by that turn)",
+                r.removed.iter().map(short).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if parts.is_empty() {
+            parts.push("nothing put back".to_string());
+        }
+        let mut text = format!("undid the last turn's file changes: {}", parts.join("; "));
+        if !r.changed.is_empty() {
+            text.push_str(&format!(
+                "; left alone because they changed since: {}",
+                r.changed.iter().map(short).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !r.failed.is_empty() {
+            text.push_str(&format!("; could not undo: {}", r.failed.join("; ")));
+        }
+        text.push_str(" (changes made by shell commands are not undone; /undo again goes one turn further back)");
+        self.notice(text);
+    }
+
+    /// Show a permission prompt now, or after the one already showing.
+    fn ask_permission(&mut self, p: PendingPermission) {
+        self.bell = true;
+        if self.pending.is_none() {
+            self.pending = Some(p);
+        } else {
+            self.pending_more.push_back(p);
+        }
+    }
+
+    /// Switch mode; it applies from the next message on.
+    pub fn set_mode(&mut self, m: ChatMode) {
+        self.mode = m;
+        let when = if self.busy {
+            " (from the next message)"
+        } else {
+            ""
+        };
+        self.notice(format!("mode {}{when}", m.describe()));
+    }
+
+    pub fn mode_command(&mut self, arg: Option<&str>) {
+        match arg.map(ChatMode::parse) {
+            None => {
+                let all: Vec<&str> = ChatMode::ALL.iter().map(|m| m.name()).collect();
+                self.notice(format!(
+                    "mode {} (Shift-Tab cycles; /mode {})",
+                    self.mode.describe(),
+                    all.join("|")
+                ));
+            }
+            Some(Some(m)) => self.set_mode(m),
+            Some(None) => self.notice("unknown mode: use turbo, plan, ask or read-only"),
+        }
+    }
+
+    /// Title of the input box: what Ctrl-C / Enter do right now.
+    pub fn input_title(&self) -> String {
+        if let Some((cmd, _)) = &self.shell_running {
+            let cmd: String = cmd.chars().take(40).collect();
+            return format!(" running !{cmd} (Ctrl-C stops it) ");
+        }
+        let q = self.queued.len();
+        if self.busy && q > 0 {
+            format!(" message ({q} queued, sent when this turn ends · Up edits · Ctrl-C cancels) ")
+        } else if self.busy {
+            " message (Enter sends it to the agent now · Esc/Ctrl-C cancels) ".into()
+        } else if self.quit_armed.is_some_and(|t| t.elapsed() < QUIT_WINDOW) {
+            " press Ctrl-C again to quit ".into()
+        } else {
+            " message (/help for commands) ".into()
+        }
     }
 
     pub fn begin_turn(&mut self, text: &str) {
@@ -428,8 +830,12 @@ impl ChatState {
     pub fn reset_session(&mut self, id: String) {
         self.blocks.clear();
         self.session_id = Some(id);
+        self.restore_queued("switched session");
+        self.queue_due = false;
+        self.shell_context.clear();
         self.busy = false;
         self.pending = None;
+        self.pending_more.clear();
         self.usage = TokenUsage::default();
         self.agents.reset();
         self.orch_panel = None;
@@ -442,6 +848,32 @@ impl ChatState {
     }
 
     pub fn apply_event(&mut self, env: EventEnvelope) {
+        // A worker that asks for permission (ask mode) is answered here, in the main prompt:
+        // its transcript is not interactive, and unanswered it would wait until its timeout.
+        if let Event::PermissionRequest {
+            request_id,
+            tool,
+            risk,
+            ..
+        } = &env.event
+        {
+            if let Some(w) = self.agents.worker_by_session(&env.session_id) {
+                let worker = Some(w.id.clone());
+                self.agents.route_worker_event(
+                    &env.session_id,
+                    &Event::StatusUpdate {
+                        message: format!("waiting for your answer: {}", tool.name),
+                    },
+                );
+                self.ask_permission(PendingPermission {
+                    request_id: request_id.clone(),
+                    tool: tool.clone(),
+                    risk: *risk,
+                    worker,
+                });
+                return;
+            }
+        }
         // A worker's own events flow under its own session id: they only feed its transcript.
         if self.agents.route_worker_event(&env.session_id, &env.event) {
             return;
@@ -466,7 +898,21 @@ impl ChatState {
                 _ => self.blocks.push(Block::Reasoning(content)),
             },
             Event::ToolCall { tool } if tool.name == "spawn_agent" => {
-                self.hidden_tool_ids.insert(tool.id);
+                self.hidden_tool_ids.insert(tool.id, tool.name);
+            }
+            Event::ToolCall { tool } if tool.name == "update_plan" => {
+                if let Some(steps) = plan_steps(&tool.arguments) {
+                    self.hidden_tool_ids.insert(tool.id, tool.name);
+                    self.blocks.push(Block::Plan(steps));
+                } else {
+                    self.blocks.push(Block::Tool {
+                        id: tool.id,
+                        name: tool.name,
+                        args: tool.arguments,
+                        result: None,
+                        collapsed: true,
+                    });
+                }
             }
             Event::ToolCall { tool } => self.blocks.push(Block::Tool {
                 id: tool.id,
@@ -475,10 +921,16 @@ impl ChatState {
                 result: None,
                 collapsed: true,
             }),
-            Event::ToolResult { id, content, is_error, .. } if self.hidden_tool_ids.remove(&id) => {
-                // The `↳ spawned ...` notice covers success; a failed spawn must stay visible.
+            Event::ToolResult { id, content, is_error, .. }
+                if self.hidden_tool_ids.contains_key(&id) =>
+            {
+                let name = self.hidden_tool_ids.remove(&id).unwrap_or_default();
+                // The `↳ spawned ...` notice or the plan block covers success; a failure stays visible.
                 if is_error {
-                    self.notice(format!("spawn_agent failed: {}", content.lines().next().unwrap_or("")));
+                    self.notice(format!(
+                        "{name} failed: {}",
+                        content.lines().next().unwrap_or("")
+                    ));
                 }
             }
             Event::ToolResult { id, content, is_error, .. } => {
@@ -497,12 +949,44 @@ impl ChatState {
             }
             // The permission prompt already says why a deleting call needs confirmation.
             Event::StatusUpdate { message } if message.starts_with("⚠ destructive:") => {}
+            Event::StatusUpdate { message }
+                if message.starts_with(pipishrimp_core::NOT_INJECTED_PREFIX) =>
+            {
+                // The turn ended before it read the message: take it out of the transcript and
+                // back to the input to send again.
+                for t in std::mem::take(&mut self.steered_shown) {
+                    if let Some(i) = self
+                        .blocks
+                        .iter()
+                        .rposition(|b| matches!(b, Block::User(u) if *u == t))
+                    {
+                        self.blocks.remove(i);
+                    }
+                }
+                let text = message[pipishrimp_core::NOT_INJECTED_PREFIX.len()..].to_string();
+                self.queued.insert(0, text);
+                self.restore_queued("the turn ended before your message reached it");
+            }
+            // The finish check asked for one more step: what follows is a new answer, not a
+            // continuation of the last one (and the goal check reads the new one).
+            Event::StatusUpdate { message } if message == pipishrimp_core::FINISH_CHECK_STATUS => {
+                self.notice(message);
+            }
+            Event::StatusUpdate { message } if message == pipishrimp_core::INJECTED_STATUS => {
+                self.steered_shown.clear();
+                self.status = Some(message);
+            }
             Event::StatusUpdate { message } => self.status = Some(message),
             Event::Compaction { before_tokens, after_tokens, summarized_messages } => self.notice(format!(
                 "context compacted: ~{before_tokens} -> ~{after_tokens} tokens ({summarized_messages} messages summarised)"
             )),
             Event::PermissionRequest { request_id, tool, risk, .. } => {
-                self.pending = Some(PendingPermission { request_id, tool, risk });
+                self.ask_permission(PendingPermission {
+                    request_id,
+                    tool,
+                    risk,
+                    worker: None,
+                });
             }
             Event::CompletionUpdate { state, detail } => {
                 self.completion = Some(state);
@@ -511,22 +995,41 @@ impl ChatState {
                 }
             }
             Event::TurnComplete { token_usage } => {
+                if !self.cancel_requested
+                    && self.turn_started.is_some_and(|t| t.elapsed() >= BELL_AFTER)
+                {
+                    self.bell = true;
+                }
+                if self.cancel_requested {
+                    self.restore_queued("the turn was cancelled");
+                }
                 self.busy = false;
                 self.finished_turn = true;
+                self.queue_due = true;
                 self.turn_started = None;
                 self.cancel_requested = false;
-                self.pending = None;
+                // The main agent's prompt ends with its turn; a worker's waits for an answer.
+                if self.pending.as_ref().is_some_and(|p| p.worker.is_none()) {
+                    self.pending = self.pending_more.pop_front();
+                }
                 if let Some(u) = token_usage {
                     self.usage.input_tokens += u.input_tokens;
                     self.usage.output_tokens += u.output_tokens;
                     self.usage.cache_read_tokens += u.cache_read_tokens;
+                    self.usage.cache_write_tokens += u.cache_write_tokens;
+                    self.usage.cache_write_1h_tokens += u.cache_write_1h_tokens;
+                    // How full the context is now (not a sum).
+                    if u.context_window > 0 {
+                        self.usage.context_tokens = u.context_tokens;
+                        self.usage.context_window = u.context_window;
+                    }
                     if u.model.is_some() {
                         self.usage.model = u.model;
                     }
                 }
             }
             Event::Error { error } => {
-                let hint = crate::model_hint::model_error_hint(
+                let hint = crate::model_hint::error_hint(
                     &error,
                     self.model.as_deref().unwrap_or_default(),
                 );
@@ -537,6 +1040,7 @@ impl ChatState {
                 if self.goal.take().is_some() {
                     self.notice("goal stopped by the error (/goal <condition> to resume)");
                 }
+                self.restore_queued("the turn failed");
                 self.busy = false;
                 self.turn_started = None;
                 self.cancel_requested = false;
@@ -805,12 +1309,32 @@ impl ChatState {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if ctrl && key.code == KeyCode::Char('c') {
+            if let Some((_, stop)) = &self.shell_running {
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                return Action::None;
+            }
             if self.busy && !self.cancel_requested {
                 self.cancel_requested = true;
                 return Action::Cancel;
             }
-            return Action::Quit;
+            if self.busy {
+                return Action::Quit; // the cancel did not take: a way out
+            }
+            if !self.input.is_empty() {
+                // Clear, but keep it reachable with Up.
+                let t = self.input.text().to_string();
+                self.history.push(&t);
+                self.input.clear();
+                self.quit_armed = None;
+                return Action::None;
+            }
+            if self.quit_armed.is_some_and(|t| t.elapsed() < QUIT_WINDOW) {
+                return Action::Quit;
+            }
+            self.quit_armed = Some(Instant::now());
+            return Action::None;
         }
+        self.quit_armed = None;
         if ctrl && key.code == KeyCode::Char('l') {
             return Action::Redraw;
         }
@@ -827,7 +1351,7 @@ impl ChatState {
             return match d {
                 Some(d) => {
                     let id = p.request_id.clone();
-                    self.pending = None;
+                    self.pending = self.pending_more.pop_front();
                     Action::Permission(id, d)
                 }
                 None => Action::None,
@@ -896,6 +1420,14 @@ impl ChatState {
                 self.input.word_right();
                 Action::None
             }
+            KeyCode::BackTab => {
+                self.set_mode(self.mode.next());
+                Action::None
+            }
+            KeyCode::Esc if self.input.is_empty() && self.busy && !self.cancel_requested => {
+                self.cancel_requested = true;
+                Action::Cancel
+            }
             KeyCode::Esc => {
                 self.input.clear();
                 Action::None
@@ -917,8 +1449,25 @@ impl ChatState {
                 if text.is_empty() {
                     return Action::None;
                 }
+                if let Some(cmd) = text.strip_prefix('!').map(str::trim) {
+                    if cmd.is_empty() {
+                        return Action::None;
+                    }
+                    if self.busy || self.shell_running.is_some() {
+                        self.notice("something is running: run ! commands when it is done");
+                        return Action::None;
+                    }
+                    let cmd = cmd.to_string();
+                    self.history.push(&text);
+                    self.input.clear();
+                    return Action::Shell(cmd);
+                }
                 if let Some(cmd) = parse_command(&text) {
                     self.input.clear();
+                    if let Command::Mode(arg) = &cmd {
+                        self.mode_command(arg.as_deref());
+                        return Action::None;
+                    }
                     if cmd == Command::Help {
                         let t = help_text(&self.catalog);
                         self.notice(t);
@@ -927,8 +1476,9 @@ impl ChatState {
                     return Action::Command(cmd);
                 }
                 if self.busy {
-                    self.notice("a turn is in progress (Ctrl-C to cancel)");
-                    return Action::None;
+                    self.history.push(&text);
+                    self.input.clear();
+                    return Action::Steer(text);
                 }
                 self.input.clear();
                 Action::Submit(text)
@@ -967,6 +1517,12 @@ impl ChatState {
             }
             KeyCode::End => {
                 self.input.end();
+                Action::None
+            }
+            KeyCode::Up if self.input.is_empty() && !self.queued.is_empty() => {
+                // Take the last queued message back to edit it.
+                let t = self.queued.pop().unwrap_or_default();
+                self.input.set(&t);
                 Action::None
             }
             KeyCode::Up => {
@@ -1135,7 +1691,383 @@ mod tests {
         assert_eq!(s.on_key(ctrl('c')), Action::Cancel);
         assert_eq!(s.on_key(ctrl('c')), Action::Quit);
         let mut idle = st();
+        assert_eq!(idle.on_key(ctrl('c')), Action::None);
+        assert!(idle.input_title().contains("again to quit"));
         assert_eq!(idle.on_key(ctrl('c')), Action::Quit);
+    }
+
+    #[test]
+    fn shift_tab_and_slash_mode_switch_the_permission_mode() {
+        use pipishrimp_protocol::PermissionMode as P;
+        let mut s = st();
+        assert_eq!(s.mode, ChatMode::Turbo);
+        assert_eq!(s.mode.permission(), P::AllowAll);
+        assert_eq!(s.mode.prompt_suffix(), None);
+        s.on_key(key(KeyCode::BackTab));
+        assert_eq!(s.mode, ChatMode::Plan);
+        assert_eq!(s.mode.permission(), P::AllowReadOnly);
+        assert!(s.mode.prompt_suffix().unwrap().contains("PLAN MODE"));
+        s.on_key(key(KeyCode::BackTab));
+        assert_eq!((s.mode, s.mode.permission()), (ChatMode::Ask, P::Ask));
+        s.on_key(key(KeyCode::BackTab));
+        assert_eq!(
+            (s.mode, s.mode.permission()),
+            (ChatMode::ReadOnly, P::AllowReadOnly)
+        );
+        s.on_key(key(KeyCode::BackTab));
+        assert_eq!(s.mode, ChatMode::Turbo);
+
+        type_str(&mut s, "/mode plan");
+        assert_eq!(s.on_key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(s.mode, ChatMode::Plan);
+        assert!(matches!(s.blocks.last(), Some(Block::Notice(n)) if n.starts_with("mode plan:")));
+        type_str(&mut s, "/mode sideways");
+        s.on_key(key(KeyCode::Enter));
+        assert_eq!(s.mode, ChatMode::Plan, "an unknown mode changes nothing");
+        assert!(matches!(s.blocks.last(), Some(Block::Notice(n)) if n.contains("unknown mode")));
+        type_str(&mut s, "/mode");
+        s.on_key(key(KeyCode::Enter));
+        assert!(
+            matches!(s.blocks.last(), Some(Block::Notice(n)) if n.contains("Shift-Tab cycles"))
+        );
+        // Typing is unaffected: Shift-Tab never inserts anything.
+        assert!(s.input.is_empty());
+    }
+
+    #[test]
+    fn bang_runs_a_shell_command_and_its_output_rides_with_the_next_message() {
+        let mut s = st();
+        type_str(&mut s, "!git status");
+        assert_eq!(
+            s.on_key(key(KeyCode::Enter)),
+            Action::Shell("git status".into())
+        );
+        assert!(s.input.is_empty());
+        s.shell_done("git status", "On branch main\nnothing to commit\n", Some(0));
+        assert!(
+            matches!(s.blocks.last(), Some(Block::Tool { name, result: Some((_, false)), .. }) if name == "!")
+        );
+        let p = s.with_shell_context("why is it clean?");
+        assert!(p.starts_with("I ran these commands myself:\n<shell command=\"git status\" exit=\"0\">\nOn branch main"), "{p}");
+        assert!(p.ends_with("</shell>\n\nwhy is it clean?"), "{p}");
+        assert_eq!(s.with_shell_context("again"), "again", "sent once");
+        // while a turn runs: not run
+        s.begin_turn("x");
+        type_str(&mut s, "!ls");
+        assert_eq!(s.on_key(key(KeyCode::Enter)), Action::None);
+        // a lone ! is nothing
+        s.busy = false;
+        s.input.clear();
+        type_str(&mut s, "!");
+        assert_eq!(s.on_key(key(KeyCode::Enter)), Action::None);
+    }
+
+    #[test]
+    fn a_long_turn_or_a_prompt_rings_the_bell_a_short_or_cancelled_one_does_not() {
+        let mut s = st();
+        s.begin_turn("quick");
+        s.apply_event(env(Event::TurnComplete { token_usage: None }));
+        assert!(!s.bell);
+        s.begin_turn("slow");
+        s.turn_started = Some(Instant::now() - BELL_AFTER);
+        s.apply_event(env(Event::TurnComplete { token_usage: None }));
+        assert!(std::mem::take(&mut s.bell));
+        s.begin_turn("slow, cancelled");
+        s.turn_started = Some(Instant::now() - BELL_AFTER);
+        s.on_key(ctrl('c'));
+        s.apply_event(env(Event::TurnComplete { token_usage: None }));
+        assert!(!s.bell);
+        s.apply_event(env(Event::PermissionRequest {
+            request_id: "r".into(),
+            tool: ToolCall {
+                id: "c".into(),
+                name: "write_file".into(),
+                arguments: "{}".into(),
+            },
+            risk: RiskLevel::Medium,
+            suggested_scope: None,
+        }));
+        assert!(s.bell);
+    }
+
+    #[test]
+    fn the_transcript_exports_as_markdown() {
+        let mut s = st();
+        s.session_id = Some("abc".into());
+        s.blocks = vec![
+            Block::User("fix the bug".into()),
+            Block::Reasoning("thinking".into()),
+            Block::Tool {
+                id: "1".into(),
+                name: "execute_command".into(),
+                args: r#"{"command":"cargo test"}"#.into(),
+                result: Some(("...".into(), true)),
+                collapsed: true,
+            },
+            Block::Assistant("Fixed it.".into()),
+            Block::Diff("-a\n+b".into()),
+        ];
+        let md = s.transcript_markdown();
+        assert!(
+            md.starts_with("# pipishrimp conversation\n\nSession `abc`"),
+            "{md}"
+        );
+        assert!(md.contains("\n## You\n\nfix the bug\n"), "{md}");
+        assert!(
+            md.contains("- `execute_command: cargo test` (failed)"),
+            "{md}"
+        );
+        assert!(md.contains("\n## Agent\n\nFixed it.\n"), "{md}");
+        assert!(md.contains("```diff\n-a\n+b\n```"), "{md}");
+        assert!(!md.contains("thinking"));
+    }
+
+    #[test]
+    fn a_steered_message_shows_at_once_and_one_the_turn_missed_comes_back() {
+        let mut s = st();
+        s.begin_turn("work");
+        type_str(&mut s, "use tabs");
+        let Action::Steer(t) = s.on_key(key(KeyCode::Enter)) else {
+            panic!("not steered")
+        };
+        s.steered(t, true);
+        assert!(matches!(s.blocks.last(), Some(Block::User(u)) if u == "use tabs"));
+        assert!(s.queued.is_empty());
+        s.apply_event(env(Event::StatusUpdate {
+            message: format!("{}use tabs", pipishrimp_core::NOT_INJECTED_PREFIX),
+        }));
+        assert_eq!(s.input.text(), "use tabs");
+        assert!(
+            !s.blocks
+                .iter()
+                .any(|b| matches!(b, Block::User(u) if u == "use tabs")),
+            "an undelivered message leaves the transcript"
+        );
+    }
+
+    #[test]
+    fn a_plan_call_shows_as_a_checklist_and_its_result_is_hidden() {
+        let mut s = st();
+        s.apply_event(env(Event::ToolCall {
+            tool: ToolCall {
+                id: "p1".into(),
+                name: "update_plan".into(),
+                arguments: r#"{"steps":[{"step":"read the code","status":"completed"},{"step":"fix it","status":"in_progress"}]}"#.into(),
+            },
+        }));
+        assert_eq!(
+            s.blocks.last(),
+            Some(&Block::Plan(vec![
+                ("read the code".into(), "completed".into()),
+                ("fix it".into(), "in_progress".into())
+            ]))
+        );
+        s.apply_event(env(Event::ToolResult {
+            id: "p1".into(),
+            content: "plan updated".into(),
+            is_error: false,
+            images: vec![],
+        }));
+        assert!(matches!(s.blocks.last(), Some(Block::Plan(_))));
+        assert!(s
+            .transcript_markdown()
+            .contains("- [x] read the code\n- [ ] fix it"));
+    }
+
+    #[test]
+    fn ctrl_c_clears_typed_text_first_and_up_brings_it_back() {
+        let mut s = st();
+        type_str(&mut s, "half a thought");
+        assert_eq!(s.on_key(ctrl('c')), Action::None);
+        assert!(s.input.is_empty());
+        // Clearing does not arm the quit: one more press only arms it.
+        assert_eq!(s.on_key(ctrl('c')), Action::None);
+        s.on_key(key(KeyCode::Up));
+        assert_eq!(s.input.text(), "half a thought");
+    }
+
+    #[test]
+    fn a_key_between_two_ctrl_c_disarms_the_quit() {
+        let mut s = st();
+        assert_eq!(s.on_key(ctrl('c')), Action::None);
+        s.on_key(key(KeyCode::Left));
+        assert_eq!(s.on_key(ctrl('c')), Action::None);
+        s.quit_armed = Some(Instant::now() - QUIT_WINDOW);
+        assert_eq!(s.on_key(ctrl('c')), Action::None, "too late: arms again");
+    }
+
+    #[test]
+    fn enter_while_busy_queues_and_the_queue_is_sent_after_the_turn() {
+        let mut s = st();
+        s.begin_turn("first");
+        type_str(&mut s, "also do b");
+        assert_eq!(
+            s.on_key(key(KeyCode::Enter)),
+            Action::Steer("also do b".into())
+        );
+        // the core had no running turn to take it: queued
+        s.steered("also do b".into(), false);
+        type_str(&mut s, "and c");
+        assert_eq!(s.on_key(key(KeyCode::Enter)), Action::Steer("and c".into()));
+        s.steered("and c".into(), false);
+        assert!(s.input.is_empty());
+        assert!(s.input_title().contains("2 queued"));
+        assert_eq!(s.queued_after_turn(), None, "not while the turn runs");
+        s.apply_event(env(Event::TurnComplete { token_usage: None }));
+        assert_eq!(s.queued_after_turn().as_deref(), Some("also do b\n\nand c"));
+        assert_eq!(s.queued_after_turn(), None);
+    }
+
+    #[test]
+    fn up_on_an_empty_input_takes_the_queued_message_back() {
+        let mut s = st();
+        s.begin_turn("first");
+        type_str(&mut s, "oops, typo");
+        if let Action::Steer(t) = s.on_key(key(KeyCode::Enter)) {
+            s.steered(t, false);
+        }
+        s.on_key(key(KeyCode::Up));
+        assert_eq!(s.input.text(), "oops, typo");
+        assert!(s.queued.is_empty());
+    }
+
+    #[test]
+    fn a_cancelled_or_failed_turn_puts_the_queue_back_in_the_input() {
+        let mut s = st();
+        s.begin_turn("first");
+        type_str(&mut s, "next");
+        if let Action::Steer(t) = s.on_key(key(KeyCode::Enter)) {
+            s.steered(t, false);
+        }
+        assert_eq!(s.on_key(ctrl('c')), Action::Cancel);
+        s.apply_event(env(Event::TurnComplete { token_usage: None }));
+        assert_eq!(s.queued_after_turn(), None);
+        assert_eq!(s.input.text(), "next");
+
+        let mut s = st();
+        s.begin_turn("first");
+        type_str(&mut s, "next");
+        if let Action::Steer(t) = s.on_key(key(KeyCode::Enter)) {
+            s.steered(t, false);
+        }
+        s.apply_event(env(Event::Error {
+            error: "boom".into(),
+        }));
+        assert_eq!(s.input.text(), "next");
+        assert!(s.queued.is_empty());
+    }
+
+    #[test]
+    fn a_queue_that_meets_a_core_started_turn_waits_for_its_end() {
+        let mut s = st();
+        s.queued.push("next".into());
+        // what try_send_user_turn leaves behind when the core is busy with its own turn
+        s.begin_turn("next");
+        s.queued.clear();
+        s.busy = false;
+        s.blocks
+            .push(Block::Error("session x already has a running turn".into()));
+        s.requeue_after_failed_send("next".into());
+        assert_eq!(s.queued, vec!["next".to_string()]);
+        assert!(s.busy);
+        assert!(!s
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::Error(_) | Block::User(_))));
+        s.apply_event(env(Event::TurnComplete { token_usage: None }));
+        assert_eq!(s.queued_after_turn().as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn a_queue_that_cannot_be_sent_for_another_reason_goes_back_to_the_input() {
+        let mut s = st();
+        s.blocks.push(Block::Error("not connected".into()));
+        s.requeue_after_failed_send("next".into());
+        assert!(s.queued.is_empty() && !s.busy);
+        assert_eq!(s.input.text(), "next");
+    }
+
+    #[test]
+    fn switching_session_puts_the_queue_back_in_the_input() {
+        let mut s = st();
+        s.begin_turn("first");
+        type_str(&mut s, "do it in this session");
+        if let Action::Steer(t) = s.on_key(key(KeyCode::Enter)) {
+            s.steered(t, false);
+        }
+        s.reset_session("other".into());
+        assert!(s.queued.is_empty());
+        assert_eq!(s.input.text(), "do it in this session");
+        s.apply_event(EventEnvelope {
+            session_id: "other".into(),
+            ..env(Event::TurnComplete { token_usage: None })
+        });
+        assert_eq!(s.queued_after_turn(), None);
+    }
+
+    #[test]
+    fn a_workers_permission_request_is_asked_in_the_main_prompt_and_queued_behind_others() {
+        let mut s = st();
+        s.session_id = Some("main".into());
+        s.agents.started_as(
+            "a1",
+            "w1",
+            pipishrimp_protocol::AgentRole::Code,
+            None,
+            "m",
+            "task one",
+        );
+        s.agents.started_as(
+            "a2",
+            "w2",
+            pipishrimp_protocol::AgentRole::Code,
+            None,
+            "m",
+            "task two",
+        );
+        let ask = |sid: &str, rid: &str| EventEnvelope {
+            session_id: sid.into(),
+            ..env(Event::PermissionRequest {
+                request_id: rid.into(),
+                tool: ToolCall {
+                    id: "c".into(),
+                    name: "write_file".into(),
+                    arguments: "{}".into(),
+                },
+                risk: RiskLevel::Medium,
+                suggested_scope: None,
+            })
+        };
+        s.apply_event(ask("w1", "r1"));
+        s.apply_event(ask("w2", "r2"));
+        assert_eq!(s.pending.as_ref().unwrap().worker.as_deref(), Some("a1"));
+        // the main turn ending does not drop a worker's question
+        s.apply_event(EventEnvelope {
+            session_id: "main".into(),
+            ..env(Event::TurnComplete { token_usage: None })
+        });
+        assert_eq!(s.pending.as_ref().unwrap().request_id, "r1");
+        assert_eq!(
+            s.on_key(key(KeyCode::Char('y'))),
+            Action::Permission("r1".into(), PermissionDecision::AllowOnce)
+        );
+        assert_eq!(s.pending.as_ref().unwrap().request_id, "r2");
+        assert_eq!(
+            s.on_key(key(KeyCode::Char('n'))),
+            Action::Permission("r2".into(), PermissionDecision::Deny)
+        );
+        assert!(s.pending.is_none());
+    }
+
+    #[test]
+    fn esc_cancels_a_running_turn_only_when_the_input_is_empty() {
+        let mut s = st();
+        s.begin_turn("first");
+        type_str(&mut s, "draft");
+        assert_eq!(s.on_key(key(KeyCode::Esc)), Action::None);
+        assert!(s.input.is_empty());
+        assert_eq!(s.on_key(key(KeyCode::Esc)), Action::Cancel);
+        assert_eq!(s.on_key(key(KeyCode::Esc)), Action::None, "only once");
     }
 
     #[test]
@@ -1611,7 +2543,8 @@ mod tests {
         assert_eq!(s.agents.view.as_deref(), Some("a2"));
         s.on_key(key(KeyCode::Right));
         assert_eq!(s.agents.view.as_deref(), Some("a1"));
-        // Ctrl-C still works from the overlay
+        // Ctrl-C still works from the overlay (twice to quit)
+        assert_eq!(s.on_key(ctrl('c')), Action::None);
         assert_eq!(s.on_key(ctrl('c')), Action::Quit);
     }
 

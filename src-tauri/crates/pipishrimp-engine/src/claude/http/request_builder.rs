@@ -88,13 +88,17 @@ fn is_tool_result(message: &Message) -> bool {
         && (message.content.starts_with("__TOOL_RESULT__:") || message.tool_call_id.is_some())
 }
 
-/// Images on tool results (screenshots) only go to providers that read images; the
-/// others get a note instead, so the request stays valid.
+/// Images (tool screenshots, pictures sent with a message) only go to providers that read
+/// images; the others get a note instead, so the request stays valid.
 fn tool_images_for<'a>(
     config: &ResolvedProviderConfig,
     messages: &'a [Message],
 ) -> Cow<'a, [Message]> {
-    let unsupported = |m: &Message| is_tool_result(m) && has_image_attachments(m);
+    // Tool screenshots and images sent with a message alike.
+    // For a custom endpoint vision is only guessed from the model name: there a picture the
+    // user sent is tried (an endpoint that refuses it is retried without, see the core client).
+    let guessed = config.provider_id == ProviderId::Custom;
+    let unsupported = |m: &Message| has_image_attachments(m) && (is_tool_result(m) || !guessed);
     if config.capabilities.supports_vision || !messages.iter().any(unsupported) {
         return Cow::Borrowed(messages);
     }

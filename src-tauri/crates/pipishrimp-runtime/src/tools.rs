@@ -27,7 +27,8 @@ pub const EXPOSED_TOOLS: &[(&str, RiskLevel)] = &[
     ("path_exists", RiskLevel::Low),
     ("search_files", RiskLevel::Low),
     ("glob_search", RiskLevel::Low),
-    ("grep_files", RiskLevel::Low),
+    // Not `grep_files`: search_files already falls back to grep, and a second search tool
+    // only gave the model a choice to get wrong.
     ("write_file", RiskLevel::Medium),
     ("edit_file", RiskLevel::Medium),
     ("create_directory", RiskLevel::Medium),
@@ -36,12 +37,22 @@ pub const EXPOSED_TOOLS: &[(&str, RiskLevel)] = &[
     ("pdf_read", RiskLevel::Low),
     ("arxiv_search", RiskLevel::Low),
     (WORKSPACE_TOOL, RiskLevel::Low),
+    (PLAN_TOOL, RiskLevel::Low),
     (LOAD_SKILL_TOOL, RiskLevel::Low),
 ];
 
 /// Answered by the executor itself: the SKILL.md body of an enabled plugin skill.
 /// Takes only a skill `name`, never a path. Listed only when a plugin provides skills.
 pub const LOAD_SKILL_TOOL: &str = "load_skill";
+
+/// Answered by the executor itself: the agent's checklist for a multi-step task. Clients show
+/// it from the call's arguments; nothing is stored besides the conversation.
+/// `PIPISHRIMP_NO_PLAN_TOOL=1` leaves it out.
+pub const PLAN_TOOL: &str = "update_plan";
+
+fn plan_tool_disabled() -> bool {
+    std::env::var("PIPISHRIMP_NO_PLAN_TOOL").is_ok_and(|v| v == "1")
+}
 
 /// Answered by the executor itself (no registry handler): the session's work dir.
 pub const WORKSPACE_TOOL: &str = "get_current_workspace";
@@ -180,6 +191,42 @@ impl ToolExecutor for EngineToolExecutor {
                         deferred: None,
                     });
                 }
+                if *name == PLAN_TOOL {
+                    if plan_tool_disabled() {
+                        return None;
+                    }
+                    return Some(ToolSpec {
+                        name: PLAN_TOOL.to_string(),
+                        description: "Keep a checklist for a task with several steps: send the whole list each time, \
+                            with each step's status. Mark a step in_progress before working on it and completed when it is done; \
+                            one step in_progress at a time. Not for simple one- or two-step tasks."
+                            .into(),
+                        input_schema: serde_json::json!({
+                            "type": "object",
+                            "properties": {
+                                "steps": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "step": {"type": "string", "description": "What to do, a few words"},
+                                            "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}
+                                        },
+                                        "required": ["step", "status"],
+                                        "additionalProperties": false
+                                    }
+                                }
+                            },
+                            "required": ["steps"],
+                            "additionalProperties": false
+                        }),
+                        read_only: true,
+                        risk: *risk,
+                        grant_group: None,
+                        deferred: None,
+                    });
+                }
                 if *name == WORKSPACE_TOOL {
                     return Some(ToolSpec {
                         name: WORKSPACE_TOOL.to_string(),
@@ -231,6 +278,9 @@ impl ToolExecutor for EngineToolExecutor {
         }
         if call.name == LOAD_SKILL_TOOL {
             return Ok(self.load_skill(&call.arguments));
+        }
+        if call.name == PLAN_TOOL {
+            return Ok(plan_reply(&call.arguments));
         }
         let mut args: Value = match serde_json::from_str(&call.arguments) {
             Ok(v) => v,
@@ -377,7 +427,6 @@ mod tests {
             "path_exists",
             "search_files",
             "glob_search",
-            "grep_files",
             "pdf_read",
             "arxiv_search",
         ] {
@@ -744,5 +793,63 @@ mod paper_tool_tests {
         }
         assert!(!o.is_error, "{}", o.content);
         assert!(o.content.contains("Label smoothing"), "{}", o.content);
+    }
+}
+
+/// The answer to `update_plan`: a one-line confirmation (the plan itself is in the call).
+fn plan_reply(arguments: &str) -> ToolOutput {
+    let v: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+    let Some(steps) = v
+        .get("steps")
+        .and_then(|s| s.as_array())
+        .filter(|s| !s.is_empty())
+    else {
+        return ToolOutput::error("update_plan needs `steps`: a list of {step, status}");
+    };
+    let status = |s: &Value| {
+        s.get("status")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    if let Some(bad) = steps.iter().find(|s| {
+        s.get("step").and_then(|x| x.as_str()).is_none()
+            || !["pending", "in_progress", "completed"].contains(&status(s).as_str())
+    }) {
+        return ToolOutput::error(format!(
+            "update_plan: every step needs a `step` text and a status of pending, in_progress or completed (got {bad})"
+        ));
+    }
+    let done = steps.iter().filter(|s| status(s) == "completed").count();
+    let active = steps.iter().filter(|s| status(s) == "in_progress").count();
+    let mut text = format!("plan updated: {done} of {} steps completed", steps.len());
+    if active > 1 {
+        text.push_str("; note: keep only one step in_progress at a time");
+    }
+    ToolOutput::ok(text)
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+
+    #[test]
+    fn the_plan_tool_confirms_and_nudges() {
+        let ok = plan_reply(
+            r#"{"steps":[{"step":"a","status":"completed"},{"step":"b","status":"in_progress"},{"step":"c","status":"pending"}]}"#,
+        );
+        assert!(!ok.is_error);
+        assert_eq!(ok.content, "plan updated: 1 of 3 steps completed");
+        let two = plan_reply(
+            r#"{"steps":[{"step":"a","status":"in_progress"},{"step":"b","status":"in_progress"}]}"#,
+        );
+        assert!(two.content.contains("only one step in_progress"));
+        assert!(plan_reply("{}").is_error);
+        let spec = EngineToolExecutor::new()
+            .list_tools()
+            .into_iter()
+            .find(|s| s.name == PLAN_TOOL)
+            .unwrap();
+        assert!(spec.read_only);
     }
 }

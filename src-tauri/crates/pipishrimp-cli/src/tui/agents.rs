@@ -141,10 +141,12 @@ fn est_lines(b: &Block) -> usize {
         | Block::Assistant(t)
         | Block::Reasoning(t)
         | Block::Notice(t)
-        | Block::Error(t) => t.matches('\n').count() + 1,
+        | Block::Error(t)
+        | Block::Diff(t) => t.matches('\n').count() + 1,
         Block::Tool { .. } => 2,
         Block::Agent { .. } => 1,
         Block::Usage(_) => 5,
+        Block::Plan(steps) => steps.len(),
     }
 }
 
@@ -677,6 +679,13 @@ impl Agents {
 
     /// Route an event delivered under a worker's own session id into its transcript.
     /// Returns true when `session_id` belongs to a worker (the event is consumed).
+    /// The worker running under this session id.
+    pub fn worker_by_session(&self, session_id: &str) -> Option<&Worker> {
+        self.workers
+            .iter()
+            .find(|w| !w.session_id.is_empty() && w.session_id == session_id)
+    }
+
     pub fn route_worker_event(&mut self, session_id: &str, ev: &Event) -> bool {
         let Some(w) = self
             .workers

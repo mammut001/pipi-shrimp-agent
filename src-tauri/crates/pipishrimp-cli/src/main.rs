@@ -22,6 +22,8 @@ Examples:
   pipishrimp run \"make the flaky tests stable\" --goal \"npm test passes 3 times in a row\"
                                      run a task headless; exit code 0 only if the command passes
   pipishrimp run \"summarize README.md\" --quiet > summary.txt
+  pipishrimp run -c \"now add tests for it\"   continue this folder's last session
+  git diff | pipishrimp run \"review this change\"   piped input is attached as context
   pipishrimp run \"fix the bug\" --json | jq .type
   pipishrimp config show             show provider, model, base URL and whether a key is stored
   pipishrimp models                  list available models (newest first)
@@ -37,16 +39,30 @@ Examples:
   pipishrimp plugin update --check   show which installed plugins have a newer version
   pipishrimp plugin list             installed plugins; also: info|enable|disable|remove|update|refresh|pack
   pipishrimp run \"/review the auth module\"   run a plugin slash command headless (--no-plugins disables)
+  pipishrimp mcp add github --pass-env GITHUB_TOKEN -- npx -y @modelcontextprotocol/server-github
+                                     use an MCP server (installed as a plugin)
   pipishrimp doctor                  check config, keychain, provider reachability and storage
   pipishrimp logout --provider groq  forget a saved key
+  pipishrimp completions zsh         print tab completion for bash, zsh, fish, elvish or powershell
 
 Exit codes for `run`: 0 ok/accepted, 1 failed/rejected, 2 usage error.
 Set PIPISHRIMP_VERBOSE=1 to see engine diagnostics on stderr.";
+
+/// `pipishrimp --version`: the version, then the commit and target it was built from.
+const LONG_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "\ncommit: ",
+    env!("PIPISHRIMP_GIT_SHA"),
+    "\ntarget: ",
+    env!("PIPISHRIMP_BUILD_TARGET"),
+    "\nhomepage: https://github.com/mammut001/pipi-shrimp-agent"
+);
 
 #[derive(Parser)]
 #[command(
     name = "pipishrimp",
     version,
+    long_version = LONG_VERSION,
     about = "pipishrimp agent CLI: chat with a coding agent in your terminal, or run tasks headless",
     after_help = HELP_EXAMPLES
 )]
@@ -244,6 +260,27 @@ enum TrustCmd {
 }
 
 #[derive(Subcommand)]
+enum McpCmd {
+    /// Add (or replace) an MCP server, installed as a one-server plugin named <NAME>
+    Add {
+        /// Name for the server (lowercase letters, digits, -); its tools are <NAME>__mcp__<tool>
+        name: String,
+        /// `-e KEY=VALUE`: a variable for the server (stored in its plugin.toml)
+        #[arg(short = 'e', long = "env", value_name = "KEY=VALUE")]
+        env: Vec<String>,
+        /// A variable passed through from your environment (for tokens and keys)
+        #[arg(long = "pass-env", value_name = "KEY")]
+        pass_env: Vec<String>,
+        /// Seconds one tool call may take (1-300)
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+        /// The server's command and arguments, after `--`
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum PricingCmd {
     /// Which price table is in use and how old it is
     Status,
@@ -258,11 +295,31 @@ enum PricingCmd {
 enum Command {
     /// Run a task headless and exit (exit code reflects acceptance result)
     Run {
-        /// The task; `-` reads it from stdin
+        /// The task; `-` reads it from stdin. Piped input with a task is attached to it as
+        /// context (`git diff | pipishrimp run "review this"`).
         prompt: String,
-        /// Print each event as one JSON line on stdout
+        /// Print each event as one JSON line on stdout, then one `{"type":"result",...}` record
         #[arg(long)]
         json: bool,
+        /// Continue this folder's most recent session (its conversation is the context)
+        #[arg(short = 'c', long = "continue", conflicts_with = "session")]
+        continue_session: bool,
+        /// Continue this session (an id from `/sessions` or a `--json` result's sessionId)
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Run in this folder instead of the current one (like `git -C`)
+        #[arg(short = 'C', long = "cd", value_name = "DIR")]
+        cd: Option<std::path::PathBuf>,
+        /// An image to send with the task (png, jpg, gif, webp; repeatable)
+        #[arg(long = "image", value_name = "FILE")]
+        images: Vec<std::path::PathBuf>,
+        /// Extra instructions added to the system prompt for this run
+        #[arg(long, value_name = "TEXT")]
+        append_system_prompt: Option<String>,
+        /// Do not attach piped stdin to the task (for `while read` loops and wrappers that leave
+        /// stdin open; also PIPISHRIMP_NO_STDIN=1)
+        #[arg(long)]
+        no_stdin: bool,
         /// Command that must pass for the run to count as accepted (repeatable)
         #[arg(long = "accept", value_name = "CMD")]
         accept: Vec<String>,
@@ -369,6 +426,18 @@ enum Command {
         #[command(subcommand)]
         action: ResearchCmd,
     },
+    /// Use an MCP server: `pipishrimp mcp add github -- npx -y @modelcontextprotocol/server-github`
+    Mcp {
+        #[command(subcommand)]
+        action: McpCmd,
+    },
+    /// Print the man page (roff): `pipishrimp man | man -l -`
+    Man,
+    /// Print a shell completion script (`pipishrimp completions zsh > ~/.zfunc/_pipishrimp`)
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
     /// Serve the core protocol over stdio for GUI clients
     Serve,
     /// Hidden: the chat UI against a scripted fake orchestrator core (no model, no network)
@@ -451,6 +520,11 @@ async fn real_main(cli: Cli) -> i32 {
             if cli.continue_session {
                 tui::app::request_continue();
             }
+            let version = env!("CARGO_PKG_VERSION");
+            if let Some(n) = pipishrimp_cli::update_check::notice(version) {
+                tui::app::set_startup_notice(n);
+            }
+            pipishrimp_cli::update_check::refresh_in_background(version);
             let store: Arc<dyn secrets::SecretStore> = Arc::from(secrets::default_store());
             pipishrimp_cli::cost::use_chat_cache_ttl();
             report(async {
@@ -647,6 +721,49 @@ async fn real_main(cli: Cli) -> i32 {
         ),
         Some(Command::Plugin { action }) => plugin(action).await,
         Some(Command::Research { action }) => research(action).await,
+        Some(Command::Mcp {
+            action:
+                McpCmd::Add {
+                    name,
+                    env,
+                    pass_env,
+                    timeout,
+                    command,
+                },
+        }) => pipishrimp_cli::mcp_add::add(
+            &pipishrimp_cli::mcp_add::McpAdd {
+                name,
+                command,
+                env,
+                pass_env,
+                timeout_secs: timeout,
+            },
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        ),
+        Some(Command::Man) => {
+            use clap::CommandFactory;
+            let mut buf = Vec::new();
+            match clap_mangen::Man::new(Cli::command()).render(&mut buf) {
+                Ok(()) => {
+                    let _ = std::io::stdout().write_all(&buf);
+                    EXIT_OK
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    EXIT_FAILED
+                }
+            }
+        }
+        Some(Command::Completions { shell }) => {
+            use clap::CommandFactory;
+            let mut cmd = Cli::command();
+            let mut buf = Vec::new();
+            clap_complete::generate(shell, &mut cmd, "pipishrimp", &mut buf);
+            // `| head` closing the pipe early is not an error worth a panic.
+            let _ = std::io::stdout().write_all(&buf);
+            EXIT_OK
+        }
         Some(Command::Serve) => {
             // stdout carries the protocol; diagnostics go to stderr.
             report(async {
@@ -660,6 +777,12 @@ async fn real_main(cli: Cli) -> i32 {
         Some(Command::Run {
             prompt,
             json,
+            continue_session,
+            session,
+            cd,
+            images,
+            append_system_prompt,
+            no_stdin,
             accept,
             permission_mode,
             provider,
@@ -672,6 +795,12 @@ async fn real_main(cli: Cli) -> i32 {
             max_rounds,
             goal,
         }) => {
+            if let Some(dir) = &cd {
+                if let Err(e) = std::env::set_current_dir(dir) {
+                    eprintln!("error: cannot work in {}: {e}", dir.display());
+                    return EXIT_USAGE;
+                }
+            }
             let prompt = if prompt == "-" {
                 let mut text = String::new();
                 match std::io::Read::read_to_string(&mut std::io::stdin(), &mut text) {
@@ -679,6 +808,28 @@ async fn real_main(cli: Cli) -> i32 {
                     Err(e) => {
                         eprintln!("error: could not read the prompt from stdin: {e}");
                         return EXIT_USAGE;
+                    }
+                }
+            } else if !no_stdin
+                && std::env::var("PIPISHRIMP_NO_STDIN").map_or(true, |v| v != "1")
+                && pipishrimp_cli::stdin_ctx::stdin_is_piped()
+            {
+                // `cat log | pipishrimp run "explain this"`: the input is context for the task.
+                use pipishrimp_cli::stdin_ctx as sc;
+                match sc::read_piped(std::io::stdin(), sc::first_data_timeout(), sc::CAP_BYTES) {
+                    sc::Piped::Data(input, cut) => {
+                        if cut {
+                            eprintln!(
+                                "note: piped input is longer than {} KB; only the start is used",
+                                sc::CAP_BYTES / 1024
+                            );
+                        }
+                        sc::with_context(&prompt, &input, cut)
+                    }
+                    sc::Piped::Nothing => prompt,
+                    sc::Piped::Silent => {
+                        eprintln!("note: no piped input arrived in time; continuing without it (PIPISHRIMP_STDIN_WAIT=<seconds> waits longer for a slow command; --no-stdin or `< /dev/null` skips the wait)");
+                        prompt
                     }
                 }
             } else {
@@ -701,6 +852,25 @@ async fn real_main(cli: Cli) -> i32 {
                     (quiet, verbose),
                     (orchestrate, worker_model),
                     (max_rounds, goal.filter(|g| !g.trim().is_empty())),
+                    append_system_prompt.filter(|t| !t.trim().is_empty()),
+                    {
+                        let mut loaded = Vec::new();
+                        for p in &images {
+                            match pipishrimp_cli::tui::mentions::load_image(p) {
+                                Ok(i) => loaded.push(i),
+                                Err(e) => {
+                                    eprintln!("error: --image {e}");
+                                    return EXIT_USAGE;
+                                }
+                            }
+                        }
+                        loaded
+                    },
+                    match (continue_session, session) {
+                        (_, Some(id)) => pipishrimp_cli::session::SessionPick::Id(id),
+                        (true, None) => pipishrimp_cli::session::SessionPick::Latest,
+                        _ => pipishrimp_cli::session::SessionPick::New,
+                    },
                 )
                 .await
             }
@@ -1003,9 +1173,19 @@ async fn run(
     (quiet, verbose): (bool, bool),
     (orchestrate, worker_model): (bool, Option<String>),
     (max_rounds, goal): (Option<u32>, Option<String>),
+    append_system_prompt: Option<String>,
+    images: Vec<pipishrimp_protocol::ToolImage>,
+    session: pipishrimp_cli::session::SessionPick,
 ) -> i32 {
     let store = secrets::default_store();
     let cfg = config::load().ok().flatten();
+    let setup_failed = |code: i32, msg: String| {
+        eprintln!("error: {msg}");
+        if json {
+            pipishrimp_cli::headless::write_failure_record(&mut std::io::stdout(), code, &msg);
+        }
+        code
+    };
     let resolved = match resolve(
         &ov,
         cfg.as_ref(),
@@ -1014,24 +1194,17 @@ async fn run(
     ) {
         Ok(r) => r,
         Err(e @ (ResolveError::NotConfigured(_) | ResolveError::Invalid(_))) => {
-            eprintln!("error: {e}");
-            return EXIT_USAGE;
+            return setup_failed(EXIT_USAGE, e.to_string());
         }
     };
     exit_on_signal();
     let launcher = match default_launcher() {
         Ok(l) => l,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return EXIT_FAILED;
-        }
+        Err(e) => return setup_failed(EXIT_FAILED, e.to_string()),
     };
     let transport = match launcher.launch() {
         Ok(t) => t,
-        Err(e) => {
-            eprintln!("error: could not start core: {e}");
-            return EXIT_FAILED;
-        }
+        Err(e) => return setup_failed(EXIT_FAILED, format!("could not start core: {e}")),
     };
     let (client, events) = Client::connect(transport);
     let opts = RunOptions {
@@ -1048,6 +1221,9 @@ async fn run(
         ),
         max_tool_rounds: max_rounds,
         goal,
+        session,
+        append_system_prompt,
+        images,
         ..RunOptions::new(prompt, permission_mode)
     };
     run_headless(
@@ -1058,4 +1234,54 @@ async fn run(
         &mut std::io::stderr(),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn man_page_renders_with_the_commands() {
+        let mut buf = Vec::new();
+        clap_mangen::Man::new(Cli::command())
+            .render(&mut buf)
+            .unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(
+            text.starts_with(".ie \\n(.g .ds Aq") || text.contains(".TH pipishrimp"),
+            "{}",
+            &text[..200]
+        );
+        assert!(text.contains("completions") && text.contains("doctor"));
+    }
+
+    #[test]
+    fn long_version_names_the_build() {
+        assert!(LONG_VERSION.starts_with(env!("CARGO_PKG_VERSION")));
+        assert!(LONG_VERSION.contains("\ntarget: "));
+    }
+
+    #[test]
+    fn cli_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn completions_cover_every_shell_and_subcommand() {
+        for shell in [
+            clap_complete::Shell::Bash,
+            clap_complete::Shell::Zsh,
+            clap_complete::Shell::Fish,
+            clap_complete::Shell::Elvish,
+            clap_complete::Shell::PowerShell,
+        ] {
+            let mut buf = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "pipishrimp", &mut buf);
+            let text = String::from_utf8(buf).unwrap();
+            for sub in ["run", "doctor", "plugin", "completions"] {
+                assert!(text.contains(sub), "{shell}: {sub}");
+            }
+        }
+    }
 }

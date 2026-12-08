@@ -88,7 +88,21 @@ fn convert_messages(request: &ChatRequest) -> (Vec<Message>, Option<String>) {
     for m in &request.messages {
         match m.role {
             Role::System => system.push(m.content.clone()),
-            Role::User => out.push(plain("user", m.content.clone())),
+            Role::User => {
+                let mut msg = plain("user", m.content.clone());
+                // Checked like tool images: one a provider rejects would fail every request.
+                let mut ok = Vec::new();
+                for img in &m.images {
+                    match crate::tool_image::check(&img.data) {
+                        Ok(checked) => ok.push(checked),
+                        Err(why) => msg.content.push_str(&format!("\n[image not shown: {why}]")),
+                    }
+                }
+                if !ok.is_empty() {
+                    msg.attachments = Some(ok.iter().map(attachment).collect());
+                }
+                out.push(msg);
+            }
             Role::Assistant => {
                 let mut msg = plain("assistant", m.content.clone());
                 if !m.tool_calls.is_empty() {
@@ -328,11 +342,14 @@ impl LlmClient for EngineLlmClient {
                         output_tokens: resp.usage.output_tokens.max(0) as u64,
                         cache_read_tokens: resp.usage.cache_read_tokens.max(0) as u64,
                         cache_write_tokens: resp.usage.cache_write_tokens.max(0) as u64,
+                        cache_write_1h_tokens: resp.usage.cache_write_1h_tokens.max(0) as u64,
                         model: Some(if resp.model.is_empty() {
                             model
                         } else {
                             resp.model
                         }),
+                        context_tokens: 0,
+                        context_window: 0,
                     })));
                 }
                 Err(e) => {
@@ -560,6 +577,55 @@ mod tests {
         assert!(
             !names.contains(&"write_file"),
             "catalog tools not allowed stay filtered out: {names:?}"
+        );
+    }
+
+    /// The core's schema of a tool reaches the model, not the engine catalog's older one
+    /// (`read_file` there has no offset/limit, `search_files` an `extensions` the tool rejects).
+    #[tokio::test]
+    async fn the_cores_tool_schema_replaces_the_catalog_one() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse(&[
+                r#"data: {"type":"message_start","message":{"id":"m","model":"test-model","usage":{"input_tokens":1,"output_tokens":0}}}"#,
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
+                r#"data: {"type":"message_stop"}"#,
+            ]))
+            .mount(&server)
+            .await;
+        let c = client(
+            ProviderStyle::Anthropic,
+            "anthropic",
+            format!("{}/v1", server.uri()),
+        );
+        let tools =
+            pipishrimp_core::ToolExecutor::list_tools(&crate::tools::EngineToolExecutor::new());
+        let mut s = c
+            .stream_chat(ChatRequest {
+                model: None,
+                system: None,
+                messages: vec![ChatMessage::user("hi")],
+                tools,
+                provider: None,
+            })
+            .await
+            .unwrap();
+        while s.next().await.is_some() {}
+        let sent = sent_tools(&server).await;
+        let read = sent.iter().find(|t| t["name"] == "read_file").unwrap();
+        assert!(
+            read["input_schema"]["properties"]["offset"].is_object(),
+            "{read}"
+        );
+        let search = sent.iter().find(|t| t["name"] == "search_files").unwrap();
+        assert!(
+            search["input_schema"]["properties"]["extensions"].is_null(),
+            "{search}"
+        );
+        assert!(
+            search["input_schema"]["properties"]["glob"].is_object(),
+            "{search}"
         );
     }
 

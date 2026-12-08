@@ -21,16 +21,19 @@ pub fn detect_stall(input: &StallSignalInput) -> StallSignal {
         let tail = &input.tool_names[n - SAME_TOOL_STALL_THRESHOLD..];
         if tail.iter().all(|t| *t == tail[0]) {
             reasons.push(format!(
-                "stalled_tools: 连续 {SAME_TOOL_STALL_THRESHOLD} 次调用同一工具「{}」且未产出新内容。",
+                "stalled_tools: the same tool `{}` was called {SAME_TOOL_STALL_THRESHOLD} times in a row without new results.",
                 tail[0]
             ));
         }
     }
     if n > 0 && input.files_changed.is_empty() && input.tool_rounds_used >= 2 {
-        reasons.push("no_file_progress: 已调用工具多轮但交付块 files_changed 仍为空。".into());
+        reasons.push("no_file_progress: many tool rounds, but files_changed in the delivery block is still empty.".into());
     }
     if input.tool_rounds_max > 0 && input.tool_rounds_used + 1 >= input.tool_rounds_max && n > 0 {
-        reasons.push("stalled_tools: 工具轮数将用尽，仍未收口。".into());
+        reasons.push(
+            "stalled_tools: the tool rounds are almost used up and the task is not wrapped up."
+                .into(),
+        );
     }
     StallSignal {
         stalled: !reasons.is_empty(),
@@ -39,9 +42,9 @@ pub fn detect_stall(input: &StallSignalInput) -> StallSignal {
 }
 
 pub fn build_stall_nudge(reasons: &[String]) -> String {
-    let mut lines = vec!["检测到任务可能卡住（仍在同一会话内，不要结束）：".to_string()];
+    let mut lines = vec!["The task looks stuck (this session continues; do not stop):".to_string()];
     lines.extend(reasons.iter().map(|r| format!("- {r}")));
-    lines.push("请换一种做法：收窄范围、先让最小可验证改动落盘、再补验收证据；不要重复同样失败的工具调用。".into());
+    lines.push("Change the approach: narrow the scope, land the smallest change that can be checked, then add the evidence. Do not repeat a tool call that failed the same way.".into());
     lines.join("\n")
 }
 
@@ -71,8 +74,8 @@ mod tests {
         let s = detect_stall(&input(&["a"], &[], 2, 50));
         assert!(s.reasons.iter().any(|r| r.starts_with("no_file_progress")));
         let s = detect_stall(&input(&["a"], &["f"], 9, 10));
-        assert!(s.reasons.iter().any(|r| r.contains("轮数将用尽")));
+        assert!(s.reasons.iter().any(|r| r.contains("almost used up")));
         assert!(!detect_stall(&input(&[], &[], 5, 10)).stalled);
-        assert!(build_stall_nudge(&s.reasons).contains("检测到任务可能卡住"));
+        assert!(build_stall_nudge(&s.reasons).contains("looks stuck"));
     }
 }

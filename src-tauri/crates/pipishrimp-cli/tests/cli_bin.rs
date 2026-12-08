@@ -182,10 +182,17 @@ async fn json_mode_keeps_stdout_pure_and_stderr_empty() {
     let (code, out, err) = run_bin(&["--json"], &[]).await;
     assert_eq!(code, 0);
     assert!(err.is_empty(), "{err}");
-    for l in out.lines() {
-        let v: serde_json::Value = serde_json::from_str(l).unwrap();
-        assert!(v["type"].is_string() && v["seq"].is_number());
+    let lines: Vec<serde_json::Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let (last, events) = lines.split_last().unwrap();
+    for v in events {
+        assert!(v["type"].is_string() && v["seq"].is_number(), "{v}");
     }
+    // The last line is the run's result record.
+    assert_eq!(last["type"], "result", "{last}");
+    assert_eq!(last["exitCode"], 0, "{last}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -455,7 +462,8 @@ async fn max_rounds_stops_a_run_that_never_finishes() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("exceeded max tool rounds (3)"), "{err}");
     assert!(err.contains("--max-rounds"), "{err}");
-    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    // Three tool rounds, then one request to sum up (whose tool calls are not run).
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
 }
 
 /// Killing `research run` must not leave its agent running: the agent sits in its own process
@@ -823,3 +831,354 @@ async fn pricing_update_saves_a_table_and_a_failed_update_keeps_it() {
         "{out}"
     );
 }
+
+/// `printf ... | pipishrimp run "<task>"`: the piped text reaches the model as context.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn piped_input_is_attached_to_the_task() {
+    use tokio::io::AsyncWriteExt;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(final_turn())
+        .mount(&server)
+        .await;
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args(["run", "why does this fail?", "--no-plugins", "-q"])
+        // A loaded test machine can be slow to start the child.
+        .env("PIPISHRIMP_STDIN_WAIT", "60")
+        .current_dir(work.path())
+        .env("HOME", data.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(b"thread main panicked: index out of bounds\n")
+        .await
+        .unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().await.unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reqs = server.received_requests().await.unwrap();
+    let body = String::from_utf8_lossy(&reqs[0].body);
+    assert!(
+        body.contains(
+            r"why does this fail?\n\n<stdin>\nthread main panicked: index out of bounds\n</stdin>"
+        ),
+        "{body}"
+    );
+}
+
+/// `--json` still ends with a result record when the run cannot even start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn json_without_a_provider_still_prints_a_result_record() {
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args(["run", "hi", "--json"])
+        .env("HOME", data.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("one JSON line");
+    assert_eq!(
+        (v["type"].as_str(), v["exitCode"].as_i64()),
+        (Some("result"), Some(2))
+    );
+    assert!(v["error"].as_str().unwrap().contains("provider"), "{v}");
+}
+
+/// `--no-stdin`: piped input is left alone (shell loops keep their input).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_stdin_leaves_piped_input_alone() {
+    use tokio::io::AsyncWriteExt;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(final_turn())
+        .mount(&server)
+        .await;
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args(["run", "task one", "--no-plugins", "-q", "--no-stdin"])
+        .env("HOME", data.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"task two\ntask three\n").await.unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().await.unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body =
+        String::from_utf8_lossy(&server.received_requests().await.unwrap()[0].body).into_owned();
+    assert!(
+        body.contains("task one") && !body.contains("task two"),
+        "{body}"
+    );
+}
+
+/// `run -c` continues this folder's last session: the second request carries the first
+/// exchange; `--session <id>` picks one by id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn run_continue_and_session_pick_up_a_conversation() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(final_turn())
+        .mount(&server)
+        .await;
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let run = |args: Vec<&'static str>| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pipishrimp"));
+        c.arg("run")
+            .args(args)
+            .current_dir(work.path())
+            .env("HOME", data.path())
+            .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+            .env("PIPI_SHRIMP_DATA_DIR", data.path())
+            .env("OPENAI_API_KEY", "sk-fake")
+            .stdin(Stdio::null());
+        c
+    };
+    let first = run(vec![
+        "remember the word PINEAPPLE",
+        "--no-plugins",
+        "--json",
+    ])
+    .output()
+    .await
+    .unwrap();
+    assert_eq!(first.status.code(), Some(0));
+    let rec: serde_json::Value = serde_json::from_str(
+        String::from_utf8_lossy(&first.stdout)
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
+    let sid = rec["sessionId"].as_str().unwrap().to_string();
+
+    let second = run(vec!["which word?", "--no-plugins", "-c"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(second.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains(&format!("continuing session {sid}")),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let reqs = server.received_requests().await.unwrap();
+    let body = String::from_utf8_lossy(&reqs[1].body).into_owned();
+    assert!(
+        body.contains("PINEAPPLE") && body.contains("which word?"),
+        "{body}"
+    );
+
+    let third = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args(["run", "and now?", "--no-plugins", "--session", &sid])
+        .current_dir(work.path())
+        .env("HOME", data.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(third.status.code(), Some(0));
+    let reqs = server.received_requests().await.unwrap();
+    let body = String::from_utf8_lossy(&reqs[2].body).into_owned();
+    assert!(
+        body.contains("PINEAPPLE") && body.contains("which word?") && body.contains("and now?")
+    );
+}
+
+/// `run -C <dir>` works in that folder (its AGENTS.md, tools and session folder) and
+/// `--append-system-prompt` reaches the system prompt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn run_in_another_folder_with_extra_instructions() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(final_turn())
+        .mount(&server)
+        .await;
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(other.path().join("AGENTS.md"), "Always answer in haiku.").unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .arg("run")
+        .arg("hi")
+        .arg("--no-plugins")
+        .arg("-C")
+        .arg(other.path())
+        .args(["--append-system-prompt", "Reply in French."])
+        .current_dir(elsewhere.path())
+        .env("HOME", data.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .env_remove("PIPISHRIMP_NO_CONTEXT_FILES")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body =
+        String::from_utf8_lossy(&server.received_requests().await.unwrap()[0].body).into_owned();
+    assert!(
+        body.contains("Always answer in haiku."),
+        "AGENTS.md of the -C folder"
+    );
+    assert!(body.contains("Reply in French."));
+    let other_path = other.path().canonicalize().unwrap();
+    assert!(
+        body.contains(&*other_path.to_string_lossy())
+            || body.contains(&*other.path().to_string_lossy()),
+        "work folder in the environment block"
+    );
+}
+
+/// `run --image`: the image goes to the model with the task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_image_is_sent_with_the_task() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(final_turn())
+        .mount(&server)
+        .await;
+    let cfg = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(
+        work.path().join("shot.png"),
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, PNG_1X1).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"gpt-5.5\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args([
+            "run",
+            "what is in this picture?",
+            "--no-plugins",
+            "--image",
+            "shot.png",
+        ])
+        .current_dir(work.path())
+        .env("HOME", data.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .env("OPENAI_API_KEY", "sk-fake")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body =
+        String::from_utf8_lossy(&server.received_requests().await.unwrap()[0].body).into_owned();
+    assert!(
+        body.contains(&format!("data:image/png;base64,{PNG_1X1}")),
+        "{body}"
+    );
+
+    let bad = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args(["run", "x", "--image", "notes.txt"])
+        .current_dir(work.path())
+        .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+        .env("PIPI_SHRIMP_DATA_DIR", data.path())
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+}
+
+/// A real 1x1 PNG (images are checked by their bytes, not their name).
+const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";

@@ -8,10 +8,12 @@
 //! * [`mock`]: scripted implementations for tests and dry runs.
 
 pub mod capability;
+pub mod checkpoint;
 pub mod compaction;
 pub mod completion;
 pub mod config;
 pub mod destructive;
+pub mod envinfo;
 pub mod external;
 pub mod mock;
 pub mod orchestrator;
@@ -21,6 +23,7 @@ pub mod run;
 pub mod runtime;
 pub mod scope;
 pub mod server;
+pub mod session_lock;
 pub mod traits;
 
 pub use capability::{
@@ -38,8 +41,9 @@ pub use orchestrator::{
 pub use permission::{InteractiveGate, PolicyGate};
 pub use run::run_start;
 pub use runtime::{
-    CompactOutcome, RuntimeConfig, RuntimeDeps, RuntimeError, SessionRuntime, TurnOptions,
-    WeakRuntime,
+    strip_round_note, CompactOutcome, RuntimeConfig, RuntimeDeps, RuntimeError, SessionRuntime,
+    TurnOptions, WeakRuntime, FINISH_CHECK_STATUS, INJECTED_STATUS, NOT_INJECTED_PREFIX,
+    ROUND_NOTE_SEP,
 };
 pub use scope::{
     clamp_mode, valid_plugin_name, Access, ConnectionRole, PluginLimits, PluginScope, SessionOwners,

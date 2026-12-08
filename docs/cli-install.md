@@ -84,8 +84,59 @@ pipishrimp --help          # authoritative list of commands and flags
 ```
 
 Other commands: `login`, `logout`, `config` (`show`, `export`, `set`), `models`,
-`context`, `plugin`. `pipishrimp <command> --help` is the source of truth for
+`context`, `plugin`, `completions`.
+
+### Tab completion
+
+Homebrew installs completion for bash, zsh and fish by itself. Otherwise generate it once:
+
+```sh
+pipishrimp completions zsh  > "${fpath[1]}/_pipishrimp"            # zsh (then restart the shell)
+pipishrimp completions bash > ~/.local/share/bash-completion/completions/pipishrimp
+pipishrimp completions fish > ~/.config/fish/completions/pipishrimp.fish
+```
+
+`elvish` and `powershell` work the same way.
+
+Homebrew also installs the man page (`man pipishrimp`); elsewhere `pipishrimp man > /usr/local/share/man/man1/pipishrimp.1`.
+`pipishrimp --version` prints the commit and target the binary was built from (`-V` only the version). `pipishrimp <command> --help` is the source of truth for
 the options of each command; this document may lag behind it.
+
+## Scripting `run`
+
+- **Piped input** is attached to the task as context: `git diff | pipishrimp run "review this change"`,
+  `cat build.log | pipishrimp run "why does this fail?"`. It is read only from a pipe or a file, up
+  to 1 MB; a pipe that sends nothing for 3 seconds is skipped (`PIPISHRIMP_STDIN_WAIT=600` waits longer, for
+  `cargo test 2>&1 | pipishrimp run "why does it fail?"`). In a shell loop that feeds tasks
+  through stdin (`while read t; do pipishrimp run "$t"; done < tasks.txt`) pass `--no-stdin` (or set
+  `PIPISHRIMP_NO_STDIN=1`, or redirect `< /dev/null`), otherwise the first run takes the remaining
+  lines as its context. `pipishrimp run -` reads the task itself from stdin instead. Commands the
+  agent runs never see pipishrimp's own stdin (they read end-of-file).
+- **`--json`** prints every event as one JSON line, and as the last line one record of the run:
+
+  ```json
+  {"type":"result","sessionId":"...","exitCode":0,"isError":false,"status":"complete",
+   "result":"<the final answer>","filesChanged":["src/a.rs"],"toolCalls":3,
+   "usage":{"inputTokens":1234,"outputTokens":56,...},"costUsd":0.0042,"durationMs":8100}
+  ```
+
+  `status` is `complete`, `accepted`, `rejected`, `goal met`, `goal blocked: ...`, `failed`, ...;
+  `result` is the text after the last tool call; `filesChanged` lists paths written with
+  `write_file` / `edit_file` (changes made by shell commands are not tracked); `costUsd` is an
+  estimate from the price table (`null` when the model is not in it).
+  `pipishrimp run "..." --json | tail -1 | jq -r .result` gets the answer alone. A run that cannot
+  start (no provider, no core) still prints the record, with `status` `failed` and the reason in
+  `error`.
+- **`-c` / `--continue`** continues this folder's most recent session, **`--session <id>`** a given one (the id is
+  in the `--json` record and in `/sessions`): `pipishrimp run "add a parser"` then `pipishrimp run -c "now add
+  tests for it"`.
+- **`-C <dir>`** runs in another folder (its AGENTS.md, tools and session), like `git -C`;
+  **`--append-system-prompt "<text>"`** adds instructions for this run (the main agent's, not orchestrator workers').
+- **`--max-rounds N`** (default 50) caps tool-using rounds. Near the end the agent is told how many
+  rounds are left; at the limit it writes a summary of what is done and what is left, and the run
+  exits 1.
+- A call that failed twice with the same arguments is not run a third time until something has
+  changed (a file was written, a command succeeded); the agent is told to try something else.
 
 ## First run: the setup screens
 
@@ -131,6 +182,18 @@ and a session grant never covers these calls. Where nobody can answer
 A bound project folder still confines file tools to that folder (the
 orchestrator relies on it to scope workers).
 
+In the chat, **Shift-Tab** cycles the mode for the next messages (also `/mode <name>`); the status
+line shows a tag for anything but turbo:
+
+| Chat mode | What runs without asking |
+| --- | --- |
+| `turbo` (default) | Everything (deleting calls are still confirmed). |
+| `plan` (`PLAN`) | Read-only tools only, and the agent is told to answer with a plan (files, steps, how to check) instead of changing anything. Switch to turbo and say "go" to carry it out. |
+| `ask` (`ASK`) | File writes and commands ask first: `y` once, `a` for the rest of the session, `n` deny. |
+| `read-only` (`READ-ONLY`) | Read-only tools only; writes and commands are refused. |
+
+The chat mode is not saved: every chat starts in turbo.
+
 `pipishrimp run --permission-mode <mode>` (and the `permissionMode` protocol
 field) can still restrict a run:
 
@@ -139,7 +202,36 @@ field) can still restrict a run:
 | `allow-all` (default) | Everything runs without asking. |
 | `allow-read-only` | Only read-only tools run; writes and commands are refused. |
 | `deny` | Every tool call is refused; the model can only answer in text. |
-| `ask` | Opt-in: risky tools prompt for approval (TUI/desktop only). |
+| `ask` | Risky tools need an approval; `run` has nobody to ask, so they are refused. |
+
+## In the chat
+
+- `!command` runs a shell command in the working folder right away (your command, not the agent's: no
+  confirmation). Its output is shown and goes with your next message as context, so
+  `!cargo test` then "fix what fails" works.
+- `@shot.png` (png, jpg, gif, webp, up to 5 MB) sends the image itself to models that read images;
+  `pipishrimp run "what is wrong on this page?" --image shot.png` does the same headless.
+- `@path` in a message attaches that file (up to 40,000 characters) or a folder listing: "explain
+  @src/main.rs". Only words that start with `@` and name an existing path count, so `me@example.com` stays text.
+- `/init` has the agent look at the project and write an `AGENTS.md` (build and test commands, layout,
+  conventions, gotchas) that pipishrimp and other agents load; it improves an existing one instead of replacing it.
+  `pipishrimp run "/init"` does the same headless.
+- `/undo` puts back the files the last turn changed with `write_file` / `edit_file` (files it created are deleted);
+  `/undo` again goes one more turn back. A file changed again since that turn (by you, a command or a later turn)
+  is left alone and named. Edits by orchestrator workers count as the main session's. The agent is told what was
+  undone (the note is kept in the session). Changes made by shell commands are not tracked: use git for those
+  (`/diff` shows them). Checkpoints live in the data folder under
+  `checkpoints/` and are deleted after 14 days or with the session.
+- `/diff` lists the files changed since the last commit with their line counts; `/diff <path>` or `/diff all`
+  shows the diff.
+- `/export [file]` saves the conversation as Markdown (default `pipishrimp-<session>.md` in the working folder).
+- When a turn that took 15 seconds or more ends, or a permission prompt appears, the terminal bell rings
+  (`PIPISHRIMP_BELL=0` turns it off).
+- Enter while the agent is working hands the message to it at its next step (after the current tool round, or
+  as a follow-up right after its answer), so you can steer without cancelling. If the turn has already ended the
+  message is queued and sent next; Up takes a queued message back.
+- Ctrl-C cancels a running turn; when idle it clears the input, and twice on an empty input quits. Esc on an
+  empty input also cancels.
 
 ## Sessions
 
@@ -267,6 +359,15 @@ mouse stops your terminal's own text selection: `/mouse on` (saved in `config.to
 the panel (a worker opens its transcript, a standby node or `main` opens the model panel), click the
 transcript header or footer to go back, and scroll with the wheel. While it is on, hold Shift (Option in
 Terminal.app and iTerm2) and drag to select text; `/mouse off` restores plain selection.
+
+## Update notice
+
+When the chat opens, pipishrimp checks the public GitHub releases at most once a day, in the background, and the
+next start says when a newer version is out (with `brew upgrade pipishrimp` for a Homebrew install). The request is
+an anonymous GET with a `pipishrimp/<version>` user agent; nothing about you or your projects is sent. `doctor`
+shows the result. Off with `PIPISHRIMP_NO_UPDATE_CHECK=1`; it never runs when `CI` is set or with `--offline`.
+No other telemetry exists: besides your model provider, pipishrimp only contacts the plugin registry (plugin
+commands), the pricing catalog (`pricing update`) and GitHub releases (this check).
 
 ## Files, data and uninstall
 

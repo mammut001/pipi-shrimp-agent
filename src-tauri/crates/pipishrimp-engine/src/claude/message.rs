@@ -82,6 +82,10 @@ pub struct UsageInfo {
     /// Part of `input_tokens` the provider wrote to its prompt cache (billed above the input price).
     #[serde(default)]
     pub cache_write_tokens: i32,
+    /// Part of `cache_write_tokens` written with the one-hour lifetime (Anthropic reports it in
+    /// `cache_creation.ephemeral_1h_input_tokens`).
+    #[serde(default)]
+    pub cache_write_1h_tokens: i32,
 }
 
 /**

@@ -374,7 +374,9 @@ impl From<RuntimeError> for RpcFail {
             RuntimeError::SessionNotFound(_) | RuntimeError::InvalidOptions(_) => {
                 error_code::INVALID_PARAMS
             }
-            RuntimeError::SessionBusy(_) => error_code::SESSION_BUSY,
+            RuntimeError::SessionBusy(_) | RuntimeError::SessionInUse(_) => {
+                error_code::SESSION_BUSY
+            }
             RuntimeError::SessionLimit(_) => error_code::LIMIT_EXCEEDED,
             RuntimeError::Store(_) | RuntimeError::Compaction(_) => error_code::INTERNAL_ERROR,
         };
@@ -524,6 +526,8 @@ fn plugin_allows(m: &str) -> bool {
             | method::SESSION_COMPACT
             | method::TURN_SEND
             | method::TURN_CANCEL
+            | method::TURN_INJECT
+            | method::SESSION_UNDO
             | method::AGENT_LIST
             | method::AGENT_CANCEL
             | method::EVENTS_REPLAY
@@ -781,6 +785,7 @@ async fn dispatch(
                         context_window: t.overrides.context_window,
                         orchestrator,
                         continuation: false,
+                        images: t.images,
                     },
                 )
                 .await?;
@@ -798,6 +803,27 @@ async fn dispatch(
                 after_tokens: o.after_tokens,
                 summarized_messages: o.summarized_messages as u64,
                 reason: o.reason,
+            })
+        }
+        method::SESSION_UNDO => {
+            let r: SessionRef = params(p)?;
+            require_owned(runtime, conn, &r.session_id)?;
+            let out = runtime.undo_last_turn(&r.session_id).await?;
+            let s = |p: &std::path::PathBuf| p.to_string_lossy().into_owned();
+            to_json(match out {
+                None => pipishrimp_protocol::SessionUndoResult::default(),
+                Some(u) => pipishrimp_protocol::SessionUndoResult {
+                    undone: true,
+                    turn_id: Some(u.turn_id),
+                    restored: u.restored.iter().map(s).collect(),
+                    removed: u.removed.iter().map(s).collect(),
+                    failed: u
+                        .failed
+                        .iter()
+                        .map(|(p, why)| format!("{}: {why}", p.display()))
+                        .collect(),
+                    changed: u.changed_since.iter().map(s).collect(),
+                },
             })
         }
         method::SESSION_MESSAGES => {
@@ -833,6 +859,13 @@ async fn dispatch(
             let r: SessionRef = params(p)?;
             runtime.delete_session(&r.session_id).await?;
             to_json(SessionDeleteResult { deleted: true })
+        }
+        method::TURN_INJECT => {
+            let c: pipishrimp_protocol::TurnInjectParams = params(p)?;
+            require_owned(runtime, conn, &c.session_id)?;
+            to_json(pipishrimp_protocol::TurnInjectResult {
+                accepted: runtime.inject(&c.session_id, &c.text),
+            })
         }
         method::TURN_CANCEL => {
             let c: TurnCancelParams = params(p)?;

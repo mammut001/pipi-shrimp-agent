@@ -96,7 +96,7 @@ def run_one(a, job):
         env.pop(k, None)
     t0 = time.time()
     try:
-        p = subprocess.run(cmd, cwd=os.path.join(d, "work"), env=env, capture_output=True, text=True, timeout=a.timeout)
+        p = subprocess.run(cmd, cwd=os.path.join(d, "work"), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=a.timeout)
         rc, out = p.returncode, p.stdout + "\n--stderr--\n" + p.stderr
     except subprocess.TimeoutExpired:
         rc, out = 124, "timeout"

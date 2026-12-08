@@ -132,6 +132,27 @@ pub fn scrollback_lines(
             ),
             Block::Notice(t) => push_wrapped(&mut lines, "• ", t, width, dim),
             Block::Usage(r) => lines.extend(usage_lines(r, width)),
+            Block::Diff(p) => lines.extend(diff_lines(p, width)),
+            Block::Plan(steps) => {
+                for (step, status) in steps {
+                    let (mark, style) = match status.as_str() {
+                        "completed" => (
+                            "☑",
+                            Style::default()
+                                .fg(Color::Green)
+                                .add_modifier(Modifier::DIM),
+                        ),
+                        "in_progress" => (
+                            "◐",
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        _ => ("☐", Style::default()),
+                    };
+                    push_wrapped(&mut lines, &format!("  {mark} "), step, width, style);
+                }
+            }
             Block::Error(t) => push_wrapped(
                 &mut lines,
                 "error: ",
@@ -287,7 +308,24 @@ fn status_spans_in(
         .clone()
         .or(s.model.clone())
         .unwrap_or_else(|| "-".into());
-    let mut out = vec![
+    let mut out = vec![];
+    // Anything but the default is worth seeing at all times.
+    let tag = match s.mode {
+        super::state::ChatMode::Turbo => None,
+        super::state::ChatMode::Plan => Some(("PLAN", Color::Magenta)),
+        super::state::ChatMode::Ask => Some(("ASK", Color::Yellow)),
+        super::state::ChatMode::ReadOnly => Some(("READ-ONLY", Color::Blue)),
+    };
+    if let Some((t, c)) = tag {
+        out.push(Span::styled(
+            format!(" {t} "),
+            Style::default()
+                .fg(Color::Black)
+                .bg(c)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    out.extend([
         Span::styled(
             format!(" {model}"),
             Style::default().add_modifier(Modifier::BOLD | Modifier::DIM),
@@ -296,7 +334,7 @@ fn status_spans_in(
         Span::styled(format!("in {}", s.usage.input_tokens), fg(Color::Cyan)),
         Span::raw(" "),
         Span::styled(format!("out {}", s.usage.output_tokens), fg(Color::Green)),
-    ];
+    ]);
     if s.usage.cache_read_tokens > 0 {
         out.push(Span::styled(
             format!(
@@ -305,6 +343,18 @@ fn status_spans_in(
             ),
             fg(Color::Magenta),
         ));
+    }
+    if s.usage.context_window > 0 {
+        let p = pct(s.usage.context_tokens, s.usage.context_window);
+        let c = if p >= 85 {
+            Color::Red
+        } else if p >= 60 {
+            Color::Yellow
+        } else {
+            Color::Green
+        };
+        out.push(sep());
+        out.push(Span::styled(format!("ctx {p}%"), fg(c)));
     }
     out.push(sep());
     out.push(Span::raw(completion_label(s)));
@@ -412,6 +462,33 @@ pub fn usage_bar(r: &UsageReport, width: usize) -> Option<Line<'static>> {
         }
     }
     Some(Line::from(spans))
+}
+
+/// A unified diff: additions green, deletions red, hunk headers cyan, file headers bold. Long
+/// lines are cut to the width (a diff is read line by line, wrapping would break the columns).
+fn diff_lines(patch: &str, width: usize) -> Vec<Line<'static>> {
+    patch
+        .lines()
+        .map(|l| {
+            let style = if l.starts_with("+++") || l.starts_with("---") || l.starts_with("diff ") {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else if l.starts_with('+') {
+                Style::default().fg(Color::Green)
+            } else if l.starts_with('-') {
+                Style::default().fg(Color::Red)
+            } else if l.starts_with("@@") {
+                Style::default().fg(Color::Cyan)
+            } else if l.starts_with("index ") || l.starts_with("new file") || l.starts_with("...") {
+                Style::default().add_modifier(Modifier::DIM)
+            } else {
+                Style::default()
+            };
+            Line::from(Span::styled(
+                truncate(&l.replace('\t', "    "), width.max(1)),
+                style,
+            ))
+        })
+        .collect()
 }
 
 fn usage_lines(r: &UsageReport, width: usize) -> Vec<Line<'static>> {
@@ -623,12 +700,12 @@ fn draw_screen(f: &mut Frame, s: &ChatState) {
             Line::from(truncate(&first, area.width as usize)),
             Line::from(Span::styled(keys, Style::default().fg(Color::Yellow))),
         ];
+        let title = match &p.worker {
+            Some(w) => format!(" permission · worker {w} "),
+            None => " permission ".to_string(),
+        };
         f.render_widget(
-            Paragraph::new(text).block(
-                UiBlock::default()
-                    .borders(Borders::TOP)
-                    .title(" permission "),
-            ),
+            Paragraph::new(text).block(UiBlock::default().borders(Borders::TOP).title(title)),
             perm_area,
         );
     }
@@ -645,11 +722,7 @@ fn draw_screen(f: &mut Frame, s: &ChatState) {
     }
 
     let menu = s.menu_view();
-    let title = if s.busy {
-        " message (Ctrl-C cancels) "
-    } else {
-        " message (/help for commands) "
-    };
+    let title = s.input_title();
     let top = crow
         .saturating_sub(visible - 1)
         .min(rows.len().saturating_sub(visible));
@@ -925,6 +998,7 @@ mod tests {
     fn renders_permission_prompt() {
         let s = ChatState {
             pending: Some(super::super::state::PendingPermission {
+                worker: None,
                 request_id: "p".into(),
                 tool: ToolCall {
                     id: "c".into(),
@@ -1097,6 +1171,31 @@ mod tests {
                 && out.contains("orch $0.42 · workers $0.06 · saved ≈ $0.31"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn status_line_shows_how_full_the_context_is() {
+        use crate::tui::state::ChatState;
+        let mut s = ChatState::default();
+        assert!(!status_line(&s).contains("ctx"));
+        s.usage.context_tokens = 90_000;
+        s.usage.context_window = 200_000;
+        assert!(status_line(&s).contains("ctx 45%"), "{}", status_line(&s));
+    }
+
+    #[test]
+    fn status_line_tags_every_mode_but_turbo() {
+        use crate::tui::state::{ChatMode, ChatState};
+        let mut s = ChatState::default();
+        assert!(!status_line(&s).contains("PLAN"));
+        for (m, tag) in [
+            (ChatMode::Plan, " PLAN "),
+            (ChatMode::Ask, " ASK "),
+            (ChatMode::ReadOnly, " READ-ONLY "),
+        ] {
+            s.mode = m;
+            assert!(status_line(&s).starts_with(tag), "{}", status_line(&s));
+        }
     }
 
     #[test]
@@ -1376,6 +1475,7 @@ mod tests {
             s.session_id = (next() % 2 == 0).then(|| "abcdef0123456789".to_string());
             if next() % 4 == 0 {
                 s.pending = Some(super::super::state::PendingPermission {
+                    worker: None,
                     request_id: "p".into(),
                     tool: ToolCall {
                         id: "c".into(),

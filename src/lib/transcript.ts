@@ -84,6 +84,8 @@ export function newChat(sessionId: string, blocks: Block[] = []): Chat {
 const DESTRUCTIVE = '⚠ destructive:';
 /** `pipishrimp_plugins::NOTICE_PREFIX`: a plugin process failed. */
 const PLUGIN_NOTICE = 'plugin: ';
+/** Core `FINISH_CHECK_STATUS`: the model takes one more step, so a new answer follows. */
+const FINISH_CHECK = 'checking the answer: one more step';
 
 function appendText(blocks: Block[], kind: 'assistant' | 'reasoning', text: string): Block[] {
   const last = blocks[blocks.length - 1];
@@ -143,6 +145,7 @@ export function applyEvent(chat: Chat, e: CoreEvent): Chat {
       // A plugin server that could not start (once per server per session): kept in the
       // transcript, as headless `run` always prints it, or "no browser tools" has no reason.
       if (e.message.startsWith(PLUGIN_NOTICE)) return { ...notice(c, e.message), status: e.message };
+      if (e.message === FINISH_CHECK) return { ...notice(c, e.message), status: e.message };
       return { ...c, status: e.message };
     case 'compaction':
       return notice(

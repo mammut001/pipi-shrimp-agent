@@ -44,6 +44,9 @@ impl ModelPrice {
         let read = u.cache_read_tokens.min(u.input_tokens);
         let write = u.cache_write_tokens.min(u.input_tokens - read);
         let plain = u.input_tokens - read - write;
+        // One-hour writes cost twice the input price; the rest is the five-minute write price.
+        let write_1h = u.cache_write_1h_tokens.min(write);
+        let write = write - write_1h;
         let per = |n: u64, price: f64| n as f64 * price;
         (per(plain, self.input_per_million)
             + per(
@@ -56,6 +59,7 @@ impl ModelPrice {
                 self.cache_write_per_million
                     .unwrap_or(self.input_per_million),
             )
+            + per(write_1h, self.input_per_million * 2.0)
             + per(u.output_tokens, self.output_per_million))
             / 1_000_000.0
     }
@@ -99,6 +103,9 @@ mod usage_cost_tests {
             cache_read_tokens: read,
             cache_write_tokens: write,
             model: None,
+            cache_write_1h_tokens: 0,
+            context_tokens: 0,
+            context_window: 0,
         }
     }
 

@@ -65,6 +65,8 @@ export interface TokenUsageWire {
   cacheReadTokens?: number;
   /** Part of inputTokens written to the provider's prompt cache (omitted when 0). */
   cacheWriteTokens?: number;
+  /** Part of cacheWriteTokens written with the one-hour lifetime (twice the input price; omitted when 0). */
+  cacheWrite1hTokens?: number;
 }
 
 // ---- Orchestrator mode (a main agent that spawns worker agents) ----

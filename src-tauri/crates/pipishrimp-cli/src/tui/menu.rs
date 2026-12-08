@@ -768,10 +768,10 @@ mod tests {
     #[test]
     fn tab_single_match_completes_with_space() {
         let mut s = st();
-        type_str(&mut s, "/mod");
+        type_str(&mut s, "/orch");
         press(&mut s, key(KeyCode::Tab));
-        assert_eq!(s.input.text(), "/model ");
-        assert_eq!(s.input.cursor(), 7);
+        assert_eq!(s.input.text(), "/orchestrate ");
+        assert_eq!(s.input.cursor(), 13);
     }
 
     #[test]

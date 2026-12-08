@@ -200,12 +200,39 @@ fn parse_shapes() {
     let b = parse_edits(&json!({"path":"p","old_text":"a","new_text":"b"})).unwrap();
     assert_eq!(b, vec![e("a", "b")]);
     assert!(parse_edits(&json!({"path":"p"})).is_err());
+    // The list sent as a (cut-off) string: the error names the flat form.
+    let e = parse_edits(&json!({"path":"p","edits":"[{\"old_text\">fn main"})).unwrap_err();
+    assert!(e.contains("top-level parameters"), "{e}");
     assert!(parse_edits(&json!({"path":"p","edits":[]})).is_err());
     assert!(parse_edits(&json!({"path":"p","old_text":"a"})).is_err());
     assert!(parse_edits(
         &json!({"path":"p","edits":[{"old_text":"a","new_text":"b"}],"old_text":"a","new_text":"b"})
     )
     .is_err());
+}
+
+#[test]
+fn diff_shows_only_the_lines_that_changed() {
+    let file = "a\nb\nc\nd\ne\n";
+    let edits = [Edit {
+        old_text: "b\nc\nd\n".into(),
+        new_text: "b\nC\nd\nx\n".into(),
+    }];
+    let d = render_diff(file, &edits, "f");
+    let body: Vec<&str> = d.lines().skip(3).collect();
+    assert_eq!(body, [" a", " b", "-c", "+C", " d", "+x", " e"], "{d}");
+    assert!(d.contains("@@ -1,5 +1,6 @@"), "{d}");
+    // A changed middle among unchanged lines (the LCS keeps the shared ones as context).
+    let edits = [Edit {
+        old_text: "a\nb\nc\nd\ne".into(),
+        new_text: "a\nB\nc\nD\ne".into(),
+    }];
+    let body: Vec<String> = render_diff(file, &edits, "f")
+        .lines()
+        .skip(3)
+        .map(String::from)
+        .collect();
+    assert_eq!(body, [" a", "-b", "+B", " c", "-d", "+D", " e"]);
 }
 
 #[test]
@@ -249,4 +276,44 @@ async fn registry_executes_and_validates_schema() {
     let r = reg.execute_with_context(&req, None).await.unwrap();
     assert!(!r.is_error, "{}", r.content);
     assert_eq!(fs::read_to_string(d.join("a.txt")).unwrap(), "bye there\n");
+}
+
+#[test]
+fn a_miss_points_at_the_text_the_model_meant() {
+    let file =
+        "fn main() {\n    let total = items.iter().sum::<u32>();\n    println!(\"{total}\");\n}\n";
+    // wrong indentation
+    let e = apply_edits(
+        file,
+        &[Edit {
+            old_text: "\tlet total = items.iter().sum::<u32>();".into(),
+            new_text: "x".into(),
+        }],
+    )
+    .unwrap_err();
+    assert!(e.contains("line 2 differs only in whitespace"), "{e}");
+    assert!(
+        e.contains("    2|     let total = items.iter().sum::<u32>();"),
+        "{e}"
+    );
+    // a small typo
+    let e = apply_edits(
+        file,
+        &[Edit {
+            old_text: "let totl = items.iter().sum::<u32>();".into(),
+            new_text: "x".into(),
+        }],
+    )
+    .unwrap_err();
+    assert!(e.contains("line 2 is the closest"), "{e}");
+    // nothing close: no hint
+    let e = apply_edits(
+        file,
+        &[Edit {
+            old_text: "completely unrelated text here".into(),
+            new_text: "x".into(),
+        }],
+    )
+    .unwrap_err();
+    assert!(!e.contains("closest"), "{e}");
 }

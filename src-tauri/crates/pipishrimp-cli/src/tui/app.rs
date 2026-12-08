@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use pipishrimp_protocol::{ClientKind, PermissionMode, SessionCreateParams};
+use pipishrimp_protocol::{ClientKind, SessionCreateParams};
 use ratatui::crossterm::event::{EnableBracketedPaste, Event as TermEvent, KeyEventKind};
 use ratatui::crossterm::execute;
 use tokio::sync::mpsc;
@@ -58,12 +58,21 @@ pub fn request_continue() {
     CONTINUE_LATEST.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// A line to show when the chat opens (set by `main`, e.g. "a newer version is out").
+static STARTUP_NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn set_startup_notice(text: String) {
+    *STARTUP_NOTICE.lock().unwrap() = Some(text);
+}
+
 enum Internal {
     Validation(Result<(), String>),
     Models(Result<Vec<String>, String>),
     Sessions(Vec<(String, String)>),
     /// A line from the background research loop.
     Note(String),
+    /// A `!command` finished: (command, output, exit code).
+    ShellDone(String, String, Option<i32>),
 }
 
 pub async fn run_tui(
@@ -146,6 +155,9 @@ async fn run(
             chat.notice(line);
         }
         chat.cwd = std::env::current_dir().ok();
+        if let Some(n) = STARTUP_NOTICE.lock().unwrap().take() {
+            chat.notice(n);
+        }
     }
     let hist_path = input::history_path();
     if let Some(p) = &hist_path {
@@ -289,10 +301,19 @@ async fn run(
                         }
                         (Mode::Chat, TermEvent::Mouse(m)) => chat.on_mouse(m),
                         (Mode::Chat, TermEvent::Key(k)) if k.kind != KeyEventKind::Release => {
+                            let queued_before = chat.queued.len();
                             let action = chat.on_key(k);
                             request_arg_data(&mut chat, client.as_ref(), &int_tx);
                             if let (Action::Submit(text), Some(p)) = (&action, &hist_path) {
                                 input::append_history(p, text);
+                            } else if let (Action::Shell(cmd), Some(p)) = (&action, &hist_path) {
+                                input::append_history(p, &format!("!{cmd}"));
+                            } else if let (Action::Steer(text), Some(p)) = (&action, &hist_path) {
+                                input::append_history(p, text);
+                            } else if chat.queued.len() > queued_before {
+                                if let (Some(p), Some(t)) = (&hist_path, chat.queued.last()) {
+                                    input::append_history(p, t);
+                                }
                             }
                             if action == Action::Redraw {
                                 let _ = terminal.clear();
@@ -319,6 +340,10 @@ async fn run(
                         Internal::Models(r) => chat.set_models(r),
                         Internal::Sessions(l) => chat.set_sessions(l),
                         Internal::Note(line) => chat.notice(line),
+                        Internal::ShellDone(cmd, out, code) => {
+                            chat.shell_running = None;
+                            chat.shell_done(&cmd, &out, code);
+                        }
                         Internal::Validation(r) => {
                             if let Mode::Onboard(o) = &mut mode {
                                 o.set_validation(r);
@@ -334,14 +359,35 @@ async fn run(
                     match ev {
                         Some(env) => {
                             chat.apply_event(env);
+                            if std::mem::take(&mut chat.bell) && bell_enabled() {
+                                use std::io::Write;
+                                let mut out = std::io::stdout();
+                                let _ = out.write_all(b"\x07");
+                                let _ = out.flush();
+                            }
                             // `/goal`: a finished turn that did not reach the goal gets another.
                             if let Some(prompt) = chat.goal_after_turn() {
                                 let n = chat.goal.as_ref().map_or(0, |g| g.turns);
-                                let shown = format!(
+                                let mut shown = format!(
                                     "\u{21bb} goal not met yet; continuing (turn {n}/{})",
                                     crate::goal::MAX_TURNS
                                 );
+                                let mut prompt = prompt;
+                                // Typed during the goal turn: goes with the next one, not after
+                                // the whole goal.
+                                if let Some(q) = chat.queued_after_turn() {
+                                    shown = format!("{q}\n\n{shown}");
+                                    prompt = format!("{q}\n\n{prompt}");
+                                }
                                 send_user_turn(&mut chat, &client, &shown, &prompt).await;
+                            } else if let Some(text) = chat.queued_after_turn() {
+                                // Typed while the turn ran; already in the input history.
+                                chat.auto_turn = true;
+                                if !try_send_user_turn(&mut chat, &client, &text, &text).await {
+                                    // A turn the core started itself (orchestrator results) is
+                                    // running: wait for its end instead of dropping the message.
+                                    chat.requeue_after_failed_send(text);
+                                }
                             }
                         }
                         None => {
@@ -501,10 +547,141 @@ async fn send_user_turn(
     display: &str,
     prompt: &str,
 ) {
+    try_send_user_turn(chat, client, display, prompt).await;
+}
+
+/// The bell rings unless `PIPISHRIMP_BELL=0`.
+fn bell_enabled() -> bool {
+    std::env::var("PIPISHRIMP_BELL").map_or(true, |v| v != "0")
+}
+
+/// `!command`: the user's own command in the working folder, in its own process group (killed
+/// whole on Ctrl-C or after 2 minutes). stdout and stderr share one pipe, so the output of every
+/// part of a pipeline or list is kept, in order. At most [`SHELL_OUTPUT_MAX`] bytes are kept (the
+/// end), the rest is drained.
+fn run_user_shell(
+    dir: &std::path::Path,
+    cmd: &str,
+    stop: &std::sync::atomic::AtomicBool,
+) -> (String, Option<i32>) {
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+    let (mut reader, writer) = match std::io::pipe() {
+        Ok(p) => p,
+        Err(e) => return (format!("could not run it: {e}"), None),
+    };
+    let writer2 = match writer.try_clone() {
+        Ok(w) => w,
+        Err(e) => return (format!("could not run it: {e}"), None),
+    };
+    let mut c = std::process::Command::new(shell);
+    c.arg("-c")
+        .arg(cmd)
+        .current_dir(dir)
+        .env("NO_COLOR", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(writer)
+        .stderr(writer2);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    let mut child = match c.spawn() {
+        Ok(ch) => ch,
+        Err(e) => return (format!("could not run it: {e}"), None),
+    };
+    // The write ends live in `c`: without dropping it the reader never sees end-of-file.
+    drop(c);
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16 * 1024];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut bytes: Vec<u8> = Vec::new();
+    let take = |chunk: Vec<u8>, bytes: &mut Vec<u8>| {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() > 2 * SHELL_OUTPUT_MAX {
+            bytes.drain(..bytes.len() - SHELL_OUTPUT_MAX);
+        }
+    };
+    let kill_group = || {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    };
+    let started = std::time::Instant::now();
+    let (code, why) = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break (st.code(), None),
+            Ok(None) => {}
+            Err(e) => break (None, Some(format!("could not wait for it: {e}"))),
+        }
+        if stop.load(Ordering::SeqCst) {
+            kill_group();
+            let _ = child.wait();
+            break (None, Some("stopped (Ctrl-C)".to_string()));
+        }
+        if started.elapsed() > std::time::Duration::from_secs(120) {
+            kill_group();
+            let _ = child.wait();
+            break (None, Some("stopped after 2 minutes".to_string()));
+        }
+        while let Ok(chunk) = rx.try_recv() {
+            take(chunk, &mut bytes);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    };
+    // A background job (`server &`) may hold the pipe open: take what arrives within a moment
+    // and go on.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(chunk) => take(chunk, &mut bytes),
+            Err(_) => break,
+        }
+    }
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if bytes.len() > SHELL_OUTPUT_MAX {
+        let cut = text.len().saturating_sub(SHELL_OUTPUT_MAX);
+        let cut = (cut..text.len())
+            .find(|i| text.is_char_boundary(*i))
+            .unwrap_or(text.len());
+        text = format!("[earlier output cut]\n{}", &text[cut..]);
+    }
+    // No terminal control sequences in the transcript.
+    let text: String = text
+        .chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .collect();
+    match why {
+        Some(w) => (format!("{text}\n[{w}]"), code),
+        None => (text, code),
+    }
+}
+
+/// Most bytes of one `!command` output kept for display.
+const SHELL_OUTPUT_MAX: usize = 20_000;
+
+/// [`send_user_turn`] that says whether the turn was sent.
+async fn try_send_user_turn(
+    chat: &mut ChatState,
+    client: &Option<Client>,
+    display: &str,
+    prompt: &str,
+) -> bool {
     let (Some(c), Some(sid)) = (client.as_ref(), chat.session_id.clone()) else {
         let m = chat.not_connected_text();
         chat.notice(m);
-        return;
+        return false;
     };
     if chat.context.refresh() {
         chat.notice("context files changed:");
@@ -513,17 +690,42 @@ async fn send_user_turn(
         }
     }
     chat.begin_turn(display);
-    let mut params = turn_params(&sid, prompt, Some(PermissionMode::AllowAll), vec![]);
+    let saved_shell = chat.shell_context.clone();
+    let prompt = chat.with_shell_context(prompt);
+    // `@path` attaches that file (the transcript shows what was typed).
+    let cwd = chat
+        .cwd
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    // Only what the user typed counts: not command output, goal prompts or plugin templates.
+    let attached = super::mentions::mentioned(display, &cwd);
+    if !attached.is_empty() {
+        let names: Vec<&str> = attached.iter().map(|(r, _)| r.as_str()).collect();
+        chat.notice(format!("attached: {}", names.join(", ")));
+    }
+    let prompt = format!("{prompt}{}", super::mentions::attachments(display, &cwd));
+    let (images, notes) = super::mentions::images(display, &cwd);
+    for n in notes {
+        chat.notice(n);
+    }
+    let mut params = turn_params(&sid, &prompt, Some(chat.mode.permission()), vec![]);
     params.model = chat.model.clone();
     params.overrides.system_prompt = chat.context.system_prompt();
+    params.overrides.system_prompt_suffix = chat.mode.prompt_suffix().map(str::to_string);
+    params.images = images;
     let params = with_orchestrator(
         params,
         chat.agents.enabled().then(|| chat.agents.cfg.clone()),
     );
     if let Err(e) = c.turn_send_after_turn(params).await {
+        // The `!command` outputs go with the next attempt instead.
+        chat.shell_context = saved_shell;
         chat.busy = false;
         chat.blocks.push(super::state::Block::Error(e.to_string()));
+        return false;
     }
+    true
 }
 
 /// Sessions nobody ever wrote to: still the default title, never touched since creation, and old
@@ -656,6 +858,10 @@ async fn change_folder(req: super::cwd::CdRequest, chat: &mut ChatState, client:
             chat.empty_new_session = Some(r.session_id.clone());
             chat.reset_session(r.session_id);
             chat.context = session::ContextLoader::from_process();
+            // The new folder's own `.pipishrimp/commands` replace the old folder's.
+            let mut entries = crate::plugin_cmds::tui_command_entries(chat.context.plugins());
+            entries.extend(crate::plugin_cmds::tui_installable_entries());
+            chat.catalog.reset_plugin_entries(entries);
             chat.cwd = Some(dir);
             chat.notice(if created {
                 format!("created {shown}: new project, new session here")
@@ -686,13 +892,7 @@ async fn flush_discards(c: &Client, chat: &mut ChatState) {
 }
 
 /// Same folder as the process working directory (symlinks resolved on both sides).
-fn in_this_folder(s: &crate::client::SessionSummary) -> bool {
-    let (Some(folder), Ok(cwd)) = (s.project_folder.as_deref(), std::env::current_dir()) else {
-        return false;
-    };
-    let norm = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    norm(std::path::Path::new(folder)) == norm(&cwd)
-}
+use crate::session::in_this_folder;
 
 fn age(updated_ms: i64, now_ms: i64) -> String {
     let s = ((now_ms - updated_ms) / 1000).max(0);
@@ -902,6 +1102,31 @@ async fn handle_action(
         Action::Offer(effect) => handle_offer_effect(effect, chat, client, svc).await,
         Action::OrchSync(s) => sync_orchestrator(chat, client.as_ref(), &s).await,
         Action::Submit(text) => send_user_turn(chat, client, &text, &text).await,
+        Action::Steer(text) => {
+            // A goal turn's answer is checked for "GOAL MET": a follow-up in the same turn would
+            // hide it, so during a goal messages wait in the queue.
+            let accepted = chat.goal.is_none()
+                && match (client.as_ref(), chat.session_id.clone()) {
+                (Some(c), Some(sid)) => c.turn_inject(&sid, &text).await.unwrap_or(false),
+                _ => false,
+            };
+            chat.steered(text, accepted);
+        }
+        Action::Shell(cmd) => {
+            let dir = chat
+                .cwd
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_default();
+            // Off the event loop: the chat stays responsive and Ctrl-C can stop it.
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            chat.shell_running = Some((cmd.clone(), stop.clone()));
+            let tx = svc.int_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let (out, code) = run_user_shell(&dir, &cmd, &stop);
+                let _ = tx.send(Internal::ShellDone(cmd, out, code));
+            });
+        }
         Action::Command(cmd) => match cmd {
             Command::Help => {
                 let t = super::state::help_text(&chat.catalog);
@@ -1044,6 +1269,58 @@ async fn handle_action(
             Command::Usage => {
                 let r = chat.usage_report();
                 chat.blocks.push(super::state::Block::Usage(r));
+            }
+            Command::Mode(arg) => chat.mode_command(arg.as_deref()),
+            Command::Init => {
+                send_user_turn(chat, client, "/init", super::state::INIT_PROMPT).await;
+            }
+            Command::Undo => {
+                if chat.busy {
+                    chat.notice("a turn is running: /undo when it is done");
+                } else if let (Some(c), Some(sid)) = (client.as_ref(), chat.session_id.clone()) {
+                    match c.session_undo(&sid).await {
+                        Ok(r) => chat.undone(&r),
+                        Err(e) => chat.notice(format!("/undo failed: {e}")),
+                    }
+                } else {
+                    let m = chat.not_connected_text();
+                    chat.notice(m);
+                }
+            }
+            Command::Export(arg) => {
+                let dir = chat
+                    .cwd
+                    .clone()
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_default();
+                let name = arg.unwrap_or_else(|| {
+                    let sid: String = chat
+                        .session_id
+                        .as_deref()
+                        .unwrap_or("chat")
+                        .chars()
+                        .take(8)
+                        .collect();
+                    format!("pipishrimp-{sid}.md")
+                });
+                let path = dir.join(name);
+                match std::fs::write(&path, chat.transcript_markdown()) {
+                    Ok(()) => chat.notice(format!("saved the conversation to {}", path.display())),
+                    Err(e) => chat.notice(format!("could not write {}: {e}", path.display())),
+                }
+            }
+            Command::Diff(arg) => {
+                let dir = chat
+                    .cwd
+                    .clone()
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_default();
+                match super::diffview::view(&dir, arg.as_deref()) {
+                    super::diffview::DiffView::Text(t) => chat.notice(t),
+                    super::diffview::DiffView::Patch(p) => {
+                        chat.blocks.push(super::state::Block::Diff(p));
+                    }
+                }
             }
             Command::Mouse(None) => {
                 let t = chat.mouse_text();
@@ -1696,5 +1973,39 @@ mod sweep_tests {
             ["runner"]
         );
         config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bang_command_keeps_every_parts_output_and_can_be_stopped() {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let dir = std::env::temp_dir();
+        let (out, code) = run_user_shell(&dir, "echo one; echo two >&2; echo three | cat", &stop);
+        assert_eq!((out.as_str(), code), ("one\ntwo\nthree\n", Some(0)));
+        let (out, code) = run_user_shell(&dir, "printf 'x\\033[31my'; exit 4", &stop);
+        assert_eq!(
+            (out.as_str(), code),
+            ("x[31my", Some(4)),
+            "no control characters"
+        );
+        // A background job holding the pipe does not hold the result for long.
+        let t = std::time::Instant::now();
+        let (out, _) = run_user_shell(&dir, "(sleep 30; echo late) & echo now", &stop);
+        assert!(out.starts_with("now"), "{out}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(10));
+        // Ctrl-C: stopped at once, the whole group.
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let t = std::time::Instant::now();
+        let (out, code) = run_user_shell(&dir, "sleep 30", &stop);
+        assert!(
+            out.ends_with("[stopped (Ctrl-C)]") && code.is_none(),
+            "{out}"
+        );
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
     }
 }

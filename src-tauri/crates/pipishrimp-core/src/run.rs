@@ -90,6 +90,7 @@ pub async fn run_start(
                 context_window: p.overrides.context_window,
                 orchestrator: p.overrides.orchestrator,
                 continuation: false,
+                images: vec![],
             },
         )
         .await?;

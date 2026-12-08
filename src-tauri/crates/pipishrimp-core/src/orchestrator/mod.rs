@@ -213,6 +213,11 @@ impl Orchestrator {
         self.state.lock().unwrap().by_session.get(sid).cloned()
     }
 
+    /// The orchestrator session a worker session belongs to.
+    pub(crate) fn parent_of(&self, sid: &str) -> Option<String> {
+        self.worker_for_session(sid).map(|w| w.parent.clone())
+    }
+
     pub(crate) fn locks_for(&self, parent: &str) -> Option<Arc<LockRegistry>> {
         self.state
             .lock()
@@ -794,6 +799,8 @@ impl Orchestrator {
                 base_system.as_deref(),
                 w.profile.as_deref().zip(profile_prompt.as_deref()),
             )),
+            // The suffix (the desktop's persona, `run --append-system-prompt`) is the main
+            // agent's alone, by design.
             system_prompt_suffix: None,
             allowed_tools: role_allowlist(w.role),
             max_tool_rounds: Some(cfg.worker_max_tool_rounds),
@@ -803,6 +810,7 @@ impl Orchestrator {
             context_window: options.context_window,
             orchestrator: None,
             continuation: false,
+            images: vec![],
         };
         let message = prompts::worker_user_message(&w.task, &context);
         if let Err(e) = rt.send_turn(&w.session_id, &message, topts).await {

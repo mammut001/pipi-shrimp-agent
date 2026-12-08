@@ -169,8 +169,8 @@ pub fn to_db_message(session_id: &str, m: &ChatMessage) -> DbMessage {
         role: role.to_string(),
         content,
         reasoning: None,
-        // Tool screenshots, as `[{mimeType, data}]`.
-        attachments: (m.role == Role::Tool && !m.images.is_empty())
+        // Tool screenshots and images sent with a message, as `[{mimeType, data}]`.
+        attachments: (matches!(m.role, Role::Tool | Role::User) && !m.images.is_empty())
             .then(|| serde_json::to_string(&m.images).unwrap_or_else(|_| "[]".to_string())),
         artifacts: None,
         tool_calls,
@@ -226,7 +226,16 @@ pub fn from_db_message(m: DbMessage) -> ChatMessage {
                     };
                 }
             }
-            ChatMessage::user(m.content)
+            // Images sent with the message (unparsable attachments from older rows: none).
+            let images = m
+                .attachments
+                .as_deref()
+                .and_then(|j| serde_json::from_str(j).ok())
+                .unwrap_or_default();
+            ChatMessage {
+                images,
+                ..ChatMessage::user(m.content)
+            }
         }
     }
 }
@@ -355,6 +364,21 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_user_messages_images_survive_a_round_trip() {
+        let img = pipishrimp_core::ToolImage {
+            mime_type: "image/png".into(),
+            data: "iVBORw==".into(),
+        };
+        let m = ChatMessage {
+            images: vec![img.clone()],
+            ..ChatMessage::user("look at this")
+        };
+        let back = from_db_message(to_db_message("s", &m));
+        assert_eq!(back.content, "look at this");
+        assert_eq!(back.images, vec![img]);
+    }
     use std::sync::OnceLock;
 
     fn store() -> SqliteSessionStore {

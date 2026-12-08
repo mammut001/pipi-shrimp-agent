@@ -18,10 +18,19 @@ fn ephemeral() -> Value {
 }
 
 pub(super) fn mark_cache_breakpoint(messages: &mut [Value]) {
+    mark_cache_breakpoint_with(
+        messages,
+        std::env::var(crate::pricing::CACHE_TTL_ENV).ok().as_deref(),
+    );
+}
+
+fn mark_cache_breakpoint_with(messages: &mut [Value], ttl: Option<&str>) {
     let Some(last) = messages.last_mut() else {
         return;
     };
-    let marker = ephemeral();
+    // One lifetime for every breakpoint: a tool round's tokens must outlive a user's pause, or
+    // the next turn writes them again (a 5-minute round only pays off when pauses are short).
+    let marker = ephemeral_for(ttl);
     match &mut last["content"] {
         Value::String(text) if !text.is_empty() => {
             last["content"] = serde_json::json!([
@@ -86,6 +95,18 @@ mod tests {
             })
             .map(|(i, _)| i)
             .collect()
+    }
+
+    #[test]
+    fn every_breakpoint_gets_the_configured_lifetime() {
+        let mut tool_round = vec![serde_json::json!({ "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": "t1", "content": "a" }
+        ]})];
+        mark_cache_breakpoint_with(&mut tool_round, Some("1h"));
+        assert_eq!(
+            tool_round[0]["content"][0]["cache_control"],
+            serde_json::json!({ "type": "ephemeral", "ttl": "1h" })
+        );
     }
 
     #[test]

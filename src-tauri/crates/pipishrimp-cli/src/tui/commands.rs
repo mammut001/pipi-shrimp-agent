@@ -193,6 +193,51 @@ const BUILTIN_DEFS: &[Def] = &[
         arg: ArgDef::Fixed(&[("--new", "create the folder and start a new project in it")]),
     },
     Def {
+        name: "diff",
+        aliases: &[],
+        hint: Some("[path|all]"),
+        required: false,
+        desc: "what changed since the last commit (a path or all shows the diff)",
+        arg: ArgDef::Free,
+    },
+    Def {
+        name: "export",
+        aliases: &[],
+        hint: Some("[file]"),
+        required: false,
+        desc: "save this conversation as Markdown (default: pipishrimp-<session>.md here)",
+        arg: ArgDef::Free,
+    },
+    Def {
+        name: "init",
+        aliases: &[],
+        hint: None,
+        required: false,
+        desc: "have the agent write an AGENTS.md for this project (build/test commands, layout, conventions)",
+        arg: ArgDef::None,
+    },
+    Def {
+        name: "undo",
+        aliases: &[],
+        hint: None,
+        required: false,
+        desc: "put back the files the last turn changed (write/edit; not shell commands)",
+        arg: ArgDef::None,
+    },
+    Def {
+        name: "mode",
+        aliases: &["permissions"],
+        hint: Some("[turbo|plan|ask|read-only]"),
+        required: false,
+        desc: "what the agent may do without asking (Shift-Tab cycles); plan = look around and propose, change nothing",
+        arg: ArgDef::Fixed(&[
+            ("turbo", "every tool runs without asking (default)"),
+            ("plan", "read-only tools; the agent answers with a plan and changes nothing"),
+            ("ask", "file writes and commands ask first"),
+            ("read-only", "only read-only tools run"),
+        ]),
+    },
+    Def {
         name: "mouse",
         aliases: &[],
         hint: Some("[on|off]"),
@@ -251,6 +296,14 @@ const BUILTIN_DEFS: &[Def] = &[
         arg: ArgDef::None,
     },
 ];
+
+/// Every built-in command name and alias.
+pub fn builtin_names_and_aliases() -> Vec<&'static str> {
+    BUILTIN_DEFS
+        .iter()
+        .flat_map(|d| std::iter::once(d.name).chain(d.aliases.iter().copied()))
+        .collect()
+}
 
 /// Canonical built-in name for a typed word (name or alias), used by `parse_command`.
 pub fn canonical_builtin(word: &str) -> Option<&'static str> {
@@ -757,7 +810,8 @@ mod tests {
         // Alias prefix matches too.
         assert!(names("ex").contains(&"quit".to_string()));
         // Case-insensitive.
-        assert_eq!(names("MOD"), vec!["model".to_string()]);
+        assert_eq!(names("MODE"), vec!["model".to_string(), "mode".to_string()]);
+        assert_eq!(names("MODEL"), vec!["model".to_string()]);
     }
 
     #[test]

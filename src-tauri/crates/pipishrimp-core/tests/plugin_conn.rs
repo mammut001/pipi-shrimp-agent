@@ -245,6 +245,8 @@ async fn method_matrix_every_protocol_method() {
         "session.compact",
         "turn.send",
         "turn.cancel",
+        "turn.inject",
+        "session.undo",
         "agent.list",
         "agent.cancel",
         "events.replay",

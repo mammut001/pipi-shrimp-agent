@@ -227,10 +227,18 @@ async function loadPrices(): Promise<void> {
   }
 }
 
-/** Plugin slash commands for completion and /help (expanded by the CLI when sent). */
-async function loadPluginCommands(): Promise<void> {
+/** The folder of the open chat (session or draft), if it has one. */
+function currentFolder(): string | undefined {
+  return currentSession()?.projectFolder ?? get().draft?.folder ?? undefined;
+}
+
+/**
+ * Plugin slash commands for completion and /help (expanded by the CLI when sent). Listed in the
+ * chat's folder: a project's own `.pipishrimp/commands` belong to it.
+ */
+async function loadPluginCommands(folder: string | undefined = currentFolder()): Promise<void> {
   try {
-    const r = await host!.cli(['plugin', 'commands']);
+    const r = await host!.cli(['plugin', 'commands'], folder);
     if (r.ok) set({ pluginCommands: JSON.parse(r.stdout) as PluginCommand[] });
   } catch {
     // no list: plugin commands still work when typed
@@ -286,6 +294,7 @@ export async function refreshSessions(): Promise<void> {
 export function startDraft(folder: string | null): void {
   store(LAST_SESSION_KEY, null);
   set({ currentId: null, draft: { folder, chat: newChat(DRAFT_ID) } });
+  if (host) void loadPluginCommands(folder ?? undefined);
 }
 
 /** `/new`: a fresh session in the folder of the current one. */
@@ -304,6 +313,7 @@ export async function pickFolderAndStart(): Promise<void> {
 export async function openSession(sessionId: string): Promise<void> {
   set({ currentId: sessionId, draft: null });
   store(LAST_SESSION_KEY, sessionId);
+  if (host) void loadPluginCommands(get().sessions.find((x) => x.sessionId === sessionId)?.projectFolder ?? undefined);
   if (get().chats[sessionId]) return;
   const c = getClient();
   try {

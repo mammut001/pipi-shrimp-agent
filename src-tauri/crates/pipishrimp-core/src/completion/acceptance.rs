@@ -46,7 +46,7 @@ fn truncate_chars(text: &str, max: usize) -> String {
         return text.to_string();
     }
     let head: String = text.chars().take(max).collect();
-    format!("{head}\n... [已截断]")
+    format!("{head}\n... [truncated]")
 }
 
 pub fn format_acceptance_output_for_repair(
@@ -66,7 +66,7 @@ pub fn format_acceptance_output_for_repair(
     let combined = parts.join("\n");
     truncate_chars(
         if combined.is_empty() {
-            "(无输出)"
+            "(no output)"
         } else {
             &combined
         },
@@ -177,7 +177,12 @@ async fn run_one(
     cmd.process_group(0);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return blocked(&item.command, format!("无法启动验收命令：{e}")),
+        Err(e) => {
+            return blocked(
+                &item.command,
+                format!("the acceptance command could not start: {e}"),
+            )
+        }
     };
     let _running = child.id().map(Running::new);
     let out_task = tokio::spawn(read_capped(child.stdout.take().unwrap()));
@@ -215,24 +220,27 @@ async fn run_one(
             Some(c) => (
                 AcceptanceRunStatus::Failed,
                 Some(c),
-                Some(format!("命令退出码为 {c}。")),
+                Some(format!("the command exited with {c}.")),
             ),
             None => (
                 AcceptanceRunStatus::Failed,
                 None,
-                Some("命令被信号终止。".to_string()),
+                Some("the command was killed by a signal.".to_string()),
             ),
         },
         End::Exited(Err(e)) => (AcceptanceRunStatus::Failed, None, Some(e.to_string())),
         End::TimedOut => (
             AcceptanceRunStatus::Failed,
             None,
-            Some(format!("命令超时（{} ms）。", timeout.as_millis())),
+            Some(format!(
+                "the command timed out ({} ms).",
+                timeout.as_millis()
+            )),
         ),
         End::Cancelled => (
             AcceptanceRunStatus::Failed,
             None,
-            Some("命令被取消。".to_string()),
+            Some("the command was cancelled.".to_string()),
         ),
     };
     AcceptanceCommandResult {
@@ -258,7 +266,7 @@ pub async fn run_acceptance_commands(
             .map(|c| {
                 blocked(
                     &c.command,
-                    "验收命令需要项目目录，但当前没有 workDir。".into(),
+                    "acceptance commands need a project folder, and this session has none (workDir).".into(),
                 )
             })
             .collect();
@@ -324,7 +332,7 @@ mod tests {
         };
         let r = run_acceptance_commands(&[cmd], &deps(dir.path())).await;
         assert_eq!(r[0].status, AcceptanceRunStatus::Failed);
-        assert!(r[0].detail.as_deref().unwrap().contains("超时"));
+        assert!(r[0].detail.as_deref().unwrap().contains("timed out"));
         assert!(r[0].duration_ms < 5000);
     }
 

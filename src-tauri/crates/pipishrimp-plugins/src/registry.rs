@@ -162,6 +162,20 @@ pub struct PluginSkill {
     pub plugin: String,
 }
 
+/// `plugin` of a command from `.pipishrimp/commands/` in the working folder.
+pub const LOCAL_PROJECT: &str = "project";
+/// `plugin` of a command from the commands folder in the config dir.
+pub const LOCAL_USER: &str = "user";
+
+fn valid_local_name(n: &str) -> bool {
+    let mut chars = n.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && n.len() <= 40
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginCommand {
     /// Name as typed after `/`.
@@ -268,33 +282,133 @@ impl PluginRegistry {
             reg.disabled = true;
             return reg;
         }
-        let Some(paths) = opts.paths.clone().or_else(Paths::from_env) else {
-            return reg;
-        };
+        let paths = opts.paths.clone().or_else(Paths::from_env);
+        if let Some(paths) = &paths {
+            reg.load_installed(paths, &opts);
+        }
+        reg.add_local_commands(
+            paths.as_ref().map(|p| p.config_dir.join("commands")),
+            opts.workdir
+                .as_ref()
+                .map(|w| w.join(".pipishrimp").join("commands")),
+            &opts,
+        );
+        reg.mark_ambiguous();
+        reg
+    }
+
+    fn load_installed(&mut self, paths: &Paths, opts: &LoadOptions) {
         // Cheap exit for the common case: nothing installed.
         if !paths.state_file().exists() {
-            return reg;
+            return;
         }
-        let statuses = match inspect_all(&paths, &opts.cli_version) {
+        let statuses = match inspect_all(paths, &opts.cli_version) {
             Ok(s) => s,
             Err(e) => {
-                reg.warnings.push(format!("plugins disabled: {e}"));
-                return reg;
+                self.warnings.push(format!("plugins disabled: {e}"));
+                return;
             }
         };
         for st in statuses.into_iter().filter(|s| s.enabled) {
             if let Some(p) = &st.problem {
-                reg.warnings.push(format!(
+                self.warnings.push(format!(
                     "plugin {} {} skipped: {}",
                     st.name, st.version, p.message
                 ));
                 continue;
             }
             let Some(m) = &st.manifest else { continue };
-            reg.add_plugin(&st, m, &opts);
+            if st.name == LOCAL_PROJECT || st.name == LOCAL_USER {
+                self.warnings.push(format!(
+                    "plugin {} skipped: the name is reserved for command files",
+                    st.name
+                ));
+                continue;
+            }
+            self.add_plugin(&st, m, opts);
         }
-        reg.mark_ambiguous();
-        reg
+    }
+
+    /// Slash commands from plain Markdown files, no plugin needed: `<config>/commands/*.md`
+    /// (yours, every project) and `.pipishrimp/commands/*.md` in the working folder (the
+    /// project's). The file name is the command (`review.md` is `/review`); optional frontmatter
+    /// `description` and `argument-hint`; the body is the prompt, with `$ARGUMENTS` or `{{args}}`
+    /// replaced by what follows the command. A project command wins over a personal one of the
+    /// same name. They are prompt text only: nothing in them is run.
+    fn add_local_commands(
+        &mut self,
+        user_dir: Option<PathBuf>,
+        project_dir: Option<PathBuf>,
+        opts: &LoadOptions,
+    ) {
+        let mut project_names = Vec::new();
+        for (dir, source) in [(project_dir, LOCAL_PROJECT), (user_dir, LOCAL_USER)] {
+            let Some(dir) = dir else { continue };
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "md") && p.is_file())
+                .collect();
+            files.sort();
+            for path in files {
+                let Some(name) = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+                else {
+                    continue;
+                };
+                if !valid_local_name(&name) {
+                    self.warnings.push(format!(
+                        "command file {} skipped: use lowercase letters, digits, - and _ in the name",
+                        path.display()
+                    ));
+                    continue;
+                }
+                if opts.reserved_commands.iter().any(|r| r == &name) {
+                    self.warnings.push(format!(
+                        "command /{name} in {} skipped (it would shadow a built-in command)",
+                        path.display()
+                    ));
+                    continue;
+                }
+                if source == LOCAL_USER && project_names.contains(&name) {
+                    continue; // the project's own /name wins
+                }
+                let Some(text) = read_head(&path, MAX_PROMPT_FILE_BYTES) else {
+                    self.warnings
+                        .push(format!("cannot read command file {}", path.display()));
+                    continue;
+                };
+                let (fm, body) = frontmatter::parse(&text);
+                let description = match fm.get("description").filter(|d| !d.is_empty()) {
+                    Some(d) => one_line(d),
+                    None => first_line_description(body),
+                };
+                let argument_hint = fm
+                    .get("argument-hint")
+                    .or_else(|| fm.get("argument_hint"))
+                    .filter(|h| !h.is_empty())
+                    .map(|h| one_line(h));
+                if source == LOCAL_PROJECT {
+                    project_names.push(name.clone());
+                }
+                self.commands.push(PluginCommand {
+                    qualified_name: format!("{source}:{name}"),
+                    name,
+                    description,
+                    argument_hint,
+                    template: body
+                        .trim_start_matches('\n')
+                        .replace("$ARGUMENTS", "{{args}}"),
+                    plugin: source.to_string(),
+                    ambiguous: false,
+                });
+            }
+        }
     }
 
     fn add_plugin(&mut self, st: &PluginStatus, m: &Manifest, opts: &LoadOptions) {
@@ -516,7 +630,17 @@ impl PluginRegistry {
             qualified_name: cmd.qualified_name.clone(),
             plugin: cmd.plugin.clone(),
             prompt: expand_template(&cmd.template, args, &self.workdir),
-            notice: format!("command: /{} (plugin {})", cmd.name, cmd.plugin),
+            notice: match cmd.plugin.as_str() {
+                LOCAL_PROJECT => format!(
+                    "command: /{} (.pipishrimp/commands/{}.md)",
+                    cmd.name, cmd.name
+                ),
+                LOCAL_USER => format!(
+                    "command: /{} (your commands folder, {}.md)",
+                    cmd.name, cmd.name
+                ),
+                p => format!("command: /{} (plugin {p})", cmd.name),
+            },
         })
     }
 

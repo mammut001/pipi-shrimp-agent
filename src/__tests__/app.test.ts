@@ -160,6 +160,8 @@ it('unknown commands say so instead of reaching the model', async () => {
 
 it('plugin commands are listed, expanded by the CLI in the chat folder and sent', async () => {
   expect(useApp.getState().pluginCommands.map((c) => c.name)).toEqual(['browse']);
+  // Listed in the chat's folder: a project's own .pipishrimp/commands belong to it.
+  expect(cliCalls).toContainEqual({ args: ['plugin', 'commands'], cwd: '/work/app' });
   await submit('/browse open example.com');
   await settle();
   expect(cliCalls).toContainEqual({ args: ['plugin', 'expand', '/browse open example.com'], cwd: '/work/app' });

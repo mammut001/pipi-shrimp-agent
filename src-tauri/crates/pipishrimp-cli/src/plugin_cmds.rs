@@ -42,11 +42,19 @@ pub const BUILTIN_SLASH_COMMANDS: &[&str] = &[
     "skills",
 ];
 
+/// [`BUILTIN_SLASH_COMMANDS`] plus every name and alias of the chat's own commands, so a plugin
+/// or a command file can never define one that the chat would swallow.
 pub fn reserved_commands() -> Vec<String> {
-    BUILTIN_SLASH_COMMANDS
+    let mut names: Vec<String> = BUILTIN_SLASH_COMMANDS
         .iter()
         .map(|s| s.to_string())
-        .collect()
+        .collect();
+    for n in crate::tui::commands::builtin_names_and_aliases() {
+        if !names.iter().any(|x| x == n) {
+            names.push(n.to_string());
+        }
+    }
+    names
 }
 
 /// Registry for this process: honours `PIPISHRIMP_NO_PLUGINS` (set by `--no-plugins`).
@@ -558,6 +566,17 @@ pub fn paths_or_err(err: &mut dyn Write) -> Result<Paths, i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_chat_command_and_alias_is_reserved() {
+        let r = reserved_commands();
+        for n in crate::tui::commands::builtin_names_and_aliases() {
+            assert!(r.iter().any(|x| x == n), "{n}");
+        }
+        for n in ["diff", "mode", "export", "goal", "cd", "permissions"] {
+            assert!(r.iter().any(|x| x == n), "{n}");
+        }
+    }
 
     #[test]
     fn plugins_summary_lists_state() {
