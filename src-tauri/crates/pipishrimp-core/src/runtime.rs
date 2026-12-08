@@ -1126,7 +1126,12 @@ impl SessionRuntime {
             cache_write_tokens: ctx.usage.cache_write_tokens,
             cache_write_1h_tokens: ctx.usage.cache_write_1h_tokens,
             context_tokens: ctx.last_prompt.map_or(0, |(n, _)| n),
-            context_window: ctx.window,
+            // Only with a size the provider reported (a turn cancelled early has none).
+            context_window: if ctx.last_prompt.is_some() {
+                ctx.window
+            } else {
+                0
+            },
         };
         *ctx.state.last_usage.lock().unwrap() = usage.clone();
         if orch {
@@ -1821,8 +1826,21 @@ impl TurnCtx {
                         .completion
                         .as_ref()
                         .is_some_and(|c| !c.acceptance_commands.is_empty());
-                    let waiting = self.orch && self.tool_names.iter().any(|n| n == "spawn_agent");
-                    let asks = text.trim_end().ends_with('?');
+                    let waiting = self.orch
+                        && self
+                            .rt
+                            .inner
+                            .hub
+                            .list(&self.state.id)
+                            .iter()
+                            .any(|a| a.status == pipishrimp_protocol::AgentStatus::Running);
+                    // A question near the end (also one followed by a few options).
+                    let asks = text
+                        .lines()
+                        .rev()
+                        .filter(|l| !l.trim().is_empty())
+                        .take(6)
+                        .any(|l| l.trim_end().ends_with(['?', '？']));
                     let plan: &[(String, String)] = if waiting || asks { &[] } else { &self.plan };
                     if !self.finish_checked && !gated && rounds_here + 1 < max_rounds {
                         if let Some(reminder) = finish_check(&text, self.edited_since_command, plan)
@@ -1965,7 +1983,7 @@ impl TurnCtx {
                 match call.name.as_str() {
                     "write_file" | "edit_file" if !is_error => self.edited_since_command = true,
                     "execute_command" => self.edited_since_command = false,
-                    "update_plan" => {
+                    "update_plan" if !is_error => {
                         if let Some(steps) = plan_steps(&call.arguments) {
                             self.plan = steps;
                         }

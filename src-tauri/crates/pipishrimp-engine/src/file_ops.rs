@@ -269,8 +269,15 @@ pub fn elision_marker(text: &str) -> Option<&str> {
             .trim_end_matches("*/")
             .trim_end_matches("-->")
             .trim();
+        let body = body
+            .trim_start_matches(|c: char| matches!(c, '/' | '*' | '!' | '[' | '(' | ' '))
+            .trim_end_matches(|c: char| matches!(c, ']' | ')' | ' '));
         let lower = body.to_ascii_lowercase();
-        (lower.starts_with("...") || lower.starts_with('…'))
+        // `... existing code` or `existing code ...`: the ellipsis frames the comment.
+        (lower.starts_with("...")
+            || lower.starts_with('…')
+            || lower.ends_with("...")
+            || lower.ends_with('…'))
             && WORDS.iter().any(|w| lower.contains(w))
     })
 }
@@ -354,6 +361,8 @@ mod elision_tests {
         for t in [
             "      {/* ... existing JSX ... */}",
             "  foo(); // ... rest unchanged",
+            "// rest of the file unchanged ...",
+            "/* [... existing methods ...] */",
         ] {
             assert!(elision_marker(t).is_some(), "{t}");
         }

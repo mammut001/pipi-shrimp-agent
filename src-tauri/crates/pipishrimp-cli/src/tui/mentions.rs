@@ -30,9 +30,9 @@ pub fn load_image(path: &Path) -> Result<pipishrimp_protocol::ToolImage, String>
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() || meta.len() > MAX_IMAGE_BYTES {
         return Err(format!(
-            "{}: not a regular file of at most {} MB",
+            "{}: not a regular file of at most {:.1} MB",
             path.display(),
-            MAX_IMAGE_BYTES / 1024 / 1024
+            MAX_IMAGE_BYTES as f64 / 1_000_000.0
         ));
     }
     let _ = mime;

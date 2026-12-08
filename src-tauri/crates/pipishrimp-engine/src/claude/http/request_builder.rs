@@ -95,7 +95,10 @@ fn tool_images_for<'a>(
     messages: &'a [Message],
 ) -> Cow<'a, [Message]> {
     // Tool screenshots and images sent with a message alike.
-    let unsupported = |m: &Message| has_image_attachments(m);
+    // For a custom endpoint vision is only guessed from the model name: there a picture the
+    // user sent is tried (an endpoint that refuses it is retried without, see the core client).
+    let guessed = config.provider_id == ProviderId::Custom;
+    let unsupported = |m: &Message| has_image_attachments(m) && (is_tool_result(m) || !guessed);
     if config.capabilities.supports_vision || !messages.iter().any(unsupported) {
         return Cow::Borrowed(messages);
     }

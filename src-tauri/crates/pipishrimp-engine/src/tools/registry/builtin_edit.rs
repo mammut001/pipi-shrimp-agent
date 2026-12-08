@@ -118,7 +118,13 @@ fn closest_hint(text: &str, old: &str) -> Option<String> {
         .collect();
     let (at, label) = if !same.is_empty() {
         let label = if same.iter().any(|&i| lines[i] == raw) {
-            "matches (the difference is in a later line of old_text)"
+            let later =
+                old.starts_with(raw) && !old[raw.len()..].trim_end_matches(['\r', '\n']).is_empty();
+            if later {
+                "matches (the difference is in a later line of old_text)"
+            } else {
+                "matches (check blank lines and line endings around it)"
+            }
         } else {
             "differs only in whitespace or indentation from"
         };

@@ -967,6 +967,11 @@ impl ChatState {
                 self.queued.insert(0, text);
                 self.restore_queued("the turn ended before your message reached it");
             }
+            // The finish check asked for one more step: what follows is a new answer, not a
+            // continuation of the last one (and the goal check reads the new one).
+            Event::StatusUpdate { message } if message == pipishrimp_core::FINISH_CHECK_STATUS => {
+                self.notice(message);
+            }
             Event::StatusUpdate { message } if message == pipishrimp_core::INJECTED_STATUS => {
                 self.steered_shown.clear();
                 self.status = Some(message);
