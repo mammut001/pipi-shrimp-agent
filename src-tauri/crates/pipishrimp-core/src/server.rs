@@ -783,9 +783,11 @@ async fn dispatch(
                         path_rewrites: t.overrides.path_rewrites,
                         tool_gate: t.overrides.tool_gate.unwrap_or(false),
                         context_window: t.overrides.context_window,
+                        effort: t.overrides.effort,
                         orchestrator,
                         continuation: false,
                         images: t.images,
+                        unattended: t.overrides.unattended,
                     },
                 )
                 .await?;

@@ -115,6 +115,7 @@ from the wire when unset; older cores ignore them, so no protocol version bump.
 |---|---|
 | `systemPrompt` | replaces the core's default system prompt for this turn |
 | `systemPromptSuffix` | text appended (after a blank line) to the system prompt the turn would use (the default or `systemPrompt`); in orchestrator mode it goes after the orchestrator guide. Blank is ignored. At most 16000 chars and no NUL, else `-32602`. Main agent only: orchestrator workers never get it. Never logged. Lets a client add context (persona, output folder) without replacing the core's prompt |
+| `unattended` | bool, default false (omitted when false). Nobody can answer questions during this turn (`pipishrimp run` sets it): the core appends one line to the system prompt and, if the final answer asks the user for something while the turn changed no file, sends one reminder (at most one per turn, never in read-only mode) to make the most plausible change. Interactive clients leave it unset |
 | `allowedTools` | tool allowlist. Absent = every tool, `[]` = no tools (text only). Tools outside the list are not advertised, and a call to one is refused with an error tool result (`Tool 'x' is disabled for this run...`) |
 | `maxToolRounds` | model->tools round budget for this turn (also the stall detector's budget) |
 | `requireDeliveryReport` | attach a completion contract demanding non-empty output and a valid `[[DELIVERY]]` block, even with no acceptance commands |
@@ -122,6 +123,7 @@ from the wire when unset; older cores ignore them, so no protocol version bump.
 | `provider` | `ProviderConfig` for this turn only; missing `baseUrl`/`model`/`apiKey` fall back to the global `config.set "provider"`. Lets concurrent agents use different keys / endpoints. `Debug` never prints the key |
 | `pathRewrites` | `[{from, to, except?: string[]}]`. The core rewrites path-like tool arguments before the call is gated, permission-checked and executed (section 5.2) |
 | `contextWindow` | Context window in tokens used for this turn's automatic compaction threshold (overrides the per-model table) |
+| `effort` | Thinking effort `low\|medium\|high\|xhigh\|max` for adaptive-thinking Anthropic models (Sonnet/Opus 4.6+, all 5.x). Unset: env `PIPISHRIMP_EFFORT`, then the model default (Sonnet 5.5: `medium`); an invalid value is ignored. Other models ignore it |
 | `toolGate` | `true`: the core asks the client (`tool.gate`, section 5.1) before every tool call and fails closed. Needs the `tool_gate` capability, else `turn.send` is `-32602` |
 
 ```json

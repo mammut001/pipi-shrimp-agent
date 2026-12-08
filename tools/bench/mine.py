@@ -14,6 +14,9 @@ applied) and pass with the fix applied, otherwise it is dropped. Output: one JSO
 """
 import argparse, json, os, re, shutil, subprocess, sys, tempfile
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import guard  # noqa: E402
+
 CACHE = os.environ.get("BENCH_CACHE", os.path.expanduser("~/.cache/pipishrimp-bench"))
 FIXWORDS = re.compile(r"\b(fix|fixes|fixed|bug|crash|wrong|incorrect|regression|raises?|error|broken)\b", re.I)
 
@@ -41,14 +44,16 @@ def export_tree(repo_dir, rev, dest):
     arch.wait()
 
 
-def run_tests(python, tree, test_files, timeout=180):
-    env = dict(os.environ, PYTHONPATH=tree, PYTHONDONTWRITEBYTECODE="1")
-    p = subprocess.run([python, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *test_files], cwd=tree,
-                       capture_output=True, text=True, timeout=timeout, env=env)
-    return p.returncode, p.stdout[-1500:]
+def run_tests(python, tree, test_files, timeout=180, pythonpath="."):
+    env = dict(os.environ, PYTHONPATH=os.path.join(tree, pythonpath), PYTHONDONTWRITEBYTECODE="1")
+    rc, out, _ = guard.run([python, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *test_files], timeout, cwd=tree,
+                           env=env, stdin=subprocess.DEVNULL)
+    if rc == 124:  # a candidate whose tests hang is not a task
+        raise RuntimeError(f"tests timed out after {timeout} s")
+    return rc, out[-1500:]
 
 
-def candidates(repo_dir, src, tests, limit_scan):
+def candidates(repo_dir, src, tests, limit_scan, max_files=1, min_lines=0, max_lines=40):
     log = sh(["git", "log", "--no-merges", f"-n{limit_scan}", "--format=%H"], cwd=repo_dir).stdout.split()
     for c in log:
         parent = sh(["git", "rev-parse", f"{c}^"], cwd=repo_dir, check=False).stdout.strip()
@@ -60,15 +65,17 @@ def candidates(repo_dir, src, tests, limit_scan):
         files = sh(["git", "diff", "--name-only", parent, c], cwd=repo_dir).stdout.split()
         t = [f for f in files if f.startswith(tests) and f.endswith(".py")]
         s = [f for f in files if f.startswith(src + "/") and not f.startswith(tests) and f.endswith(".py")]
-        if len(s) != 1 or not 1 <= len(t) <= 2 or len(files) > len(s) + len(t) + 2:
+        if not 1 <= len(s) <= max_files or not 1 <= len(t) <= 2 or len(files) > len(s) + len(t) + 2:
             continue
-        stat = sh(["git", "diff", "--numstat", parent, c, "--", s[0]], cwd=repo_dir).stdout.split()
-        if not stat or int(stat[0]) + int(stat[1]) > 40:
+        stat = sh(["git", "diff", "--numstat", parent, c, "--", *s], cwd=repo_dir).stdout.split()
+        nums = [int(x) for i, x in enumerate(stat) if i % 3 < 2 and x.isdigit()]
+        changed = sum(nums)
+        if not stat or not min_lines <= changed <= max_lines:
             continue
-        yield dict(commit=c, parent=parent, message=msg, test_files=t, src_file=s[0], changed=int(stat[0]) + int(stat[1]))
+        yield dict(commit=c, parent=parent, message=msg, test_files=t, src_files=s, src_file=s[0], changed=changed)
 
 
-def verify(python, repo_dir, cand):
+def verify(python, repo_dir, cand, pythonpath="."):
     """The new test must fail on the parent and pass with the fix."""
     with tempfile.TemporaryDirectory() as tmp:
         tree = os.path.join(tmp, "t")
@@ -76,15 +83,15 @@ def verify(python, repo_dir, cand):
         patch = sh(["git", "diff", cand["parent"], cand["commit"], "--", *cand["test_files"]], cwd=repo_dir).stdout
         open(os.path.join(tmp, "test.patch"), "w").write(patch)
         sh(["git", "apply", "--whitespace=nowarn", os.path.join(tmp, "test.patch")], cwd=tree)
-        rc_before, out_before = run_tests(python, tree, cand["test_files"])
+        rc_before, out_before = run_tests(python, tree, cand["test_files"], pythonpath=pythonpath)
         if rc_before == 0:
             return None, "the test passes before the fix"
         if "ModuleNotFoundError" in out_before or "ImportError" in out_before:
             return None, "the environment cannot import the test's dependencies"
-        fix = sh(["git", "diff", cand["parent"], cand["commit"], "--", cand["src_file"]], cwd=repo_dir).stdout
+        fix = sh(["git", "diff", cand["parent"], cand["commit"], "--", *cand["src_files"]], cwd=repo_dir).stdout
         open(os.path.join(tmp, "fix.patch"), "w").write(fix)
         sh(["git", "apply", "--whitespace=nowarn", os.path.join(tmp, "fix.patch")], cwd=tree)
-        rc_after, out_after = run_tests(python, tree, cand["test_files"])
+        rc_after, out_after = run_tests(python, tree, cand["test_files"], pythonpath=pythonpath)
         if rc_after != 0:
             return None, "the test still fails with the fix applied"
         return patch, out_before
@@ -106,14 +113,21 @@ def main():
     ap.add_argument("--tests", required=True, help="tests directory prefix, e.g. toolz/tests")
     ap.add_argument("--limit", type=int, default=4)
     ap.add_argument("--scan", type=int, default=500)
+    # Harder tasks: fixes spread over several files and more lines (defaults: one file, at most 40 lines).
+    ap.add_argument("--max-files", type=int, default=1, help="most source files the fix may touch")
+    ap.add_argument("--min-lines", type=int, default=0, help="fewest changed source lines")
+    ap.add_argument("--max-lines", type=int, default=40, help="most changed source lines")
+    ap.add_argument("--pythonpath", default=".", help="import root inside the repo (src for a src layout)")
     a = ap.parse_args()
+    # The repositories' own test suites run here: never without a memory limit.
+    guard.start()
     name, repo_dir = clone(a.repo)
     found = 0
-    for cand in candidates(repo_dir, a.src, a.tests, a.scan):
+    for cand in candidates(repo_dir, a.src, a.tests, a.scan, a.max_files, a.min_lines, a.max_lines):
         if found >= a.limit:
             break
         try:
-            patch, why = verify(a.python, repo_dir, cand)
+            patch, why = verify(a.python, repo_dir, cand, a.pythonpath)
         except Exception as e:  # a candidate that cannot be applied or run is simply not a task
             print(f"skip {cand['commit'][:8]}: {e}", file=sys.stderr)
             continue
@@ -123,7 +137,9 @@ def main():
         found += 1
         print(json.dumps(dict(id=f"{name}-{cand['commit'][:7]}", repo=a.repo, name=name, parent=cand["parent"],
                               commit=cand["commit"], test_files=cand["test_files"], test_patch=patch,
-                              src_file=cand["src_file"], changed_lines=cand["changed"],
+                              src_file=cand["src_file"], src_files=cand["src_files"], tests_dir=a.tests,
+                              pythonpath=a.pythonpath,
+                              changed_lines=cand["changed"],
                               issue=issue_text(cand["message"]))))
         sys.stdout.flush()
         print(f"task {name}-{cand['commit'][:7]}: {cand['message'].splitlines()[0]}", file=sys.stderr)

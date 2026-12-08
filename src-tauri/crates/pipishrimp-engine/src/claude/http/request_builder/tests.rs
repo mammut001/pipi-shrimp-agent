@@ -225,6 +225,7 @@ fn preserves_assistant_reasoning_content_for_deepseek_tool_continuation() {
             thinking_budget: None,
             max_output_tokens: Some(8192),
         },
+        effort: None,
     };
 
     let body = build_openai_body(&config, &messages, Some("system"), false, true);
@@ -312,6 +313,7 @@ fn builds_deepseek_openai_body_with_tools_and_tool_choice() {
             thinking_budget: None,
             max_output_tokens: Some(8192),
         },
+        effort: None,
     };
 
     let body = build_openai_body(
@@ -405,6 +407,80 @@ fn anthropic_body_keeps_budget_thinking_for_older_models() {
     assert!(thinking["budget_tokens"].as_u64().is_some());
     assert_eq!(
         anthropic_thinking_body("claude-3-5-sonnet-20241022"),
+        Value::Null
+    );
+}
+
+fn anthropic_output_config(model: &str, effort: Option<&str>) -> Value {
+    let mut config = crate::claude::provider::ResolvedProviderConfig::resolve(
+        model,
+        "token",
+        None,
+        Some(ProviderId::Anthropic),
+    );
+    config.effort = effort.map(str::to_string);
+    let body = build_anthropic_body(&config, &[sample_message("user", "hi")], None, true, true);
+    body.get("output_config").cloned().unwrap_or(Value::Null)
+}
+
+#[test]
+fn pick_effort_prefers_valid_explicit_then_env_then_model_default() {
+    // Explicit wins over env and the Sonnet 5.5 default.
+    assert_eq!(
+        pick_effort(Some("low"), Some("high"), "claude-sonnet-5-5"),
+        Some("low".to_string())
+    );
+    // Invalid explicit falls through to env, then to the default.
+    assert_eq!(
+        pick_effort(Some("turbo"), Some("high"), "claude-sonnet-5-5"),
+        Some("high".to_string())
+    );
+    assert_eq!(
+        pick_effort(Some("turbo"), Some("bogus"), "claude-sonnet-5-5"),
+        Some("medium".to_string())
+    );
+    // Trimmed and case-insensitive.
+    assert_eq!(
+        pick_effort(Some("  MAX "), None, "claude-opus-5"),
+        Some("max".to_string())
+    );
+    // Sonnet 5.5 default with no overrides; other adaptive models have none.
+    assert_eq!(
+        pick_effort(None, None, "claude-sonnet-5-5-20261001"),
+        Some("medium".to_string())
+    );
+    assert_eq!(
+        pick_effort(None, None, "claude-sonnet-5.5"),
+        Some("medium".to_string())
+    );
+    assert_eq!(pick_effort(None, None, "claude-haiku-5-5"), None);
+    assert_eq!(pick_effort(None, None, "claude-opus-5-5"), None);
+}
+
+#[test]
+fn anthropic_body_sends_effort_from_config_for_adaptive_models_only() {
+    assert_eq!(
+        anthropic_output_config("claude-sonnet-5-5", Some("low")),
+        serde_json::json!({ "effort": "low" })
+    );
+    // Explicit effort on a model without adaptive thinking is never sent.
+    assert_eq!(
+        anthropic_output_config("claude-sonnet-4-5", Some("low")),
+        Value::Null
+    );
+}
+
+#[test]
+fn anthropic_body_defaults_effort_when_env_is_unset() {
+    if std::env::var("PIPISHRIMP_EFFORT").is_ok() {
+        return; // the env var would change the expected values
+    }
+    assert_eq!(
+        anthropic_output_config("claude-sonnet-5-5", None),
+        serde_json::json!({ "effort": "medium" })
+    );
+    assert_eq!(
+        anthropic_output_config("claude-haiku-5-5", None),
         Value::Null
     );
 }

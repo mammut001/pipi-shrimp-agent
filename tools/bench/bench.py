@@ -5,6 +5,13 @@
              --tasks easy,hard --out /tmp/bench-1
     bench.py ... --real tasks/real.jsonl --python /path/to/venv/bin/python      # real repository tasks
     bench.py ... --variant default= --variant minimal=PIPISHRIMP_HARNESS=bash    # compare settings
+    bench.py ... --real hard.jsonl --hidden-tests --agents pipishrimp,claude      # against Claude Code
+
+With --hidden-tests the agent sees only the issue text and the test command for the whole tests
+directory, not the failing test; afterwards the commit's own test files are put back and run (how
+SWE-bench grades). No acceptance command is given to any agent then, so neither can retry against it.
+`--agents claude` runs Claude Code (`claude -p`, your own login) with user settings, MCP servers, slash
+commands and Chrome off; its requests and cost are the ones it reports itself (num_turns, total_cost_usd).
 
 What is measured (per run): the acceptance result (re-checked here, not taken from the agent), requests,
 and the cost computed from the provider's own usage numbers (PIPISHRIMP_USAGE_LOG), not from the CLI's
@@ -17,6 +24,7 @@ import argparse, json, os, random, re, shutil, statistics as st, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import synthetic  # noqa: E402
+import guard  # noqa: E402
 
 PRICING = os.environ.get("BENCH_PRICING") or os.path.expanduser("~/Library/Application Support/pipi-shrimp-agent/model_pricing.json")
 
@@ -58,19 +66,37 @@ def cost_of(model, rows):
     return sum(r["inp"] * i + (r["cw"] - r["cw1"]) * cw + r["cw1"] * i * 2 + r["cr"] * cr + r["out"] * o for r in rows) / 1e6
 
 
-def real_task(spec, workdir, python, cache):
-    """The parent tree of a bug-fix commit, without git history, plus the commit's test changes."""
+def real_task(spec, workdir, python, cache, hidden=False):
+    """The parent tree of a bug-fix commit, without git history, plus the commit's test changes.
+    Hidden: the test changes are applied only when grading."""
     name = spec["name"]
     clone = os.path.join(cache, name)
     os.makedirs(workdir, exist_ok=True)
     arch = subprocess.Popen(["git", "archive", spec["parent"]], cwd=clone, stdout=subprocess.PIPE)
     subprocess.run(["tar", "-x", "-C", workdir], stdin=arch.stdout, check=True)
     arch.wait()
+    files = " ".join(spec["test_files"])
+    pp = spec.get("pythonpath", ".")
+    cmd = f"PYTHONPATH={pp} {python} -m pytest -q -x -p no:cacheprovider {files}"
+    if hidden:
+        tests_dir = spec.get("tests_dir") or os.path.dirname(spec["test_files"][0]) or "."
+        prompt = (f"This is the source of the Python library {name}. Here is a bug report:\n\n{spec['issue']}\n\n"
+                  f"Fix the bug in the library source. The tests are in {tests_dir}/; run them with: "
+                  f"PYTHONPATH={pp} {python} -m pytest -q -p no:cacheprovider {tests_dir}. "
+                  f"A test you cannot see will check the fix.")
+
+        def grade(d):
+            # The commit's own versions of its test files, whatever the agent did to them.
+            for f in spec["test_files"]:
+                body = subprocess.run(["git", "show", f"{spec['commit']}:{f}"], cwd=clone, capture_output=True).stdout
+                os.makedirs(os.path.dirname(os.path.join(d, f)) or d, exist_ok=True)
+                open(os.path.join(d, f), "wb").write(body)
+            # The hidden tests run the agent's edits: guarded like the agent itself.
+            return guard.run(cmd, 300, shell=True, cwd=d, stdin=subprocess.DEVNULL)[0] == 0
+        return prompt, [], grade
     patch = os.path.join(os.path.dirname(workdir), "test.patch")
     open(patch, "w").write(spec["test_patch"])
     subprocess.run(["git", "apply", "--whitespace=nowarn", patch], cwd=workdir, check=True)
-    files = " ".join(spec["test_files"])
-    cmd = f"PYTHONPATH=. {python} -m pytest -q -x -p no:cacheprovider {files}"
     prompt = (f"This is the source of the Python library {name}. The test(s) {files} currently fail. "
               f"Here is the report of the problem:\n\n{spec['issue']}\n\n"
               f"Fix the bug in the library source so the failing test passes. Do not change the tests. "
@@ -78,14 +104,46 @@ def real_task(spec, workdir, python, cache):
     return prompt, [cmd]
 
 
+def run_claude(a, model, prompt, work, timeout):
+    """Claude Code headless on the same task; requests and cost as it reports them."""
+    cmd = [a.claude_bin, "-p", prompt, "--model", model, "--output-format", "json",
+           "--permission-mode", "acceptEdits", "--allowedTools", "Bash,Read,Edit,Write,Glob,Grep",
+           "--setting-sources", "project", "--strict-mcp-config", "--disable-slash-commands",
+           "--no-session-persistence", "--no-chrome"]
+    env = dict(os.environ)
+    for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
+        env.pop(k, None)
+    rc, out, err = guard.run(cmd, timeout, cwd=work, env=env, stdin=subprocess.DEVNULL)
+    if rc == 124:
+        return 124, "timeout\n" + out + "\n--stderr--\n" + err, None
+    try:
+        j = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
+    except ValueError:
+        j = {}
+    return rc, out + "\n--stderr--\n" + err, j
+
+
 def run_one(a, job):
-    model, variant, env_extra, tid, rep, maker = job
-    d = os.path.join(a.out, "runs", f"{variant}__{model}__{tid}__{rep}")
+    model, variant, env_extra, tid, rep, maker, agent = job
+    d = os.path.join(a.out, "runs", f"{agent}__{variant}__{model}__{tid}__{rep}")
     shutil.rmtree(d, ignore_errors=True)
     for x in ("cfg", "data", "work"):
         os.makedirs(os.path.join(d, x))
     open(os.path.join(d, "cfg", "config.toml"), "w").write(f'provider = "anthropic"\nmodel = "{model}"\n')
-    prompt, accept = maker(os.path.join(d, "work"))
+    made = maker(os.path.join(d, "work"))
+    prompt, accept = made[0], made[1]
+    grade = made[2] if len(made) > 2 else None
+    work = os.path.join(d, "work")
+    if agent == "claude":
+        t0 = time.time()
+        rc, out, j = run_claude(a, model, prompt, work, a.timeout)
+        open(os.path.join(d, "out.txt"), "w").write(out)
+        ok = grade(work) if grade else all(
+            guard.run(c, 300, shell=True, cwd=work, stdin=subprocess.DEVNULL)[0] == 0 for c in accept)
+        j = j or {}
+        return dict(agent=agent, model=model, variant=variant, task=tid, rep=rep, exit=rc, accepted=ok,
+                    secs=round(time.time() - t0, 1), requests=j.get("num_turns", 0),
+                    out_tokens=(j.get("usage") or {}).get("output_tokens", 0), cost=j.get("total_cost_usd"))
     log = os.path.join(d, "usage.log")
     cmd = [a.bin, "run", prompt, "--model", model, "--no-context-files", "--no-plugins", "--offline", "--max-rounds", str(a.max_rounds)]
     for c in accept:
@@ -95,27 +153,25 @@ def run_one(a, job):
     for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
         env.pop(k, None)
     t0 = time.time()
-    try:
-        p = subprocess.run(cmd, cwd=os.path.join(d, "work"), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=a.timeout)
-        rc, out = p.returncode, p.stdout + "\n--stderr--\n" + p.stderr
-    except subprocess.TimeoutExpired:
-        rc, out = 124, "timeout"
+    rc, out, err = guard.run(cmd, a.timeout, cwd=os.path.join(d, "work"), env=env, stdin=subprocess.DEVNULL)
+    out = ("timeout\n" if rc == 124 else "") + out + "\n--stderr--\n" + err
     open(os.path.join(d, "out.txt"), "w").write(out)
-    ok = all(subprocess.run(c, shell=True, cwd=os.path.join(d, "work"), capture_output=True).returncode == 0 for c in accept)
+    ok = grade(work) if grade else all(
+        guard.run(c, 300, shell=True, cwd=work, stdin=subprocess.DEVNULL)[0] == 0 for c in accept)
     rows = usage_rows(log)
-    return dict(model=model, variant=variant, task=tid, rep=rep, exit=rc, accepted=ok, secs=round(time.time() - t0, 1),
+    return dict(agent=agent, model=model, variant=variant, task=tid, rep=rep, exit=rc, accepted=ok, secs=round(time.time() - t0, 1),
                 requests=len(rows), out_tokens=sum(r["out"] for r in rows), cost=cost_of(model, rows) if rows else None)
 
 
 def summarize(results):
     groups = {}
     for r in results:
-        groups.setdefault((r["model"], r["variant"]), []).append(r)
-    print(f"\n{'model':20} {'variant':12} {'runs':>4} {'passed':>10} {'req/run':>7} {'out tok':>8} {'$/run':>8} {'secs':>6}")
-    for (m, v), xs in sorted(groups.items()):
+        groups.setdefault((r.get("agent", "pipishrimp"), r["model"], r["variant"]), []).append(r)
+    print(f"\n{'agent':11} {'model':20} {'variant':12} {'runs':>4} {'passed':>10} {'req/run':>7} {'out tok':>8} {'$/run':>8} {'secs':>6}")
+    for (ag, m, v), xs in sorted(groups.items()):
         ok = sum(r["accepted"] for r in xs)
         costs = [r["cost"] for r in xs if r["cost"] is not None]
-        print(f"{m:20} {v:12} {len(xs):>4} {ok:>4}/{len(xs):<4}({100*ok//len(xs):>3}%) {st.mean(r['requests'] for r in xs):>5.1f} "
+        print(f"{ag:11} {m:20} {v:12} {len(xs):>4} {ok:>4}/{len(xs):<4}({100*ok//len(xs):>3}%) {st.mean(r['requests'] for r in xs):>5.1f} "
               f"{st.mean(r['out_tokens'] for r in xs):>8.0f} {st.mean(costs) if costs else float('nan'):>8.4f} {st.mean(r['secs'] for r in xs):>6.1f}")
     by_task = {}
     for r in results:
@@ -138,7 +194,14 @@ def main():
     ap.add_argument("--max-rounds", type=int, default=40)
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--agents", default="pipishrimp", help="comma list of: pipishrimp, claude")
+    ap.add_argument("--claude-bin", default="claude")
+    ap.add_argument("--hidden-tests", action="store_true", help="real tasks: hide the failing test, grade with it afterwards")
     a = ap.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+    # Agents run arbitrary commands in third-party code: never without the memory watchdog,
+    # which judges from this machine's own memory (no limit to set).
+    guard.start(log=os.path.join(a.out, "guard.log"))
 
     variants = []
     for v in a.variant or ["default="]:
@@ -157,14 +220,16 @@ def main():
             sys.exit("--real needs --python (a python with pytest installed)")
         for line in open(a.real):
             spec = json.loads(line)
-            tasks.append((spec["id"], (lambda s: lambda d: real_task(s, d, a.python, a.cache))(spec)))
+            tasks.append((spec["id"], (lambda s: lambda d: real_task(s, d, a.python, a.cache, a.hidden_tests))(spec)))
     if not tasks:
         sys.exit("no tasks selected")
 
-    jobs = [(m, vn, ve, tid, r, mk) for m in a.models.split(",") for vn, ve in variants for tid, mk in tasks for r in range(a.reps)]
+    jobs = [(m, vn, ve, tid, r, mk, ag) for ag in a.agents.split(",") for m in a.models.split(",") for vn, ve in variants
+            for tid, mk in tasks for r in range(a.reps)]
     random.Random(1).shuffle(jobs)
     os.makedirs(a.out, exist_ok=True)
-    print(f"{len(jobs)} runs ({len(tasks)} tasks x {len(variants)} variants x {len(a.models.split(','))} models x {a.reps} reps)", flush=True)
+    print(f"{len(jobs)} runs ({len(tasks)} tasks x {len(variants)} variants x {len(a.models.split(','))} models x "
+          f"{len(a.agents.split(','))} agents x {a.reps} reps)", flush=True)
     results, lock, sem = [], threading.Lock(), threading.Semaphore(a.parallel)
 
     def work(j):
@@ -173,7 +238,7 @@ def main():
         with lock:
             results.append(r)
             open(os.path.join(a.out, "results.jsonl"), "a").write(json.dumps(r) + "\n")
-            print(f"  {len(results):>3}/{len(jobs)} {r['variant']}/{r['model']}/{r['task']} {'ok' if r['accepted'] else 'FAILED'} ${r['cost'] or 0:.4f}", flush=True)
+            print(f"  {len(results):>3}/{len(jobs)} {r['agent']}/{r['variant']}/{r['model']}/{r['task']} {'ok' if r['accepted'] else 'FAILED'} ${r['cost'] or 0:.4f}", flush=True)
 
     ts = [threading.Thread(target=work, args=(j,)) for j in jobs]
     [t.start() for t in ts]

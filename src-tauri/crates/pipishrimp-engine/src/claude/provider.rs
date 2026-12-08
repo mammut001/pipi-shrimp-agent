@@ -181,6 +181,9 @@ pub struct ResolvedProviderConfig {
     pub model: String,
     /// Provider capabilities
     pub capabilities: ProviderCapabilities,
+    /// Thinking effort for this request; None = env/model default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 fn deepseek_model_is_reasoning(model_lower: &str) -> bool {
@@ -248,6 +251,7 @@ impl ResolvedProviderConfig {
             api_key: api_key.to_string(),
             model: model.to_string(),
             capabilities,
+            effort: None,
         }
     }
 
@@ -481,6 +485,20 @@ pub fn custom_model_reads_images(model_lower: &str) -> bool {
         "4.5v",
     ];
     FAMILIES.iter().any(|f| model_lower.contains(f))
+}
+
+/// Thinking effort a model uses when neither the request nor `PIPISHRIMP_EFFORT` sets one.
+/// Only Sonnet 5.5 has a non-default level; other models get None (the API default applies).
+pub fn default_effort(model: &str) -> Option<&'static str> {
+    let model_lower = model.to_lowercase();
+    let captures = CLAUDE_VERSION.captures(&model_lower)?;
+    let family = captures.get(1)?.as_str();
+    let major: u32 = captures.get(2)?.as_str().parse().ok()?;
+    let minor: u32 = captures
+        .get(3)
+        .and_then(|value| value.as_str().parse().ok())
+        .unwrap_or(0);
+    (family == "sonnet" && major == 5 && minor == 5).then_some("medium")
 }
 
 /// Check if a model supports extended thinking

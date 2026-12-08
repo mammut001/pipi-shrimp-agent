@@ -132,6 +132,12 @@ the options of each command; this document may lag behind it.
   tests for it"`.
 - **`-C <dir>`** runs in another folder (its AGENTS.md, tools and session), like `git -C`;
   **`--append-system-prompt "<text>"`** adds instructions for this run (the main agent's, not orchestrator workers').
+- **`--model <id>`** picks the model for this run; **`--effort low|medium|high|xhigh|max`** its thinking
+  effort (Claude models with adaptive thinking; others ignore it). Without it: `PIPISHRIMP_EFFORT`, then
+  `effort = "..."` in `config.toml`, then pipishrimp's default for the model (`medium` for Sonnet 5.5, which costs about
+  half of `high` for the same results). In the chat, `/effort` shows it, `/effort <level>` sets and saves it,
+  `/effort default` clears it (`/effort` also says where the level in effect comes from); `pipishrimp config
+  show` prints it.
 - **`--max-rounds N`** (default 50) caps tool-using rounds. Near the end the agent is told how many
   rounds are left; at the limit it writes a summary of what is done and what is left, and the run
   exits 1.
@@ -169,7 +175,7 @@ There is no sandbox around the agent: the old blocklists for system directories,
 engine, so commands and file paths run as written (the shell is yours). (The
 desktop app keeps path checks only for the commands its webview can call, such as
 the terminal folder and database export.) The
-one guard is that **destructive calls are confirmed every single time**, in
+main guard is that **destructive calls are confirmed every single time**, in
 every mode including turbo: `rm`/`rmdir`/`unlink`/`shred`, `find -delete`,
 `git clean`, `git reset --hard`, force pushes, `git branch -D`, discarding
 checkouts, `dd`, `rsync --remove-source-files`, scripting one-liners that call a deletion API
@@ -181,6 +187,21 @@ and a session grant never covers these calls. Where nobody can answer
 (`pipishrimp run`, orchestrator workers without a client) they are refused.
 A bound project folder still confines file tools to that folder (the
 orchestrator relies on it to scope workers).
+
+Commands the agent runs are also **stopped automatically when they threaten to exhaust the
+machine's memory** (a script reading an infinite iterator once grew to 284 GB and froze a 24 GB
+Mac). There is no limit to set: twice a second the watchdog measures the private memory of the
+command's processes (macOS: their physical footprint, compressed pages included; Linux: PSS, so
+shared pages count once) and what the machine can still hand out without squeezing anyone's private
+memory. It stops the command only when the machine itself is short and the command is the cause:
+it holds over three quarters of memory with under a quarter left; or under a tenth is left while it
+holds a fifth and keeps growing; or it holds a tenth, has kept growing for two seconds while free
+memory fell, and at that rate the rest lasts under five seconds (one big allocation that then stays
+flat is never stopped). Processes a command leaves running in the background (`... &`) stay watched
+after the call returns. The call then fails and the model reads the reason in the command's stderr,
+for example `pipishrimp stopped this command: it was using 18.2 GB of this machine's 24.0 GB and
+growing 2.1 GB/s with 1.3 GB left. If it builds a huge structure or reads an infinite iterator,
+bound it (islice, a limit, a smaller input).`
 
 In the chat, **Shift-Tab** cycles the mode for the next messages (also `/mode <name>`); the status
 line shows a tag for anything but turbo:

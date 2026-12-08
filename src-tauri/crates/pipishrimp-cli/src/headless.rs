@@ -39,6 +39,8 @@ pub struct RunOptions {
     pub max_tool_rounds: Option<u32>,
     /// `--goal`: keep sending turns until the agent reports this condition as met.
     pub goal: Option<String>,
+    /// `--effort` (or config `effort`): thinking effort sent with every turn of the run.
+    pub effort: Option<String>,
     /// `-c` / `--session <id>`: continue a session instead of starting one.
     pub session: session::SessionPick,
     /// `--append-system-prompt`: added to the system prompt of every turn of this run.
@@ -62,6 +64,7 @@ impl RunOptions {
             orchestrate_grace: Duration::from_secs(3),
             max_tool_rounds: None,
             goal: None,
+            effort: None,
             session: Default::default(),
             append_system_prompt: None,
             images: vec![],
@@ -351,7 +354,9 @@ pub async fn run_headless<O: Write, E: Write>(
         params.model = opts.resolved.as_ref().map(|r| r.model.clone());
         params.overrides.system_prompt = opts.context.system_prompt();
         params.overrides.max_tool_rounds = opts.max_tool_rounds;
+        params.overrides.effort = opts.effort.clone();
         params.overrides.system_prompt_suffix = opts.append_system_prompt.clone();
+        params.overrides.unattended = true;
         crate::client::with_orchestrator(params, opts.orchestrator.clone())
     };
     let mut first = build_params(&prompt);
@@ -920,6 +925,33 @@ mod tests {
         let sent = rec.lock().unwrap();
         let turn = sent.iter().find(|(m, _)| m == "turn.send").unwrap();
         assert_eq!(turn.1["permissionMode"], "deny");
+        assert_eq!(turn.1["unattended"], true, "headless runs are unattended");
+    }
+
+    #[tokio::test]
+    async fn effort_is_sent_with_the_turn() {
+        let (t, rec) = mock::spawn(vec![text("ok"), Event::TurnComplete { token_usage: None }]);
+        let (c, ev) = Client::connect(Box::new(t));
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let opts = RunOptions {
+            effort: Some("low".into()),
+            ..RunOptions::new("go", PermissionMode::AllowAll)
+        };
+        assert_eq!(run_headless(c, ev, opts, &mut o, &mut e).await, 0);
+        let sent = rec.lock().unwrap().clone();
+        let turn = sent.iter().find(|(m, _)| m == "turn.send").unwrap();
+        assert_eq!(turn.1["effort"], "low");
+        // Unset: no key on the wire (the core then uses the model's default).
+        let (_, _, _, rec) = run(
+            vec![text("ok"), Event::TurnComplete { token_usage: None }],
+            PermissionMode::AllowAll,
+            vec![],
+            false,
+        )
+        .await;
+        let sent = rec.lock().unwrap();
+        let turn = sent.iter().find(|(m, _)| m == "turn.send").unwrap();
+        assert!(turn.1.get("effort").is_none());
     }
 
     #[tokio::test]

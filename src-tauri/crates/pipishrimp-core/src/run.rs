@@ -88,9 +88,11 @@ pub async fn run_start(
                 path_rewrites: p.overrides.path_rewrites,
                 tool_gate: p.overrides.tool_gate.unwrap_or(false),
                 context_window: p.overrides.context_window,
+                effort: p.overrides.effort,
                 orchestrator: p.overrides.orchestrator,
                 continuation: false,
                 images: vec![],
+                unattended: p.overrides.unattended,
             },
         )
         .await?;

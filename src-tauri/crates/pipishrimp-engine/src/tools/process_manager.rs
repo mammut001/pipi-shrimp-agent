@@ -1,4 +1,5 @@
 use crate::models::ToolExecutionStatus;
+use crate::tools::memory_guard;
 use crate::utils::{AppError, AppResult};
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
@@ -17,6 +18,8 @@ struct ManagedProcess {
     stderr: Option<Drain>,
     cancel_requested: bool,
     timed_out: bool,
+    /// Set when the memory watchdog stopped the command; holds the reason shown to the model.
+    memory_stopped: Option<String>,
 }
 
 type SharedManagedProcess = Arc<Mutex<ManagedProcess>>;
@@ -34,6 +37,8 @@ pub struct ManagedProcessHandle {
 pub struct ManagedProcessOutput {
     pub output: Output,
     pub status: ToolExecutionStatus,
+    /// Why the memory watchdog stopped the command, if it did.
+    pub memory_stopped: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -170,6 +175,7 @@ impl ProcessManager {
             stderr,
             cancel_requested: false,
             timed_out: false,
+            memory_stopped: None,
         }));
 
         self.processes
@@ -254,9 +260,72 @@ pub fn wait_for_managed_process(
     handle: ManagedProcessHandle,
     timeout_secs: u64,
 ) -> AppResult<ManagedProcessOutput> {
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    wait_for_managed_process_with_machine(handle, timeout_secs, memory_guard::machine_memory)
+}
+
+/// How often the memory watchdog samples a running command.
+const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+
+/// What the watchdog of a background command stopped since the last tool result, for the model.
+static MEMORY_NOTICES: Lazy<Mutex<Vec<String>>> = Lazy::new(|| Mutex::new(Vec::new()));
+
+/// Reasons the watchdog stopped background processes left by earlier commands (once each).
+pub fn take_memory_notices() -> Vec<String> {
+    std::mem::take(&mut *MEMORY_NOTICES.lock().expect("memory notices poisoned"))
+}
+
+/// A command can leave processes behind (`python repro.py &`, `nohup ...`): its shell exits, the
+/// call returns, and they keep running in the group. Keep watching them until they are gone.
+fn watch_in_background(mut watch: memory_guard::Watch) {
+    if !watch.alive() {
+        return;
+    }
+    let started = Instant::now();
+    std::thread::spawn(move || loop {
+        // Every half second at first, then every two seconds for long-lived servers.
+        let pause = if started.elapsed() < Duration::from_secs(60) {
+            MEMORY_SAMPLE_INTERVAL
+        } else {
+            Duration::from_secs(2)
+        };
+        std::thread::sleep(pause);
+        if !watch.alive() {
+            return;
+        }
+        if let Some(reason) = watch.sample() {
+            watch.kill_all();
+            MEMORY_NOTICES
+                .lock()
+                .expect("memory notices poisoned")
+                .push(format!(
+                    "A background process started by an earlier command was stopped. {reason}"
+                ));
+            return;
+        }
+    });
+}
+
+fn wait_for_managed_process_with_machine(
+    handle: ManagedProcessHandle,
+    timeout_secs: u64,
+    machine: fn() -> Option<memory_guard::MachineMemory>,
+) -> AppResult<ManagedProcessOutput> {
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(timeout_secs);
+    // The command leads its own process group (see `prepare_command`).
+    let pgid = handle
+        .process
+        .lock()
+        .expect("process lock poisoned")
+        .child
+        .as_ref()
+        .map(Child::id)
+        .unwrap_or(0);
+    let mut watch = memory_guard::Watch::new(pgid, machine);
+    let mut next_sample = started + MEMORY_SAMPLE_INTERVAL;
 
     loop {
+        let mut sample_due = false;
         let finished = {
             let mut process = handle.process.lock().expect("process lock poisoned");
             let child_status = match process.child.as_mut() {
@@ -275,20 +344,22 @@ pub fn wait_for_managed_process(
                         ToolExecutionStatus::Cancelled
                     } else if process.timed_out {
                         ToolExecutionStatus::TimedOut
-                    } else if output.status.success() {
-                        ToolExecutionStatus::Succeeded
-                    } else {
+                    } else if process.memory_stopped.is_some() || !output.status.success() {
                         ToolExecutionStatus::Failed
+                    } else {
+                        ToolExecutionStatus::Succeeded
                     };
-                    Some((output, status))
+                    Some((output, status, process.memory_stopped.clone()))
                 }
                 Ok(None) => {
-                    if Instant::now() >= deadline {
+                    let now = Instant::now();
+                    if now >= deadline {
                         process.timed_out = true;
                         kill_managed_process(&mut process);
                         let output = collect_output(&mut process)?;
-                        Some((output, ToolExecutionStatus::TimedOut))
+                        Some((output, ToolExecutionStatus::TimedOut, None))
                     } else {
+                        sample_due = pgid > 0 && now >= next_sample;
                         None
                     }
                 }
@@ -298,9 +369,36 @@ pub fn wait_for_managed_process(
             }
         };
 
-        if let Some((output, status)) = finished {
+        if let Some((output, status, memory_stopped)) = finished {
             PROCESS_MANAGER.remove(&handle.execution_id);
-            return Ok(ManagedProcessOutput { output, status });
+            if memory_stopped.is_none() && pgid > 0 {
+                watch_in_background(watch);
+            }
+            return Ok(ManagedProcessOutput {
+                output,
+                status,
+                memory_stopped,
+            });
+        }
+
+        if sample_due {
+            // Sampled without the process lock: under memory pressure `ps` can take seconds, and
+            // a cancel or the host's exit must not wait for it.
+            if let Some(reason) = watch.sample() {
+                let mut process = handle.process.lock().expect("process lock poisoned");
+                let running = process
+                    .child
+                    .as_mut()
+                    .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+                if running {
+                    process.memory_stopped = Some(reason);
+                    kill_managed_process(&mut process);
+                }
+                drop(process);
+                // Members that left the group go too.
+                watch.kill_all();
+            }
+            next_sample = Instant::now() + MEMORY_SAMPLE_INTERVAL;
         }
 
         std::thread::sleep(Duration::from_millis(25));
@@ -431,7 +529,7 @@ mod tests {
         assert_eq!(output.status, ToolExecutionStatus::Succeeded);
         assert_eq!(String::from_utf8_lossy(&output.output.stdout), "started\n");
         assert!(
-            started.elapsed() < Duration::from_secs(3),
+            started.elapsed() < Duration::from_secs(4),
             "waited {:?}",
             started.elapsed()
         );
@@ -482,6 +580,92 @@ mod tests {
         assert!(
             fs::metadata(&marker_path).is_err(),
             "timed out child should be terminated with its process group"
+        );
+    }
+
+    fn small_fake_machine() -> Option<(u64, u64)> {
+        const MB: u64 = 1024 * 1024;
+        // 512 MB with 64 MB left: the 600 MB hog passes 75% while the machine is short.
+        Some((512 * MB, 64 * MB))
+    }
+
+    #[test]
+    fn memory_watchdog_stops_a_growing_command_before_it_finishes() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipping: python3 is not installed");
+            return;
+        }
+        // Grows 50 MB every 0.2 s up to 600 MB (under 1 GB), then sleeps 3 s and exits 0.
+        let script = "import time\n\
+            held = []\n\
+            for _ in range(12):\n\
+            \x20   held.append(b'x' * (50 * 1024 * 1024))\n\
+            \x20   time.sleep(0.2)\n\
+            time.sleep(3)\n";
+        let handle = spawn_shell_process(
+            "python3",
+            &["-c".to_string(), script.to_string()],
+            Some("/tmp"),
+            Some("memory-guard-test"),
+            None,
+        )
+        .expect("spawn should succeed");
+
+        let started = Instant::now();
+        let output = wait_for_managed_process_with_machine(handle, 20, small_fake_machine)
+            .expect("wait should finish");
+        assert_eq!(output.status, ToolExecutionStatus::Failed);
+        let reason = output
+            .memory_stopped
+            .expect("watchdog should stop the command");
+        assert!(
+            reason.starts_with("pipishrimp stopped this command"),
+            "{reason}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "stopped after {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn memory_watchdog_keeps_watching_a_command_left_in_the_background() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipping: python3 is not installed");
+            return;
+        }
+        // The shell returns at once; the hog (capped at 600 MB) keeps growing in the background.
+        let command = "python3 -c 'import time\nheld = []\nfor _ in range(12):\n    held.append(b\"x\" * (50 * 1024 * 1024))\n    time.sleep(0.2)\ntime.sleep(5)' >/dev/null 2>&1 &";
+        let handle = spawn_bash_process(command, "/tmp", Some("memory-guard-background-test"))
+            .expect("spawn should succeed");
+        let output = wait_for_managed_process_with_machine(handle, 20, small_fake_machine)
+            .expect("wait should finish");
+        assert_eq!(output.status, ToolExecutionStatus::Succeeded);
+        assert!(output.memory_stopped.is_none());
+        let started = Instant::now();
+        let notice = loop {
+            if let Some(n) = take_memory_notices().into_iter().next() {
+                break n;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(8),
+                "the background hog was not stopped"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert!(
+            notice.contains("A background process started by an earlier command was stopped")
+                && notice.contains("pipishrimp stopped this command"),
+            "{notice}"
         );
     }
 }

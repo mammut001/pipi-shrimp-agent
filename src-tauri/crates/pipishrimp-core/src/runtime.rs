@@ -142,6 +142,8 @@ pub struct TurnOptions {
     pub tool_gate: bool,
     /// Context window (tokens) for this turn's compaction threshold.
     pub context_window: Option<u64>,
+    /// Thinking effort for this turn (see `TurnOverrides::effort`); `None` = env/model default.
+    pub effort: Option<String>,
     /// Orchestrator mode for this turn (`enabled: true` turns `spawn_agent` & co. on).
     pub orchestrator: Option<OrchestratorConfig>,
     /// Internal: an automatic continuation turn that delivers queued worker results
@@ -149,6 +151,9 @@ pub struct TurnOptions {
     pub continuation: bool,
     /// Images sent with the user's message (`turn.send` `images`).
     pub images: Vec<pipishrimp_protocol::ToolImage>,
+    /// Nobody can answer questions during this turn (`TurnOverrides.unattended`):
+    /// the prompt says so and one nudge replaces a final question.
+    pub unattended: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1112,6 +1117,7 @@ impl SessionRuntime {
             usage: TokenUsage::default(),
             tool_names: Vec::new(),
             edited_since_command: false,
+            changed_files: false,
             plan: Vec::new(),
             finish_checked: false,
             tool_rounds: 0,
@@ -1225,6 +1231,12 @@ const READ_ONLY_PROMPT: &str =
     "READ-ONLY MODE: only read-only tools are available in this session \
 (no shell commands, no file edits); do not try to change anything.";
 
+/// Appended to the system prompt of an unattended turn (`TurnOptions::unattended`).
+pub const UNATTENDED_PROMPT: &str = "Nobody can answer questions during this run: if you cannot reproduce the problem, make the most plausible change consistent with the task and the repository's own precedent (changelog, sibling code), state your assumption, and finish.";
+
+/// The one nudge an unattended turn gets when its final answer asks for input and no file changed.
+pub const UNATTENDED_REMINDER: &str = "[pipishrimp check] Nobody can answer this run. Make the most plausible change now (state the assumption), check it, then give the final answer. If the task needs no change, give the final answer without asking anything.";
+
 /// Apply a turn's tool allowlist to the advertised tool specs. Orchestrator
 /// tools are exempt: they only appear when orchestrator mode is on for the turn.
 fn filter_specs(specs: Vec<ToolSpec>, allowed: Option<&[String]>) -> Vec<ToolSpec> {
@@ -1284,6 +1296,8 @@ struct TurnCtx {
     tool_rounds: u32,
     /// A file was written after the last command ran (nothing checked it since).
     edited_since_command: bool,
+    /// A file was written or edited during this turn (a successful `write_file` / `edit_file`).
+    changed_files: bool,
     /// Steps of the latest `update_plan` call: (step, status).
     plan: Vec<(String, String)>,
     /// The finish check ([`finish_check`]) already sent its one reminder this turn.
@@ -1311,6 +1325,22 @@ impl TurnCtx {
             .filter(|s| offered(s) && s.deferred.as_ref().is_none_or(|k| on.contains(k)))
             .cloned()
             .collect()
+    }
+
+    /// Whether this turn can change files: a write tool is offered and the mode lets it run
+    /// (`unattended`: only allow-all, as nobody can answer a permission prompt).
+    fn can_write(&self, unattended: bool) -> bool {
+        let mode = self.permission_mode();
+        let mode_ok = if unattended {
+            mode == PermissionMode::AllowAll
+        } else {
+            !matches!(mode, PermissionMode::AllowReadOnly | PermissionMode::Deny)
+        };
+        mode_ok
+            && self
+                .offered_specs()
+                .iter()
+                .any(|s| s.name == "write_file" || s.name == "edit_file")
     }
 
     /// The permission mode of this turn, else the session default.
@@ -1727,6 +1757,14 @@ impl TurnCtx {
                     None => sfx.to_string(),
                 });
             }
+            // Only when the turn can change files: a read-only or deny run would get "make a
+            // change" next to "do not change anything". The mode is fixed for a run's session.
+            if self.options.unattended && self.can_write(true) {
+                system = Some(match system {
+                    Some(s) => format!("{s}\n\n{UNATTENDED_PROMPT}"),
+                    None => UNATTENDED_PROMPT.to_string(),
+                });
+            }
             if self.permission_mode() == PermissionMode::AllowReadOnly {
                 system = Some(match system {
                     Some(s) => format!("{s}\n\n{READ_ONLY_PROMPT}"),
@@ -1744,6 +1782,7 @@ impl TurnCtx {
                 // is refused by some providers. Calls made now are dropped below, never run.
                 tools: self.offered_specs(),
                 provider: self.options.provider.clone(),
+                effort: self.options.effort.clone(),
             };
             let prompt_raw_len = self.ctx.raw.len();
             let llm = self.deps().llm.clone();
@@ -1867,16 +1906,24 @@ impl TurnCtx {
                             .iter()
                             .any(|a| a.status == pipishrimp_protocol::AgentStatus::Running);
                     // A question near the end (also one followed by a few options).
-                    let asks = text
-                        .lines()
-                        .rev()
-                        .filter(|l| !l.trim().is_empty())
-                        .take(6)
-                        .any(|l| l.trim_end().ends_with(['?', '？']));
+                    let asks = ends_with_question(&text);
                     let plan: &[(String, String)] = if waiting || asks { &[] } else { &self.plan };
                     if !self.finish_checked && !gated && rounds_here + 1 < max_rounds {
-                        if let Some(reminder) = finish_check(&text, self.edited_since_command, plan)
-                        {
+                        let reminder = finish_check(&text, self.edited_since_command, plan)
+                            .or_else(|| {
+                                // Only where a change is possible: allow-all with a write tool
+                                // offered; not while workers work or in a continuation turn.
+                                if self.options.unattended
+                                    && self.can_write(true)
+                                    && !waiting
+                                    && !self.options.continuation
+                                {
+                                    unattended_check(&text, self.changed_files)
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(reminder) = reminder {
                             self.finish_checked = true;
                             self.emitter.emit(Event::StatusUpdate {
                                 message: FINISH_CHECK_STATUS.into(),
@@ -2013,7 +2060,10 @@ impl TurnCtx {
                     }
                 };
                 match call.name.as_str() {
-                    "write_file" | "edit_file" if !is_error => self.edited_since_command = true,
+                    "write_file" | "edit_file" if !is_error => {
+                        self.edited_since_command = true;
+                        self.changed_files = true;
+                    }
                     "execute_command" => self.edited_since_command = false,
                     "update_plan" if !is_error => {
                         if let Some(steps) = plan_steps(&call.arguments) {
@@ -2185,6 +2235,41 @@ impl TurnCtx {
                 ));
             }
         }
+        // Unattended turns have nobody to ask and must not search or fetch outside the working
+        // folder (see `confine`). Interactive turns are not checked here.
+        // Workers have nobody to ask either (their questions go to the orchestrator).
+        let is_worker = self.state.meta.lock().unwrap().parent_session_id.is_some();
+        if (self.options.unattended || is_worker) && call.name == "execute_command" {
+            let parsed = serde_json::from_str::<serde_json::Value>(&call.arguments).ok();
+            let command = parsed
+                .as_ref()
+                .and_then(|args| args.get("command")?.as_str().map(str::to_string));
+            if let Some(command) = command {
+                let folder = self.state.meta.lock().unwrap().project_folder.clone();
+                let work_dir = folder.as_deref().map(std::path::Path::new);
+                // The call's `cwd` (inside the folder): where a relative `..` starts.
+                let cwd = parsed
+                    .as_ref()
+                    .and_then(|a| a.get("cwd")?.as_str().map(str::to_string))
+                    .zip(work_dir)
+                    .map(|(c, w)| w.join(c));
+                let home = std::env::var_os("HOME");
+                // The manifests are read only when the command can install something.
+                let names = work_dir
+                    .filter(|_| command.contains("pip"))
+                    .map(crate::confine::project_names)
+                    .unwrap_or_default();
+                let ctx = crate::confine::Ctx {
+                    work_dir,
+                    home: home.as_deref().map(std::path::Path::new),
+                    project_names: &names,
+                    cwd: cwd.as_deref(),
+                };
+                if crate::confine::refusal(&command, &ctx).is_some() {
+                    return Err(crate::confine::REFUSAL.to_string());
+                }
+            }
+        }
         let (read_only, risk, group) = self
             .specs
             .iter()
@@ -2214,8 +2299,13 @@ impl TurnCtx {
         if let Some(why) = &destructive {
             let is_worker = self.state.meta.lock().unwrap().parent_session_id.is_some();
             if is_worker {
+                let hint = if call.name == "execute_command" {
+                    " Run the other parts of the command without it."
+                } else {
+                    ""
+                };
                 return Err(format!(
-                    "Refused: {why}. Worker agents cannot delete or discard data; report what should be removed instead."
+                    "Refused: {why}. Worker agents cannot delete or discard data; report what should be removed instead.{hint}"
                 ));
             }
         }
@@ -2278,10 +2368,19 @@ impl TurnCtx {
                 }
                 Ok(())
             }
-            PermissionDecision::Deny => Err(format!(
-                "Permission denied: the user or policy refused to run tool '{}'.",
-                call.name
-            )),
+            PermissionDecision::Deny => {
+                let mut msg = format!(
+                    "Permission denied: the user or policy refused to run tool '{}'.",
+                    call.name
+                );
+                if let Some(why) = &destructive {
+                    msg.push_str(&format!(" Refused: {why}."));
+                    if call.name == "execute_command" {
+                        msg.push_str(" Run the other parts of the command without it.");
+                    }
+                }
+                Err(msg)
+            }
         }
     }
 }
@@ -2301,6 +2400,57 @@ fn plan_steps(arguments: &str) -> Option<Vec<(String, String)>> {
             })
             .collect(),
     )
+}
+
+/// The final answer asks the user for something (no one can answer in an unattended run) and the
+/// turn changed no file: the reminder to send (once), else `None`. Decided from the answer text alone.
+pub fn unattended_check(answer: &str, changed_files: bool) -> Option<String> {
+    if changed_files {
+        return None;
+    }
+    // The closing lines only: a quoted error message earlier ("Please provide a valid email")
+    // is not a request. A `GOAL BLOCKED:` verdict (run --goal) is a deliberate stop.
+    let tail: Vec<&str> = answer
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(6)
+        .collect();
+    if tail.iter().any(|l| {
+        l.trim_start()
+            .to_ascii_uppercase()
+            .starts_with("GOAL BLOCKED")
+    }) {
+        return None;
+    }
+    let lower = tail.join("\n").to_ascii_lowercase();
+    let asks = [
+        "please share",
+        "could you share",
+        "can you share",
+        "if you can share",
+        "can you provide",
+        "could you provide",
+        "please provide",
+        "let me know",
+        "would you like me to",
+        "do you want me to",
+        "please send",
+        "please paste",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    asks.then(|| UNATTENDED_REMINDER.to_string())
+}
+
+/// Whether one of the last few non-empty lines of an answer ends with a question mark.
+pub fn ends_with_question(answer: &str) -> bool {
+    answer
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(6)
+        .any(|l| l.trim_end().ends_with(['?', '？']))
 }
 
 /// The final answer claims a check passed although nothing ran after the last edit, or the
@@ -2449,6 +2599,34 @@ mod guard_tests {
             strip_round_note("text [pipishrimp: x"),
             "text [pipishrimp: x"
         );
+    }
+
+    #[test]
+    fn unattended_check_nudges_a_question_only_when_nothing_changed() {
+        assert_eq!(
+            unattended_check(
+                "I could not reproduce it. Please share the failing input.",
+                false
+            )
+            .as_deref(),
+            Some(UNATTENDED_REMINDER)
+        );
+        assert!(
+            unattended_check("Would you like me to also add tests?", true).is_none(),
+            "a file changed: the question is not a stall"
+        );
+        assert!(unattended_check("Changed x; assumption: y. Done.", false).is_none());
+        // A deliberate stop of a --goal run, and a quoted message far from the end, are not stalls.
+        assert!(unattended_check(
+            "I need the staging password to continue.\nGOAL BLOCKED: please provide the password",
+            false
+        )
+        .is_none());
+        let quoted = format!(
+            "The validator says \"Please provide a valid email\".\n{}\nNo change was needed.",
+            "Line of analysis.\n".repeat(8)
+        );
+        assert!(unattended_check(&quoted, false).is_none());
     }
 
     #[test]

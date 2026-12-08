@@ -808,9 +808,11 @@ impl Orchestrator {
             path_rewrites: options.path_rewrites.clone(),
             tool_gate: options.tool_gate,
             context_window: options.context_window,
+            effort: options.effort.clone(),
             orchestrator: None,
             continuation: false,
             images: vec![],
+            unattended: false,
         };
         let message = prompts::worker_user_message(&w.task, &context);
         if let Err(e) = rt.send_turn(&w.session_id, &message, topts).await {

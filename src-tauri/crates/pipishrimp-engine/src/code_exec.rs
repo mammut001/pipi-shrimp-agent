@@ -76,6 +76,14 @@ pub fn execute_bash_for_tool(
             ),
         );
     }
+    if let Some(reason) = managed.memory_stopped.as_deref() {
+        append_warning(&mut stderr, reason);
+    }
+    // A background process an earlier command left running was stopped for memory since: the
+    // model hears about it with this result (each notice once).
+    for notice in crate::tools::process_manager::take_memory_notices() {
+        append_warning(&mut stderr, &notice);
+    }
 
     Ok(build_execute_code_response(
         &output.stdout,

@@ -4,6 +4,7 @@
 //! provider = "openai"            # catalog id
 //! base_url = "https://..."       # optional override (required for *-compatible)
 //! model = "gpt-4.1"
+//! effort = "medium"             # optional: thinking effort (see EFFORTS)
 //! ```
 //! The API key is NEVER stored here (see `secrets`).
 
@@ -16,6 +17,10 @@ pub struct Config {
     pub provider: Option<String>,
     pub base_url: Option<String>,
     pub model: Option<String>,
+    /// Thinking effort sent with every turn (`run --effort`, `/effort`); unset = the model's
+    /// default. One of [`EFFORTS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// TUI mouse support (`/mouse on`): clicks and wheel. Off by default because capturing the
     /// mouse stops the terminal's own text selection. Kept before the tables (TOML order).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -26,6 +31,26 @@ pub struct Config {
     /// Plugin settings (`[plugins]` table). Absent in older files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugins: Option<PluginSettings>,
+}
+
+/// Thinking effort levels (adaptive-thinking Claude models; others ignore the setting).
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// A valid `PIPISHRIMP_EFFORT`: the environment wins over the saved `effort`.
+pub fn env_effort() -> Option<String> {
+    std::env::var("PIPISHRIMP_EFFORT")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| EFFORTS.contains(&v.as_str()))
+}
+
+/// The saved `effort` to send, unless the environment sets one (the engine reads that itself).
+pub fn saved_effort(cfg: Option<&Config>) -> Option<String> {
+    if env_effort().is_some() {
+        return None;
+    }
+    cfg.and_then(|c| c.effort.clone())
+        .filter(|e| EFFORTS.contains(&e.as_str()))
 }
 
 /// Non-secret plugin settings persisted under `[plugins]`:
@@ -234,6 +259,7 @@ mod tests {
             provider: Some("openai".into()),
             base_url: None,
             model: Some("gpt-4.1".into()),
+            effort: None,
             mouse: false,
             orchestrator: None,
             plugins: None,

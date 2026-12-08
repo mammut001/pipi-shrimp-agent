@@ -9,7 +9,7 @@ use super::provider_adapter::{ProviderId, ResolvedProviderConfig};
 use super::telemetry::sanitize_endpoint;
 use super::tool_catalog::{convert_tools_to_openai_format, get_tools, merge_system_prompt};
 use crate::claude::message::{ImageAttachment, Message, ToolCall};
-use crate::claude::provider::{anthropic_thinking, AnthropicThinking};
+use crate::claude::provider::{anthropic_thinking, default_effort, AnthropicThinking};
 
 mod artifacts;
 mod cache;
@@ -459,9 +459,36 @@ pub fn build_anthropic_body(
                 "budget_tokens": config.capabilities.thinking_budget.unwrap_or(16_000),
             }),
         };
+        // Thinking depth on models with adaptive thinking (older ones reject `effort`). Explicit
+        // request value, then PIPISHRIMP_EFFORT, then the model's default (Sonnet 5.5: medium).
+        // Unset everywhere, no output_config is sent and the API default applies.
+        if matches!(
+            anthropic_thinking(&config.model),
+            Some(AnthropicThinking::Adaptive { .. })
+        ) {
+            let env = std::env::var("PIPISHRIMP_EFFORT").ok();
+            if let Some(effort) =
+                pick_effort(config.effort.as_deref(), env.as_deref(), &config.model)
+            {
+                body["output_config"] = serde_json::json!({ "effort": effort });
+            }
+        }
     }
 
     body
+}
+
+/// Thinking effort for a request: the first valid explicit value, then a valid `env` value
+/// (`PIPISHRIMP_EFFORT`), then the model default. A value is valid when it is one of
+/// low|medium|high|xhigh|max after trimming and lowercasing; anything else is ignored.
+pub fn pick_effort(explicit: Option<&str>, env: Option<&str>, model: &str) -> Option<String> {
+    fn valid(value: Option<&str>) -> Option<String> {
+        let v = value?.trim().to_ascii_lowercase();
+        matches!(v.as_str(), "low" | "medium" | "high" | "xhigh" | "max").then_some(v)
+    }
+    valid(explicit)
+        .or_else(|| valid(env))
+        .or_else(|| default_effort(model).map(str::to_string))
 }
 
 pub fn build_openai_body(

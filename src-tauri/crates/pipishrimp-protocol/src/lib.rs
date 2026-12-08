@@ -417,6 +417,11 @@ pub struct AcceptanceCommandSpec {
 /// * `contextWindow`: context window in tokens for automatic compaction.
 /// * `toolGate`: ask the client (`tool.gate`) before every tool call; needs the
 ///   `tool_gate` capability and fails closed.
+/// * `unattended`: nobody can answer questions during this turn (`pipishrimp
+///   run` sets it); the core nudges a final answer that asks for input and
+///   changed no file. Interactive clients leave it unset.
+/// * `effort`: thinking effort for adaptive-thinking Anthropic models; unset =
+///   env `PIPISHRIMP_EFFORT`, then the model default (Sonnet 5.5: `medium`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnOverrides {
@@ -445,6 +450,14 @@ pub struct TurnOverrides {
     pub context_window: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt_suffix: Option<String>,
+    /// Thinking effort `low|medium|high|xhigh|max` for adaptive-thinking Anthropic models.
+    /// Unset = env `PIPISHRIMP_EFFORT`, then the model default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Nobody can answer questions during this turn (`pipishrimp run`): the core
+    /// adds a line to the system prompt and nudges a final answer that asks for input.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unattended: bool,
 }
 
 impl TurnOverrides {

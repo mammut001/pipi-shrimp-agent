@@ -42,6 +42,10 @@ jobs:
       - name: Test
         working-directory: src-tauri
         run: cargo test -p pipishrimp-protocol -p pipishrimp-core -p pipishrimp-runtime -p pipishrimp-cli -p pipishrimp-plugins
+      - name: Test the command memory watchdog
+        working-directory: src-tauri
+        # Its tests fake a 512 MB machine; the hogs they start cap themselves at 600 MB.
+        run: cargo test -p pipishrimp-engine --lib -- memory_guard memory_watchdog
       - name: CLI must not link desktop-only stacks
         working-directory: src-tauri
         run: |

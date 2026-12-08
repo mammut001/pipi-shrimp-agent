@@ -434,6 +434,31 @@ fn sessions() {
 }
 
 #[test]
+fn turn_send_effort_override() {
+    let mut p = TurnSendParams {
+        session_id: "s1".into(),
+        text: "go".into(),
+        model: None,
+        execution_mode: None,
+        permission_mode: None,
+        accept_commands: vec![],
+        max_repair_turns: None,
+        overrides: TurnOverrides::default(),
+        images: vec![],
+    };
+    // Unset: the key is absent from the wire (TurnOverrides is flattened into the params).
+    let unset = serde_json::to_value(&p).unwrap();
+    assert!(unset.get("effort").is_none(), "{unset}");
+
+    p.overrides.effort = Some("medium".into());
+    let wire = serde_json::to_value(&p).unwrap();
+    assert_eq!(wire["effort"], json!("medium"), "{wire}");
+    let back: TurnSendParams = serde_json::from_value(wire).unwrap();
+    assert_eq!(back.overrides.effort.as_deref(), Some("medium"));
+    assert_eq!(back, p);
+}
+
+#[test]
 fn turn_messages() {
     let p = TurnSendParams {
         session_id: "s1".into(),
@@ -976,6 +1001,20 @@ fn system_prompt_suffix_wire_and_validation() {
     assert!(with("é".repeat(16_000)).validate().is_ok());
     assert!(with("x".repeat(16_001)).validate().is_err());
     assert!(with("a\0b".into()).validate().is_err());
+}
+
+#[test]
+fn unattended_is_omitted_unless_set() {
+    assert_eq!(
+        serde_json::to_value(TurnOverrides::default()).unwrap(),
+        json!({})
+    );
+    let o: TurnOverrides = serde_json::from_value(json!({"unattended": true})).unwrap();
+    assert!(o.unattended);
+    assert_eq!(
+        serde_json::to_value(&o).unwrap(),
+        json!({"unattended": true})
+    );
 }
 
 #[test]

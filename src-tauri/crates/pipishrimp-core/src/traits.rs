@@ -87,6 +87,9 @@ pub struct ChatRequest {
     /// the client's global provider. `Debug` never prints the api key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<pipishrimp_protocol::ProviderConfig>,
+    /// Thinking effort for this request (`low|medium|high|xhigh|max`); `None` = env/model default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// One item of a streaming model response.
