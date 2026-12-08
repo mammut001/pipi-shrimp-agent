@@ -252,6 +252,7 @@ fn extract_retry_after(body: Option<&str>) -> Option<u64> {
 }
 
 pub fn sanitize_provider_message(message: &str) -> String {
+    use crate::tools::output_sanitizer::{AUTH_HEADER_RE, BEARER_TOKEN_RE, X_API_KEY_HEADER_RE};
     use once_cell::sync::Lazy;
     use regex::Regex;
 
@@ -259,9 +260,12 @@ pub fn sanitize_provider_message(message: &str) -> String {
         Regex::new(r"(?i)\bsk-[a-z0-9_-]{8,}\b").expect("api key redaction regex should compile")
     });
 
-    let redacted = API_KEY_RE
-        .replace_all(message, "[redacted]")
-        .replace("Bearer ", "Bearer [redacted] ");
+    // Provider bodies can echo request headers back. Replace the secret itself, not just label it:
+    // the old `.replace("Bearer ", ...)` left the token in the text that reaches logs and telemetry.
+    let redacted = AUTH_HEADER_RE.replace_all(message, "$1[redacted]");
+    let redacted = X_API_KEY_HEADER_RE.replace_all(&redacted, "$1[redacted]");
+    let redacted = BEARER_TOKEN_RE.replace_all(&redacted, "Bearer [redacted]");
+    let redacted = API_KEY_RE.replace_all(&redacted, "[redacted]");
 
     redacted
         .lines()
@@ -302,6 +306,22 @@ mod tests {
         let sanitized = sanitize_provider_message("Bearer sk-ant-secret-key exploded");
         assert!(!sanitized.contains("secret-key"));
         assert!(sanitized.contains("[redacted]"));
+    }
+
+    #[test]
+    fn sanitize_provider_redacts_bearer_jwt_and_x_api_key() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig_abc";
+        // Not an sk- key, so only the x-api-key header rule can catch it.
+        let api_key = "pk_live_9f8e7d6c5b4a";
+        let message = format!("401 rejected Bearer {jwt} and header x-api-key: {api_key}");
+        let sanitized = sanitize_provider_message(&message);
+        assert!(!sanitized.contains(jwt), "{sanitized}");
+        assert!(!sanitized.contains(api_key), "{sanitized}");
+        assert!(sanitized.contains("Bearer [redacted]"), "{sanitized}");
+        assert!(sanitized.contains("x-api-key: [redacted]"), "{sanitized}");
+
+        let header = sanitize_provider_message("echo Authorization: Bearer abc.def-ghi12345");
+        assert!(!header.contains("abc.def-ghi12345"), "{header}");
     }
 
     #[test]

@@ -20,10 +20,12 @@ fn max_output_chars() -> usize {
 
 static ANSI_ESCAPE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\x1B\[[0-?]*[ -/]*[@-~]").expect("valid ansi regex"));
-static AUTH_HEADER_RE: Lazy<Regex> =
+pub(crate) static AUTH_HEADER_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?im)(authorization\s*:\s*)([^\r\n]+)").expect("valid auth regex"));
-static BEARER_TOKEN_RE: Lazy<Regex> =
+pub(crate) static BEARER_TOKEN_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)\bbearer\s+[a-z0-9._-]{8,}").expect("valid bearer regex"));
+pub(crate) static X_API_KEY_HEADER_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?im)(x-api-key\s*:\s*)([^\r\n]+)").expect("valid x-api-key regex"));
 static SECRET_ASSIGNMENT_RE: Lazy<Regex> = Lazy::new(|| {
     // AUDIT-FIX [fix-3#13] — The previous pattern matched anything
     // ending in `TOKEN=`/`SECRET=`/`PASSWORD=`/`API_KEY=`, including benign
