@@ -13,8 +13,11 @@ pub const DISABLE_ENV: &str = "PIPISHRIMP_NO_ENV_PROMPT";
 pub const WORKING_RULES: &str = "\
 ## Working on code
 - Find before reading: search_files (a regex, optionally a glob such as `*.rs`) or glob_search, then read_file with offset/limit around what matters instead of whole large files.
-- Read the code you are about to change; edit_file with an old_text that is unique in the file. Follow the project's existing style and change only what the task needs.
-- For a bug, reproduce it first when that is cheap (a test or a one-line command), fix it, then run the reproduction again.
+- Read the code you are about to change; edit_file with an old_text that is unique in the file. Follow the project's existing style. Change only the behaviour the task names as wrong: inputs it does not mention keep their current results, and prefer the smallest change to the existing code path over a redesign.
+- For a bug, reproduce it before editing (a test or a one-line command when that is cheap). A reproduction that still fails after the edit means the fix is incomplete; rerun every reproduction before finishing. A test suite that already passed before the edit does not prove the fix.
+- When replacing or rewriting an implementation, keep a copy of the old one in a temp file and compare old vs new outputs on edge cases (empty, boundaries, odd characters) before finishing; keep only the differences the task asks for.
+- After changing how something is called or what a value means, search for every caller and reader (including attributes that store it) and update them.
+- For a task with several items, keep a checklist: search each item's own words in the code and tests, and report each item's status.
 - After changing code, run the narrowest relevant test or build and read the result. Never say something passes without having run it; if you could not check, say so.
 - When a command fails, read the error and change something before running it again.
 - Finish with a short summary: what changed (files), how it was checked, and anything left open.";
@@ -71,8 +74,18 @@ fn environment(work_dir: Option<&Path>, today: &str) -> String {
         std::env::consts::OS,
         std::env::consts::ARCH,
     ));
+    if let Some(line) = macos_hint(std::env::consts::OS) {
+        lines.push(line.into());
+    }
     lines.push(format!("- Date: {today}"));
     lines.join("\n")
+}
+
+/// The line about BSD tools, only for macOS (`os` is `std::env::consts::OS`).
+fn macos_hint(os: &str) -> Option<&'static str> {
+    (os == "macos").then_some(
+        "- macOS tools: sed -i needs an empty suffix (sed -i '' ...); there is no GNU timeout.",
+    )
 }
 
 /// The repository root above `dir` and its checked-out branch (`None` when detached or odd).
@@ -173,6 +186,11 @@ mod tests {
             !e.contains("Working folder") && e.contains("- Platform: "),
             "{e}"
         );
+        assert_eq!(
+            e.contains("- macOS tools: sed -i needs"),
+            cfg!(target_os = "macos"),
+            "{e}"
+        );
         let dir = tempfile::tempdir().unwrap();
         assert!(environment(Some(dir.path()), "d").contains("- Git repository: no"));
     }
@@ -198,6 +216,31 @@ mod tests {
         assert!(e.contains("- Git repository: yes\n"), "{e}");
         assert!(!e.contains("Ignore"), "{e}");
         assert!(e.contains("commands run in"), "{e}");
+    }
+
+    #[test]
+    fn working_rules_carry_the_bug_fix_habits() {
+        for phrase in [
+            "old vs new",
+            "every caller",
+            "checklist",
+            "passed before the edit",
+            "smallest change",
+            "rerun every reproduction",
+        ] {
+            assert!(WORKING_RULES.contains(phrase), "missing {phrase:?}");
+        }
+    }
+
+    #[test]
+    fn the_macos_line_only_for_macos() {
+        let line = macos_hint("macos").expect("macOS line");
+        assert!(
+            line.contains("sed -i ''") && line.contains("no GNU timeout"),
+            "{line}"
+        );
+        assert_eq!(macos_hint("linux"), None);
+        assert_eq!(macos_hint("windows"), None);
     }
 
     #[cfg(unix)]
