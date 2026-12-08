@@ -105,6 +105,9 @@ pub enum Command {
     Retry,
     /// `/model` opens the model picker (Enter in the chat), `/model <id>` switches (and saves) it.
     Model(Option<String>),
+    /// `/effort` shows the thinking effort, `/effort <level>` sets (and saves) it,
+    /// `/effort default` clears it.
+    Effort(Option<String>),
     /// `/compact [instructions]` summarises older context now.
     Compact(Option<String>),
     Help,
@@ -212,6 +215,8 @@ pub struct ChatState {
     pub cancel_requested: bool,
     pub completion: Option<CompletionState>,
     pub model: Option<String>,
+    /// Thinking effort sent with every turn (`/effort`); `None` = the model's default.
+    pub effort: Option<String>,
     pub usage: TokenUsage,
     /// Price of the current model in USD per million tokens `(input, output)`, when known.
     pub price: Option<(f64, f64)>,
@@ -413,6 +418,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
         ("provider", _) => Command::Provider,
         ("retry", _) => Command::Retry,
         ("model", id) => Command::Model(id.map(str::to_string)),
+        ("effort", level) => Command::Effort(level.map(str::to_ascii_lowercase)),
         ("context", _) => Command::Context,
         ("plugins", _) => Command::Plugins,
         ("research", arg) => Command::Research(arg.map(str::to_string)),
@@ -2178,6 +2184,15 @@ mod tests {
         assert_eq!(parse_command("/provider"), Some(Command::Provider));
         assert_eq!(parse_command("/retry"), Some(Command::Retry));
         assert_eq!(parse_command("/model"), Some(Command::Model(None)));
+        assert_eq!(parse_command("/effort"), Some(Command::Effort(None)));
+        assert_eq!(
+            parse_command("/effort LOW"),
+            Some(Command::Effort(Some("low".into())))
+        );
+        assert_eq!(
+            parse_command("/effort default"),
+            Some(Command::Effort(Some("default".into())))
+        );
         assert_eq!(
             parse_command("/model x-1"),
             Some(Command::Model(Some("x-1".into())))

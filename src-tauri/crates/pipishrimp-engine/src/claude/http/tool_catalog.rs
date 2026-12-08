@@ -421,6 +421,11 @@ tokio::task_local! {
     /// The CLI core uses it for tools it defines itself (edit_file, spawn_agent, ...), which are not
     /// part of the catalog.
     pub static EXTRA_TOOLS: Vec<Value>;
+
+    /// Per-request thinking effort (low|medium|high|xhigh|max) set by the CLI core with
+    /// `REQUEST_EFFORT.scope(..)` around a send. Used when the request config carries no effort.
+    /// Request-scoped like `EXTRA_TOOLS`; None means no per-request effort.
+    pub static REQUEST_EFFORT: Option<String>;
 }
 
 /// Put `extras` (Anthropic shape) into `body["tools"]` in the provider's wire format. An extra

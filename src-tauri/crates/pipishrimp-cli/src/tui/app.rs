@@ -173,6 +173,12 @@ async fn run(
     let mut events: Option<EventRx> = None;
     let mut mode = Mode::Chat;
 
+    // The saved thinking effort (`/effort`), sent with every turn.
+    chat.effort = config::load()
+        .ok()
+        .flatten()
+        .and_then(|c| c.effort)
+        .filter(|e| config::EFFORTS.contains(&e.as_str()));
     let first = try_resolve(store.as_ref());
     match &first {
         _ if login_only => mode = Mode::Onboard(Box::new(OnboardState::from_process_env())),
@@ -717,6 +723,7 @@ async fn try_send_user_turn(
     }
     let mut params = turn_params(&sid, &prompt, Some(chat.mode.permission()), vec![]);
     params.model = chat.model.clone();
+    params.overrides.effort = chat.effort.clone();
     params.overrides.system_prompt = chat.context.system_prompt();
     params.overrides.system_prompt_suffix = chat.mode.prompt_suffix().map(str::to_string);
     params.images = images;
@@ -1233,6 +1240,39 @@ async fn handle_action(
                     format!("model set to {id} for this session")
                 });
             }
+            Command::Effort(None) => chat.notice(format!(
+                "effort: {}  (choices: {} default)",
+                chat.effort.as_deref().unwrap_or("default (the model's own)"),
+                config::EFFORTS.join(" ")
+            )),
+            Command::Effort(Some(level))
+                if level == "default" || config::EFFORTS.contains(&level.as_str()) =>
+            {
+                let effort = (level != "default").then(|| level.clone());
+                chat.effort = effort.clone();
+                // Non-secret setting only; the API key is never touched here.
+                let saved = match onboarding::config::load() {
+                    Ok(Some(mut cfg)) => {
+                        cfg.effort = effort;
+                        onboarding::config::save(&cfg).is_ok()
+                    }
+                    _ => false,
+                };
+                let what = if level == "default" {
+                    "effort reset to the model's default".to_string()
+                } else {
+                    format!("effort set to {level}")
+                };
+                chat.notice(if saved {
+                    format!("{what} (saved as your default)")
+                } else {
+                    format!("{what} for this session")
+                });
+            }
+            Command::Effort(Some(level)) => chat.notice(format!(
+                "unknown effort {level:?}; choices: {} default",
+                config::EFFORTS.join(" ")
+            )),
             Command::Unknown(t) => {
                 // A plugin slash command (`/review args` or `/plugin:review args`) expands to a
                 // prompt template that is sent as a normal turn; the transcript shows what was typed.

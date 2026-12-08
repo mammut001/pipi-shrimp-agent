@@ -2038,3 +2038,17 @@ async fn read_only_mode_offers_only_read_only_tools_and_says_so() {
     .await;
     assert_eq!(offered(&req), ["read_file"]);
 }
+
+#[tokio::test]
+async fn the_turn_effort_reaches_the_model_request() {
+    let req = first_request_with(TurnOptions {
+        effort: Some("low".into()),
+        ..allow_all()
+    })
+    .await;
+    assert_eq!(req.effort.as_deref(), Some("low"));
+    assert_eq!(
+        first_request_under(PermissionMode::AllowAll).await.effort,
+        None
+    );
+}

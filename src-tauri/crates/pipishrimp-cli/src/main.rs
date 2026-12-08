@@ -330,6 +330,11 @@ enum Command {
         provider: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        /// Thinking effort of adaptive-thinking Claude models (overrides config `effort`;
+        /// unset: PIPISHRIMP_EFFORT, then the model's default - medium for Sonnet 5.5)
+        #[arg(long, value_name = "LEVEL",
+              value_parser = ["low", "medium", "high", "xhigh", "max"])]
+        effort: Option<String>,
         #[arg(long)]
         base_url: Option<String>,
         /// No progress notes on stderr (only the answer on stdout; errors still print)
@@ -787,6 +792,7 @@ async fn real_main(cli: Cli) -> i32 {
             permission_mode,
             provider,
             model,
+            effort,
             base_url,
             quiet,
             verbose,
@@ -852,6 +858,7 @@ async fn real_main(cli: Cli) -> i32 {
                     (quiet, verbose),
                     (orchestrate, worker_model),
                     (max_rounds, goal.filter(|g| !g.trim().is_empty())),
+                    effort,
                     append_system_prompt.filter(|t| !t.trim().is_empty()),
                     {
                         let mut loaded = Vec::new();
@@ -1173,6 +1180,7 @@ async fn run(
     (quiet, verbose): (bool, bool),
     (orchestrate, worker_model): (bool, Option<String>),
     (max_rounds, goal): (Option<u32>, Option<String>),
+    effort: Option<String>,
     append_system_prompt: Option<String>,
     images: Vec<pipishrimp_protocol::ToolImage>,
     session: pipishrimp_cli::session::SessionPick,
@@ -1221,6 +1229,12 @@ async fn run(
         ),
         max_tool_rounds: max_rounds,
         goal,
+        // `--effort`, else the saved `effort` (an unknown saved value is ignored).
+        effort: effort.or_else(|| {
+            cfg.as_ref()
+                .and_then(|c| c.effort.clone())
+                .filter(|e| config::EFFORTS.contains(&e.as_str()))
+        }),
         session,
         append_system_prompt,
         images,
@@ -1260,6 +1274,25 @@ mod tests {
     fn long_version_names_the_build() {
         assert!(LONG_VERSION.starts_with(env!("CARGO_PKG_VERSION")));
         assert!(LONG_VERSION.contains("\ntarget: "));
+    }
+
+    #[test]
+    fn run_effort_takes_the_five_levels_only() {
+        use clap::Parser;
+        let effort = |args: &[&str]| match Cli::try_parse_from(args).map(|c| c.command) {
+            Ok(Some(Command::Run { effort, .. })) => Ok(effort),
+            Ok(_) => panic!("not a run"),
+            Err(e) => Err(e.kind()),
+        };
+        assert_eq!(
+            effort(&["pipishrimp", "run", "x", "--effort", "medium"]),
+            Ok(Some("medium".into()))
+        );
+        assert_eq!(effort(&["pipishrimp", "run", "x"]), Ok(None));
+        assert_eq!(
+            effort(&["pipishrimp", "run", "x", "--effort", "turbo"]),
+            Err(clap::error::ErrorKind::InvalidValue)
+        );
     }
 
     #[test]

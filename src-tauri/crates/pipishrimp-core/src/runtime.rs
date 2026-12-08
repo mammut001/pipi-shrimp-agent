@@ -142,6 +142,8 @@ pub struct TurnOptions {
     pub tool_gate: bool,
     /// Context window (tokens) for this turn's compaction threshold.
     pub context_window: Option<u64>,
+    /// Thinking effort for this turn (see `TurnOverrides::effort`); `None` = env/model default.
+    pub effort: Option<String>,
     /// Orchestrator mode for this turn (`enabled: true` turns `spawn_agent` & co. on).
     pub orchestrator: Option<OrchestratorConfig>,
     /// Internal: an automatic continuation turn that delivers queued worker results
@@ -1762,6 +1764,7 @@ impl TurnCtx {
                 // is refused by some providers. Calls made now are dropped below, never run.
                 tools: self.offered_specs(),
                 provider: self.options.provider.clone(),
+                effort: self.options.effort.clone(),
             };
             let prompt_raw_len = self.ctx.raw.len();
             let llm = self.deps().llm.clone();

@@ -26,6 +26,7 @@ fn deepseek_config() -> ResolvedProviderConfig {
             thinking_budget: None,
             max_output_tokens: Some(8192),
         },
+        effort: None,
     }
 }
 

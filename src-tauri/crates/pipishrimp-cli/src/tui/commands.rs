@@ -141,6 +141,21 @@ const BUILTIN_DEFS: &[Def] = &[
         arg: ArgDef::Models,
     },
     Def {
+        name: "effort",
+        aliases: &[],
+        hint: Some("[level|default]"),
+        required: false,
+        desc: "thinking effort for every turn (saved); no argument shows it",
+        arg: ArgDef::Fixed(&[
+            ("low", "fastest, cheapest"),
+            ("medium", "default for Sonnet 5.5"),
+            ("high", "deeper thinking"),
+            ("xhigh", "deeper still"),
+            ("max", "most thinking, slowest"),
+            ("default", "the model's own default"),
+        ]),
+    },
+    Def {
         name: "context",
         aliases: &[],
         hint: None,

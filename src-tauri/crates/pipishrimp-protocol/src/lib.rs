@@ -448,6 +448,10 @@ pub struct TurnOverrides {
     pub context_window: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt_suffix: Option<String>,
+    /// Thinking effort `low|medium|high|xhigh|max` for adaptive-thinking Anthropic models.
+    /// Unset = env `PIPISHRIMP_EFFORT`, then the model default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// Nobody can answer questions during this turn (`pipishrimp run`): the core
     /// adds a line to the system prompt and nudges a final answer that asks for input.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

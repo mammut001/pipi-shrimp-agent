@@ -89,7 +89,7 @@ pub async fn send_request_impl(
     work_dir: Option<&str>,
 ) -> Result<ChatResponse, ClaudeHttpError> {
     let _ = work_dir;
-    let config = resolve_provider_config(
+    let mut config = resolve_provider_config(
         api_key,
         model,
         base_url,
@@ -97,6 +97,12 @@ pub async fn send_request_impl(
         api_format_hint,
         provider_capabilities,
     );
+    if config.effort.is_none() {
+        config.effort = super::tool_catalog::REQUEST_EFFORT
+            .try_with(|e| e.clone())
+            .ok()
+            .flatten();
+    }
     let adapter = get_adapter_for_config(&config);
     let url = adapter.build_url(&config);
     let headers = adapter.build_headers(&config);

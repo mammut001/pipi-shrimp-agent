@@ -505,6 +505,7 @@ pub async fn compact_context(
         messages: vec![ChatMessage::user(prompt)],
         tools: vec![],
         provider: p.provider,
+        effort: None,
     };
     let mut stream = tokio::select! {
         biased;

@@ -258,6 +258,7 @@ impl OnboardState {
                 provider: Some(provider.id.into()),
                 base_url: (self.base_url != default_url).then(|| self.base_url.clone()),
                 model: Some(self.model.clone()),
+                effort: None,
                 mouse: false,
                 orchestrator: None,
                 plugins: None,

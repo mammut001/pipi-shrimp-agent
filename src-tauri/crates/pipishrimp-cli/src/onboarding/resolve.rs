@@ -182,6 +182,7 @@ mod tests {
             provider: Some("deepseek".into()),
             base_url: None,
             model: Some("deepseek-reasoner".into()),
+            effort: None,
             mouse: false,
             orchestrator: None,
             plugins: None,

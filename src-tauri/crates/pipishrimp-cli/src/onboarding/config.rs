@@ -4,6 +4,7 @@
 //! provider = "openai"            # catalog id
 //! base_url = "https://..."       # optional override (required for *-compatible)
 //! model = "gpt-4.1"
+//! effort = "medium"             # optional: thinking effort (see EFFORTS)
 //! ```
 //! The API key is NEVER stored here (see `secrets`).
 
@@ -16,6 +17,10 @@ pub struct Config {
     pub provider: Option<String>,
     pub base_url: Option<String>,
     pub model: Option<String>,
+    /// Thinking effort sent with every turn (`run --effort`, `/effort`); unset = the model's
+    /// default. One of [`EFFORTS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// TUI mouse support (`/mouse on`): clicks and wheel. Off by default because capturing the
     /// mouse stops the terminal's own text selection. Kept before the tables (TOML order).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -27,6 +32,9 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugins: Option<PluginSettings>,
 }
+
+/// Thinking effort levels (adaptive-thinking Claude models; others ignore the setting).
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// Non-secret plugin settings persisted under `[plugins]`:
 ///
@@ -234,6 +242,7 @@ mod tests {
             provider: Some("openai".into()),
             base_url: None,
             model: Some("gpt-4.1".into()),
+            effort: None,
             mouse: false,
             orchestrator: None,
             plugins: None,

@@ -69,6 +69,11 @@ pub fn config_show(
         .or_else(|| info.and_then(|p| p.models.first().map(|m| m.to_string())))
         .unwrap_or_else(|| "(none)".into());
     let _ = writeln!(out, "model:       {model}");
+    let _ = writeln!(
+        out,
+        "effort:      {}",
+        cfg.effort.as_deref().unwrap_or("(model default)")
+    );
     let (url, how) = match (&cfg.base_url, info) {
         (Some(u), _) => (u.clone(), "custom"),
         (None, Some(p)) if !p.base_url.is_empty() => (p.base_url.to_string(), "default"),
@@ -1043,6 +1048,7 @@ mod tests {
                 provider: Some(provider.into()),
                 base_url: url.map(String::from),
                 model: Some("m1".into()),
+                effort: None,
                 mouse: false,
                 orchestrator: None,
                 plugins: None,
@@ -1221,6 +1227,7 @@ mod tests {
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("provider:    anthropic (Anthropic)"), "{s}");
         assert!(s.contains("model:       m1"));
+        assert!(s.contains("effort:      (model default)"), "{s}");
         assert!(s.contains("https://api.anthropic.com/v1 (default)"));
         assert!(s.contains("api key:     stored"));
         assert!(!s.contains("TOPSECRET") && !s.contains("9999"));

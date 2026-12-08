@@ -15,7 +15,7 @@ use pipishrimp_core::{ChatRequest, LlmChunk, LlmClient, LlmStream, Role};
 use pipishrimp_engine::claude::http::executor::{
     build_streaming_http_client, send_streaming_request,
 };
-use pipishrimp_engine::claude::http::EXTRA_TOOLS;
+use pipishrimp_engine::claude::http::{EXTRA_TOOLS, REQUEST_EFFORT};
 use pipishrimp_engine::claude::message::{ImageAttachment, Message, ToolCall as EngineToolCall};
 use pipishrimp_engine::events::EventSink;
 use pipishrimp_protocol::{TokenUsage, ToolCall};
@@ -279,7 +279,8 @@ impl LlmClient for EngineLlmClient {
         });
         let http = self.http.clone();
 
-        let handle = tokio::spawn(EXTRA_TOOLS.scope(extra_tools, async move {
+        let effort = request.effort.clone();
+        let send = EXTRA_TOOLS.scope(extra_tools, async move {
             let mut malformed_retries = 0;
             let mut messages = messages;
             let res = loop {
@@ -356,7 +357,9 @@ impl LlmClient for EngineLlmClient {
                     let _ = tx.send(Err(anyhow!("{e}")));
                 }
             }
-        }));
+        });
+        // The turn's thinking effort (`ChatRequest::effort`) for the engine's request body.
+        let handle = tokio::spawn(REQUEST_EFFORT.scope(effort, send));
 
         let guard = AbortOnDrop(handle);
         Ok(Box::pin(futures::stream::unfold(
@@ -406,6 +409,7 @@ mod tests {
             messages: vec![ChatMessage::user("hi")],
             tools: vec![ToolSpec::new("read_file", true, RiskLevel::Low)],
             provider: None,
+            effort: None,
         }
     }
 
@@ -460,6 +464,7 @@ mod tests {
             messages: vec![ChatMessage::user("hi")],
             tools: vec![ToolSpec::new("read_file", true, RiskLevel::Low), spawn],
             provider: None,
+            effort: None,
         }
     }
 
@@ -580,6 +585,48 @@ mod tests {
         );
     }
 
+    /// The turn's effort reaches the request body of an adaptive-thinking Claude model.
+    #[tokio::test]
+    async fn the_turn_effort_reaches_the_request_body() {
+        for (effort, want) in [(Some("low"), Some("low")), (None, None)] {
+            if effort.is_none() && std::env::var("PIPISHRIMP_EFFORT").is_ok() {
+                continue; // the env var would set one
+            }
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/messages"))
+                .respond_with(sse(&[
+                    r#"data: {"type":"message_start","message":{"id":"m","model":"test-model","usage":{"input_tokens":1,"output_tokens":0}}}"#,
+                    r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
+                    r#"data: {"type":"message_stop"}"#,
+                ]))
+                .mount(&server)
+                .await;
+            let c = client(
+                ProviderStyle::Anthropic,
+                "anthropic",
+                format!("{}/v1", server.uri()),
+            );
+            let mut s = c
+                .stream_chat(ChatRequest {
+                    model: Some("claude-haiku-5-5".into()),
+                    effort: effort.map(Into::into),
+                    ..req()
+                })
+                .await
+                .unwrap();
+            while s.next().await.is_some() {}
+            let reqs = server.received_requests().await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+            assert_eq!(
+                body["output_config"]["effort"].as_str(),
+                want,
+                "{}",
+                body["output_config"]
+            );
+        }
+    }
+
     /// The core's schema of a tool reaches the model, not the engine catalog's older one
     /// (`read_file` there has no offset/limit, `search_files` an `extensions` the tool rejects).
     #[tokio::test]
@@ -608,6 +655,7 @@ mod tests {
                 messages: vec![ChatMessage::user("hi")],
                 tools,
                 provider: None,
+                effort: None,
             })
             .await
             .unwrap();
@@ -967,6 +1015,7 @@ mod tests {
             ],
             tools: vec![],
             provider: None,
+            effort: None,
         };
         let (m, sys) = convert_messages(&r);
         assert!(sys.is_none());
