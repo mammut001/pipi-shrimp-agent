@@ -275,6 +275,57 @@ pub fn apply_edits(original: &str, edits: &[Edit]) -> Result<String, String> {
     })
 }
 
+/// Line-level diff of one changed region: unchanged lines as context (`' '`), the rest as
+/// `'-'`/`'+'`. An old_text of five lines with one changed showed all five as removed and
+/// re-added, and models then spent turns hunting for line-ending damage that was not there.
+fn line_ops<'a>(old: &[&'a str], new: &'a [String]) -> Vec<(char, &'a str)> {
+    let pre = old
+        .iter()
+        .zip(new)
+        .take_while(|(o, n)| **o == n.as_str())
+        .count();
+    let suf = old[pre..]
+        .iter()
+        .rev()
+        .zip(new[pre..].iter().rev())
+        .take_while(|(o, n)| **o == n.as_str())
+        .count();
+    let (o, n) = (&old[pre..old.len() - suf], &new[pre..new.len() - suf]);
+    let mut ops: Vec<(char, &str)> = old[..pre].iter().map(|l| (' ', *l)).collect();
+    if o.len() * n.len() <= 40_000 {
+        // Longest common subsequence over the middle (small: one edit's lines).
+        let mut t = vec![vec![0u16; n.len() + 1]; o.len() + 1];
+        for i in (0..o.len()).rev() {
+            for j in (0..n.len()).rev() {
+                t[i][j] = if o[i] == n[j] {
+                    t[i + 1][j + 1] + 1
+                } else {
+                    t[i + 1][j].max(t[i][j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < o.len() || j < n.len() {
+            if i < o.len() && j < n.len() && o[i] == n[j] {
+                ops.push((' ', o[i]));
+                i += 1;
+                j += 1;
+            } else if i < o.len() && (j == n.len() || t[i + 1][j] >= t[i][j + 1]) {
+                ops.push(('-', o[i]));
+                i += 1;
+            } else {
+                ops.push(('+', &n[j]));
+                j += 1;
+            }
+        }
+    } else {
+        ops.extend(o.iter().map(|l| ('-', *l)));
+        ops.extend(n.iter().map(|l| ('+', l.as_str())));
+    }
+    ops.extend(old[old.len() - suf..].iter().map(|l| (' ', *l)));
+    ops
+}
+
 /// Compact unified diff built from the edit regions (LF view of the file).
 pub fn render_diff(original: &str, edits: &[Edit], path: &str) -> String {
     let Ok((text, spans, _)) = locate(original, edits) else {
@@ -371,13 +422,10 @@ pub fn render_diff(original: &str, edits: &[Edit], path: &str) -> String {
                 new_n += 1;
                 cur += 1;
             }
-            for l in &lines[c.a..=c.b] {
-                hunk.push_str(&format!("-{l}\n"));
-                old_n += 1;
-            }
-            for l in &c.new_lines {
-                hunk.push_str(&format!("+{l}\n"));
-                new_n += 1;
+            for (op, l) in line_ops(&lines[c.a..=c.b], &c.new_lines) {
+                hunk.push_str(&format!("{op}{l}\n"));
+                old_n += usize::from(op != '+');
+                new_n += usize::from(op != '-');
             }
             cur = c.b + 1;
         }

@@ -212,6 +212,30 @@ fn parse_shapes() {
 }
 
 #[test]
+fn diff_shows_only_the_lines_that_changed() {
+    let file = "a\nb\nc\nd\ne\n";
+    let edits = [Edit {
+        old_text: "b\nc\nd\n".into(),
+        new_text: "b\nC\nd\nx\n".into(),
+    }];
+    let d = render_diff(file, &edits, "f");
+    let body: Vec<&str> = d.lines().skip(3).collect();
+    assert_eq!(body, [" a", " b", "-c", "+C", " d", "+x", " e"], "{d}");
+    assert!(d.contains("@@ -1,5 +1,6 @@"), "{d}");
+    // A changed middle among unchanged lines (the LCS keeps the shared ones as context).
+    let edits = [Edit {
+        old_text: "a\nb\nc\nd\ne".into(),
+        new_text: "a\nB\nc\nD\ne".into(),
+    }];
+    let body: Vec<String> = render_diff(file, &edits, "f")
+        .lines()
+        .skip(3)
+        .map(String::from)
+        .collect();
+    assert_eq!(body, [" a", "-b", "+B", " c", "-d", "+D", " e"]);
+}
+
+#[test]
 fn diff_is_capped() {
     let d = tmp("cap");
     let body: String = (0..400).map(|i| format!("line{i}\n")).collect();
