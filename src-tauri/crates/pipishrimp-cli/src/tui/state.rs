@@ -197,6 +197,9 @@ pub struct ChatState {
     /// The session this chat created on its own and nothing was sent to yet. It is removed when the
     /// chat moves on (resume, /new) or quits, so opening and closing the chat leaves no empty sessions.
     pub empty_new_session: Option<String>,
+    /// Startup notices (loaded context files, update notice), shown again once after the first
+    /// session start: starting a session clears the transcript they were first pushed to.
+    pub startup_notices: Vec<String>,
     /// Empty sessions waiting to be deleted by the async side.
     pub discard: Vec<String>,
     pub busy: bool,
