@@ -1885,12 +1885,7 @@ impl TurnCtx {
                             .iter()
                             .any(|a| a.status == pipishrimp_protocol::AgentStatus::Running);
                     // A question near the end (also one followed by a few options).
-                    let asks = text
-                        .lines()
-                        .rev()
-                        .filter(|l| !l.trim().is_empty())
-                        .take(6)
-                        .any(|l| l.trim_end().ends_with(['?', '？']));
+                    let asks = ends_with_question(&text);
                     let plan: &[(String, String)] = if waiting || asks { &[] } else { &self.plan };
                     if !self.finish_checked && !gated && rounds_here + 1 < max_rounds {
                         let reminder = finish_check(&text, self.edited_since_command, plan)
@@ -2360,9 +2355,23 @@ pub fn unattended_check(answer: &str, changed_files: bool) -> Option<String> {
     asks.then(|| UNATTENDED_REMINDER.to_string())
 }
 
-/// The final answer claims a check passed although nothing ran after the last edit, or the
-/// agent's own plan still has open steps: the reminder to send (once), else `None`. Decided from
-/// the turn's tool calls alone, no model call.
+/// Whether one of the last few non-empty lines of an answer ends with a question mark.
+pub fn ends_with_question(answer: &str) -> bool {
+    answer
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(6)
+        .any(|l| l.trim_end().ends_with(['?', '？']))
+}
+
+/// Sent by [`finish_check`] when the answer names a gap it did not close.
+pub const GAP_REMINDER: &str = "[pipishrimp check] Your answer names a gap. Close it now (run the missing check, cover the remaining case) or keep the previous behaviour where the task did not ask for a change; then give the final answer.";
+
+/// The final answer claims a check passed although nothing ran after the last edit, the agent's
+/// own plan still has open steps, or the answer admits an unclosed gap: the reminder to send
+/// (once, in that order of precedence), else `None`. Decided from the turn's tool calls alone,
+/// no model call.
 pub fn finish_check(
     answer: &str,
     edited_since_command: bool,
@@ -2426,6 +2435,27 @@ pub fn finish_check(
             "[pipishrimp check] Your plan still has unfinished steps: {}. Finish them, or say which you are skipping and why. Then write your complete final answer again: it replaces the previous one.",
             open.join("; ")
         ));
+    }
+    let gaps = [
+        "may expect",
+        "may exercise",
+        "not every possible",
+        "judgment call",
+        "did not add a test",
+        "didn't add a test",
+        "didn’t add a test",
+        "not covered",
+        "remaining case",
+        "edge case may",
+        "behaviour change",
+        "behavior change",
+        "now raises",
+        "i assumed",
+    ]
+    .iter()
+    .any(|g| lower.contains(g));
+    if gaps && !ends_with_question(answer) {
+        return Some(GAP_REMINDER.to_string());
     }
     None
 }
@@ -2552,6 +2582,50 @@ mod guard_tests {
         assert!(r.contains("unfinished steps: fix"), "{r}");
         let done = vec![("read".to_string(), "completed".to_string())];
         assert!(finish_check("Done.", false, &done).is_none());
+    }
+
+    #[test]
+    fn the_finish_check_names_admitted_gaps_last() {
+        let gap = "Fixed. The hidden test may expect different edge-case behaviour.";
+        assert_eq!(finish_check(gap, false, &[]).as_deref(), Some(GAP_REMINDER));
+        for phrase in [
+            "This may exercise the old path.",
+            "It is not every possible input.",
+            "That was a judgment call.",
+            "I did not add a test for it.",
+            "I didn’t add a test for it.",
+            "I didn't add a test for it.",
+            "The parser is not covered.",
+            "One remaining case is the empty file.",
+            "The edge case may still fail.",
+            "This is a behaviour change.",
+            "This is a behavior change.",
+            "Now raises ValueError on empty input.",
+            "I assumed the input is UTF-8.",
+        ] {
+            assert_eq!(
+                finish_check(phrase, false, &[]).as_deref(),
+                Some(GAP_REMINDER),
+                "{phrase}"
+            );
+        }
+        assert!(finish_check("Here is the explanation.", false, &[]).is_none());
+        assert!(
+            finish_check(
+                "The hidden test may expect other behaviour. Want me to cover it?",
+                false,
+                &[]
+            )
+            .is_none(),
+            "a question at the end hands the decision back"
+        );
+        let unverified = "Fixed. All tests pass. I did not add a test for the remaining case.";
+        assert!(finish_check(unverified, true, &[])
+            .unwrap()
+            .contains("nothing ran after your last edit"));
+        let plan = vec![("fix".to_string(), "in_progress".to_string())];
+        let r = finish_check(gap, false, &plan).unwrap();
+        assert!(r.contains("unfinished steps: fix"), "{r}");
     }
 
     #[test]
