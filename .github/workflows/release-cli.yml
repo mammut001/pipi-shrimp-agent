@@ -16,21 +16,28 @@ concurrency:
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: aarch64-apple-darwin
+          # Both macOS targets on ONE arm64 runner (x86_64 is cross-built there anyway): macOS
+          # runners are scarce, and two jobs meant queueing twice; on 2026-12-08 the arm64 job
+          # was not given a runner four times in a row while the other one was.
+          - name: macos
             runner: macos-latest
-          - target: x86_64-apple-darwin
-            runner: macos-latest
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+            smoke: aarch64-apple-darwin
           # Build Linux on the oldest supported runner for broader glibc compatibility.
-          - target: x86_64-unknown-linux-gnu
+          - name: x86_64-unknown-linux-gnu
             runner: ubuntu-22.04
-          - target: aarch64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
+            smoke: x86_64-unknown-linux-gnu
+          - name: aarch64-unknown-linux-gnu
             runner: ubuntu-22.04-arm
+            targets: aarch64-unknown-linux-gnu
+            smoke: ''
     outputs:
       version: ${{ steps.ver.outputs.version }}
     steps:
@@ -47,10 +54,15 @@ jobs:
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
+      - name: Rust targets (comma list)
+        id: tgt
+        shell: bash
+        run: echo "list=$(echo '${{ matrix.targets }}' | tr ' ' ',')" >> "$GITHUB_OUTPUT"
+
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ steps.tgt.outputs.list }}
 
       - name: System libraries (keyring needs libdbus on Linux)
         if: runner.os == 'Linux'
@@ -60,41 +72,56 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: './src-tauri -> target'
-          key: cli-${{ matrix.target }}
+          key: cli-${{ matrix.name }}
 
       - name: Build
         working-directory: src-tauri
-        run: cargo build --profile cli-release --locked -p pipishrimp-cli --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          for t in ${{ matrix.targets }}; do
+            cargo build --profile cli-release --locked -p pipishrimp-cli --target "$t"
+          done
 
       - name: Package
         shell: bash
         run: |
           v="${{ steps.ver.outputs.version }}"
-          name="pipishrimp-$v-${{ matrix.target }}"
-          mkdir -p "dist/$name"
-          cp "src-tauri/target/${{ matrix.target }}/cli-release/pipishrimp" "dist/$name/"
-          # Tarball has the binary at its root so Homebrew's bin.install finds it.
-          tar -C "dist/$name" -czf "dist/$name.tar.gz" pipishrimp
-          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
-          cat "dist/$name.tar.gz.sha256"
+          for t in ${{ matrix.targets }}; do
+            name="pipishrimp-$v-$t"
+            mkdir -p "dist/$name"
+            cp "src-tauri/target/$t/cli-release/pipishrimp" "dist/$name/"
+            # Tarball has the binary at its root so Homebrew's bin.install finds it.
+            tar -C "dist/$name" -czf "dist/$name.tar.gz" pipishrimp
+            (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+            cat "dist/$name.tar.gz.sha256"
+          done
 
-      # Only targets that can run natively on their runner; the others are
-      # cross-built (x86_64 macOS on arm64) or emulated (aarch64 Linux).
+      # Only the target that runs natively on the runner; the others are cross-built
+      # (x86_64 macOS on arm64) or not smoke-tested (aarch64 Linux).
       - name: Smoke test
-        if: matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-unknown-linux-gnu'
+        if: matrix.smoke != ''
         shell: bash
         run: |
           v="${{ steps.ver.outputs.version }}"
-          name="pipishrimp-$v-${{ matrix.target }}"
+          name="pipishrimp-$v-${{ matrix.smoke }}"
           mkdir -p smoke
           tar -xzf "dist/$name.tar.gz" -C smoke
           out="$(./smoke/pipishrimp --version)"
           echo "$out"
           case "$out" in *"$v"*) ;; *) echo "::error::expected version $v in: $out"; exit 1;; esac
 
+      - name: Every target was packaged
+        shell: bash
+        run: |
+          v="${{ steps.ver.outputs.version }}"
+          for t in ${{ matrix.targets }}; do
+            test -s "dist/pipishrimp-$v-$t.tar.gz" && test -s "dist/pipishrimp-$v-$t.tar.gz.sha256" \
+              || { echo "::error::missing tarball for $t"; exit 1; }
+          done
+
       - uses: actions/upload-artifact@v4
         with:
-          name: pipishrimp-${{ matrix.target }}
+          name: pipishrimp-${{ matrix.name }}
           path: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256
