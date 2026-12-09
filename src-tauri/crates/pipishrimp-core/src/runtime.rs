@@ -1584,8 +1584,21 @@ impl TurnCtx {
                 None => {}
             }
         }
+        let images = std::mem::take(&mut self.options.images);
+        // The user's message is stored first: a cancel during the baseline keeps it.
+        if let Err(e) = self
+            .persist(ChatMessage {
+                images,
+                ..ChatMessage::user(text)
+            })
+            .await
+        {
+            return Outcome::Failed(e);
+        }
+
         // Acceptance baseline: what already fails before the model changes anything (a project
         // folder is needed to run the commands; without one the acceptance gate reports blocked).
+        // Sent as its own message, like the other checks, not inside the user's.
         let work_dir = self.state.meta.lock().unwrap().project_folder.clone();
         let commands = self
             .options
@@ -1608,18 +1621,10 @@ impl TurnCtx {
             if self.cancel.is_cancelled() {
                 return Outcome::Cancelled;
             }
-            text = format!("{text}\n\n{}", baseline_note(&results));
-        }
-
-        let images = std::mem::take(&mut self.options.images);
-        if let Err(e) = self
-            .persist(ChatMessage {
-                images,
-                ..ChatMessage::user(text)
-            })
-            .await
-        {
-            return Outcome::Failed(e);
+            let note = format!("[pipishrimp check] {}", baseline_note(&results));
+            if let Err(e) = self.persist(ChatMessage::user(note)).await {
+                return Outcome::Failed(e);
+            }
         }
 
         let mut repairs = 0u32;
