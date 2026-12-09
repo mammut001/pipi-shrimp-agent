@@ -10,8 +10,8 @@ pub mod ledger;
 pub mod stall;
 
 pub use acceptance::{
-    format_acceptance_output_for_repair, run_acceptance_commands, AcceptanceCommandResult,
-    AcceptanceRunStatus,
+    baseline_note, format_acceptance_output_for_repair, run_acceptance_commands,
+    AcceptanceCommandResult, AcceptanceRunStatus,
 };
 pub use contract::{
     default_completion_contract, normalize_acceptance_commands, AcceptanceCommand,

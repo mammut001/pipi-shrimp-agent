@@ -49,10 +49,8 @@ fn truncate_chars(text: &str, max: usize) -> String {
     format!("{head}\n... [truncated]")
 }
 
-pub fn format_acceptance_output_for_repair(
-    result: &AcceptanceCommandResult,
-    max_chars: usize,
-) -> String {
+/// stdout, stderr and detail of a finished command, untruncated.
+fn full_output(result: &AcceptanceCommandResult) -> String {
     let mut parts = Vec::new();
     if !result.stdout.is_empty() {
         parts.push(format!("stdout:\n{}", result.stdout));
@@ -63,7 +61,14 @@ pub fn format_acceptance_output_for_repair(
     if let Some(d) = &result.detail {
         parts.push(format!("detail: {d}"));
     }
-    let combined = parts.join("\n");
+    parts.join("\n")
+}
+
+pub fn format_acceptance_output_for_repair(
+    result: &AcceptanceCommandResult,
+    max_chars: usize,
+) -> String {
+    let combined = full_output(result);
     truncate_chars(
         if combined.is_empty() {
             "(no output)"
@@ -72,6 +77,43 @@ pub fn format_acceptance_output_for_repair(
         },
         max_chars,
     )
+}
+
+/// Note for the user message of a turn, saying which acceptance commands already fail before the
+/// model changes anything. A failing command shows the END of its output (where the error is).
+pub fn baseline_note(results: &[AcceptanceCommandResult]) -> String {
+    let mut blocks = Vec::new();
+    for r in results
+        .iter()
+        .filter(|r| r.status != AcceptanceRunStatus::Pass)
+    {
+        let code = match r.exit_code {
+            Some(c) => format!("exit {c}"),
+            None => "no exit code".to_string(),
+        };
+        let output = full_output(r);
+        let lines: Vec<&str> = output.lines().collect();
+        let tail = lines[lines.len().saturating_sub(20)..].join("\n");
+        let n = tail.chars().count();
+        let tail: String = if n > 1500 {
+            tail.chars().skip(n - 1500).collect()
+        } else {
+            tail
+        };
+        let tail = if tail.is_empty() {
+            "(no output)".to_string()
+        } else {
+            tail
+        };
+        blocks.push(format!(
+            "Before any change, `{}` already fails ({code}):\n{tail}",
+            r.command
+        ));
+    }
+    if blocks.is_empty() {
+        return "Before any change, the acceptance commands already pass.".into();
+    }
+    truncate_chars(&blocks.join("\n"), 4000)
 }
 
 fn blocked(command: &str, detail: String) -> AcceptanceCommandResult {
@@ -363,5 +405,92 @@ mod tests {
         let r = run_acceptance_commands(&[cmd], &deps(dir.path())).await;
         assert_eq!(r[0].status, AcceptanceRunStatus::Pass);
         assert!(r[0].duration_ms < 4500, "took {} ms", r[0].duration_ms);
+    }
+
+    fn result(
+        command: &str,
+        status: AcceptanceRunStatus,
+        exit_code: Option<i32>,
+        stdout: &str,
+    ) -> AcceptanceCommandResult {
+        AcceptanceCommandResult {
+            command: command.into(),
+            status,
+            exit_code,
+            stdout: stdout.into(),
+            stderr: String::new(),
+            detail: None,
+            duration_ms: 0,
+        }
+    }
+
+    #[test]
+    fn baseline_note_says_so_when_everything_passes() {
+        let r = [result(
+            "make check",
+            AcceptanceRunStatus::Pass,
+            Some(0),
+            "ok",
+        )];
+        assert_eq!(
+            baseline_note(&r),
+            "Before any change, the acceptance commands already pass."
+        );
+    }
+
+    #[test]
+    fn baseline_note_keeps_the_last_20_lines_of_a_failure() {
+        let out: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+        let r = [result(
+            "make check",
+            AcceptanceRunStatus::Failed,
+            Some(2),
+            &out,
+        )];
+        let note = baseline_note(&r);
+        assert!(note.starts_with("Before any change, `make check` already fails (exit 2):\n"));
+        assert!(note.contains("line 11\n"));
+        assert!(note.ends_with("line 30"));
+        assert!(!note.contains("line 10"));
+    }
+
+    #[test]
+    fn baseline_note_caps_the_tail_at_1500_chars_keeping_the_end() {
+        let out = format!("{}END", "a".repeat(3000));
+        let r = [result(
+            "make check",
+            AcceptanceRunStatus::Failed,
+            Some(1),
+            &out,
+        )];
+        let note = baseline_note(&r);
+        assert!(note.ends_with(&format!("{}END", "a".repeat(1497))));
+        assert!(!note.contains(&"a".repeat(1498)));
+    }
+
+    #[test]
+    fn baseline_note_names_a_blocked_command_without_exit_code() {
+        let mut r = result("make check", AcceptanceRunStatus::Blocked, None, "");
+        r.detail = Some("no project folder".into());
+        let note = baseline_note(&[r]);
+        assert!(note.contains("(no exit code):"));
+        assert!(note.ends_with("detail: no project folder"));
+    }
+
+    #[test]
+    fn baseline_note_lists_only_failing_commands_and_caps_the_whole_note() {
+        let long = "b".repeat(1400);
+        let r = [
+            result("fine", AcceptanceRunStatus::Pass, Some(0), "ok"),
+            result("bad 1", AcceptanceRunStatus::Failed, Some(1), &long),
+            result("bad 2", AcceptanceRunStatus::Failed, Some(1), &long),
+            result("bad 3", AcceptanceRunStatus::Failed, Some(1), &long),
+            result("bad 4", AcceptanceRunStatus::Failed, Some(1), &long),
+        ];
+        let note = baseline_note(&r);
+        assert!(!note.contains("`fine`"));
+        assert!(note.contains("`bad 1`"));
+        assert!(note.chars().count() <= 4100);
+        assert!(note.ends_with("[truncated]"));
     }
 }

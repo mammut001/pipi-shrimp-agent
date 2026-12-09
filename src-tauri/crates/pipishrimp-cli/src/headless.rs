@@ -631,6 +631,10 @@ pub async fn run_headless<O: Write, E: Write>(
                     }
                     rep.note(&format!("  . {message}"));
                 }
+                // The acceptance baseline runs before the model answers: the reply is kept.
+                Event::StatusUpdate { message } if message == pipishrimp_core::BASELINE_STATUS => {
+                    rep.note(&format!("  . {message}"));
+                }
                 // The answer after a finish-check reminder replaces the one before it.
                 Event::StatusUpdate { message }
                     if message == pipishrimp_core::FINISH_CHECK_STATUS =>
