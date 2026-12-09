@@ -79,6 +79,7 @@ pub fn sanitize_execute_code_output(
         stdout,
         stderr,
         exit_code,
+        duration_s: None,
         cwd: cwd.map(str::to_string),
         stdout_bytes,
         stderr_bytes,
