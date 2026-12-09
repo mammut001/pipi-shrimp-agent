@@ -1,5 +1,4 @@
 #![allow(dead_code)]
-use crate::events::SharedEventSink;
 /**
  * Provider Adapter
  *
@@ -13,6 +12,7 @@ use crate::events::SharedEventSink;
  */
 use crate::utils::{AppError, AppResult};
 use serde::{Deserialize, Serialize};
+use crate::events::SharedEventSink;
 
 use super::http::adapters::anthropic::{cache_read_tokens, cache_write_tokens, prompt_tokens};
 use super::http::request_builder;
@@ -77,11 +77,7 @@ pub struct StreamContext {
 }
 
 impl StreamContext {
-    pub fn new(
-        estimated_input: i32,
-        window: Option<SharedEventSink>,
-        session_id: Option<String>,
-    ) -> Self {
+    pub fn new(estimated_input: i32, window: Option<SharedEventSink>, session_id: Option<String>) -> Self {
         Self {
             estimated_input,
             window,
@@ -91,9 +87,7 @@ impl StreamContext {
             artifacts: Vec::new(),
             usage: UsageInfo {
                 input_tokens: estimated_input,
-                output_tokens: 0,
-                ..Default::default()
-            },
+                output_tokens: 0, ..Default::default() },
             model: String::new(),
             session_id,
             in_think_tag: false,
@@ -149,11 +143,7 @@ impl StreamContext {
         let pending_calls: Vec<ToolCall> = self.tool_calls[self.emitted_tool_calls..].to_vec();
 
         for tool_call in &pending_calls {
-            self.emit_tool_use(
-                &tool_call.tool_call_id,
-                &tool_call.name,
-                &tool_call.arguments,
-            );
+            self.emit_tool_use(&tool_call.tool_call_id, &tool_call.name, &tool_call.arguments);
             events.push(StreamEvent::ToolCall {
                 id: tool_call.tool_call_id.clone(),
                 name: tool_call.name.clone(),
@@ -297,7 +287,13 @@ impl ProviderAdapter for AnthropicAdapter {
         system_prompt: Option<&str>,
         no_tools: bool,
     ) -> serde_json::Value {
-        request_builder::build_anthropic_body(config, messages, system_prompt, no_tools, false)
+        request_builder::build_anthropic_body(
+            config,
+            messages,
+            system_prompt,
+            no_tools,
+            false,
+        )
     }
 
     fn build_stream_body(
@@ -307,7 +303,13 @@ impl ProviderAdapter for AnthropicAdapter {
         system_prompt: Option<&str>,
         no_tools: bool,
     ) -> serde_json::Value {
-        request_builder::build_anthropic_body(config, messages, system_prompt, no_tools, true)
+        request_builder::build_anthropic_body(
+            config,
+            messages,
+            system_prompt,
+            no_tools,
+            true,
+        )
     }
 
     fn parse_response(
@@ -528,7 +530,13 @@ impl ProviderAdapter for OpenAIAdapter {
         system_prompt: Option<&str>,
         no_tools: bool,
     ) -> serde_json::Value {
-        request_builder::build_openai_body(config, messages, system_prompt, no_tools, false)
+        request_builder::build_openai_body(
+            config,
+            messages,
+            system_prompt,
+            no_tools,
+            false,
+        )
     }
 
     fn build_stream_body(
@@ -538,7 +546,13 @@ impl ProviderAdapter for OpenAIAdapter {
         system_prompt: Option<&str>,
         no_tools: bool,
     ) -> serde_json::Value {
-        request_builder::build_openai_body(config, messages, system_prompt, no_tools, true)
+        request_builder::build_openai_body(
+            config,
+            messages,
+            system_prompt,
+            no_tools,
+            true,
+        )
     }
 
     fn parse_response(
@@ -572,9 +586,7 @@ impl ProviderAdapter for OpenAIAdapter {
                 .get("usage")
                 .and_then(|u| u.get("completion_tokens"))
                 .and_then(|v| v.as_i64())
-                .unwrap_or(0) as i32,
-            ..Default::default()
-        };
+                .unwrap_or(0) as i32, ..Default::default() };
 
         // Detect tool calls
         let mut tool_calls = Vec::new();
@@ -642,9 +654,7 @@ impl ProviderAdapter for OpenAIAdapter {
                 // Handle delta content
                 if let Some(delta) = choice.get("delta") {
                     if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
-                        for (segment, is_reasoning) in
-                            split_think_content(text, &mut ctx.in_think_tag)
-                        {
+                        for (segment, is_reasoning) in split_think_content(text, &mut ctx.in_think_tag) {
                             if segment.is_empty() {
                                 continue;
                             }
@@ -673,8 +683,7 @@ impl ProviderAdapter for OpenAIAdapter {
 
                     if let Some(tool_calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                         for tc in tool_calls {
-                            let index =
-                                tc.get("index").and_then(|v| v.as_u64()).map(|v| v as usize);
+                            let index = tc.get("index").and_then(|v| v.as_u64()).map(|v| v as usize);
                             let id = tc["id"].as_str().unwrap_or("").to_string();
                             let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
                             let args = tc["function"]["arguments"]

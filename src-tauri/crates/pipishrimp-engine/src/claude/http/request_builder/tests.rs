@@ -419,8 +419,74 @@ fn anthropic_output_config(model: &str, effort: Option<&str>) -> Value {
         Some(ProviderId::Anthropic),
     );
     config.effort = effort.map(str::to_string);
-    let body = build_anthropic_body(&config, &[sample_message("user", "hi")], None, true, true);
+    // The environment values are passed in (none): the test does not depend on the process env.
+    let body = build_anthropic_body_with(
+        &config,
+        &[sample_message("user", "hi")],
+        None,
+        true,
+        true,
+        None,
+        None,
+    );
     body.get("output_config").cloned().unwrap_or(Value::Null)
+}
+
+fn body_with_budget(
+    model: &str,
+    effort: Option<&str>,
+    provider: ProviderId,
+    budget: &str,
+) -> Value {
+    let mut config = crate::claude::provider::ResolvedProviderConfig::resolve(
+        model,
+        "token",
+        None,
+        Some(provider),
+    );
+    config.effort = effort.map(str::to_string);
+    build_anthropic_body_with(
+        &config,
+        &[sample_message("user", "hi")],
+        None,
+        true,
+        true,
+        None,
+        Some(budget),
+    )
+}
+
+#[test]
+fn the_built_body_carries_effort_and_task_budget_together() {
+    // The wiring, not only the helper: both keys in one output_config.
+    let body = body_with_budget(
+        "claude-sonnet-5-5",
+        Some("low"),
+        ProviderId::Anthropic,
+        "25000",
+    );
+    assert_eq!(
+        body["output_config"],
+        serde_json::json!({"effort": "low", "task_budget": {"type": "tokens", "total": 25000}})
+    );
+    // A model without task budgets (Sonnet 5), a too-small value: effort alone, no budget.
+    let body = body_with_budget(
+        "claude-sonnet-5",
+        Some("low"),
+        ProviderId::Anthropic,
+        "25000",
+    );
+    assert!(body["output_config"].get("task_budget").is_none(), "{body}");
+    let body = body_with_budget(
+        "claude-sonnet-5-5",
+        Some("low"),
+        ProviderId::Anthropic,
+        "19999",
+    );
+    assert!(body["output_config"].get("task_budget").is_none(), "{body}");
+    // A budget alone (effort not applicable to this model) still creates output_config.
+    let body = body_with_budget("claude-opus-4-8", None, ProviderId::Anthropic, "30000");
+    assert_eq!(body["output_config"]["task_budget"]["total"], 30000);
 }
 
 #[test]

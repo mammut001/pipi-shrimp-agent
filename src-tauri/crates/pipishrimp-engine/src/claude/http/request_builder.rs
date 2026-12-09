@@ -428,6 +428,30 @@ pub fn build_anthropic_body(
     no_tools: bool,
     streaming: bool,
 ) -> Value {
+    let effort_env = std::env::var("PIPISHRIMP_EFFORT").ok();
+    let budget_env = std::env::var("PIPISHRIMP_TASK_BUDGET").ok();
+    build_anthropic_body_with(
+        config,
+        messages,
+        system_prompt,
+        no_tools,
+        streaming,
+        effort_env.as_deref(),
+        budget_env.as_deref(),
+    )
+}
+
+/// [`build_anthropic_body`] with the two environment values (`PIPISHRIMP_EFFORT`,
+/// `PIPISHRIMP_TASK_BUDGET`) passed in, so tests do not depend on the process environment.
+pub fn build_anthropic_body_with(
+    config: &ResolvedProviderConfig,
+    messages: &[Message],
+    system_prompt: Option<&str>,
+    no_tools: bool,
+    streaming: bool,
+    effort_env: Option<&str>,
+    budget_env: Option<&str>,
+) -> Value {
     let thinking_enabled = config.capabilities.supports_thinking;
     let max_tokens = if thinking_enabled { 64_000 } else { 16_384 };
     let mut formatted = format_messages_for_anthropic(&tool_images_for(config, messages));
@@ -473,17 +497,14 @@ pub fn build_anthropic_body(
             anthropic_thinking(&config.model),
             Some(AnthropicThinking::Adaptive { .. })
         ) {
-            let env = std::env::var("PIPISHRIMP_EFFORT").ok();
-            if let Some(effort) =
-                pick_effort(config.effort.as_deref(), env.as_deref(), &config.model)
-            {
+            if let Some(effort) = pick_effort(config.effort.as_deref(), effort_env, &config.model) {
                 body["output_config"] = serde_json::json!({ "effort": effort });
             }
         }
     }
 
     // Task budget is independent of thinking. Merge into output_config so effort is kept.
-    if let Some(total) = task_budget_tokens(config) {
+    if let Some(total) = pick_task_budget(budget_env, config.provider_id, &config.model) {
         merge_task_budget(&mut body, total);
     }
 
