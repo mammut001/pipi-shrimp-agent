@@ -1372,14 +1372,117 @@ mod completion {
         }
     }
 
+    fn first_user(r: &Rig) -> String {
+        r.llm.requests()[0]
+            .messages
+            .iter()
+            .find(|m| m.role == Role::User)
+            .unwrap()
+            .content
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn a_failing_command_reaches_the_first_request_before_any_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir_rig(vec![MockStep::text("a")], echo_tools(), dir.path()).await;
+        let mut rx = r.rt.subscribe();
+        let cmd = "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do echo out$i; done; echo boom >&2; exit 3";
+        r.rt.send_turn(&r.session, "go", opts(contract(cmd)))
+            .await
+            .unwrap();
+        collect_turn(&mut rx, &r.session).await;
+        let user = first_user(&r);
+        assert!(
+            user.starts_with("go\n\nBefore any change, `for i in"),
+            "{user}"
+        );
+        assert!(user.contains("already fails (exit 3):"), "{user}");
+        assert!(user.contains("boom") && user.contains("out25"), "{user}");
+        assert!(
+            !user.contains("out5\n") && !user.contains("already pass"),
+            "{user}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_passing_command_adds_the_pass_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir_rig(vec![MockStep::text("a")], echo_tools(), dir.path()).await;
+        let mut rx = r.rt.subscribe();
+        r.rt.send_turn(&r.session, "go", opts(contract("true")))
+            .await
+            .unwrap();
+        collect_turn(&mut rx, &r.session).await;
+        assert_eq!(
+            first_user(&r),
+            "go\n\nBefore any change, the acceptance commands already pass."
+        );
+    }
+
+    #[tokio::test]
+    async fn no_acceptance_commands_leave_the_message_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir_rig(vec![MockStep::text("a")], echo_tools(), dir.path()).await;
+        let mut rx = r.rt.subscribe();
+        let mut c = contract("true");
+        c.acceptance_commands.clear();
+        r.rt.send_turn(&r.session, "go", opts(c)).await.unwrap();
+        collect_turn(&mut rx, &r.session).await;
+        assert_eq!(first_user(&r), "go");
+    }
+
+    #[tokio::test]
+    async fn the_baseline_runs_once_not_again_for_a_repair_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir_rig(
+            vec![MockStep::text("a"), MockStep::text("b")],
+            echo_tools(),
+            dir.path(),
+        )
+        .await;
+        let mut rx = r.rt.subscribe();
+        r.rt.send_turn(&r.session, "go", opts(contract("echo x >> runs; exit 1")))
+            .await
+            .unwrap();
+        collect_turn(&mut rx, &r.session).await;
+        // Baseline + verification after each of the two answers; the repair adds no note.
+        let runs = std::fs::read_to_string(dir.path().join("runs")).unwrap();
+        assert_eq!(runs.lines().count(), 3);
+        let reqs = r.llm.requests();
+        let notes = reqs[1]
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::User && m.content.contains("Before any change"))
+            .count();
+        assert_eq!(notes, 1);
+    }
+
+    #[tokio::test]
+    async fn the_baseline_status_is_announced() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir_rig(vec![MockStep::text("a")], echo_tools(), dir.path()).await;
+        let mut rx = r.rt.subscribe();
+        r.rt.send_turn(&r.session, "go", opts(contract("true")))
+            .await
+            .unwrap();
+        let ev = collect_turn(&mut rx, &r.session).await;
+        assert!(ev.iter().any(|e| matches!(&e.event,
+            Event::StatusUpdate { message } if message == pipishrimp_core::BASELINE_STATUS)));
+    }
+
     #[tokio::test]
     async fn cancel_during_acceptance() {
         let dir = tempfile::tempdir().unwrap();
         let r = dir_rig(vec![MockStep::text("a")], echo_tools(), dir.path()).await;
         let mut rx = r.rt.subscribe();
-        r.rt.send_turn(&r.session, "go", opts(contract("sleep 30")))
-            .await
-            .unwrap();
+        r.rt.send_turn(
+            &r.session,
+            "go",
+            opts(contract("test -f ran && sleep 30 || touch ran")),
+        )
+        .await
+        .unwrap();
         wait_for(&mut rx, &r.session, |e| {
             matches!(
                 e,

@@ -11,7 +11,7 @@ use crate::compaction::{
     self, compact_context, CompactError, CompactParams, CompactionConfig, CompactionMarker,
     SessionContext,
 };
-use crate::completion::acceptance::AcceptanceRunDeps;
+use crate::completion::acceptance::{baseline_note, AcceptanceRunDeps};
 use crate::completion::{
     append_completion_ledger_entry, build_completion_repair_message, build_stall_nudge,
     detect_stall, estimate_cost_usd, evaluate_completion, parse_delivery_report,
@@ -1584,6 +1584,33 @@ impl TurnCtx {
                 None => {}
             }
         }
+        // Acceptance baseline: what already fails before the model changes anything (a project
+        // folder is needed to run the commands; without one the acceptance gate reports blocked).
+        let work_dir = self.state.meta.lock().unwrap().project_folder.clone();
+        let commands = self
+            .options
+            .completion
+            .as_ref()
+            .map(|c| c.acceptance_commands.clone())
+            .unwrap_or_default();
+        if !self.continuation && !commands.is_empty() && work_dir.is_some() {
+            self.emitter.emit(Event::StatusUpdate {
+                message: BASELINE_STATUS.into(),
+            });
+            let results = run_acceptance_commands(
+                &commands,
+                &AcceptanceRunDeps {
+                    work_dir,
+                    cancel: Some(self.cancel.clone()),
+                },
+            )
+            .await;
+            if self.cancel.is_cancelled() {
+                return Outcome::Cancelled;
+            }
+            text = format!("{text}\n\n{}", baseline_note(&results));
+        }
+
         let images = std::mem::take(&mut self.options.images);
         if let Err(e) = self
             .persist(ChatMessage {
@@ -2576,6 +2603,9 @@ pub const AGENT_RESULTS_DELIVERED: &str = "delivered to the orchestrator";
 pub const MODEL_RETRY_PREFIX: &str = "asking the model again (the text above is replaced): ";
 
 pub const FINISH_CHECK_STATUS: &str = "checking the answer: one more step";
+
+/// `status_update` before the acceptance commands run ahead of a turn (the baseline).
+pub const BASELINE_STATUS: &str = "checking the acceptance commands before starting";
 
 /// `status_update` when a `turn.inject` message reached the model.
 pub const INJECTED_STATUS: &str = "your message was passed to the agent";
