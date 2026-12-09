@@ -1372,14 +1372,14 @@ mod completion {
         }
     }
 
-    fn first_user(r: &Rig) -> String {
+    /// The user-role messages of the first request, in order: the user's own, then any check.
+    fn first_users(r: &Rig) -> Vec<String> {
         r.llm.requests()[0]
             .messages
             .iter()
-            .find(|m| m.role == Role::User)
-            .unwrap()
-            .content
-            .clone()
+            .filter(|m| m.role == Role::User)
+            .map(|m| m.content.clone())
+            .collect()
     }
 
     #[tokio::test]
@@ -1392,9 +1392,12 @@ mod completion {
             .await
             .unwrap();
         collect_turn(&mut rx, &r.session).await;
-        let user = first_user(&r);
+        // The user's message stays as typed; the baseline is a separate check message.
+        let msgs = first_users(&r);
+        assert_eq!(msgs[0], "go");
+        let user = msgs[1].clone();
         assert!(
-            user.starts_with("go\n\nBefore any change, `for i in"),
+            user.starts_with("[pipishrimp check] Before any change, `for i in"),
             "{user}"
         );
         assert!(user.contains("already fails (exit 3):"), "{user}");
@@ -1415,8 +1418,11 @@ mod completion {
             .unwrap();
         collect_turn(&mut rx, &r.session).await;
         assert_eq!(
-            first_user(&r),
-            "go\n\nBefore any change, the acceptance commands already pass."
+            first_users(&r),
+            [
+                "go",
+                "[pipishrimp check] Before any change, the acceptance commands already pass."
+            ]
         );
     }
 
@@ -1429,7 +1435,44 @@ mod completion {
         c.acceptance_commands.clear();
         r.rt.send_turn(&r.session, "go", opts(c)).await.unwrap();
         collect_turn(&mut rx, &r.session).await;
-        assert_eq!(first_user(&r), "go");
+        assert_eq!(first_users(&r), ["go"]);
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_the_baseline_keeps_the_users_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir_rig(
+            vec![MockStep::text("a"), MockStep::text("b")],
+            echo_tools(),
+            dir.path(),
+        )
+        .await;
+        let mut rx = r.rt.subscribe();
+        r.rt.send_turn(&r.session, "go", opts(contract("sleep 30")))
+            .await
+            .unwrap();
+        wait_for(&mut rx, &r.session, |e| {
+            matches!(e, Event::StatusUpdate { message } if message == pipishrimp_core::BASELINE_STATUS)
+        })
+        .await;
+        r.rt.cancel_turn(&r.session, None);
+        collect_turn(&mut rx, &r.session).await;
+        wait_idle(&r.rt, &r.session).await;
+        assert!(r.llm.requests().is_empty(), "the model never started");
+        // The next turn sees the cancelled one's message in the history.
+        let plain = TurnOptions {
+            permission_mode: Some(PermissionMode::AllowAll),
+            ..Default::default()
+        };
+        r.rt.send_turn(&r.session, "next", plain).await.unwrap();
+        collect_turn(&mut rx, &r.session).await;
+        let users: Vec<String> = r.llm.requests()[0]
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .map(|m| m.content.clone())
+            .collect();
+        assert_eq!(users, ["go", "next"]);
     }
 
     #[tokio::test]

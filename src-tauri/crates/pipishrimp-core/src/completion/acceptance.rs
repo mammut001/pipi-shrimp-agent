@@ -38,7 +38,8 @@ pub struct AcceptanceRunDeps {
     pub cancel: Option<CancellationToken>,
 }
 
-/// Cap kept per stream so a chatty command cannot exhaust memory.
+/// Cap kept per stream so a chatty command cannot exhaust memory: the first and the last half,
+/// because a failure is announced at the end (a summary, a traceback) as often as at the start.
 const MAX_CAPTURE_BYTES: usize = 64 * 1024;
 
 fn truncate_chars(text: &str, max: usize) -> String {
@@ -79,19 +80,31 @@ pub fn format_acceptance_output_for_repair(
     )
 }
 
-/// Note for the user message of a turn, saying which acceptance commands already fail before the
-/// model changes anything. A failing command shows the END of its output (where the error is).
+/// Note saying which acceptance commands already fail before the model changes anything, worded
+/// by what happened (a command that could not run or timed out is not "failing"). A failing
+/// command shows the END of its output, where the error is.
 pub fn baseline_note(results: &[AcceptanceCommandResult]) -> String {
     let mut blocks = Vec::new();
     for r in results
         .iter()
         .filter(|r| r.status != AcceptanceRunStatus::Pass)
     {
-        let code = match r.exit_code {
-            Some(c) => format!("exit {c}"),
-            None => "no exit code".to_string(),
+        let what = match (r.status, r.exit_code) {
+            (AcceptanceRunStatus::Blocked, _) => "could not run".to_string(),
+            (_, Some(c)) => format!("already fails (exit {c})"),
+            (_, None) => "did not finish (timed out or was killed)".to_string(),
         };
-        let output = full_output(r);
+        // stdout then stderr, as a terminal shows them: the end is the end of the stderr. The
+        // detail line only when there is nothing else to show.
+        let mut output = [r.stdout.as_str(), r.stderr.as_str()]
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n");
+        if output.is_empty() {
+            output = r.detail.clone().unwrap_or_default();
+        }
         let lines: Vec<&str> = output.lines().collect();
         let tail = lines[lines.len().saturating_sub(20)..].join("\n");
         let n = tail.chars().count();
@@ -106,7 +119,7 @@ pub fn baseline_note(results: &[AcceptanceCommandResult]) -> String {
             tail
         };
         blocks.push(format!(
-            "Before any change, `{}` already fails ({code}):\n{tail}",
+            "Before any change, `{}` {what}:\n{tail}",
             r.command
         ));
     }
@@ -129,20 +142,37 @@ fn blocked(command: &str, detail: String) -> AcceptanceCommandResult {
 }
 
 async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R) -> String {
-    let mut buf = Vec::new();
+    let half = MAX_CAPTURE_BYTES / 2;
+    let mut head = Vec::new();
+    let mut tail: Vec<u8> = Vec::new();
+    let mut omitted = 0usize;
     let mut chunk = [0u8; 8192];
     loop {
         match r.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                if buf.len() < MAX_CAPTURE_BYTES {
-                    let take = n.min(MAX_CAPTURE_BYTES - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
+                let mut bytes = &chunk[..n];
+                if head.len() < half {
+                    let take = bytes.len().min(half - head.len());
+                    head.extend_from_slice(&bytes[..take]);
+                    bytes = &bytes[take..];
+                }
+                // Past the head: keep the last `half` bytes, counting what falls out.
+                tail.extend_from_slice(bytes);
+                if tail.len() > half {
+                    let drop = tail.len() - half;
+                    tail.drain(..drop);
+                    omitted += drop;
                 }
             }
         }
     }
-    String::from_utf8_lossy(&buf).into_owned()
+    let mut out = String::from_utf8_lossy(&head).into_owned();
+    if omitted > 0 {
+        out.push_str(&format!("\n... [{omitted} bytes omitted] ...\n"));
+    }
+    out.push_str(&String::from_utf8_lossy(&tail));
+    out
 }
 
 /// Process groups of the acceptance commands running now, so a host that is about to exit can
@@ -473,8 +503,57 @@ mod tests {
         let mut r = result("make check", AcceptanceRunStatus::Blocked, None, "");
         r.detail = Some("no project folder".into());
         let note = baseline_note(&[r]);
-        assert!(note.contains("(no exit code):"));
-        assert!(note.ends_with("detail: no project folder"));
+        // Not "already fails": nothing ran.
+        assert!(note.contains("`make check` could not run:"), "{note}");
+        assert!(!note.contains("already fails"));
+        assert!(note.ends_with("no project folder"), "{note}");
+    }
+
+    #[test]
+    fn baseline_note_says_when_a_command_did_not_finish() {
+        let mut r = result("make check", AcceptanceRunStatus::Failed, None, "");
+        r.detail = Some("the command timed out (120000 ms).".into());
+        let note = baseline_note(&[r]);
+        assert!(
+            note.contains("`make check` did not finish (timed out or was killed):"),
+            "{note}"
+        );
+        assert!(
+            note.ends_with("the command timed out (120000 ms)."),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn baseline_note_ends_with_the_stderr_not_with_a_detail_line() {
+        let mut r = result(
+            "pytest",
+            AcceptanceRunStatus::Failed,
+            Some(1),
+            "collected 3 items",
+        );
+        r.stderr = "Traceback...\nValueError: boom".into();
+        r.detail = Some("exit code 1".into());
+        let note = baseline_note(&[r]);
+        assert!(note.ends_with("ValueError: boom"), "{note}");
+        assert!(!note.contains("detail:"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn a_long_stream_keeps_its_start_and_its_end() {
+        let big: String = (0..40_000).map(|i| format!("line {i}\n")).collect();
+        assert!(big.len() > 2 * MAX_CAPTURE_BYTES);
+        let got = read_capped(std::io::Cursor::new(big.clone().into_bytes())).await;
+        assert!(got.starts_with("line 0\n"), "start");
+        assert!(
+            got.ends_with("line 39999\n"),
+            "the end is kept, not cut off"
+        );
+        assert!(got.contains("bytes omitted"));
+        assert!(got.len() <= MAX_CAPTURE_BYTES + 64);
+        // A short stream is returned whole.
+        let small = read_capped(std::io::Cursor::new(b"ok\n".to_vec())).await;
+        assert_eq!(small, "ok\n");
     }
 
     #[test]

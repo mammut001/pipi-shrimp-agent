@@ -587,7 +587,8 @@ async fn termination_during_acceptance_takes_the_acceptance_command_down() {
             "--no-plugins",
             "-q",
             "--accept",
-            "echo $$ > accept.pid; exec sleep 600",
+            // The first run (the baseline) passes at once; the second (verification) hangs.
+            "test -f ran || { touch ran; exit 0; }; echo $$ > accept.pid; exec sleep 600",
         ])
         .current_dir(work.path())
         .env("HOME", data.path())
