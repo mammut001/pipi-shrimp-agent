@@ -501,6 +501,44 @@ pub fn default_effort(model: &str) -> Option<&'static str> {
     (family == "sonnet" && major == 5 && minor == 5).then_some("medium")
 }
 
+static CLAUDE_FABLE_5: Lazy<Regex> = Lazy::new(|| {
+    // claude-fable-5, claude-fable-5-1, claude-fable-5.2-20261001
+    Regex::new(r"claude-fable-5(?:[-.](\d{1,2}))?(?:\D|$)").unwrap()
+});
+
+/// Whether a model accepts `output_config.task_budget` (Anthropic task budgets beta).
+/// Opus 5.x, Fable 5 / 5-1 / 5-2, Sonnet 5.5, Haiku 5.5, Opus 4.7 and 4.8. Sonnet 5 and older
+/// models are not listed.
+pub fn supports_task_budget(model: &str) -> bool {
+    let model_lower = model.to_lowercase();
+    if let Some(captures) = CLAUDE_FABLE_5.captures(&model_lower) {
+        return match captures.get(1) {
+            None => true,
+            Some(minor) => matches!(minor.as_str(), "1" | "2"),
+        };
+    }
+    let Some(captures) = CLAUDE_VERSION.captures(&model_lower) else {
+        return false;
+    };
+    let Some(family) = captures.get(1).map(|m| m.as_str()) else {
+        return false;
+    };
+    let major: u32 = match captures.get(2).and_then(|m| m.as_str().parse().ok()) {
+        Some(major) => major,
+        None => return false,
+    };
+    let minor: u32 = captures
+        .get(3)
+        .and_then(|value| value.as_str().parse().ok())
+        .unwrap_or(0);
+    match (family, major, minor) {
+        ("opus", 5, _) => true,
+        ("sonnet", 5, 5) | ("haiku", 5, 5) => true,
+        ("opus", 4, 7) | ("opus", 4, 8) => true,
+        _ => false,
+    }
+}
+
 /// Check if a model supports extended thinking
 pub fn supports_thinking(model: &str) -> bool {
     anthropic_thinking(model).is_some()
