@@ -1800,7 +1800,12 @@ impl TurnCtx {
                     match &*cached {
                         Some((k, b)) if *k == key => b.clone(),
                         _ => {
-                            let b = crate::envinfo::system_block(folder.as_deref(), key.1);
+                            // A session that cannot run commands (read-only) gets no shell facts.
+                            let shell = self
+                                .offered_specs()
+                                .iter()
+                                .any(|s| s.name == "execute_command");
+                            let b = crate::envinfo::system_block(folder.as_deref(), key.1, shell);
                             *cached = Some((key, b.clone()));
                             b
                         }
