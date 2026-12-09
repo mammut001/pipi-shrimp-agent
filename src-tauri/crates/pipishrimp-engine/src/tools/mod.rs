@@ -194,6 +194,9 @@ fn compact_command_result(
         o.insert("stderr".into(), response.stderr.clone().into());
     }
     o.insert("exit_code".into(), response.exit_code.into());
+    if let Some(duration_s) = response.duration_s {
+        o.insert("duration_s".into(), duration_s.into());
+    }
     if response.output_truncated {
         o.insert("output_truncated".into(), true.into());
     }
@@ -484,6 +487,7 @@ mod terminal_status_tests {
             stdout: String::new(),
             stderr: String::new(),
             exit_code: -1,
+            duration_s: None,
             cwd: None,
             stdout_bytes: 0,
             stderr_bytes: 0,

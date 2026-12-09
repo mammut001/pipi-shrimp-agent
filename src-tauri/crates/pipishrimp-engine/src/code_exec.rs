@@ -83,6 +83,7 @@ pub fn execute_bash_for_tool(
         ));
     }
 
+    let started = std::time::Instant::now();
     let handle = spawn_shell_process(
         &shell_plan.program,
         &shell_plan.args,
@@ -92,6 +93,7 @@ pub fn execute_bash_for_tool(
     )?;
     let execution_id = handle.execution_id.clone();
     let managed = wait_for_managed_process(handle, timeout_secs.unwrap_or(300))?;
+    let elapsed = started.elapsed();
     let output = managed.output;
     let timed_out = managed.status == ToolExecutionStatus::TimedOut;
 
@@ -132,6 +134,7 @@ pub fn execute_bash_for_tool(
         timed_out,
         execution_id.as_str(),
         managed.status,
+        Some(elapsed),
     ))
 }
 
@@ -211,5 +214,65 @@ mod tail_pipe_tests {
         ] {
             assert!(!ends_in_tail_pipe(no), "{no}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::execute_bash_for_tool;
+    use super::responses::build_execute_code_response;
+    use crate::models::ToolExecutionStatus;
+    use std::time::Duration;
+
+    #[test]
+    fn slow_command_reports_duration_to_model() {
+        let response = execute_bash_for_tool("sleep 2.2", None, None, None, None, None, None)
+            .expect("execute sleep");
+        let duration = response.duration_s.expect("duration reported");
+        assert!(duration >= 2.0, "duration was {duration}");
+        let content = crate::tools::handler_output_from_execute_code(response)
+            .expect("handler output")
+            .content;
+        assert!(content.contains("duration_s"), "content: {content}");
+    }
+
+    #[test]
+    fn timed_out_command_reports_duration() {
+        let response = execute_bash_for_tool("sleep 5", None, None, Some(2), None, None, None)
+            .expect("execute sleep");
+        assert!(response.timed_out);
+        let duration = response.duration_s.expect("duration reported");
+        assert!(duration >= 2.0, "duration was {duration}");
+    }
+
+    #[test]
+    fn fast_command_reports_no_duration() {
+        let response = execute_bash_for_tool("echo hi", None, None, None, None, None, None)
+            .expect("execute echo");
+        assert_eq!(response.duration_s, None);
+        let content = crate::tools::handler_output_from_execute_code(response)
+            .expect("handler output")
+            .content;
+        assert!(!content.contains("duration_s"), "content: {content}");
+    }
+
+    #[test]
+    fn duration_is_reported_only_from_two_seconds_rounded_to_tenth() {
+        let build = |duration| {
+            build_execute_code_response(
+                b"",
+                b"",
+                0,
+                None,
+                false,
+                "e1",
+                ToolExecutionStatus::Succeeded,
+                duration,
+            )
+            .duration_s
+        };
+        assert_eq!(build(Some(Duration::from_millis(1900))), None);
+        assert_eq!(build(Some(Duration::from_millis(2240))), Some(2.2));
+        assert_eq!(build(None), None);
     }
 }
