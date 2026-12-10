@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Pick the benchmark from calibrated tasks: the ones a reference agent solves only SOMETIMES.
+"""Pick the benchmark from judged and calibrated tasks.
 
-A task every run passes or every run fails cannot show a difference between two settings; the useful ones
-are in between. Reads the judged pool (adequacy.py) and one or more calibration runs (bench.py --out dirs),
-keeps tasks that passed the adequacy gate and whose calibration pass rate is within [--lo, --hi], and gives
-each a fixed split by hash of its id: "dev" (iterate on it) or "holdout" (only to confirm a change at the end,
-so the benchmark is not tuned to). Selection uses the calibration runs only; compare settings on NEW runs.
+Keeps the tasks that passed the adequacy gate, records each one's calibration pass rate (the reference agent,
+4 runs) and gives each a fixed split by hash of its id: "dev" (iterate on it) or "holdout" (only to confirm a
+change at the end, so the benchmark is not tuned to). Compare settings on NEW runs, never on these.
+
+Every pass rate is useful: the reference agent is very consistent (on 2026-12-10, 13 of 16 hard tasks passed
+4/4 and 2 failed 4/4), and a change shows as tasks that flip - always-failing ones that start passing
+(an improvement), always-passing ones that start failing (a regression, and they carry the cost signal).
+--lo/--hi narrow it to a band when wanted.
 
     select_tasks.py judged.jsonl calib-dir [calib-dir ...] > tasks.jsonl
 """
@@ -16,8 +19,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("judged")
     ap.add_argument("calib", nargs="+")
-    ap.add_argument("--lo", type=float, default=0.2)
-    ap.add_argument("--hi", type=float, default=0.8)
+    ap.add_argument("--lo", type=float, default=0.0)
+    ap.add_argument("--hi", type=float, default=1.0)
     ap.add_argument("--holdout", type=float, default=0.3, help="share of tasks in the holdout split")
     ap.add_argument("--per-repo", type=int, default=8, help="most tasks from one repository")
     a = ap.parse_args()

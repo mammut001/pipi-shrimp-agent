@@ -80,10 +80,12 @@ had a one-line commit title as their only problem statement. Bench v2 is built s
    reads the issue, the hidden test changes and the real fix, three times, and the task is kept only if a
    majority says a reasonable fix of the issue as written would pass (e.g. it drops a test that expects
    `LookupError` where the issue only asked for a fallback).
-4. **Calibration and selection** (`select_tasks.py`): the released CLI runs each adequate task 4 times; only
-   tasks it solves in 20% to 80% of runs are kept (at most 8 per repository), since only those can move.
-   Each task gets a fixed split by hash of its id: `dev` (70%, iterate on it) and `holdout` (30%, only to
-   confirm a change at the end). Compare settings on new runs, never on the calibration runs.
+4. **Calibration and selection** (`select_tasks.py`): the released CLI runs each adequate task 4 times and
+   the pass rate is recorded (at most 8 tasks per repository). Tasks are not dropped for always passing or
+   always failing: the agent is very consistent per task (13 of 16 hard tasks passed 4/4, 2 failed 4/4), so a
+   change shows as tasks that flip, and the always-passing ones carry the cost signal. Each task gets a fixed
+   split by hash of its id: `dev` (70%, iterate on it) and `holdout` (30%, only to confirm a change at the
+   end). Compare settings on new runs, never on the calibration runs.
 
 ```bash
 export BENCH_DIR=~/bench2 PY=~/bench2/py311/bin/python   # a python with pytest + test dependencies
