@@ -191,6 +191,15 @@ fn default_worker(r: &ChatRequest) -> Plan {
             .unwrap()
             .to_string();
         tools(&[("w1", "write_file", json!({"path": path, "content": "x"}))])
+    } else if task.contains("SPLITREPLY") {
+        // A final reply streamed in pieces faster than the activity throttle.
+        Plan {
+            chunks: vec![
+                LlmChunk::Text("Done: I implemented `".into()),
+                LlmChunk::Text("top_words` in wordfreq.py.".into()),
+            ],
+            ..Default::default()
+        }
     } else if task.contains("BIG") {
         text(&"y".repeat(10_000))
     } else if task.contains("EVIL") {
@@ -1210,6 +1219,33 @@ async fn cost_is_unknown_not_zero_for_unpriced_models() {
         }
         e => panic!("{e:?}"),
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_last_activity_line_is_the_whole_final_line() {
+    // The desktop's "Now" showed `Done: I implemented \`` for a worker whose reply arrived in
+    // one burst: the complete last line was held back by the throttle and then dropped.
+    let r = rig(script(vec![
+        tools(&[(
+            "s1",
+            "spawn_agent",
+            json!({"role":"explore","task":"SPLITREPLY survey"}),
+        )]),
+        text("ok"),
+    ]))
+    .await;
+    let mut rx = r.send("go", opts(cfg())).await;
+    finished(&mut rx, &r.session, 1).await;
+    let ev = r.rt.replay(&r.session, 0).unwrap().events;
+    let last = ev
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::AgentActivity { summary, .. } => Some(summary.clone()),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert_eq!(last, "Done: I implemented `top_words` in wordfreq.py.");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
