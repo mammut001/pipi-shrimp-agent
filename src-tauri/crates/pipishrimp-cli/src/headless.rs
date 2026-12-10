@@ -297,6 +297,14 @@ pub async fn run_headless<O: Write, E: Write>(
 ) -> i32 {
     let started = Instant::now();
     let human = !opts.json;
+    // `-q` at a terminal: one line a minute on stderr, so a quiet run that is still working is not
+    // taken for a hung one. Never when stderr is captured (scripts, CI): -q stays silent there.
+    let calls_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _heartbeat = {
+        use std::io::IsTerminal;
+        (opts.quiet && human && std::io::stderr().is_terminal())
+            .then(|| Heartbeat::start(calls_seen.clone()))
+    };
     let mut rep = Reporter {
         out,
         err,
@@ -567,6 +575,7 @@ pub async fn run_headless<O: Write, E: Write>(
                     }
                     last_text.clear();
                     tool_calls += 1;
+                    calls_seen.store(tool_calls, std::sync::atomic::Ordering::Relaxed);
                     if let Some(p) = written_path(&tool.name, &tool.arguments) {
                         write_paths.insert(tool.id.clone(), p);
                     }
@@ -2108,5 +2117,67 @@ more",
         )
         .await;
         assert!(!err.contains('\u{2248}'), "{err}");
+    }
+}
+
+/// How often a quiet run says it is still working.
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(60);
+
+/// The stderr heartbeat of `run -q` at a terminal; stops when dropped (the run ended).
+struct Heartbeat(tokio::task::JoinHandle<()>);
+
+impl Heartbeat {
+    fn start(calls: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        let started = Instant::now();
+        Self(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(HEARTBEAT_EVERY);
+            tick.tick().await; // the first tick is immediate
+            loop {
+                tick.tick().await;
+                let n = calls.load(std::sync::atomic::Ordering::Relaxed);
+                eprintln!("{}", heartbeat_line(started.elapsed(), n));
+            }
+        }))
+    }
+}
+
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn heartbeat_line(elapsed: Duration, tool_calls: usize) -> String {
+    let calls = if tool_calls == 1 {
+        "1 tool call".to_string()
+    } else {
+        format!("{tool_calls} tool calls")
+    };
+    format!(
+        "pipishrimp: still working ({}, {calls})",
+        fmt_elapsed(elapsed.as_millis() as u64, false)
+    )
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::*;
+
+    #[test]
+    fn the_heartbeat_line_says_how_long_and_how_many_tool_calls() {
+        let l = heartbeat_line(Duration::from_secs(125), 7);
+        assert!(l.starts_with("pipishrimp: still working ("), "{l}");
+        assert!(l.ends_with(", 7 tool calls)"), "{l}");
+        assert!(heartbeat_line(Duration::from_secs(60), 1).ends_with(", 1 tool call)"));
+    }
+
+    #[tokio::test]
+    async fn the_heartbeat_stops_when_the_run_ends() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = Heartbeat::start(calls);
+        let task = h.0.abort_handle();
+        drop(h);
+        tokio::task::yield_now().await;
+        assert!(task.is_finished());
     }
 }
