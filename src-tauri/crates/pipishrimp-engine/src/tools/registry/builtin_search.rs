@@ -81,8 +81,12 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
                 }
                 Ok(o) => o,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return grep_search(pattern, path, &resolved, work_dir, glob)
-                        .map(|t| ToolHandlerOutput::success(format!("{t}\n(ripgrep is not installed: searched with grep, .gitignore not applied)")));
+                    return grep_search(pattern, path, &resolved, work_dir, glob).map(|t| {
+                        ToolHandlerOutput::success(match grep_note_once(work_dir) {
+                            Some(n) => format!("{t}\n{n}"),
+                            None => t,
+                        })
+                    });
                 }
                 Err(e) => return Err(anyhow::anyhow!("Cannot run ripgrep: {e}")),
             };
@@ -813,5 +817,36 @@ mod hunt3_tests {
         let out = glob_files("*.tsx", &dir, d.to_str()).unwrap();
         assert!(out.contains("page.tsx"), "{out}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The note that the search ran through grep, once per working folder in this process: it explains
+/// the first result (no .gitignore), repeating it in every search only filled the context.
+fn grep_note_once(work_dir: Option<&str>) -> Option<&'static str> {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let key = work_dir.unwrap_or("").to_string();
+    let first = SEEN
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .map(|mut s| s.insert(key))
+        .unwrap_or(true);
+    first.then_some(GREP_NOTE)
+}
+
+const GREP_NOTE: &str = "(ripgrep is not installed: searched with grep, .gitignore not applied)";
+
+#[cfg(test)]
+mod grep_note_tests {
+    use super::*;
+
+    #[test]
+    fn the_grep_note_is_given_once_per_folder() {
+        let a = "/tmp/grep-note-test-a";
+        let b = "/tmp/grep-note-test-b";
+        assert_eq!(grep_note_once(Some(a)), Some(GREP_NOTE));
+        assert_eq!(grep_note_once(Some(a)), None);
+        assert_eq!(grep_note_once(Some(b)), Some(GREP_NOTE));
     }
 }
