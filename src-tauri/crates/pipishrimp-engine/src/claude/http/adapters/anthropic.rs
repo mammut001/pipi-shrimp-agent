@@ -135,7 +135,11 @@ impl ProviderAdapter for AnthropicAdapter {
             // Real input usage (estimates only when a compatible endpoint sends none).
             "message_start" => {
                 if let Some(usage) = json.pointer("/message/usage") {
-                    log_raw_usage("start", usage);
+                    log_raw_usage(
+                        "start",
+                        usage,
+                        json.pointer("/message/model").and_then(|m| m.as_str()),
+                    );
                     ctx.usage.input_tokens = prompt_tokens(usage);
                     ctx.usage.cache_read_tokens = cache_read_tokens(usage);
                     ctx.usage.cache_write_tokens = cache_write_tokens(usage);
@@ -191,7 +195,7 @@ impl ProviderAdapter for AnthropicAdapter {
             }
             "message_delta" => {
                 if let Some(usage) = json.get("usage") {
-                    log_raw_usage("delta", usage);
+                    log_raw_usage("delta", usage, None);
                     let prompt = prompt_tokens(usage);
                     if prompt > 0 {
                         ctx.usage.input_tokens = prompt;
@@ -275,8 +279,9 @@ impl ProviderAdapter for AnthropicAdapter {
 /// The part of the prompt served from the cache.
 /// Debugging aid (`PIPISHRIMP_USAGE_LOG=<file>`): one JSON line per usage object the API sends,
 /// exactly as received (plain input, cache writes and reads, output, thinking), so what a request
-/// really cost can be read off without going through our own accounting.
-fn log_raw_usage(kind: &str, usage: &serde_json::Value) {
+/// really cost can be read off without going through our own accounting. The `start` line names
+/// the model that answered (worker agents may use another model than the session).
+fn log_raw_usage(kind: &str, usage: &serde_json::Value, model: Option<&str>) {
     use std::io::Write;
     let Ok(path) = std::env::var("PIPISHRIMP_USAGE_LOG") else {
         return;
@@ -290,11 +295,11 @@ fn log_raw_usage(kind: &str, usage: &serde_json::Value) {
         .append(true)
         .open(path)
     {
-        let _ = writeln!(
-            f,
-            "{}",
-            serde_json::json!({"t": t, "kind": kind, "usage": usage})
-        );
+        let mut line = serde_json::json!({"t": t, "kind": kind, "usage": usage});
+        if let Some(m) = model {
+            line["model"] = serde_json::json!(m);
+        }
+        let _ = writeln!(f, "{line}");
     }
 }
 

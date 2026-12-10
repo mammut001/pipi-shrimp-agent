@@ -5,6 +5,7 @@
              --tasks easy,hard --out /tmp/bench-1
     bench.py ... --real tasks/real.jsonl --python /path/to/venv/bin/python      # real repository tasks
     bench.py ... --variant default= --variant minimal=PIPISHRIMP_HARNESS=bash    # compare settings
+    bench.py ... --variant off= --variant orch= --variant-args "orch=--orchestrate --worker-model claude-haiku-5-5"
     bench.py ... --real hard.jsonl --hidden-tests --agents pipishrimp,claude      # against Claude Code
 
 With --hidden-tests the agent sees only the issue text and the test command for the whole tests
@@ -42,7 +43,7 @@ def price_of(model):
 
 def usage_rows(path):
     """One row per request: plain input, cache write (+ its 1h part), cache read, output, thinking."""
-    rows, cc = [], {}
+    rows, cc, model = [], {}, None
     if not os.path.exists(path):
         return rows
     for line in open(path):
@@ -53,17 +54,25 @@ def usage_rows(path):
         u = j["usage"]
         if j["kind"] == "start":
             cc = u.get("cache_creation") or {}
+            model = j.get("model")  # the answering model (a worker's may differ from the run's)
         elif j["kind"] == "delta":
             rows.append(dict(inp=u.get("input_tokens", 0), cw=u.get("cache_creation_input_tokens", 0),
                              cw1=cc.get("ephemeral_1h_input_tokens", 0), cr=u.get("cache_read_input_tokens", 0),
                              out=u.get("output_tokens", 0),
-                             think=(u.get("output_tokens_details") or {}).get("thinking_tokens", 0)))
+                             think=(u.get("output_tokens_details") or {}).get("thinking_tokens", 0), model=model))
     return rows
 
 
 def cost_of(model, rows):
-    i, o, cr, cw = price_of(model)
-    return sum(r["inp"] * i + (r["cw"] - r["cw1"]) * cw + r["cw1"] * i * 2 + r["cr"] * cr + r["out"] * o for r in rows) / 1e6
+    """Each request at the price of the model that answered it (the run's model when not logged)."""
+    total = 0.0
+    for r in rows:
+        try:
+            i, o, cr, cw = price_of(re.sub(r"-\d{8}$", "", r.get("model") or model))
+        except SystemExit:  # an answering model the price table does not know: the run's model
+            i, o, cr, cw = price_of(model)
+        total += r["inp"] * i + (r["cw"] - r["cw1"]) * cw + r["cw1"] * i * 2 + r["cr"] * cr + r["out"] * o
+    return total / 1e6
 
 
 def real_task(spec, workdir, python, cache, hidden=False):
@@ -146,6 +155,7 @@ def run_one(a, job):
                     out_tokens=(j.get("usage") or {}).get("output_tokens", 0), cost=j.get("total_cost_usd"))
     log = os.path.join(d, "usage.log")
     cmd = [a.bin, "run", prompt, "--model", model, "--no-context-files", "--no-plugins", "--offline", "--max-rounds", str(a.max_rounds)]
+    cmd += a.extra_args.get(variant, [])
     for c in accept:
         cmd += ["--accept", c]
     env = dict(os.environ, PIPISHRIMP_CONFIG_DIR=os.path.join(d, "cfg"), PIPI_SHRIMP_DATA_DIR=os.path.join(d, "data"),
@@ -192,6 +202,8 @@ def main():
     ap.add_argument("--python", help="python with pytest, for the real tasks")
     ap.add_argument("--cache", default=os.environ.get("BENCH_CACHE", os.path.expanduser("~/.cache/pipishrimp-bench")))
     ap.add_argument("--variant", action="append", default=[], help="name=ENV=val,ENV2=val2 (empty value list = defaults)")
+    ap.add_argument("--variant-args", action="append", default=[],
+                    help="name=ARGS: extra `pipishrimp run` arguments for that variant (shell-quoted)")
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--parallel", type=int, default=4)
     ap.add_argument("--max-rounds", type=int, default=40)
@@ -207,6 +219,11 @@ def main():
     # which judges from this machine's own memory (no limit to set).
     guard.start(log=os.path.join(a.out, "guard.log"))
 
+    import shlex
+    a.extra_args = {}
+    for v in a.variant_args:
+        name, _, rest = v.partition("=")
+        a.extra_args[name] = shlex.split(rest)
     variants = []
     for v in a.variant or ["default="]:
         name, _, rest = v.partition("=")
