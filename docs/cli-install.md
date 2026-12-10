@@ -138,7 +138,7 @@ the options of each command; this document may lag behind it.
   half of `high` for the same results). In the chat, `/effort` shows it, `/effort <level>` sets and saves it,
   `/effort default` clears it (`/effort` also says where the level in effect comes from); `pipishrimp config
   show` prints it.
-- **`PIPISHRIMP_TASK_BUDGET=<tokens>`** (experimental, default off) sends an Anthropic task budget per turn (beta `task-budgets-2026-03-13`, minimum 20000; Claude Opus 5.x, Fable 5 to 5.2, Sonnet 5.5, Haiku 5.5, Opus 4.7/4.8 only; other models and providers ignore it).
+- **`PIPISHRIMP_TASK_BUDGET=<tokens>`** (experimental, default off) sends an Anthropic task budget per turn (beta `task-budgets-2026-03-13`, minimum 20000; Claude Opus 5.x, Fable 5 to 5.2, Sonnet 5.5, Haiku 5.5, Opus 4.7/4.8 only; other models and providers ignore it). Measured on 21 hard bug-fix tasks with hidden tests (2 runs each, 2026-12-09): Haiku 5.5 with 60000 kept the pass rate (26/42 both) and cost 22% less per run ($0.0094 vs $0.0119, paired 95% CI excludes 0) without more requests; Sonnet 5.5 at the 20000 minimum saved nothing measurable and passed slightly fewer tasks (24/42 vs 25/42), so leave it off there.
 - **`--max-rounds N`** (default 50) caps tool-using rounds. Near the end the agent is told how many
   rounds are left; at the limit it writes a summary of what is done and what is left, and the run
   exits 1.
