@@ -111,9 +111,11 @@ Paired differences against v0.1.7:
 
 | pool | mined | adequate | calibration (v0.1.7, Haiku, 4 runs per task) |
 |---|---|---|---|
-| fixes of 3-120 lines, up to 3 files | 163 | 97 (60%) | see below |
+| fixes of 3-120 lines, up to 3 files | 163 | 97 (60%) | 71 tasks 4/4, 11 tasks 0/4, 15 in between (80% of runs pass) |
 | fixes of 30-300 lines, up to 5 files | 56 | 16 (29%) | 13 tasks 4/4, 2 tasks 0/4, 1 task 3/4 |
 
+- Kept: 111 tasks from 20 repositories (at most 8 per repository): 82 in the dev split, 29 held out.
+  Calibration cost $2.75 (388 runs) and $0.64 (64 runs) on Haiku 5.5.
 - Finding: with a real issue as the problem statement Haiku 5.5 solves most tasks, and it is very consistent
   per task: almost every task passes 4/4 or 0/4. Keeping only tasks in a 20-80% band (the original plan) kept
   1 of 16. So every adequate task is kept and a change is read as tasks that flip.
