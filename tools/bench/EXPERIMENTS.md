@@ -121,14 +121,28 @@ Paired differences against v0.1.7:
   1 of 16. So every adequate task is kept and a change is read as tasks that flip.
 - Bigger fixes are less often adequate (29% against 60%): they tend to add behaviour the issue never states.
 
-## 2026-12-10 · E1: does orchestrator mode pay off? (running)
+## 2026-12-10 · E1: does orchestrator mode pay off? The main agent never delegated
 
-- Question: orchestrator mode only adds `spawn_agent`/`wait_agents` and a guide that asks the main agent to
-  delegate; whether it does is its own call. In a demo it delegated a three-module task only when the request
-  asked for parallel workers, and with Opus workers under a Sonnet main agent the workers cost 4.5x the main
-  agent ($0.136 against $0.030). Is it worth turning on with cheaper workers?
-- Setup: bench v2 dev split, Sonnet 5.5 main agent, off against `--orchestrate --worker-model claude-haiku-5-5`,
-  1 run per task.
+- Question: orchestrator mode only adds `spawn_agent`/`wait_agents` and a guide that tells the main agent to
+  delegate ("Do not spend your own tokens on bulk reading, searching or mechanical edits"); whether it does is
+  its own call. In a demo it delegated a three-module task only when the request asked for parallel workers,
+  and with Opus workers under a Sonnet main agent the workers cost 4.5x the main agent ($0.136 against $0.030).
+- Setup: bench v2 dev split (82 tasks), Sonnet 5.5 main agent, off against
+  `--orchestrate --worker-model claude-haiku-5-5`, 1 run per task (164 runs, about $6.8).
+
+| arm | pass | $/run | requests/run | median time |
+|---|---|---|---|---|
+| off | 67/82 (81.7%) | 0.0412 | 6.2 | 17 s |
+| orchestrator on | 71/82 (86.6%) | 0.0414 | 5.9 | 16 s |
+
+Paired (on minus off): pass +0.049 [-0.012, +0.122], cost +0.0002 [-0.0031, +0.0031], requests -0.32
+[-0.76, +0.11], seconds +3.3 [-3.0, +11.3].
+
+- The finding: **0 of 82 orchestrator runs spawned a worker** (no `spawn_agent` call in any run's database, no
+  Haiku request in any usage log, every run's footer `workers $0.00`). On single-issue tasks Sonnet 5.5 ignores
+  the guide and does the work itself. The pass-rate difference (6 tasks passed only with the mode on, 2 only
+  with it off) is therefore run-to-run variation of Sonnet, not delegation.
+- What the mode costs when unused: nothing measurable (the guide and two tool definitions are cached).
 
 ## 2026-12-10 · E2: a "check every requirement" instruction (running)
 
