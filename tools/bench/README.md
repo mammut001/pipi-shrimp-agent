@@ -63,6 +63,39 @@ included. Kills are printed and written to `<out>/guard.log`. Without it, one ag
 infinite generator, the very bug of its task) grew to 284 GB in two minutes on a 24 GB Mac on 2026-12-08 and froze
 it; macOS enforces no address-space limit, so the watchdog polls `ps` instead.
 
+## Issue-backed benchmark (bench v2)
+
+The first real-task set stopped separating settings: on 21 tasks the same 8 failed in every run and the rest
+passed in nearly every run, so a harness change could only show up as noise (2026-12-09: three arms, identical
+26/42). A blind review of those failures found the agent at fault in 30 of 32 runs, but three of the eight tasks
+had a one-line commit title as their only problem statement. Bench v2 is built so that differences can show:
+
+1. **Problem statement = the GitHub issue.** `mine.py --issues` finds the pull request of each fix commit
+   (`gh api repos/<o>/<r>/commits/<sha>/pulls`) and the issue it closes, and uses that issue's title and body
+   (at least 150 characters) as the task text, as SWE-bench does. Fixes may touch up to 3 files and 120 lines.
+2. **Mechanical gates** (`--repeat 3`): with the commit's test changes applied, the parent fails on every run and
+   the fix passes on every run (flaky tests are dropped); a parent that fails on an import or collection error
+   is not failing on the bug and is dropped; test files slower than 90 s are dropped.
+3. **Spec adequacy** (`adequacy.py`): the check SWE-bench Verified does by hand. `pipishrimp run` on Haiku 5.5
+   reads the issue, the hidden test changes and the real fix, three times, and the task is kept only if a
+   majority says a reasonable fix of the issue as written would pass (e.g. it drops a test that expects
+   `LookupError` where the issue only asked for a fallback).
+4. **Calibration and selection** (`select_tasks.py`): the released CLI runs each adequate task 4 times; only
+   tasks it solves in 20% to 80% of runs are kept (at most 8 per repository), since only those can move.
+   Each task gets a fixed split by hash of its id: `dev` (70%, iterate on it) and `holdout` (30%, only to
+   confirm a change at the end). Compare settings on new runs, never on the calibration runs.
+
+```bash
+export BENCH_DIR=~/bench2 PY=~/bench2/py311/bin/python   # a python with pytest + test dependencies
+tools/bench/mine_all.sh                                   # ~2 h, needs gh signed in
+REF_BIN=/path/to/released/pipishrimp BENCH_KEY_FILE=~/.config/bench-key tools/bench/pipeline.sh
+tools/bench/bench.py --bin <build> --real $BENCH_DIR/tasks.jsonl --split dev --hidden-tests \
+    --python $PY --cache $BENCH_DIR/cache --reps 2 --out /tmp/try-1
+```
+
+`BENCH_KEEP_API_KEY=1` passes `ANTHROPIC_API_KEY` to the agent (a machine without a keychain, such as a Linux
+server); without it the key is removed from the environment and the signed CLI reads the keychain.
+
 ## Reading the traces
 
 `traces.py <out> [<out> ...]` counts tool errors by kind and the requests that came after the last passing test
