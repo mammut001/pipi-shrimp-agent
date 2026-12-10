@@ -1,0 +1,137 @@
+# Experiment log
+
+What we tried on the pipishrimp agent harness, how it was measured and what the numbers said, in order.
+Every comparison is paired by task (the mean of a task's runs, then a bootstrap over tasks, 10,000
+resamples, fixed seed) and reported as "difference [95% CI]". "Pass" is the task's own tests, re-run by
+the benchmark, never the agent's claim. Costs are computed from the provider's usage numbers
+(`PIPISHRIMP_USAGE_LOG`), each request at the price of the model that answered it.
+
+Raw results live outside the repository (they embed third-party test diffs): `~/dev/experiments-archive/`
+on the benchmark machine, one folder per experiment.
+
+## 2026-12-06 · First benchmark: synthetic tasks separate nothing
+
+- Setup: `tools/bench` synthetic groups (`easy`, `hard`, `long`); Sonnet 5.5 and Haiku 5.5.
+- Result: every model passed every task. Pass rate cannot tell models or settings apart here; cost can.
+- First real-repository tasks (15 bug fixes from toolz, boltons, tabulate, more-itertools): also all passed.
+  One two-line fix cost $0.18 because the model read a 4,000-line module in one `read_file` call (about
+  62,000 tokens, 88% of the run's cost).
+- Changed: `read_file` returns long files in parts (30,000 characters) and says how to read on (0.1.4).
+
+## 2026-12-07 · Traces: tool bugs cost a quarter of all requests
+
+- Setup: `traces.py` over the runs' own databases: tool errors by kind, requests after the last passing test.
+- Result: three tool bugs (broken nested `edit_file` lists, basic-regex grep, an over-wide edit diff) together
+  cost more than 25% of all requests.
+- Changed: the three tools fixed (released in 0.1.6).
+
+## 2026-12-08 · Prompt rules and a gap reminder: no gain, 14-16% more cost (reverted)
+
+- Setup: extra working rules in the system prompt plus a reminder when the agent admitted a gap;
+  105 Haiku 5.5 and 42 Sonnet 5.5 runs per side.
+- Result: pass rate Haiku -1.9 pp [-4.8, 0], Sonnet 0; cost +14% to +16%.
+- Decision: reverted (commit 248ad772). Lesson kept since: no prompt addition ships without a measurement.
+
+## 2026-12-08 · A reproduction script that ate 284 GB
+
+- An agent's reproduction of its own task's bug (`peekable` over an infinite generator) grew to 284 GB in
+  two minutes on a 24 GB Mac and froze it (macOS enforces no address-space limit).
+- Changed: an adaptive memory watchdog for agent commands (in the CLI) and for the benchmark (`guard.py`),
+  with no threshold to configure: it stops the largest process only when the machine itself is short and the
+  agent's processes are the cause (released in 0.1.7).
+
+## 2026-12-08 · pipishrimp 0.1.7 vs Claude Code on 21 hard tasks
+
+- Tasks: 21 real bug fixes (boltons, click, jinja, marshmallow, attrs, more-itertools, sqlparse), hidden
+  tests: the agent sees the commit message and the test command, the commit's own test changes grade it.
+- Claude Code: `claude -p` with user settings, MCP servers and slash commands off; its own reported cost.
+
+| model | agent | runs | pass | $/run | requests/run* | median time |
+|---|---|---|---|---|---|---|
+| Haiku 5.5 | pipishrimp 0.1.7 | 42 | 26 (61.9%) | 0.0110 | 11.2 | 33 s |
+| Haiku 5.5 | Claude Code | 42 | 27 (64.3%) | 0.0197 | 13.4 | 35 s |
+| Sonnet 5.5 | pipishrimp 0.1.7 | 21 | 13 (61.9%) | 0.0563 | 7.2 | 18 s |
+| Sonnet 5.5 | Claude Code | 21 | 13 (61.9%) | 0.0957 | 6.9 | 27 s |
+
+\* Claude Code's count is its own `num_turns`, not the same measure.
+
+- Reading: same pass rate within noise, pipishrimp at 41-44% lower cost per run.
+
+## 2026-12-09 · Four "agent signals" and a task budget (same machine, 21 tasks, 2 runs each)
+
+- Signals: the environment block names the machine (cores, memory) and shell pitfalls (no `python`, BSD
+  `sed`, no `timeout`, no `rg`); `execute_command` reports `duration_s` for commands of 2 s or more; acceptance
+  commands run once before the model starts (not measurable here: hidden tests give no acceptance command).
+- Task budget: Anthropic's task-budget beta (`PIPISHRIMP_TASK_BUDGET`), Haiku 60,000 and Sonnet 20,000
+  (the minimum), from the token distribution of earlier runs (Haiku passing runs p90 43k; Sonnet p90 9k).
+- Machine: a 4-core aarch64 Linux server, Python 3.10 (baseline re-run there: Haiku 26/42 again).
+
+| model | arm | pass | $/run | requests/run | median time |
+|---|---|---|---|---|---|
+| Haiku 5.5 | v0.1.7 | 26/42 | 0.0119 | 11.6 | 65 s |
+| Haiku 5.5 | signals | 26/42 | 0.0124 | 11.8 | 63 s |
+| Haiku 5.5 | signals + budget 60k | 26/42 | 0.0094 | 11.5 | 68 s |
+| Sonnet 5.5 | v0.1.7 | 25/42 | 0.0555 | 7.2 | 26 s |
+| Sonnet 5.5 | signals | 26/42 | 0.0508 | 6.7 | 27 s |
+| Sonnet 5.5 | signals + budget 20k | 24/42 | 0.0522 | 6.9 | 26 s |
+
+Paired differences against v0.1.7:
+
+| model | arm | pass rate | cost/run | requests/run | seconds/run |
+|---|---|---|---|---|---|
+| Haiku | signals | 0 [0, 0] | +0.0005 [-0.0013, +0.0023] | +0.21 [-0.71, +1.24] | -0.6 [-20.0, +17.4] |
+| Haiku | + budget | 0 [-0.071, +0.071] | **-0.0026 [-0.0054, -0.0004]** | -0.07 [-1.67, +1.52] | **-22.1 [-47.1, -2.4]** |
+| Sonnet | signals | +0.024 [-0.048, +0.119] | **-0.0047 [-0.0099, -0.0007]** | **-0.52 [-1.05, -0.05]** | -2.1 [-7.9, +3.7] |
+| Sonnet | + budget | -0.024 [-0.071, 0] | -0.0033 [-0.0076, +0.0011] | -0.29 [-0.81, +0.26] | -1.4 [-6.2, +4.0] |
+
+- Tool errors (traces): Haiku 8 / 9 / 8, Sonnet 0 / 0 / 1: no change.
+- Decision: keep the task budget for Haiku (same pass rate, 22% cheaper, no extra requests, so none of the
+  "false efficiency" where shorter thinking is paid back with more tool calls); off for Sonnet. Drop the
+  signals: the one interval that excludes zero (Sonnet cost) does not repeat on Haiku, and 4 of 16 intervals
+  excluding zero is what noise gives at this sample size.
+
+## 2026-12-09 · Blind review of every failed run
+
+- Why: two arms with identical pass rates (26/42) failed the same 8 tasks in every run; were the tests fair?
+- Setup: each of the 32 failed runs judged by a reviewer that did not know the arm (issue, hidden tests, real
+  fix, agent diff, grading output); "the test is unfair" verdicts then had to survive two skeptics.
+- Result: partial fix 14, test asks for something the issue does not say 11, wrong fix 5, no relevant change 2.
+  Of the 11 "unfair test" verdicts only 2 survived both skeptics. So the failures are the agent's, but 3 of the 8
+  failing tasks had a one-line commit title as their whole problem statement.
+- Consequence: the benchmark was rebuilt (next entry). The largest failure class, partial fixes of issues that
+  list several items, is the target of experiment E2.
+
+## 2026-12-10 · Bench v2: issue-backed tasks with gates
+
+- Mined from 24 Python libraries: the problem statement is the GitHub issue the fix closes (title and body);
+  the parent must fail and the fix pass on 3 runs each (flaky tests dropped); a parent that fails on import
+  or collection is dropped; tests over 90 s are dropped.
+- Spec adequacy (pipishrimp + Haiku 5.5, 3 votes): a task stays only if a reasonable fix of the issue as written
+  would pass its hidden tests.
+
+| pool | mined | adequate | calibration (v0.1.7, Haiku, 4 runs per task) |
+|---|---|---|---|
+| fixes of 3-120 lines, up to 3 files | 163 | 97 (60%) | see below |
+| fixes of 30-300 lines, up to 5 files | 56 | 16 (29%) | 13 tasks 4/4, 2 tasks 0/4, 1 task 3/4 |
+
+- Finding: with a real issue as the problem statement Haiku 5.5 solves most tasks, and it is very consistent
+  per task: almost every task passes 4/4 or 0/4. Keeping only tasks in a 20-80% band (the original plan) kept
+  1 of 16. So every adequate task is kept and a change is read as tasks that flip.
+- Bigger fixes are less often adequate (29% against 60%): they tend to add behaviour the issue never states.
+
+## 2026-12-10 · E1: does orchestrator mode pay off? (running)
+
+- Question: orchestrator mode only adds `spawn_agent`/`wait_agents` and a guide that asks the main agent to
+  delegate; whether it does is its own call. In a demo it delegated a three-module task only when the request
+  asked for parallel workers, and with Opus workers under a Sonnet main agent the workers cost 4.5x the main
+  agent ($0.136 against $0.030). Is it worth turning on with cheaper workers?
+- Setup: bench v2 dev split, Sonnet 5.5 main agent, off against `--orchestrate --worker-model claude-haiku-5-5`,
+  1 run per task.
+
+## 2026-12-10 · E2: a "check every requirement" instruction (running)
+
+- Question: does telling the agent to list every behaviour the request asks for, and check each one with a
+  quick test before finishing, reduce partial fixes? (The 2026-12-08 rules did not help; this one targets the
+  largest failure class directly.)
+- Setup: bench v2 dev split, Haiku 5.5, with and without the instruction (`--append-system-prompt`), 2 runs
+  per task.
