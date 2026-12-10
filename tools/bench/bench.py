@@ -150,8 +150,11 @@ def run_one(a, job):
         cmd += ["--accept", c]
     env = dict(os.environ, PIPISHRIMP_CONFIG_DIR=os.path.join(d, "cfg"), PIPI_SHRIMP_DATA_DIR=os.path.join(d, "data"),
                PIPISHRIMP_USAGE_LOG=log, **env_extra)
-    for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
-        env.pop(k, None)
+    # macOS reads the key from the keychain, so the environment is cleared; BENCH_KEEP_API_KEY=1
+    # (a machine without a keychain, e.g. a Linux VPS) passes the key in the environment instead.
+    if not os.environ.get("BENCH_KEEP_API_KEY"):
+        for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
+            env.pop(k, None)
     t0 = time.time()
     rc, out, err = guard.run(cmd, a.timeout, cwd=os.path.join(d, "work"), env=env, stdin=subprocess.DEVNULL)
     out = ("timeout\n" if rc == 124 else "") + out + "\n--stderr--\n" + err
@@ -197,6 +200,7 @@ def main():
     ap.add_argument("--agents", default="pipishrimp", help="comma list of: pipishrimp, claude")
     ap.add_argument("--claude-bin", default="claude")
     ap.add_argument("--hidden-tests", action="store_true", help="real tasks: hide the failing test, grade with it afterwards")
+    ap.add_argument("--split", help="real tasks: only this split (dev or holdout, set by select_tasks.py)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     # Agents run arbitrary commands in third-party code: never without the memory watchdog,
@@ -220,6 +224,8 @@ def main():
             sys.exit("--real needs --python (a python with pytest installed)")
         for line in open(a.real):
             spec = json.loads(line)
+            if a.split and spec.get("split") != a.split:
+                continue
             tasks.append((spec["id"], (lambda s: lambda d: real_task(s, d, a.python, a.cache, a.hidden_tests))(spec)))
     if not tasks:
         sys.exit("no tasks selected")
