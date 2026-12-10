@@ -20,6 +20,7 @@ pub mod plugin_net;
 pub mod plugin_trust;
 pub mod relay;
 pub mod research;
+pub mod serve_config;
 pub mod session;
 pub mod stdin_ctx;
 pub mod tui;

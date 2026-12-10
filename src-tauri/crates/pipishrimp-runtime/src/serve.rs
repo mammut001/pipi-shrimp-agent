@@ -64,8 +64,22 @@ pub fn intercept_config_set(line: &str, provider: &SharedProvider) -> Option<Val
     Some(reply)
 }
 
-/// Serve one client connection with the real engine-backed core.
+/// Serve one client connection with the real engine-backed core (settings in memory).
 pub async fn serve_engine<R, W>(reader: R, writer: W) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    serve_engine_with_config(reader, writer, None).await
+}
+
+/// [`serve_engine`] with the `config.get`/`config.set` store the host chooses (`pipishrimp
+/// serve` persists the orchestrator settings in the CLI's config file); `None` = in memory.
+pub async fn serve_engine_with_config<R, W>(
+    reader: R,
+    writer: W,
+    config: Option<Arc<dyn pipishrimp_core::ConfigStore>>,
+) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -73,7 +87,7 @@ where
     let provider = new_shared();
     let (deps, _gate) =
         engine_deps(provider.clone()).map_err(|e| std::io::Error::other(format!("{e:#}")))?;
-    serve_with_deps(reader, writer, deps, provider).await
+    serve_inner(reader, writer, deps, provider, config).await
 }
 
 /// Same as [`serve_engine`] with caller-supplied deps (tests).
@@ -82,6 +96,20 @@ pub async fn serve_with_deps<R, W>(
     writer: W,
     deps: RuntimeDeps,
     provider: SharedProvider,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    serve_inner(reader, writer, deps, provider, None).await
+}
+
+async fn serve_inner<R, W>(
+    reader: R,
+    writer: W,
+    deps: RuntimeDeps,
+    provider: SharedProvider,
+    store: Option<Arc<dyn pipishrimp_core::ConfigStore>>,
 ) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -99,11 +127,14 @@ where
     };
     let runtime = SessionRuntime::new(deps, config)
         .with_pricing(std::sync::Arc::new(crate::EnginePricing::load()));
-    let options = ServeOptions::default()
+    let mut options = ServeOptions::default()
         .with_models(Arc::new(crate::models::ProviderModelCatalog(
             provider.clone(),
         )))
         .with_schema_version(pipishrimp_engine::database::latest_schema_version() as u32);
+    if let Some(c) = store {
+        options = options.with_config(c);
+    }
     let core = tokio::spawn(serve_runtime_with_options(core_r, core_w, runtime, options));
     let (from_core, mut to_core) = tokio::io::split(proxy_end);
 
