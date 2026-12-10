@@ -1,12 +1,13 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, type ReactNode } from 'react';
 
 import { t } from './strings';
 import type { OrchWorker, TranscriptItem } from '@/store/orchestrator';
 import { USAGE_CHIP } from './orchestratorTheme';
 
-export function Section({ title, children }: { title: string; children: ReactNode }) {
+/** `grow`: the section takes the drawer's remaining height (its content scrolls inside it). */
+export function Section({ title, children, grow = false }: { title: string; children: ReactNode; grow?: boolean }) {
   return (
-    <section className="mb-3">
+    <section className={grow ? 'mb-3 flex min-h-[8rem] flex-1 flex-col' : 'mb-3 shrink-0'}>
       <h4 className="mb-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-[#8a8178]">{title}</h4>
       {children}
     </section>
@@ -19,7 +20,7 @@ export const Empty = ({ text }: { text: string }) => <p className="text-[11px] i
 function useStickyBottom(dep: unknown) {
   const ref = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = ref.current;
     if (el && atBottom.current) el.scrollTop = el.scrollHeight;
   }, [dep]);
@@ -34,7 +35,7 @@ export function ActivityTimeline({ w }: { w: OrchWorker }) {
   const { ref, onScroll } = useStickyBottom(w.activity.length);
   if (w.activity.length === 0) return <Empty text={t('orch.drawer.noActivity')} />;
   return (
-    <div ref={ref} onScroll={onScroll} className="max-h-32 overflow-y-auto" data-testid="orch-activity">
+    <div ref={ref} onScroll={onScroll} className="max-h-44 overflow-y-auto" data-testid="orch-activity">
       <ol className="space-y-0.5 border-l border-[#e9e9e7] pl-2">
         {w.activity.map((a, i) => (
           <li key={i} className="text-[11px] text-[#57534e]">
@@ -67,7 +68,7 @@ export function Transcript({ w }: { w: OrchWorker }) {
   const { ref, onScroll } = useStickyBottom(w.transcript);
   if (w.transcript.length === 0) return <Empty text={t('orch.drawer.noTranscript')} />;
   return (
-    <div ref={ref} onScroll={onScroll} className="max-h-48 space-y-1 overflow-y-auto" data-testid="orch-transcript">
+    <div ref={ref} onScroll={onScroll} className="min-h-0 flex-1 space-y-1 overflow-y-auto" data-testid="orch-transcript">
       {w.transcript.map((item, i) =>
         item.kind === 'text' ? (
           <p key={i} className="whitespace-pre-wrap break-words text-[11px] text-[#2f251a]">

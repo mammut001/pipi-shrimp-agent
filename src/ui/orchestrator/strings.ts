@@ -19,7 +19,7 @@ const STRINGS: Record<string, string> = {
   'orch.inherit': 'inherit',
   'orch.mainLabel': 'Main agent, model {model}. Change model',
   'orch.subs': 'sub-agents',
-  'orch.subsModel': 'sub-agents: {model}',
+  'orch.subsModel': 'default worker: {model}',
   'orch.picker.title': 'Model for {name}',
   'orch.picker.close': 'Close model picker',
   'orch.picker.filter': 'Filter models',
