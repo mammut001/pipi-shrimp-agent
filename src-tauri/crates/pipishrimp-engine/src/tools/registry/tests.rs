@@ -513,3 +513,28 @@ async fn an_approved_command_with_a_plain_timeout_still_matches_its_approval() {
     assert!(!r.is_error, "{}", r.content);
     let _ = std::fs::remove_dir_all(work_dir);
 }
+
+#[tokio::test]
+async fn searching_a_missing_path_says_so_plainly() {
+    let mut registry = ToolRegistry::new();
+    register_builtin_tools(&mut registry);
+    let work_dir = std::env::temp_dir().join(format!("pipi-registry-missing-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(work_dir.join("src/utils")).unwrap();
+    for tool in ["search_files", "grep_files"] {
+        let mut request = make_request(
+            tool,
+            serde_json::json!({"pattern": "x", "path": "src/utils.rs"}),
+        );
+        request.work_dir = Some(work_dir.to_string_lossy().to_string());
+        request.source = super::super::ToolExecutionSource::AssistantToolCall;
+        let r = registry.execute_with_context(&request, None).await.unwrap();
+        assert!(r.is_error, "{tool}: {}", r.content);
+        assert!(
+            r.content
+                .contains("No such file or folder: src/utils.rs. Similar names there: src/utils/"),
+            "{tool}: {}",
+            r.content
+        );
+    }
+    let _ = std::fs::remove_dir_all(work_dir);
+}

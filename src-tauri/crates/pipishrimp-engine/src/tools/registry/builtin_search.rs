@@ -37,6 +37,11 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
             let resolved = resolve_tool_path(path, work_dir)
                 .map_err(|e| anyhow::anyhow!(e.to_string()))?;
             let roots = search_roots(path, &resolved, work_dir);
+            if let [only] = &roots[..] {
+                if !only.exists() {
+                    return Err(missing_path(path, only));
+                }
+            }
 
             let glob = args.get("glob").and_then(|v| v.as_str()).filter(|g| !g.trim().is_empty());
 
@@ -275,6 +280,9 @@ pub(super) fn register_glob_and_grep(registry: &mut ToolRegistry) {
             let work_dir = args.get("work_dir").and_then(|v| v.as_str());
             let expanded_path =
                 resolve_tool_path(path, work_dir).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            if !expanded_path.exists() {
+                return Err(missing_path(path, &expanded_path));
+            }
             grep_search(pattern, path, &[expanded_path], work_dir, None).map(ToolHandlerOutput::success)
         }),
         ToolMetadata {
@@ -875,5 +883,83 @@ mod grep_note_tests {
         assert_eq!(grep_note_once(Some(a)), Some(GREP_NOTE));
         assert_eq!(grep_note_once(Some(a)), None);
         assert_eq!(grep_note_once(Some(b)), Some(GREP_NOTE));
+    }
+}
+
+/// A search path that does not exist, said plainly, with what its folder has under a similar name.
+/// The raw ripgrep/grep error starts with the full absolute path, so a short preview of it was cut
+/// before "No such file or directory" (BL-041).
+fn missing_path(path: &str, resolved: &std::path::Path) -> anyhow::Error {
+    let mut msg = format!("No such file or folder: {path}");
+    let shown_parent = std::path::Path::new(path.trim()).parent();
+    match resolved.parent() {
+        Some(dir) if dir.is_dir() => {
+            let stem = resolved
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let mut near: Vec<String> = std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    let own = std::path::Path::new(&name)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    (stem.len() >= 2 && (own == stem || own.starts_with(&stem))).then(|| {
+                        let shown = match shown_parent {
+                            Some(p) if !p.as_os_str().is_empty() => {
+                                p.join(&name).display().to_string()
+                            }
+                            _ => name,
+                        };
+                        if e.path().is_dir() {
+                            format!("{shown}/")
+                        } else {
+                            shown
+                        }
+                    })
+                })
+                .collect();
+            near.sort();
+            near.truncate(5);
+            if !near.is_empty() {
+                msg.push_str(&format!(". Similar names there: {}", near.join(", ")));
+            }
+        }
+        _ => msg.push_str(
+            ". Its folder does not exist either; glob_search or list_files finds the right path",
+        ),
+    }
+    anyhow::anyhow!(msg)
+}
+
+#[cfg(test)]
+mod missing_path_tests {
+    use super::missing_path;
+
+    #[test]
+    fn a_missing_path_is_named_with_similar_names() {
+        let d = std::env::temp_dir().join(format!("pipi-missing-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(d.join("src/utils")).unwrap();
+        std::fs::write(d.join("src/utils_test.rs"), "").unwrap();
+        std::fs::write(d.join("src/other.rs"), "").unwrap();
+        let e = missing_path("src/utils.rs", &d.join("src/utils.rs")).to_string();
+        assert_eq!(
+            e,
+            "No such file or folder: src/utils.rs. Similar names there: src/utils/, src/utils_test.rs"
+        );
+        let e = missing_path("nope/x.rs", &d.join("nope/x.rs")).to_string();
+        assert!(
+            e.starts_with("No such file or folder: nope/x.rs. Its folder does not exist"),
+            "{e}"
+        );
+        let e = missing_path("src/zzz", &d.join("src/zzz")).to_string();
+        assert_eq!(e, "No such file or folder: src/zzz");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
