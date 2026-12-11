@@ -431,3 +431,32 @@ async fn search_files_takes_several_paths_and_multiline_patterns() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A range packed into read_file's `offset` used to fail the call (bench v2 traces, 2026-12-10).
+#[tokio::test]
+async fn read_file_range_packed_into_offset_is_understood() {
+    let mut registry = ToolRegistry::new();
+    register_builtin_tools(&mut registry);
+    let work_dir = std::env::temp_dir().join(format!("pipi-registry-lenient-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(work_dir.join("src")).unwrap();
+    let lines: String = (1..=50).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(work_dir.join("src/a.py"), &lines).unwrap();
+    let wd = work_dir.to_string_lossy().to_string();
+
+    let mut request = make_request(
+        "read_file",
+        serde_json::json!({"path": "src/a.py", "offset": "10, 12"}),
+    );
+    request.work_dir = Some(wd);
+    request.source = super::super::ToolExecutionSource::AssistantToolCall;
+    let r = registry.execute_with_context(&request, None).await.unwrap();
+    assert!(!r.is_error, "{}", r.content);
+    assert!(
+        r.content.starts_with("line 10\nline 11\nline 12\n"),
+        "{}",
+        r.content
+    );
+    assert!(!r.content.contains("line 13\n"), "{}", r.content);
+
+    let _ = std::fs::remove_dir_all(work_dir);
+}

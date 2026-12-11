@@ -596,3 +596,93 @@ mod dangling_parent_tests {
         assert_eq!(got.unwrap(), root.join("deep/t.txt"));
     }
 }
+
+/// `read_file` arguments as a model sometimes writes them: a range packed into `offset`
+/// (`"560, 590"`, `"[560, 590]"`, `"1, limit 1"`) or a number as a string. Read as the offset (and
+/// limit) it means instead of failing schema validation; anything else is left for the validator.
+pub fn coerce_read_range(args: &mut serde_json::Value) {
+    use serde_json::Value;
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    let numbers = |s: &str| -> Vec<u64> {
+        s.split(|c: char| !c.is_ascii_digit())
+            .filter(|t| !t.is_empty())
+            .filter_map(|t| t.parse().ok())
+            .collect()
+    };
+    if let Some(Value::String(s)) = obj.get("limit").cloned() {
+        if let [n] = numbers(&s)[..] {
+            obj.insert("limit".into(), n.into());
+        }
+    }
+    let Some(Value::String(s)) = obj.get("offset").cloned() else {
+        return;
+    };
+    let nums = numbers(&s);
+    let Some(&first) = nums.first() else {
+        return;
+    };
+    obj.insert("offset".into(), first.into());
+    let has_limit = obj.get("limit").is_some_and(|v| !v.is_null());
+    if let (Some(&second), false) = (nums.get(1), has_limit) {
+        if s.to_ascii_lowercase().contains("limit") {
+            obj.insert("limit".into(), second.into());
+        } else if second >= first {
+            // "560, 590": lines 560 to 590.
+            obj.insert("limit".into(), (second - first + 1).into());
+        }
+    }
+}
+
+#[cfg(test)]
+mod coerce_tests {
+    use super::coerce_read_range;
+    use serde_json::json;
+
+    fn c(v: serde_json::Value) -> serde_json::Value {
+        let mut v = v;
+        coerce_read_range(&mut v);
+        v
+    }
+
+    #[test]
+    fn a_range_packed_into_offset_is_read_as_a_range() {
+        assert_eq!(
+            c(json!({"path": "a", "offset": "560, 590"})),
+            json!({"path": "a", "offset": 560, "limit": 31})
+        );
+        assert_eq!(
+            c(json!({"path": "a", "offset": "[560, 590]"})),
+            json!({"path": "a", "offset": 560, "limit": 31})
+        );
+        assert_eq!(
+            c(json!({"path": "a", "offset": "1, limit 1"})),
+            json!({"path": "a", "offset": 1, "limit": 1})
+        );
+        assert_eq!(
+            c(json!({"path": "a", "offset": "40"})),
+            json!({"path": "a", "offset": 40})
+        );
+        assert_eq!(
+            c(json!({"path": "a", "limit": "20"})),
+            json!({"path": "a", "limit": 20})
+        );
+    }
+
+    #[test]
+    fn an_explicit_limit_wins_and_nonsense_is_left_for_the_validator() {
+        assert_eq!(
+            c(json!({"path": "a", "offset": "10, 90", "limit": 5})),
+            json!({"path": "a", "offset": 10, "limit": 5})
+        );
+        assert_eq!(
+            c(json!({"path": "a", "offset": "start"})),
+            json!({"path": "a", "offset": "start"})
+        );
+        assert_eq!(
+            c(json!({"path": "a", "offset": 3})),
+            json!({"path": "a", "offset": 3})
+        );
+    }
+}

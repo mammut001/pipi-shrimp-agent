@@ -71,6 +71,9 @@ impl ToolRegistry {
         let mut args: serde_json::Value = serde_json::from_str(&req.arguments).map_err(|e| {
             anyhow::anyhow!("Invalid JSON arguments for tool '{}': {}", req.name, e)
         })?;
+        if req.name == "read_file" {
+            crate::file_ops::coerce_read_range(&mut args);
+        }
 
         if let Some(schema) = &entry.compiled_schema {
             if let Err(errors) = schema.validate(&args) {
