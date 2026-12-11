@@ -318,6 +318,8 @@ pub struct Worktree {
     pub base: String,
     /// Uncommitted changes in the user's checkout when it was made: the agent cannot see them.
     pub user_uncommitted: usize,
+    /// When it was made (Unix seconds): commits older than this are not the agent's.
+    pub created: u64,
 }
 
 /// Where the agent's work ended up, as checked after it stopped.
@@ -359,20 +361,36 @@ impl Worktree {
         );
         let branch = format!("relay/{unique}");
         let path = std::env::temp_dir().join(format!("pipishrimp-relay-{unique}"));
-        let made = git(
-            &repo,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "-b",
-                &branch,
-                &path.to_string_lossy(),
-                &base,
-            ],
-        );
-        if !path.exists() {
-            return Err(format!("could not create a worktree: {}", made.trim()));
+        let mut add = Command::new("git");
+        add.current_dir(&repo).stdin(Stdio::null()).args([
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            &branch,
+            &path.to_string_lossy(),
+            &base,
+        ]);
+        // The checkout can fail or be stopped at the limit after the directory exists (a slow
+        // LFS smudge, a failing post-checkout hook): then it is half checked out. Clean up.
+        let made = run_limited(add, Duration::from_secs(300), None);
+        let ok = made
+            .as_ref()
+            .is_ok_and(|o| o.exit == Some(0) && !o.timed_out);
+        if !ok || !path.exists() {
+            git(
+                &repo,
+                &["worktree", "remove", "--force", &path.to_string_lossy()],
+            );
+            let _ = std::fs::remove_dir_all(&path);
+            git(&repo, &["worktree", "prune"]);
+            git(&repo, &["branch", "-D", &branch]);
+            let why = match made {
+                Ok(o) if o.timed_out => "the checkout took longer than 5 minutes".to_string(),
+                Ok(o) => o.output().trim().to_string(),
+                Err(e) => e.to_string(),
+            };
+            return Err(format!("could not create a worktree: {why}"));
         }
         let user_uncommitted = git(&repo, &["status", "--porcelain"]).lines().count();
         Ok(Worktree {
@@ -381,6 +399,7 @@ impl Worktree {
             branch,
             base,
             user_uncommitted,
+            created: stamp,
         })
     }
 
@@ -413,7 +432,9 @@ impl Worktree {
             // the user's own branch: never commit on it or report its history as the agent's
             return Settled::UserBranch(at);
         }
-        if at == "HEAD" && !self.descends_from_base("HEAD") {
+        // Anything but our branch must hold only the agent's own commits on top of the base: a
+        // branch git made from a remote one (`git switch develop`) carries other people's work.
+        if at != self.branch && !self.only_new_commits("HEAD") {
             return Settled::Unrelated;
         }
         self.checkpoint(label);
@@ -438,8 +459,54 @@ impl Worktree {
                 git(&self.path, &["checkout", "-q", "-B", &self.branch, &sha]);
                 return Settled::Adopted(b);
             }
+            // It committed on a detached HEAD and switched back to ours: discarding the
+            // worktree would lose those commits for good.
+            if let Some(sha) = self.commit_it_left() {
+                git(&self.path, &["checkout", "-q", "-B", &self.branch, &sha]);
+                return Settled::Adopted("(a detached commit)".to_string());
+            }
         }
         Settled::Ours
+    }
+
+    /// `rev` descends from the base and every commit after the base is newer than this worktree.
+    fn only_new_commits(&self, rev: &str) -> bool {
+        self.descends_from_base(rev)
+            && git(
+                &self.path,
+                &[
+                    "rev-list",
+                    &format!("{}..{rev}", self.base),
+                    &format!("--before={}", self.created.saturating_sub(1)),
+                ],
+            )
+            .trim()
+            .is_empty()
+    }
+
+    /// The newest commit this worktree's HEAD was on (its own reflog) that holds changes, is the
+    /// agent's own and is not already on our branch.
+    fn commit_it_left(&self) -> Option<String> {
+        git(&self.path, &["reflog", "--format=%H", "HEAD"])
+            .lines()
+            .map(str::trim)
+            .filter(|sha| !sha.is_empty() && *sha != self.base)
+            .find(|sha| {
+                !self.is_ancestor(sha, "HEAD")
+                    && self.only_new_commits(sha)
+                    && !git(&self.path, &["diff", "--name-only", &self.base, sha])
+                        .trim()
+                        .is_empty()
+            })
+            .map(str::to_string)
+    }
+
+    fn is_ancestor(&self, a: &str, b: &str) -> bool {
+        let mut c = Command::new("git");
+        c.current_dir(&self.path)
+            .stdin(Stdio::null())
+            .args(["merge-base", "--is-ancestor", a, b]);
+        run_limited(c, Duration::from_secs(30), None).is_ok_and(|o| o.exit == Some(0))
     }
 
     /// The branch names of the repository (shared by every worktree), to see which ones a run made.
@@ -977,6 +1044,82 @@ mod tests {
             &stop,
         );
         (r, repo)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_branch_made_from_someone_elses_commits_is_not_taken_as_the_agents_work() {
+        // `git switch develop` with only origin/develop: git makes a local develop from it.
+        let (r, _repo) = run_fake_in(
+            |p| {
+                git(p, &["checkout", "-q", "-b", "tmp"]);
+                std::fs::write(p.join("b.txt"), "theirs\n").unwrap();
+                git(p, &["add", "-A"]);
+                let mut c = Command::new("git");
+                c.current_dir(p)
+                    .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+                    .env("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z")
+                    .args([
+                        "-c",
+                        "user.name=o",
+                        "-c",
+                        "user.email=o@o",
+                        "commit",
+                        "-qm",
+                        "theirs",
+                    ]);
+                assert_eq!(
+                    run_limited(c, Duration::from_secs(30), None).unwrap().exit,
+                    Some(0)
+                );
+                git(p, &["update-ref", "refs/remotes/origin/develop", "tmp"]);
+                git(p, &["checkout", "-q", "-"]);
+                git(p, &["branch", "-D", "tmp"]);
+            },
+            "git switch -q -c develop origin/develop && echo y > a.txt && echo done",
+        );
+        assert_eq!(r.status, TaskStatus::Failed, "{}", r.summary);
+        assert!(
+            r.summary.contains("does not come from where it started"),
+            "{}",
+            r.summary
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commits_left_on_a_detached_head_are_kept() {
+        let (r, _repo) = run_fake_in(
+            |_| {},
+            "git checkout -q --detach && echo z > a.txt && git -c user.name=a -c user.email=a@a commit -qam fix && git checkout -q - && echo fixed it",
+        );
+        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
+        assert!(r.summary.contains("a.txt | 2 +-"), "{}", r.summary);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_that_fails_to_check_out_is_removed() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("a.txt"), "x\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "-A"],
+            &["commit", "-q", "-m", "base"],
+        ] {
+            git(repo.path(), args);
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let hook = repo.path().join(".git/hooks/post-checkout");
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let before = git(repo.path(), &["worktree", "list"]).lines().count();
+        assert!(Worktree::create(repo.path()).is_err());
+        assert_eq!(
+            git(repo.path(), &["worktree", "list"]).lines().count(),
+            before
+        );
+        assert!(!git(repo.path(), &["branch", "--list", "relay/*"]).contains("relay/"));
     }
 
     #[cfg(unix)]
