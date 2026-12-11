@@ -109,12 +109,51 @@ fn kill_managed_process(process: &mut ManagedProcess) {
 struct Drain {
     /// `None` once collected: a background process may keep the pipe open for good, and its
     /// later output must not pile up in memory.
-    buf: Arc<Mutex<Option<Vec<u8>>>>,
+    buf: Arc<Mutex<Option<Bounded>>>,
     reader: JoinHandle<()>,
 }
 
+/// Bytes kept from the start and from the end of a pipe's output: a command that prints without
+/// end (`yes`, a log loop, `cat` of a huge file) must not fill memory. What lies between is
+/// counted and replaced by a note.
+const KEEP_EACH_END: usize = 1 << 20;
+
+#[derive(Debug, Default)]
+struct Bounded {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    dropped: u64,
+}
+
+impl Bounded {
+    fn push(&mut self, mut bytes: &[u8]) {
+        if self.head.len() < KEEP_EACH_END {
+            let n = (KEEP_EACH_END - self.head.len()).min(bytes.len());
+            self.head.extend_from_slice(&bytes[..n]);
+            bytes = &bytes[n..];
+        }
+        self.tail.extend(bytes.iter().copied());
+        let over = self.tail.len().saturating_sub(KEEP_EACH_END);
+        if over > 0 {
+            self.tail.drain(..over);
+            self.dropped += over as u64;
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        let mut out = self.head;
+        if self.dropped > 0 {
+            out.extend_from_slice(
+                format!("\n[... {} bytes of output left out ...]\n", self.dropped).as_bytes(),
+            );
+        }
+        out.extend(self.tail);
+        out
+    }
+}
+
 fn drain<R: Read + Send + 'static>(mut pipe: R) -> Drain {
-    let buf = Arc::new(Mutex::new(Some(Vec::new())));
+    let buf = Arc::new(Mutex::new(Some(Bounded::default())));
     let sink = Arc::clone(&buf);
     let reader = std::thread::spawn(move || {
         let mut chunk = [0u8; 8192];
@@ -123,7 +162,7 @@ fn drain<R: Read + Send + 'static>(mut pipe: R) -> Drain {
                 break;
             }
             if let Some(buf) = sink.lock().expect("drain buffer poisoned").as_mut() {
-                buf.extend_from_slice(&chunk[..n]);
+                buf.push(&chunk[..n]);
             }
         }
     });
@@ -144,6 +183,7 @@ impl Drain {
             .lock()
             .expect("drain buffer poisoned")
             .take()
+            .map(Bounded::into_bytes)
             .unwrap_or_default()
     }
 }
@@ -667,5 +707,27 @@ mod tests {
                 && notice.contains("pipishrimp stopped this command"),
             "{notice}"
         );
+    }
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::*;
+
+    #[test]
+    fn endless_output_keeps_both_ends_and_counts_the_rest() {
+        let mut b = Bounded::default();
+        let chunk = vec![b'x'; 8192];
+        for _ in 0..1000 {
+            b.push(&chunk); // ~8 MB
+        }
+        b.push(b"THE END");
+        let out = b.into_bytes();
+        assert!(out.len() < 2 * KEEP_EACH_END + 100, "{}", out.len());
+        let s = String::from_utf8_lossy(&out);
+        assert!(s.contains("bytes of output left out") && s.ends_with("THE END"));
+        let mut small = Bounded::default();
+        small.push(b"hello");
+        assert_eq!(small.into_bytes(), b"hello");
     }
 }
