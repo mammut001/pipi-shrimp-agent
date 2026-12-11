@@ -1105,6 +1105,40 @@ async fn session_compact_over_the_wire() {
 }
 
 #[tokio::test]
+async fn a_compaction_in_progress_can_be_cancelled_over_the_wire() {
+    // The summary request hangs: before, the connection read nothing more until it returned,
+    // so the cancel meant to stop it was never seen.
+    let steps = vec![MockStep::text("hi"), MockStep::HangAfter(vec![])];
+    let (mut c, _llm, _) = Client::start(steps, tools(), Arc::new(PolicyGate));
+    c.init().await;
+    let sid = c.call("session.create", json!({})).await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.call(
+        "turn.send",
+        json!({"sessionId": sid, "text": "x".repeat(4000)}),
+    )
+    .await;
+    c.events_until_terminal().await;
+    c.send_raw(
+        &json!({"jsonrpc":"2.0","id":900,"method":"session.compact","params":{"sessionId": sid}})
+            .to_string(),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let cancel = c.call_full("turn.cancel", json!({"sessionId": sid})).await;
+    assert!(cancel.get("error").is_none(), "{cancel}");
+    // The compaction ends (cancelled), and its request is answered.
+    loop {
+        let m = c.read_msg().await;
+        if m.get("id") == Some(&json!(900)) {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
 async fn session_rename_and_delete_over_the_wire() {
     let (mut c, _llm, _) = Client::start(vec![MockStep::text("hi")], tools(), Arc::new(PolicyGate));
     c.init().await;

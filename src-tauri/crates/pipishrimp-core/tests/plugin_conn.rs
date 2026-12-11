@@ -774,6 +774,46 @@ async fn plugin_provides_tools_over_its_own_connection() {
 }
 
 #[tokio::test]
+async fn an_answer_too_large_fails_its_call_at_once() {
+    let rig = rig(vec![
+        MockStep::tool("c1", "dump__get", "{}"),
+        MockStep::text("done"),
+    ]);
+    let mut primary = rig.primary().await;
+    let mut s = scope("dump");
+    s.limits.max_request_bytes = 1024;
+    let mut p = rig
+        .plugin_with(
+            s,
+            json!({"tools":[{"name":"get","readOnly":true,"risk":"low"}]}),
+        )
+        .await;
+    let sid = primary.create().await;
+    primary
+        .turn(&sid, json!({"permissionMode":"allow-all"}))
+        .await;
+    let req = p.next_where(|m| m["method"] == "capability.invoke").await;
+    p.send(json!({"jsonrpc":"2.0","id":req["id"],"result":{"content":"x".repeat(5000),"isError":false}}))
+        .await;
+    // The tool call fails now, saying why, instead of after the capability timeout.
+    let r = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        primary.event("tool_result", &sid),
+    )
+    .await
+    .expect("the call waited for its timeout");
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(
+        r["content"]
+            .as_str()
+            .unwrap()
+            .contains("larger than 1024 bytes"),
+        "{r}"
+    );
+    primary.event("turn_complete", &sid).await;
+}
+
+#[tokio::test]
 async fn session_scoped_plugin_tools_only_in_the_plugins_sessions() {
     let rig = rig(vec![]);
     let decl = json!({"tools":[{"name":"x"}],"sessionScopedTools":true});
