@@ -398,3 +398,15 @@ cost -0.0120 [-0.0323, +0.0006]. Pooled over both days (2 runs per arm per task)
 - Lesson (for the blog): when a heuristic keeps needing patches, replace it with a rule that cannot lose data and
   is checked by the tool that owns the data. Also: a commit step chained after a check must be gated on the
   check's exit code; one run committed despite a failing (flaky) test.
+
+## 2026-12-11 · Process note: third bug hunt (engine, orchestrator, research, plugin install)
+
+- Third hunt (six areas, two skeptics per finding): 17 confirmed, 15 fixed, 2 left (low value / needs a usage
+  plumbing change). The review round on those fixes upheld 8 more problems in them (a symlink fix that followed
+  only one hop, a glob escape that broke Windows verbatim paths, a "note" placed where the output trim removes
+  it, a commit check that ignored which branch HEAD was on). Counts per round across the three hunts: first
+  fixes 11 / 6 / 1 upheld problems, second 10 / 7 / 3 / 3 / 2 / 3, third 8.
+- Patterns worth writing down: (1) the model can pass any argument the schema allows, including ones the host
+  sets itself (work_dir): the host's value must overwrite, never default; (2) every cap needs a visible marker
+  that survives later truncation; (3) "no files changed" is not "nothing happened": decisions to delete state
+  must be proven by the tool that owns the state.
