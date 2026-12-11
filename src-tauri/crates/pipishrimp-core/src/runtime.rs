@@ -51,6 +51,8 @@ pub enum RuntimeError {
     InvalidOptions(String),
     #[error("session limit reached ({0} live sessions)")]
     SessionLimit(u32),
+    #[error("session {0} has orchestrator workers still running; wait for them (or stop them) and try again")]
+    WorkersRunning(String),
 }
 
 #[derive(Clone)]
@@ -685,15 +687,23 @@ impl SessionRuntime {
         session_id: &str,
     ) -> Result<Option<crate::checkpoint::Undone>, RuntimeError> {
         let state = self.ensure_state(session_id).await?;
-        if state.active.lock().unwrap().is_some()
-            || self
-                .inner
-                .hub
-                .list(session_id)
-                .iter()
-                .any(|a| a.status == pipishrimp_protocol::AgentStatus::Running)
-        {
+        if state.active.lock().unwrap().is_some() {
             return Err(RuntimeError::SessionBusy(session_id.to_string()));
+        }
+        // A worker counts until its own turn has ended: one marked cancelled or timed out may
+        // still be writing for a moment.
+        let workers_busy = self.inner.hub.list(session_id).iter().any(|a| {
+            a.status == pipishrimp_protocol::AgentStatus::Running
+                || self
+                    .inner
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .get(&a.session_id)
+                    .is_some_and(|w| w.active.lock().unwrap().is_some())
+        });
+        if workers_busy {
+            return Err(RuntimeError::WorkersRunning(session_id.to_string()));
         }
         let Some(u) = self
             .inner

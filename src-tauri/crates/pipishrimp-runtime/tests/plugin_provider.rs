@@ -765,6 +765,52 @@ async fn disabling_the_plugin_stops_its_provider_and_enabling_starts_it_again() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_in_place_replaces_the_provider_and_its_tools_stay() {
+    let r = rig().await;
+    assert!(has(&r.list().await, "echo-provider__echo"));
+    // `plugin update`: a new version of the same plugin, installed over the running one.
+    let pkg = r.work.parent().unwrap().join("echo-provider");
+    let manifest = fs::read_to_string(pkg.join("plugin.toml")).unwrap();
+    assert!(manifest.contains("version = \"1.0.0\""));
+    fs::write(
+        pkg.join("plugin.toml"),
+        manifest.replace("version = \"1.0.0\"", "version = \"1.0.1\""),
+    )
+    .unwrap();
+    install(
+        &r.paths,
+        &pkg,
+        InstallOptions {
+            link: false,
+            force: true,
+            cli_version: "0.0.6".into(),
+            reserved_commands: vec![],
+            consent: Consent::Yes,
+            extra: Default::default(),
+        },
+        &mut Vec::new(),
+    )
+    .unwrap()
+    .unwrap();
+    let tools = r.list().await;
+    assert_eq!(
+        r.host.provider_states().len(),
+        1,
+        "{:?}",
+        r.host.provider_states()
+    );
+    r.wait_state("connected").await;
+    assert!(has(&tools, "echo-provider__echo") || has(&r.list().await, "echo-provider__echo"));
+    // The new version answers calls (the old one was not left attached in its place).
+    assert!(!r.call("echo", json!({"text": "hi"})).await.is_error);
+    assert!(
+        r.notices().iter().all(|n| !n.contains("refused")),
+        "{:?}",
+        r.notices()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_kills_the_provider_and_its_children() {
     let r = rig().await;
     r.list().await;

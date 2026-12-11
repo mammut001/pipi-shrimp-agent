@@ -442,7 +442,7 @@ async fn undo_is_refused_while_a_worker_still_runs() {
     // The parent's turn is over, but the newest checkpoint may be the running worker's.
     assert!(matches!(
         r.rt.undo_last_turn(&r.session).await,
-        Err(pipishrimp_core::RuntimeError::SessionBusy(_))
+        Err(pipishrimp_core::RuntimeError::WorkersRunning(_))
     ));
 }
 

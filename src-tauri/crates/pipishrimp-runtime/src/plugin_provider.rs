@@ -544,7 +544,8 @@ async fn run_provider(ctx: Arc<ProviderCtx>) {
 
 struct State {
     providers: Vec<Arc<ProviderCtx>>,
-    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// The controller task of each started provider.
+    tasks: Mutex<Vec<(Arc<ProviderCtx>, tokio::task::JoinHandle<()>)>>,
     paths: Option<Paths>,
     /// plugins.toml + plugins.lock when loaded: a change means plugins were enabled, disabled,
     /// installed, updated or removed (for example from a terminal while the desktop app runs).
@@ -594,9 +595,9 @@ impl Shared {
             .handle()
     }
 
-    /// Load the registry and start the controllers of providers not running yet (`prev`: the
-    /// state being replaced, whose unchanged providers are kept as they are). Does not wait.
-    fn load(&self, prev: Option<&State>) -> State {
+    /// Load the registry (`prev`: the state being replaced, whose unchanged providers are kept as
+    /// they are). Returns the state, without controllers, and the providers to start.
+    fn load(&self, prev: Option<&State>) -> (State, Vec<Arc<ProviderCtx>>) {
         let opts = self
             .plugin_opts
             .clone()
@@ -606,9 +607,7 @@ impl Shared {
         let reg = PluginRegistry::load(opts);
         let workdir = self.workdir();
         let mut providers = Vec::new();
-        let mut tasks = prev
-            .map(|p| std::mem::take(&mut *p.tasks.lock().unwrap()))
-            .unwrap_or_default();
+        let mut fresh = Vec::new();
         for e in reg.tool_providers() {
             if let Some(same) = prev.and_then(|p| p.providers.iter().find(|c| c.entry == *e)) {
                 providers.push(same.clone());
@@ -628,15 +627,24 @@ impl Shared {
                 },
             );
             if ctx.sup.is_ok() {
-                tasks.push(self.rt().spawn(run_provider(ctx.clone())));
+                fresh.push(ctx.clone());
             }
             providers.push(ctx);
         }
-        State {
+        let st = State {
             providers,
-            tasks: Mutex::new(tasks),
+            tasks: Mutex::new(Vec::new()),
             paths,
             stamp,
+        };
+        (st, fresh)
+    }
+
+    /// Start the controllers of `fresh` providers of `st`.
+    fn start(&self, st: &State, fresh: Vec<Arc<ProviderCtx>>) {
+        let mut tasks = st.tasks.lock().unwrap();
+        for ctx in fresh {
+            tasks.push((ctx.clone(), self.rt().spawn(run_provider(ctx))));
         }
     }
 
@@ -649,7 +657,9 @@ impl Shared {
         if let Some(st) = guard.clone() {
             return st;
         }
-        let st = Arc::new(self.load(None));
+        let (st, fresh) = self.load(None);
+        let st = Arc::new(st);
+        self.start(&st, fresh);
         *guard = Some(st.clone());
         st
     }
@@ -668,28 +678,42 @@ impl Shared {
         if crate::plugin_mcp::plugin_stamp(cur.paths.as_ref()) == cur.stamp {
             return; // another listing reloaded first
         }
-        let next = Arc::new(self.load(Some(&cur)));
+        let (next, fresh) = self.load(Some(&cur));
+        let (kept, gone_tasks): (Vec<_>, Vec<_>) = std::mem::take(&mut *cur.tasks.lock().unwrap())
+            .into_iter()
+            .partition(|(c, _)| next.providers.iter().any(|p| Arc::ptr_eq(p, c)));
+        *next.tasks.lock().unwrap() = kept;
         let gone: Vec<Arc<ProviderCtx>> = cur
             .providers
             .iter()
             .filter(|p| !next.providers.iter().any(|n| Arc::ptr_eq(n, p)))
             .cloned()
             .collect();
-        *guard = Some(next);
-        drop(guard);
+        // Stop the providers that are gone (or replaced by an update) and wait until they are
+        // down, before this listing and before a replacement starts: their connections are
+        // closed and their tools detached, and a new version under the same name is not refused
+        // as a duplicate of the old one.
         for p in &gone {
-            // Ends its pump (the core detaches its tools) and any restart wait.
             p.cancel.cancel();
         }
         let sups: Vec<Arc<Supervisor>> = gone
             .iter()
             .filter_map(|p| p.sup.as_ref().ok().cloned())
             .collect();
-        if !sups.is_empty() {
+        if !gone_tasks.is_empty() || !sups.is_empty() {
+            let (tx, rx) = std::sync::mpsc::channel();
             self.rt().spawn(async move {
+                for (_, t) in gone_tasks {
+                    let _ = tokio::time::timeout(Duration::from_secs(10), t).await;
+                }
                 futures::future::join_all(sups.iter().map(|s| s.stop())).await;
+                let _ = tx.send(());
             });
+            let _ = rx.recv_timeout(Duration::from_secs(15));
         }
+        let next = Arc::new(next);
+        self.start(&next, fresh);
+        *guard = Some(next);
     }
 
     /// Start (once) and wait for the first handshakes. Failures become notices.
@@ -730,7 +754,10 @@ impl Shared {
             .iter()
             .filter_map(|p| p.sup.as_ref().ok().cloned())
             .collect();
-        let tasks: Vec<_> = std::mem::take(&mut *state.tasks.lock().unwrap());
+        let tasks: Vec<_> = std::mem::take(&mut *state.tasks.lock().unwrap())
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect();
         if sups.is_empty() {
             return;
         }
