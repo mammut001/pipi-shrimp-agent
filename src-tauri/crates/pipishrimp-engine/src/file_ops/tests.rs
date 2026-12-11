@@ -147,5 +147,32 @@ fn slice_past_the_end_and_one_huge_line() {
     assert!(slice_for_read(&numbered(3), Some(9), None, 100).contains("past the end"));
     let long = "x".repeat(500);
     let out = slice_for_read(&long, None, None, 100);
-    assert!(out.starts_with(&"x".repeat(100)) && out.len() < 200);
+    assert!(out.starts_with(&"x".repeat(100)) && !out.contains(&"x".repeat(101)));
+    // ... and says the line was cut, even when it is the whole file.
+    assert!(
+        out.contains("line 1 has 500 characters; only the first 100 are shown"),
+        "{out}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_link_out_of_the_folder_cannot_be_written_through() {
+    let d = std::env::temp_dir().join(format!("pipi-dangling-{}", uuid::Uuid::new_v4()));
+    let work = d.join("work");
+    let outside = d.join("outside");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(outside.join("new.txt"), work.join("notes.txt")).unwrap();
+    let w = work.to_str();
+    assert!(write_file_for_tool("notes.txt", "x", w).is_err());
+    assert!(!outside.join("new.txt").exists());
+    // A link to a missing file inside the folder is fine.
+    std::os::unix::fs::symlink(work.join("later.txt"), work.join("alias.txt")).unwrap();
+    assert!(write_file_for_tool("alias.txt", "ok", w).is_ok());
+    assert_eq!(
+        std::fs::read_to_string(work.join("later.txt")).unwrap(),
+        "ok"
+    );
+    let _ = std::fs::remove_dir_all(&d);
 }

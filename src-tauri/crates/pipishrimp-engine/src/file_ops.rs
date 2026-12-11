@@ -134,6 +134,27 @@ pub fn resolve_path(path: &str, work_dir: Option<&str>) -> AppResult<PathBuf> {
         candidate
             .canonicalize()
             .map_err(|e| AppError::FileError(format!("Cannot resolve path '{}': {}", path, e)))?
+    } else if fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink()) {
+        // A link to a target that does not exist yet: a write follows the link, so where it
+        // points is what has to be inside the folder.
+        let link = fs::read_link(&candidate)
+            .map_err(|e| AppError::FileError(format!("Cannot resolve path '{}': {}", path, e)))?;
+        let target = if link.is_absolute() {
+            link
+        } else {
+            candidate.parent().unwrap_or(Path::new("/")).join(link)
+        };
+        let mut lexical = PathBuf::new();
+        for c in target.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    lexical.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => lexical.push(other.as_os_str()),
+            }
+        }
+        resolve_existing_ancestor(&lexical)?.0
     } else {
         resolve_existing_ancestor(&candidate)?.0
     };
@@ -188,6 +209,8 @@ pub fn slice_for_read(
     let max_lines = limit.unwrap_or(usize::MAX);
     let mut out = String::new();
     let (mut shown, mut last) = (0usize, start.saturating_sub(1));
+    // A line longer than the cap is shown cut: say so, or it reads as the whole line.
+    let mut cut: Option<(usize, usize)> = None;
     for line in content.split_inclusive('\n').skip(start - 1) {
         let width = line.chars().count();
         if shown >= max_lines || (cap != 0 && shown > 0 && out.chars().count() + width > cap) {
@@ -195,6 +218,7 @@ pub fn slice_for_read(
         }
         if cap != 0 && shown == 0 && width > cap {
             out.extend(line.chars().take(cap)); // a single huge line: show its start
+            cut = Some((start, width));
         } else {
             out.push_str(line);
         }
@@ -203,6 +227,14 @@ pub fn slice_for_read(
     }
     if shown == 0 {
         return format!("[file has {total} lines; offset {start} is past the end]");
+    }
+    if let Some((line_no, width)) = cut {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "[line {line_no} has {width} characters; only the first {cap} are shown. The file cannot be read whole: change it with edit_file, not by writing back what is shown]\n"
+        ));
     }
     if last < total || start > 1 {
         if !out.ends_with('\n') {

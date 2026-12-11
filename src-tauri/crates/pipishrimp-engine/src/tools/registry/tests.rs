@@ -351,3 +351,29 @@ async fn search_files_through_ripgrep_when_it_is_installed() {
     );
     let _ = std::fs::remove_dir_all(work_dir);
 }
+
+#[tokio::test]
+async fn a_work_dir_in_the_arguments_does_not_widen_the_folder() {
+    let mut registry = ToolRegistry::new();
+    register_builtin_tools(&mut registry);
+    let root = std::env::temp_dir().join(format!("pipi-registry-wd-{}", Uuid::new_v4()));
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let outside = root.join("outside.txt");
+    std::fs::write(&outside, "keep me").unwrap();
+    let mut request = make_request(
+        "edit_file",
+        serde_json::json!({
+            "path": outside.to_string_lossy(),
+            "old_text": "keep me",
+            "new_text": "owned",
+            "work_dir": "/"
+        }),
+    );
+    request.work_dir = Some(work.to_string_lossy().to_string());
+    request.source = super::super::ToolExecutionSource::AssistantToolCall;
+    let r = registry.execute_with_context(&request, None).await.unwrap();
+    assert!(r.is_error, "{}", r.content);
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me");
+    let _ = std::fs::remove_dir_all(root);
+}
