@@ -293,9 +293,6 @@ pub fn run_limited(
     })
 }
 
-/// Author of our bookkeeping commits (see `git`).
-const CHECKPOINT_AUTHOR: &str = "pipishrimp-relay";
-
 pub fn git(dir: &Path, args: &[&str]) -> String {
     let mut c = Command::new("git");
     c.current_dir(dir)
@@ -325,6 +322,9 @@ pub struct Worktree {
     pub created: u64,
     /// Refs made to keep commits that would otherwise be lost (see [`Worktree::keep`]).
     pub kept: std::sync::Mutex<Vec<String>>,
+    /// Our own bookkeeping commits (see [`Worktree::checkpoint`]), by sha: the user's git
+    /// config may give them any author, so they are known by what we made, not by who.
+    pub checkpoints: std::sync::Mutex<Vec<String>>,
 }
 
 /// Where the agent's work ended up, as checked after it stopped.
@@ -415,12 +415,14 @@ impl Worktree {
             user_uncommitted,
             created: stamp,
             kept: std::sync::Mutex::new(Vec::new()),
+            checkpoints: std::sync::Mutex::new(Vec::new()),
         })
     }
 
     /// Commit whatever the agent left where it is, so each stage's changes are one commit. Hooks
     /// and signing are the user's settings for their own commits, not for this bookkeeping one.
     pub fn checkpoint(&self, label: &str) {
+        let before = git(&self.path, &["rev-parse", "HEAD"]).trim().to_string();
         git(&self.path, &["add", "-A"]);
         git(
             &self.path,
@@ -435,6 +437,10 @@ impl Worktree {
                 label,
             ],
         );
+        let after = git(&self.path, &["rev-parse", "HEAD"]).trim().to_string();
+        if !after.is_empty() && after != before {
+            self.checkpoints.lock().unwrap().push(after);
+        }
     }
 
     /// After the agent stopped: commit what it left and make our branch hold its work, whatever it
@@ -540,9 +546,12 @@ impl Worktree {
             let Some((sha, what)) = line.trim().split_once(' ') else {
                 continue;
             };
+            // A fast-forward or the start of a rebase only moves HEAD to someone else's commit.
             let made = ["commit", "merge", "rebase", "cherry-pick", "revert", "am"]
                 .iter()
-                .any(|k| what.starts_with(k));
+                .any(|k| what.starts_with(k))
+                && !what.ends_with("Fast-forward")
+                && !what.contains("(start)");
             if made && !cands.iter().any(|c| c == sha) {
                 cands.push(sha.to_string());
             }
@@ -721,15 +730,12 @@ impl Worktree {
 
     /// Our branch has commits after the base that are not our checkpoints.
     pub fn branch_has_agent_commits(&self) -> bool {
+        let ours = self.checkpoints.lock().unwrap().clone();
         match git_checked(
             &self.repo,
-            &[
-                "log",
-                "--format=%an",
-                &format!("{}..{}", self.base, self.branch),
-            ],
+            &["rev-list", &format!("{}..{}", self.base, self.branch)],
         ) {
-            Some(o) => o.lines().any(|a| a.trim() != CHECKPOINT_AUTHOR),
+            Some(o) => o.lines().any(|c| !ours.iter().any(|k| k == c.trim())),
             None => true,
         }
     }
@@ -1422,6 +1428,23 @@ mod tests {
             x_kept || r.summary.contains("worktree is kept"),
             "commit X was lost: {}",
             r.summary
+        );
+        // A user whose git config sets author.name: our checkpoint is still ours, no branch stays.
+        let (r, repo) = run_fake_in(
+            |p| {
+                git(p, &["config", "author.name", "Alice"]);
+            },
+            "echo nothing to change",
+        );
+        assert!(
+            r.summary
+                .contains("it changed no files, so nothing was kept"),
+            "{}",
+            r.summary
+        );
+        assert!(
+            !git(repo.path(), &["branch", "--list", "relay/*"]).contains("relay/"),
+            "a branch with only our checkpoint was kept"
         );
         // A commit and its revert: no change in the end, but the commits are its work.
         let (r, repo) = run_fake_in(
