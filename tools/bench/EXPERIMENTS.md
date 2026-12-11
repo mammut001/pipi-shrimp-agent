@@ -410,3 +410,20 @@ cost -0.0120 [-0.0323, +0.0006]. Pooled over both days (2 runs per arm per task)
   sets itself (work_dir): the host's value must overwrite, never default; (2) every cap needs a visible marker
   that survives later truncation; (3) "no files changed" is not "nothing happened": decisions to delete state
   must be proven by the tool that owns the state.
+
+## 2026-12-11 · Process note: four agy agents in parallel on the desktop team view
+
+- Task: give the desktop Agents panel a "team dashboard" look (main agent "Pipi", workers' area "The Reef",
+  pixel sea-animal avatars, Overview / Board / Members / Graph tabs, progress timeline). Frontend only; no CLI,
+  core or protocol file touched.
+- Method: one shared contract file (module paths, exported names, prop shapes) plus four task briefs with disjoint
+  file ownership (avatars; overview + shell; board + members; timeline + wiring into existing files). Four `agy`
+  runs (gemini-4-hydrogen-medium) started at once, each in its own git worktree from origin/main, told not to run
+  tests. All four finished in a few minutes; the four branches merged with no conflicts.
+- What the supervisor still had to fix after the merge (found only by running it and looking at it): (1) the
+  avatar was an HTML <span> wrapper, which does not render inside the graph's <svg> (nodes showed empty circles):
+  a bare nested-svg variant was needed; (2) the main character was blue and read as a fish: fixed colour per
+  character; (3) a name clash between a data type and the new component, caught by tsc. Typecheck and 106 jest
+  tests passed BEFORE any of this: green tests did not show that the picture was missing. Lesson: for UI work the
+  check that matters is a screenshot of the running page; parallel executors need a contract AND a supervisor who
+  integrates and looks.
