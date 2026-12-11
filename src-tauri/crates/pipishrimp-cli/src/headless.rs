@@ -203,6 +203,22 @@ pub fn worker_finished_line(
 
 /// What to do once the orchestrator's turn is over and acceptance has settled:
 /// true = stop now; false = keep reading (workers still running, or `grace` armed).
+/// Add one turn's token usage to the run total (a goal run is several turns).
+fn add_usage(
+    total: &mut Option<pipishrimp_protocol::TokenUsage>,
+    u: pipishrimp_protocol::TokenUsage,
+) {
+    let t = total.get_or_insert_with(Default::default);
+    t.input_tokens += u.input_tokens;
+    t.output_tokens += u.output_tokens;
+    t.cache_read_tokens += u.cache_read_tokens;
+    t.cache_write_tokens += u.cache_write_tokens;
+    t.cache_write_1h_tokens += u.cache_write_1h_tokens;
+    if u.model.is_some() {
+        t.model = u.model;
+    }
+}
+
 fn settle(orch: bool, running: usize, spawned: usize, grace: &mut bool) -> bool {
     if !orch || spawned == 0 {
         return true;
@@ -410,10 +426,16 @@ pub async fn run_headless<O: Write, E: Write>(
             if env.session_id != sid {
                 continue;
             }
-            if matches!(
-                env.event,
-                Event::TextDelta { .. } | Event::ToolCall { .. } | Event::ReasoningDelta { .. }
-            ) {
+            // The first sign of a continuation turn: its first text or tool call, or (before the
+            // model has answered at all) the core's note that worker results were delivered.
+            let continuation_note = matches!(&env.event, Event::StatusUpdate { message }
+                if message.ends_with(pipishrimp_core::runtime::AGENT_RESULTS_DELIVERED));
+            if continuation_note
+                || matches!(
+                    env.event,
+                    Event::TextDelta { .. } | Event::ToolCall { .. } | Event::ReasoningDelta { .. }
+                )
+            {
                 // A continuation turn started after the first one ended: its text is the answer.
                 if finished {
                     last_text.clear();
@@ -591,7 +613,16 @@ pub async fn run_headless<O: Write, E: Write>(
                     }
                     state = Some(s);
                 }
-                Event::Error { error } => {
+                Event::Error { error, token_usage } => {
+                    if let Some(u) = token_usage {
+                        add_usage(&mut usage, u);
+                    }
+                    // `--accept` still failing after the repair turns ends the turn with an
+                    // error; the run is a rejection and is reported as one.
+                    if matches!(state, Some(CompletionState::Rejected)) {
+                        finished = true;
+                        break;
+                    }
                     if human {
                         rep.error(&format!("error: {error}"));
                         let model = opts
@@ -613,16 +644,7 @@ pub async fn run_headless<O: Write, E: Write>(
                 Event::TurnComplete { token_usage } => {
                     finished = true;
                     if let Some(u) = token_usage {
-                        // A goal run is several turns: report the total.
-                        let t = usage.get_or_insert_with(Default::default);
-                        t.input_tokens += u.input_tokens;
-                        t.output_tokens += u.output_tokens;
-                        t.cache_read_tokens += u.cache_read_tokens;
-                        t.cache_write_tokens += u.cache_write_tokens;
-                        t.cache_write_1h_tokens += u.cache_write_1h_tokens;
-                        if u.model.is_some() {
-                            t.model = u.model;
-                        }
+                        add_usage(&mut usage, u);
                     }
                     // Verification may still report after turn_complete; stop here only
                     // when no acceptance gate was requested or it already settled.
@@ -705,11 +727,18 @@ pub async fn run_headless<O: Write, E: Write>(
             rep.note(&format!("  - {name} {summary} (no result)"));
         }
     }
+    // The answer, as -q prints it: the closing text, or the last text block when the closing
+    // message had none (the answer came before one more bookkeeping tool call).
+    let answer = if last_text.trim().is_empty() {
+        &last_block
+    } else {
+        &last_text
+    };
     let record = |code: i32, status: &str| RunRecord {
         session_id: &sid,
         exit_code: code,
         status: status.to_string(),
-        result: &last_text,
+        result: answer,
         files_changed: &files_changed,
         tool_calls,
         usage: usage.as_ref(),
@@ -1023,6 +1052,7 @@ mod tests {
         let (code, out, _, _) = run(
             vec![Event::Error {
                 error: "model request failed: 401".into(),
+                token_usage: None,
             }],
             PermissionMode::AllowAll,
             vec![],
@@ -1064,10 +1094,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_turn_reports_what_it_spent() {
+        let (code, out, _, _) = run(
+            vec![
+                text("working"),
+                Event::Error {
+                    error: "exceeded max tool rounds (50)".into(),
+                    token_usage: Some(pipishrimp_protocol::TokenUsage {
+                        input_tokens: 120_000,
+                        output_tokens: 3_000,
+                        model: Some("claude-sonnet-5-5".into()),
+                        ..Default::default()
+                    }),
+                },
+            ],
+            PermissionMode::AllowAll,
+            vec![],
+            true,
+        )
+        .await;
+        assert_eq!(code, EXIT_FAILED);
+        let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(last["status"], "failed");
+        assert_eq!(last["usage"]["inputTokens"], 120_000, "{last}");
+        assert!(last["costUsd"].as_f64().is_some_and(|c| c > 0.0), "{last}");
+    }
+
+    #[tokio::test]
+    async fn acceptance_that_gives_up_is_a_rejection_not_a_failure() {
+        // What the core sends when the checks still fail after the repair turns.
+        let (code, out, err, _) = run(
+            vec![
+                text("fixed it"),
+                Event::CompletionUpdate {
+                    state: CompletionState::Rejected,
+                    detail: Some("cargo test: 2 failed".into()),
+                },
+                Event::Error {
+                    error: "completion rejected: acceptance commands still fail".into(),
+                    token_usage: Some(pipishrimp_protocol::TokenUsage {
+                        input_tokens: 10,
+                        output_tokens: 2,
+                        ..Default::default()
+                    }),
+                },
+            ],
+            PermissionMode::AllowAll,
+            vec!["cargo test".into()],
+            true,
+        )
+        .await;
+        assert_eq!(code, EXIT_FAILED);
+        let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(last["status"], "rejected", "{last}");
+        assert_eq!(last["usage"]["inputTokens"], 10, "{last}");
+        assert!(!err.contains("error: completion rejected"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn json_result_is_the_answer_when_a_tool_call_follows_it() {
+        let (code, out, _, _) = run(
+            vec![
+                text("The summary: all good."),
+                call("p1", "update_plan", "{}"),
+                result("p1", "ok", false),
+                usage(5, 1),
+            ],
+            PermissionMode::AllowAll,
+            vec![],
+            true,
+        )
+        .await;
+        assert_eq!(code, EXIT_OK);
+        let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(last["result"], "The summary: all good.", "{last}");
+    }
+
+    #[tokio::test]
     async fn error_event_is_exit_1() {
         let (code, _, err, _) = run(
             vec![Event::Error {
                 error: "boom".into(),
+                token_usage: None,
             }],
             PermissionMode::Deny,
             vec![],

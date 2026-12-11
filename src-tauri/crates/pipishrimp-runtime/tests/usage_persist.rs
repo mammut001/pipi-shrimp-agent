@@ -51,7 +51,7 @@ async fn a_scripted_turn_stores_its_usage() {
             .unwrap();
         match env.event {
             Event::TurnComplete { .. } => break,
-            Event::Error { error } => panic!("turn failed: {error}"),
+            Event::Error { error, .. } => panic!("turn failed: {error}"),
             _ => {}
         }
     }

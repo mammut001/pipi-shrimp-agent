@@ -248,7 +248,7 @@ async fn too_large_after_fallback_ends_the_turn_with_an_error() {
     preload(&r, &[ChatMessage::user("x".repeat(2000))]).await;
     let ev = send(&r, "next", allow_all()).await;
     match &ev.last().unwrap().event {
-        Event::Error { error } => assert!(error.contains("context window"), "{error}"),
+        Event::Error { error, .. } => assert!(error.contains("context window"), "{error}"),
         other => panic!("expected error, got {other:?}"),
     }
     // Only the (failed) summary attempt reached the model: no looping.

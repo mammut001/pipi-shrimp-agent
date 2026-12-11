@@ -710,7 +710,7 @@ impl Agents {
                 is_error,
                 ..
             } => w.transcript.set_result(id, content.clone(), *is_error),
-            Event::Error { error } => w.transcript.push_block(Block::Error(error.clone())),
+            Event::Error { error, .. } => w.transcript.push_block(Block::Error(error.clone())),
             Event::StatusUpdate { message } => {
                 w.last_activity = Some((AgentActivityKind::Status, first_line(message).to_string()))
             }

@@ -782,7 +782,7 @@ async fn max_tool_rounds_ends_with_a_summary_request_then_an_error() {
         .unwrap();
     let ev = collect_turn(&mut rx, &r.session).await;
     match &ev.last().unwrap().event {
-        Event::Error { error } => {
+        Event::Error { error, .. } => {
             assert!(error.contains("exceeded max tool rounds (2)"), "{error}")
         }
         e => panic!("{e:?}"),
@@ -824,7 +824,11 @@ async fn a_tool_call_from_the_summary_request_is_dropped() {
         .unwrap();
     let ev = collect_turn(&mut rx, &r.session).await;
     match &ev.last().unwrap().event {
-        Event::Error { error } => assert_eq!(error, "exceeded max tool rounds (1)"),
+        Event::Error { error, token_usage } => {
+            assert_eq!(error, "exceeded max tool rounds (1)");
+            // The failed turn was paid for: its usage travels with the error.
+            assert!(token_usage.is_some(), "a failed turn must report its usage");
+        }
         e => panic!("{e:?}"),
     }
     assert_eq!(r.tools.executed().len(), 1);
@@ -960,7 +964,9 @@ async fn llm_failure_and_tool_error_paths() {
         .await
         .unwrap();
     let ev = collect_turn(&mut rx, &r.session).await;
-    assert!(matches!(&ev.last().unwrap().event, Event::Error { error } if error.contains("boom")));
+    assert!(
+        matches!(&ev.last().unwrap().event, Event::Error { error, .. } if error.contains("boom"))
+    );
     wait_idle(&r.rt, &r.session).await;
 
     // Unknown tool: executor error becomes an error tool result, loop continues.
@@ -1199,7 +1205,7 @@ mod completion {
             CompletionState::Rejected
         );
         match &ev.last().unwrap().event {
-            Event::Error { error } => {
+            Event::Error { error, .. } => {
                 assert!(error.starts_with("Completion rejected"));
                 assert!(error.contains("acceptance_failed") && error.contains('7'));
             }
@@ -1271,7 +1277,7 @@ mod completion {
         assert!(repair.content.contains("looks stuck"));
         assert!(repair.content.contains("delivery_invalid"));
         match &ev.last().unwrap().event {
-            Event::Error { error } => assert!(error.contains("stalled_tools")),
+            Event::Error { error, .. } => assert!(error.contains("stalled_tools")),
             e => panic!("{e:?}"),
         }
     }
@@ -1285,7 +1291,7 @@ mod completion {
             .unwrap();
         let ev = collect_turn(&mut rx, &r.session).await;
         match &ev.last().unwrap().event {
-            Event::Error { error } => assert!(error.contains("acceptance_blocked")),
+            Event::Error { error, .. } => assert!(error.contains("acceptance_blocked")),
             e => panic!("{e:?}"),
         }
     }

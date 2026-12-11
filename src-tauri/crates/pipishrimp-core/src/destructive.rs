@@ -446,13 +446,16 @@ pub fn command_reason(command: &str) -> Option<String> {
     // `python -c "shutil.rmtree(..)"`, `node -e "fs.rmSync(..)"`, `ruby -e "FileUtils.rm_rf(..)"`:
     // the deletion happens inside the interpreter, so look for the well-known calls when the line
     // runs one (a `grep "shutil.rmtree"` only reads). A false positive costs one confirmation.
-    let runs_interpreter = plain.split(|c: char| c.is_whitespace() || is_separator(c)).any(|w| {
-        let base = w.rsplit('/').next().unwrap_or(w);
-        INTERPRETERS.contains(&base)
-            || INTERPRETERS
-                .iter()
-                .any(|i| base.strip_prefix(i).is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.')))
-    });
+    let runs_interpreter = plain
+        .split(|c: char| c.is_whitespace() || is_separator(c))
+        .any(|w| {
+            let base = w.rsplit('/').next().unwrap_or(w);
+            INTERPRETERS.contains(&base)
+                || INTERPRETERS.iter().any(|i| {
+                    base.strip_prefix(i)
+                        .is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'))
+                })
+        });
     if runs_interpreter {
         if let Some(api) = DELETE_APIS.iter().find(|a| joined.contains(**a)) {
             return Some(format!("`{api}` deletes files"));
@@ -633,7 +636,11 @@ mod tests {
             "echo \"kubectl delete ns prod\"",
             "rg -n 'git reset --hard' docs",
         ] {
-            assert!(cmd(c).is_none(), "{c} should not be destructive: {:?}", cmd(c));
+            assert!(
+                cmd(c).is_none(),
+                "{c} should not be destructive: {:?}",
+                cmd(c)
+            );
         }
         for c in [
             "sh -c 'rm -rf build'",

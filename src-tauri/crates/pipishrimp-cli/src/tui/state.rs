@@ -856,6 +856,21 @@ impl ChatState {
         self.sessions_fetch = super::menu::Fetch::Idle;
     }
 
+    /// Add a turn's token usage to the session totals (context fill is the latest, not a sum).
+    fn add_usage(&mut self, u: pipishrimp_protocol::TokenUsage) {
+        self.usage.input_tokens += u.input_tokens;
+        self.usage.output_tokens += u.output_tokens;
+        self.usage.cache_read_tokens += u.cache_read_tokens;
+        self.usage.cache_write_tokens += u.cache_write_tokens;
+        self.usage.cache_write_1h_tokens += u.cache_write_1h_tokens;
+        if u.context_window > 0 {
+            self.usage.context_tokens = u.context_tokens;
+            self.usage.context_window = u.context_window;
+        }
+        if u.model.is_some() {
+            self.usage.model = u.model;
+        }
+    }
     pub fn apply_event(&mut self, env: EventEnvelope) {
         // A worker that asks for permission (ask mode) is answered here, in the main prompt:
         // its transcript is not interactive, and unanswered it would wait until its timeout.
@@ -1022,22 +1037,14 @@ impl ChatState {
                     self.pending = self.pending_more.pop_front();
                 }
                 if let Some(u) = token_usage {
-                    self.usage.input_tokens += u.input_tokens;
-                    self.usage.output_tokens += u.output_tokens;
-                    self.usage.cache_read_tokens += u.cache_read_tokens;
-                    self.usage.cache_write_tokens += u.cache_write_tokens;
-                    self.usage.cache_write_1h_tokens += u.cache_write_1h_tokens;
-                    // How full the context is now (not a sum).
-                    if u.context_window > 0 {
-                        self.usage.context_tokens = u.context_tokens;
-                        self.usage.context_window = u.context_window;
-                    }
-                    if u.model.is_some() {
-                        self.usage.model = u.model;
-                    }
+                    self.add_usage(u);
                 }
             }
-            Event::Error { error } => {
+            Event::Error { error, token_usage } => {
+                // A failed turn was paid for too.
+                if let Some(u) = token_usage {
+                    self.add_usage(u);
+                }
                 let hint = crate::model_hint::error_hint(
                     &error,
                     self.model.as_deref().unwrap_or_default(),
@@ -1971,6 +1978,7 @@ mod tests {
         }
         s.apply_event(env(Event::Error {
             error: "boom".into(),
+            token_usage: None,
         }));
         assert_eq!(s.input.text(), "next");
         assert!(s.queued.is_empty());
@@ -2341,6 +2349,7 @@ mod tests {
         s.model = Some("claude-old".into());
         s.apply_event(env(Event::Error {
             error: "model: claude-old was not found. It was retired on 2026-11-30".into(),
+            token_usage: None,
         }));
         assert!(
             matches!(s.blocks.last(), Some(Block::Notice(n)) if n.contains("claude-old") && n.contains("config set model"))
@@ -2349,6 +2358,7 @@ mod tests {
         let mut s = st();
         s.apply_event(env(Event::Error {
             error: "network down".into(),
+            token_usage: None,
         }));
         assert!(matches!(s.blocks.last(), Some(Block::Error(_))));
     }
@@ -3045,6 +3055,7 @@ mod tests {
         s.begin_turn("x");
         s.apply_event(env(Event::Error {
             error: "boom".into(),
+            token_usage: None,
         }));
         assert!(s.goal.is_none());
         s.goal = Some(GoalState {

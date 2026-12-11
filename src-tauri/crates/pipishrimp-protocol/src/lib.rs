@@ -706,6 +706,10 @@ pub enum Event {
     },
     Error {
         error: String,
+        /// What the failed turn spent (it was paid for even though it failed). Absent from
+        /// older cores and from errors outside a turn.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_usage: Option<TokenUsage>,
     },
     /// Orchestrator mode: a worker agent was spawned. Its own events (text, tool calls...) flow
     /// under its own session id, given here as `agentSessionId` (NOT `sessionId`, which the event

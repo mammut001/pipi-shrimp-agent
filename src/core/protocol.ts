@@ -339,7 +339,7 @@ export type CoreEventBody =
       summarizedMessages: number;
     }
   | { type: 'turn_complete'; tokenUsage?: TokenUsageWire | null }
-  | { type: 'error'; error: string }
+  | { type: 'error'; error: string; tokenUsage?: TokenUsageWire | null }
   // Orchestrator mode. The envelope `sessionId` is the PARENT session for these four; a worker's
   // own text/tool events flow under its `agentSessionId`. agent_activity, agent_finished and
   // cost_update carry `turnId: null`, so only CoreClient.onEvent listeners see them.

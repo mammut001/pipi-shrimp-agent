@@ -1199,7 +1199,7 @@ impl Fold {
                 self.terminal = Some(Terminal::Done);
                 None
             }
-            Event::Error { error } => {
+            Event::Error { error, .. } => {
                 self.terminal = Some(Terminal::Failed(error.clone()));
                 None
             }

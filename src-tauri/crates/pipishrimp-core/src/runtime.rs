@@ -1183,7 +1183,10 @@ impl SessionRuntime {
                 });
             }
             Outcome::Failed(error) => {
-                emitter.emit(Event::Error { error });
+                emitter.emit(Event::Error {
+                    error,
+                    token_usage: Some(usage),
+                });
             }
         }
     }
@@ -1545,7 +1548,7 @@ impl TurnCtx {
             match self.rt.inner.hub.take_results_message(&self.state.id) {
                 Some((block, n)) => {
                     self.emitter.emit(Event::StatusUpdate {
-                        message: format!("{n} agent result(s) delivered to the orchestrator"),
+                        message: format!("{n} agent result(s) {AGENT_RESULTS_DELIVERED}"),
                     });
                     text = if text.trim().is_empty() {
                         block
@@ -2525,6 +2528,10 @@ pub fn finish_check(
 
 /// `status_update` when the finish check asked for one more step: the answer that follows
 /// replaces the one before it.
+/// End of the `status_update` that opens an orchestrator continuation turn ("2 agent result(s)
+/// delivered to the orchestrator"); clients waiting for that turn key on it.
+pub const AGENT_RESULTS_DELIVERED: &str = "delivered to the orchestrator";
+
 pub const FINISH_CHECK_STATUS: &str = "checking the answer: one more step";
 
 /// `status_update` when a `turn.inject` message reached the model.
