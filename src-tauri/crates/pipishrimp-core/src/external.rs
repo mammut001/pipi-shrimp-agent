@@ -293,6 +293,9 @@ pub fn run_limited(
     })
 }
 
+/// Author of our bookkeeping commits (see `git`).
+const CHECKPOINT_AUTHOR: &str = "pipishrimp-relay";
+
 pub fn git(dir: &Path, args: &[&str]) -> String {
     let mut c = Command::new("git");
     c.current_dir(dir)
@@ -523,11 +526,25 @@ impl Worktree {
         let tip = git(&self.path, &["rev-parse", &self.branch])
             .trim()
             .to_string();
+        // Commits the agent created (its HEAD log): not the ones it only checked out, which are
+        // someone else's and safe where they are.
+        let Some(log) = git_checked(&self.path, &["reflog", "--format=%H %gs", "HEAD"]) else {
+            return (self.kept.lock().unwrap().clone(), false);
+        };
+        if log.trim().is_empty() {
+            // No HEAD log (core.logAllRefUpdates=false): nothing can be verified.
+            return (self.kept.lock().unwrap().clone(), false);
+        }
         let mut cands: Vec<String> = Vec::new();
-        for line in git(&self.path, &["reflog", "--format=%H", "HEAD"]).lines() {
-            let sha = line.trim().to_string();
-            if !sha.is_empty() && !cands.contains(&sha) {
-                cands.push(sha);
+        for line in log.lines() {
+            let Some((sha, what)) = line.trim().split_once(' ') else {
+                continue;
+            };
+            let made = ["commit", "merge", "rebase", "cherry-pick", "revert", "am"]
+                .iter()
+                .any(|k| what.starts_with(k));
+            if made && !cands.iter().any(|c| c == sha) {
+                cands.push(sha.to_string());
             }
         }
         // Commits the reflog reaches that our branch and the kept refs do not.
@@ -695,7 +712,26 @@ impl Worktree {
                 &self.path.to_string_lossy(),
             ],
         );
-        git(&self.repo, &["branch", "-D", &self.branch]);
+        // The branch goes only when it holds nothing but our own bookkeeping commits: commits the
+        // agent made that add up to no change (one and its revert) are still its work.
+        if !self.branch_has_agent_commits() {
+            git(&self.repo, &["branch", "-D", &self.branch]);
+        }
+    }
+
+    /// Our branch has commits after the base that are not our checkpoints.
+    pub fn branch_has_agent_commits(&self) -> bool {
+        match git_checked(
+            &self.repo,
+            &[
+                "log",
+                "--format=%an",
+                &format!("{}..{}", self.base, self.branch),
+            ],
+        ) {
+            Some(o) => o.lines().any(|a| a.trim() != CHECKPOINT_AUTHOR),
+            None => true,
+        }
     }
 }
 
@@ -909,8 +945,16 @@ pub fn run_task(
         _ if files.is_empty() => {
             let (kept, all) = wt.keep_stray_commits();
             if all {
+                let branch_kept = wt.branch_has_agent_commits();
                 wt.discard();
-                summary.push_str("it changed no files, so nothing was kept.");
+                if branch_kept {
+                    summary.push_str(&format!(
+                        "its commits add up to no change, so no files changed; they stay on branch {} (look: git log -p {}..{}).",
+                        wt.branch, wt.base, wt.branch
+                    ));
+                } else {
+                    summary.push_str("it changed no files, so nothing was kept.");
+                }
             } else {
                 summary.push_str(&format!(
                     "it changed no files on its branch, but it left commits elsewhere that are not all kept as refs, so its worktree is kept: {}",
@@ -1377,6 +1421,23 @@ mod tests {
         assert!(
             x_kept || r.summary.contains("worktree is kept"),
             "commit X was lost: {}",
+            r.summary
+        );
+        // A commit and its revert: no change in the end, but the commits are its work.
+        let (r, repo) = run_fake_in(
+            |_| {},
+            "echo w > w.txt && git add w.txt && git -c user.name=a -c user.email=a@a commit -qm X && git -c user.name=a -c user.email=a@a revert -q --no-edit HEAD && echo undone",
+        );
+        let branch = r
+            .summary
+            .split_whitespace()
+            .find(|w| w.starts_with("relay/"))
+            .unwrap_or_else(|| panic!("{}", r.summary))
+            .trim_end_matches([',', '.', ')', ':'])
+            .to_string();
+        assert!(
+            git(repo.path(), &["log", "--format=%s", &branch]).contains("X"),
+            "{}",
             r.summary
         );
         // Committed on our branch, then went back to look at the original code: the work stays.
