@@ -235,3 +235,43 @@ Paired (fixes minus base): pass +0.012 [-0.031, +0.061], cost -0.0001 [-0.0005, 
   `timeout` is taken as seconds, or as milliseconds when over an hour.
 - Left as they are: editing with identical old and new text (5), a folder that does not exist (3), writing to
   /tmp outside the work directory (2). The error messages already say what to do.
+
+## 2026-12-11 · E5: telling the model to use python3: the error goes, the cost gap is noise
+
+- Question: Sonnet 5.5 called `python` (not installed on the bench machine, only `python3`) in about 1 of 6 runs
+  (27 of 164 in E1, 20 of 82 in E3); each costs one request on "command not found". Haiku almost never does.
+  Change on `fix/backlog-small`: the environment block gets one line, only where it applies:
+  "- Python: `python3` (there is no `python` command)" (15 tokens; checked: every run's first request was exactly
+  15 tokens larger). The binary also carries E4's tool-argument fixes.
+- Setup: dev split (82 tasks), Sonnet 5.5, 1 run per task, against a control arm with main's binary run the same
+  day (E1's "off" arm from the day before is shown for scale). $3.63 + $3.25.
+
+| arm | pass | $/run | requests/run | median time | `python: command not found` |
+|---|---|---|---|---|---|
+| E1 off (main, day before) | 67/82 | 0.0412 | 6.2 | 17 s | 12 runs |
+| control (main, same day) | 69/82 | 0.0396 | 6.1 | 19 s | 12 runs |
+| python3 line | 69/82 | 0.0442 | 6.5 | 17 s | 0 runs |
+
+Paired (python3 line minus control): pass 0.000 [-0.061, +0.061], **cost +0.0047 [+0.0004, +0.0101]**, requests
++0.46 [-0.01, +1.04], seconds -1.0 [-10.5, +6.2].
+
+- The cost gap is significant on paper, so it was traced. It is five long runs (+4 to +13 requests each, together
+  more than the whole difference); 26 tasks took more requests, 22 fewer, 34 the same. One reader per task compared
+  both transcripts and two more tried to refute each reading: all five are ordinary run-to-run variance (a wrong
+  first hypothesis, a failed first fix, a shell glob that matched other runs' folders), none touched `python`,
+  the python3 line or any changed tool argument. Main against itself moved $0.0016 per run between two days.
+- Reading: with 1 run per task, a Sonnet arm's cost is decided by its few longest runs, so a ±10% cost
+  difference on 82 runs is within noise even when the bootstrap interval excludes 0; cost claims need 2+ runs per
+  task or a look at what the extra requests did. The change does what it is for (12 failed calls to 0) and is kept.
+
+## 2026-12-11 · Review of the tool-argument fixes
+
+- A multi-agent review of `fix/backlog-small` (4 reviewers, every finding challenged by 3 skeptics, 46 agents)
+  upheld 10 findings in the new code, all fixed in 6d7d20a. The one that mattered: the `timeout` rewrite ran after the
+  approval preview had recorded the arguments, so an approved network or long command sent with `timeout` would
+  have failed as an approval mismatch (the bench runs unattended and never asked, so E4 could not see it; a test
+  now covers it and fails without the fix). Others: read_file's `end` alias read from line 1 when the start had
+  another name; dropping every unknown key hid the range the model meant; a multi-folder search silently left out a
+  part outside the work folder; grep's per-folder results contradicted each other; a test failed on macOS only.
+- Lesson: an argument rewrite has to run before anything that records the arguments (approval, logging), not
+  just before validation.
