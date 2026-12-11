@@ -301,23 +301,38 @@ fn name_segment(reason: &str, segment: &str) -> String {
 /// a `#` comment is not a continuation, and the line after it must still be seen.
 fn join_continuations(command: &str) -> String {
     let mut out = String::with_capacity(command.len());
+    // Whether the current line has a `#` that starts a word: a comment, where a backslash at the
+    // end does not continue the line. (Quotes are not tracked; a `#` inside one only means a
+    // join is skipped, and the command as written is checked anyway.)
+    let mut comment = false;
+    let mut prev: Option<char> = None;
     let mut backslashes = 0usize;
     let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\\' {
             backslashes += 1;
             out.push(c);
+            prev = Some(c);
             continue;
         }
         let crlf = c == '\r' && chars.peek() == Some(&'\n');
-        if (c == '\n' || crlf) && backslashes % 2 == 1 {
-            out.pop();
-            if crlf {
-                chars.next();
+        if c == '\n' || crlf {
+            if backslashes % 2 == 1 && !comment {
+                out.pop();
+                if crlf {
+                    chars.next();
+                }
+                backslashes = 0;
+                continue;
             }
-        } else {
-            out.push(c);
+            comment = false;
+        } else if c == '#'
+            && prev.is_none_or(|p| p.is_whitespace() || matches!(p, ';' | '&' | '|' | '('))
+        {
+            comment = true;
         }
+        out.push(c);
+        prev = Some(c);
         backslashes = 0;
     }
     out
@@ -554,6 +569,13 @@ mod tests {
         // A backslash ending a comment is not a continuation: the next line runs on its own.
         assert!(cmd("# clean up the old build \\\nrm -rf build").is_some());
         assert!(cmd("ls # tidy \\\nrm -rf build").is_some());
+        // A comment line ending in a backslash, then a real continuation.
+        assert!(cmd("# reset the tree \\\ngit reset \\\n  --hard HEAD~3").is_some());
+        assert!(cmd("# cleanup \\\ngit push origin main \\\n --force").is_some());
+        assert_eq!(
+            join_continuations("# note \\\ngit reset \\\n--hard"),
+            "# note \\\ngit reset --hard"
+        );
     }
 
     #[test]
