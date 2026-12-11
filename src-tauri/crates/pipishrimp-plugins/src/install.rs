@@ -262,33 +262,46 @@ pub fn install(
         return Ok(None);
     }
 
+    // A lock that cannot be read is not replaced by one with only this plugin (every other
+    // plugin's checksum and source would be lost): stop before anything changes.
+    let mut lock = load_lock(paths)?;
     let plugin_dir = paths.plugin_dir(&name);
     fs::create_dir_all(&plugin_dir)?;
-    if exists {
-        remove_version_dir(&target)?;
+    // The new copy is made and checked next to the old one first; the installed version is
+    // replaced only once it is ready (a failed copy used to leave no version at all).
+    let tmp = plugin_dir.join(format!(".install-{version}-{}", std::process::id()));
+    if fs::symlink_metadata(&tmp).is_ok() {
+        remove_version_dir(&tmp)?;
     }
-    if opts.link {
+    let staged: Result<()> = if opts.link {
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&canon_src, &target)?;
-    } else {
-        let tmp = plugin_dir.join(format!(".install-{version}-{}", std::process::id()));
-        if tmp.exists() {
-            fs::remove_dir_all(&tmp)?;
+        {
+            std::os::unix::fs::symlink(&canon_src, &tmp).map_err(Into::into)
         }
-        let res = copy_tree(&canon_src, &tmp).and_then(|_| {
+        #[cfg(not(unix))]
+        {
+            Err(anyhow!("--link needs a unix system"))
+        }
+    } else {
+        copy_tree(&canon_src, &tmp).and_then(|_| {
             let copied = sha256_tree(&tmp)?;
             if copied != sha {
                 bail!("package changed while it was being copied; try again");
             }
-            fs::rename(&tmp, &target).map_err(Into::into)
-        });
-        if let Err(e) = res {
-            let _ = fs::remove_dir_all(&tmp);
-            return Err(e);
+            Ok(())
+        })
+    };
+    let res = staged.and_then(|_| {
+        if exists {
+            remove_version_dir(&target)?;
         }
+        fs::rename(&tmp, &target).map_err(Into::into)
+    });
+    if let Err(e) = res {
+        let _ = remove_version_dir(&tmp);
+        return Err(e);
     }
 
-    let mut lock = load_lock(paths).unwrap_or_default();
     lock.plugins
         .retain(|e| !(e.name == name && e.version == version));
     lock.plugins.push(LockEntry {
@@ -397,7 +410,7 @@ pub fn remove(paths: &Paths, name: &str) -> Result<()> {
     if state.plugins.remove(name).is_none() {
         bail!("plugin '{name}' is not installed");
     }
-    let mut lock = load_lock(paths).unwrap_or_default();
+    let mut lock = load_lock(paths)?;
     lock.plugins.retain(|e| e.name != name);
     save_state(paths, &state)?;
     save_lock(paths, &lock)?;

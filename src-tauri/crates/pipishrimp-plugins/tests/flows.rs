@@ -231,6 +231,48 @@ fn same_version_needs_force_and_new_version_is_pinned() {
 }
 
 #[test]
+fn a_corrupted_lock_stops_install_and_remove_instead_of_being_replaced() {
+    let e = env();
+    install_yes(&e, &fixture());
+    let lock = e.paths.lock_file();
+    fs::write(&lock, "this is not toml = [").unwrap();
+    let t = tempfile::tempdir().unwrap();
+    let other = make_pkg(t.path(), "other-plugin", "1.0.0", &["hi"], None);
+    let mut out = Vec::new();
+    let err = install(&e.paths, &other, opts(Consent::Yes), &mut out).unwrap_err();
+    assert!(err.to_string().contains("corrupted"), "{err}");
+    assert_eq!(
+        fs::read_to_string(&lock).unwrap(),
+        "this is not toml = [",
+        "the lock was rewritten"
+    );
+    assert!(!e.paths.plugin_dir("other-plugin").exists());
+    assert!(remove(&e.paths, "docs-skills").is_err());
+    assert!(e.paths.version_dir("docs-skills", "1.0.0").is_dir());
+}
+
+#[test]
+fn force_reinstall_keeps_the_installed_version_until_the_new_copy_is_ready() {
+    let e = env();
+    install_yes(&e, &fixture());
+    let mut o = opts(Consent::Yes);
+    o.force = true;
+    let mut out = Vec::new();
+    assert!(install(&e.paths, &fixture(), o, &mut out)
+        .unwrap()
+        .is_some());
+    let dir = e.paths.version_dir("docs-skills", "1.0.0");
+    assert!(dir.is_dir());
+    // no staging copy is left behind
+    let leftovers: Vec<_> = fs::read_dir(e.paths.plugin_dir("docs-skills"))
+        .unwrap()
+        .flatten()
+        .filter(|x| x.file_name().to_string_lossy().starts_with(".install-"))
+        .collect();
+    assert!(leftovers.is_empty());
+}
+
+#[test]
 fn install_rejects_bad_packages() {
     let e = env();
     let t = tempfile::tempdir().unwrap();
