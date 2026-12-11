@@ -292,15 +292,33 @@ pub fn install(
             Ok(())
         })
     };
+    // Swap: the old version is moved aside, the new one moved in, the old one deleted last; on a
+    // failure the old one is put back, so the plugin is never left half there.
+    let backup = plugin_dir.join(format!(".old-{version}-{}", std::process::id()));
     let res = staged.and_then(|_| {
-        if exists {
-            remove_version_dir(&target)?;
+        if fs::symlink_metadata(&backup).is_ok() {
+            remove_version_dir(&backup)?;
         }
-        fs::rename(&tmp, &target).map_err(Into::into)
+        let moved_aside = exists && fs::rename(&target, &backup).is_ok();
+        if exists && !moved_aside {
+            bail!("cannot replace the installed version {version}: it could not be moved aside");
+        }
+        match fs::rename(&tmp, &target) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if moved_aside {
+                    let _ = fs::rename(&backup, &target);
+                }
+                Err(e.into())
+            }
+        }
     });
     if let Err(e) = res {
         let _ = remove_version_dir(&tmp);
         return Err(e);
+    }
+    if fs::symlink_metadata(&backup).is_ok() {
+        let _ = remove_version_dir(&backup);
     }
 
     lock.plugins

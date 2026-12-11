@@ -122,16 +122,21 @@ pub fn branch_exists(repo: &Path, branch: &str) -> bool {
 /// Commit everything in the worktree. `None` when the agent changed nothing since `base`
 /// (a commit the agent made itself is a change too, though the worktree is then clean).
 pub fn commit_all(wt: &Path, message: &str, base: &str, branch: &str) -> Result<Option<String>> {
+    // Where HEAD is, clean or not: a HEAD that is not on top of the base (reset to an older
+    // commit) is no result; one off the experiment branch (detached, another branch) is brought
+    // back onto it, keeping the working tree, so the branch that is kept holds what is scored.
+    let at = head(wt)?;
+    if git(wt, &["merge-base", "--is-ancestor", base, &at]).is_err() {
+        return Ok(None);
+    }
+    let on_branch =
+        git(wt, &["symbolic-ref", "-q", "--short", "HEAD"]).is_ok_and(|b| b.trim() == branch);
+    if !on_branch {
+        git(wt, &["checkout", "-q", "-B", branch])?;
+    }
     git(wt, &["add", "-A"])?;
     if git(wt, &["status", "--porcelain"])?.is_empty() {
-        let at = head(wt)?;
-        // Its own commit counts only on the experiment branch and on top of the base: a HEAD
-        // moved elsewhere (detached, another branch, reset to an older commit) is not a result
-        // that the branch holds.
-        let on_branch =
-            git(wt, &["symbolic-ref", "-q", "--short", "HEAD"]).is_ok_and(|b| b.trim() == branch);
-        let on_base = git(wt, &["merge-base", "--is-ancestor", base, &at]).is_ok();
-        return Ok((at != base && on_branch && on_base).then_some(at));
+        return Ok((at != base).then_some(at));
     }
     git(
         wt,
@@ -319,16 +324,34 @@ mod tests {
             .unwrap()
             .expect("its own commit");
         assert_ne!(own, base);
-        // ... but not when HEAD left the experiment branch (detached here)
+        worktree_remove(d.path(), &wt2);
+
+        // HEAD detached with a commit and one more edit left: the branch ends up holding both
+        let wt3 = d.path().join("wt/exp-3");
+        worktree_add(d.path(), &wt3, Some("research/exp-3"), &base).unwrap();
         sh(
-            &wt2,
-            "git checkout -q --detach && git -c user.name=a -c user.email=a@a commit -q --allow-empty -m off",
+            &wt3,
+            "git checkout -q --detach && echo 4 > a.txt && git -c user.name=a -c user.email=a@a commit -qam off && echo 5 > b.txt",
         );
+        let sha = commit_all(&wt3, "exp 3", &base, "research/exp-3")
+            .unwrap()
+            .expect("a commit");
         assert_eq!(
-            commit_all(&wt2, "exp 2", &base, "research/exp-2").unwrap(),
+            git(d.path(), &["rev-parse", "research/exp-3"])
+                .unwrap()
+                .trim(),
+            sha
+        );
+        worktree_remove(d.path(), &wt3);
+        // reset to an older commit than the base is no result
+        let wt4 = d.path().join("wt/exp-4");
+        worktree_add(d.path(), &wt4, Some("research/exp-4"), &own).unwrap();
+        sh(&wt4, "git reset -q --hard HEAD~1 && echo 9 > c.txt");
+        assert_eq!(
+            commit_all(&wt4, "exp 4", &own, "research/exp-4").unwrap(),
             None
         );
-        worktree_remove(d.path(), &wt2);
+        worktree_remove(d.path(), &wt4);
     }
 
     #[test]

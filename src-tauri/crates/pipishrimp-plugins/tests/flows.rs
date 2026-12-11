@@ -267,7 +267,10 @@ fn force_reinstall_keeps_the_installed_version_until_the_new_copy_is_ready() {
     let leftovers: Vec<_> = fs::read_dir(e.paths.plugin_dir("docs-skills"))
         .unwrap()
         .flatten()
-        .filter(|x| x.file_name().to_string_lossy().starts_with(".install-"))
+        .filter(|x| {
+            let n = x.file_name().to_string_lossy().to_string();
+            n.starts_with(".install-") || n.starts_with(".old-")
+        })
         .collect();
     assert!(leftovers.is_empty());
 }
