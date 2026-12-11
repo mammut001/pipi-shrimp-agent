@@ -1223,6 +1223,10 @@ async fn handle_action(
             Command::Model(Some(id)) if chat.model.as_deref() == Some(id.as_str()) => {
                 chat.notice(format!("already using {id}"))
             }
+            // The running turn keeps its model: switching now would price it at the new one.
+            Command::Model(Some(_)) if chat.busy => {
+                chat.notice("a turn is running: /model when it is done")
+            }
             Command::Model(Some(id)) => {
                 chat.set_price(price_of(&id), cache_price_of(&id));
                 chat.model = Some(id.clone());
@@ -1450,9 +1454,13 @@ async fn handle_action(
                     },
                     // Leaving a session while its turn runs would leave that turn working out of
                     // sight, with its permission requests never shown.
-                    Command::Resume(_) | Command::New if chat.busy => chat.notice(
-                        "a turn is running: cancel it (Esc or Ctrl-C) or wait, then switch sessions",
-                    ),
+                    Command::Resume(_) | Command::New
+                        if chat.busy || chat.agents.running_count() > 0 =>
+                    {
+                        chat.notice(
+                            "a turn or worker is running: cancel it (Esc or Ctrl-C) or wait, then switch sessions",
+                        )
+                    }
                     Command::Resume(id) => {
                         match c.session_resume(&id).await {
                             Ok(r) => apply_resume(chat, r),

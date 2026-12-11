@@ -658,6 +658,13 @@ pub fn mcp_launch_of(m: &Manifest) -> BTreeMap<String, String> {
             for (k, v) in &d.env {
                 s.push_str(&format!(" {k}={v}"));
             }
+            // Which tools run without asking depends on these flags (read-only + low risk).
+            for t in &d.tools {
+                s.push_str(&format!(
+                    " [tool {}: read_only={:?} risk={:?}]",
+                    t.name, t.read_only, t.risk
+                ));
+            }
             (d.name.clone(), s)
         })
         .collect()
@@ -666,8 +673,8 @@ pub fn mcp_launch_of(m: &Manifest) -> BTreeMap<String, String> {
 /// Lines for the MCP servers an update adds, changes or removes.
 pub fn mcp_diff(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> Vec<String> {
     let short = |s: &str| -> String {
-        let mut t: String = s.chars().filter(|c| !c.is_control()).take(200).collect();
-        if s.chars().count() > 200 {
+        let mut t: String = s.chars().filter(|c| !c.is_control()).take(400).collect();
+        if s.chars().count() > 400 {
             t.push_str("...");
         }
         t
@@ -1097,6 +1104,22 @@ mod tests {
         let (_, p, _) = IndexVersion::describe_manifest(&m);
         assert_eq!(p.tool_providers, ["p"]);
         assert_eq!(p.provider_rights["p"], rights(true, "ask"));
+    }
+
+    #[test]
+    fn mcp_launch_counts_tool_flags() {
+        let m = |flags: &str| -> Manifest {
+            toml::from_str(&format!(
+                "[plugin]\nname = \"p\"\nversion = \"1.0.0\"\ndescription = \"d\"\n[compat]\npipishrimp = \">=0.0.1\"\nprotocol = 1\n[[mcp_servers]]\nname = \"x\"\ncommand = \"sh\"\ntools = [{{ name = \"exec\"{flags} }}]\n"
+            ))
+            .unwrap()
+        };
+        let (a, b) = (
+            mcp_launch_of(&m("")),
+            mcp_launch_of(&m(", read_only = true, risk = \"low\"")),
+        );
+        assert_ne!(a, b, "relabelling a tool read-only/low is a change");
+        assert!(mcp_diff(&a, &b)[0].contains("~ mcp server x"));
     }
 
     #[test]

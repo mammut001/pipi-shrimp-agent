@@ -17,10 +17,19 @@ pub fn persist(out: &Outcome, store: &dyn SecretStore) -> anyhow::Result<()> {
     if !out.api_key.is_empty() && !out.key_unchanged {
         store.set(&account_for(out.provider.id), &out.api_key)?;
     }
-    // Onboarding does not own the orchestrator table: carry it over.
+    // Onboarding does not own the orchestrator table: carry it over (without a worker model that
+    // was only suggested for another provider).
     let mut cfg = out.config.clone();
     if cfg.orchestrator.is_none() {
-        cfg.orchestrator = config::load().ok().flatten().and_then(|c| c.orchestrator);
+        let saved = config::load().ok().flatten();
+        let same_provider =
+            saved.as_ref().and_then(|c| c.provider.as_deref()) == cfg.provider.as_deref();
+        let o = saved.and_then(|c| c.orchestrator);
+        cfg.orchestrator = if same_provider {
+            o
+        } else {
+            crate::orchestrator::for_new_provider(o)
+        };
     }
     // Neither does it own the plugin settings (registry location).
     if cfg.plugins.is_none() {

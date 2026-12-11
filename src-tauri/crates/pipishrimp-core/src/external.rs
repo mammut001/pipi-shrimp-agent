@@ -378,9 +378,18 @@ impl Worktree {
             .as_ref()
             .is_ok_and(|o| o.exit == Some(0) && !o.timed_out);
         if !ok || !path.exists() {
+            // A killed `worktree add` leaves its entry locked ("initializing"): unlock, and force
+            // twice (removes locked ones), before the branch can go.
+            git(&repo, &["worktree", "unlock", &path.to_string_lossy()]);
             git(
                 &repo,
-                &["worktree", "remove", "--force", &path.to_string_lossy()],
+                &[
+                    "worktree",
+                    "remove",
+                    "--force",
+                    "--force",
+                    &path.to_string_lossy(),
+                ],
             );
             let _ = std::fs::remove_dir_all(&path);
             git(&repo, &["worktree", "prune"]);
@@ -484,21 +493,33 @@ impl Worktree {
             .is_empty()
     }
 
-    /// The newest commit this worktree's HEAD was on (its own reflog) that holds changes, is the
-    /// agent's own and is not already on our branch.
+    /// The newest commit the agent made on a detached HEAD (this worktree's own HEAD log) that
+    /// holds changes, is its own and is not on our branch. Commits made on a branch and then
+    /// reset away, or on a branch it deleted, were thrown away on purpose and stay so.
     fn commit_it_left(&self) -> Option<String> {
-        git(&self.path, &["reflog", "--format=%H", "HEAD"])
-            .lines()
-            .map(str::trim)
-            .filter(|sha| !sha.is_empty() && *sha != self.base)
-            .find(|sha| {
-                !self.is_ancestor(sha, "HEAD")
-                    && self.only_new_commits(sha)
-                    && !git(&self.path, &["diff", "--name-only", &self.base, sha])
-                        .trim()
-                        .is_empty()
-            })
-            .map(str::to_string)
+        let log = git(&self.path, &["reflog", "--format=%H %gs", "HEAD"]);
+        let mut detached = false;
+        let mut made = Vec::new();
+        // Oldest first: follow when HEAD was detached.
+        for line in log.lines().rev() {
+            let Some((sha, what)) = line.trim().split_once(' ') else {
+                continue;
+            };
+            if let Some(moved) = what.strip_prefix("checkout: moving from ") {
+                let to = moved.rsplit(" to ").next().unwrap_or("");
+                detached =
+                    to == "HEAD" || (to.len() >= 7 && to.chars().all(|c| c.is_ascii_hexdigit()));
+            } else if detached && what.starts_with("commit") {
+                made.push(sha.to_string());
+            }
+        }
+        made.into_iter().rev().find(|sha| {
+            !self.is_ancestor(sha, "HEAD")
+                && self.only_new_commits(sha)
+                && !git(&self.path, &["diff", "--name-only", &self.base, sha])
+                    .trim()
+                    .is_empty()
+        })
     }
 
     fn is_ancestor(&self, a: &str, b: &str) -> bool {
@@ -545,7 +566,9 @@ impl Worktree {
                     .lines()
                     .any(|l| l.contains(&format!(" to {b}")) || l.ends_with(&format!(" {b}")))
             })
-            .filter(|b| self.descends_from_base(b))
+            // Only the agent's own commits on top of the base (not a branch git made from a
+            // remote one, which carries other people's work).
+            .filter(|b| self.only_new_commits(b))
             .filter(|b| {
                 !git(&self.path, &["diff", "--name-only", &self.base, b])
                     .trim()
@@ -1084,6 +1107,51 @@ mod tests {
             "{}",
             r.summary
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_remote_branch_visited_and_left_is_not_adopted_and_discarded_commits_stay_discarded() {
+        // It switches to a branch made from someone else's commits and back, changing nothing.
+        let (r, _repo) = run_fake_in(
+            |p| {
+                git(p, &["checkout", "-q", "-b", "tmp"]);
+                std::fs::write(p.join("b.txt"), "theirs\n").unwrap();
+                git(p, &["add", "-A"]);
+                let mut c = Command::new("git");
+                c.current_dir(p)
+                    .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+                    .env("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z")
+                    .args([
+                        "-c",
+                        "user.name=o",
+                        "-c",
+                        "user.email=o@o",
+                        "commit",
+                        "-qm",
+                        "theirs",
+                    ]);
+                assert_eq!(
+                    run_limited(c, Duration::from_secs(30), None).unwrap().exit,
+                    Some(0)
+                );
+                git(p, &["update-ref", "refs/remotes/origin/develop", "tmp"]);
+                git(p, &["checkout", "-q", "-"]);
+                git(p, &["branch", "-D", "tmp"]);
+            },
+            "git switch -q -c develop origin/develop && git switch -q - && echo looked around",
+        );
+        assert!(
+            !r.summary.contains("committed on its own branch develop"),
+            "{}",
+            r.summary
+        );
+        assert!(!r.summary.contains("b.txt"), "{}", r.summary);
+        // It commits an attempt, then resets it away: nothing is kept.
+        let r = run_fake(
+            "echo y > a.txt && git -c user.name=a -c user.email=a@a commit -qam try && git reset -q --hard HEAD~1 && echo no change needed",
+        );
+        assert!(r.summary.contains("it changed no files"), "{}", r.summary);
     }
 
     #[cfg(unix)]

@@ -116,6 +116,8 @@ struct Conn {
     bucket: Option<Mutex<TokenBucket>>,
     /// Provider tools this connection attached (dropped on disconnect).
     provider: Mutex<Option<ProviderHandle>>,
+    /// Compactions a plugin may run at once (its turn limit; they are model requests too).
+    compactions: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl Conn {
@@ -140,6 +142,11 @@ impl Conn {
                     s.limits.rate_per_sec,
                 ))
             }),
+            compactions: scope.as_ref().map(|s| {
+                Arc::new(tokio::sync::Semaphore::new(
+                    s.limits.max_concurrent_turns.max(1) as usize,
+                ))
+            }),
             scope,
             provider: Mutex::new(None),
         })
@@ -149,9 +156,9 @@ impl Conn {
 /// One line read from the peer.
 enum Line {
     Ok(String),
-    /// Longer than the limit; the rest of it was discarded. Holds the start of the line (enough
-    /// to see the id of an answer).
-    TooLong(String),
+    /// Longer than the limit; the rest of it was discarded. Holds the start and the end of the
+    /// line (where the id of an answer is).
+    TooLong(String, String),
     /// A complete line that is not valid UTF-8: answered with a parse error, the connection stays.
     NotUtf8,
     Eof,
@@ -159,18 +166,32 @@ enum Line {
 
 /// `read_line` with a size cap: a line over `max` bytes is skipped without
 /// buffering it. Like `lines()`, a final unterminated line is returned.
-/// The string id of a JSON-RPC answer from the start of its line (`{"jsonrpc":"2.0","id":"cap-3",
-/// "result":...`): only for a line with no `method` before the id, as answers have none.
-fn answer_id(head: &str) -> Option<String> {
-    let at = head.find("\"id\"")?;
-    if head[..at].contains("\"method\"") {
-        return None;
+/// The string id of a JSON-RPC answer from the start or the end of its line: the top-level `id`
+/// comes before `result`/`error` (`{"jsonrpc":"2.0","id":"cap-3","result":...`) or after them
+/// (`...,"id":"cap-3"}`). Never for a line with a `method` (a request, not an answer).
+fn answer_id(head: &str, tail: &str) -> Option<String> {
+    let id_at = |s: &str, at: usize| -> Option<String> {
+        let rest = s[at + 4..].trim_start().strip_prefix(':')?.trim_start();
+        let rest = rest.strip_prefix('"')?;
+        let end = rest.find('"')?;
+        let id = &rest[..end];
+        (!id.is_empty() && !id.contains('\\')).then(|| id.to_string())
+    };
+    if let Some(at) = head.find("\"id\"") {
+        let before = &head[..at];
+        if before.contains("\"method\"") {
+            return None;
+        }
+        if !before.contains("\"result\"") && !before.contains("\"error\"") {
+            return id_at(head, at);
+        }
     }
-    let rest = head[at + 4..].trim_start().strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    let id = &rest[..end];
-    (!id.is_empty() && !id.contains('\\')).then(|| id.to_string())
+    // After the payload: the last `"id"` of the line, followed only by the closing brace.
+    let at = tail.rfind("\"id\"")?;
+    let after = &tail[at..];
+    let id = id_at(tail, at)?;
+    let close = after.find(&format!("\"{id}\""))? + id.len() + 2;
+    (after[close..].trim() == "}").then_some(id)
 }
 
 async fn read_line_bounded<R: AsyncBufRead + Unpin>(
@@ -180,15 +201,22 @@ async fn read_line_bounded<R: AsyncBufRead + Unpin>(
     const HEAD: usize = 512;
     let mut buf: Vec<u8> = Vec::new();
     let mut head: Vec<u8> = Vec::new();
+    let mut tail: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
     let mut overflow = false;
     let mut any = false;
-    let too_long = |head: &[u8]| Line::TooLong(String::from_utf8_lossy(head).into_owned());
+    let too_long = |head: &[u8], tail: &std::collections::VecDeque<u8>| {
+        let t: Vec<u8> = tail.iter().copied().collect();
+        Line::TooLong(
+            String::from_utf8_lossy(head).into_owned(),
+            String::from_utf8_lossy(&t).into_owned(),
+        )
+    };
     loop {
         let chunk = r.fill_buf().await?;
         if chunk.is_empty() {
             return Ok(match (any, overflow) {
                 (false, _) => Line::Eof,
-                (true, true) => too_long(&head),
+                (true, true) => too_long(&head, &tail),
                 (true, false) => finish_line(buf),
             });
         }
@@ -201,6 +229,14 @@ async fn read_line_bounded<R: AsyncBufRead + Unpin>(
             let n = (HEAD - head.len()).min(take);
             head.extend_from_slice(&chunk[..n]);
         }
+        for b in &chunk[..take] {
+            if *b != b'\n' {
+                tail.push_back(*b);
+                if tail.len() > HEAD {
+                    tail.pop_front();
+                }
+            }
+        }
         if !overflow {
             if buf.len() + take > max.saturating_add(1) {
                 overflow = true;
@@ -212,7 +248,7 @@ async fn read_line_bounded<R: AsyncBufRead + Unpin>(
         r.consume(take);
         if done {
             return Ok(if overflow {
-                too_long(&head)
+                too_long(&head, &tail)
             } else {
                 finish_line(buf)
             });
@@ -308,10 +344,10 @@ where
     loop {
         let line = match read_line_bounded(&mut reader, max_line).await {
             Ok(Line::Ok(l)) => l,
-            Ok(Line::TooLong(head)) => {
+            Ok(Line::TooLong(head, tail)) => {
                 // An answer to one of our calls (`capability.invoke`) that is too large: fail that
                 // call now, or it waits for its full timeout for an answer that never comes.
-                if let Some(id) = answer_id(&head) {
+                if let Some(id) = answer_id(&head, &tail) {
                     link.handle_response(&json!({
                         "id": id,
                         "error": {
@@ -539,10 +575,24 @@ async fn handle_line(
         if let Err(RpcFail(code, msg)) = require_owned(runtime, conn, &c.session_id) {
             return Some(err_response(Some(&req.id), code, msg));
         }
+        let permit = match &conn.compactions {
+            None => None,
+            Some(sem) => match sem.clone().try_acquire_owned() {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    return Some(err_response(
+                        Some(&req.id),
+                        error_code::LIMIT_EXCEEDED,
+                        "too many compactions at once for this plugin".to_string(),
+                    ))
+                }
+            },
+        };
         let runtime = runtime.clone();
         let out = out_tx.clone();
         let id = req.id.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let reply = match runtime.compact_session(&c.session_id, c.instructions).await {
                 Ok(o) => ok_response(
                     &id,
