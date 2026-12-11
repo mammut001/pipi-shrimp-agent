@@ -382,3 +382,19 @@ cost -0.0120 [-0.0323, +0.0006]. Pooled over both days (2 runs per arm per task)
 - Lesson: for a security check, a fix must be monotonic (only ever add findings to what the old check saw);
   the version that was, "check as written and also joined", stopped producing regressions. Each fix round
   roughly halved the findings; one review was not enough.
+
+## 2026-12-11 · Process note: second bug hunt, and a fix that needed seven review rounds
+
+- Second hunt over the areas the first did not cover (serve protocol, capabilities, external agents, TUI, CLI
+  commands, plugin network): 15 confirmed (2 skeptics each), 13 fixed; one was already fixed on another branch.
+- The fixes for external agents (claude/agy run in a git worktree) went through seven adversarial review rounds,
+  each finding 2-10 new cases, because every version tried to infer from git's reflog which stray commit the agent
+  "meant": detached-HEAD detection by checkout target (git logs what was typed: HEAD~1, a tag, a short sha),
+  rebase entries, amended versions crowding out a cap, merges hiding commits, reverts, a disabled reflog,
+  author-based checkpoint detection broken by `author.name`.
+- What converged: stop guessing. The result is only what is on a branch; every commit the agent made that is not
+  on it is kept as a ref and named in the summary; the worktree is removed only when git confirms everything is
+  covered (failing toward keeping it); our own commits are known by the shas we made.
+- Lesson (for the blog): when a heuristic keeps needing patches, replace it with a rule that cannot lose data and
+  is checked by the tool that owns the data. Also: a commit step chained after a check must be gated on the
+  check's exit code; one run committed despite a failing (flaky) test.
