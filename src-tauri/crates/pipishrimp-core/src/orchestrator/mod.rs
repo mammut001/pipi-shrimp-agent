@@ -1193,6 +1193,10 @@ impl Fold {
                 if message == crate::runtime::TURN_CANCELLED_MESSAGE {
                     self.saw_cancelled = true;
                 }
+                // The model was asked again: the text since the last step was the dropped attempt.
+                if message.starts_with(crate::runtime::MODEL_RETRY_PREFIX) {
+                    self.buf.clear();
+                }
                 None
             }
             Event::TurnComplete { .. } => {

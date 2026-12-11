@@ -541,11 +541,23 @@ pub async fn run_headless<O: Write, E: Write>(
                 {
                     rep.error(&format!("  ! {message}"));
                 }
-                // The answer after a finish-check reminder, or after the model was asked again,
-                // replaces the one before it.
+                // The model was asked again: only the text of this request (all of it since the
+                // last tool call) belonged to the dropped attempt; earlier steps' text stays.
                 Event::StatusUpdate { message }
-                    if message == pipishrimp_core::FINISH_CHECK_STATUS
-                        || message.starts_with(pipishrimp_core::runtime::MODEL_RETRY_PREFIX) =>
+                    if message.starts_with(pipishrimp_core::runtime::MODEL_RETRY_PREFIX) =>
+                {
+                    if reply.ends_with(last_text.as_str()) {
+                        reply.truncate(reply.len() - last_text.len());
+                    }
+                    last_text.clear();
+                    if human {
+                        rep.close_line();
+                    }
+                    rep.note(&format!("  . {message}"));
+                }
+                // The answer after a finish-check reminder replaces the one before it.
+                Event::StatusUpdate { message }
+                    if message == pipishrimp_core::FINISH_CHECK_STATUS =>
                 {
                     last_text.clear();
                     last_block.clear();
@@ -1176,6 +1188,31 @@ mod tests {
         .await;
         let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
         assert_eq!(last["result"], "Here is the answer.", "{last}");
+    }
+
+    #[tokio::test]
+    async fn a_retry_keeps_the_answer_of_an_earlier_step() {
+        let retry = format!(
+            "{}the reply had a malformed tool call",
+            pipishrimp_core::runtime::MODEL_RETRY_PREFIX
+        );
+        let (_, out, _, _) = run(
+            vec![
+                text("Fixed foo.rs; all tests pass."),
+                call("p1", "update_plan", "{}"),
+                result("p1", "ok", false),
+                Event::StatusUpdate { message: retry },
+                call("p2", "update_plan", "{}"),
+                result("p2", "ok", false),
+                usage(5, 1),
+            ],
+            PermissionMode::AllowAll,
+            vec![],
+            true,
+        )
+        .await;
+        let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(last["result"], "Fixed foo.rs; all tests pass.", "{last}");
     }
 
     #[tokio::test]

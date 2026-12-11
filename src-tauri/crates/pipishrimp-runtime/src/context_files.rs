@@ -222,9 +222,12 @@ pub fn discover(opts: &DiscoverOptions) -> Discovery {
         .home
         .as_deref()
         .map(|h| fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
+    // Without a known home it cannot be told apart, so no repository root is trusted then.
     let repo_root = dirs
         .last()
-        .filter(|d| d.join(".git").exists() && home.as_deref() != Some(d.as_path()))
+        .filter(|d| {
+            d.join(".git").exists() && home.is_some() && home.as_deref() != Some(d.as_path())
+        })
         .cloned();
 
     // Candidates innermost-first (budget goes to the most specific files).

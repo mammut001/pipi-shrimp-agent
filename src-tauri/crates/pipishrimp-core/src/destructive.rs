@@ -296,7 +296,9 @@ fn name_segment(reason: &str, segment: &str) -> String {
 }
 
 /// The command with every line continuation (a backslash right before a newline, not itself
-/// escaped) replaced by a space, as the shell reads it.
+/// escaped) removed, as the shell reads it (`--for\` + newline + `ce` is `--force`). It is only ever
+/// checked in addition to the command as written (see [`command_reason`]): a backslash at the end of
+/// a `#` comment is not a continuation, and the line after it must still be seen.
 fn join_continuations(command: &str) -> String {
     let mut out = String::with_capacity(command.len());
     let mut backslashes = 0usize;
@@ -310,7 +312,6 @@ fn join_continuations(command: &str) -> String {
         let crlf = c == '\r' && chars.peek() == Some(&'\n');
         if (c == '\n' || crlf) && backslashes % 2 == 1 {
             out.pop();
-            out.push(' ');
             if crlf {
                 chars.next();
             }
@@ -322,11 +323,17 @@ fn join_continuations(command: &str) -> String {
     out
 }
 
-/// Why the shell command is destructive, or `None`.
+/// Why the shell command is destructive, or `None`. The command is checked as written and, when
+/// it has line continuations, also with them joined (`git reset \` / `--hard`): joining can only add
+/// a finding, never hide one the lines show on their own.
 pub fn command_reason(command: &str) -> Option<String> {
-    // A backslash-newline joins two lines into one command (`git reset \` / `--hard`).
-    let joined = join_continuations(command);
-    let command = joined.as_str();
+    reason_of(command).or_else(|| {
+        let joined = join_continuations(command);
+        (joined != command).then(|| reason_of(&joined)).flatten()
+    })
+}
+
+fn reason_of(command: &str) -> Option<String> {
     // Split into simple commands on every shell separator and quote, so that
     // `a && rm x`, `$(rm x)`, `bash -c "rm x"` and `xargs rm` are all seen.
     for segment in command.split(|c: char| {
@@ -540,7 +547,13 @@ mod tests {
         }
         // An escaped backslash at the end of a line is not a continuation.
         assert_eq!(join_continuations("echo a\\\\\nrm x"), "echo a\\\\\nrm x");
-        assert_eq!(join_continuations("a \\\nb"), "a  b");
+        assert_eq!(join_continuations("a \\\nb"), "a b");
+        // Inside a word the shell removes it whole.
+        assert!(cmd("git push origin main --for\\\nce").is_some());
+        assert!(cmd("kubectl del\\\nete ns prod").is_some());
+        // A backslash ending a comment is not a continuation: the next line runs on its own.
+        assert!(cmd("# clean up the old build \\\nrm -rf build").is_some());
+        assert!(cmd("ls # tidy \\\nrm -rf build").is_some());
     }
 
     #[test]
