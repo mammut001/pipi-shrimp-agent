@@ -175,15 +175,29 @@ impl Checkpoints {
     }
 
     /// After the write: note how the file looks now (what undo will expect to find). An entry
-    /// for a file the write did not create after all is dropped.
+    /// for a file the turn left as it was is dropped: one the write did not create after all,
+    /// or one whose content still equals the saved copy (a failed `edit_file`). Otherwise a turn
+    /// that changed nothing would be the newest checkpoint, and `/undo` would undo it instead of
+    /// the turn that did change the file.
     pub fn written(&self, session: &str, turn: &str, file: &Path) {
         let Some(dir) = self.existing_turn_dir(session, turn) else {
             return;
         };
         let mut m = Self::read_manifest(&dir);
         let now = fingerprint(file);
-        m.entries
-            .retain(|e| e.path != file || e.existed || now.is_some());
+        let unchanged = |e: &Entry| match &e.blob {
+            Some(blob) => e.existed && now.is_some() && fingerprint(&dir.join(blob)) == now,
+            None => !e.existed && now.is_none(),
+        };
+        let (gone, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut m.entries)
+            .into_iter()
+            .partition(|e| e.path == file && unchanged(e));
+        for e in gone {
+            if let Some(blob) = e.blob {
+                let _ = std::fs::remove_file(dir.join(blob));
+            }
+        }
+        m.entries = kept;
         for e in m.entries.iter_mut().filter(|e| e.path == file) {
             e.after = now.clone();
         }
@@ -389,6 +403,32 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "user work");
         assert_eq!(u.changed_since, std::slice::from_ref(&f));
         assert!(u.removed.is_empty() && u.restored.is_empty());
+    }
+
+    #[test]
+    fn a_failed_edit_of_an_existing_file_leaves_no_checkpoint() {
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let f = work.path().join("a.rs");
+        std::fs::write(&f, "v1").unwrap();
+        let cp = Checkpoints::open(root.path().to_path_buf());
+        write(&cp, "s", "t1", &f, "v2");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // turn 2: edit_file fails (old text not found), the file stays as it is
+        cp.record("s", "t2", &f).unwrap();
+        cp.written("s", "t2", &f);
+        // /undo reverts turn 1, the one that changed the file
+        let u = cp.undo_last("s").unwrap();
+        assert_eq!(u.turn_id, "t1");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "v1");
+        assert!(cp.undo_last("s").is_none());
+        // A turn that changed the file and changed it back also leaves nothing to undo.
+        cp.record("s", "t3", &f).unwrap();
+        std::fs::write(&f, "tmp").unwrap();
+        cp.written("s", "t3", &f);
+        std::fs::write(&f, "v1").unwrap();
+        cp.written("s", "t3", &f);
+        assert!(cp.undo_last("s").is_none());
     }
 
     #[cfg(unix)]
