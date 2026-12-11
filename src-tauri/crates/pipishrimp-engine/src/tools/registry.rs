@@ -74,6 +74,9 @@ impl ToolRegistry {
         if req.name == "read_file" {
             crate::file_ops::coerce_read_range(&mut args);
         }
+        if req.name == "execute_command" {
+            coerce_command_timeout(&mut args);
+        }
 
         if let Some(schema) = &entry.compiled_schema {
             if let Err(errors) = schema.validate(&args) {
@@ -372,3 +375,29 @@ pub fn register_builtin_tools(registry: &mut ToolRegistry) {
 
 #[cfg(test)]
 mod tests;
+
+/// Models trained on other agents send `timeout` instead of `timeoutSecs`; the schema refuses unknown
+/// keys, so the call failed before the handler (which already reads `timeout`) ever ran. A value over an
+/// hour is taken as milliseconds, the unit some agents use.
+fn coerce_command_timeout(args: &mut serde_json::Value) {
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    let Some(t) = obj.remove("timeout") else {
+        return;
+    };
+    if obj.contains_key("timeoutSecs") {
+        return;
+    }
+    let secs = t
+        .as_f64()
+        .or_else(|| t.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+    if let Some(v) = secs.filter(|v| *v > 0.0) {
+        let v = if v > 3600.0 {
+            (v / 1000.0).ceil()
+        } else {
+            v.ceil()
+        };
+        obj.insert("timeoutSecs".into(), serde_json::json!(v as u64));
+    }
+}

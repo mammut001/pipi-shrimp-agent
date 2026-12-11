@@ -460,3 +460,28 @@ async fn read_file_range_packed_into_offset_is_understood() {
 
     let _ = std::fs::remove_dir_all(work_dir);
 }
+
+#[tokio::test]
+async fn execute_command_accepts_a_plain_timeout() {
+    let mut registry = ToolRegistry::new();
+    register_builtin_tools(&mut registry);
+    let work_dir = std::env::temp_dir().join(format!("pipi-registry-timeout-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let wd = work_dir.to_string_lossy().to_string();
+    for timeout in [
+        serde_json::json!(600),
+        serde_json::json!(120000),
+        serde_json::json!("30"),
+    ] {
+        let mut request = make_request(
+            "execute_command",
+            serde_json::json!({"command": "echo timeout-ok", "timeout": timeout}),
+        );
+        request.work_dir = Some(wd.clone());
+        request.source = super::super::ToolExecutionSource::AssistantToolCall;
+        let r = registry.execute_with_context(&request, None).await.unwrap();
+        assert!(!r.is_error, "{timeout}: {}", r.content);
+        assert!(r.content.contains("timeout-ok"), "{}", r.content);
+    }
+    let _ = std::fs::remove_dir_all(work_dir);
+}
