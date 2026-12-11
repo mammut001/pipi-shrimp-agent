@@ -787,3 +787,17 @@ fn models_without_vision_get_a_note_instead_of_tool_images() {
         "image"
     );
 }
+
+#[test]
+fn mythos_takes_a_task_budget_like_fable() {
+    use crate::claude::provider::supports_task_budget;
+    for m in [
+        "claude-mythos-5",
+        "claude-mythos-5-1",
+        "claude-mythos-5-2",
+        "claude-fable-5-2",
+    ] {
+        assert!(supports_task_budget(m), "{m}");
+    }
+    assert!(!supports_task_budget("claude-mythos-6"));
+}

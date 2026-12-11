@@ -502,12 +502,12 @@ pub fn default_effort(model: &str) -> Option<&'static str> {
 }
 
 static CLAUDE_FABLE_5: Lazy<Regex> = Lazy::new(|| {
-    // claude-fable-5, claude-fable-5-1, claude-fable-5.2-20261001
-    Regex::new(r"claude-fable-5(?:[-.](\d{1,2}))?(?:\D|$)").unwrap()
+    // claude-fable-5, claude-fable-5-1, claude-fable-5.2-20261001; Claude Mythos is the same model
+    Regex::new(r"claude-(?:fable|mythos)-5(?:[-.](\d{1,2}))?(?:\D|$)").unwrap()
 });
 
 /// Whether a model accepts `output_config.task_budget` (Anthropic task budgets beta).
-/// Opus 5.x, Fable 5 / 5-1 / 5-2, Sonnet 5.5, Haiku 5.5, Opus 4.7 and 4.8. Sonnet 5 and older
+/// Opus 5.x, Fable (and Mythos) 5 / 5-1 / 5-2, Sonnet 5.5, Haiku 5.5, Opus 4.7 and 4.8. Sonnet 5 and older
 /// models are not listed.
 pub fn supports_task_budget(model: &str) -> bool {
     let model_lower = model.to_lowercase();
