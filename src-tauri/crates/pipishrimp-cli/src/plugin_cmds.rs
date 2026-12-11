@@ -280,7 +280,11 @@ pub fn install_cmd(
         }
         Err(e) => {
             let _ = writeln!(err, "error: {e:#}");
-            if refused {
+            // 2 only for the missing confirmation; a broken or incompatible plugin is a failure (1).
+            if refused
+                && e.to_string()
+                    .starts_with("refusing to install without confirmation")
+            {
                 2
             } else {
                 1
@@ -576,6 +580,38 @@ mod tests {
         for n in ["diff", "mode", "export", "goal", "cd", "permissions"] {
             assert!(r.iter().any(|x| x == n), "{n}");
         }
+    }
+
+    #[test]
+    fn a_broken_plugin_is_a_failure_not_a_missing_confirmation() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: t.path().join("cfg"),
+            data_dir: t.path().join("data"),
+        };
+        let broken = t.path().join("broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("plugin.toml"), "this is not a manifest = [").unwrap();
+        let run = |src: &std::path::Path| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = install_cmd(
+                &paths,
+                src,
+                (false, false, false),
+                false,
+                &mut std::io::empty(),
+                &mut out,
+                &mut err,
+            );
+            (code, String::from_utf8(err).unwrap())
+        };
+        let (code, err) = run(&broken);
+        assert_eq!(code, 1, "{err}");
+        // A valid plugin without --yes and without a terminal: the confirmation is missing (2).
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pipishrimp-plugins/tests/fixtures/docs-skills");
+        let (code, err) = run(&fixture);
+        assert_eq!(code, 2, "{err}");
     }
 
     #[test]
