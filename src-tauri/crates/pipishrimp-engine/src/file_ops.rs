@@ -66,7 +66,7 @@ pub fn validate_in_scope(
         // so a sibling like `workdir-evil` cannot pass the workdir check.
         if !is_within_dir(canonical, root) {
             return Err(AppError::FileError(format!(
-                "Access denied: path '{}' is outside the bound work directory '{}'",
+                "Access denied: path '{}' is outside the bound work directory '{}'. Use a path inside it (scratch files too); to use files elsewhere, start the session in a folder that contains both (pipishrimp -C <dir>).",
                 original_path,
                 root.display()
             )));

@@ -85,6 +85,9 @@ fn write_file_rejects_paths_outside_bound_work_dir() {
 
     assert_eq!(error.error_kind, "access_denied");
     assert!(error.cause.contains("outside the bound work directory"));
+    assert!(error
+        .cause
+        .contains("start the session in a folder that contains both"));
 
     fs::remove_dir_all(root).expect("temp root should be removed");
     fs::remove_dir_all(outside).expect("outside temp root should be removed");
