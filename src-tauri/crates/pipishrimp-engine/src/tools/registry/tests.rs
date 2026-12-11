@@ -485,3 +485,31 @@ async fn execute_command_accepts_a_plain_timeout() {
     }
     let _ = std::fs::remove_dir_all(work_dir);
 }
+
+#[tokio::test]
+async fn an_approved_command_with_a_plain_timeout_still_matches_its_approval() {
+    // The preview records the approved arguments; validation rewrites `timeout` to `timeoutSecs`.
+    // Both must see the same arguments, or the approved call fails as an approval mismatch.
+    let mut registry = ToolRegistry::new();
+    register_builtin_tools(&mut registry);
+    let work_dir = std::env::temp_dir().join(format!("pipi-registry-appr-to-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let args = serde_json::json!({"command": "sleep 0", "timeout": 120000});
+    let mut request = make_request("execute_command", args.clone());
+    request.work_dir = Some(work_dir.to_string_lossy().to_string());
+    request.source = super::super::ToolExecutionSource::AssistantToolCall;
+    let preview = crate::tools::execution_policy::preview_request_policy(
+        &request,
+        &args,
+        Some("session-appr-to"),
+    )
+    .unwrap();
+    assert_eq!(preview.decision, "awaiting_confirmation");
+    request.approval_token = preview.approval_token;
+    let r = registry
+        .execute_with_context(&request, Some("session-appr-to"))
+        .await
+        .unwrap();
+    assert!(!r.is_error, "{}", r.content);
+    let _ = std::fs::remove_dir_all(work_dir);
+}

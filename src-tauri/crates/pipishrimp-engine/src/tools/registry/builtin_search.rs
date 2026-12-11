@@ -81,7 +81,7 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
                 }
                 Ok(o) => o,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return grep_search(pattern, path, &resolved, work_dir, glob).map(|t| {
+                    return grep_search(pattern, path, &roots, work_dir, glob).map(|t| {
                         ToolHandlerOutput::success(match grep_note_once(work_dir) {
                             Some(n) => format!("{t}\n{n}"),
                             None => t,
@@ -275,7 +275,7 @@ pub(super) fn register_glob_and_grep(registry: &mut ToolRegistry) {
             let work_dir = args.get("work_dir").and_then(|v| v.as_str());
             let expanded_path =
                 resolve_tool_path(path, work_dir).map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            grep_search(pattern, path, &expanded_path, work_dir, None).map(ToolHandlerOutput::success)
+            grep_search(pattern, path, &[expanded_path], work_dir, None).map(ToolHandlerOutput::success)
         }),
         ToolMetadata {
             name: "grep_files".to_string(),
@@ -391,11 +391,15 @@ fn posix_classes(pattern: &str) -> String {
 fn grep_search(
     pattern: &str,
     path: &str,
-    expanded: &std::path::Path,
+    targets: &[std::path::PathBuf],
     work_dir: Option<&str>,
     glob: Option<&str>,
 ) -> anyhow::Result<String> {
-    let own = expanded.file_name().and_then(|n| n.to_str());
+    // A skipped folder (node_modules, ...) the search was pointed at is searched.
+    let own: Vec<&str> = targets
+        .iter()
+        .filter_map(|t| t.file_name().and_then(|n| n.to_str()))
+        .collect();
     let grep = |fixed: bool| {
         let mut cmd = std::process::Command::new("grep");
         cmd.arg("-n")
@@ -405,7 +409,7 @@ fn grep_search(
             .args(
                 SKIPPED_DIRS
                     .iter()
-                    .filter(|d| Some(**d) != own)
+                    .filter(|d| !own.contains(d))
                     .map(|d| format!("--exclude-dir={d}")),
             );
         if let Some(g) = glob {
@@ -420,7 +424,8 @@ fn grep_search(
         };
         cmd.arg("-e")
             .arg(pat)
-            .arg(expanded)
+            .arg("--")
+            .args(targets)
             .output()
             .map_err(|e| anyhow::anyhow!("Cannot run grep: {}", e))
     };
@@ -710,18 +715,25 @@ mod cap_tests {
         let text = grep_search(
             "needle",
             "node_modules",
-            &canon.join("node_modules"),
+            &[canon.join("node_modules")],
             dir.to_str(),
             None,
         )
         .unwrap();
         assert_eq!(text, "node_modules/dep/x.js:1:needle");
-        let none = grep_search("needle", ".", &canon, dir.to_str(), None).unwrap();
+        let none = grep_search(
+            "needle",
+            ".",
+            std::slice::from_ref(&canon),
+            dir.to_str(),
+            None,
+        )
+        .unwrap();
         assert!(none.starts_with("No matches"), "{none}");
         let only_rs = grep_search(
             "needle",
             "node_modules",
-            &canon.join("node_modules"),
+            &[canon.join("node_modules")],
             dir.to_str(),
             Some("*.rs"),
         )
@@ -779,17 +791,32 @@ mod cap_tests {
         let w = dir.to_str();
         let canon = dir.canonicalize().unwrap();
         // Basic regex read `|` as text: this used to find nothing.
-        let alt = grep_search(r"TypeError|write\(", ".", &canon, w, None).unwrap();
+        let alt = grep_search(
+            r"TypeError|write\(",
+            ".",
+            std::slice::from_ref(&canon),
+            w,
+            None,
+        )
+        .unwrap();
         assert_eq!(alt.lines().count(), 2, "{alt}");
         assert!(!alt.contains(PLAIN_NOTE), "{alt}");
-        let digits = grep_search(r"n = \d+", ".", &canon, w, None).unwrap();
+        let digits = grep_search(r"n = \d+", ".", std::slice::from_ref(&canon), w, None).unwrap();
         assert!(digits.ends_with("a.py:3:n = 42"), "{digits}");
         // Not a valid regex: searched as written, and said so.
-        let plain = grep_search("write(", ".", &canon, w, None).unwrap();
+        let plain = grep_search("write(", ".", std::slice::from_ref(&canon), w, None).unwrap();
         assert!(plain.starts_with("a.py:1:def write("), "{plain}");
         assert!(plain.ends_with(PLAIN_NOTE), "{plain}");
+        // Several folders: one list, and one "no matches" for all of them.
+        std::fs::create_dir_all(dir.join("t")).unwrap();
+        std::fs::write(dir.join("t/b.py"), "nothing here\n").unwrap();
+        let two = [canon.clone(), canon.join("t")];
+        let both = grep_search("TypeError", ". t", &two, w, None).unwrap();
+        assert_eq!(both, "a.py:2:    raise TypeError", "{both}");
+        let none = grep_search("absent_word", ". t", &two, w, None).unwrap();
+        assert_eq!(none.matches("No matches").count(), 1, "{none}");
         // A missing path is still an error.
-        assert!(grep_search("x", "nope", &canon.join("nope"), w, None).is_err());
+        assert!(grep_search("x", "nope", &[canon.join("nope")], w, None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

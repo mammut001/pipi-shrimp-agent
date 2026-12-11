@@ -71,12 +71,7 @@ impl ToolRegistry {
         let mut args: serde_json::Value = serde_json::from_str(&req.arguments).map_err(|e| {
             anyhow::anyhow!("Invalid JSON arguments for tool '{}': {}", req.name, e)
         })?;
-        if req.name == "read_file" {
-            crate::file_ops::coerce_read_range(&mut args);
-        }
-        if req.name == "execute_command" {
-            coerce_command_timeout(&mut args);
-        }
+        normalize_tool_args(&req.name, &mut args);
 
         if let Some(schema) = &entry.compiled_schema {
             if let Err(errors) = schema.validate(&args) {
@@ -375,6 +370,17 @@ pub fn register_builtin_tools(registry: &mut ToolRegistry) {
 
 #[cfg(test)]
 mod tests;
+
+/// Argument shapes models write that mean a valid call, rewritten before validation. The approval
+/// preview applies the same rewrite before it records the approved arguments, so an approved call
+/// still matches its approval after the rewrite.
+pub fn normalize_tool_args(tool: &str, args: &mut serde_json::Value) {
+    match tool {
+        "read_file" => crate::file_ops::coerce_read_range(args),
+        "execute_command" => coerce_command_timeout(args),
+        _ => {}
+    }
+}
 
 /// Models trained on other agents send `timeout` instead of `timeoutSecs`; the schema refuses unknown
 /// keys, so the call failed before the handler (which already reads `timeout`) ever ran. A value over an

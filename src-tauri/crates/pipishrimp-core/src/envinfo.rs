@@ -86,14 +86,28 @@ fn environment(work_dir: Option<&Path>, today: &str) -> String {
     if !cfg!(windows) && !on_path("python") && on_path("python3") {
         lines.push("- `python` is not on PATH; use `python3`.".into());
     }
+    if let Some(note) = ripgrep_note(std::env::var_os("PATH").as_deref()) {
+        lines.push(note.into());
+    }
     lines.push(format!("- Date: {today}"));
     lines.join("\n")
 }
 
 /// Whether a program of this name is in one of the PATH folders (no subprocess).
 fn on_path(name: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
+    on_path_in(std::env::var_os("PATH").as_deref(), name)
+}
+
+fn on_path_in(path: Option<&std::ffi::OsStr>, name: &str) -> bool {
+    path.is_some_and(|p| std::env::split_paths(p).any(|d| d.join(name).is_file()))
+}
+
+/// search_files falls back to grep without ripgrep, which does not skip .gitignore'd files.
+fn ripgrep_note(path: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    let name = if cfg!(windows) { "rg.exe" } else { "rg" };
+    (!on_path_in(path, name)).then_some(
+        "- Search: ripgrep is not installed; search_files uses grep and does not skip .gitignore'd files",
+    )
 }
 
 /// The repository root above `dir` and its checked-out branch (`None` when detached or odd).
@@ -185,6 +199,18 @@ mod tests {
         let sub = environment(Some(&dir.path().join("sub")), "2026-12-07");
         assert!(sub.contains("- Git repository: yes (root "), "{sub}");
         assert!(!sub.contains("Project files"), "{sub}");
+    }
+
+    #[test]
+    fn ripgrep_is_named_only_when_it_is_missing() {
+        let with = tempfile::tempdir().unwrap();
+        let name = if cfg!(windows) { "rg.exe" } else { "rg" };
+        std::fs::write(with.path().join(name), "").unwrap();
+        let without = tempfile::tempdir().unwrap();
+        let path = |dirs: &[&Path]| std::env::join_paths(dirs).unwrap();
+        assert!(ripgrep_note(Some(&path(&[without.path()]))).is_some());
+        assert!(ripgrep_note(Some(&path(&[without.path(), with.path()]))).is_none());
+        assert!(ripgrep_note(None).is_some());
     }
 
     #[test]

@@ -571,6 +571,7 @@ pub fn preview_request_policy(
     session_id: Option<&str>,
 ) -> AppResult<ToolPolicyPreview> {
     let mut normalized_args = args.clone();
+    crate::tools::registry::normalize_tool_args(&req.name, &mut normalized_args);
     inject_work_dir_into_args(req, &mut normalized_args);
     let decision = evaluate_request_policy(req, &normalized_args)?;
     let approval_token = if decision.action == PolicyAction::RequireConfirmation {

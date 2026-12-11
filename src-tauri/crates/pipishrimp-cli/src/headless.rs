@@ -2131,6 +2131,8 @@ impl Heartbeat {
         let started = Instant::now();
         Self(tokio::spawn(async move {
             let mut tick = tokio::time::interval(HEARTBEAT_EVERY);
+            // After Ctrl-Z and fg, one line, not one per missed minute.
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             tick.tick().await; // the first tick is immediate
             loop {
                 tick.tick().await;
