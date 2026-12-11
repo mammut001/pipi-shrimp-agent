@@ -189,3 +189,22 @@ Paired (forced minus off): pass +0.024 [-0.049, +0.098], cost +0.0015 [-0.0029, 
   edits" describes a goal the data does not support for single-issue work; delegation should be presented as
   something for work that splits into independent parts or needs reading far more code than fits in one context.
   Not yet measured on such tasks (this benchmark has none).
+
+## 2026-12-11 · The tasks nobody solves: not the harness
+
+- Question: 8 dev tasks failed in all 4 Haiku 5.5 runs of E2 (7 of them also failed for Sonnet 5.5 in E1). Is
+  there something in the harness (tools, tool results, the loop) that would have saved them?
+- Setup: one reviewer per task read a Haiku run and the Sonnet run in full (issue, hidden tests, real fix, the
+  agent's diff, the grading output and the agent's own transcript of tool calls); any proposed harness change
+  had to survive two skeptics (would it change this run; is it general and safe).
+
+| cause | tasks | example |
+|---|---|---|
+| spec gap: the hidden test needs what the issue does not say | 5 | the source already contained the fix the issue asks for and the test checks a behaviour from a later pull-request comment; the issue's own proposed fix fails the test |
+| model reasoning: fixed the example, not the rule | 3 | changed one branch and left the sibling branch with the same condition; applied the patch quoted in the issue although it had said itself the patch might be wrong, without testing that doubt |
+
+- No harness change survived: the one proposal (a prompt rule to treat a patch in the issue as a hypothesis and
+  test it) was rejected by both skeptics, and E2 had just shown such rules do not work.
+- Two lessons: the remaining failures are about the model generalising from one example, which prompts did not
+  fix; and the Haiku adequacy judge let 5 under-specified tasks through (they fail in every arm, so they do not
+  bias comparisons, but they cap the pass rate; a stronger judge would remove them).
