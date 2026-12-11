@@ -720,6 +720,51 @@ async fn a_non_executable_packaged_command_is_refused_by_the_registry() {
 // ------------------------------------------------------------------ cleanup
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disabling_the_plugin_stops_its_provider_and_enabling_starts_it_again() {
+    // The desktop app keeps one core running while the user disables a misbehaving plugin
+    // from a terminal: its provider must stop and its tools go, without a restart.
+    let r = rig().await;
+    assert!(has(&r.list().await, "echo-provider__echo"));
+    let pid: i32 = r
+        .call("spawn", json!({}))
+        .await
+        .content
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(alive(pid));
+
+    set_enabled(&r.paths, "echo-provider", false).unwrap();
+    let tools = r.list().await;
+    assert!(
+        r.host.provider_states().is_empty(),
+        "{:?}",
+        r.host.provider_states()
+    );
+    assert!(
+        wait_dead(pid).await,
+        "the disabled provider's process group survived"
+    );
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut tools = tools;
+    while has(&tools, "echo-provider__echo") && Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tools = r.list().await;
+    }
+    assert!(
+        !has(&tools, "echo-provider__echo"),
+        "tools of a disabled plugin are still listed"
+    );
+
+    set_enabled(&r.paths, "echo-provider", true).unwrap();
+    assert!(has(&r.list().await, "echo-provider__echo"));
+    assert_eq!(r.starts(), 2, "{}", r.log());
+    // Nothing changed: a further listing starts nothing.
+    r.list().await;
+    assert_eq!(r.starts(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_kills_the_provider_and_its_children() {
     let r = rig().await;
     r.list().await;

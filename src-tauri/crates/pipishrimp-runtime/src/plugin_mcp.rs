@@ -906,7 +906,7 @@ struct State {
 }
 
 /// What decides which plugins load; read at every listing (two small files).
-fn plugin_stamp(paths: Option<&Paths>) -> String {
+pub(crate) fn plugin_stamp(paths: Option<&Paths>) -> String {
     let Some(p) = paths else {
         return String::new();
     };

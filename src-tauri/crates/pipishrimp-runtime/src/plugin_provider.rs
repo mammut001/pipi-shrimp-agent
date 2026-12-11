@@ -545,6 +545,10 @@ async fn run_provider(ctx: Arc<ProviderCtx>) {
 struct State {
     providers: Vec<Arc<ProviderCtx>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    paths: Option<Paths>,
+    /// plugins.toml + plugins.lock when loaded: a change means plugins were enabled, disabled,
+    /// installed, updated or removed (for example from a terminal while the desktop app runs).
+    stamp: String,
 }
 
 struct Shared {
@@ -553,7 +557,7 @@ struct Shared {
     sup_opts: SupervisorOptions,
     backoff: Duration,
     runtime: Arc<RwLock<Option<WeakRuntime>>>,
-    state: OnceLock<State>,
+    state: RwLock<Option<Arc<State>>>,
     rt: OnceLock<OwnedRt>,
     notices: Arc<Mutex<Vec<String>>>,
     cancel: CancellationToken,
@@ -590,46 +594,107 @@ impl Shared {
             .handle()
     }
 
-    /// Load the registry and start the controllers (once). Does not wait.
-    fn state(&self) -> &State {
-        self.state.get_or_init(|| {
-            let opts = self
-                .plugin_opts
-                .clone()
-                .unwrap_or_else(|| LoadOptions::new(env!("CARGO_PKG_VERSION"), Vec::new()));
-            let paths = opts.paths.clone().or_else(Paths::from_env);
-            let reg = PluginRegistry::load(opts);
-            let workdir = self.workdir();
-            let mut providers = Vec::new();
-            for e in reg.tool_providers() {
-                providers.push(build_ctx(
-                    e.clone(),
-                    &workdir,
-                    paths.as_ref(),
-                    &self.sup_opts,
-                    &HostLinks {
-                        notices: self.notices.clone(),
-                        runtime: self.runtime.clone(),
-                        cancel: self.cancel.clone(),
-                        backoff: self.backoff,
-                    },
-                ));
+    /// Load the registry and start the controllers of providers not running yet (`prev`: the
+    /// state being replaced, whose unchanged providers are kept as they are). Does not wait.
+    fn load(&self, prev: Option<&State>) -> State {
+        let opts = self
+            .plugin_opts
+            .clone()
+            .unwrap_or_else(|| LoadOptions::new(env!("CARGO_PKG_VERSION"), Vec::new()));
+        let paths = opts.paths.clone().or_else(Paths::from_env);
+        let stamp = crate::plugin_mcp::plugin_stamp(paths.as_ref());
+        let reg = PluginRegistry::load(opts);
+        let workdir = self.workdir();
+        let mut providers = Vec::new();
+        let mut tasks = prev
+            .map(|p| std::mem::take(&mut *p.tasks.lock().unwrap()))
+            .unwrap_or_default();
+        for e in reg.tool_providers() {
+            if let Some(same) = prev.and_then(|p| p.providers.iter().find(|c| c.entry == *e)) {
+                providers.push(same.clone());
+                continue;
             }
-            let mut tasks = Vec::new();
-            for p in &providers {
-                if p.sup.is_ok() {
-                    tasks.push(self.rt().spawn(run_provider(p.clone())));
-                }
+            let ctx = build_ctx(
+                e.clone(),
+                &workdir,
+                paths.as_ref(),
+                &self.sup_opts,
+                &HostLinks {
+                    notices: self.notices.clone(),
+                    runtime: self.runtime.clone(),
+                    // Its own token: a provider whose plugin goes away is stopped alone.
+                    cancel: self.cancel.child_token(),
+                    backoff: self.backoff,
+                },
+            );
+            if ctx.sup.is_ok() {
+                tasks.push(self.rt().spawn(run_provider(ctx.clone())));
             }
-            State {
-                providers,
-                tasks: Mutex::new(tasks),
-            }
-        })
+            providers.push(ctx);
+        }
+        State {
+            providers,
+            tasks: Mutex::new(tasks),
+            paths,
+            stamp,
+        }
+    }
+
+    /// The loaded state, loading it (and starting the controllers) on first use.
+    fn state(&self) -> Arc<State> {
+        if let Some(st) = self.state.read().unwrap().clone() {
+            return st;
+        }
+        let mut guard = self.state.write().unwrap();
+        if let Some(st) = guard.clone() {
+            return st;
+        }
+        let st = Arc::new(self.load(None));
+        *guard = Some(st.clone());
+        st
+    }
+
+    /// Pick up plugins enabled, disabled, installed, updated or removed since the last listing:
+    /// providers that are gone (or changed) are stopped, new ones started.
+    fn refresh(&self) {
+        let Some(cur) = self.state.read().unwrap().clone() else {
+            return; // not loaded yet: the first listing loads the current plugins
+        };
+        if crate::plugin_mcp::plugin_stamp(cur.paths.as_ref()) == cur.stamp {
+            return;
+        }
+        let mut guard = self.state.write().unwrap();
+        let Some(cur) = guard.clone() else { return };
+        if crate::plugin_mcp::plugin_stamp(cur.paths.as_ref()) == cur.stamp {
+            return; // another listing reloaded first
+        }
+        let next = Arc::new(self.load(Some(&cur)));
+        let gone: Vec<Arc<ProviderCtx>> = cur
+            .providers
+            .iter()
+            .filter(|p| !next.providers.iter().any(|n| Arc::ptr_eq(n, p)))
+            .cloned()
+            .collect();
+        *guard = Some(next);
+        drop(guard);
+        for p in &gone {
+            // Ends its pump (the core detaches its tools) and any restart wait.
+            p.cancel.cancel();
+        }
+        let sups: Vec<Arc<Supervisor>> = gone
+            .iter()
+            .filter_map(|p| p.sup.as_ref().ok().cloned())
+            .collect();
+        if !sups.is_empty() {
+            self.rt().spawn(async move {
+                futures::future::join_all(sups.iter().map(|s| s.stop())).await;
+            });
+        }
     }
 
     /// Start (once) and wait for the first handshakes. Failures become notices.
     fn ensure_started(&self) {
+        self.refresh();
         let st = self.state();
         let pending: Vec<Arc<ProviderCtx>> = st
             .providers
@@ -655,7 +720,8 @@ impl Shared {
 
     fn shutdown(&self) {
         self.cancel.cancel();
-        let (Some(state), Some(rt)) = (self.state.get(), self.rt.get()) else {
+        let state = self.state.read().unwrap().clone();
+        let (Some(state), Some(rt)) = (state, self.rt.get()) else {
             return;
         };
         let Some(rt) = rt.0.as_ref() else { return };
@@ -703,7 +769,7 @@ impl PluginProviderHost {
                 sup_opts: SupervisorOptions::default(),
                 backoff: DEFAULT_BACKOFF,
                 runtime: Arc::new(RwLock::new(None)),
-                state: OnceLock::new(),
+                state: RwLock::new(None),
                 rt: OnceLock::new(),
                 notices: Arc::new(Mutex::new(Vec::new())),
                 cancel: CancellationToken::new(),
@@ -741,7 +807,7 @@ impl PluginProviderHost {
 
     /// `(plugin/name, state)` of every provider (empty before the first turn).
     pub fn provider_states(&self) -> Vec<(String, String)> {
-        match self.shared.state.get() {
+        match self.shared.state.read().unwrap().clone() {
             None => Vec::new(),
             Some(st) => st
                 .providers
@@ -759,7 +825,7 @@ impl PluginProviderHost {
 
     /// Process state of every provider supervisor (tests).
     pub fn process_states(&self) -> Vec<(String, ProcessState)> {
-        match self.shared.state.get() {
+        match self.shared.state.read().unwrap().clone() {
             None => Vec::new(),
             Some(st) => st
                 .providers
