@@ -144,10 +144,48 @@ Paired (on minus off): pass +0.049 [-0.012, +0.122], cost +0.0002 [-0.0031, +0.0
   with it off) is therefore run-to-run variation of Sonnet, not delegation.
 - What the mode costs when unused: nothing measurable (the guide and two tool definitions are cached).
 
-## 2026-12-10 · E2: a "check every requirement" instruction (running)
+## 2026-12-10 · E2: a "check every requirement" instruction: no gain, 10% more cost
 
 - Question: does telling the agent to list every behaviour the request asks for, and check each one with a
-  quick test before finishing, reduce partial fixes? (The 2026-12-08 rules did not help; this one targets the
-  largest failure class directly.)
-- Setup: bench v2 dev split, Haiku 5.5, with and without the instruction (`--append-system-prompt`), 2 runs
-  per task.
+  quick test before finishing, reduce partial fixes (the largest failure class in the blind review)?
+- Setup: bench v2 dev split (82 tasks), Haiku 5.5, with and without the instruction (`--append-system-prompt`),
+  2 runs per task (328 runs, $2.41).
+
+| arm | pass | $/run | requests/run | median time |
+|---|---|---|---|---|
+| without | 136/164 (82.9%) | 0.0070 | 10.5 | 43 s |
+| with the instruction | 137/164 (83.5%) | 0.0077 | 11.1 | 49 s |
+
+Paired (with minus without): pass +0.006 [-0.037, +0.055], **cost +0.0007 [+0.0001, +0.0014]** (+10%),
+requests +0.58 [-0.13, +1.35], seconds +9.8 [-2.5, +23.3]. Six tasks did better with it and six worse.
+
+- Decision: not shipped. This is the second prompt addition (after 2026-12-08) that costs more and moves no
+  pass rate; telling a model to be careful does not make it find what it misses.
+
+## 2026-12-10 · E3: forcing delegation: slower, no better
+
+- Question: E1 showed the main agent never delegates on its own. Is delegation itself useful when it happens?
+- Setup: the same 82 dev tasks, Sonnet 5.5 main agent with `--orchestrate --worker-model claude-haiku-5-5` and an
+  appended instruction to delegate all reading, searching and editing to workers (it may still run tests);
+  1 run per task (82 runs, $3.50), compared with E1's arms (same binary and tasks, run a few hours later).
+- Delegation did happen: 77 of 82 runs spawned a worker (usually one); the Haiku workers were 9% of a run's cost.
+
+| arm | pass | $/run | requests/run* | median time |
+|---|---|---|---|---|
+| E1 off | 67/82 (81.7%) | 0.0412 | 6.2 | 17 s |
+| E1 orchestrator on (never delegated) | 71/82 (86.6%) | 0.0414 | 5.9 | 16 s |
+| E3 forced delegation | 69/82 (84.1%) | 0.0426 | 11.1 | 41 s |
+
+\* Includes the workers' requests.
+
+Paired (forced minus off): pass +0.024 [-0.049, +0.098], cost +0.0015 [-0.0029, +0.0056],
+**requests +4.9 [+4.1, +5.7], seconds +24.0 [+17.8, +31.0]**.
+
+- Reading: on single-issue tasks a delegated run is 2.4x slower (median 41 s against 17 s) at the same pass
+  rate and cost. The main agent's own choice not to delegate (E1) is the right one at this task size. The
+  saving the mode is designed for (cheap workers read so the expensive model does not) does not appear: the
+  main agent still reads the workers' reports and checks the result.
+- Implication for the product: the orchestrator guide's "do not spend your own tokens on bulk reading ... or
+  edits" describes a goal the data does not support for single-issue work; delegation should be presented as
+  something for work that splits into independent parts or needs reading far more code than fits in one context.
+  Not yet measured on such tasks (this benchmark has none).
