@@ -616,6 +616,21 @@ pub fn coerce_read_range(args: &mut serde_json::Value) {
             obj.insert("limit".into(), n.into());
         }
     }
+    // Names other tools use for the same thing ("length", "end"); then anything else the schema would
+    // refuse (seen: "t": 0 next to a valid limit). read_file only reads, so a dropped key loses nothing.
+    let as_u64 = |v: &Value| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+    };
+    if obj.get("limit").is_none_or(Value::is_null) {
+        let offset = obj.get("offset").and_then(as_u64).unwrap_or(1);
+        if let Some(n) = obj.get("length").and_then(as_u64).filter(|n| *n > 0) {
+            obj.insert("limit".into(), n.into());
+        } else if let Some(end) = obj.get("end").and_then(as_u64).filter(|e| *e >= offset) {
+            obj.insert("limit".into(), (end - offset + 1).into());
+        }
+    }
+    obj.retain(|k, _| matches!(k.as_str(), "path" | "offset" | "limit"));
     let Some(Value::String(s)) = obj.get("offset").cloned() else {
         return;
     };
@@ -644,6 +659,36 @@ mod coerce_tests {
         let mut v = v;
         coerce_read_range(&mut v);
         v
+    }
+
+    #[test]
+    fn other_names_for_the_range_and_stray_keys() {
+        assert_eq!(
+            c(json!({"path": "a", "offset": 276, "length": 70})),
+            json!({"path": "a", "offset": 276, "limit": 70})
+        );
+        assert_eq!(
+            c(json!({"path": "a", "offset": 10, "end": 19})),
+            json!({"path": "a", "offset": 10, "limit": 10})
+        );
+        // A valid limit wins; junk next to it is dropped (all three seen in bench runs).
+        assert_eq!(
+            c(json!({"path": "a", "offset": 276, "length": 70, "limit": 60})),
+            json!({"path": "a", "offset": 276, "limit": 60})
+        );
+        assert_eq!(
+            c(json!({"path": "a", "offset": 285, "end": 0, "limit": 30})),
+            json!({"path": "a", "offset": 285, "limit": 30})
+        );
+        assert_eq!(
+            c(json!({"path": "a", "offset": 325, "t": 0, "limit": 120})),
+            json!({"path": "a", "offset": 325, "limit": 120})
+        );
+        // An end before the offset is not a range.
+        assert_eq!(
+            c(json!({"path": "a", "offset": 50, "end": 0})),
+            json!({"path": "a", "offset": 50})
+        );
     }
 
     #[test]
