@@ -295,17 +295,115 @@ fn name_segment(reason: &str, segment: &str) -> String {
     format!("{}`{text}`{}", &reason[..open], &reason[close + 1..])
 }
 
+/// Inside a quoted string, whitespace and shell separators are kept from splitting the command:
+/// they become this character (not whitespace, never typed), shown as a space again in reasons.
+const HELD: char = '\u{1f}';
+
+/// A quoted string of a command line, and the words before it in its simple command.
+struct Quoted {
+    text: String,
+    double: bool,
+    before: String,
+}
+
+/// The command line with quoted strings kept whole (quotes included, inner spaces and separators
+/// held), and the quoted strings themselves. A backslash escapes the next character outside single
+/// quotes; an unterminated quote ends the line.
+fn hold_quotes(command: &str) -> (String, Vec<Quoted>) {
+    let mut plain = String::with_capacity(command.len());
+    let mut quoted = Vec::new();
+    let mut chars = command.chars().peekable();
+    let mut segment_start = 0;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                plain.push(c);
+                if let Some(n) = chars.next() {
+                    plain.push(n);
+                }
+            }
+            '\'' | '"' => {
+                let before = plain[segment_start..].to_string();
+                let mut text = String::new();
+                plain.push(c);
+                while let Some(n) = chars.next() {
+                    if n == c {
+                        break;
+                    }
+                    if n == '\\' && c == '"' {
+                        if let Some(e) = chars.next() {
+                            text.push(e);
+                            plain.push(HELD);
+                            continue;
+                        }
+                    }
+                    text.push(n);
+                    let sep = n.is_whitespace()
+                        || matches!(n, ';' | '&' | '|' | '(' | ')' | '`' | '{' | '}');
+                    plain.push(if sep { HELD } else { n });
+                }
+                plain.push(c);
+                quoted.push(Quoted {
+                    text,
+                    double: c == '"',
+                    before,
+                });
+            }
+            _ => {
+                if is_separator(c) {
+                    segment_start = plain.len() + c.len_utf8();
+                }
+                plain.push(c);
+            }
+        }
+    }
+    (plain, quoted)
+}
+
+fn is_separator(c: char) -> bool {
+    matches!(c, ';' | '&' | '|' | '(' | ')' | '`' | '\n' | '{' | '}')
+}
+
+/// Whether the shell runs this quoted string as a command: the argument of `-c`/`eval`/`exec`,
+/// a command for `ssh host`, `watch` or `parallel`, or a `$(..)`/backtick substitution inside
+/// double quotes. Anything else (`rg "truncate"`, `git commit -m "rm dead code"`) is data.
+fn runs_as_command(q: &Quoted) -> bool {
+    if q.double && (q.text.contains("$(") || q.text.contains('`')) {
+        return true;
+    }
+    let words: Vec<&str> = q.before.split_whitespace().collect();
+    let last = words.last().copied().unwrap_or("");
+    let flag_c = last.starts_with('-') && !last.starts_with("--") && last.ends_with('c');
+    flag_c
+        || matches!(last, "eval" | "exec")
+        || words.iter().any(|w| {
+            matches!(
+                w.rsplit('/').next().unwrap_or(w),
+                "ssh" | "watch" | "parallel"
+            )
+        })
+}
+
+/// Interpreters whose one-liners and here-documents are searched for deletion calls.
+const INTERPRETERS: &[&str] = &[
+    "python", "python3", "python2", "node", "ruby", "perl", "deno", "bun", "php", "nodejs",
+];
+
 /// Why the shell command is destructive, or `None`.
 pub fn command_reason(command: &str) -> Option<String> {
-    // Split into simple commands on every shell separator and quote, so that
-    // `a && rm x`, `$(rm x)`, `bash -c "rm x"` and `xargs rm` are all seen.
-    for segment in command.split(|c: char| {
-        matches!(
-            c,
-            ';' | '&' | '|' | '(' | ')' | '`' | '"' | '\'' | '\n' | '{' | '}'
-        )
-    }) {
-        let words: Vec<&str> = segment.split_whitespace().collect();
+    // A backslash-newline joins two lines into one command (`git reset \` / `--hard`).
+    let joined = command.replace("\\\r\n", " ").replace("\\\n", " ");
+    let (plain, quoted) = hold_quotes(&joined);
+    // Split into simple commands on every shell separator, so that `a && rm x`, `$(rm x)` and
+    // `xargs rm` are all seen. Quoted strings stay inside their command as arguments.
+    for raw in plain.split(is_separator) {
+        let segment = raw.replace(HELD, " ");
+        // Quotes around a word do not change the program it names (`"rm" -rf x`).
+        let owned: Vec<String> = raw
+            .split_whitespace()
+            .map(|w| w.replace(['"', '\''], ""))
+            .collect();
+        let words: Vec<&str> = owned.iter().map(String::as_str).collect();
         let mut i = 0;
         let mut wrapped = false;
         // Skip env assignments and wrappers.
@@ -330,24 +428,38 @@ pub fn command_reason(command: &str) -> Option<String> {
         let last = if wrapped { words.len() } else { i + 1 };
         for start in i..last {
             if let Some(r) = analyze(&words[start..]) {
-                return Some(name_segment(&r, segment));
+                return Some(name_segment(&r, &segment));
             }
         }
-        // Quotes split `find . -name '*.o' -delete`; the check below handles that.
+    }
+    // A quoted string the shell runs: `bash -c "rm -rf x"`, `ssh host 'rm x'`, `echo "$(rm x)"`.
+    for q in quoted.iter().filter(|q| runs_as_command(q)) {
+        if let Some(r) = command_reason(&q.text) {
+            return Some(r);
+        }
     }
     // Quotes split `find . -name '*.o' -delete` into pieces; look at the whole line.
-    let toks: Vec<&str> = command.split_whitespace().collect();
+    let toks: Vec<&str> = joined.split_whitespace().collect();
     if toks.iter().any(|t| t.rsplit('/').next() == Some("find")) && toks.contains(&"-delete") {
         return Some("`find -delete` deletes files".into());
     }
     // `python -c "shutil.rmtree(..)"`, `node -e "fs.rmSync(..)"`, `ruby -e "FileUtils.rm_rf(..)"`:
-    // the deletion happens inside the interpreter, so look for the well-known calls. A false
-    // positive costs one confirmation.
-    if let Some(api) = DELETE_APIS.iter().find(|a| command.contains(**a)) {
-        return Some(format!("`{api}` deletes files"));
+    // the deletion happens inside the interpreter, so look for the well-known calls when the line
+    // runs one (a `grep "shutil.rmtree"` only reads). A false positive costs one confirmation.
+    let runs_interpreter = plain.split(|c: char| c.is_whitespace() || is_separator(c)).any(|w| {
+        let base = w.rsplit('/').next().unwrap_or(w);
+        INTERPRETERS.contains(&base)
+            || INTERPRETERS
+                .iter()
+                .any(|i| base.strip_prefix(i).is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.')))
+    });
+    if runs_interpreter {
+        if let Some(api) = DELETE_APIS.iter().find(|a| joined.contains(**a)) {
+            return Some(format!("`{api}` deletes files"));
+        }
     }
     // `>|` forces a redirect over an existing file.
-    if command.contains(">|") {
+    if plain.contains(">|") {
         return Some("redirection with `>|` overwrites a file".into());
     }
     None
@@ -494,6 +606,47 @@ mod tests {
                 "{c} should not be destructive: {:?}",
                 cmd(c)
             );
+        }
+    }
+
+    #[test]
+    fn a_line_continuation_does_not_hide_the_flag() {
+        for c in [
+            "git reset \\\n  --hard HEAD~3",
+            "git push origin main \\\n  --force",
+            "rsync -a \\\n  --delete src/ dst/",
+            "kubectl \\\n  delete ns prod",
+            "git clean \\\r\n -fd",
+        ] {
+            assert!(cmd(c).is_some(), "{c:?} should be destructive");
+        }
+    }
+
+    #[test]
+    fn quoted_text_is_data_unless_the_shell_runs_it() {
+        for c in [
+            "rg \"truncate\" src",
+            "grep -rn 'unlink' .",
+            "git commit -m \"rm dead helper\"",
+            "git commit -m 'drop the old table; rm temp files'",
+            "grep -rn \"shutil.rmtree\" .",
+            "echo \"kubectl delete ns prod\"",
+            "rg -n 'git reset --hard' docs",
+        ] {
+            assert!(cmd(c).is_none(), "{c} should not be destructive: {:?}", cmd(c));
+        }
+        for c in [
+            "sh -c 'rm -rf build'",
+            "bash -lc \"git clean -fdx\"",
+            "eval \"rm -rf x\"",
+            "ssh host 'rm -rf /tmp/x'",
+            "echo \"$(rm -rf x)\"",
+            "\"rm\" -rf x",
+            "rm \"my file.txt\"",
+            "find . -exec sh -c 'rm \"$1\"' _ {} \\;",
+            "watch 'docker rm -f web'",
+        ] {
+            assert!(cmd(c).is_some(), "{c} should be destructive");
         }
     }
 

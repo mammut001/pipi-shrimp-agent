@@ -7,7 +7,7 @@
 //! runs it.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 /// The message fed back to the model for a refused command.
 pub const REFUSAL: &str =
@@ -214,7 +214,8 @@ fn search_paths<'a>(args: &'a [String], value_flags: &[&str]) -> Vec<&'a str> {
             continue;
         }
         if is_flag(w) {
-            if matches!(w.as_str(), "-e" | "-f" | "--regexp" | "--file")
+            // `rg --files` lists files: it takes no pattern, every positional is a path.
+            if matches!(w.as_str(), "-e" | "-f" | "--regexp" | "--file" | "--files")
                 || w.starts_with("--regexp=")
                 || w.starts_with("--file=")
             {
@@ -291,6 +292,30 @@ fn wide(path: &str, ctx: &Ctx, cd: bool) -> bool {
             .map(|rest| home.join(rest))
     });
     let p = expanded.as_deref().unwrap_or(Path::new(path));
+    // `/Users/me/proj/../..`, `src/../../..`: compare where the path really goes. A relative path
+    // is resolved from where the command starts (unknown after a `cd`).
+    let resolved;
+    let p = if p.components().any(|c| c == Component::ParentDir) {
+        let absolute = if p.is_absolute() {
+            Some(p.to_path_buf())
+        } else if cd {
+            None
+        } else {
+            ctx.cwd.or(ctx.work_dir).map(|d| d.join(p))
+        };
+        match absolute {
+            Some(a) => {
+                resolved = lexical(&a);
+                if resolved.parent().is_none() {
+                    return true;
+                }
+                resolved.as_path()
+            }
+            None => p,
+        }
+    } else {
+        p
+    };
     // Inside the working folder (also when the folder is under home): never wide.
     if ctx
         .work_dir
@@ -305,6 +330,21 @@ fn wide(path: &str, ctx: &Ctx, cd: bool) -> bool {
         Some(work) => p.is_absolute() && work != p && work.starts_with(p),
         None => false,
     }
+}
+
+/// `a/b/../c` -> `a/c` without touching the filesystem (the path may not exist).
+fn lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// The script of `bash -c "<script>"` (any shell option whose letters include `c`).
@@ -548,6 +588,29 @@ mod tests {
             "rg -n foo ..",
         ] {
             assert!(refused(c, &[]), "{c} should be refused");
+        }
+    }
+
+    #[test]
+    fn listing_files_and_climbing_out_with_dotdot_are_refused() {
+        for c in [
+            "rg --files ~",
+            "rg --files /",
+            "rg --files -g '*.py' $HOME",
+            "rg foo /Users/me/proj/../..",
+            "grep -rn foo /Users/me/proj/../../..",
+            "rg foo src/../../..",
+            "find /Users/me/proj/.. -name x",
+        ] {
+            assert!(refused(c, &[]), "{c} should be refused");
+        }
+        for c in [
+            "rg --files",
+            "rg --files src",
+            "rg foo src/../tests",
+            "rg foo /Users/me/proj/src/../tests",
+        ] {
+            assert!(!refused(c, &[]), "{c} should be allowed");
         }
     }
 
