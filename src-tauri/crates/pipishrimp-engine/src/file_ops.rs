@@ -135,26 +135,43 @@ pub fn resolve_path(path: &str, work_dir: Option<&str>) -> AppResult<PathBuf> {
             .canonicalize()
             .map_err(|e| AppError::FileError(format!("Cannot resolve path '{}': {}", path, e)))?
     } else if fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink()) {
-        // A link to a target that does not exist yet: a write follows the link, so where it
-        // points is what has to be inside the folder.
-        let link = fs::read_link(&candidate)
-            .map_err(|e| AppError::FileError(format!("Cannot resolve path '{}': {}", path, e)))?;
-        let target = if link.is_absolute() {
-            link
-        } else {
-            candidate.parent().unwrap_or(Path::new("/")).join(link)
-        };
-        let mut lexical = PathBuf::new();
-        for c in target.components() {
-            match c {
-                std::path::Component::ParentDir => {
-                    lexical.pop();
-                }
-                std::path::Component::CurDir => {}
-                other => lexical.push(other.as_os_str()),
+        // A link whose target does not exist yet: a write follows the link (and any link that
+        // target is), so what is checked is where the last one points, hop by hop.
+        let mut at = candidate.clone();
+        for hop in 0.. {
+            if hop > 40 {
+                return Err(AppError::FileError(format!(
+                    "Cannot resolve path '{}': too many levels of symbolic links",
+                    path
+                )));
             }
+            if !fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
+                break;
+            }
+            let link = fs::read_link(&at).map_err(|e| {
+                AppError::FileError(format!("Cannot resolve path '{}': {}", path, e))
+            })?;
+            // Relative to the link's real parent folder.
+            let parent = at.parent().unwrap_or(Path::new("/"));
+            let parent = resolve_existing_ancestor(parent)?.0;
+            let target = if link.is_absolute() {
+                link
+            } else {
+                parent.join(link)
+            };
+            let mut lexical = PathBuf::new();
+            for c in target.components() {
+                match c {
+                    std::path::Component::ParentDir => {
+                        lexical.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    other => lexical.push(other.as_os_str()),
+                }
+            }
+            at = lexical;
         }
-        resolve_existing_ancestor(&lexical)?.0
+        resolve_existing_ancestor(&at)?.0
     } else {
         resolve_existing_ancestor(&candidate)?.0
     };
@@ -212,7 +229,8 @@ pub fn slice_for_read(
     // A line longer than the cap is shown cut: say so, or it reads as the whole line.
     let mut cut: Option<(usize, usize)> = None;
     for line in content.split_inclusive('\n').skip(start - 1) {
-        let width = line.chars().count();
+        // The text of the line, not its terminator (a full line is not a cut one).
+        let width = line.trim_end_matches(['\n', '\r']).chars().count();
         if shown >= max_lines || (cap != 0 && shown > 0 && out.chars().count() + width > cap) {
             break;
         }

@@ -141,12 +141,19 @@ impl Bounded {
     }
 
     fn into_bytes(self) -> Vec<u8> {
-        let mut out = self.head;
+        // The note comes first: the result is cut down further (start and end are kept), and a
+        // note in the middle would go with the cut.
+        let mut out = Vec::new();
         if self.dropped > 0 {
             out.extend_from_slice(
-                format!("\n[... {} bytes of output left out ...]\n", self.dropped).as_bytes(),
+                format!(
+                    "[{} bytes of output in the middle were left out; the start and the end follow]\n",
+                    self.dropped
+                )
+                .as_bytes(),
             );
         }
+        out.extend(self.head);
         out.extend(self.tail);
         out
     }
@@ -725,7 +732,8 @@ mod bounded_tests {
         let out = b.into_bytes();
         assert!(out.len() < 2 * KEEP_EACH_END + 100, "{}", out.len());
         let s = String::from_utf8_lossy(&out);
-        assert!(s.contains("bytes of output left out") && s.ends_with("THE END"));
+        assert!(s.starts_with('[') && s.contains("bytes of output in the middle were left out"));
+        assert!(s.ends_with("THE END"));
         let mut small = Bounded::default();
         small.push(b"hello");
         assert_eq!(small.into_bytes(), b"hello");

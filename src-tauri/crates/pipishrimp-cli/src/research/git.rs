@@ -121,11 +121,17 @@ pub fn branch_exists(repo: &Path, branch: &str) -> bool {
 
 /// Commit everything in the worktree. `None` when the agent changed nothing since `base`
 /// (a commit the agent made itself is a change too, though the worktree is then clean).
-pub fn commit_all(wt: &Path, message: &str, base: &str) -> Result<Option<String>> {
+pub fn commit_all(wt: &Path, message: &str, base: &str, branch: &str) -> Result<Option<String>> {
     git(wt, &["add", "-A"])?;
     if git(wt, &["status", "--porcelain"])?.is_empty() {
         let at = head(wt)?;
-        return Ok((at != base).then_some(at));
+        // Its own commit counts only on the experiment branch and on top of the base: a HEAD
+        // moved elsewhere (detached, another branch, reset to an older commit) is not a result
+        // that the branch holds.
+        let on_branch =
+            git(wt, &["symbolic-ref", "-q", "--short", "HEAD"]).is_ok_and(|b| b.trim() == branch);
+        let on_base = git(wt, &["merge-base", "--is-ancestor", base, &at]).is_ok();
+        return Ok((at != base && on_branch && on_base).then_some(at));
     }
     git(
         wt,
@@ -278,11 +284,16 @@ mod tests {
         assert!(branch_exists(d.path(), "research/exp-1"));
 
         // nothing changed: nothing to commit
-        assert_eq!(commit_all(&wt, "exp 1", &base).unwrap(), None);
+        assert_eq!(
+            commit_all(&wt, "exp 1", &base, "research/exp-1").unwrap(),
+            None
+        );
         // a change commits (no git identity configured here: commit_all brings its own)
         std::fs::write(wt.join("a.txt"), "2").unwrap();
         std::fs::write(wt.join("b.txt"), "new").unwrap();
-        let sha = commit_all(&wt, "exp 1", &base).unwrap().expect("a commit");
+        let sha = commit_all(&wt, "exp 1", &base, "research/exp-1")
+            .unwrap()
+            .expect("a commit");
         assert_eq!(sha.len(), 40);
         assert_ne!(sha, base);
         assert_eq!(
@@ -304,10 +315,19 @@ mod tests {
             &wt2,
             "git -c user.name=a -c user.email=a@a commit -qam mine",
         );
-        let own = commit_all(&wt2, "exp 2", &base)
+        let own = commit_all(&wt2, "exp 2", &base, "research/exp-2")
             .unwrap()
             .expect("its own commit");
         assert_ne!(own, base);
+        // ... but not when HEAD left the experiment branch (detached here)
+        sh(
+            &wt2,
+            "git checkout -q --detach && git -c user.name=a -c user.email=a@a commit -q --allow-empty -m off",
+        );
+        assert_eq!(
+            commit_all(&wt2, "exp 2", &base, "research/exp-2").unwrap(),
+            None
+        );
         worktree_remove(d.path(), &wt2);
     }
 

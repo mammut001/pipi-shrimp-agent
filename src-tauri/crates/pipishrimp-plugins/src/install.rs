@@ -265,6 +265,7 @@ pub fn install(
     // A lock that cannot be read is not replaced by one with only this plugin (every other
     // plugin's checksum and source would be lost): stop before anything changes.
     let mut lock = load_lock(paths)?;
+    let mut state = load_state(paths)?;
     let plugin_dir = paths.plugin_dir(&name);
     fs::create_dir_all(&plugin_dir)?;
     // The new copy is made and checked next to the old one first; the installed version is
@@ -317,7 +318,6 @@ pub fn install(
         archive_sha256: opts.extra.archive_sha256.clone(),
         verified_by: opts.extra.verified_by.clone(),
     });
-    let mut state = load_state(paths)?;
     // An update or reinstall keeps the user's `plugin env` settings.
     let env = state
         .plugins

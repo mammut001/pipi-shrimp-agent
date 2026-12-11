@@ -174,5 +174,13 @@ fn a_dangling_link_out_of_the_folder_cannot_be_written_through() {
         std::fs::read_to_string(work.join("later.txt")).unwrap(),
         "ok"
     );
+    // A chain of dangling links ends outside too: every hop is followed.
+    std::os::unix::fs::symlink(outside.join("chain.txt"), work.join("hop2")).unwrap();
+    std::os::unix::fs::symlink(work.join("hop2"), work.join("hop1")).unwrap();
+    assert!(write_file_for_tool("hop1", "x", w).is_err());
+    assert!(!outside.join("chain.txt").exists());
+    // A full-width line is not a cut one (the newline is not part of it).
+    let line = format!("{}\n", "x".repeat(100));
+    assert!(!slice_for_read(&line, None, Some(1), 100).contains("only the first"));
     let _ = std::fs::remove_dir_all(&d);
 }

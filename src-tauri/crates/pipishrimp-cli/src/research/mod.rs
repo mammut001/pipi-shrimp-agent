@@ -670,6 +670,7 @@ pub fn run_loop(
                         &wt,
                         &format!("research exp {n}: {}", entry.summary),
                         &best_commit,
+                        &branch,
                     ) {
                         Err(e) => entry.summary = format!("{} [commit failed: {e}]", entry.summary),
                         Ok(None) => entry.outcome = Outcome::NoChange,

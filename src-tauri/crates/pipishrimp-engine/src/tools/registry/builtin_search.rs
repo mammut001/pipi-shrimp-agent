@@ -80,12 +80,22 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
                 if stdout.is_empty() {
                     Ok(ToolHandlerOutput::success(note(no_matches(pattern, path))))
                 } else {
-                    Ok(ToolHandlerOutput::success(note(cap_matches(
+                    let mut text = cap_matches(
                         &stdout,
                         work_dir.map(std::path::Path::new),
                         MAX_MATCH_LINES,
                         Some(RG_MAX_COUNT),
-                    ))))
+                    );
+                    // One file searched: ripgrep prints no file names, so the count per file
+                    // above cannot see its cap.
+                    if resolved.is_file()
+                        && stdout.lines().filter(|l| !l.is_empty()).count() >= RG_MAX_COUNT
+                    {
+                        text.push_str(&format!(
+                            "\n[at most {RG_MAX_COUNT} matches per file are searched; this file may have more. Search it with a narrower pattern.]"
+                        ));
+                    }
+                    Ok(ToolHandlerOutput::success(note(text)))
                 }
             } else {
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -140,11 +150,7 @@ fn glob_files(
         pattern.to_string()
     };
     // The folder is literal: `src/app/[slug]` must not become a character class.
-    let full_pattern = format!(
-        "{}/{}",
-        glob::Pattern::escape(&expanded_path.display().to_string()),
-        effective
-    );
+    let full_pattern = format!("{}/{}", escape_glob_folder(expanded_path), effective);
     let mut files = Vec::new();
     let mut total = 0usize;
     let mut saw_dir = false;
@@ -253,6 +259,17 @@ pub(super) fn register_glob_and_grep(registry: &mut ToolRegistry) {
 
 /// Most matching lines one search returns. A broad pattern over a big repo can print tens of
 /// thousands of lines; the model needs to know how many there are and where, not all of them.
+/// The folder as the literal prefix of a glob: `[`, `]`, `*` and `?` in its names are escaped,
+/// but not the `?` of a Windows verbatim prefix (`\\?\` first), which glob must still read.
+fn escape_glob_folder(p: &std::path::Path) -> String {
+    let s = p.display().to_string();
+    let (prefix, rest) = match s.strip_prefix("\\\\?\\") {
+        Some(r) => ("\\\\?\\", r),
+        None => ("", s.as_str()),
+    };
+    format!("{prefix}{}", glob::Pattern::escape(rest))
+}
+
 const MAX_MATCH_LINES: usize = 100;
 /// Matches ripgrep reports per file (`--max-count`).
 const RG_MAX_COUNT: usize = 50;
@@ -499,7 +516,7 @@ fn cap_matches(
         if !full.is_empty() {
             full.sort();
             text.push_str(&format!(
-                "\n[at most {cap} matches per file are searched; these have more: {}. Search that file with a narrower pattern.]",
+                "\n[at most {cap} matches per file are searched; these may have more: {}. Search that file with a narrower pattern.]",
                 full.into_iter().take(8).collect::<Vec<_>>().join(", ")
             ));
         }
@@ -748,7 +765,7 @@ mod hunt3_tests {
     fn a_file_at_the_per_file_cap_is_named() {
         let out: String = (0..50).map(|i| format!("/repo/big.rs:{i}:hit\n")).collect();
         let text = cap_matches(&out, Some(Path::new("/repo")), 100, Some(50));
-        assert!(text.contains("these have more: big.rs"), "{text}");
+        assert!(text.contains("these may have more: big.rs"), "{text}");
         let small = "/repo/a.rs:1:hit\n";
         assert!(!cap_matches(small, Some(Path::new("/repo")), 100, Some(50)).contains("have more"));
     }
