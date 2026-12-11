@@ -132,9 +132,14 @@ def run_claude(a, model, prompt, work, timeout):
     return rc, out + "\n--stderr--\n" + err, j
 
 
+def d_of(a, job):
+    model, variant, _, tid, rep, _, agent = job
+    return os.path.join(a.out, "runs", f"{agent}__{variant}__{model}__{tid}__{rep}")
+
+
 def run_one(a, job):
     model, variant, env_extra, tid, rep, maker, agent = job
-    d = os.path.join(a.out, "runs", f"{agent}__{variant}__{model}__{tid}__{rep}")
+    d = d_of(a, job)
     shutil.rmtree(d, ignore_errors=True)
     for x in ("cfg", "data", "work"):
         os.makedirs(os.path.join(d, x))
@@ -152,7 +157,8 @@ def run_one(a, job):
         j = j or {}
         return dict(agent=agent, model=model, variant=variant, task=tid, rep=rep, exit=rc, accepted=ok,
                     secs=round(time.time() - t0, 1), requests=j.get("num_turns", 0),
-                    out_tokens=(j.get("usage") or {}).get("output_tokens", 0), cost=j.get("total_cost_usd"))
+                    out_tokens=(j.get("usage") or {}).get("output_tokens", 0), cost=j.get("total_cost_usd"),
+                    infra=infra_error(out) if rc != 0 else None)
     log = os.path.join(d, "usage.log")
     cmd = [a.bin, "run", prompt, "--model", model, "--no-context-files", "--no-plugins", "--offline", "--max-rounds", str(a.max_rounds)]
     cmd += a.extra_args.get(variant, [])
@@ -173,10 +179,30 @@ def run_one(a, job):
         guard.run(c, 300, shell=True, cwd=work, stdin=subprocess.DEVNULL)[0] == 0 for c in accept)
     rows = usage_rows(log)
     return dict(agent=agent, model=model, variant=variant, task=tid, rep=rep, exit=rc, accepted=ok, secs=round(time.time() - t0, 1),
-                requests=len(rows), out_tokens=sum(r["out"] for r in rows), cost=cost_of(model, rows) if rows else None)
+                requests=len(rows), out_tokens=sum(r["out"] for r in rows), cost=cost_of(model, rows) if rows else None,
+                infra=infra_error(out) if rc != 0 else None)
+
+
+# A run cut short by the provider, not by the agent: it says nothing about the agent and is left out of
+# results. Billing and authentication failures stop the whole bench (every later run would fail the same way:
+# on 2026-12-11 an exhausted credit balance turned 166 of 312 runs into fake failures).
+INFRA = (("billing", ("purchase credits", "out of credit", "credit balance is too low")),
+         ("auth", ("authentication_error", "invalid x-api-key")),
+         ("overloaded", ("overloaded_error",)))
+
+
+def infra_error(out):
+    low = out.lower()
+    return next((kind for kind, pats in INFRA if any(p in low for p in pats)), None)
 
 
 def summarize(results):
+    bad = [r for r in results if r.get("infra")]
+    if bad:
+        print(f"\n{len(bad)} runs left out: cut short by the provider ({', '.join(sorted({r['infra'] for r in bad}))})")
+    results = [r for r in results if not r.get("infra")]
+    if not results:
+        return
     groups = {}
     for r in results:
         groups.setdefault((r.get("agent", "pipishrimp"), r["model"], r["variant"]), []).append(r)
@@ -256,19 +282,31 @@ def main():
     print(f"{len(jobs)} runs ({len(tasks)} tasks x {len(variants)} variants x {len(a.models.split(','))} models x "
           f"{len(a.agents.split(','))} agents x {a.reps} reps)", flush=True)
     results, lock, sem = [], threading.Lock(), threading.Semaphore(a.parallel)
+    stop = threading.Event()
 
     def work(j):
         with sem:
+            if stop.is_set():
+                return
             r = run_one(a, j)
+            first_stop = r.get("infra") in ("billing", "auth") and not stop.is_set()
+            if first_stop:
+                stop.set()
         with lock:
             results.append(r)
             open(os.path.join(a.out, "results.jsonl"), "a").write(json.dumps(r) + "\n")
-            print(f"  {len(results):>3}/{len(jobs)} {r['agent']}/{r['variant']}/{r['model']}/{r['task']} {'ok' if r['accepted'] else 'FAILED'} ${r['cost'] or 0:.4f}", flush=True)
+            state = f"PROVIDER ERROR ({r['infra']})" if r.get("infra") else ("ok" if r["accepted"] else "FAILED")
+            print(f"  {len(results):>3}/{len(jobs)} {r['agent']}/{r['variant']}/{r['model']}/{r['task']} {state} ${r['cost'] or 0:.4f}", flush=True)
+            if first_stop:
+                print(f"stopping: the provider refused the run ({r['infra']}); see {d_of(a, j)}/out.txt", flush=True)
 
     ts = [threading.Thread(target=work, args=(j,)) for j in jobs]
     [t.start() for t in ts]
     [t.join() for t in ts]
     summarize(results)
+    if stop.is_set():
+        print(f"stopped early: {len(jobs) - len(results)} runs not started", flush=True)
+        sys.exit(2)
 
 
 if __name__ == "__main__":

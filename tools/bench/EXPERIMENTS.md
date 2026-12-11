@@ -346,3 +346,20 @@ cost -0.0120 [-0.0323, +0.0006]. Pooled over both days (2 runs per arm per task)
   had seen instead of handing them back; (3) a diffuse perturbation from the extra text or tool schemas. The skeptic
   found two readings wrong (in rich both arms had read-back evidence; in sqlparse the off run widened scope on
   purpose and lost), so no mechanism is established from transcripts; E7 tests them directly.
+
+## 2026-12-11 · E7 (aborted): the API credit ran out; the bench now stops on provider errors
+
+- Planned: same-day ablation of E6 on the 78 fair dev tasks, Sonnet 5.5, 4 arms (off; `--orchestrate`; the
+  guide text appended without the agent tools; only the guide's non-delegation sentences: "You are a strong,
+  expensive model. Plan, then act. Verify important claims (read the changed code yourself) before reporting them
+  as done. When all work is done, synthesize one concise answer for the user.").
+- What happened: the account's credit ran out early in the run. 166 of 312 runs failed at their first request
+  ("credit balance is too low ... purchase credits") and bench.py recorded them as ordinary failures, so the raw
+  summary showed off at 52.6% and orchestrator at 35.9%. Only 3 tasks finished in all four arms; nothing can be
+  concluded. $5.58 was spent on the runs that did go through. The question stays open (re-run when there is
+  credit; with 2 runs per arm the comparison has about the power of E1+E6 pooled).
+- Harness fix: a run whose output carries a provider billing, authentication or overload error is marked
+  `infra` in results.jsonl and left out of the summary and of compare.py; on a billing or authentication error
+  bench.py stops starting new runs and exits 2 (tested with a fake binary that prints the billing error: 1 run, 11
+  not started). Lesson: a harness must tell "the agent failed" from "the provider refused", or an outage reads as
+  a regression.

@@ -11,6 +11,10 @@ import json, random, statistics as st, sys
 
 d, base, other = sys.argv[1:4]
 rows = [json.loads(l) for l in open(f"{d}/results.jsonl")]
+cut = [r for r in rows if r.get("infra")]
+if cut:
+    print(f"left out {len(cut)} runs cut short by the provider")
+rows = [r for r in rows if not r.get("infra")]
 if "--tasks" in sys.argv:
     spec = sys.argv[sys.argv.index("--tasks") + 1]
     excluded = {j["id"] for j in map(json.loads, open(spec)) if j.get("excluded")}
