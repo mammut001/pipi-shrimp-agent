@@ -275,3 +275,44 @@ Paired (python3 line minus control): pass 0.000 [-0.061, +0.061], **cost +0.0047
   part outside the work folder; grep's per-folder results contradicted each other; a test failed on macOS only.
 - Lesson: an argument rewrite has to run before anything that records the arguments (approval, logging), not
   just before validation.
+
+## 2026-12-11 · Which tasks are unfair, and which judge can tell
+
+- Question: the Haiku adequacy judge kept tasks that the transcript review of E2's always-failing tasks called
+  spec gaps. Does a stronger judge catch them, and how many unfair tasks are left?
+- Step 1, Sonnet 5.5 as the judge (same prompt and setup as the Haiku judge: issue, hidden tests and real fix, no
+  tools, 3 votes) on the 41 tasks that are not always solved (calibration rate < 1 or a failure in E1-E5); $4.
+  It flagged 2 dev and 2 holdout tasks, and passed 3 of the 4 dev tasks the transcript review had called gaps.
+- Step 2, a panel: 3 agents per disputed task, each from a different angle (the issue as a maintainer reads it;
+  each hidden assertion against the issue; a strong engineer fixing the general rule), with the parent-commit
+  source of the touched files to check claims against. 10 tasks.
+
+| task | Haiku judge | Sonnet judge (no tools) | transcript review | panel (underspecified) | decision |
+|---|---|---|---|---|---|
+| click-6de2121 | ok | 3/3 underspecified | spec gap | 3/3 | excluded |
+| isort-999961a | ok | ok 3/3 | spec gap | 2/3 | excluded |
+| marshmallow-070dde0 | ok | ok 3/3 | spec gap | 3/3 | excluded |
+| markdown-it-py-f5af61f | ok | 1/3 | spec gap | 2/3 | excluded |
+| sqlparse-b126ba5 (holdout) | ok | 3/3 | - | 3/3 | excluded |
+| packaging-d3e7f5d (holdout) | ok | 2/3 | - | 2/3 | excluded |
+| marshmallow-ec2178c, marshmallow-b047565, attrs-e59c360, sqlglot-c8f86a3 | ok | ok | (model reasoning for sqlglot) | 0/3 each | kept |
+
+- Finding: a judge that sees only the issue, the tests and the fix misses gaps that show only in the code: "the
+  parent already contains the fix the issue asks for" (click), or a test that needs a second, separate change
+  (isort: multi-line strings and input without a trailing newline). The panel, with the source in hand, agreed with
+  the transcript review on all four. A stronger model alone is not the fix; the judge needs the code.
+- Result: 6 of 111 tasks marked `excluded` in the task file with the reason (kept for the record); bench.py
+  skips them and `compare.py --tasks <file>` leaves their past runs out. Dev split: 78 tasks, holdout: 27.
+  The exclusions are also in `excluded.json` next to the task file (a re-run of select_tasks.py rebuilds the task
+  file and must re-apply them).
+- E1-E5 recomputed on the 78 fair dev tasks: every conclusion stands. Pass rates rise 3-5 points (the unfair tasks
+  failed in every arm). E5's cost gap is no longer significant (+0.0036 [-0.0002, +0.0084]). One borderline new
+  signal: E1 orchestrator-on (which never delegated) used fewer requests, -0.42 [-0.86, -0.01] per run.
+
+| experiment (78 dev tasks) | pass, base -> change | paired pass | paired cost | other |
+|---|---|---|---|---|
+| E1 orchestrator on (Sonnet) | 85.9% -> 91.0% | +0.051 [-0.013, +0.128] | -0.0005 [-0.0038, +0.0023] | requests -0.42 [-0.86, -0.01] |
+| E2 checklist (Haiku) | 87.2% -> 87.8% | +0.006 [-0.039, +0.058] | +0.0006 [+0.0000, +0.0014] | seconds +14.1 [+3.7, +26.8] |
+| E3 forced delegation (Sonnet) | 85.9% -> 88.5% | +0.026 [-0.051, +0.103] | +0.0024 [-0.0019, +0.0064] | seconds +24.7 [+18.4, +32.0] |
+| E4 tool fixes (Haiku) | 87.2% -> 88.5% | +0.013 [-0.032, +0.064] | -0.0001 [-0.0006, +0.0004] | |
+| E5 python3 line (Sonnet) | 88.5% -> 88.5% | 0.000 [-0.064, +0.064] | +0.0036 [-0.0002, +0.0084] | |

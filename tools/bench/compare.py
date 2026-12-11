@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Paired comparison of two variants in one bench.py results file.
 
-    compare.py <out-dir> <base-variant> <other-variant>
+    compare.py <out-dir> <base-variant> <other-variant> [--tasks tasks.jsonl]
+
+With --tasks, runs of tasks marked "excluded" there are left out (tasks found unfair after the runs).
 
 Per task the mean of its runs, then a bootstrap over tasks (10000 resamples, fixed seed) of the mean
 difference other - base, for pass rate, cost, requests and seconds."""
@@ -9,6 +11,11 @@ import json, random, statistics as st, sys
 
 d, base, other = sys.argv[1:4]
 rows = [json.loads(l) for l in open(f"{d}/results.jsonl")]
+if "--tasks" in sys.argv:
+    spec = sys.argv[sys.argv.index("--tasks") + 1]
+    excluded = {j["id"] for j in map(json.loads, open(spec)) if j.get("excluded")}
+    rows = [r for r in rows if r["task"] not in excluded]
+    print(f"left out {len(excluded)} excluded tasks")
 
 
 def per_task(variant, key):

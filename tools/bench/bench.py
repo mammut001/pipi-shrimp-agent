@@ -243,6 +243,8 @@ def main():
             spec = json.loads(line)
             if a.split and spec.get("split") != a.split:
                 continue
+            if spec.get("excluded"):  # found unfair after selection (see EXPERIMENTS.md); kept for the record
+                continue
             tasks.append((spec["id"], (lambda s: lambda d: real_task(s, d, a.python, a.cache, a.hidden_tests))(spec)))
     if not tasks:
         sys.exit("no tasks selected")
