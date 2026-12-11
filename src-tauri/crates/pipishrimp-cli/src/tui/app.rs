@@ -1158,7 +1158,12 @@ async fn handle_action(
                 {
                     let _ = crate::research::git::exclude_state_dir(&repo);
                 }
-                send_user_turn(chat, client, "/research", crate::research::IDEATION_PROMPT).await;
+                if chat.busy {
+                    chat.notice("a turn is running: /research when it is done");
+                } else {
+                    send_user_turn(chat, client, "/research", crate::research::IDEATION_PROMPT)
+                        .await;
+                }
             }
             Command::Research(Some(arg)) => research_command(&arg, chat, svc),
             Command::Orchestrate(None) => orchestrate_setup(chat, client.as_ref(), store).await,
@@ -1339,7 +1344,11 @@ async fn handle_action(
             }
             Command::Mode(arg) => chat.mode_command(arg.as_deref()),
             Command::Init => {
-                send_user_turn(chat, client, "/init", super::state::INIT_PROMPT).await;
+                if chat.busy {
+                    chat.notice("a turn is running: /init when it is done");
+                } else {
+                    send_user_turn(chat, client, "/init", super::state::INIT_PROMPT).await;
+                }
             }
             Command::Undo => {
                 if chat.busy {
@@ -1440,6 +1449,11 @@ async fn handle_action(
                             }
                         }
                     },
+                    // Leaving a session while its turn runs would leave that turn working out of
+                    // sight, with its permission requests never shown.
+                    Command::Resume(_) | Command::New if chat.busy => chat.notice(
+                        "a turn is running: cancel it (Esc or Ctrl-C) or wait, then switch sessions",
+                    ),
                     Command::Resume(id) => {
                         match c.session_resume(&id).await {
                             Ok(r) => apply_resume(chat, r),
