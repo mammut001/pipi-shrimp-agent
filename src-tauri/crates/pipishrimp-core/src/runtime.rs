@@ -1818,6 +1818,14 @@ impl TurnCtx {
                     Some(Ok(LlmChunk::Reasoning(t))) => {
                         self.emitter.emit(Event::ReasoningDelta { content: t });
                     }
+                    Some(Ok(LlmChunk::Restart)) => {
+                        // Only the retry's text is the reply that is stored and answered.
+                        text.clear();
+                        calls.clear();
+                        self.emitter.emit(Event::StatusUpdate {
+                            message: MODEL_RETRY_STATUS.into(),
+                        });
+                    }
                     Some(Ok(LlmChunk::ToolCall(c))) => {
                         // Observers see the call as it will run (after path rewrites). Past the
                         // round limit calls are dropped unrun: announcing them would make clients
@@ -2531,6 +2539,11 @@ pub fn finish_check(
 /// End of the `status_update` that opens an orchestrator continuation turn ("2 agent result(s)
 /// delivered to the orchestrator"); clients waiting for that turn key on it.
 pub const AGENT_RESULTS_DELIVERED: &str = "delivered to the orchestrator";
+
+/// `status_update` when the model is asked again after a malformed reply: the text shown since
+/// the last step belongs to the dropped attempt.
+pub const MODEL_RETRY_STATUS: &str =
+    "the model's reply had a malformed tool call; asking again (the text above is replaced)";
 
 pub const FINISH_CHECK_STATUS: &str = "checking the answer: one more step";
 

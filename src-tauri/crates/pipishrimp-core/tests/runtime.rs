@@ -70,6 +70,26 @@ async fn tool_loop_runs_until_no_tool_calls() {
 }
 
 #[tokio::test]
+async fn a_retried_reply_keeps_only_the_retry_text() {
+    // What the runtime sends when it asks again after a malformed tool call.
+    let steps = vec![MockStep::Chunks(vec![
+        LlmChunk::Text("I'll read the config first.".into()),
+        LlmChunk::Restart,
+        LlmChunk::Text("Here is the answer.".into()),
+    ])];
+    let r = rig(steps, echo_tools()).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "hi", TurnOptions::default())
+        .await
+        .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    assert!(ev.iter().any(|e| matches!(&e.event,
+        Event::StatusUpdate { message } if message == pipishrimp_core::runtime::MODEL_RETRY_STATUS)));
+    let stored = r.store.load_messages(&r.session).await.unwrap();
+    assert_eq!(stored.last().unwrap().content, "Here is the answer.");
+}
+
+#[tokio::test]
 async fn a_tool_screenshot_reaches_the_client_the_store_and_the_next_request() {
     let shot = ToolImage {
         mime_type: "image/png".into(),

@@ -310,10 +310,13 @@ impl LlmClient for EngineLlmClient {
                             && e.to_string().contains("malformed_tool_call") =>
                     {
                         malformed_retries += 1;
+                        // The dropped attempt's text already streamed: the core discards it.
+                        let _ = tx.send(Ok(LlmChunk::Restart));
                     }
                     // A model we guessed reads images may not: retry once without them.
                     Err(e) if mentions_images(&e.to_string()) && drop_images(&mut messages) => {
                         refuses_images().lock().unwrap().insert(image_key.clone());
+                        let _ = tx.send(Ok(LlmChunk::Restart));
                     }
                     _ => break attempt,
                 }
