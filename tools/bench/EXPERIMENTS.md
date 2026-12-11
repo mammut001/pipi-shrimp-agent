@@ -208,3 +208,30 @@ Paired (forced minus off): pass +0.024 [-0.049, +0.098], cost +0.0015 [-0.0029, 
 - Two lessons: the remaining failures are about the model generalising from one example, which prompts did not
   fix; and the Haiku adequacy judge let 5 under-specified tasks through (they fail in every arm, so they do not
   bias comparisons, but they cap the pass rate; a stronger judge would remove them).
+
+## 2026-12-11 · E4: fixing the tool-argument errors: the errors go, the pass rate does not move
+
+- Question: the traces of E2 showed calls that failed on argument shape alone: `read_file` with a range written
+  into `offset` ("560, 590", "1, limit 1"), `search_files` with several folders in one `path` ("src tests").
+  Fixed on `fix/backlog-small`: the range is read as numbers, a space-separated path whose parts all exist is
+  searched as several folders, and the grep-fallback note is shown once per run. Does it pay off?
+- Setup: bench v2 dev split (82 tasks), Haiku 5.5, 2 runs per task (164 runs, $1.14), compared with E2's arm
+  without the instruction (same tasks and settings, main's binary, run a day earlier).
+
+| arm | pass | $/run | requests/run | median time | tool errors | of which the fixed kinds |
+|---|---|---|---|---|---|---|
+| E2 base (main) | 136/164 (82.9%) | 0.0070 | 10.5 | 43 s | 21 | 5 (3 read_file range, 2 several folders) |
+| tool fixes | 138/164 (84.1%) | 0.0070 | 10.5 | 41 s | 15 | 0 |
+
+Paired (fixes minus base): pass +0.012 [-0.031, +0.061], cost -0.0001 [-0.0005, +0.0005], requests +0.02
+[-0.58, +0.61], seconds +6.6 [-6.9, +22.6]. Eight tasks flipped, four each way: the run-to-run noise of a
+2-run arm.
+
+- Reading: the fixed kinds of error are gone, but they were rare (5 in 1721 requests) and cheap (the model
+  retried with the right shape at once), so pass rate and cost cannot move. Fixes like these are worth keeping
+  because they remove a wasted request and a confusing error, not because they show up in a benchmark.
+- New in the traces: 2 `execute_command` calls with `timeout` instead of `timeoutSecs` (values 600, in seconds),
+  refused by the schema although the handler already read `timeout`. Fixed on the same branch (43f9346):
+  `timeout` is taken as seconds, or as milliseconds when over an hour.
+- Left as they are: editing with identical old and new text (5), a folder that does not exist (3), writing to
+  /tmp outside the work directory (2). The error messages already say what to do.
