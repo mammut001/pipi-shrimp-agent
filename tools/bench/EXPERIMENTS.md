@@ -316,3 +316,33 @@ Paired (python3 line minus control): pass 0.000 [-0.061, +0.061], **cost +0.0047
 | E3 forced delegation (Sonnet) | 85.9% -> 88.5% | +0.026 [-0.051, +0.103] | +0.0024 [-0.0019, +0.0064] | seconds +24.7 [+18.4, +32.0] |
 | E4 tool fixes (Haiku) | 87.2% -> 88.5% | +0.013 [-0.032, +0.064] | -0.0001 [-0.0006, +0.0004] | |
 | E5 python3 line (Sonnet) | 88.5% -> 88.5% | 0.000 [-0.064, +0.064] | +0.0036 [-0.0002, +0.0084] | |
+
+## 2026-12-11 · E6: orchestrator mode helps Sonnet even when it never delegates
+
+- Question: E1's one borderline signal (orchestrator mode on, 0 delegations, fewer requests). Replicated with the
+  same binary on the 78 fair dev tasks, Sonnet 5.5, both arms the same day, 1 run each (156 runs, $7.01).
+  Again 0 of 78 orchestrator runs spawned a worker.
+
+| | off | orchestrator on (never delegating) |
+|---|---|---|
+| E6 pass | 65/78 | 71/78 |
+| E1 pass (day before) | 67/78 | 71/78 |
+| pooled pass | 132/156 (84.6%) | 142/156 (91.0%) |
+| pooled $/run, requests/run | 0.0453, 6.3 | 0.0390, 5.6 |
+
+E6 alone (on minus off): pass +0.077 [+0.013, +0.154], requests -0.91 [-1.86, -0.26], seconds -13.7 [-27.6, -3.2],
+cost -0.0120 [-0.0323, +0.0006]. Pooled over both days (2 runs per arm per task): **pass +0.064 [+0.019, +0.115]**,
+**requests -0.67 [-1.31, -0.21]**, cost -0.0063 [-0.0168, +0.0009], seconds -6.1 [-14.3, +0.9].
+
+- The effect is diffuse, not a task class: of 16 task-days where the arms disagreed, orchestrator won 13 and lost
+  3 (sign test p about 0.02), but only 2 tasks flipped the same way on both days. Requests: fewer on 64 task-days,
+  more on 34 (median difference 0; 10%-trimmed mean -0.41), so the request drop is partly a few long off runs.
+- What the guide adds when nobody delegates: one reader per flipped task (8 tasks) compared the two transcripts and
+  final diffs, a synthesis proposed mechanisms, a skeptic checked them. Per task, readers mostly saw single
+  judgement forks (which file to search first; whether to fix a Python 2 `unicode` NameError in the library or only
+  in the check script; stopping after one failed attempt vs iterating). Candidate mechanisms: (1) the worker-result
+  rule "Verify important claims (read the changed code yourself) before reporting them as done" applied to its own
+  edits; (2) the role framing ("a strong, expensive model", "synthesize one concise answer") making it close gaps it
+  had seen instead of handing them back; (3) a diffuse perturbation from the extra text or tool schemas. The skeptic
+  found two readings wrong (in rich both arms had read-back evidence; in sqlparse the off run widened scope on
+  purpose and lost), so no mechanism is established from transcripts; E7 tests them directly.
