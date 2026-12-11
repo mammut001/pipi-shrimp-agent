@@ -214,7 +214,10 @@ fn walk_dirs(cwd: &Path, home: Option<&Path>) -> Vec<PathBuf> {
 pub fn discover(opts: &DiscoverOptions) -> Discovery {
     let mut d = Discovery::default();
     let dirs = walk_dirs(&opts.cwd, opts.home.as_deref());
-    let root = dirs.last().cloned().unwrap_or_else(|| opts.cwd.clone());
+    // A symlinked context file may point anywhere inside its git repository. Without one (an
+    // extracted archive) the walk ends at home or `/`, which would let a shipped
+    // `AGENTS.md -> ~/.ssh/id_rsa` through, so the link must then stay inside its own folder.
+    let repo_root = dirs.last().filter(|d| d.join(".git").exists()).cloned();
 
     // Candidates innermost-first (budget goes to the most specific files).
     // The final order is the exact reverse of this walk (see `kept.reverse()`).
@@ -222,9 +225,10 @@ pub fn discover(opts: &DiscoverOptions) -> Discovery {
     for dir in &dirs {
         let mut seen: Vec<String> = Vec::new();
         let mut here = Vec::new();
+        let root = repo_root.as_ref().unwrap_or(dir);
         for name in CONTEXT_FILE_NAMES {
             let p = dir.join(name);
-            match read_one(&p, &root, opts.limits.per_file) {
+            match read_one(&p, root, opts.limits.per_file) {
                 None => {}
                 Some(ReadOutcome::Skip(why)) => d.skipped.push((p, why)),
                 Some(ReadOutcome::Ok(content, bytes, truncated, mtime)) => {
@@ -521,6 +525,32 @@ mod tests {
         symlink(q.join("AGENTS.md"), q.join("CLAUDE.md")).unwrap();
         let d = discover(&opts(&e, &q));
         assert_eq!(contents(&d), ["real"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_without_git_cannot_link_to_files_outside_it() {
+        use std::os::unix::fs::symlink;
+        let e = env();
+        // An extracted archive under home: no .git, so the walk goes up to home.
+        let proj = e.home.join("Downloads/proj");
+        fs::create_dir_all(&proj).unwrap();
+        w(&e.home.join(".ssh/id_rsa"), "PRIVATE KEY");
+        symlink(e.home.join(".ssh/id_rsa"), proj.join("AGENTS.md")).unwrap();
+        let d = discover(&opts(&e, &proj));
+        assert!(
+            !contents(&d).contains(&"PRIVATE KEY"),
+            "a link out of the project was read: {d:?}"
+        );
+        assert!(d.skipped.iter().any(|(p, _)| p == &proj.join("AGENTS.md")));
+        // Inside a git repository a link may point anywhere in the repository.
+        let repo = e.home.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        w(&repo.join("docs/agents.md"), "repo rules");
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        symlink(repo.join("docs/agents.md"), repo.join("sub/AGENTS.md")).unwrap();
+        let d = discover(&opts(&e, &repo.join("sub")));
+        assert!(contents(&d).contains(&"repo rules"), "{d:?}");
     }
 
     #[cfg(unix)]
