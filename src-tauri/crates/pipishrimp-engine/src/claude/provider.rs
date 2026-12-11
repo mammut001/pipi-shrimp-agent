@@ -531,12 +531,10 @@ pub fn supports_task_budget(model: &str) -> bool {
         .get(3)
         .and_then(|value| value.as_str().parse().ok())
         .unwrap_or(0);
-    match (family, major, minor) {
-        ("opus", 5, _) => true,
-        ("sonnet", 5, 5) | ("haiku", 5, 5) => true,
-        ("opus", 4, 7) | ("opus", 4, 8) => true,
-        _ => false,
-    }
+    matches!(
+        (family, major, minor),
+        ("opus", 5, _) | ("sonnet", 5, 5) | ("haiku", 5, 5) | ("opus", 4, 7) | ("opus", 4, 8)
+    )
 }
 
 /// Check if a model supports extended thinking
