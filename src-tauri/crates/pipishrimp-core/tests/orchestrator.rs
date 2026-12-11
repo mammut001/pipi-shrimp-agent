@@ -440,10 +440,20 @@ async fn undo_is_refused_while_a_worker_still_runs() {
     collect_turn(&mut rx, &r.session).await;
     assert_eq!(r.rt.agents(&r.session)[0].status, AgentStatus::Running);
     // The parent's turn is over, but the newest checkpoint may be the running worker's.
-    assert!(matches!(
-        r.rt.undo_last_turn(&r.session).await,
-        Err(pipishrimp_core::RuntimeError::WorkersRunning(_))
-    ));
+    // The turn_complete event comes just before the parent's turn slot is freed: wait for that.
+    let mut res = r.rt.undo_last_turn(&r.session).await;
+    for _ in 0..100 {
+        if !matches!(res, Err(pipishrimp_core::RuntimeError::SessionBusy(_))) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        res = r.rt.undo_last_turn(&r.session).await;
+    }
+    assert!(
+        matches!(res, Err(pipishrimp_core::RuntimeError::WorkersRunning(_))),
+        "{:?}",
+        res.map(|_| ())
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
