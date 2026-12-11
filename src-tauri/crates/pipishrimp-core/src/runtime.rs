@@ -677,13 +677,22 @@ impl SessionRuntime {
     }
 
     /// Put back the files the session's most recent file-changing turn wrote with write_file or
-    /// edit_file. `Ok(None)` when there is nothing to undo; refused while a turn runs.
+    /// edit_file. `Ok(None)` when there is nothing to undo; refused while a turn runs, or while
+    /// one of the session's workers does (their edits are checkpointed under this session, so the
+    /// newest checkpoint may be a running worker's).
     pub async fn undo_last_turn(
         &self,
         session_id: &str,
     ) -> Result<Option<crate::checkpoint::Undone>, RuntimeError> {
         let state = self.ensure_state(session_id).await?;
-        if state.active.lock().unwrap().is_some() {
+        if state.active.lock().unwrap().is_some()
+            || self
+                .inner
+                .hub
+                .list(session_id)
+                .iter()
+                .any(|a| a.status == pipishrimp_protocol::AgentStatus::Running)
+        {
             return Err(RuntimeError::SessionBusy(session_id.to_string()));
         }
         let Some(u) = self

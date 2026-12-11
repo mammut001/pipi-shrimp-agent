@@ -426,6 +426,27 @@ fn tool_result(events: &[pipishrimp_protocol::EventEnvelope], id: &str) -> (Stri
 // ------------------------------------------------------------------- tests
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undo_is_refused_while_a_worker_still_runs() {
+    let r = rig(script(vec![
+        tools(&[(
+            "s1",
+            "spawn_agent",
+            json!({"role":"code","task":"HANG edit b.rs"}),
+        )]),
+        text("spawned, ending my turn"),
+    ]))
+    .await;
+    let mut rx = r.send("go", opts(cfg())).await;
+    collect_turn(&mut rx, &r.session).await;
+    assert_eq!(r.rt.agents(&r.session)[0].status, AgentStatus::Running);
+    // The parent's turn is over, but the newest checkpoint may be the running worker's.
+    assert!(matches!(
+        r.rt.undo_last_turn(&r.session).await,
+        Err(pipishrimp_core::RuntimeError::SessionBusy(_))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn spawn_returns_immediately_turn_ends_and_results_arrive_by_auto_continue() {
     let r = rig(script(vec![
         tools(&[(
