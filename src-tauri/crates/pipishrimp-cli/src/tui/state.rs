@@ -222,6 +222,12 @@ pub struct ChatState {
     pub price: Option<(f64, f64)>,
     /// Prices of cache reads and cache writes of the current model, when the table has them.
     pub cache_price: (Option<f64>, Option<f64>),
+    /// The session's usage when the price last changed (`/model`): turns before it are priced
+    /// at the model they ran on (`cost_before`), not the current one.
+    pub usage_at_price: TokenUsage,
+    pub cost_before: f64,
+    /// A model before the last switch had no known price: the session total is unknown.
+    pub cost_before_unknown: bool,
     pub status: Option<String>,
     pub session_id: Option<String>,
     /// Lines scrolled up from the bottom (0 = follow the newest output).
@@ -491,31 +497,73 @@ impl ChatState {
         self.blocks.push(Block::Notice(s.into()));
     }
 
-    /// Rough session cost from the token counts and the model's list price, each class at its own
-    /// price: plain input, cache reads, cache writes (when the table has no price for a cache
-    /// class, the usual ratios: a tenth for reads, one and a quarter for writes) and output.
+    /// Rough session cost: turns since the last model switch at the current model's list price,
+    /// earlier ones at the price of the model they ran on. Each class at its own price: plain
+    /// input, cache reads, cache writes (when the table has no price for a cache class, the usual
+    /// ratios: a tenth for reads, one and a quarter for writes) and output.
     pub fn estimated_cost(&self) -> Option<f64> {
-        let (input, output) = self.price?;
         let u = &self.usage;
-        (u.input_tokens + u.output_tokens > 0).then(|| {
-            let read = u.cache_read_tokens.min(u.input_tokens);
-            let write = u.cache_write_tokens.min(u.input_tokens - read);
-            let plain = u.input_tokens - read - write;
-            // One-hour writes cost twice the input price; the rest is the five-minute price.
-            let write_1h = u.cache_write_1h_tokens.min(write);
-            let write = write - write_1h;
-            let read_price = self.cache_price.0.unwrap_or(input * CACHE_READ_PRICE_RATIO);
-            let write_price = self
-                .cache_price
-                .1
-                .unwrap_or(input * CACHE_WRITE_PRICE_RATIO);
-            (plain as f64 * input
+        if u.input_tokens + u.output_tokens == 0 || self.cost_before_unknown {
+            return None;
+        }
+        Some(self.cost_before + self.cost_since_price()?)
+    }
+
+    /// The cost of the usage since the price last changed, at the current price (0 without any).
+    fn cost_since_price(&self) -> Option<f64> {
+        let (u, b) = (&self.usage, &self.usage_at_price);
+        let input = u.input_tokens.saturating_sub(b.input_tokens);
+        let out = u.output_tokens.saturating_sub(b.output_tokens);
+        if input + out == 0 {
+            return Some(0.0);
+        }
+        let (in_price, out_price) = self.price?;
+        let read = u
+            .cache_read_tokens
+            .saturating_sub(b.cache_read_tokens)
+            .min(input);
+        let write = u
+            .cache_write_tokens
+            .saturating_sub(b.cache_write_tokens)
+            .min(input - read);
+        let plain = input - read - write;
+        // One-hour writes cost twice the input price; the rest is the five-minute price.
+        let write_1h = u
+            .cache_write_1h_tokens
+            .saturating_sub(b.cache_write_1h_tokens)
+            .min(write);
+        let write = write - write_1h;
+        let read_price = self
+            .cache_price
+            .0
+            .unwrap_or(in_price * CACHE_READ_PRICE_RATIO);
+        let write_price = self
+            .cache_price
+            .1
+            .unwrap_or(in_price * CACHE_WRITE_PRICE_RATIO);
+        Some(
+            (plain as f64 * in_price
                 + read as f64 * read_price
                 + write as f64 * write_price
-                + write_1h as f64 * input * 2.0
-                + u.output_tokens as f64 * output)
-                / 1e6
-        })
+                + write_1h as f64 * in_price * 2.0
+                + out as f64 * out_price)
+                / 1e6,
+        )
+    }
+
+    /// A new model (and price) from now on: what was used so far keeps the old price.
+    pub fn set_price(
+        &mut self,
+        price: Option<(f64, f64)>,
+        cache_price: (Option<f64>, Option<f64>),
+    ) {
+        match self.cost_since_price() {
+            Some(c) => self.cost_before += c,
+            None => self.cost_before_unknown = true,
+        }
+        self.usage_at_price = self.usage.clone();
+        self.price = price;
+        self.cache_price = cache_price;
     }
 
     /// What became of a message typed while the agent worked: in the running turn (shown in the
@@ -846,6 +894,9 @@ impl ChatState {
         self.pending = None;
         self.pending_more.clear();
         self.usage = TokenUsage::default();
+        self.usage_at_price = TokenUsage::default();
+        self.cost_before = 0.0;
+        self.cost_before_unknown = false;
         self.agents.reset();
         self.orch_panel = None;
         self.goal = None;
@@ -3120,5 +3171,38 @@ mod tests {
         s.cache_price = (None, None);
         let want = 0.4 * 2.0 + 0.5 * 0.2 + 0.1 * 2.5 + 0.1 * 10.0;
         assert!((s.estimated_cost().unwrap() - want).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_model_switch_keeps_the_price_earlier_turns_ran_at() {
+        let mut s = ChatState {
+            price: Some((15.0, 75.0)),
+            ..Default::default()
+        };
+        s.add_usage(TokenUsage {
+            input_tokens: 2_000_000,
+            output_tokens: 200_000,
+            ..Default::default()
+        });
+        let before = 2.0 * 15.0 + 0.2 * 75.0; // $45
+        assert!((s.estimated_cost().unwrap() - before).abs() < 1e-9);
+        // `/model` to a cheap one: the $45 stay, new turns cost the new price
+        s.set_price(Some((0.8, 4.0)), (None, None));
+        assert!((s.estimated_cost().unwrap() - before).abs() < 1e-9);
+        s.add_usage(TokenUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 100_000,
+            ..Default::default()
+        });
+        let after = before + 1.0 * 0.8 + 0.1 * 4.0;
+        assert!((s.estimated_cost().unwrap() - after).abs() < 1e-9);
+        // a model without a known price makes the total unknown from then on
+        s.set_price(None, (None, None));
+        s.add_usage(TokenUsage {
+            input_tokens: 10,
+            ..Default::default()
+        });
+        s.set_price(Some((1.0, 1.0)), (None, None));
+        assert_eq!(s.estimated_cost(), None);
     }
 }

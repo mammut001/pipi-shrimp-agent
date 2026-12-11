@@ -1224,8 +1224,7 @@ async fn handle_action(
                 chat.notice(format!("already using {id}"))
             }
             Command::Model(Some(id)) => {
-                chat.price = price_of(&id);
-                chat.cache_price = cache_price_of(&id);
+                chat.set_price(price_of(&id), cache_price_of(&id));
                 chat.model = Some(id.clone());
                 // Non-secret setting only; the API key is never touched here.
                 let saved = match onboarding::config::load() {
