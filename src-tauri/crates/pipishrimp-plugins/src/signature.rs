@@ -342,9 +342,11 @@ pub fn verify_file(
     Err(SignatureError::BadSignature)
 }
 
-/// URL of the detached signature for a package URL (`<url>.minisig`).
+/// URL of the detached signature for a package URL: `.minisig` added to the path, before any
+/// query or fragment (`https://b.s3/p.tar.gz?X-Amz-...` -> `https://b.s3/p.tar.gz.minisig?X-Amz-...`).
 pub fn signature_url_for(package_url: &str) -> String {
-    format!("{package_url}.minisig")
+    let cut = package_url.find(['?', '#']).unwrap_or(package_url.len());
+    format!("{}.minisig{}", &package_url[..cut], &package_url[cut..])
 }
 
 /// Check that `signature_text` is a well-formed `.minisig` (size and syntax only; nothing is
@@ -737,6 +739,14 @@ mod tests {
         assert_eq!(
             signature_url_for("https://x.test/a-1.0.0.tar.gz"),
             "https://x.test/a-1.0.0.tar.gz.minisig"
+        );
+        assert_eq!(
+            signature_url_for("https://b.test/p-1.0.0.tar.gz?X-Amz-Signature=abc&x=1"),
+            "https://b.test/p-1.0.0.tar.gz.minisig?X-Amz-Signature=abc&x=1"
+        );
+        assert_eq!(
+            signature_url_for("https://g.test/raw/p.tgz#frag"),
+            "https://g.test/raw/p.tgz.minisig#frag"
         );
     }
 
