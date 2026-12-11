@@ -201,6 +201,17 @@ impl ProviderAdapter for OpenAIAdapter {
             }
         }
 
+        // An error sent inside the stream (`data: {"error": {...}}`) ends the answer.
+        if let Some(e) = json.get("error").filter(|e| !e.is_null()) {
+            let message = e
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| e.to_string());
+            events.push(StreamEvent::Error(message));
+            return Ok(events);
+        }
+
         if let Some(choices) = json.get("choices").and_then(|value| value.as_array()) {
             for choice in choices {
                 if let Some(delta) = choice.get("delta") {
@@ -340,6 +351,19 @@ impl ProviderAdapter for OpenAIAdapter {
             ctx.usage.output_tokens = usage
                 .get("completion_tokens")
                 .and_then(|value| value.as_i64())
+                .unwrap_or(0) as i32;
+            // Cached prompt tokens (part of prompt_tokens): OpenAI-style
+            // `prompt_tokens_details.cached_tokens`, DeepSeek `prompt_cache_hit_tokens`. Without
+            // them every cached token was priced as a fresh one.
+            ctx.usage.cache_read_tokens = usage
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(|v| v.as_i64())
+                .or_else(|| {
+                    usage
+                        .get("prompt_cache_hit_tokens")
+                        .and_then(|v| v.as_i64())
+                })
                 .unwrap_or(0) as i32;
             ctx.emit_usage();
         }
