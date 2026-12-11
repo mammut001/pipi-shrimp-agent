@@ -320,6 +320,8 @@ pub struct Worktree {
     pub user_uncommitted: usize,
     /// When it was made (Unix seconds): commits older than this are not the agent's.
     pub created: u64,
+    /// Refs made to keep commits that would otherwise be lost (see [`Worktree::keep`]).
+    pub kept: std::sync::Mutex<Vec<String>>,
 }
 
 /// Where the agent's work ended up, as checked after it stopped.
@@ -409,6 +411,7 @@ impl Worktree {
             base,
             user_uncommitted,
             created: stamp,
+            kept: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -434,12 +437,23 @@ impl Worktree {
     /// After the agent stopped: commit what it left and make our branch hold its work, whatever it
     /// did with branches. `before` = the branch names before it started.
     pub fn settle(&self, before: &[String], label: &str) -> Settled {
-        let at = git(&self.path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        let mut at = git(&self.path, &["rev-parse", "--abbrev-ref", "HEAD"])
             .trim()
             .to_string();
         if !at.is_empty() && at != "HEAD" && at != self.branch && before.contains(&at) {
             // the user's own branch: never commit on it or report its history as the agent's
             return Settled::UserBranch(at);
+        }
+        // Detached on a commit our branch already holds (it went back to look at older code) and
+        // nothing changed there: back to our branch, which keeps its work.
+        if at == "HEAD"
+            && self.is_ancestor("HEAD", &self.branch)
+            && git(&self.path, &["status", "--porcelain"])
+                .trim()
+                .is_empty()
+        {
+            git(&self.path, &["checkout", "-q", &self.branch]);
+            at = self.branch.clone();
         }
         // Anything but our branch must hold only the agent's own commits on top of the base: a
         // branch git made from a remote one (`git switch develop`) carries other people's work.
@@ -455,7 +469,7 @@ impl Worktree {
         }
         if at != self.branch {
             let sha = git(&self.path, &["rev-parse", "HEAD"]).trim().to_string();
-            git(&self.path, &["checkout", "-q", "-B", &self.branch, &sha]);
+            self.move_branch_to(&sha);
             return Settled::Adopted(if at == "HEAD" {
                 "(a detached commit)".to_string()
             } else {
@@ -465,17 +479,70 @@ impl Worktree {
         if self.changed_files().is_empty() {
             if let Some(b) = self.branch_it_made(before) {
                 let sha = git(&self.path, &["rev-parse", &b]).trim().to_string();
-                git(&self.path, &["checkout", "-q", "-B", &self.branch, &sha]);
+                self.move_branch_to(&sha);
                 return Settled::Adopted(b);
-            }
-            // It committed on a detached HEAD and switched back to ours: discarding the
-            // worktree would lose those commits for good.
-            if let Some(sha) = self.commit_it_left() {
-                git(&self.path, &["checkout", "-q", "-B", &self.branch, &sha]);
-                return Settled::Adopted("(a detached commit)".to_string());
             }
         }
         Settled::Ours
+    }
+
+    /// Point our branch at `sha` (and check it out), first keeping its old tip when that holds
+    /// work `sha` does not contain.
+    fn move_branch_to(&self, sha: &str) {
+        let old = git(&self.path, &["rev-parse", &self.branch])
+            .trim()
+            .to_string();
+        if !old.is_empty()
+            && old != sha
+            && !self.is_ancestor(&old, sha)
+            && !git(&self.path, &["diff", "--name-only", &self.base, &old])
+                .trim()
+                .is_empty()
+        {
+            self.keep(&old);
+        }
+        git(&self.path, &["checkout", "-q", "-B", &self.branch, sha]);
+    }
+
+    /// Keep `sha` under `refs/pipishrimp/kept/<run>/<n>` so it survives the worktree.
+    fn keep(&self, sha: &str) -> String {
+        let mut kept = self.kept.lock().unwrap();
+        let run = self.branch.trim_start_matches("relay/");
+        let name = format!("refs/pipishrimp/kept/{run}/{}", kept.len() + 1);
+        git(&self.path, &["update-ref", &name, sha]);
+        kept.push(name.clone());
+        name
+    }
+
+    /// Commits the agent made that are on none of what is reported (a detached HEAD it left, work
+    /// it reset away): never taken as its result, but kept as refs so nothing it did is lost when
+    /// the worktree goes. Only the newest few tips, each its own work with changes.
+    pub fn keep_stray_commits(&self) -> Vec<String> {
+        let tip = git(&self.path, &["rev-parse", &self.branch])
+            .trim()
+            .to_string();
+        let mut tips: Vec<String> = Vec::new();
+        for line in git(&self.path, &["reflog", "--format=%H", "HEAD"]).lines() {
+            let sha = line.trim();
+            if sha.is_empty()
+                || tips.iter().any(|t| t == sha || self.is_ancestor(sha, t))
+                || self.is_ancestor(sha, &tip)
+                || !self.only_new_commits(sha)
+                || git(&self.path, &["diff", "--name-only", &self.base, sha])
+                    .trim()
+                    .is_empty()
+            {
+                continue;
+            }
+            tips.push(sha.to_string());
+            if tips.len() == 5 {
+                break;
+            }
+        }
+        for t in &tips {
+            self.keep(t);
+        }
+        self.kept.lock().unwrap().clone()
     }
 
     /// `rev` descends from the base and every commit after the base is newer than this worktree.
@@ -491,60 +558,6 @@ impl Worktree {
             )
             .trim()
             .is_empty()
-    }
-
-    /// The newest commit the agent made (a commit, a cherry-pick, a merge, the result of a rebase,
-    /// in this worktree's own HEAD log) that holds changes, is its own and is on no branch it was
-    /// on: work left on a detached HEAD, however it got there. A commit that was on one of its
-    /// branches (ours or one it made) and was reset away was thrown away on purpose and stays so;
-    /// so are a rebase's intermediate picks. (A commit on a branch it later deleted cannot be told
-    /// apart from a detached one and is kept, on a branch for review: better than losing work.)
-    fn commit_it_left(&self) -> Option<String> {
-        let log = git(&self.path, &["reflog", "--format=%H %gs", "HEAD"]);
-        // Every commit any branch this worktree was on ever pointed to (their own logs).
-        let mut branches = vec![self.branch.clone()];
-        for line in log.lines() {
-            if let Some(moved) = line
-                .split_once(' ')
-                .and_then(|(_, w)| w.strip_prefix("checkout: moving from "))
-            {
-                for name in moved.split(" to ") {
-                    let name = name.trim();
-                    if !name.is_empty() && !branches.iter().any(|b| b == name) {
-                        branches.push(name.to_string());
-                    }
-                }
-            }
-        }
-        let mut on_branches = std::collections::HashSet::new();
-        for b in &branches {
-            for sha in git(
-                &self.path,
-                &["reflog", "show", "--format=%H", &format!("refs/heads/{b}")],
-            )
-            .lines()
-            {
-                on_branches.insert(sha.trim().to_string());
-            }
-        }
-        log.lines()
-            .filter_map(|l| l.trim().split_once(' '))
-            .filter(|(_, what)| {
-                let rebase_done = what.starts_with("rebase") && what.contains("(finish)");
-                rebase_done
-                    || ["commit", "cherry-pick", "merge", "revert", "am"]
-                        .iter()
-                        .any(|k| what.starts_with(k))
-            })
-            .map(|(sha, _)| sha.to_string())
-            .find(|sha| {
-                !on_branches.contains(sha)
-                    && !self.is_ancestor(sha, "HEAD")
-                    && self.only_new_commits(sha)
-                    && !git(&self.path, &["diff", "--name-only", &self.base, sha])
-                        .trim()
-                        .is_empty()
-            })
     }
 
     fn is_ancestor(&self, a: &str, b: &str) -> bool {
@@ -632,6 +645,17 @@ impl Worktree {
         );
         git(&self.repo, &["branch", "-D", &self.branch]);
     }
+}
+
+/// Where commits that are not part of the result were kept, for the summary ("" when none).
+fn kept_note(kept: &[String]) -> String {
+    if kept.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\nCommits it made that are not part of this result are kept, in case you want them: {} (look: git log -p <ref>; drop: git update-ref -d <ref>).",
+        kept.join(", ")
+    )
 }
 
 pub fn tail(text: &str, max_chars: usize) -> String {
@@ -820,8 +844,10 @@ pub fn run_task(
             ));
         }
         _ if files.is_empty() => {
+            let kept = wt.keep_stray_commits();
             wt.discard();
             summary.push_str("it changed no files, so nothing was kept.");
+            summary.push_str(&kept_note(&kept));
         }
         _ => {
             let moved = match &settled {
@@ -841,6 +867,7 @@ pub fn run_task(
                 wt.branch,
                 wt.branch,
             ));
+            summary.push_str(&kept_note(&wt.keep_stray_commits()));
         }
     }
     if wt.user_uncommitted > 0 {
@@ -1196,16 +1223,34 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn commits_left_on_a_detached_head_are_kept() {
+    fn commits_left_on_a_detached_head_are_kept_as_refs_not_taken_as_the_result() {
+        let kept_text = |repo: &Path, summary: &str| -> String {
+            let r = summary
+                .split_whitespace()
+                .find(|w| w.starts_with("refs/pipishrimp/kept/"))
+                .unwrap_or_else(|| panic!("no kept ref in: {summary}"))
+                .trim_end_matches([',', '.', ')'])
+                .to_string();
+            git(repo, &["show", &format!("{r}:a.txt")])
+                .trim()
+                .to_string()
+        };
         // However HEAD got detached (`git checkout HEAD~0` logs "to HEAD~0", not a sha).
-        let r = run_fake(
+        let (r, repo) = run_fake_in(
+            |_| {},
             "git checkout -q HEAD~0 && echo w > a.txt && git -c user.name=a -c user.email=a@a commit -qam fix && git checkout -q - && echo fixed it",
         );
-        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
-        assert!(r.summary.contains("a.txt | 2 +-"), "{}", r.summary);
-        let (r, _repo) = run_fake_in(
+        assert!(r.summary.contains("it changed no files"), "{}", r.summary);
+        assert_eq!(kept_text(repo.path(), &r.summary), "w");
+        // A rebase on a detached HEAD writes no '(finish)' entry: its result is kept too.
+        let (r, repo) = run_fake_in(
             |_| {},
-            "git checkout -q --detach && echo z > a.txt && git -c user.name=a -c user.email=a@a commit -qam fix && git checkout -q - && echo fixed it",
+            "git checkout -q --detach && echo 1 > a.txt && git -c user.name=a -c user.email=a@a commit -qam c1 && echo 2 > b.txt && git add b.txt && git -c user.name=a -c user.email=a@a commit -qm c2 && git -c user.name=a -c user.email=a@a rebase -q --force-rebase HEAD~2 && git checkout -q - && echo done",
+        );
+        assert_eq!(kept_text(repo.path(), &r.summary), "1");
+        // Committed on our branch, then went back to look at the original code: the work stays.
+        let r = run_fake(
+            "echo v > a.txt && git -c user.name=a -c user.email=a@a commit -qam work && git checkout -q HEAD~1 && echo compared",
         );
         assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
         assert!(r.summary.contains("a.txt | 2 +-"), "{}", r.summary);
