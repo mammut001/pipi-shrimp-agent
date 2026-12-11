@@ -22,6 +22,17 @@ pub fn suggest_worker_model(provider_id: &str, live_models: &[String]) -> Option
         .cloned()
 }
 
+/// The orchestrator settings to keep when the provider changes: a worker model that was only
+/// suggested for the old provider (a Haiku id for anthropic) is dropped; one the user chose stays.
+pub fn for_new_provider(s: Option<OrchestratorSettings>) -> Option<OrchestratorSettings> {
+    s.map(|mut s| {
+        if !s.worker_model_chosen {
+            s.default_worker_model = None;
+        }
+        s
+    })
+}
+
 /// Sets `default_worker_model` from `suggest_worker_model` unless one is already configured.
 /// Returns the suggestion that was applied.
 pub fn apply_suggestion(

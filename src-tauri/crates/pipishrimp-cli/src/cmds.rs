@@ -236,8 +236,13 @@ pub fn logout(
         match config::save_to(
             cfg_path,
             &Config {
-                orchestrator: cfg.as_ref().and_then(|c| c.orchestrator.clone()),
+                orchestrator: crate::orchestrator::for_new_provider(
+                    cfg.as_ref().and_then(|c| c.orchestrator.clone()),
+                ),
                 plugins: cfg.as_ref().and_then(|c| c.plugins.clone()),
+                // Settings that have nothing to do with the provider stay.
+                mouse: cfg.as_ref().is_some_and(|c| c.mouse),
+                effort: cfg.as_ref().and_then(|c| c.effort.clone()),
                 ..Default::default()
             },
         ) {
@@ -429,10 +434,13 @@ pub fn config_set_provider(
     let new_cfg = if cfg.provider.as_deref() == Some(info.id) {
         cfg
     } else {
+        // The model and base URL belong to the old provider; settings that do not stay.
         Config {
             provider: Some(info.id.into()),
-            orchestrator: cfg.orchestrator.clone(),
+            orchestrator: crate::orchestrator::for_new_provider(cfg.orchestrator.clone()),
             plugins: cfg.plugins.clone(),
+            mouse: cfg.mouse,
+            effort: cfg.effort.clone(),
             ..Default::default()
         }
     };
@@ -1659,6 +1667,47 @@ mod tests {
         let pl = after.plugins.unwrap();
         assert_eq!(pl.signatures.as_deref(), Some("required"));
         assert_eq!(pl.trusted_keys.len(), 1);
+    }
+
+    #[test]
+    fn set_provider_keeps_unrelated_settings_and_drops_a_suggested_worker_model() {
+        let (_d, p) = setup("anthropic", None);
+        let mut cfg = config::load_from(&p).unwrap().unwrap();
+        cfg.mouse = true;
+        cfg.effort = Some("high".into());
+        cfg.orchestrator = Some(config::OrchestratorSettings {
+            enabled: true,
+            default_worker_model: Some("claude-haiku-5-5".into()),
+            worker_model_chosen: false,
+            ..Default::default()
+        });
+        config::save_to(&p, &cfg).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(config_set_provider(&p, "openai", &mut out, &mut err), 0);
+        let after = config::load_from(&p).unwrap().unwrap();
+        assert!(after.mouse);
+        assert_eq!(after.effort.as_deref(), Some("high"));
+        let o = after.orchestrator.unwrap();
+        assert!(o.enabled);
+        assert_eq!(
+            o.default_worker_model, None,
+            "an anthropic suggestion on openai"
+        );
+        // A model the user chose is theirs to change.
+        let mut cfg = config::load_from(&p).unwrap().unwrap();
+        cfg.orchestrator = Some(config::OrchestratorSettings {
+            default_worker_model: Some("gpt-mini".into()),
+            worker_model_chosen: true,
+            ..Default::default()
+        });
+        config::save_to(&p, &cfg).unwrap();
+        assert_eq!(config_set_provider(&p, "groq", &mut out, &mut err), 0);
+        let o = config::load_from(&p)
+            .unwrap()
+            .unwrap()
+            .orchestrator
+            .unwrap();
+        assert_eq!(o.default_worker_model.as_deref(), Some("gpt-mini"));
     }
 
     #[test]
