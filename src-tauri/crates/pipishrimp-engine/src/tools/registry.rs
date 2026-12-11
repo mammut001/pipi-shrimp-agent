@@ -38,6 +38,12 @@ pub struct ToolRegistry {
     tools: HashMap<String, ToolEntry>,
 }
 
+impl Default for ToolRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ToolRegistry {
     pub fn new() -> Self {
         Self {

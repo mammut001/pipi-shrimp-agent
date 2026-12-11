@@ -16,6 +16,12 @@ pub struct ClaudeClient {
     client: reqwest::Client,
 }
 
+impl Default for ClaudeClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ClaudeClient {
     pub fn new() -> Self {
         Self {

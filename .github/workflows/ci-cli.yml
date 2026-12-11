@@ -35,10 +35,10 @@ jobs:
           key: cli-crates
       - name: Format
         working-directory: src-tauri
-        run: cargo fmt -p pipishrimp-protocol -p pipishrimp-core -p pipishrimp-runtime -p pipishrimp-cli -p pipishrimp-plugins -- --check
+        run: cargo fmt -p pipishrimp-protocol -p pipishrimp-core -p pipishrimp-runtime -p pipishrimp-cli -p pipishrimp-plugins -p pipishrimp-engine -- --check
       - name: Clippy
         working-directory: src-tauri
-        run: cargo clippy --no-deps -p pipishrimp-protocol -p pipishrimp-core -p pipishrimp-runtime -p pipishrimp-cli -p pipishrimp-plugins --all-targets -- -D warnings
+        run: cargo clippy --no-deps -p pipishrimp-protocol -p pipishrimp-core -p pipishrimp-runtime -p pipishrimp-cli -p pipishrimp-plugins -p pipishrimp-engine --all-targets -- -D warnings
       - name: Test
         working-directory: src-tauri
         run: cargo test -p pipishrimp-protocol -p pipishrimp-core -p pipishrimp-runtime -p pipishrimp-cli -p pipishrimp-plugins

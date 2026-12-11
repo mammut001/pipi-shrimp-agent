@@ -421,10 +421,7 @@ pub fn resolve_terminal_shell_for_platform(
                 None => String::new(),
             };
 
-            let mut args = Vec::new();
-            args.push("--".to_string());
-            args.push("bash".to_string());
-            args.push("-l".to_string());
+            let args = vec!["--".to_string(), "bash".to_string(), "-l".to_string()];
 
             Ok(Some(TerminalShellPlan {
                 program: "wsl.exe".to_string(),

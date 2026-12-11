@@ -478,7 +478,7 @@ fn delete_session_then_late_save_messages_does_not_resurrect() {
             created_at: 99,
         };
 
-        let bulk = save_messages(&[late.clone()]);
+        let bulk = save_messages(std::slice::from_ref(&late));
         assert!(
             bulk.is_err(),
             "late db_save_messages must fail FK when session is deleted; got {:?}",

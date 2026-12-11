@@ -96,7 +96,7 @@ impl StreamContext {
                 "session_id": self.session_id.clone().unwrap_or_default(),
                 "content": content,
             });
-            let _ = window.emit("claude-token", payload);
+            window.emit("claude-token", payload);
         }
     }
 
@@ -106,7 +106,7 @@ impl StreamContext {
                 "session_id": self.session_id.clone().unwrap_or_default(),
                 "content": content,
             });
-            let _ = window.emit("claude-reasoning", payload);
+            window.emit("claude-reasoning", payload);
         }
     }
 
@@ -118,7 +118,7 @@ impl StreamContext {
                 "name": name,
                 "arguments": arguments,
             });
-            let _ = window.emit("claude-tool-use", payload);
+            window.emit("claude-tool-use", payload);
         }
     }
 
@@ -129,7 +129,7 @@ impl StreamContext {
                 "input_tokens": self.usage.input_tokens,
                 "output_tokens": self.usage.output_tokens,
             });
-            let _ = window.emit("claude-usage", payload);
+            window.emit("claude-usage", payload);
         }
     }
 

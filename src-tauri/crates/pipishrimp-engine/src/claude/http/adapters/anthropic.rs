@@ -7,6 +7,12 @@ use super::{detect_artifacts, ProviderAdapter, StreamContext, StreamEvent};
 
 pub struct AnthropicAdapter;
 
+impl Default for AnthropicAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AnthropicAdapter {
     pub fn new() -> Self {
         Self
