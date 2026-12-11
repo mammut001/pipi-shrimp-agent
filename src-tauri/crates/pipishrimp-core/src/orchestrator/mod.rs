@@ -1193,8 +1193,11 @@ impl Fold {
                 if message == crate::runtime::TURN_CANCELLED_MESSAGE {
                     self.saw_cancelled = true;
                 }
-                // The model was asked again: the text since the last step was the dropped attempt.
-                if message.starts_with(crate::runtime::MODEL_RETRY_PREFIX) {
+                // The model was asked again, or the finish check asked for a new final answer:
+                // the text since the last step is replaced by what follows.
+                if message.starts_with(crate::runtime::MODEL_RETRY_PREFIX)
+                    || message == crate::runtime::FINISH_CHECK_STATUS
+                {
                     self.buf.clear();
                 }
                 None

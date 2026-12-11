@@ -483,6 +483,11 @@ pub async fn run_headless<O: Write, E: Write>(
                 }
                 Event::TextDelta { content } => {
                     if opts.goal.is_some() {
+                        // A new step's text starts on its own line: a closing `GOAL MET` must
+                        // not be glued to the narration before the tool call.
+                        if last_text.is_empty() && !reply.is_empty() && !reply.ends_with('\n') {
+                            reply.push('\n');
+                        }
                         reply.push_str(&content);
                     }
                     last_text.push_str(&content);

@@ -902,14 +902,17 @@ pub fn run_task(
     // The handoff keeps two things apart: what the tool said about its work (it may be wrong,
     // e.g. about what is committed) and what pipishrimp checked itself afterwards.
     let said = outcome.stdout.trim();
-    let mut summary = if said.is_empty() {
-        format!("{name} gave no final message.\n\n")
+    // What pipishrimp checked comes first: the orchestrator keeps only the start of a long
+    // summary, and the agent's own (unchecked) words come after it.
+    let said_block = if said.is_empty() {
+        format!("\n\n{name} gave no final message.")
     } else {
         format!(
-            "What {name} said (its own words, not checked):\n{}\n\n",
+            "\n\nWhat {name} said (its own words, not checked):\n{}",
             tail(said, 3000)
         )
     };
+    let mut summary = String::new();
     let how = if outcome.cancelled {
         "it was cancelled".to_string()
     } else if outcome.timed_out {
@@ -1033,6 +1036,7 @@ pub fn run_task(
     } else {
         TaskStatus::Failed
     };
+    summary.push_str(&said_block);
     if status == TaskStatus::Failed && !err.is_empty() {
         summary.push_str(&format!("\n\n{name}'s error output:\n{}", tail(err, 1500)));
     }

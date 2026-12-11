@@ -649,6 +649,13 @@ pub fn run_loop(
         };
         let mut keep = false;
         match agent.attempt(&wt, &prompt) {
+            Err(_) if cancel.load(Ordering::SeqCst) => {
+                // Interrupted (the agent stops with an error): not an experiment result either.
+                git::worktree_remove(repo, &wt);
+                git::branch_delete(repo, &branch);
+                n -= 1;
+                break "interrupted".to_string();
+            }
             Err(e) => entry.summary = format!("agent error: {e}"),
             Ok(text) => {
                 entry.summary = summary_of(&text);
@@ -659,7 +666,11 @@ pub fn run_loop(
                     n -= 1;
                     break "interrupted".to_string();
                 } else {
-                    match git::commit_all(&wt, &format!("research exp {n}: {}", entry.summary)) {
+                    match git::commit_all(
+                        &wt,
+                        &format!("research exp {n}: {}", entry.summary),
+                        &best_commit,
+                    ) {
                         Err(e) => entry.summary = format!("{} [commit failed: {e}]", entry.summary),
                         Ok(None) => entry.outcome = Outcome::NoChange,
                         Ok(Some(commit)) => {
