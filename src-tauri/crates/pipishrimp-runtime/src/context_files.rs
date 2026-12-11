@@ -217,7 +217,15 @@ pub fn discover(opts: &DiscoverOptions) -> Discovery {
     // A symlinked context file may point anywhere inside its git repository. Without one (an
     // extracted archive) the walk ends at home or `/`, which would let a shipped
     // `AGENTS.md -> ~/.ssh/id_rsa` through, so the link must then stay inside its own folder.
-    let repo_root = dirs.last().filter(|d| d.join(".git").exists()).cloned();
+    // A home directory that is itself a git repository (dotfiles) is not a project root.
+    let home = opts
+        .home
+        .as_deref()
+        .map(|h| fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
+    let repo_root = dirs
+        .last()
+        .filter(|d| d.join(".git").exists() && home.as_deref() != Some(d.as_path()))
+        .cloned();
 
     // Candidates innermost-first (budget goes to the most specific files).
     // The final order is the exact reverse of this walk (see `kept.reverse()`).
@@ -543,6 +551,14 @@ mod tests {
             "a link out of the project was read: {d:?}"
         );
         assert!(d.skipped.iter().any(|(p, _)| p == &proj.join("AGENTS.md")));
+        // A home directory that is a git repository (dotfiles) does not widen that.
+        fs::create_dir_all(e.home.join(".git")).unwrap();
+        let d = discover(&opts(&e, &proj));
+        assert!(
+            !contents(&d).contains(&"PRIVATE KEY"),
+            "home as a repo: {d:?}"
+        );
+        fs::remove_dir_all(e.home.join(".git")).unwrap();
         // Inside a git repository a link may point anywhere in the repository.
         let repo = e.home.join("repo");
         fs::create_dir_all(repo.join(".git")).unwrap();
