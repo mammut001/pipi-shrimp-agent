@@ -493,35 +493,52 @@ impl Worktree {
             .is_empty()
     }
 
-    /// The newest commit the agent made (a commit, rebase, cherry-pick or merge in this worktree's
-    /// own HEAD log) that holds changes, is its own and is not on our branch: work left on a
-    /// detached HEAD, however it got there. One that was on our branch and reset away was thrown
-    /// away on purpose and stays so. (A commit on a branch it later deleted cannot be told apart
-    /// from a detached one and is kept: on a branch for review, which beats losing work.)
+    /// The newest commit the agent made (a commit, a cherry-pick, a merge, the result of a rebase,
+    /// in this worktree's own HEAD log) that holds changes, is its own and is on no branch it was
+    /// on: work left on a detached HEAD, however it got there. A commit that was on one of its
+    /// branches (ours or one it made) and was reset away was thrown away on purpose and stays so;
+    /// so are a rebase's intermediate picks. (A commit on a branch it later deleted cannot be told
+    /// apart from a detached one and is kept, on a branch for review: better than losing work.)
     fn commit_it_left(&self) -> Option<String> {
-        let ours: std::collections::HashSet<String> = git(
-            &self.path,
-            &[
-                "reflog",
-                "show",
-                "--format=%H",
-                &format!("refs/heads/{}", self.branch),
-            ],
-        )
-        .lines()
-        .map(|l| l.trim().to_string())
-        .collect();
-        git(&self.path, &["reflog", "--format=%H %gs", "HEAD"])
+        let log = git(&self.path, &["reflog", "--format=%H %gs", "HEAD"]);
+        // Every commit any branch this worktree was on ever pointed to (their own logs).
+        let mut branches = vec![self.branch.clone()];
+        for line in log.lines() {
+            if let Some(moved) = line
+                .split_once(' ')
+                .and_then(|(_, w)| w.strip_prefix("checkout: moving from "))
+            {
+                for name in moved.split(" to ") {
+                    let name = name.trim();
+                    if !name.is_empty() && !branches.iter().any(|b| b == name) {
+                        branches.push(name.to_string());
+                    }
+                }
+            }
+        }
+        let mut on_branches = std::collections::HashSet::new();
+        for b in &branches {
+            for sha in git(
+                &self.path,
+                &["reflog", "show", "--format=%H", &format!("refs/heads/{b}")],
+            )
             .lines()
+            {
+                on_branches.insert(sha.trim().to_string());
+            }
+        }
+        log.lines()
             .filter_map(|l| l.trim().split_once(' '))
             .filter(|(_, what)| {
-                ["commit", "rebase", "cherry-pick", "merge", "revert", "am"]
-                    .iter()
-                    .any(|k| what.starts_with(k))
+                let rebase_done = what.starts_with("rebase") && what.contains("(finish)");
+                rebase_done
+                    || ["commit", "cherry-pick", "merge", "revert", "am"]
+                        .iter()
+                        .any(|k| what.starts_with(k))
             })
             .map(|(sha, _)| sha.to_string())
             .find(|sha| {
-                !ours.contains(sha)
+                !on_branches.contains(sha)
                     && !self.is_ancestor(sha, "HEAD")
                     && self.only_new_commits(sha)
                     && !git(&self.path, &["diff", "--name-only", &self.base, sha])
@@ -1158,6 +1175,21 @@ mod tests {
         // It commits an attempt, then resets it away: nothing is kept.
         let r = run_fake(
             "echo y > a.txt && git -c user.name=a -c user.email=a@a commit -qam try && git reset -q --hard HEAD~1 && echo no change needed",
+        );
+        assert!(r.summary.contains("it changed no files"), "{}", r.summary);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn work_reset_away_on_a_branch_or_left_in_a_rebase_stays_discarded() {
+        // On a temporary branch that still exists, committed and reset away.
+        let r = run_fake(
+            "git switch -q -c try && echo y > a.txt && git -c user.name=a -c user.email=a@a commit -qam tryit && git reset -q --hard HEAD~1 && git switch -q - && echo nothing to do",
+        );
+        assert!(r.summary.contains("it changed no files"), "{}", r.summary);
+        // Rebased on our branch (its picks are in HEAD's log only), then all reset away.
+        let r = run_fake(
+            "echo 1 > a.txt && git -c user.name=a -c user.email=a@a commit -qam d1 && echo 2 > b.txt && git add b.txt && git -c user.name=a -c user.email=a@a commit -qm e2 && git -c user.name=a -c user.email=a@a rebase -q --force-rebase HEAD~2 && git reset -q --hard HEAD~2 && echo dropped it",
         );
         assert!(r.summary.contains("it changed no files"), "{}", r.summary);
     }
