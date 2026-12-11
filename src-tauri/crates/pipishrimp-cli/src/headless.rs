@@ -541,9 +541,11 @@ pub async fn run_headless<O: Write, E: Write>(
                 {
                     rep.error(&format!("  ! {message}"));
                 }
-                // The answer after a finish-check reminder replaces the one before it.
+                // The answer after a finish-check reminder, or after the model was asked again,
+                // replaces the one before it.
                 Event::StatusUpdate { message }
-                    if message == pipishrimp_core::FINISH_CHECK_STATUS =>
+                    if message == pipishrimp_core::FINISH_CHECK_STATUS
+                        || message.starts_with(pipishrimp_core::runtime::MODEL_RETRY_PREFIX) =>
                 {
                     last_text.clear();
                     last_block.clear();
@@ -689,6 +691,7 @@ pub async fn run_headless<O: Write, E: Write>(
                 ));
                 reply.clear();
                 last_text.clear();
+                last_block.clear();
                 state = None;
                 finished = false;
                 grace = false;
@@ -729,7 +732,8 @@ pub async fn run_headless<O: Write, E: Write>(
     }
     // The answer, as -q prints it: the closing text, or the last text block when the closing
     // message had none (the answer came before one more bookkeeping tool call).
-    let answer = if last_text.trim().is_empty() {
+    // A failed run has no answer to fall back to: its last text block is narration.
+    let answer = if last_text.trim().is_empty() && !failed {
         &last_block
     } else {
         &last_text
@@ -1149,6 +1153,29 @@ mod tests {
         assert_eq!(last["status"], "rejected", "{last}");
         assert_eq!(last["usage"]["inputTokens"], 10, "{last}");
         assert!(!err.contains("error: completion rejected"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_retried_reply_replaces_the_dropped_text() {
+        let (_, out, _, _) = run(
+            vec![
+                text("I'll read the config first."),
+                Event::StatusUpdate {
+                    message: format!(
+                        "{}the reply had a malformed tool call",
+                        pipishrimp_core::runtime::MODEL_RETRY_PREFIX
+                    ),
+                },
+                text("Here is the answer."),
+                usage(5, 1),
+            ],
+            PermissionMode::AllowAll,
+            vec![],
+            true,
+        )
+        .await;
+        let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(last["result"], "Here is the answer.", "{last}");
     }
 
     #[tokio::test]

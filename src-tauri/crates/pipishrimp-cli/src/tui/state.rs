@@ -993,7 +993,10 @@ impl ChatState {
             }
             // The finish check asked for one more step: what follows is a new answer, not a
             // continuation of the last one (and the goal check reads the new one).
-            Event::StatusUpdate { message } if message == pipishrimp_core::FINISH_CHECK_STATUS => {
+            Event::StatusUpdate { message }
+                if message == pipishrimp_core::FINISH_CHECK_STATUS
+                    || message.starts_with(pipishrimp_core::runtime::MODEL_RETRY_PREFIX) =>
+            {
                 self.notice(message);
             }
             Event::StatusUpdate { message } if message == pipishrimp_core::INJECTED_STATUS => {

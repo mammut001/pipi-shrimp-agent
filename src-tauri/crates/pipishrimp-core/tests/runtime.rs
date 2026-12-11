@@ -74,7 +74,7 @@ async fn a_retried_reply_keeps_only_the_retry_text() {
     // What the runtime sends when it asks again after a malformed tool call.
     let steps = vec![MockStep::Chunks(vec![
         LlmChunk::Text("I'll read the config first.".into()),
-        LlmChunk::Restart,
+        LlmChunk::Restart("the reply had a malformed tool call".into()),
         LlmChunk::Text("Here is the answer.".into()),
     ])];
     let r = rig(steps, echo_tools()).await;
@@ -84,7 +84,8 @@ async fn a_retried_reply_keeps_only_the_retry_text() {
         .unwrap();
     let ev = collect_turn(&mut rx, &r.session).await;
     assert!(ev.iter().any(|e| matches!(&e.event,
-        Event::StatusUpdate { message } if message == pipishrimp_core::runtime::MODEL_RETRY_STATUS)));
+        Event::StatusUpdate { message } if message.starts_with(pipishrimp_core::runtime::MODEL_RETRY_PREFIX)
+            && message.ends_with("malformed tool call"))));
     let stored = r.store.load_messages(&r.session).await.unwrap();
     assert_eq!(stored.last().unwrap().content, "Here is the answer.");
 }

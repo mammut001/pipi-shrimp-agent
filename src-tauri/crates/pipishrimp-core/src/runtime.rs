@@ -1818,12 +1818,12 @@ impl TurnCtx {
                     Some(Ok(LlmChunk::Reasoning(t))) => {
                         self.emitter.emit(Event::ReasoningDelta { content: t });
                     }
-                    Some(Ok(LlmChunk::Restart)) => {
+                    Some(Ok(LlmChunk::Restart(why))) => {
                         // Only the retry's text is the reply that is stored and answered.
                         text.clear();
                         calls.clear();
                         self.emitter.emit(Event::StatusUpdate {
-                            message: MODEL_RETRY_STATUS.into(),
+                            message: format!("{MODEL_RETRY_PREFIX}{why}"),
                         });
                     }
                     Some(Ok(LlmChunk::ToolCall(c))) => {
@@ -2540,10 +2540,9 @@ pub fn finish_check(
 /// delivered to the orchestrator"); clients waiting for that turn key on it.
 pub const AGENT_RESULTS_DELIVERED: &str = "delivered to the orchestrator";
 
-/// `status_update` when the model is asked again after a malformed reply: the text shown since
-/// the last step belongs to the dropped attempt.
-pub const MODEL_RETRY_STATUS: &str =
-    "the model's reply had a malformed tool call; asking again (the text above is replaced)";
+/// Start of the `status_update` sent when the model is asked again (the reason follows): the text
+/// shown since the last step belonged to the dropped attempt and is replaced by what follows.
+pub const MODEL_RETRY_PREFIX: &str = "asking the model again (the text above is replaced): ";
 
 pub const FINISH_CHECK_STATUS: &str = "checking the answer: one more step";
 
