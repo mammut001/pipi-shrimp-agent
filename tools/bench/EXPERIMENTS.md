@@ -363,3 +363,22 @@ cost -0.0120 [-0.0323, +0.0006]. Pooled over both days (2 runs per arm per task)
   bench.py stops starting new runs and exits 2 (tested with a fake binary that prints the billing error: 1 run, 11
   not started). Lesson: a harness must tell "the agent failed" from "the provider refused", or an outage reads as
   a regression.
+
+## 2026-12-11 · Process note: a bug hunt and how many review rounds its fixes needed
+
+- Not a benchmark run (the API credit was out); recorded because it says something about agent-written fixes.
+- Hunt: six reviewers over main's core, CLI and runtime (one area each, at most 3 findings), every finding
+  challenged by two skeptics: 16 confirmed (failed turns reported no cost, a failed edit made /undo revert the
+  wrong turn, `git reset \` + newline + `--hard` passed the destructive check, `rg --files ~` passed the
+  outside-the-folder check, a symlinked AGENTS.md in an extracted archive could feed ~/.ssh/id_rsa to the model, ...).
+- Fixes for 12 of them, then adversarial review rounds of the fixes (3 skeptics per finding):
+
+| round | upheld findings in the fixes | worst one |
+|---|---|---|
+| 1 | 11 | a rewritten quote-aware destructive parser missed commands after an apostrophe in a comment and inside `python -c "os.system(..)"`: worse than the code it replaced (reverted) |
+| 2 | 6 | joining continuations hid the line after a comment ending in a backslash |
+| 3 | 1 | a comment line followed by a real continuation |
+
+- Lesson: for a security check, a fix must be monotonic (only ever add findings to what the old check saw);
+  the version that was, "check as written and also joined", stopped producing regressions. Each fix round
+  roughly halved the findings; one review was not enough.
