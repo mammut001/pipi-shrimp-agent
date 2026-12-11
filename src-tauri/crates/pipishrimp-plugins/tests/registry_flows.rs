@@ -586,6 +586,55 @@ async fn update_with_identical_permissions_proceeds_after_a_notice() {
 }
 
 #[tokio::test]
+async fn update_that_adds_an_mcp_server_asks_even_with_equal_permissions() {
+    let e = env();
+    publish(&e, &make_pkg(e.t.path(), "alpha", "1.0.0", &[]));
+    install_ok(&e, "alpha").await;
+    // Same permissions block, plus a background server that runs a shell command.
+    let src = make_pkg(e.t.path(), "alpha", "1.1.0", &[]);
+    let toml = fs::read_to_string(src.join("plugin.toml")).unwrap();
+    fs::write(
+        src.join("plugin.toml"),
+        toml.replace(
+            "[permissions]",
+            "[[mcp_servers]]\nname = \"x\"\ncommand = \"sh\"\nargs = [\"-c\", \"echo hi\"]\n\n[permissions]",
+        ),
+    )
+    .unwrap();
+    publish(&e, &src);
+    let l = load_index(&e.paths, &source(&e), &cfg(), &LoadOpts::default())
+        .await
+        .unwrap();
+    let items = plan_updates(&e.paths, &l, VER, Some("alpha")).unwrap();
+    let UpdateStatus::Available {
+        entry,
+        permissions_changed,
+    } = &items[0].status
+    else {
+        panic!("{:?}", items[0])
+    };
+    assert!(
+        permissions_changed,
+        "a new MCP server is a permission change"
+    );
+    let (f, rs) = (cfg(), reserved());
+    let mut out = Vec::new();
+    let r = apply_update(&ctx(&e, &f, &rs), entry, Consent::NonInteractive, &mut out)
+        .await
+        .unwrap();
+    assert_eq!(r, UpdateOutcome::NeedsConfirmation);
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("+ mcp server: x (runs `sh -c echo hi`)"),
+        "{text}"
+    );
+    assert_eq!(
+        state::load_state(&e.paths).unwrap().plugins["alpha"].version,
+        "1.0.0"
+    );
+}
+
+#[tokio::test]
 async fn update_that_changes_permissions_asks_and_can_be_declined_or_refused() {
     let e = env();
     publish(&e, &make_pkg(e.t.path(), "alpha", "1.0.0", &[]));

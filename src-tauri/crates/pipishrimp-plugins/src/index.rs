@@ -643,6 +643,53 @@ fn rights_line(r: &BTreeMap<String, ProviderRights>) -> String {
 
 /// Human-readable difference between the provider declarations of two manifests (names and
 /// rights); empty when nothing that needs consent changed.
+/// What starting each MCP server runs (command, arguments, environment), by server name. Each is a
+/// background process with the user's rights: a new one, or a changed command, is a permission
+/// change like a new tool provider.
+pub fn mcp_launch_of(m: &Manifest) -> BTreeMap<String, String> {
+    m.mcp_servers
+        .iter()
+        .map(|d| {
+            let mut s = d.command.clone();
+            for a in &d.args {
+                s.push(' ');
+                s.push_str(a);
+            }
+            for (k, v) in &d.env {
+                s.push_str(&format!(" {k}={v}"));
+            }
+            (d.name.clone(), s)
+        })
+        .collect()
+}
+
+/// Lines for the MCP servers an update adds, changes or removes.
+pub fn mcp_diff(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> Vec<String> {
+    let short = |s: &str| -> String {
+        let mut t: String = s.chars().filter(|c| !c.is_control()).take(200).collect();
+        if s.chars().count() > 200 {
+            t.push_str("...");
+        }
+        t
+    };
+    let mut out = Vec::new();
+    for (n, run) in new {
+        match old.get(n) {
+            None => out.push(format!("  + mcp server: {n} (runs `{}`)", short(run))),
+            Some(o) if o != run => out.push(format!(
+                "  ~ mcp server {n}: runs `{}` (was: `{}`)",
+                short(run),
+                short(o)
+            )),
+            _ => {}
+        }
+    }
+    for n in old.keys().filter(|n| !new.contains_key(*n)) {
+        out.push(format!("  - mcp server: {n}"));
+    }
+    out
+}
+
 pub fn provider_diff(
     old: &BTreeMap<String, ProviderRights>,
     new: &BTreeMap<String, ProviderRights>,

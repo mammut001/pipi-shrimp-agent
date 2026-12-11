@@ -346,8 +346,11 @@ pub fn plan_updates(
                         };
                         if newer {
                             let changed = s.manifest.as_ref().is_none_or(|m| {
+                                let servers: std::collections::BTreeSet<&String> =
+                                    m.mcp_servers.iter().map(|d| &d.name).collect();
                                 !permissions_equal(&m.permissions, &v.permissions)
                                     || provider_rights_of(m) != v.provides.provider_rights
+                                    || servers != v.provides.mcp_servers.iter().collect()
                             });
                             UpdateStatus::Available {
                                 entry: Box::new(crate::client::resolve(
@@ -494,8 +497,12 @@ pub async fn apply_update(
     // sessions, permission ceiling), is asked about even when the permission lists are equal.
     let new_rights = provider_rights_of(&p.manifest);
     let old_rights = old_manifest.as_ref().map(provider_rights_of);
+    // MCP servers too: each runs a command in the background, unsandboxed.
+    let new_mcp = crate::index::mcp_launch_of(&p.manifest);
+    let old_mcp = old_manifest.as_ref().map(crate::index::mcp_launch_of);
     let changed = old_perms.is_none_or(|o| !permissions_equal(o, &p.manifest.permissions))
-        || old_rights.as_ref().is_none_or(|o| *o != new_rights);
+        || old_rights.as_ref().is_none_or(|o| *o != new_rights)
+        || old_mcp.as_ref().is_none_or(|o| *o != new_mcp);
     let from = old.version.clone();
     let to = entry.version.version.clone();
     if changed {
@@ -510,6 +517,11 @@ pub async fn apply_update(
                 }
                 if let Some(or) = &old_rights {
                     for l in provider_diff(or, &new_rights) {
+                        let _ = writeln!(out, "{l}");
+                    }
+                }
+                if let Some(om) = &old_mcp {
+                    for l in crate::index::mcp_diff(om, &new_mcp) {
                         let _ = writeln!(out, "{l}");
                     }
                 }
