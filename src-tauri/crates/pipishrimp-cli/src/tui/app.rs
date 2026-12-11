@@ -1454,11 +1454,12 @@ async fn handle_action(
                     },
                     // Leaving a session while its turn runs would leave that turn working out of
                     // sight, with its permission requests never shown.
-                    Command::Resume(_) | Command::New
-                        if chat.busy || chat.agents.running_count() > 0 =>
-                    {
+                    Command::Resume(_) | Command::New if chat.busy => chat.notice(
+                        "a turn is running: cancel it (Esc or Ctrl-C) or wait, then switch sessions",
+                    ),
+                    Command::Resume(_) | Command::New if chat.agents.running_count() > 0 => {
                         chat.notice(
-                            "a turn or worker is running: cancel it (Esc or Ctrl-C) or wait, then switch sessions",
+                            "workers are still running: wait for them or stop them in the agents view, then switch sessions",
                         )
                     }
                     Command::Resume(id) => {

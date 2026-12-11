@@ -679,15 +679,34 @@ pub fn mcp_diff(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) 
         }
         t
     };
+    // The command line and the tool flags apart, so a change in either is always shown.
+    let split = |s: &str| -> (String, String) {
+        match s.find(" [tool ") {
+            Some(i) => (s[..i].to_string(), s[i + 1..].to_string()),
+            None => (s.to_string(), String::new()),
+        }
+    };
     let mut out = Vec::new();
     for (n, run) in new {
         match old.get(n) {
             None => out.push(format!("  + mcp server: {n} (runs `{}`)", short(run))),
-            Some(o) if o != run => out.push(format!(
-                "  ~ mcp server {n}: runs `{}` (was: `{}`)",
-                short(run),
-                short(o)
-            )),
+            Some(o) if o != run => {
+                let ((oc, ot), (nc, nt)) = (split(o), split(run));
+                if oc != nc {
+                    out.push(format!(
+                        "  ~ mcp server {n}: runs `{}` (was: `{}`)",
+                        short(&nc),
+                        short(&oc)
+                    ));
+                }
+                if ot != nt {
+                    out.push(format!(
+                        "  ~ mcp server {n} tools: {} (was: {})",
+                        short(&nt),
+                        short(&ot)
+                    ));
+                }
+            }
             _ => {}
         }
     }
@@ -1119,7 +1138,12 @@ mod tests {
             mcp_launch_of(&m(", read_only = true, risk = \"low\"")),
         );
         assert_ne!(a, b, "relabelling a tool read-only/low is a change");
-        assert!(mcp_diff(&a, &b)[0].contains("~ mcp server x"));
+        let d = mcp_diff(&a, &b);
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert!(
+            d[0].contains("~ mcp server x tools:") && d[0].contains("read_only=Some(true)"),
+            "{d:?}"
+        );
     }
 
     #[test]

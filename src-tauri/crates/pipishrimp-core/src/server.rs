@@ -144,7 +144,7 @@ impl Conn {
             }),
             compactions: scope.as_ref().map(|s| {
                 Arc::new(tokio::sync::Semaphore::new(
-                    s.limits.max_concurrent_turns.max(1) as usize,
+                    s.limits.max_concurrent_turns as usize,
                 ))
             }),
             scope,
@@ -575,8 +575,20 @@ async fn handle_line(
         if let Err(RpcFail(code, msg)) = require_owned(runtime, conn, &c.session_id) {
             return Some(err_response(Some(&req.id), code, msg));
         }
+        // A plugin's compactions count against its turn limit, with its running turns (and a
+        // running compaction marks its session busy, so turns count it too).
+        let at_limit = conn.scope.as_ref().is_some_and(|s| {
+            runtime.running_turns_of(conn.id) >= s.limits.max_concurrent_turns as usize
+        });
         let permit = match &conn.compactions {
             None => None,
+            Some(_) if at_limit => {
+                return Some(err_response(
+                    Some(&req.id),
+                    error_code::LIMIT_EXCEEDED,
+                    "too many turns or compactions at once for this plugin".to_string(),
+                ))
+            }
             Some(sem) => match sem.clone().try_acquire_owned() {
                 Ok(p) => Some(p),
                 Err(_) => {

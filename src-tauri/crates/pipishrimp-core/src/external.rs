@@ -493,33 +493,41 @@ impl Worktree {
             .is_empty()
     }
 
-    /// The newest commit the agent made on a detached HEAD (this worktree's own HEAD log) that
-    /// holds changes, is its own and is not on our branch. Commits made on a branch and then
-    /// reset away, or on a branch it deleted, were thrown away on purpose and stay so.
+    /// The newest commit the agent made (a commit, rebase, cherry-pick or merge in this worktree's
+    /// own HEAD log) that holds changes, is its own and is not on our branch: work left on a
+    /// detached HEAD, however it got there. One that was on our branch and reset away was thrown
+    /// away on purpose and stays so. (A commit on a branch it later deleted cannot be told apart
+    /// from a detached one and is kept: on a branch for review, which beats losing work.)
     fn commit_it_left(&self) -> Option<String> {
-        let log = git(&self.path, &["reflog", "--format=%H %gs", "HEAD"]);
-        let mut detached = false;
-        let mut made = Vec::new();
-        // Oldest first: follow when HEAD was detached.
-        for line in log.lines().rev() {
-            let Some((sha, what)) = line.trim().split_once(' ') else {
-                continue;
-            };
-            if let Some(moved) = what.strip_prefix("checkout: moving from ") {
-                let to = moved.rsplit(" to ").next().unwrap_or("");
-                detached =
-                    to == "HEAD" || (to.len() >= 7 && to.chars().all(|c| c.is_ascii_hexdigit()));
-            } else if detached && what.starts_with("commit") {
-                made.push(sha.to_string());
-            }
-        }
-        made.into_iter().rev().find(|sha| {
-            !self.is_ancestor(sha, "HEAD")
-                && self.only_new_commits(sha)
-                && !git(&self.path, &["diff", "--name-only", &self.base, sha])
-                    .trim()
-                    .is_empty()
-        })
+        let ours: std::collections::HashSet<String> = git(
+            &self.path,
+            &[
+                "reflog",
+                "show",
+                "--format=%H",
+                &format!("refs/heads/{}", self.branch),
+            ],
+        )
+        .lines()
+        .map(|l| l.trim().to_string())
+        .collect();
+        git(&self.path, &["reflog", "--format=%H %gs", "HEAD"])
+            .lines()
+            .filter_map(|l| l.trim().split_once(' '))
+            .filter(|(_, what)| {
+                ["commit", "rebase", "cherry-pick", "merge", "revert", "am"]
+                    .iter()
+                    .any(|k| what.starts_with(k))
+            })
+            .map(|(sha, _)| sha.to_string())
+            .find(|sha| {
+                !ours.contains(sha)
+                    && !self.is_ancestor(sha, "HEAD")
+                    && self.only_new_commits(sha)
+                    && !git(&self.path, &["diff", "--name-only", &self.base, sha])
+                        .trim()
+                        .is_empty()
+            })
     }
 
     fn is_ancestor(&self, a: &str, b: &str) -> bool {
@@ -1157,6 +1165,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn commits_left_on_a_detached_head_are_kept() {
+        // However HEAD got detached (`git checkout HEAD~0` logs "to HEAD~0", not a sha).
+        let r = run_fake(
+            "git checkout -q HEAD~0 && echo w > a.txt && git -c user.name=a -c user.email=a@a commit -qam fix && git checkout -q - && echo fixed it",
+        );
+        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
+        assert!(r.summary.contains("a.txt | 2 +-"), "{}", r.summary);
         let (r, _repo) = run_fake_in(
             |_| {},
             "git checkout -q --detach && echo z > a.txt && git -c user.name=a -c user.email=a@a commit -qam fix && git checkout -q - && echo fixed it",
