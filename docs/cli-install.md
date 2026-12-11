@@ -112,7 +112,8 @@ the options of each command; this document may lag behind it.
   `PIPISHRIMP_NO_STDIN=1`, or redirect `< /dev/null`), otherwise the first run takes the remaining
   lines as its context. `pipishrimp run -` reads the task itself from stdin instead. Commands the
   agent runs never see pipishrimp's own stdin (they read end-of-file).
-- **`--json`** prints every event as one JSON line, and as the last line one record of the run:
+- **`--json`** prints every event as one JSON line (with `ts`, the Unix time in milliseconds it was
+  received, so gaps between events can be read from the log), and as the last line one record of the run:
 
   ```json
   {"type":"result","sessionId":"...","exitCode":0,"isError":false,"status":"complete",

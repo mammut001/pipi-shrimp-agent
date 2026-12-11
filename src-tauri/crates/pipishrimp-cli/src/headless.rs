@@ -485,7 +485,7 @@ pub async fn run_headless<O: Write, E: Write>(
             };
             let Some(env) = next else { break };
             if opts.json {
-                if let Ok(line) = serde_json::to_string(&env) {
+                if let Ok(line) = json_event_line(&env) {
                     let _ = writeln!(rep.out, "{line}");
                 }
             }
@@ -1279,6 +1279,11 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(v["type"], "text_delta");
         assert_eq!(v["seq"], 1);
+        // Every event line carries the time it was received (Unix ms); the result record has durationMs.
+        let ts = v["ts"].as_u64().unwrap();
+        assert!(ts > 1_700_000_000_000, "{v}");
+        let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert!(second["ts"].as_u64().unwrap() >= ts, "{second}");
         let last: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
         assert_eq!(last["type"], "result");
         assert_eq!(last["result"], "x");
@@ -2124,6 +2129,19 @@ more",
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(60);
 
 /// The stderr heartbeat of `run -q` at a terminal; stops when dropped (the run ended).
+/// One `--json` event line: the event as the core sent it plus `ts`, the Unix time in milliseconds
+/// when this run received it, so idle gaps and slow tools can be read from the log alone (BL-013).
+fn json_event_line<T: serde::Serialize>(env: &T) -> serde_json::Result<String> {
+    let mut v = serde_json::to_value(env)?;
+    if let Some(obj) = v.as_object_mut() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        obj.insert("ts".into(), ts.into());
+    }
+    serde_json::to_string(&v)
+}
+
 struct Heartbeat(tokio::task::JoinHandle<()>);
 
 impl Heartbeat {
