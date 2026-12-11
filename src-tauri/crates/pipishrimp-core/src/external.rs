@@ -515,34 +515,64 @@ impl Worktree {
     }
 
     /// Commits the agent made that are on none of what is reported (a detached HEAD it left, work
-    /// it reset away): never taken as its result, but kept as refs so nothing it did is lost when
-    /// the worktree goes. Only the newest few tips, each its own work with changes.
-    pub fn keep_stray_commits(&self) -> Vec<String> {
+    /// it reset away, earlier versions of an amended commit): never taken as its result, but kept
+    /// as refs so nothing it did is lost when the worktree goes. Every independent tip is kept;
+    /// `false` when there were more than [`MAX_KEPT`] (then keep the worktree itself instead).
+    pub fn keep_stray_commits(&self) -> (Vec<String>, bool) {
         let tip = git(&self.path, &["rev-parse", &self.branch])
             .trim()
             .to_string();
-        let mut tips: Vec<String> = Vec::new();
+        let mut cands: Vec<String> = Vec::new();
         for line in git(&self.path, &["reflog", "--format=%H", "HEAD"]).lines() {
-            let sha = line.trim();
-            if sha.is_empty()
-                || tips.iter().any(|t| t == sha || self.is_ancestor(sha, t))
-                || self.is_ancestor(sha, &tip)
-                || !self.only_new_commits(sha)
-                || git(&self.path, &["diff", "--name-only", &self.base, sha])
-                    .trim()
-                    .is_empty()
-            {
-                continue;
-            }
-            tips.push(sha.to_string());
-            if tips.len() == 5 {
-                break;
+            let sha = line.trim().to_string();
+            if !sha.is_empty() && !cands.contains(&sha) {
+                cands.push(sha);
             }
         }
-        for t in &tips {
+        // Commits reachable from the reflog but not from our branch, in one pass.
+        let mut args = vec!["rev-list".to_string()];
+        args.extend(cands.iter().cloned());
+        args.push("--not".into());
+        args.push(tip.clone());
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let stray: std::collections::HashSet<String> = git(&self.path, &args)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .collect();
+        let cands: Vec<String> = cands.into_iter().filter(|c| stray.contains(c)).collect();
+        if cands.is_empty() {
+            return (self.kept.lock().unwrap().clone(), true);
+        }
+        // The ones no other contains (siblings such as amended versions all stay).
+        let mut args = vec!["merge-base".to_string(), "--independent".to_string()];
+        args.extend(cands.iter().cloned());
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let independent: std::collections::HashSet<String> = git(&self.path, &args)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .collect();
+        let already: Vec<String> = self
+            .kept
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| git(&self.path, &["rev-parse", r]).trim().to_string())
+            .collect();
+        let tips: Vec<&String> = cands
+            .iter()
+            .filter(|c| independent.contains(*c) && !already.contains(c))
+            .filter(|c| {
+                self.only_new_commits(c)
+                    && !git(&self.path, &["diff", "--name-only", &self.base, c])
+                        .trim()
+                        .is_empty()
+            })
+            .collect();
+        let all = tips.len() <= MAX_KEPT;
+        for t in tips.into_iter().take(MAX_KEPT) {
             self.keep(t);
         }
-        self.kept.lock().unwrap().clone()
+        (self.kept.lock().unwrap().clone(), all)
     }
 
     /// `rev` descends from the base and every commit after the base is newer than this worktree.
@@ -646,6 +676,9 @@ impl Worktree {
         git(&self.repo, &["branch", "-D", &self.branch]);
     }
 }
+
+/// Most commits kept as refs for one run; past that the worktree itself is kept.
+const MAX_KEPT: usize = 20;
 
 /// Where commits that are not part of the result were kept, for the summary ("" when none).
 fn kept_note(kept: &[String]) -> String {
@@ -844,9 +877,16 @@ pub fn run_task(
             ));
         }
         _ if files.is_empty() => {
-            let kept = wt.keep_stray_commits();
-            wt.discard();
-            summary.push_str("it changed no files, so nothing was kept.");
+            let (kept, all) = wt.keep_stray_commits();
+            if all {
+                wt.discard();
+                summary.push_str("it changed no files, so nothing was kept.");
+            } else {
+                summary.push_str(&format!(
+                    "it changed no files on its branch, but left more commits elsewhere than are kept as refs, so its worktree is kept: {}",
+                    wt.path.display()
+                ));
+            }
             summary.push_str(&kept_note(&kept));
         }
         _ => {
@@ -867,7 +907,7 @@ pub fn run_task(
                 wt.branch,
                 wt.branch,
             ));
-            summary.push_str(&kept_note(&wt.keep_stray_commits()));
+            summary.push_str(&kept_note(&wt.keep_stray_commits().0));
         }
     }
     if wt.user_uncommitted > 0 {
@@ -1248,6 +1288,28 @@ mod tests {
             "git checkout -q --detach && echo 1 > a.txt && git -c user.name=a -c user.email=a@a commit -qam c1 && echo 2 > b.txt && git add b.txt && git -c user.name=a -c user.email=a@a commit -qm c2 && git -c user.name=a -c user.email=a@a rebase -q --force-rebase HEAD~2 && git checkout -q - && echo done",
         );
         assert_eq!(kept_text(repo.path(), &r.summary), "1");
+        // A separate detached commit, then many amended versions of another, all reset away:
+        // every one is kept, none crowds out the others.
+        let (r, repo) = run_fake_in(
+            |_| {},
+            "git checkout -q --detach && echo d > d.txt && git add d.txt && git -c user.name=a -c user.email=a@a commit -qm D && git checkout -q - && echo 0 > a.txt && git -c user.name=a -c user.email=a@a commit -qam B0 && for i in 1 2 3 4 5 6; do echo $i > a.txt; git -c user.name=a -c user.email=a@a commit -q --amend -am B$i; done && git reset -q --hard HEAD~1 && echo dropped",
+        );
+        let refs = git(
+            repo.path(),
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/pipishrimp/kept/",
+            ],
+        );
+        let has_d = refs
+            .lines()
+            .any(|r| git(repo.path(), &["show", &format!("{r}:d.txt")]).trim() == "d");
+        assert!(
+            has_d,
+            "the detached commit D was not kept: {refs}\n{}",
+            r.summary
+        );
         // Committed on our branch, then went back to look at the original code: the work stays.
         let r = run_fake(
             "echo v > a.txt && git -c user.name=a -c user.email=a@a commit -qam work && git checkout -q HEAD~1 && echo compared",
