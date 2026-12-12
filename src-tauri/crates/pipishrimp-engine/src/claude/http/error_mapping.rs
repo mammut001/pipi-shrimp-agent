@@ -267,17 +267,29 @@ pub fn sanitize_provider_message(message: &str) -> String {
     let redacted = BEARER_TOKEN_RE.replace_all(&redacted, "Bearer [redacted]");
     let redacted = API_KEY_RE.replace_all(&redacted, "[redacted]");
 
-    redacted
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_string()
+    // The whole message on one line (a pretty-printed JSON body used to shrink to "{"), capped.
+    let one_line = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    one_line.chars().take(MAX_PROVIDER_MESSAGE_CHARS).collect()
 }
+
+const MAX_PROVIDER_MESSAGE_CHARS: usize = 600;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pretty_printed_error_body_keeps_its_message() {
+        let body = "{\n  \"error\": {\n    \"message\": \"credit balance is too low\"\n  }\n}";
+        let s = sanitize_provider_message(body);
+        assert!(s.contains("credit balance is too low"), "{s}");
+        assert!(!s.contains('\n'));
+        assert!(sanitize_provider_message("\n\nrate limited").contains("rate limited"));
+        assert!(
+            sanitize_provider_message(&"x".repeat(5000)).chars().count()
+                <= MAX_PROVIDER_MESSAGE_CHARS
+        );
+    }
 
     #[test]
     fn maps_timeout_and_network_errors() {

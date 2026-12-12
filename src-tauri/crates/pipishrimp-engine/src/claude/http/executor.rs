@@ -106,6 +106,15 @@ pub async fn send_request_impl(
     let adapter = get_adapter_for_config(&config);
     let url = adapter.build_url(&config);
     let headers = adapter.build_headers(&config);
+    // Both builders always set content-type: an empty map means the key could not be made into a
+    // header value (a pasted full-width or invisible character). Say so instead of sending a
+    // request without credentials and reporting the provider's 401.
+    if headers.is_empty() {
+        return Err(ClaudeHttpError::Validation {
+            field: "api_key".to_string(),
+            message: "the API key contains a character that cannot be sent in an HTTP header (a pasted invisible or full-width character?); enter it again".to_string(),
+        });
+    }
 
     // AUDIT-FIX [fix-2#1][fix-2#17] — Never log the API key, not even a
     // prefix/suffix preview, and never log a URL that contains an API key

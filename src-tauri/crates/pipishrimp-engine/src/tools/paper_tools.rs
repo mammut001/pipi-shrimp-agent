@@ -64,10 +64,27 @@ fn require_string_arg(args: &Value, keys: &[&str], message: &str) -> AppResult<S
     Err(AppError::InvalidInput(message.to_string()))
 }
 
+/// Longest a PDF text extraction may run.
+const PDF_TIMEOUT: Duration = Duration::from_secs(60);
+/// Most characters of a PDF's text returned (the text is returned twice in the result).
+const MAX_PDF_TEXT_CHARS: usize = 100_000;
+
+/// `text` cut to `max` characters, with a note saying how much was left out.
+fn cap_pdf_text(text: &str, max: usize) -> String {
+    let total = text.chars().count();
+    if total <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max).collect();
+    format!("{head}\n\n[pdf_read: text cut at {max} of {total} characters; read a smaller part of the document]")
+}
+
 async fn run_command(program: &str, args: &[&str], cwd: &Path) -> AppResult<std::process::Output> {
     Command::new(program)
         .args(args)
         .current_dir(cwd)
+        // the timeout above drops this future: the process must go with it
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|error| {
@@ -150,17 +167,26 @@ fn parse_arxiv_atom_feed(feed: &str) -> AppResult<Vec<PaperReference>> {
 async fn execute_pdf_read_tool(args: &Value, work_dir: Option<&str>) -> AppResult<String> {
     let path = require_string_arg(args, &["path", "filePath"], "pdf_read requires path")?;
     let resolved_path = resolve_path(&path, work_dir)?;
-    let output = run_command(
-        "pdftotext",
-        &[
-            "-layout",
-            "-nopgbrk",
-            resolved_path.to_string_lossy().as_ref(),
-            "-",
-        ],
-        resolved_path.parent().unwrap_or_else(|| Path::new("/")),
+    let output = tokio::time::timeout(
+        PDF_TIMEOUT,
+        run_command(
+            "pdftotext",
+            &[
+                "-layout",
+                "-nopgbrk",
+                resolved_path.to_string_lossy().as_ref(),
+                "-",
+            ],
+            resolved_path.parent().unwrap_or_else(|| Path::new("/")),
+        ),
     )
-    .await?;
+    .await
+    .map_err(|_| {
+        AppError::ProcessError(format!(
+            "pdftotext did not finish within {} s; the PDF may be huge or damaged",
+            PDF_TIMEOUT.as_secs()
+        ))
+    })??;
 
     if !output.status.success() {
         let stderr = output_string(&output.stderr);
@@ -171,7 +197,7 @@ async fn execute_pdf_read_tool(args: &Value, work_dir: Option<&str>) -> AppResul
         }));
     }
 
-    let text = output_string(&output.stdout);
+    let text = cap_pdf_text(&output_string(&output.stdout), MAX_PDF_TEXT_CHARS);
     Ok(json!({
         "filePath": resolved_path.to_string_lossy(),
         "text": text,
@@ -228,6 +254,13 @@ async fn fetch_arxiv_feed(url: &str, timeout: Duration) -> AppResult<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pdf_text_is_cut_with_a_note() {
+        assert_eq!(super::cap_pdf_text("abc", 10), "abc");
+        let cut = super::cap_pdf_text(&"é".repeat(50), 10);
+        assert!(cut.starts_with(&"é".repeat(10)) && cut.contains("cut at 10 of 50"));
+    }
+
     use super::*;
 
     const FEED: &str = r#"<feed><entry><id>http://arxiv.org/abs/1</id><title> Label  Smoothing </title>

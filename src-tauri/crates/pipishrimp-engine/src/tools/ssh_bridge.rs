@@ -39,6 +39,21 @@ fn shell_escape_path(path: &str) -> anyhow::Result<String> {
     shell_escape(path)
 }
 
+fn valid_ssh_host(h: &str) -> bool {
+    h.trim().is_empty()
+        || (!h.starts_with('-')
+            && h.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']' | '%')
+            }))
+}
+
+fn valid_ssh_user(u: &str) -> bool {
+    u.trim().is_empty()
+        || (!u.starts_with('-')
+            && u.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@' | '+')))
+}
+
 fn parse_ssh_config(args: &Value) -> anyhow::Result<SshConfig> {
     let mode = args
         .get("mode")
@@ -81,6 +96,18 @@ fn parse_ssh_config(args: &Value) -> anyhow::Result<SshConfig> {
         .to_string();
 
     if mode == "ssh" {
+        // `user@host` is passed to ssh: a value starting with '-' (-oProxyCommand=...) would be an
+        // option, i.e. a command run on this machine. Plain host and user names only.
+        if !valid_ssh_host(&host) {
+            return Err(anyhow::anyhow!(
+                "host must be a plain host name or address (letters, digits, . - _ : [ ] %), not starting with '-'"
+            ));
+        }
+        if !valid_ssh_user(&user) {
+            return Err(anyhow::anyhow!(
+                "user must be a plain user name (letters, digits, . - _ @ +), not starting with '-'"
+            ));
+        }
         if host.trim().is_empty() {
             return Err(anyhow::anyhow!("host is required for ssh mode"));
         }
@@ -172,7 +199,7 @@ fn build_remote_bash_command(cfg: &SshConfig, remote_cmd: &str) -> anyhow::Resul
 
     let (prefix, env_prefix) = build_ssh_args(cfg, "ssh")?;
     Ok(format!(
-        "{}{} {}@{} {}",
+        "{}{} -- {}@{} {}",
         env_prefix,
         prefix,
         shell_escape(&cfg.user)?,
@@ -188,7 +215,7 @@ fn build_upload_command(
 ) -> anyhow::Result<String> {
     if cfg.mode == "local" {
         return Ok(format!(
-            "cp -f {} {}",
+            "cp -f -- {} {}",
             shell_escape_path(local_path)?,
             shell_escape_path(remote_path)?,
         ));
@@ -196,7 +223,7 @@ fn build_upload_command(
 
     let (prefix, env_prefix) = build_ssh_args(cfg, "scp")?;
     Ok(format!(
-        "{}{} {} {}@{}:{}",
+        "{}{} -- {} {}@{}:{}",
         env_prefix,
         prefix,
         shell_escape_path(local_path)?,
@@ -361,6 +388,16 @@ pub fn execute_ssh_read_file(args: &Value) -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ssh_user_and_host_cannot_be_options() {
+        let args = |user: &str, host: &str| serde_json::json!({ "mode": "ssh", "user": user, "host": host, "authMode": "agent" });
+        assert!(parse_ssh_config(&args("-oProxyCommand=touch /tmp/x", "h")).is_err());
+        assert!(parse_ssh_config(&args("u", "-oProxyCommand=x")).is_err());
+        assert!(parse_ssh_config(&args("u", "host name")).is_err());
+        assert!(parse_ssh_config(&args("deploy", "build-01.example.com")).is_ok());
+        assert!(parse_ssh_config(&args("a.b+c@corp", "[::1]")).is_ok());
+    }
+
     use super::*;
 
     fn local_cfg(remote_work_dir: &str) -> SshConfig {
@@ -475,7 +512,7 @@ mod tests {
     fn local_upload_treats_injection_payload_as_single_path_argument() {
         let command =
             build_upload_command(&local_cfg("/work"), "/tmp/foo; echo PWNED", "/tmp/bar").unwrap();
-        assert_eq!(command, "cp -f '/tmp/foo; echo PWNED' '/tmp/bar'");
+        assert_eq!(command, "cp -f -- '/tmp/foo; echo PWNED' '/tmp/bar'");
     }
 
     #[test]

@@ -5,6 +5,9 @@ use crate::utils::{AppError, AppResult};
 use super::super::{request_builder, stream::split_think_content};
 use super::{detect_artifacts, ProviderAdapter, StreamContext, StreamEvent};
 
+/// Most tool calls accepted in one streamed answer (a provider's `index` above this is ignored).
+const MAX_STREAMED_TOOL_CALLS: usize = 256;
+
 pub struct OpenAIAdapter {
     #[allow(dead_code)]
     provider: ProviderId,
@@ -270,6 +273,11 @@ impl ProviderAdapter for OpenAIAdapter {
                                 .unwrap_or("")
                                 .to_string();
 
+                            // The index is the provider's number: a huge one would make the loop below push
+                            // billions of placeholders. No real answer has this many calls.
+                            if index.is_some_and(|i| i >= MAX_STREAMED_TOOL_CALLS) {
+                                continue;
+                            }
                             if let Some(index) = index {
                                 // AUDIT-FIX [fix-2#15] — The loop used to
                                 // push empty `ToolCall` placeholders so it
