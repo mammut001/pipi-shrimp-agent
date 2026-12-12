@@ -1042,6 +1042,10 @@ impl Shared {
     }
 
     fn handle(&self, slot: &Slot, workdir: &str) -> Arc<ServerHandle> {
+        // The state is taken BEFORE the slot lock. `refresh` holds the state write lock while it
+        // takes slot locks; asking for the state while holding a slot lock (the old order) let
+        // the two wait for each other forever.
+        let state = self.state();
         let mut hs = slot.handles.lock().unwrap();
         if let Some(h) = hs.iter().find(|h| h.workdir == workdir) {
             return h.clone();
@@ -1049,7 +1053,7 @@ impl Shared {
         let h = ServerHandle::new(
             slot.entry.clone(),
             workdir.to_string(),
-            self.state().paths.as_ref(),
+            state.paths.as_ref(),
             &self.sup_opts,
             self.notices.clone(),
         );
