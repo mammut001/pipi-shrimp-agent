@@ -129,6 +129,7 @@ pub fn dismiss(paths: &Paths, plugin: &str) -> anyhow::Result<()> {
     if !valid_plugin_name(plugin) {
         anyhow::bail!("invalid plugin name '{plugin}'");
     }
+    let _state_lock = crate::state::lock_state(paths)?;
     let mut st = load_state(paths)?;
     if !st.suggestions.dismissed.iter().any(|d| d == plugin) {
         st.suggestions.dismissed.push(plugin.to_string());

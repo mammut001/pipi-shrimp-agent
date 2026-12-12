@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 
 use crate::manifest::{valid_plugin_name, Manifest};
 use crate::package::{copy_tree, scan, sha256_tree};
-use crate::state::{load_lock, load_state, save_lock, save_state, LockEntry, Paths, PluginState};
+use crate::state::{
+    load_lock, load_state, lock_state, save_lock, save_state, LockEntry, Paths, PluginState,
+};
 
 /// How the install question is answered. Always asked, also in turbo mode.
 pub enum Consent<'a> {
@@ -264,6 +266,7 @@ pub fn install(
 
     // A lock that cannot be read is not replaced by one with only this plugin (every other
     // plugin's checksum and source would be lost): stop before anything changes.
+    let _state_lock = lock_state(paths)?;
     let mut lock = load_lock(paths)?;
     let mut state = load_state(paths)?;
     let plugin_dir = paths.plugin_dir(&name);
@@ -371,6 +374,7 @@ pub(crate) fn remove_version_dir(p: &Path) -> Result<()> {
 }
 
 pub fn set_enabled(paths: &Paths, name: &str, enabled: bool) -> Result<()> {
+    let _state_lock = lock_state(paths)?;
     let mut state = load_state(paths)?;
     let st = state
         .plugins
@@ -388,6 +392,7 @@ pub fn set_env(
     set: &[(String, String)],
     unset: &[String],
 ) -> Result<std::collections::BTreeMap<String, String>> {
+    let _state_lock = lock_state(paths)?;
     let mut state = load_state(paths)?;
     let st = state
         .plugins
@@ -424,6 +429,7 @@ pub fn remove(paths: &Paths, name: &str) -> Result<()> {
     if !valid_plugin_name(name) {
         bail!("invalid plugin name '{name}'");
     }
+    let _state_lock = lock_state(paths)?;
     let mut state = load_state(paths)?;
     if state.plugins.remove(name).is_none() {
         bail!("plugin '{name}' is not installed");
