@@ -472,3 +472,18 @@ cost -0.0120 [-0.0323, +0.0006]. Pooled over both days (2 runs per arm per task)
   behaviour is documentation of a decision, not only a regression guard.
 - Counts across hunts (confirmed problems per review round of the fixes): hunt 1: 11/6/1, hunt 2: 10/7/3/3/2/3,
   hunt 3: 8/2/(0 on the last), hunt 4: 5/(next round pending).
+
+## 2026-12-12 · Process note: fifth bug hunt (plugins, engine http/db/tools, research)
+
+- Six more areas, 2 skeptics per finding: 24 reported, 11 confirmed, 6 plausible, 7 rejected; 13 fixed in three
+  batches. The review of those fixes upheld 2 more, both "my fix was too blunt": (1) capping pdf_read at 100k
+  characters left everything after the cut unreachable and the note promised a way (page arguments) that did not
+  exist: the fix needs the escape hatch, not just the limit; (2) treating every non-zero eval exit as a failed
+  measurement would have broken the normal "METRIC: 12, exit 1 because 12 tests fail" script: exit status and
+  measurement validity are different things, so only a crash (signal, 126+) invalidates it.
+- Two of my own mistakes were caught by the checks, not by me: an existing test pinned that errors count toward
+  patience as a "plateau" (I had changed the word), and an onboarding test that wrote the REAL config dir
+  exposed that my atomic-write helper used one temp name per process (two threads shared it). Tests that
+  pin behaviour and tests that touch real state are both worth keeping.
+- Cumulative: 5 hunts, about 85 confirmed problems, about 70 fixed; confirmed problems in the fixes of each
+  hunt: 18, 25, 10, 6, 2 so far (fifth hunt's second round pending).
