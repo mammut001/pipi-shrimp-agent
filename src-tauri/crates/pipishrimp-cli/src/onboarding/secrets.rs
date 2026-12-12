@@ -74,25 +74,10 @@ impl FileSecretStore {
         }
     }
     fn write(&self, m: &HashMap<String, String>) -> anyhow::Result<()> {
-        if let Some(p) = self.path.parent() {
-            std::fs::create_dir_all(p)?;
-        }
         let body = toml::to_string_pretty(m)?;
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&self.path)?;
-            f.write_all(body.as_bytes())?;
-        }
-        #[cfg(not(unix))]
-        std::fs::write(&self.path, body)?;
-        Ok(())
+        // Replaced in one step and always 0600 (a plain truncate-and-write loses the keys on a
+        // crash and keeps whatever mode an older file had).
+        super::config::write_atomic(&self.path, body.as_bytes(), true)
     }
 }
 
