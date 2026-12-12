@@ -243,6 +243,21 @@ pub fn restore_database_from_backup(backup_path: &Path) -> SqliteResult<()> {
     let wal_path = path_with_suffix(&db_path, "-wal");
     let shm_path = path_with_suffix(&db_path, "-shm");
 
+    // Copy the backup next to the live database first. The safety backup taken below rotates old
+    // backups away, and may remove the very file being restored (the oldest of the kept ones);
+    // by then the live database would already be gone. Nothing is touched if this copy fails.
+    struct Staged(Option<PathBuf>);
+    impl Drop for Staged {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+    let staged_path = path_with_suffix(&db_path, ".restore-tmp");
+    copy_database_file(&validated_backup_path, &staged_path)?;
+    let mut staged = Staged(Some(staged_path.clone()));
+
     let existing_schema_version = {
         let guard = get_db()?;
         if let Some(conn) = guard.as_ref() {
@@ -299,6 +314,13 @@ pub fn restore_database_from_backup(backup_path: &Path) -> SqliteResult<()> {
         })?;
     }
 
-    copy_database_file(&validated_backup_path, &db_path)?;
+    fs::rename(&staged_path, &db_path).map_err(|e| {
+        storage_error(format!(
+            "Failed to put the restored database in place at {}: {}",
+            db_path.display(),
+            e
+        ))
+    })?;
+    staged.0 = None;
     init_database()
 }

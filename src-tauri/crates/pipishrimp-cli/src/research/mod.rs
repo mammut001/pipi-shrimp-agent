@@ -397,10 +397,12 @@ fn run_eval(wt: &Path, brief: &Brief, log_path: &Path, cancel: &AtomicBool) -> R
         cmd.process_group(0);
     }
     let mut child = cmd.spawn()?;
+    // Registered like an agent: a second Ctrl-C, SIGTERM or SIGHUP takes its process group down too.
+    let _live = LiveAgent::new(child.id());
     let deadline = Instant::now() + Duration::from_secs(brief.eval_timeout_secs);
-    loop {
-        if child.try_wait()?.is_some() {
-            break;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
         }
         let timed_out = Instant::now() >= deadline;
         if timed_out || cancel.load(Ordering::SeqCst) {
@@ -411,8 +413,16 @@ fn run_eval(wt: &Path, brief: &Brief, log_path: &Path, cancel: &AtomicBool) -> R
             bail!("eval cancelled");
         }
         std::thread::sleep(Duration::from_millis(100));
+    };
+    // A crashed or failing eval is not a measurement, even if it printed a METRIC line before it
+    // died (a test run that aborts half way can print a flattering partial number).
+    if !status.success() {
+        bail!("eval failed ({status}); see its log");
     }
-    let text = std::fs::read_to_string(log_path).unwrap_or_default();
+    // Lossy: one stray non-UTF-8 byte in the output must not hide the METRIC line.
+    let text = std::fs::read(log_path)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
     Ok(parse_metric(&text, &brief.metric_prefix))
 }
 
@@ -623,10 +633,24 @@ pub fn run_loop(
             break format!("reached maxExperiments ({})", brief.max_experiments);
         }
         if stale >= brief.patience {
-            break format!(
-                "plateau: {} experiments in a row without improvement",
-                brief.patience
-            );
+            // Say so when the streak was errors (agent crashed, commit failed, eval failed or
+            // printed nothing) rather than measured experiments that did not beat the best.
+            let all_failed = log
+                .iter()
+                .rev()
+                .take(brief.patience as usize)
+                .all(|e| e.outcome == Outcome::Failed);
+            break if all_failed {
+                format!(
+                    "plateau: {} experiments in a row without improvement (all {} were errors - agent, commit or eval failures, see the log - not measured results)",
+                    brief.patience, brief.patience
+                )
+            } else {
+                format!(
+                    "plateau: {} experiments in a row without improvement",
+                    brief.patience
+                )
+            };
         }
         n += 1;
         let t = Instant::now();
