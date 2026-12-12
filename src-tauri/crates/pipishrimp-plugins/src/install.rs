@@ -116,7 +116,8 @@ pub fn consent_text(v: &ConsentView<'_>) -> String {
     }
     let mut s = format!("Install plugin \"{}\" {}\n", v.name, v.version);
     if !v.description.is_empty() {
-        s.push_str(&format!("  {}\n", v.description));
+        // one line: a newline in a manifest's description must not fake the lines below it
+        s.push_str(&format!("  {}\n", v.description.replace(['\n', '\r'], " ")));
     }
     s.push_str(&format!("  source:     {}\n", v.source));
     if let Some(sig) = &v.signature {

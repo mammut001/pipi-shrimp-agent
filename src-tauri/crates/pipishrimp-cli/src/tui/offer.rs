@@ -13,7 +13,8 @@
 
 use std::sync::Arc;
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::state::{Action, ChatState};
@@ -40,6 +41,9 @@ pub struct Offer {
     /// The text the user typed; re-run once the plugin is installed.
     pub input: String,
     pub phase: OfferPhase,
+    /// When the question now showing (the first y/N or the consent) appeared: keys that were
+    /// already on their way (typed text, a held key) must not answer it.
+    pub since: Instant,
 }
 
 /// What the app loop must do.
@@ -103,6 +107,7 @@ impl ChatState {
             command,
             input: input.trim().to_string(),
             phase: OfferPhase::Ask,
+            since: Instant::now(),
         });
         true
     }
@@ -117,6 +122,16 @@ impl ChatState {
 
     /// Key press while an answer is expected. Anything but y/n/Esc/Enter is ignored.
     pub fn offer_key(&mut self, key: KeyEvent) -> Action {
+        // The same protection as the tool permission prompt: a held key and keys typed just before the
+        // question appeared answer nothing (an install, or a permanent "no").
+        if key.kind == KeyEventKind::Repeat
+            || self
+                .offer
+                .as_ref()
+                .is_some_and(|o| o.since.elapsed() < self.prompt_grace)
+        {
+            return Action::None;
+        }
         let yes = matches!(key.code, KeyCode::Char('y' | 'Y'));
         let no = matches!(
             key.code,
@@ -176,6 +191,7 @@ impl ChatState {
                     plan.plugin, plan.version
                 ));
                 o.phase = OfferPhase::Consent(plan);
+                o.since = Instant::now();
                 self.notice(text);
                 OfferEffect::None
             }
@@ -370,6 +386,31 @@ mod tests {
             return Some(c.offer_event(ev));
         }
         Some(e)
+    }
+
+    #[test]
+    fn the_offer_ignores_keys_already_on_their_way_and_a_held_key() {
+        use ratatui::crossterm::event::{KeyEventKind, KeyModifiers};
+        let mut c = ChatState {
+            prompt_grace: std::time::Duration::from_secs(60),
+            ..Default::default()
+        };
+        assert!(c.offer_for_unknown("/review the auth module", &ctx()));
+        // a `y` typed just before the question appeared does not start a fetch
+        assert_eq!(c.offer_key(key(KeyCode::Char('y'))), Action::None);
+        assert!(c.offer_awaiting());
+        c.offer.as_mut().unwrap().since =
+            std::time::Instant::now() - std::time::Duration::from_secs(61);
+        // a held key does not answer it either
+        let held =
+            KeyEvent::new_with_kind(KeyCode::Char('n'), KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert_eq!(c.offer_key(held), Action::None);
+        assert!(c.offer.is_some());
+        // a real press after it has been on screen does
+        assert!(matches!(
+            c.offer_key(key(KeyCode::Char('y'))),
+            Action::Offer(OfferEffect::Fetch { .. })
+        ));
     }
 
     #[tokio::test]
@@ -778,6 +819,7 @@ mod tests {
                     command: "echo".into(),
                     input: "/echo hi".into(),
                     phase: OfferPhase::Ask,
+                    since: std::time::Instant::now(),
                 }),
                 ..Default::default()
             };

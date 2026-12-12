@@ -44,11 +44,20 @@ pub struct Extracted {
     pub bytes: u64,
 }
 
+/// Longest entry name and deepest nesting accepted (the checks per entry walk every prefix).
+const MAX_ENTRY_PATH_BYTES: usize = 1024;
+const MAX_ENTRY_DEPTH: usize = 32;
+
 /// Normalise a tar path to `a/b/c`, rejecting anything unsafe.
 pub fn clean_entry_path(raw: &[u8]) -> Result<String> {
     let s = std::str::from_utf8(raw).map_err(|_| anyhow!("archive entry with a non-UTF-8 name"))?;
     if s.is_empty() {
         bail!("archive entry with an empty name");
+    }
+    if s.len() > MAX_ENTRY_PATH_BYTES || s.matches('/').count() > MAX_ENTRY_DEPTH {
+        bail!(
+            "archive entry name is longer than {MAX_ENTRY_PATH_BYTES} bytes or nested deeper than {MAX_ENTRY_DEPTH} levels"
+        );
     }
     if s.contains('\0') || s.contains('\\') {
         bail!(
@@ -285,6 +294,15 @@ mod tests {
             .collect();
         assert_eq!(names, ["out"], "{names:?}");
         e
+    }
+
+    #[test]
+    fn a_very_long_or_very_deep_entry_name_is_refused() {
+        assert!(clean_entry_path("a/b/c.md".as_bytes()).is_ok());
+        let long = format!("{}/x", "d".repeat(2000));
+        assert!(clean_entry_path(long.as_bytes()).is_err());
+        let deep = vec!["d"; 40].join("/");
+        assert!(clean_entry_path(deep.as_bytes()).is_err());
     }
 
     #[test]

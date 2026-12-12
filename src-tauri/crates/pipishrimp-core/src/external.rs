@@ -787,6 +787,15 @@ pub struct TaskResult {
 
 /// The arguments for one unattended turn of `agent` with `prompt`.
 pub fn unattended_argv(agent: &KnownAgent, prompt: &str) -> Vec<String> {
+    // A task that starts with '-' would be read as an option by the tool; one leading space keeps it
+    // a plain argument (and means nothing to the model).
+    let safe;
+    let prompt = if prompt.starts_with('-') {
+        safe = format!(" {prompt}");
+        safe.as_str()
+    } else {
+        prompt
+    };
     agent
         .unattended
         .unwrap_or(&[])
@@ -1209,6 +1218,10 @@ mod tests {
     #[test]
     fn the_model_flag_is_added_only_when_a_model_was_chosen() {
         let agy = known("agy").unwrap();
+        // a task that starts with '-' is not an option for the tool
+        let argv = unattended_argv(agy, "--version please");
+        assert!(argv.iter().all(|a| !a.starts_with("--version")), "{argv:?}");
+        assert!(argv.iter().any(|a| a == " --version please"), "{argv:?}");
         let with = unattended_argv_with_model(agy, "task", Some("gemini-4-neon-high"));
         assert_eq!(&with[with.len() - 2..], ["--model", "gemini-4-neon-high"]);
         assert!(!unattended_argv_with_model(agy, "task", None).contains(&"--model".to_string()));

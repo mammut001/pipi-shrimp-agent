@@ -310,6 +310,9 @@ pub fn wait_for_managed_process(
     wait_for_managed_process_with_machine(handle, timeout_secs, memory_guard::machine_memory)
 }
 
+/// Longest a command may be given to run (a day); a larger request is treated as this.
+const MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+
 /// How often the memory watchdog samples a running command.
 const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -358,7 +361,8 @@ fn wait_for_managed_process_with_machine(
     machine: fn() -> Option<memory_guard::MachineMemory>,
 ) -> AppResult<ManagedProcessOutput> {
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(timeout_secs);
+    // A model-supplied timeout can be any number: `Instant + Duration` panics past the clock's range.
+    let deadline = started + Duration::from_secs(timeout_secs.min(MAX_TIMEOUT_SECS));
     // The command leads its own process group (see `prepare_command`).
     let pgid = handle
         .process

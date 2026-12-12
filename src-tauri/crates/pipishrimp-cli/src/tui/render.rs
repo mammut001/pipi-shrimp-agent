@@ -13,7 +13,9 @@ use super::input::layout_input;
 use super::markdown;
 use super::panel;
 use super::state::{Block, ChatState, UsageReport};
-use super::tools::{plugin_reply, relative_to_cwd, result_preview, summarize_tool, truncate};
+use super::tools::{
+    plugin_reply, prompt_summary, relative_to_cwd, result_preview, summarize_tool, truncate,
+};
 
 const TOOL_BODY_MAX_LINES: usize = 200;
 const INPUT_MAX_ROWS: usize = 6;
@@ -677,15 +679,17 @@ fn draw_screen(f: &mut Frame, s: &ChatState) {
         let first = match &destructive {
             Some(why) => format!(
                 "Allow {}?  ⚠ {why}",
-                truncate(
-                    &summarize_tool(&p.tool.name, &p.tool.arguments),
+                prompt_summary(
+                    &p.tool.name,
+                    &p.tool.arguments,
                     (area.width as usize).saturating_sub(24).max(8) / 2
                 )
             ),
             None => format!(
                 "Allow {} ({:?} risk)?",
-                truncate(
-                    &summarize_tool(&p.tool.name, &p.tool.arguments),
+                prompt_summary(
+                    &p.tool.name,
+                    &p.tool.arguments,
                     (area.width as usize).saturating_sub(24).max(8)
                 ),
                 p.risk
@@ -1389,6 +1393,7 @@ mod tests {
                 command: "review".into(),
                 input: "/review x".into(),
                 phase: OfferPhase::Ask,
+                since: std::time::Instant::now(),
             }),
             ..Default::default()
         };
