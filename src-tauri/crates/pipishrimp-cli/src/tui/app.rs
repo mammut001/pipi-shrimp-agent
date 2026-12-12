@@ -144,7 +144,10 @@ async fn run(
     extra_commands: Vec<super::commands::CommandEntry>,
     installer: Arc<dyn PluginInstaller>,
 ) -> anyhow::Result<()> {
-    let mut chat = ChatState::default();
+    let mut chat = ChatState {
+        prompt_grace: super::state::PROMPT_GRACE,
+        ..Default::default()
+    };
     chat.catalog.extend(extra_commands);
     chat.agents.cfg = config::load_orchestrator();
     chat.mouse = !login_only && config::load_mouse();

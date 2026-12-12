@@ -5,10 +5,14 @@ use pipishrimp_protocol::{
     ToolCall,
 };
 use ratatui::crossterm::event::{
-    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use std::cell::Cell;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// A permission prompt ignores keys for this long after it appears: what the user was typing
+/// into the input box (a `y`, an `a`, an `n`) must not answer a question they have not seen.
+pub const PROMPT_GRACE: Duration = Duration::from_millis(350);
 
 use super::agents::{role_name, Agents, Hit};
 use super::input::{History, InputBuffer};
@@ -272,6 +276,11 @@ pub struct ChatState {
     pub mode: ChatMode,
     /// Permission prompts waiting behind `pending` (several workers can ask at once).
     pub pending_more: std::collections::VecDeque<PendingPermission>,
+    /// How long a newly shown prompt ignores keys (`PROMPT_GRACE` in the app; zero by default so
+    /// state-level tests can answer at once).
+    pub prompt_grace: Duration,
+    /// When the prompt now showing appeared.
+    pub pending_since: Option<Instant>,
     /// Output of `!command`s run since the last message: sent with the next one as context.
     pub shell_context: Vec<String>,
     /// Ring the terminal bell at the next draw (a long turn ended, or a prompt waits).
@@ -407,6 +416,10 @@ pub fn parse_command(text: &str) -> Option<Command> {
     let rest = t.strip_prefix('/')?;
     let mut it = rest.split_whitespace();
     let word = it.next()?;
+    // `/Users/me/notes.md explain this` is a message about a path, not a command.
+    if word.contains('/') {
+        return None;
+    }
     let name = super::commands::canonical_builtin(word).unwrap_or("");
     Some(match (name, it.next()) {
         ("sessions", Some("all")) => Command::SessionsAll,
@@ -750,11 +763,21 @@ impl ChatState {
         self.notice(text);
     }
 
+    /// The next queued prompt becomes the one showing (its grace period starts now).
+    fn next_prompt(&mut self) {
+        self.pending = self.pending_more.pop_front();
+        self.pending_since = self.pending.as_ref().map(|_| Instant::now());
+    }
+
     /// Show a permission prompt now, or after the one already showing.
     fn ask_permission(&mut self, p: PendingPermission) {
         self.bell = true;
         if self.pending.is_none() {
             self.pending = Some(p);
+            self.pending_since = Some(Instant::now());
+            // The prompt is drawn over the chat, not over a worker's transcript: leave that view,
+            // or the question would wait unseen.
+            self.agents.view = None;
         } else {
             self.pending_more.push_back(p);
         }
@@ -1088,7 +1111,7 @@ impl ChatState {
                 self.cancel_requested = false;
                 // The main agent's prompt ends with its turn; a worker's waits for an answer.
                 if self.pending.as_ref().is_some_and(|p| p.worker.is_none()) {
-                    self.pending = self.pending_more.pop_front();
+                    self.next_prompt();
                 }
                 if let Some(u) = token_usage {
                     self.add_usage(u);
@@ -1408,7 +1431,20 @@ impl ChatState {
         if ctrl && key.code == KeyCode::Char('l') {
             return Action::Redraw;
         }
-        if let Some(p) = &self.pending {
+        // Not drawn while a worker's transcript is open: keys then belong to that view.
+        let prompt_hidden = self.agents.view.is_some() && self.agents.viewed().is_some();
+        if self.pending.is_some() && !prompt_hidden {
+            // A held key repeats, and keys typed before the prompt was on screen are in flight:
+            // neither answers it (one `y` held down would approve every queued call).
+            if key.kind == KeyEventKind::Repeat
+                || self
+                    .pending_since
+                    .is_some_and(|t| t.elapsed() < self.prompt_grace)
+            {
+                return Action::None;
+            }
+        }
+        if let Some(p) = self.pending.as_ref().filter(|_| !prompt_hidden) {
             let d = match key.code {
                 KeyCode::Char('y') => Some(PermissionDecision::AllowOnce),
                 // A deleting call is confirmed every single time: there is no session grant.
@@ -1421,7 +1457,7 @@ impl ChatState {
             return match d {
                 Some(d) => {
                     let id = p.request_id.clone();
-                    self.pending = self.pending_more.pop_front();
+                    self.next_prompt();
                     Action::Permission(id, d)
                 }
                 None => Action::None,
@@ -2149,6 +2185,80 @@ mod tests {
         assert!(s.input.is_empty());
         assert_eq!(s.on_key(key(KeyCode::Esc)), Action::Cancel);
         assert_eq!(s.on_key(key(KeyCode::Esc)), Action::None, "only once");
+    }
+
+    #[test]
+    fn a_new_prompt_ignores_keys_for_a_moment_and_a_held_key_answers_nothing() {
+        let ask = |s: &mut ChatState, rid: &str| {
+            s.apply_event(env(Event::PermissionRequest {
+                request_id: rid.into(),
+                tool: ToolCall {
+                    id: "c".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                },
+                risk: RiskLevel::High,
+                suggested_scope: None,
+            }))
+        };
+        let mut s = st();
+        s.prompt_grace = Duration::from_secs(60);
+        ask(&mut s, "p1");
+        // typed text that arrives right after the prompt does not answer it
+        assert_eq!(s.on_key(key(KeyCode::Char('y'))), Action::None);
+        assert!(s.pending.is_some());
+        // once it has been on screen a while, a key answers it ...
+        s.pending_since = Some(Instant::now() - Duration::from_secs(61));
+        let repeat =
+            KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Repeat);
+        // ... but a repeat of a held key does not
+        assert_eq!(s.on_key(repeat), Action::None);
+        assert!(s.pending.is_some());
+        assert_eq!(
+            s.on_key(key(KeyCode::Char('y'))),
+            Action::Permission("p1".into(), PermissionDecision::AllowOnce)
+        );
+    }
+
+    #[test]
+    fn a_prompt_leaves_a_worker_view_so_it_is_seen_before_it_can_be_answered() {
+        let mut s = st();
+        s.agents.started_as(
+            "a1",
+            "w1",
+            pipishrimp_protocol::AgentRole::Code,
+            None,
+            "m",
+            "task",
+        );
+        s.agents.view = Some("a1".into());
+        s.apply_event(env(Event::PermissionRequest {
+            request_id: "p1".into(),
+            tool: ToolCall {
+                id: "c".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            },
+            risk: RiskLevel::High,
+            suggested_scope: None,
+        }));
+        assert!(s.agents.view.is_none());
+        assert!(s.pending.is_some());
+    }
+
+    #[test]
+    fn a_message_that_starts_with_a_path_is_sent_not_taken_for_a_command() {
+        assert_eq!(parse_command("/Users/me/notes.md explain this"), None);
+        assert_eq!(parse_command("/tmp/x"), None);
+        assert!(matches!(
+            parse_command("/nosuchcommand"),
+            Some(Command::Unknown(_))
+        ));
+        let mut s = st();
+        type_str(&mut s, "/tmp/x.log why did it fail");
+        assert!(
+            matches!(s.on_key(key(KeyCode::Enter)), Action::Submit(t) if t.starts_with("/tmp/x.log"))
+        );
     }
 
     #[test]

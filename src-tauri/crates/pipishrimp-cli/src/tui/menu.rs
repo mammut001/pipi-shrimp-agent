@@ -429,6 +429,12 @@ impl ChatState {
                     if self.catalog.resolve(typed).is_some() {
                         return None; // exactly a command: just run it
                     }
+                    // Enter takes the highlighted entry only when it extends what was typed (or
+                    // the user moved the highlight): `/ndo` + Enter must not run `/undo`.
+                    let shown = item.insert.trim_start_matches('/').to_ascii_lowercase();
+                    if !self.menu_ui.touched && !shown.starts_with(&typed.to_ascii_lowercase()) {
+                        return None;
+                    }
                     let name = item.insert.trim_start_matches('/');
                     let needs_arg = self.catalog.resolve(name).is_some_and(|e| e.arg_required);
                     if needs_arg {
@@ -723,6 +729,22 @@ mod tests {
         s.menu_view()
             .map(|v| v.menu.items.iter().map(|i| i.label.clone()).collect())
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn enter_on_a_mistyped_command_does_not_run_a_fuzzy_match() {
+        use crate::tui::state::Command;
+        let mut s = st();
+        type_str(&mut s, "/ndo");
+        // the menu may offer /undo for the letters n-d-o, but the user typed no such command
+        let a = press(&mut s, key(KeyCode::Enter));
+        assert!(!matches!(a, Action::Command(Command::Undo)), "{a:?}");
+        assert!(!matches!(a, Action::Command(Command::Quit)));
+        // a prefix still completes and runs
+        let mut s = st();
+        type_str(&mut s, "/und");
+        let a = press(&mut s, key(KeyCode::Enter));
+        assert!(matches!(a, Action::Command(Command::Undo)), "{a:?}");
     }
 
     #[test]
