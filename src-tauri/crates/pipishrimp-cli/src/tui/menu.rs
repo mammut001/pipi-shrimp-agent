@@ -429,10 +429,10 @@ impl ChatState {
                     if self.catalog.resolve(typed).is_some() {
                         return None; // exactly a command: just run it
                     }
-                    // Enter takes the highlighted entry only when it extends what was typed (or
-                    // the user moved the highlight): `/ndo` + Enter must not run `/undo`.
-                    let shown = item.insert.trim_start_matches('/').to_ascii_lowercase();
-                    if !self.menu_ui.touched && !shown.starts_with(&typed.to_ascii_lowercase()) {
+                    // Enter takes the highlighted entry when what was typed is the start of its name or
+                    // of an alias (`/cle` -> /new), or when the user moved the highlight; a mere
+                    // subsequence match must not run: `/ndo` + Enter is not `/undo`.
+                    if !self.menu_ui.touched && !item.prefix {
                         return None;
                     }
                     let name = item.insert.trim_start_matches('/');
