@@ -455,3 +455,4 @@ cost -0.0120 [-0.0323, +0.0006]. Pooled over both days (2 runs per arm per task)
   measured, with this note that its headline did not replicate.
 - Harness behaved: no infra-marked runs this time; compare.py's paired bootstrap again showed how wide the
   intervals are at this size (+-5 pts).
+- Review rounds on the team view (2 skeptics per finding): round 1 upheld 9 (+4 plausible), round 2 upheld 3 (all introduced by round 1's fixes: a capture-phase Escape that closed the dialog over the model picker, tab keys that did nothing while a worker was open, a focus trap that counted tabindex=-1 buttons), round 3 upheld 0. Same shape as the Rust bug hunts (11/6/1, 10/7/3/...): each fix round roughly halves the findings and the fixes themselves are the main source of the next round's findings.
