@@ -433,18 +433,39 @@ pub fn remove(paths: &Paths, name: &str) -> Result<()> {
     save_state(paths, &state)?;
     save_lock(paths, &lock)?;
     let dir = paths.plugin_dir(name);
+    // The plugin is already out of the list; say so if its files could not all be deleted
+    // (a locked file on Windows, a read-only folder) instead of reporting a clean removal.
+    let mut first_error: Option<String> = None;
+    let mut note = |what: &Path, e: std::io::Error| {
+        if first_error.is_none() {
+            first_error = Some(format!("{}: {e}", what.display()));
+        }
+    };
     if let Ok(rd) = fs::read_dir(&dir) {
         for e in rd.flatten() {
             let p = e.path();
-            let _ = match fs::symlink_metadata(&p) {
+            let r = match fs::symlink_metadata(&p) {
                 Ok(m) if m.file_type().is_dir() => fs::remove_dir_all(&p),
                 Ok(_) => fs::remove_file(&p),
                 Err(_) => Ok(()),
             };
+            if let Err(err) = r {
+                note(&p, err);
+            }
         }
-        let _ = fs::remove_dir(&dir);
+        if let Err(err) = fs::remove_dir(&dir) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                note(&dir, err);
+            }
+        }
     }
-    Ok(())
+    match first_error {
+        None => Ok(()),
+        Some(e) => bail!(
+            "'{name}' is removed from the plugin list, but its files could not all be deleted ({e}); delete {} by hand",
+            dir.display()
+        ),
+    }
 }
 
 #[cfg(test)]

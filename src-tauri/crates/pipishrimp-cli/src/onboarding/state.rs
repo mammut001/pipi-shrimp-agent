@@ -658,7 +658,11 @@ mod tests {
         assert!(o.key_unchanged);
         assert_eq!(o.api_key, "sk-ant-SAVED-1234");
         let store = crate::onboarding::secrets::MemorySecretStore::default();
+        let dir = tempfile::tempdir().unwrap();
+        crate::onboarding::config::TEST_CONFIG_DIR
+            .with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
         crate::onboarding::persist(&o, &store).unwrap();
+        crate::onboarding::config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
         assert_eq!(
             store.get("provider-api-key:anthropic").unwrap(),
             None,
@@ -679,7 +683,11 @@ mod tests {
         let o = s.outcome().unwrap();
         assert!(!o.key_unchanged);
         let store = crate::onboarding::secrets::MemorySecretStore::default();
+        let dir = tempfile::tempdir().unwrap();
+        crate::onboarding::config::TEST_CONFIG_DIR
+            .with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
         crate::onboarding::persist(&o, &store).unwrap();
+        crate::onboarding::config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
         assert_eq!(
             store.get("provider-api-key:anthropic").unwrap().as_deref(),
             Some("n")

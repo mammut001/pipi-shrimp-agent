@@ -49,6 +49,7 @@ pub fn pack(
     }
     let files = scan(&root)?;
     m.validate_files(&root)?;
+    check_entry_names(&files.files)?;
 
     let mut tar = tar::Builder::new(Vec::new());
     for rel in &files.files {
@@ -319,5 +320,37 @@ mod tests {
         assert_eq!(utc_date(0), "1970-01-01");
         assert_eq!(utc_date(951_782_400), "2000-02-29");
         assert_eq!(utc_date(1_798_848_000), "2027-01-02");
+    }
+}
+
+/// The names the installer's extractor would refuse (a backslash, a drive prefix, `..`, two names
+/// that differ only by case) fail here, before a package nobody can install is published.
+fn check_entry_names(names: &[String]) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for rel in names {
+        let clean = crate::extract::clean_entry_path(rel.as_bytes())
+            .map_err(|e| anyhow!("'{rel}' cannot be packed: {e}"))?;
+        if !seen.insert(clean.to_lowercase()) {
+            bail!("'{rel}' differs only by case from another file; installers reject that");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod entry_name_tests {
+    use super::check_entry_names;
+
+    #[test]
+    fn names_the_installer_would_refuse_are_refused_when_packing() {
+        let ok = vec!["plugin.toml".to_string(), "skills/a/SKILL.md".to_string()];
+        assert!(check_entry_names(&ok).is_ok());
+        for bad in [
+            vec!["a\\b.md".to_string()],
+            vec!["c:notes.md".to_string()],
+            vec!["README.md".to_string(), "readme.md".to_string()],
+        ] {
+            assert!(check_entry_names(&bad).is_err(), "{bad:?}");
+        }
     }
 }
