@@ -76,7 +76,7 @@ fn cap_pdf_text(text: &str, max: usize) -> String {
         return text.to_string();
     }
     let head: String = text.chars().take(max).collect();
-    format!("{head}\n\n[pdf_read: text cut at {max} of {total} characters; read a smaller part of the document]")
+    format!("{head}\n\n[pdf_read: text cut at {max} of {total} characters; call pdf_read again with firstPage and lastPage to read other pages]")
 }
 
 async fn run_command(program: &str, args: &[&str], cwd: &Path) -> AppResult<std::process::Output> {
@@ -167,16 +167,30 @@ fn parse_arxiv_atom_feed(feed: &str) -> AppResult<Vec<PaperReference>> {
 async fn execute_pdf_read_tool(args: &Value, work_dir: Option<&str>) -> AppResult<String> {
     let path = require_string_arg(args, &["path", "filePath"], "pdf_read requires path")?;
     let resolved_path = resolve_path(&path, work_dir)?;
+    let page = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| args.get(*k).and_then(Value::as_u64))
+            .filter(|n| *n >= 1)
+            .map(|n| n.to_string())
+    };
+    let (first, last) = (
+        page(&["firstPage", "first_page"]),
+        page(&["lastPage", "last_page"]),
+    );
+    let path_arg = resolved_path.to_string_lossy().into_owned();
+    let mut pdf_args: Vec<&str> = vec!["-layout", "-nopgbrk"];
+    if let Some(f) = &first {
+        pdf_args.extend(["-f", f.as_str()]);
+    }
+    if let Some(l) = &last {
+        pdf_args.extend(["-l", l.as_str()]);
+    }
+    pdf_args.extend([path_arg.as_str(), "-"]);
     let output = tokio::time::timeout(
         PDF_TIMEOUT,
         run_command(
             "pdftotext",
-            &[
-                "-layout",
-                "-nopgbrk",
-                resolved_path.to_string_lossy().as_ref(),
-                "-",
-            ],
+            &pdf_args,
             resolved_path.parent().unwrap_or_else(|| Path::new("/")),
         ),
     )

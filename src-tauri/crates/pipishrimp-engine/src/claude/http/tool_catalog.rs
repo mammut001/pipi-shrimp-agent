@@ -201,11 +201,13 @@ pub fn get_tools() -> Vec<Value> {
         }),
         serde_json::json!({
             "name": "pdf_read",
-            "description": "Read and extract plain text from a local PDF file path.",
+            "description": "Read and extract plain text from a local PDF file path. Long documents are cut after 100000 characters: pass firstPage/lastPage (1-based) to read the other pages.",
             "input_schema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string" }
+                    "path": { "type": "string" },
+                    "firstPage": { "type": "number" },
+                    "lastPage": { "type": "number" }
                 },
                 "required": ["path"],
                 "additionalProperties": false

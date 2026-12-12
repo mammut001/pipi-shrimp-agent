@@ -414,10 +414,13 @@ fn run_eval(wt: &Path, brief: &Brief, log_path: &Path, cancel: &AtomicBool) -> R
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    // A crashed or failing eval is not a measurement, even if it printed a METRIC line before it
-    // died (a test run that aborts half way can print a flattering partial number).
-    if !status.success() {
-        bail!("eval failed ({status}); see its log");
+    // An eval that crashed is not a measurement, even if it printed a METRIC line before it died
+    // (a run that aborts half way can print a flattering partial number): killed by a signal, or
+    // the shell could not run it (126 not executable, 127 not found, 128+ a fatal signal).
+    // Exit codes 1..=125 are the eval's own verdict (e.g. "12 tests failed" with METRIC: 12), so
+    // its metric stands.
+    if status.code().is_none_or(|c| c >= 126) {
+        bail!("eval crashed or could not run ({status}); see its log");
     }
     // Lossy: one stray non-UTF-8 byte in the output must not hide the METRIC line.
     let text = std::fs::read(log_path)

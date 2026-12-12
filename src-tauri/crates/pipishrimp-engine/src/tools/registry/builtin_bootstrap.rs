@@ -4,11 +4,13 @@ pub(super) fn register_bootstrap_tools(registry: &mut ToolRegistry) {
     register_bootstrap_tool(
         registry,
         "pdf_read",
-        "Read and extract plain text from a local PDF file path.",
+        "Read and extract plain text from a local PDF file path. Long documents are cut after 100000 characters: pass firstPage/lastPage (1-based) to read the other pages.",
         serde_json::json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string" }
+                "path": { "type": "string" },
+                "firstPage": { "type": "number" },
+                "lastPage": { "type": "number" }
             },
             "required": ["path"],
             "additionalProperties": false,
