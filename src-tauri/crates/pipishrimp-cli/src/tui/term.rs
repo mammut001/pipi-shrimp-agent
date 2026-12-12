@@ -107,9 +107,25 @@ pub fn restore_terminal() {
 
 /// Wrap the current panic hook (ratatui's, after `ratatui::init`) so stderr is
 /// restored first and the message prints on the normal screen.
+/// A panic ends the TUI only on the thread that runs it. A task or worker thread that panics is
+/// caught by its runtime and the UI carries on: tearing the terminal down then would leave a live
+/// event loop drawing on a cooked-mode screen.
+fn ui_thread() -> bool {
+    std::thread::current().name() == Some("main")
+}
+
 pub fn chain_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if !ui_thread() {
+            // stderr is redirected to the log while the TUI runs
+            let t = std::thread::current();
+            eprintln!(
+                "panic in {}: {info}",
+                t.name().unwrap_or("a background thread")
+            );
+            return;
+        }
         restore_now();
         {
             use std::io::Write;
@@ -124,6 +140,17 @@ pub fn chain_panic_hook() {
 #[cfg(test)]
 mod mode_tests {
     use super::*;
+
+    #[test]
+    fn only_the_main_thread_counts_as_the_ui() {
+        let other = std::thread::Builder::new()
+            .name("worker".into())
+            .spawn(ui_thread)
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(!other);
+    }
 
     #[test]
     fn restore_sequences_switch_off_mouse_and_paste() {

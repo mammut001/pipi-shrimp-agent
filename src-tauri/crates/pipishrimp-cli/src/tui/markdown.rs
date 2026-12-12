@@ -246,12 +246,16 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
     let width = width.max(4);
     let dim = Style::default().add_modifier(Modifier::DIM);
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut in_fence = false;
+    // The open fence's character and length: only a fence of the same character, at least as long,
+    // closes it (a ``` inside a ````md block is content).
+    let mut fence: Option<(char, usize)> = None;
     for raw in text.split('\n') {
-        if in_fence {
-            if fence_marker(raw).is_some_and(|m| m.trim_end().chars().all(|c| c == '`' || c == '~'))
-            {
-                in_fence = false;
+        if let Some((fc, flen)) = fence {
+            if fence_marker(raw).is_some_and(|m| {
+                let m = m.trim_end();
+                m.chars().all(|c| c == fc) && m.chars().count() >= flen
+            }) {
+                fence = None;
                 continue;
             }
             let code = Style::default().bg(CODE_BG);
@@ -265,7 +269,8 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
             continue;
         }
         if let Some(m) = fence_marker(raw) {
-            in_fence = true;
+            let fc = m.chars().next().unwrap_or('`');
+            fence = Some((fc, m.chars().take_while(|&c| c == fc).count()));
             let lang = m.trim_start_matches(['`', '~']).trim();
             let label = if lang.is_empty() { "code" } else { lang };
             // A long info string (`python title="a long file name.py"`) must not push the header
@@ -392,6 +397,19 @@ mod tests {
         assert!(plain(&open)[2].starts_with("  print(1)"));
         // code lines get a background
         assert!(open[2].spans.iter().any(|s| s.style.bg == Some(CODE_BG)));
+    }
+
+    #[test]
+    fn a_shorter_or_different_fence_inside_a_block_does_not_close_it() {
+        let p = plain(&render("````md\n```\ninner\n```\n~~~\n````\nafter", 30));
+        let joined = p.join("|");
+        assert!(joined.contains("inner"), "{joined}");
+        // everything up to the 4-backtick close is code; `after` is outside it
+        assert_eq!(p.last().unwrap(), "after");
+        assert!(
+            p.iter().filter(|l| l.starts_with("╭─")).count() == 1,
+            "{p:?}"
+        );
     }
 
     #[test]
