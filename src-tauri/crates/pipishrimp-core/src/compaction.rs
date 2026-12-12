@@ -223,6 +223,54 @@ pub fn visible_messages(stored: Vec<ChatMessage>) -> Vec<ChatMessage> {
         .collect()
 }
 
+/// Result text for a tool call that has no stored result (the process died while it ran).
+pub const INTERRUPTED_RESULT: &str =
+    "Interrupted: pipishrimp stopped before this tool finished, so its result is unknown. Check the current state before relying on it.";
+
+/// A tool call without a stored result (a hard kill, a closed terminal, a power cut while the tool
+/// ran) makes every provider refuse the whole history, for good. Give each such call an error
+/// result right after its assistant message (in memory; the stored rows are not touched, so this
+/// repeats on every load and stays correct if a result does turn up). A compaction marker counts
+/// messages from the start, so an insertion inside the summarised part moves it too.
+fn repair_unanswered_calls(raw: &mut Vec<ChatMessage>, marker: &mut Option<CompactionMarker>) {
+    let answered: std::collections::HashSet<String> = raw
+        .iter()
+        .filter(|m| m.role == Role::Tool)
+        .filter_map(|m| m.tool_call_id.clone())
+        .collect();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i].role == Role::Assistant && !raw[i].tool_calls.is_empty() {
+            let missing: Vec<String> = raw[i]
+                .tool_calls
+                .iter()
+                .filter(|c| !answered.contains(&c.id))
+                .map(|c| c.id.clone())
+                .collect();
+            if !missing.is_empty() {
+                let mut at = i + 1;
+                while at < raw.len() && raw[at].role == Role::Tool {
+                    at += 1;
+                }
+                for (k, id) in missing.iter().enumerate() {
+                    raw.insert(
+                        at + k,
+                        ChatMessage::tool_result(id, INTERRUPTED_RESULT, true),
+                    );
+                }
+                if let Some(m) = marker.as_mut() {
+                    if i < m.summarized_messages {
+                        m.summarized_messages += missing.len();
+                    }
+                }
+                i = at + missing.len();
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
 /// The session's messages plus the active compaction (last marker wins).
 #[derive(Debug, Clone, Default)]
 pub struct SessionContext {
@@ -244,6 +292,7 @@ impl SessionContext {
                 raw.push(m);
             }
         }
+        repair_unanswered_calls(&mut raw, &mut marker);
         Self { raw, marker }
     }
 
@@ -525,6 +574,10 @@ pub async fn compact_context(
                 return Err(CompactError::Failed(format!("summary stream failed: {e}")))
             }
             Some(Ok(LlmChunk::Text(t))) => text.push_str(&t),
+            // The provider layer retried the request: what came before is abandoned.
+            Some(Ok(LlmChunk::Restart(_))) => text.clear(),
+            // Its token usage stays out of the turn's total on purpose (that total also drives the
+            // context-size figure; see the `compaction` integration tests).
             Some(Ok(_)) => {}
         }
     }
@@ -560,6 +613,52 @@ mod tests {
             name: "t".into(),
             arguments: "{}".into(),
         }
+    }
+
+    #[test]
+    fn a_call_without_a_result_gets_an_error_result_in_place() {
+        // the process died while `b` ran; the next turn's user message was stored after it
+        let stored = vec![
+            ChatMessage::user("go"),
+            ChatMessage::assistant("", vec![tc("a"), tc("b")]),
+            ChatMessage::tool_result("a", "ok", false),
+            ChatMessage::user("are you there?"),
+        ];
+        let ctx = SessionContext::from_stored(stored);
+        assert_eq!(ctx.raw.len(), 5);
+        assert_eq!(ctx.raw[3].role, Role::Tool);
+        assert_eq!(ctx.raw[3].tool_call_id.as_deref(), Some("b"));
+        assert!(ctx.raw[3].is_error && ctx.raw[3].content.starts_with("Interrupted"));
+        assert_eq!(ctx.raw[4].content, "are you there?");
+        // a complete history is left alone
+        let ok = SessionContext::from_stored(vec![
+            ChatMessage::assistant("", vec![tc("a")]),
+            ChatMessage::tool_result("a", "ok", false),
+        ]);
+        assert_eq!(ok.raw.len(), 2);
+    }
+
+    #[test]
+    fn the_repair_inside_the_summarised_part_keeps_the_marker_on_its_message() {
+        let mk = CompactionMarker {
+            summarized_messages: 3,
+            summary: "S".into(),
+            before_tokens: 1,
+            after_tokens: 1,
+        };
+        let stored = vec![
+            ChatMessage::user("a"),
+            ChatMessage::assistant("", vec![tc("x")]),
+            ChatMessage::user("b"),
+            ChatMessage::user("live"),
+            mk.to_message(),
+        ];
+        let ctx = SessionContext::from_stored(stored);
+        // raw: a, asst(x), [synthetic x], b, live ; the summary covered a, asst, b
+        assert_eq!(ctx.raw.len(), 5);
+        assert_eq!(ctx.marker.as_ref().unwrap().summarized_messages, 4);
+        assert_eq!(ctx.live().len(), 1);
+        assert_eq!(ctx.live()[0].content, "live");
     }
 
     #[test]
