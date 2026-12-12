@@ -427,3 +427,31 @@ cost -0.0120 [-0.0323, +0.0006]. Pooled over both days (2 runs per arm per task)
   tests passed BEFORE any of this: green tests did not show that the picture was missing. Lesson: for UI work the
   check that matters is a screenshot of the running page; parallel executors need a contract AND a supervisor who
   integrates and looks.
+
+## 2026-12-11 · E7 (rerun, complete): the E6 gain from orchestrator mode did not replicate
+
+- Question: E1+E6 found pass +6.4 pts [+1.9, +11.5] and -0.67 requests with `--orchestrate` even though the agent
+  never delegated. Which part causes it?
+- Setup: same day, same binary, Sonnet 5.5, the 78 fair dev tasks, 1 run per arm, 4 arms: `off`; `orch`
+  (`--orchestrate --worker-model claude-haiku-5-5`); `guide` (the orchestrator guide text appended, no agent
+  tools); `short` (only the guide's non-delegation sentences). 312 runs, none cut short by the provider, about $13.3.
+- Result (paired over tasks, 95% bootstrap CI, difference to `off`):
+
+| arm | pass | pass diff | cost/run diff | requests/run diff | seconds/run diff |
+|---|---|---|---|---|---|
+| off | 72/78 (92.3%) | - | $0.0426 | 6.3 | median 18 s |
+| orch | 71/78 (91.0%) | -1.3 pts [-6.4, +3.9] | +$0.0001 [-0.0051, +0.0040] | -0.17 [-0.83, +0.42] | -6.7 s [-16.9, -0.8] |
+| guide | 68/78 (87.2%) | -5.1 pts [-11.5, 0.0] | -$0.0017 [-0.0071, +0.0028] | -0.06 [-0.72, +0.49] | -1.7 s [-14.3, +10.1] |
+| short | 71/78 (91.0%) | -1.3 pts [-6.4, +2.6] | +$0.0016 [-0.0009, +0.0041] | +0.14 [-0.29, +0.56] | +3.9 s [-7.4, +15.8] |
+
+- Reading: no arm is better than `off` on pass rate; the E6 effect (+6.4) is not there (orch -1.3, CI well below
+  +6.4). The only difference that excludes zero is orch being a little faster (-6.7 s per run), which nobody
+  claimed. The `guide` arm (delegation text but no tools to delegate with) is the worst, borderline (-5.1, upper
+  bound 0.0): plausible that instructions the agent cannot follow cost a little, not established.
+- Conclusion for the blog: the E6 "orchestrator helps even without delegating" result was most likely noise or
+  specific to that day's tasks/baseline; with 78 tasks and 1 run per arm a difference under about 5 pts cannot be
+  told from noise, and the pass rate is near a ceiling (92%) here. Orchestrator mode's value should be judged on
+  tasks where delegation actually happens (cost and wall-clock), not on pass rate alone. E6 stays recorded as
+  measured, with this note that its headline did not replicate.
+- Harness behaved: no infra-marked runs this time; compare.py's paired bootstrap again showed how wide the
+  intervals are at this size (+-5 pts).
