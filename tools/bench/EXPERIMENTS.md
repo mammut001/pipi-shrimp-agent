@@ -487,3 +487,21 @@ cost -0.0120 [-0.0323, +0.0006]. Pooled over both days (2 runs per arm per task)
   pin behaviour and tests that touch real state are both worth keeping.
 - Cumulative: 5 hunts, about 85 confirmed problems, about 70 fixed; confirmed problems in the fixes of each
   hunt: 18, 25, 10, 6, 2 so far (fifth hunt's second round pending).
+
+## 2026-12-12 · E8: the 53 commits of fix/bug-hunt did not make the agent worse
+
+- Question: seven bug hunts changed the network-approval list, timeouts, adapter choice, tool-call id handling,
+  history repair, ssh/path checks and more. Tests passed after every batch; did the agent still do its job?
+- Setup: same day, Haiku 5.5, the 78 fair dev tasks, 1 run per arm, headless `run`. Arm `base`: main (6d434b7),
+  the existing release build. Arm `fix`: fix/bug-hunt at 6c80401, built fresh. 156 runs, none cut short by the
+  provider, a few dollars.
+- Result (paired over tasks, 95% bootstrap CI, fix minus base): pass 69/78 -> 71/78 (+2.6 pts [0.0, +6.4]);
+  cost/run -$0.0004 [-0.0012, +0.0003]; requests/run -0.36 [-1.13, +0.41]; seconds/run -0.6 [-11.0, +10.5].
+  No task passed only on main; two passed only on fix (boltons-55dfe50, rich-0dc3985; one sample each, so
+  probably noise); seven failed on both (the known hard ones).
+- Reading: no sign of a regression, and none of an improvement either (the difference is inside the noise at this
+  size, as in E7: about 5 points is the smallest change this setup can tell). What this does and does not cover:
+  it exercises the headless agent loop, tools, the HTTP adapter and history handling; it does not exercise the
+  TUI, the desktop, plugins or the research loop, whose fixes are covered by tests only.
+- Blog note: "tests pass" and "the product still works" are different claims; a small paired benchmark against the
+  previous release is a cheap way to make the second one. It costs less than one hour of review.
