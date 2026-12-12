@@ -232,6 +232,19 @@ fn a_failing_eval_is_not_a_measurement_and_bad_bytes_do_not_hide_the_metric() {
 }
 
 #[test]
+fn a_huge_eval_timeout_in_a_brief_does_not_panic() {
+    let d = tempfile::tempdir().unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut b = brief();
+    b.eval_cmd = "echo METRIC: 5".into();
+    b.eval_timeout_secs = u64::MAX;
+    assert_eq!(
+        run_eval(d.path(), &b, &d.path().join("t.log"), &cancel).unwrap(),
+        Some(5.0)
+    );
+}
+
+#[test]
 fn brief_roundtrips_and_validates() {
     let b = Brief::template();
     let json = serde_json::to_string(&b).unwrap();

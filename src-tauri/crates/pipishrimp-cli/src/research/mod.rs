@@ -341,7 +341,7 @@ impl Agent for ExeAgent {
             }
         };
         let _live = LiveAgent::new(child.id());
-        let deadline = Instant::now() + Duration::from_secs(self.timeout_secs);
+        let deadline = Instant::now() + Duration::from_secs(self.timeout_secs.min(MAX_RUN_SECS));
         let status = loop {
             if let Some(st) = child.try_wait()? {
                 break st;
@@ -384,6 +384,10 @@ fn kill_group(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// Longest an agent or an eval may run (a week); a larger number in a brief is read as this (adding it
+/// to the clock would panic).
+const MAX_RUN_SECS: u64 = 7 * 24 * 60 * 60;
+
 /// Run `eval_cmd` in `wt`; output goes to `log_path`. Killed (whole group) on timeout.
 fn run_eval(wt: &Path, brief: &Brief, log_path: &Path, cancel: &AtomicBool) -> Result<Option<f64>> {
     let log = std::fs::File::create(log_path)?;
@@ -399,7 +403,7 @@ fn run_eval(wt: &Path, brief: &Brief, log_path: &Path, cancel: &AtomicBool) -> R
     let mut child = cmd.spawn()?;
     // Registered like an agent: a second Ctrl-C, SIGTERM or SIGHUP takes its process group down too.
     let _live = LiveAgent::new(child.id());
-    let deadline = Instant::now() + Duration::from_secs(brief.eval_timeout_secs);
+    let deadline = Instant::now() + Duration::from_secs(brief.eval_timeout_secs.min(MAX_RUN_SECS));
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
