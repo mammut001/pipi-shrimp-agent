@@ -456,3 +456,19 @@ cost -0.0120 [-0.0323, +0.0006]. Pooled over both days (2 runs per arm per task)
 - Harness behaved: no infra-marked runs this time; compare.py's paired bootstrap again showed how wide the
   intervals are at this size (+-5 pts).
 - Review rounds on the team view (2 skeptics per finding): round 1 upheld 9 (+4 plausible), round 2 upheld 3 (all introduced by round 1's fixes: a capture-phase Escape that closed the dialog over the model picker, tab keys that did nothing while a worker was open, a focus trap that counted tabindex=-1 buttons), round 3 upheld 0. Same shape as the Rust bug hunts (11/6/1, 10/7/3/...): each fix round roughly halves the findings and the fixes themselves are the main source of the next round's findings.
+
+## 2026-12-12 · Process note: fourth bug hunt (runtime, store, MCP, TUI, CLI config, engine policy)
+
+- Six areas the earlier hunts barely touched, 2 skeptics per finding: 24 reported, 15 confirmed, 3 plausible,
+  6 rejected. 12 fixed in four batches. Review of those fixes upheld 5 more problems, ALL introduced by the
+  fixes: the biggest was my first repair for sessions killed mid-tool (insert a synthetic result): it moved
+  message indexes, so a stored compaction marker drifted and later hid the user's newest message. The rule that
+  replaced it: repair by removing (the dangling call) instead of inserting, so the count of messages and every
+  index into them stay what was stored.
+- Two process failures worth the blog: (1) a "commit if the log says CK_RC=0" waiter read a STALE log from the
+  previous batch and committed a half-applied, never-compiled patch; fixed by tagging every check run with a
+  unique RUN id and having the waiter wait for and require its own id; (2) an existing test caught my "count
+  the compaction summary's tokens" fix (the turn's usage also drives the context-size meter): a test that pins
+  behaviour is documentation of a decision, not only a regression guard.
+- Counts across hunts (confirmed problems per review round of the fixes): hunt 1: 11/6/1, hunt 2: 10/7/3/3/2/3,
+  hunt 3: 8/2/(0 on the last), hunt 4: 5/(next round pending).
