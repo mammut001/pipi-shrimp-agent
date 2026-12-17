@@ -440,6 +440,27 @@ async fn manual_compact_with_nothing_to_do_and_failures() {
 }
 
 #[tokio::test]
+async fn manual_compact_that_would_not_shrink_keeps_the_history() {
+    let long = "a summary far longer than the two words it replaces ".repeat(20);
+    let r = rig_small(vec![MockStep::text(&long)], MockTools::new()).await;
+    preload(
+        &r,
+        &[
+            ChatMessage::user("a"),
+            ChatMessage::assistant("b", vec![]),
+            ChatMessage::user("c"),
+        ],
+    )
+    .await;
+    let out = r.rt.compact_session(&r.session, None).await.unwrap();
+    assert!(!out.compacted);
+    assert_eq!(out.before_tokens, out.after_tokens);
+    assert!(out.reason.unwrap().contains("nothing to compact yet"));
+    let stored = r.store.load_messages(&r.session).await.unwrap();
+    assert_eq!(stored.len(), 3, "no marker was stored");
+}
+
+#[tokio::test]
 async fn manual_compact_is_refused_while_a_turn_runs() {
     let r = rig_small(
         vec![MockStep::HangAfter(vec![LlmChunk::Text("partial".into())])],
