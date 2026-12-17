@@ -609,10 +609,8 @@ fn draw_screen(f: &mut Frame, s: &ChatState) {
     // An edit or a write shows what it will change, within a third of the screen.
     let change_lines = s.pending.as_ref().map_or_else(Vec::new, |p| {
         let room = (area.height as usize / 3).min(10);
-        if room < 2 {
-            return vec![];
-        }
-        super::tools::prompt_change_lines(&p.tool.name, &p.tool.arguments, room)
+        let width = (area.width as usize).saturating_sub(2);
+        super::tools::prompt_change_lines(&p.tool.name, &p.tool.arguments, room, width)
     });
     let perm_h = if s.pending.is_some() || offer_bar.is_some() {
         3 + change_lines.len() as u16
