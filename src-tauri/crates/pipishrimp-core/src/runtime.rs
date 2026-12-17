@@ -1740,6 +1740,9 @@ impl TurnCtx {
             .unwrap_or(self.rt.inner.config.max_tool_rounds);
         let mut rounds_here = 0u32;
         let warn_at = round_budget_warning_at(max_rounds);
+        // The round-budget note for the next request: a message of its own, never part of a tool
+        // result and never stored, so no tool content can pass for it.
+        let mut round_note: Option<String> = None;
         // Calls that failed this turn, by tool and arguments: (failures, last error).
         let mut failed_calls: HashMap<(String, String), (u32, String)> = HashMap::new();
         loop {
@@ -1809,10 +1812,14 @@ impl TurnCtx {
             if let Err(end) = self.prepare_context(&model, system.as_deref()).await {
                 return end;
             }
+            let mut messages = self.ctx.view(self.trunc_upto);
+            if let Some(note) = round_note.take() {
+                messages.push(ChatMessage::user(note));
+            }
             let request = ChatRequest {
                 model,
                 system,
-                messages: self.ctx.view(self.trunc_upto),
+                messages,
                 // Still offered past the limit: a history with tool calls but no tool definitions
                 // is refused by some providers. Calls made now are dropped below, never run.
                 tools: self.offered_specs(),
@@ -1989,13 +1996,13 @@ impl TurnCtx {
             }
             rounds_here += 1;
             self.tool_rounds += 1;
-            let round_note = if rounds_here >= max_rounds {
+            round_note = if rounds_here >= max_rounds {
                 Some(format!(
-                    "this was the last tool round of this turn ({max_rounds}). No more tools: reply now with what is done, what is left, and the files you changed.]"
+                    "[pipishrimp: this was the last tool round of this turn ({max_rounds}). No more tools: reply now with what is done, what is left, and the files you changed.]"
                 ))
             } else if Some(rounds_here) == warn_at {
                 Some(format!(
-                    "{} tool rounds left in this turn. Finish the essential part, verify it, and wrap up.]",
+                    "[pipishrimp: {} tool rounds left in this turn. Finish the essential part, verify it, and wrap up.]",
                     max_rounds - rounds_here
                 ))
             } else {
@@ -2009,10 +2016,7 @@ impl TurnCtx {
                 }
                 let key = (call.name.clone(), canonical_args(&call.arguments));
                 if let Some((n, last)) = failed_calls.get(&key).filter(|(n, _)| *n >= 2) {
-                    let mut content = repeated_failure_message(*n, last);
-                    if let Some(note) = round_note.as_ref().filter(|_| i + 1 == calls.len()) {
-                        content = format!("{content}{ROUND_NOTE_SEP}{note}");
-                    }
+                    let content = repeated_failure_message(*n, last);
                     self.emitter.emit(Event::StatusUpdate {
                         message: format!(
                             "skipped a repeat of a {} call that already failed {n} times",
@@ -2129,12 +2133,7 @@ impl TurnCtx {
                     // earlier failures may pass now.
                     failed_calls.clear();
                 }
-                // The note is for the model only: clients parse results (a command's JSON
-                // envelope) and must see them as the tool returned them.
-                let mut for_model = match round_note.as_ref().filter(|_| i + 1 == calls.len()) {
-                    Some(note) => format!("{content}{ROUND_NOTE_SEP}{note}"),
-                    None => content.clone(),
-                };
+                let mut for_model = content.clone();
                 if i + 1 == calls.len() {
                     // Messages the user sent during this round go with its last result.
                     let inbox = std::mem::take(&mut *self.state.inbox.lock().unwrap());
@@ -2583,8 +2582,9 @@ pub const INJECTED_STATUS: &str = "your message was passed to the agent";
 /// `status_update` prefix for `turn.inject` messages the turn ended without: the text follows.
 pub const NOT_INJECTED_PREFIX: &str = "not delivered (the turn ended first): ";
 
-/// Separates a tool result from the round-budget note appended for the model. Clients that
-/// re-render stored results strip it with [`strip_round_note`].
+/// Starts what the core appends to a stored tool result for the model (messages the user sent
+/// meanwhile; in history from older versions also the round-budget note, which is now a message of
+/// its own). Clients that re-render stored results strip it with [`strip_round_note`].
 pub const ROUND_NOTE_SEP: &str = "\n\n[pipishrimp: ";
 
 /// A stored tool result without the round-budget note the core added for the model.
