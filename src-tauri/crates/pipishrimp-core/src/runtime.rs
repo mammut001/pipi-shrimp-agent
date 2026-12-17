@@ -947,6 +947,10 @@ impl SessionRuntime {
             Ok(None) => Ok(none("nothing old enough to compact")),
             Err(CompactError::Cancelled) => Ok(none("cancelled")),
             Err(CompactError::Failed(e)) => Err(RuntimeError::Compaction(e)),
+            // A summary that is no smaller than what it replaces is dropped: history stays.
+            Ok(Some(marker)) if marker.after_tokens >= marker.before_tokens => Ok(none(&format!(
+                "nothing to compact yet (~{before} tokens; a summary would not be smaller)"
+            ))),
             Ok(Some(marker)) => {
                 store
                     .append_messages(session_id, std::slice::from_ref(&marker.to_message()))

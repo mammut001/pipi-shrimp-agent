@@ -38,6 +38,10 @@ struct Entry {
 struct Manifest {
     turn_id: String,
     entries: Vec<Entry>,
+    /// Only files changed since the turn are left: an undo reported them and kept their saved
+    /// copies. Skipped (older turns come first) until one of them is as the turn left it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    parked: bool,
 }
 
 /// What undoing a turn did.
@@ -229,16 +233,29 @@ impl Checkpoints {
     /// the checkpoint (except entries that failed, kept for another try). A file changed again
     /// since is left alone. `None` when there is nothing to undo.
     pub fn undo_last(&self, session: &str) -> Option<Undone> {
-        let dir = self.turn_dirs(session).pop()?;
+        let dirs = self.turn_dirs(session);
+        let ready = |d: &&PathBuf| {
+            let m = Self::read_manifest(d);
+            !m.parked
+                || m.entries
+                    .iter()
+                    .any(|e| e.after.is_some() && fingerprint(&e.path) == e.after)
+        };
+        let dir = dirs.iter().rev().find(ready).or(dirs.last())?.clone();
         let m = Self::read_manifest(&dir);
         let mut out = Undone {
             turn_id: m.turn_id.clone(),
             ..Default::default()
         };
         let mut retry: Vec<Entry> = Vec::new();
+        let mut kept: Vec<Entry> = Vec::new();
         for e in m.entries.iter().rev() {
             if e.after.is_none() || fingerprint(&e.path) != e.after {
                 out.changed_since.push(e.path.clone());
+                // Not thrown away: once the file is as the turn left it, /undo works.
+                if e.after.is_some() && (e.blob.is_some() || !e.existed) {
+                    kept.push(e.clone());
+                }
                 continue;
             }
             if !e.existed {
@@ -272,6 +289,8 @@ impl Checkpoints {
                 }
             }
         }
+        let parked = retry.is_empty();
+        retry.extend(kept);
         if retry.is_empty() {
             let _ = std::fs::remove_dir_all(&dir);
         } else {
@@ -281,6 +300,7 @@ impl Checkpoints {
                 &Manifest {
                     turn_id: m.turn_id.clone(),
                     entries: retry,
+                    parked,
                 },
             );
         }
@@ -420,6 +440,35 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "user work");
         assert_eq!(u.changed_since, std::slice::from_ref(&f));
         assert!(u.removed.is_empty() && u.restored.is_empty());
+    }
+
+    #[test]
+    fn an_undo_that_left_a_changed_file_alone_keeps_its_saved_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cp = Checkpoints::open(tmp.path().join("cp"));
+        let other = tmp.path().join("other.txt");
+        std::fs::write(&other, "v0").unwrap();
+        write(&cp, "s", "t0", &other, "v1");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let f = tmp.path().join("cart.py");
+        std::fs::write(&f, "before").unwrap();
+        write(&cp, "s", "t1", &f, "agent");
+        std::fs::write(&f, "user touched it").unwrap();
+        let u = cp.undo_last("s").unwrap();
+        assert_eq!(u.changed_since, std::slice::from_ref(&f));
+        assert!(u.restored.is_empty());
+        // the next /undo goes on to the older turn instead of being stuck here
+        let u = cp.undo_last("s").unwrap();
+        assert_eq!(u.restored, std::slice::from_ref(&other));
+        // and with nothing else left it says so again
+        let u = cp.undo_last("s").unwrap();
+        assert_eq!(u.changed_since, std::slice::from_ref(&f));
+        // back as the agent left it: the undo works
+        std::fs::write(&f, "agent").unwrap();
+        let u = cp.undo_last("s").unwrap();
+        assert_eq!(u.restored, std::slice::from_ref(&f));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "before");
+        assert!(cp.undo_last("s").is_none());
     }
 
     #[test]

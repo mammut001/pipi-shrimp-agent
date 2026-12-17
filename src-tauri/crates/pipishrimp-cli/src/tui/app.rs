@@ -146,6 +146,7 @@ async fn run(
 ) -> anyhow::Result<()> {
     let mut chat = ChatState {
         prompt_grace: super::state::PROMPT_GRACE,
+        typing_hold: super::state::TYPING_HOLD,
         ..Default::default()
     };
     chat.catalog.extend(extra_commands);

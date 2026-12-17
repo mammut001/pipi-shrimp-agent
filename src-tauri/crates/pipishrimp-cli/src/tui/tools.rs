@@ -220,6 +220,93 @@ pub fn result_preview(content: &str, max: usize) -> String {
     result_preview_in(content, max, cwd.as_deref().and_then(|p| p.to_str()))
 }
 
+/// An `execute_command` result that is not a tool error but did not succeed: a non-zero exit code
+/// or a timeout. For display only.
+pub fn command_failed(name: &str, content: &str) -> bool {
+    if !matches!(short_tool_name(name), "execute_command" | "run_in_terminal") {
+        return false;
+    }
+    let content = pipishrimp_core::strip_round_note(content);
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(content.trim()) else {
+        return false;
+    };
+    v.get("status").is_some()
+        && (v
+            .get("exit_code")
+            .and_then(|c| c.as_i64())
+            .is_some_and(|c| c != 0)
+            || v.get("timed_out").and_then(|t| t.as_bool()) == Some(true))
+}
+
+/// What an `edit_file` / `write_file` call will change, for the permission prompt: at most `max`
+/// lines, `-` removed and `+` added. What is left out is counted. Empty for other calls.
+pub fn prompt_change_lines(name: &str, args: &str, max: usize) -> Vec<String> {
+    let name = short_tool_name(name);
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(args) else {
+        return vec![];
+    };
+    let text = |v: &serde_json::Value, k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .replace('\t', "    ")
+    };
+    let pairs: Vec<(String, String)> = match name {
+        "write_file" if v.get("content").is_some() => vec![(String::new(), text(&v, "content"))],
+        "edit_file" => match v.get("edits").and_then(|e| e.as_array()) {
+            Some(edits) => edits
+                .iter()
+                .map(|e| (text(e, "old_text"), text(e, "new_text")))
+                .collect(),
+            None => vec![(text(&v, "old_text"), text(&v, "new_text"))],
+        },
+        _ => return vec![],
+    };
+    let mut out = Vec::new();
+    for (i, (old, new)) in pairs.iter().enumerate() {
+        let room = max.saturating_sub(out.len());
+        let left = pairs.len() - i;
+        if room < 2 || (left > 1 && room < 3) {
+            out.push(format!(
+                "… {left} more edit{}",
+                if left == 1 { "" } else { "s" }
+            ));
+            break;
+        }
+        let (old, new): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+        // Lines both sides share at either end are context, not the change.
+        let head = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+        let tail = old[head..]
+            .iter()
+            .rev()
+            .zip(new[head..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let (minus, plus) = (&old[head..old.len() - tail], &new[head..new.len() - tail]);
+        // One line stays free for "more edits" when others follow.
+        let room = room - usize::from(left > 1);
+        if minus.len() + plus.len() <= room {
+            out.extend(minus.iter().map(|l| format!("- {l}")));
+            out.extend(plus.iter().map(|l| format!("+ {l}")));
+            continue;
+        }
+        // Too long: both sides get a share, and the last line counts the rest.
+        let show = room - 1;
+        let m = minus
+            .len()
+            .min((show / 2).max(show.saturating_sub(plus.len())));
+        let p = plus.len().min(show - m);
+        out.extend(minus[..m].iter().map(|l| format!("- {l}")));
+        out.extend(plus[..p].iter().map(|l| format!("+ {l}")));
+        out.push(format!(
+            "… not shown: {} removed, {} added line(s)",
+            minus.len() - m,
+            plus.len() - p
+        ));
+    }
+    out
+}
+
 /// `execute_command` results are JSON (`{"status":..,"stdout":..,"exit_code":..}`): show what a
 /// person wants to see (the output, or why it failed) instead of the raw object.
 fn command_result_text(content: &str) -> Option<String> {
@@ -283,6 +370,47 @@ pub fn result_preview_in(content: &str, max: usize, cwd: Option<&str>) -> String
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failed_or_timed_out_command_is_marked_failed() {
+        use super::command_failed as f;
+        let n = "execute_command";
+        assert!(f(n, r#"{"status":"failed","exit_code":1,"stdout":""}"#));
+        assert!(f(n, r#"{"status":"timeout","timed_out":true,"stdout":""}"#));
+        assert!(!f(n, r#"{"status":"ok","exit_code":0,"stdout":"x"}"#));
+        assert!(!f("read_file", r#"{"status":"failed","exit_code":1}"#));
+        assert!(!f(n, "plain text"));
+    }
+
+    #[test]
+    fn the_prompt_preview_shows_the_changed_lines_within_its_bound() {
+        use super::prompt_change_lines as p;
+        assert_eq!(
+            p(
+                "edit_file",
+                r#"{"path":"a","old_text":"x\na = 1\nz","new_text":"x\na = 2\nz"}"#,
+                8
+            ),
+            vec!["- a = 1", "+ a = 2"]
+        );
+        assert_eq!(
+            p("write_file", r#"{"path":"a","content":"one\ntwo"}"#, 8),
+            vec!["+ one", "+ two"]
+        );
+        let long =
+            serde_json::json!({"path":"a","old_text":"o\n".repeat(50),"new_text":"n\n".repeat(50)});
+        let out = p("edit_file", &long.to_string(), 8);
+        assert_eq!(out.len(), 8);
+        assert!(out.iter().any(|l| l.starts_with('+')) && out.iter().any(|l| l.starts_with('-')));
+        assert!(out.last().unwrap().contains("not shown"));
+        let many = serde_json::json!({"path":"a","edits":vec![serde_json::json!({"old_text":"a","new_text":"b"}); 20]});
+        let out = p("edit_file", &many.to_string(), 8);
+        assert!(
+            out.len() <= 8 && out.last().unwrap().contains("more edit"),
+            "{out:?}"
+        );
+        assert!(p("execute_command", r#"{"command":"ls"}"#, 8).is_empty());
+    }
+
     #[test]
     fn paths_under_the_cwd_are_shown_relative() {
         let cwd = Some("/work/proj");

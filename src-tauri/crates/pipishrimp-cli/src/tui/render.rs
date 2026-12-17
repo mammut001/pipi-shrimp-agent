@@ -189,6 +189,7 @@ pub fn scrollback_lines(
                 let (mark, color): (&str, Color) = match result {
                     None if busy => (spinner(tick), Color::Yellow),
                     None => ("…", Color::Yellow),
+                    Some((c, false)) if super::tools::command_failed(name, c) => ("✗", Color::Red),
                     Some((_, false)) => ("✓", Color::Green),
                     Some((_, true)) => ("✗", Color::Red),
                 };
@@ -204,7 +205,10 @@ pub fn scrollback_lines(
                     Span::styled(format!("  {mark} "), Style::default().fg(color)),
                     Span::styled(summary, Style::default().add_modifier(Modifier::BOLD)),
                 ]));
-                let is_err = matches!(result, Some((_, true)));
+                let is_err = match result {
+                    Some((c, e)) => *e || super::tools::command_failed(name, c),
+                    None => false,
+                };
                 if let Some((content, _)) = result {
                     if *collapsed {
                         let st = if is_err {
@@ -602,8 +606,16 @@ fn draw_screen(f: &mut Frame, s: &ChatState) {
     } else {
         None
     };
+    // An edit or a write shows what it will change, within a third of the screen.
+    let change_lines = s.pending.as_ref().map_or_else(Vec::new, |p| {
+        let room = (area.height as usize / 3).min(10);
+        if room < 2 {
+            return vec![];
+        }
+        super::tools::prompt_change_lines(&p.tool.name, &p.tool.arguments, room)
+    });
     let perm_h = if s.pending.is_some() || offer_bar.is_some() {
-        3
+        3 + change_lines.len() as u16
     } else {
         0
     };
@@ -695,15 +707,29 @@ fn draw_screen(f: &mut Frame, s: &ChatState) {
                 p.risk
             ),
         };
-        let keys = if destructive.is_some() {
+        let keys = if !s.input.is_empty() {
+            "typing: Enter sends the message, Ctrl-U clears it, then y / a / n   Esc: deny"
+        } else if destructive.is_some() {
             "y: allow once   n: deny   (deleting calls are confirmed every time)"
         } else {
             "y: allow once   a: allow for session   n: deny"
         };
-        let text = vec![
-            Line::from(truncate(&first, area.width as usize)),
-            Line::from(Span::styled(keys, Style::default().fg(Color::Yellow))),
-        ];
+        let mut text = vec![Line::from(truncate(&first, area.width as usize))];
+        for l in &change_lines {
+            let st = match l.chars().next() {
+                Some('-') => Style::default().fg(Color::Red),
+                Some('+') => Style::default().fg(Color::Green),
+                _ => Style::default().fg(Color::DarkGray),
+            };
+            text.push(Line::from(Span::styled(
+                truncate(&format!("  {l}"), area.width as usize),
+                st,
+            )));
+        }
+        text.push(Line::from(Span::styled(
+            keys,
+            Style::default().fg(Color::Yellow),
+        )));
         let title = match &p.worker {
             Some(w) => format!(" permission · worker {w} "),
             None => " permission ".to_string(),
@@ -1016,6 +1042,32 @@ mod tests {
         let out = dump(&s, 70, 12);
         assert!(out.contains("Allow rm") && out.contains("y: allow once"));
         let _ = _PD::Deny;
+    }
+
+    #[test]
+    fn the_edit_prompt_shows_what_will_change() {
+        let s = ChatState {
+            pending: Some(super::super::state::PendingPermission {
+                worker: None,
+                request_id: "p".into(),
+                tool: ToolCall {
+                    id: "c".into(),
+                    name: "edit_file".into(),
+                    arguments:
+                        r#"{"path":"cart.py","old_text":"return 1","new_text":"return 2\u001b[2J"}"#
+                            .into(),
+                },
+                risk: RiskLevel::Medium,
+            }),
+            ..Default::default()
+        };
+        let out = dump(&s, 70, 24);
+        assert!(
+            out.contains("- return 1") && out.contains("+ return 2"),
+            "{out}"
+        );
+        assert!(out.contains("y: allow once"), "{out}");
+        assert!(!out.contains('\u{1b}'));
     }
 
     #[test]
