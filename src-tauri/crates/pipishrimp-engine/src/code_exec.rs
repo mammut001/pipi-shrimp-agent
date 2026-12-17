@@ -71,7 +71,7 @@ pub fn execute_bash_for_tool(
         append_warning(
             &mut stderr,
             &format!(
-                "Command timed out after {} seconds",
+                "Command timed out after {} seconds and was stopped; any output shown is what it printed until then. If it needs longer, pass a larger timeoutSecs; otherwise run something narrower",
                 timeout_secs.unwrap_or(300)
             ),
         );

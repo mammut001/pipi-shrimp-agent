@@ -278,6 +278,11 @@ pub fn spawn_shell_process(
     if let Some(dir) = cwd {
         child_command.current_dir(dir);
     }
+    // Python block-buffers stdout when it is a pipe, so a command stopped by its timeout would
+    // report nothing of what it printed. The user's own setting, when there is one, wins.
+    if std::env::var_os("PYTHONUNBUFFERED").is_none() {
+        child_command.env("PYTHONUNBUFFERED", "1");
+    }
     if let Some(envs) = extra_env {
         for (key, value) in envs {
             child_command.env(key, value);
@@ -614,6 +619,34 @@ mod tests {
         assert!(
             fs::metadata(&marker_path).is_err(),
             "background child should be terminated"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_python_printed_before_a_timeout_is_reported() {
+        if !std::process::Command::new("python3")
+            .arg("-V")
+            .output()
+            .is_ok_and(|o| o.status.success())
+            || std::env::var_os("PYTHONUNBUFFERED").is_some()
+        {
+            return;
+        }
+        let command = "exec python3 -c 'import time; print(\"got this far\"); time.sleep(60)'";
+        let handle = spawn_shell_process(
+            "bash",
+            &["-c".to_string(), command.to_string()],
+            Some("/tmp"),
+            Some("timeout-python-output-test"),
+            None,
+        )
+        .unwrap();
+        let result = wait_for_managed_process(handle, 3).unwrap();
+        assert_eq!(result.status, ToolExecutionStatus::TimedOut);
+        assert_eq!(
+            String::from_utf8_lossy(&result.output.stdout).trim(),
+            "got this far"
         );
     }
 

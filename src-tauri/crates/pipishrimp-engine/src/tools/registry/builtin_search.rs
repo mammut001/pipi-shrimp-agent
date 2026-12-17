@@ -36,14 +36,18 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
             let work_dir = args.get("work_dir").and_then(|v| v.as_str());
             let resolved = resolve_tool_path(path, work_dir)
                 .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            let roots = search_roots(path, &resolved, work_dir);
 
             let glob = args.get("glob").and_then(|v| v.as_str()).filter(|g| !g.trim().is_empty());
 
             // ripgrep's default engine is the linear-time Rust regex engine (there is no
             // `--engine rust`: that value made every search fail). Without ripgrep the same
             // search runs through grep.
-            let rg = |fixed: bool| {
+            let run_rg = |fixed: bool, multiline: bool| {
                 let mut cmd = std::process::Command::new("rg");
+                if multiline {
+                    cmd.arg("--multiline");
+                }
                 cmd.arg("--line-number")
                     .arg("--no-heading")
                     .arg("--color=never")
@@ -55,7 +59,16 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
                 if let Some(g) = glob {
                     cmd.arg("--glob").arg(g);
                 }
-                cmd.arg("--").arg(pattern).arg(&resolved).output()
+                cmd.arg("--").arg(pattern).args(&roots).output()
+            };
+            // A pattern with `\n` in it is meant to match across lines.
+            let rg = |fixed: bool| match run_rg(fixed, false) {
+                Ok(o) if o.status.code() == Some(2)
+                    && String::from_utf8_lossy(&o.stderr).contains("--multiline") =>
+                {
+                    run_rg(fixed, true)
+                }
+                other => other,
             };
             let mut plain = false;
             let output = match rg(false) {
@@ -133,6 +146,27 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
             }),
         },
     );
+}
+
+/// What a search runs over: the path as given, or its parts when the path does not exist but is
+/// several existing paths separated by spaces (models write `"tests docs"`).
+fn search_roots(
+    path: &str,
+    resolved: &std::path::Path,
+    work_dir: Option<&str>,
+) -> Vec<std::path::PathBuf> {
+    if !resolved.exists() {
+        let parts: Vec<_> = path
+            .split_whitespace()
+            .map(|p| resolve_tool_path(p, work_dir).ok().filter(|r| r.exists()))
+            .collect();
+        if parts.len() > 1 {
+            if let Some(all) = parts.into_iter().collect::<Option<Vec<_>>>() {
+                return all;
+            }
+        }
+    }
+    vec![resolved.to_path_buf()]
 }
 
 /// Lists the files matching `pattern` below `expanded_path` as a JSON array of paths.
