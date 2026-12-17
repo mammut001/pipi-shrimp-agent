@@ -231,9 +231,7 @@ async fn retired_model_error_gets_a_hint() {
     assert_eq!(o.status.code(), Some(1));
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(
-        err.contains(
-            "hint: your configured model \"fake-model\" is unavailable. Run `pipishrimp models`"
-        ),
+        err.contains("hint: the model \"fake-model\" is unavailable. Run `pipishrimp models`"),
         "{err}"
     );
 }

@@ -356,10 +356,7 @@ pub async fn models(
         let _ = writeln!(out, "{mark} {m}");
     }
     if let Some(cur) = current.filter(|c| !list.contains(c)) {
-        let _ = writeln!(
-            err,
-            "note: your configured model \"{cur}\" is not in this list"
-        );
+        let _ = writeln!(err, "note: the model \"{cur}\" is not in this list");
     }
     0
 }

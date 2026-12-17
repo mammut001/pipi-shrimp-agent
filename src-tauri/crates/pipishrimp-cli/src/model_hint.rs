@@ -25,7 +25,7 @@ pub fn model_error_hint(error_text: &str, model: &str) -> Option<String> {
         model
     };
     Some(format!(
-        "hint: your configured model \"{m}\" is unavailable. Run `pipishrimp models` and `pipishrimp config set model <id>`."
+        "hint: the model \"{m}\" is unavailable. Run `pipishrimp models` to see the ones that are, then pass `--model <id>` or `pipishrimp config set model <id>`."
     ))
 }
 
@@ -147,7 +147,7 @@ mod tests {
             "model_not_found: not found",
         ] {
             let h = model_error_hint(e, "claude-x").unwrap_or_else(|| panic!("{e}"));
-            assert!(h.starts_with("hint: your configured model \"claude-x\" is unavailable."));
+            assert!(h.starts_with("hint: the model \"claude-x\" is unavailable."));
             assert!(
                 h.contains("`pipishrimp models`")
                     && h.contains("`pipishrimp config set model <id>`")
