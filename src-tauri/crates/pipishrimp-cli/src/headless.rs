@@ -303,6 +303,27 @@ pub async fn run_headless<O: Write, E: Write>(
         notes: human && !opts.quiet,
         open_line: false,
     };
+    // A mistyped plugin command would otherwise cost a turn as plain text. Only a prompt that is
+    // nothing but the word is stopped: `/preview returns a 500` is a message, and gets a hint.
+    let typo = crate::plugin_cmds::command_typo(&opts.prompt, opts.context.plugins());
+    let mut words = opts.prompt.split_whitespace();
+    let typed = words.next().unwrap_or_default();
+    let alone = words.next().is_none();
+    if let Some(name) = typo.as_deref().filter(|_| !alone) {
+        if rep.notes {
+            rep.error(&format!(
+                "note: {typed} is not a command, so this is sent as a message (did you mean /{name}?)"
+            ));
+        }
+    }
+    if let Some(name) = typo.filter(|_| alone) {
+        let msg = format!("unknown command {typed}; did you mean /{name}?");
+        rep.error(&format!("error: {msg}"));
+        if opts.json {
+            write_failure_record(rep.out, EXIT_USAGE, &msg);
+        }
+        return EXIT_USAGE;
+    }
     let sid = match session::start_with(
         &client,
         ClientKind::Headless,
