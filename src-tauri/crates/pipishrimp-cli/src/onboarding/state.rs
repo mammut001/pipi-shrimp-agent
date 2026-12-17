@@ -68,6 +68,27 @@ pub struct Outcome {
     pub key_unchanged: bool,
 }
 
+/// True when `text` has the shape of an API key. Used to keep a key that was pasted on the
+/// wrong screen out of config.toml and off the screen.
+pub fn looks_like_api_key(text: &str) -> bool {
+    let t = text.trim();
+    if ["sk-", "gsk_", "xai-", "AIza"]
+        .iter()
+        .any(|p| t.starts_with(p) && t.len() >= 12)
+    {
+        return true;
+    }
+    // Glued to other text, as when the key is pasted after the prefilled endpoint ("/v1sk-ant-...").
+    t.match_indices("sk-").any(|(i, _)| {
+        !t[..i].ends_with(|c: char| c.is_ascii_alphabetic())
+            && t[i + 3..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .count()
+                >= 12
+    })
+}
+
 /// Result slot shared with the background model fetch.
 type ModelSlot = Arc<Mutex<Option<Result<Vec<String>, String>>>>;
 
@@ -289,6 +310,15 @@ impl OnboardState {
 
     pub fn on_paste(&mut self, text: &str) {
         let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        if matches!(self.step, Step::Provider | Step::BaseUrl) && looks_like_api_key(&clean) {
+            self.error = Some(if self.step == Step::Provider {
+                "that looks like an API key; pick the provider first, the key comes later".into()
+            } else {
+                "that looks like an API key; press Enter to keep this endpoint, then paste the key"
+                    .into()
+            });
+            return;
+        }
         match self.step {
             Step::ApiKey => {
                 self.replace_prefilled_key();
@@ -358,7 +388,16 @@ impl OnboardState {
                     KeyCode::Esc => self.step = Step::Provider,
                     KeyCode::Enter => {
                         let u = self.base_url.trim().to_string();
-                        if !(u.starts_with("https://") || u.starts_with("http://")) {
+                        if looks_like_api_key(&u) {
+                            self.base_url = self
+                                .provider
+                                .map(|p| p.base_url.to_string())
+                                .unwrap_or_default();
+                            self.error = Some(
+                                "that looked like an API key and was removed; the key goes in the next step"
+                                    .into(),
+                            );
+                        } else if !(u.starts_with("https://") || u.starts_with("http://")) {
                             self.error =
                                 Some("Base URL must start with https:// (or http://)".into());
                         } else {
@@ -518,6 +557,39 @@ impl OnboardState {
 mod tests {
     use super::*;
     use crate::onboarding::secrets::SecretStore;
+
+    #[test]
+    fn a_key_is_kept_out_of_the_endpoint_and_the_filter() {
+        let key = "sk-ant-fake123456789";
+        for url in [
+            "https://api.anthropic.com/v1",
+            "https://desk-api.example.com/v1",
+            "http://localhost:11434/v1",
+            "anthro",
+        ] {
+            assert!(!looks_like_api_key(url), "{url}");
+        }
+        assert!(looks_like_api_key(&format!(
+            "https://api.anthropic.com/v1{key}"
+        )));
+        let mut s = OnboardState::new(Box::new(|_| None));
+        s.step = Step::Provider;
+        s.on_paste(key);
+        assert!(s.filter.is_empty() && s.error.is_some());
+        assert!(s.start_at_provider("anthropic"));
+        s.step = Step::BaseUrl;
+        s.on_paste(key);
+        assert_eq!(s.base_url, "https://api.anthropic.com/v1");
+        assert!(s.error.is_some());
+        // typed (or pasted without bracketed paste): caught on Enter
+        for c in key.chars() {
+            s.on_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        s.on_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(s.step, Step::BaseUrl);
+        assert_eq!(s.base_url, "https://api.anthropic.com/v1");
+        assert!(s.error.is_some());
+    }
 
     fn k(c: KeyCode) -> KeyEvent {
         KeyEvent::new(c, KeyModifiers::NONE)

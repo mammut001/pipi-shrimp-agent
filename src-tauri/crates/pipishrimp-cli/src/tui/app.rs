@@ -283,9 +283,13 @@ async fn run(
                                     if let Some(out) = o.outcome() {
                                         let r = onboarding::persist(&out, store.as_ref())
                                             .map_err(|e| e.to_string());
-                                        o.saved_note = Some(format!(
+                                        let mut note = format!(
                                             "{} / {}", out.provider.name,
-                                            out.config.model.clone().unwrap_or_default()));
+                                            out.config.model.clone().unwrap_or_default());
+                                        if let Some(p) = store.file_location(&onboarding::secrets::account_for(out.provider.id)) {
+                                            note.push_str(&format!("\nAPI key saved in {} (no OS keychain available)", p.display()));
+                                        }
+                                        o.saved_note = Some(note);
                                         o.set_saved(r);
                                     }
                                 }

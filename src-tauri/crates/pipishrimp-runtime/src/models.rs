@@ -94,13 +94,23 @@ pub fn chat_models_only(ids: Vec<String>) -> Vec<String> {
 const MAX_BODY_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PAGES: usize = 5;
 
+/// `GET` URL of the model list. Anthropic-style base URLs get the same `/v1` treatment as the
+/// messages request (with or without it, the path is `<base>/v1/...`).
+pub fn models_url(style: Style, base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    match style {
+        Style::Anthropic => format!("{}/v1/models", base.strip_suffix("/v1").unwrap_or(base)),
+        Style::OpenAi => format!("{base}/models"),
+    }
+}
+
 /// Err(message) never contains the key.
 pub async fn fetch_models(
     style: Style,
     base_url: &str,
     api_key: &str,
 ) -> Result<Vec<String>, String> {
-    let base = format!("{}/models", base_url.trim_end_matches('/'));
+    let base = models_url(style, base_url);
     let limit = if matches!(style, Style::Anthropic) {
         1000
     } else {

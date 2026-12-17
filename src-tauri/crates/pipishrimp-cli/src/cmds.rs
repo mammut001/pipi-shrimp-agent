@@ -89,7 +89,10 @@ pub fn config_show(
         }
     );
     let key = match store.get(&account_for(&id)) {
-        Ok(Some(_)) => "stored (OS keychain)".to_string(),
+        Ok(Some(_)) => match store.file_location(&account_for(&id)) {
+            Some(p) => format!("stored in {} (no OS keychain available)", p.display()),
+            None => "stored (OS keychain)".to_string(),
+        },
         Ok(None) => "not stored".to_string(),
         Err(e) => format!("unknown ({e})"),
     };
@@ -866,7 +869,13 @@ pub async fn doctor(
                 }
             }
             if key.is_some() {
-                c.pass("api key", "saved in the OS keychain");
+                match store.file_location(&account_for(p.id)) {
+                    Some(f) => c.pass(
+                        "api key",
+                        &format!("saved in {} (no OS keychain available)", f.display()),
+                    ),
+                    None => c.pass("api key", "saved in the OS keychain"),
+                }
             } else {
                 c.fail(
                     "api key",
@@ -877,7 +886,13 @@ pub async fn doctor(
         }
     } else {
         c.skip("keychain access", "no provider");
-        c.skip("api key", "no provider");
+        match crate::onboarding::resolve::env_key_hint(env) {
+            Some(h) => c.skip(
+                "api key",
+                &format!("no provider; {}", h.replace('\n', "; ")),
+            ),
+            None => c.skip("api key", "no provider"),
+        }
     }
 
     // 4. reachability
@@ -896,7 +911,10 @@ pub async fn doctor(
             } else {
                 match validate_key(p.style, &url, &k).await {
                     Ok(()) => {
-                        c.pass("provider reachable", &format!("{url}/models answered OK"));
+                        c.pass(
+                            "provider reachable",
+                            &format!("the model list at {url} answered OK"),
+                        );
                         let configured = cfg.as_ref().and_then(|cf| cf.model.clone());
                         match (configured, fetch_models(p.style, &url, &k).await) {
                             (Some(m), Ok(list)) if list.contains(&m) => {

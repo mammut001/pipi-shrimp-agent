@@ -183,7 +183,10 @@ impl From<reqwest::Error> for ClaudeHttpError {
 }
 
 pub fn map_http_status(status: u16, body: Option<&str>) -> ClaudeHttpError {
-    let sanitized = body.map(sanitize_provider_message);
+    // An empty body says nothing: fall back to text that carries the status.
+    let sanitized = body
+        .map(sanitize_provider_message)
+        .filter(|m| !m.is_empty());
     match status {
         400 | 422 => ClaudeHttpError::Validation {
             field: "request".to_string(),
@@ -202,7 +205,10 @@ pub fn map_http_status(status: u16, body: Option<&str>) -> ClaudeHttpError {
         },
         _ => ClaudeHttpError::Provider {
             provider: "http".to_string(),
-            message: sanitized.unwrap_or_else(|| format!("HTTP {}", status)),
+            message: match sanitized {
+                Some(body) => format!("HTTP {status}: {body}"),
+                None => format!("HTTP {status}"),
+            },
         },
     }
 }
@@ -366,6 +372,20 @@ mod tests {
         // No mention of retry → None
         let body = r#"{"error":"something else"}"#;
         assert_eq!(extract_retry_after(Some(body)), None);
+    }
+
+    #[test]
+    fn provider_errors_keep_the_status() {
+        for body in [None, Some(""), Some(" \n ")] {
+            assert_eq!(
+                map_http_status(404, body).to_string(),
+                "provider http error: HTTP 404"
+            );
+        }
+        assert_eq!(
+            map_http_status(404, Some("no such route")).to_string(),
+            "provider http error: HTTP 404: no such route"
+        );
     }
 
     #[test]

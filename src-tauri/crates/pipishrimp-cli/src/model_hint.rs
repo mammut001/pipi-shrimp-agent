@@ -7,8 +7,10 @@ pub fn model_error_hint(error_text: &str, model: &str) -> Option<String> {
     if !t.contains("model") {
         return None;
     }
-    const PATTERNS: [&str; 5] = [
+    const PATTERNS: [&str; 6] = [
         "not found",
+        // Anthropic: {"type":"not_found_error","message":"model: <id>"}
+        "not_found",
         "retired",
         "deprecated",
         "does not exist",
@@ -49,6 +51,9 @@ pub fn error_hint(error_text: &str, model: &str) -> Option<String> {
         })
     };
     let any = |ws: &[&str]| ws.iter().any(|w| t.contains(w));
+    if status("404") {
+        return Some("hint: the provider answered 404 (not found). Check the base URL (`pipishrimp config show`); `pipishrimp doctor` tests the connection.".into());
+    }
     if status("401")
         || any(&[
             "invalid x-api-key",
@@ -159,6 +164,17 @@ mod tests {
         );
         assert!(model_error_hint("model overloaded, try later", "m").is_none());
         assert!(model_error_hint("", "m").is_none());
+    }
+
+    #[test]
+    fn anthropic_not_found_error_and_a_bare_404() {
+        let body = r#"provider http error: HTTP 404: {"type":"error","error":{"type":"not_found_error","message":"model: claude-haiku-9"},"request_id":"req_1"}"#;
+        assert!(error_hint(body, "claude-haiku-9")
+            .unwrap()
+            .contains("is unavailable"));
+        assert!(error_hint("provider http error: HTTP 404", "m")
+            .unwrap()
+            .contains("base URL"));
     }
 
     #[test]

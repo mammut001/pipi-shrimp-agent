@@ -18,6 +18,10 @@ pub trait SecretStore: Send + Sync {
     fn get(&self, account: &str) -> anyhow::Result<Option<String>>;
     fn set(&self, account: &str, value: &str) -> anyhow::Result<()>;
     fn delete(&self, account: &str) -> anyhow::Result<()>;
+    /// The plain file that holds this account's secret, when it is not in the OS keychain.
+    fn file_location(&self, _account: &str) -> Option<PathBuf> {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -82,6 +86,9 @@ impl FileSecretStore {
 }
 
 impl SecretStore for FileSecretStore {
+    fn file_location(&self, a: &str) -> Option<PathBuf> {
+        matches!(self.get(a), Ok(Some(_))).then(|| self.path.clone())
+    }
     fn get(&self, a: &str) -> anyhow::Result<Option<String>> {
         Ok(self.read()?.get(a).cloned())
     }
@@ -104,6 +111,12 @@ pub struct FallbackStore {
 }
 
 impl SecretStore for FallbackStore {
+    fn file_location(&self, a: &str) -> Option<PathBuf> {
+        match self.primary.get(a) {
+            Ok(Some(_)) => None,
+            _ => self.fallback.file_location(a),
+        }
+    }
     fn get(&self, a: &str) -> anyhow::Result<Option<String>> {
         match self.primary.get(a) {
             Ok(Some(v)) => Ok(Some(v)),
@@ -193,6 +206,10 @@ impl TimeoutStore {
 }
 
 impl SecretStore for TimeoutStore {
+    fn file_location(&self, a: &str) -> Option<PathBuf> {
+        let a = a.to_string();
+        self.call(move |s| Ok(s.file_location(&a))).ok().flatten()
+    }
     fn get(&self, a: &str) -> anyhow::Result<Option<String>> {
         let a = a.to_string();
         self.call(move |s| s.get(&a))
@@ -295,6 +312,26 @@ mod tests {
         fn delete(&self, _: &str) -> anyhow::Result<()> {
             anyhow::bail!("no keychain")
         }
+    }
+
+    #[test]
+    fn file_location_names_the_fallback_file_only_when_it_holds_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.toml");
+        let s = FallbackStore {
+            primary: Box::new(Broken),
+            fallback: Box::new(FileSecretStore { path: path.clone() }),
+        };
+        assert_eq!(s.file_location("a"), None);
+        s.set("a", "v").unwrap();
+        assert_eq!(s.file_location("a"), Some(path.clone()));
+        let keychain = MemorySecretStore::default();
+        keychain.set("a", "v").unwrap();
+        let s = FallbackStore {
+            primary: Box::new(keychain),
+            fallback: Box::new(FileSecretStore { path }),
+        };
+        assert_eq!(s.file_location("a"), None);
     }
 
     #[test]
