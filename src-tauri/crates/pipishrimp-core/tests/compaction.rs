@@ -376,9 +376,9 @@ async fn manual_compact_summarises_and_keeps_history() {
     preload(
         &r,
         &[
-            ChatMessage::user("one"),
-            ChatMessage::assistant("two", vec![]),
-            ChatMessage::user("three"),
+            ChatMessage::user(format!("one {}", "x".repeat(400))),
+            ChatMessage::assistant(format!("two {}", "x".repeat(400)), vec![]),
+            ChatMessage::user(format!("three {}", "x".repeat(400))),
             ChatMessage::assistant("four", vec![]),
         ],
     )
