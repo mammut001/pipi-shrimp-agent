@@ -145,13 +145,33 @@ fn redact_x_api_key(input: &str) -> String {
         .replace_all(input, |c: &regex::Captures| {
             let m = c.get(2).expect("value group");
             let code = matches!(input.as_bytes().get(m.end()), Some(b'(' | b'[' | b':'));
-            if code || !m.as_str().bytes().any(|b| b.is_ascii_digit()) {
+            if code
+                || is_identifier_like(m.as_str())
+                || !m.as_str().bytes().any(|b| b.is_ascii_digit())
+            {
                 c[0].to_string()
             } else {
                 format!("{}[redacted]", &c[1])
             }
         })
         .into_owned()
+}
+
+/// A variable rather than a key: a dotted path of short names (`settings.oauth2.apiKey`) or a
+/// single-case snake name (`anthropic_api_key_v2`, `API_KEY_2`).
+fn is_identifier_like(value: &str) -> bool {
+    let name = |s: &str| {
+        s.len() <= 40
+            && s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    if value.contains('.') {
+        return value.split('.').all(name);
+    }
+    value.contains('_')
+        && name(value)
+        && (!value.bytes().any(|b| b.is_ascii_uppercase())
+            || !value.bytes().any(|b| b.is_ascii_lowercase()))
 }
 
 fn sanitize_text(input: &str) -> String {
@@ -392,6 +412,9 @@ mod tests {
             r#"{"x-api-key": api_key, "v": 2}"#,
             r#"  "x-api-key": process.env.ANTHROPIC_API_KEY,"#,
             "x-api-key = load_key_from_vault_v2(cfg)",
+            r#"  "x-api-key": process.env.ANTHROPIC_API_KEY_2,"#,
+            "x-api-key: settings.oauth2.apiKey",
+            r#"headers = {"x-api-key": anthropic_api_key_v2}"#,
             "x-api-key: <your-key>",
         ] {
             assert_eq!(sanitize_text(code), code);
