@@ -303,16 +303,6 @@ pub async fn run_headless<O: Write, E: Write>(
         notes: human && !opts.quiet,
         open_line: false,
     };
-    // A mistyped plugin command would otherwise cost a turn as plain text.
-    if let Some(name) = crate::plugin_cmds::command_typo(&opts.prompt, opts.context.plugins()) {
-        let typed = opts.prompt.split_whitespace().next().unwrap_or_default();
-        let msg = format!("unknown command {typed}; did you mean /{name}?");
-        rep.error(&format!("error: {msg}"));
-        if opts.json {
-            write_failure_record(rep.out, EXIT_USAGE, &msg);
-        }
-        return EXIT_USAGE;
-    }
     let sid = match session::start_with(
         &client,
         ClientKind::Headless,

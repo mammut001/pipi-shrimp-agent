@@ -160,45 +160,6 @@ pub fn headless_hint(prompt: &str) -> Option<String> {
     Some(pipishrimp_plugins::suggest::headless_hint(&word, &plugin))
 }
 
-/// The installed command a mistyped `/name` was probably meant to be. `None` when the first word
-/// is a path, a known command, or not close to any command: the prompt is plain text then.
-pub fn command_typo(prompt: &str, plugins: &pipishrimp_plugins::PluginRegistry) -> Option<String> {
-    let word = prompt.split_whitespace().next()?;
-    let typed = word.strip_prefix('/')?;
-    if typed.is_empty() || typed.contains(['/', '.']) || std::path::Path::new(word).exists() {
-        return None;
-    }
-    let commands = plugins.commands();
-    if commands
-        .iter()
-        .any(|c| c.name == typed || c.qualified_name == typed)
-        || reserved_commands().iter().any(|n| n == typed)
-        || typed == "init"
-    {
-        return None;
-    }
-    commands
-        .iter()
-        .map(|c| {
-            if c.ambiguous {
-                &c.qualified_name
-            } else {
-                &c.name
-            }
-        })
-        .filter_map(|name| {
-            let allowed = match name.chars().count() {
-                0..=2 => 0,
-                3..=5 => 1,
-                _ => 2,
-            };
-            let d = crate::tui::commands::edit_distance(typed, name);
-            (d <= allowed).then_some((d, name))
-        })
-        .min()
-        .map(|(_, name)| name.clone())
-}
-
 /// [`suggest_ctx`] for this process; `None` when plugins are disabled (`--no-plugins`).
 pub fn process_suggest_ctx() -> Option<pipishrimp_plugins::suggest::SuggestCtx> {
     if pipishrimp_plugins::truthy(

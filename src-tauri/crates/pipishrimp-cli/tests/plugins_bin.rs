@@ -257,24 +257,6 @@ async fn headless_expands_plugin_commands_and_lists_skills() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn headless_refuses_a_mistyped_plugin_command() {
-    let d = dirs();
-    install_fixture(&d).await;
-    let (code, err, bodies) = run_prompt(&d, "/reveiw the auth module", &[]).await;
-    assert_eq!(code, 2, "{err}");
-    assert!(err.contains("did you mean /review?"), "{err}");
-    assert!(bodies.is_empty(), "the model must not be called");
-
-    // a path, and a word close to no command, still go to the model
-    for prompt in ["/etc/hosts what is in it", "/frobnicate the logs"] {
-        let (code, err, bodies) = run_prompt(&d, prompt, &[]).await;
-        assert_eq!(code, 0, "{err}");
-        assert!(!err.contains("did you mean"), "{err}");
-        assert!(bodies.iter().any(|b| b.contains(prompt)), "{prompt}");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_plugins_flag_and_env_disable_everything() {
     let d = dirs();
     install_fixture(&d).await;
