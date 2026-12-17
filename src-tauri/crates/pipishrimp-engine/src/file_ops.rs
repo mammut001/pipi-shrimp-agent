@@ -163,6 +163,11 @@ pub fn resolve_path(path: &str, work_dir: Option<&str>) -> AppResult<PathBuf> {
             for c in target.components() {
                 match c {
                     std::path::Component::ParentDir => {
+                        // `..` is the parent of where the path so far really is, as the kernel
+                        // resolves it: `sub/..` is not `.` when `sub` is a link.
+                        if let Ok(real) = lexical.canonicalize() {
+                            lexical = real;
+                        }
                         lexical.pop();
                     }
                     std::path::Component::CurDir => {}
@@ -569,5 +574,25 @@ mod elision_tests {
         let old = "a\n// ... existing code ...\nb";
         assert!(elision_error(old, old).is_none());
         assert!(elision_error("// ... existing code ...", "a").is_some());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod dangling_parent_tests {
+    use super::resolve_path;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn dot_dot_after_a_linked_folder_resolves_like_the_kernel() {
+        let tmp = std::env::temp_dir().join(format!("pipi-dangling-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("deep/r")).unwrap();
+        let root = tmp.canonicalize().unwrap();
+        std::fs::write(root.join("t.txt"), "precious").unwrap();
+        symlink(root.join("deep/r"), root.join("sub")).unwrap();
+        symlink("sub/../t.txt", root.join("L")).unwrap();
+
+        let got = resolve_path("L", Some(root.to_str().unwrap()));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(got.unwrap(), root.join("deep/t.txt"));
     }
 }

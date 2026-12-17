@@ -265,6 +265,11 @@ async fn headless_refuses_a_mistyped_plugin_command() {
     assert!(err.contains("did you mean /review?"), "{err}");
     assert!(bodies.is_empty(), "the model must not be called");
 
+    // Chinese has no spaces: the text after the name is not part of a typo
+    let (code, err, bodies) = run_prompt(&d, "/review代码", &[]).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("did you mean") && !bodies.is_empty(), "{err}");
+
     // with more text it may well be a message about a route or an endpoint: hint, never stop
     for prompt in [
         "/preview returns a 500, find out why",

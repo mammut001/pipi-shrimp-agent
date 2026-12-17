@@ -305,7 +305,9 @@ pub async fn run_headless<O: Write, E: Write>(
     };
     // A mistyped plugin command would otherwise cost a turn as plain text. Only a prompt that is
     // nothing but the word is stopped: `/preview returns a 500` is a message, and gets a hint.
-    let typo = crate::plugin_cmds::command_typo(&opts.prompt, opts.context.plugins());
+    // A word some uninstalled plugin provides is not a typo; it gets the install hint.
+    let typo = crate::plugin_cmds::command_typo(&opts.prompt, opts.context.plugins())
+        .filter(|_| crate::plugin_cmds::missing_plugin(&opts.prompt).is_none());
     let mut words = opts.prompt.split_whitespace();
     let typed = words.next().unwrap_or_default();
     let alone = words.next().is_none();

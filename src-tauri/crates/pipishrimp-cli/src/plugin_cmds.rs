@@ -165,7 +165,9 @@ pub fn headless_hint(prompt: &str) -> Option<String> {
 pub fn command_typo(prompt: &str, plugins: &pipishrimp_plugins::PluginRegistry) -> Option<String> {
     let word = prompt.split_whitespace().next()?;
     let typed = word.strip_prefix('/')?;
-    if typed.is_empty() || typed.contains(['/', '.']) || std::path::Path::new(word).exists() {
+    // Command names are ASCII; anything else is text, such as `/review` run into Chinese.
+    let name_like = |c: char| c.is_ascii_alphanumeric() || "-_:".contains(c);
+    if typed.is_empty() || !typed.chars().all(name_like) || std::path::Path::new(word).exists() {
         return None;
     }
     let commands = plugins.commands();

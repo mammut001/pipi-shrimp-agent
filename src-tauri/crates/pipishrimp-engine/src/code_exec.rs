@@ -17,7 +17,7 @@ use crate::utils::AppResult;
 /// `pytest | tail -20` reports success however the tests went. When the last pipeline's `tail`
 /// succeeded and a command before it did not, exit with that command's code instead. 141 is
 /// SIGPIPE: a producer cut off by a reader that had enough.
-const TAIL_STATUS_TRAP: &str = r#"trap '__pp=("${PIPESTATUS[@]}"); if [ "${#__pp[@]}" -gt 1 ] && [ "${__pp[${#__pp[@]}-1]}" = 0 ]; then for __c in "${__pp[@]}"; do if [ "$__c" != 0 ] && [ "$__c" != 141 ]; then echo "[exit code $__c is from a command before \`| tail\`; tail itself succeeded]" >&2; exit "$__c"; fi; done; fi' EXIT; "#;
+const TAIL_STATUS_TRAP: &str = r#"trap '__pp=("${PIPESTATUS[@]}"); if [ "${#__pp[@]}" -gt 1 ] && [ "${__pp[${#__pp[@]}-1]}" = 0 ]; then for __c in "${__pp[@]}"; do if [ "$__c" != 0 ] && [ "$__c" != 141 ]; then echo "[exit code $__c is from a command before \`| tail\`; tail itself succeeded]" >&2; exec /bin/sh -c "exit $__c"; fi; done; fi' EXIT; "#;
 
 /// Whether the command's text ends in a plain `| tail ...`. Only `tail`: it reads all of its
 /// input, while `head` closes the pipe early and makes a healthy producer fail.
@@ -25,7 +25,12 @@ fn ends_in_tail_pipe(command: &str) -> bool {
     let Some((before, last)) = command.trim_end().rsplit_once('|') else {
         return false;
     };
-    if before.ends_with('|') {
+    // `| head` further up cuts its producer off, and not every producer dies of SIGPIPE.
+    if before.ends_with('|')
+        || before
+            .split('|')
+            .any(|s| s.trim_start().starts_with("head"))
+    {
         return false;
     }
     let Some(rest) = last.trim_start_matches([' ', '\t']).strip_prefix("tail") else {
@@ -169,7 +174,7 @@ mod tail_pipe_tests {
 
     #[test]
     fn sigpipe_is_not_a_failure() {
-        assert_eq!(run("(kill -PIPE $BASHPID) | tail -1").0, 0);
+        assert_eq!(run("(exit 141) | tail -1").0, 0);
     }
 
     #[test]
@@ -202,6 +207,7 @@ mod tail_pipe_tests {
             "a | tail -1 && b",
             "a | tail -1 | wc -l",
             "echo 'a | tail -1'",
+            "a | head -5 | tail -2",
         ] {
             assert!(!ends_in_tail_pipe(no), "{no}");
         }
