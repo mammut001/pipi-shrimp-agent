@@ -159,6 +159,8 @@ pub struct ResumeInfo {
     /// The last few user/assistant messages, oldest first.
     #[serde(default)]
     pub recent: Vec<pipishrimp_protocol::RecentMessage>,
+    #[serde(default)]
+    pub session: Option<SessionSummary>,
 }
 
 struct Inner {

@@ -985,6 +985,51 @@ fn apply_resume(chat: &mut ChatState, r: crate::client::ResumeInfo) {
     }
 }
 
+/// The core runs a session's tools in the folder the session was made in, so `/resume` of a
+/// session from elsewhere moves there too: the footer, `@` files and context must agree with it.
+fn follow_session_folder(chat: &mut ChatState, folder: &str) {
+    use super::cwd;
+    let Ok(base) = std::env::current_dir() else {
+        return;
+    };
+    let dir = match session_folder_move(folder, &base) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return,
+        Err(m) => return chat.notice(m),
+    };
+    let shown = cwd::display_path(&dir, cwd::home_dir().as_deref());
+    absolutize_dir_env(&base);
+    if let Err(e) = std::env::set_current_dir(&dir) {
+        return chat.notice(format!("cannot enter {shown}: {e}"));
+    }
+    chat.context = session::ContextLoader::from_process();
+    let mut entries = crate::plugin_cmds::tui_command_entries(chat.context.plugins());
+    entries.extend(crate::plugin_cmds::tui_installable_entries());
+    chat.catalog.reset_plugin_entries(entries);
+    chat.cwd = Some(dir);
+    chat.notice(format!("now working in {shown}: this session's folder"));
+    for line in chat.context.notices() {
+        chat.notice(line);
+    }
+}
+
+/// Where `/resume` has to move to: nowhere when already there, a message when the folder is gone.
+fn session_folder_move(
+    folder: &str,
+    base: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let p = std::path::Path::new(folder);
+    if !p.is_absolute() {
+        return Ok(None);
+    }
+    match p.canonicalize() {
+        Ok(d) if d.is_dir() => Ok((!super::cwd::same_folder(base, &d)).then_some(d)),
+        _ => Err(format!(
+            "this session works in {folder}, which cannot be opened: its tools will fail until that folder exists again"
+        )),
+    }
+}
+
 /// `pipishrimp -c`: pick up this folder's most recent session instead of a fresh one.
 async fn continue_latest(c: &Client, chat: &mut ChatState) {
     let list = match c.session_list().await {
@@ -1487,7 +1532,13 @@ async fn handle_action(
                     }
                     Command::Resume(id) => {
                         match c.session_resume(&id).await {
-                            Ok(r) => apply_resume(chat, r),
+                            Ok(r) => {
+                                let folder = r.session.as_ref().and_then(|s| s.project_folder.clone());
+                                apply_resume(chat, r);
+                                if let Some(f) = folder {
+                                    follow_session_folder(chat, &f);
+                                }
+                            }
                             Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
                         }
                         flush_discards(&c, chat).await;
@@ -2146,5 +2197,28 @@ mod shell_tests {
             "{out}"
         );
         assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+mod resume_folder_tests {
+    use super::session_folder_move;
+
+    #[test]
+    fn resume_moves_to_the_sessions_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let folder = a.to_str().unwrap();
+        assert_eq!(
+            session_folder_move(folder, &b),
+            Ok(Some(a.canonicalize().unwrap()))
+        );
+        assert_eq!(session_folder_move(folder, &a), Ok(None));
+        assert_eq!(session_folder_move("", &b), Ok(None));
+        let gone = t.path().join("gone");
+        let e = session_folder_move(gone.to_str().unwrap(), &b).unwrap_err();
+        assert!(e.contains("cannot be opened"), "{e}");
     }
 }
