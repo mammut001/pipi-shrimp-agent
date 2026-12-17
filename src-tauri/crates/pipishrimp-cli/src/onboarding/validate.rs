@@ -8,7 +8,13 @@ pub use super::models::fetch_models;
 
 /// Err(message) never contains the key.
 pub async fn validate_key(style: Style, base_url: &str, api_key: &str) -> Result<(), String> {
-    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let url = pipishrimp_runtime::models::models_url(
+        match style {
+            Style::Anthropic => pipishrimp_runtime::ProviderStyle::Anthropic,
+            Style::OpenAi => pipishrimp_runtime::ProviderStyle::OpenAi,
+        },
+        base_url,
+    );
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
@@ -78,6 +84,26 @@ mod tests {
         let base = format!("{}/v1", s.uri());
         assert!(validate_key(Style::Anthropic, &base, KEY).await.is_ok());
         assert!(validate_key(Style::OpenAi, &base, KEY).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_anthropic_base_url_works_with_and_without_v1() {
+        let s = server_answering(200).await;
+        for base in [
+            s.uri(),
+            format!("{}/v1", s.uri()),
+            format!("{}/v1/", s.uri()),
+        ] {
+            assert!(
+                validate_key(Style::Anthropic, &base, KEY).await.is_ok(),
+                "{base}"
+            );
+            // OpenAI-style paths are used as given
+            assert_eq!(
+                validate_key(Style::OpenAi, &base, KEY).await.is_ok(),
+                base.contains("/v1")
+            );
+        }
     }
 
     #[tokio::test]

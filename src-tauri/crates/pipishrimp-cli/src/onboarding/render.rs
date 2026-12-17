@@ -71,14 +71,18 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
                 "Pick an AI provider and paste an API key to get started.",
             ));
             lines.push(Line::from(
-                "Your key is stored in the OS keychain, never in a plain config file.",
+                "Your key is stored in the OS keychain (a private secrets.toml if there is none).",
             ));
             hint = "Enter: continue   Esc: skip";
         }
         Step::Provider => {
             lines.push(Line::from(format!(
                 "Choose a provider  (filter: {}_)",
-                s.filter
+                if super::state::looks_like_api_key(&s.filter) {
+                    "\u{2022}".repeat(s.filter.chars().count().min(24))
+                } else {
+                    s.filter.clone()
+                }
             )));
             lines.push(Line::from(""));
             let list = s.visible_providers();
@@ -290,7 +294,7 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
                 Style::default().fg(Color::Green),
             )));
             if let Some(n) = &s.saved_note {
-                lines.push(Line::from(n.clone()));
+                lines.extend(n.lines().map(|l| Line::from(l.to_string())));
             }
             lines.push(Line::from(
                 "Re-run any time with /provider or `pipishrimp login`.",

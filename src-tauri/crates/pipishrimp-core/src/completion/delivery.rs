@@ -39,6 +39,32 @@ fn fence_re() -> &'static Regex {
 
 type ParseError = (DeliveryParseFailureKind, String);
 
+/// `text` as it should be shown to a person: without its `[[DELIVERY]]` blocks (those inside
+/// fenced code stay). A reply that is nothing but the block becomes the block's summary.
+pub fn strip_delivery(text: &str) -> String {
+    let fences: Vec<_> = fence_re().find_iter(text).map(|m| m.range()).collect();
+    let mut out = String::new();
+    let mut last = 0;
+    for m in block_re().find_iter(text) {
+        if fences.iter().any(|f| f.contains(&m.start())) {
+            continue;
+        }
+        out.push_str(&text[last..m.start()]);
+        last = m.end();
+    }
+    if last == 0 {
+        return text.to_string();
+    }
+    out.push_str(&text[last..]);
+    let out = out.trim();
+    if out.is_empty() {
+        return parse_delivery_report(text)
+            .map(|r| r.summary)
+            .unwrap_or_default();
+    }
+    out.to_string()
+}
+
 /// Fenced code blocks are ignored, so an example delivery block inside ```
 /// does not count.
 pub fn parse_delivery_report(text: &str) -> Result<DeliveryReport, ParseError> {
@@ -130,6 +156,16 @@ pub fn parse_delivery_report(text: &str) -> Result<DeliveryReport, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strips_the_block_but_not_a_fenced_example() {
+        let reply = format!("I fixed add().\n\n{DELIVERY_EXAMPLE}");
+        assert_eq!(strip_delivery(&reply), "I fixed add().");
+        assert_eq!(strip_delivery(DELIVERY_EXAMPLE), "what this turn did");
+        let fenced = format!("the format is\n```\n{DELIVERY_EXAMPLE}\n```");
+        assert_eq!(strip_delivery(&fenced), fenced);
+        assert_eq!(strip_delivery("plain\n"), "plain\n");
+    }
 
     #[test]
     fn parses_valid_block() {

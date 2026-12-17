@@ -22,6 +22,8 @@ pub struct RunOptions {
     pub prompt: String,
     pub json: bool,
     pub accept: Vec<String>,
+    /// `--accept-timeout`: seconds each acceptance command may take; `None` keeps the core's default.
+    pub accept_timeout: Option<u64>,
     pub permission_mode: PermissionMode,
     pub resolved: Option<Resolved>,
     /// No progress notes on stderr (errors are still printed).
@@ -55,6 +57,7 @@ impl RunOptions {
             prompt: prompt.into(),
             json: false,
             accept: vec![],
+            accept_timeout: None,
             permission_mode,
             resolved: None,
             quiet: false,
@@ -110,6 +113,56 @@ pub fn summarize_args(arguments: &str) -> String {
         .find_map(|k| obj.get(*k).and_then(|x| x.as_str()))
         .or_else(|| obj.values().find_map(|x| x.as_str()));
     pick.map(clip).unwrap_or_default()
+}
+
+/// Keeps `[[DELIVERY]]...[[/DELIVERY]]` out of text that is printed while it streams. Text that
+/// could be the start of the opening tag is held back until it is clear.
+#[derive(Default)]
+struct DeliveryFilter {
+    buf: String,
+    in_block: bool,
+}
+
+impl DeliveryFilter {
+    const OPEN: &'static str = "[[DELIVERY]]";
+    const CLOSE: &'static str = "[[/DELIVERY]]";
+
+    fn push(&mut self, chunk: &str) -> String {
+        self.buf.push_str(chunk);
+        let mut out = String::new();
+        loop {
+            if self.in_block {
+                let Some(i) = self.buf.find(Self::CLOSE) else {
+                    return out;
+                };
+                self.buf.drain(..i + Self::CLOSE.len());
+                self.in_block = false;
+            } else if let Some(i) = self.buf.find(Self::OPEN) {
+                out.push_str(&self.buf[..i]);
+                self.buf.drain(..i + Self::OPEN.len());
+                self.in_block = true;
+            } else {
+                let held = (1..Self::OPEN.len())
+                    .rev()
+                    .find(|n| self.buf.ends_with(&Self::OPEN[..*n]))
+                    .unwrap_or(0);
+                let keep = self.buf.len() - held;
+                out.push_str(&self.buf[..keep]);
+                self.buf.drain(..keep);
+                return out;
+            }
+        }
+    }
+
+    /// End of a message: whatever was held is printed (an unclosed block too).
+    fn finish(&mut self) -> String {
+        let rest = std::mem::take(&mut self.buf);
+        if std::mem::take(&mut self.in_block) {
+            format!("{}{rest}", Self::OPEN)
+        } else {
+            rest
+        }
+    }
 }
 
 fn clip(s: &str) -> String {
@@ -373,6 +426,16 @@ pub async fn run_headless<O: Write, E: Write>(
         params.overrides.effort = opts.effort.clone();
         params.overrides.system_prompt_suffix = opts.append_system_prompt.clone();
         params.overrides.unattended = true;
+        if let Some(secs) = opts.accept_timeout {
+            // Per-command timeouts travel as `acceptanceCommands`.
+            params.overrides.acceptance_commands = std::mem::take(&mut params.accept_commands)
+                .into_iter()
+                .map(|command| pipishrimp_protocol::AcceptanceCommandSpec {
+                    command,
+                    timeout_ms: Some(secs.saturating_mul(1000)),
+                })
+                .collect();
+        }
         crate::client::with_orchestrator(params, opts.orchestrator.clone())
     };
     let mut first = build_params(&prompt);
@@ -406,6 +469,10 @@ pub async fn run_headless<O: Write, E: Write>(
     let mut write_paths: HashMap<String, String> = HashMap::new();
     let mut files_changed: Vec<String> = Vec::new();
     let mut tool_calls = 0usize;
+    // The repair round of `--accept` asks for a [[DELIVERY]] block: it is for the gate, not the reader.
+    let mut delivery = DeliveryFilter::default();
+    // Why the gate rejected the run, for the --json record.
+    let mut rejection: Option<String> = None;
     'turns: loop {
         loop {
             let next = if grace {
@@ -492,11 +559,16 @@ pub async fn run_headless<O: Write, E: Write>(
                     }
                     last_text.push_str(&content);
                     if human && !opts.quiet {
-                        rep.text(&content);
+                        if opts.accept.is_empty() {
+                            rep.text(&content);
+                        } else {
+                            rep.text(&delivery.push(&content));
+                        }
                     }
                 }
                 Event::ToolCall { tool } => {
                     // Narration before a tool call ends its line on stdout.
+                    rep.text(&delivery.finish());
                     rep.close_line();
                     if !last_text.trim().is_empty() {
                         last_block = std::mem::take(&mut last_text);
@@ -508,6 +580,13 @@ pub async fn run_headless<O: Write, E: Write>(
                     }
                     order.push(tool.id.clone());
                     let name = crate::tui::tools::short_tool_name(&tool.name).to_string();
+                    if name == "execute_command" {
+                        // A command can run for minutes: say what is running before it ends.
+                        rep.note(&format!(
+                            "  \u{2026} {name} {}",
+                            summarize_args(&tool.arguments)
+                        ));
+                    }
                     pending.insert(tool.id, (name, summarize_args(&tool.arguments)));
                 }
                 Event::ToolResult {
@@ -605,6 +684,7 @@ pub async fn run_headless<O: Write, E: Write>(
                     }
                 }
                 Event::CompletionUpdate { state: s, detail } => {
+                    rep.text(&delivery.finish());
                     match s {
                         // A repair round after a failed acceptance check: a new answer follows
                         // in the same turn and replaces the one before it.
@@ -622,10 +702,15 @@ pub async fn run_headless<O: Write, E: Write>(
                         CompletionState::Stalled => rep.note("  . run looks stalled"),
                         CompletionState::Rejected => {
                             if let Some(d) = detail.as_deref().filter(|d| !d.trim().is_empty()) {
-                                rep.note(&format!(
+                                // An error, not a note: -q must still say why it exits 1.
+                                rep.error(&format!(
                                     "  \u{2717} acceptance failed: {}",
-                                    first_line(d)
+                                    d.trim_end()
                                 ));
+                                if d.contains("timed out (") {
+                                    rep.error("hint: give the command longer with --accept-timeout <secs>");
+                                }
+                                rejection = Some(d.to_string());
                             }
                         }
                         _ => {}
@@ -728,15 +813,27 @@ pub async fn run_headless<O: Write, E: Write>(
         }
     }
     if human {
+        rep.text(&delivery.finish());
         rep.close_line();
     }
+    // The answer as a person or a script gets it: without the gate's and the goal's control text.
+    let shown = |text: &str| {
+        let mut t = text.to_string();
+        if !opts.accept.is_empty() {
+            t = pipishrimp_core::completion::strip_delivery(&t);
+        }
+        if opts.goal.is_some() {
+            t = crate::goal::strip_met_line(&t);
+        }
+        t
+    };
     // Quiet mode: stdout carries only the final answer.
     if opts.quiet && human {
-        let answer = if last_text.trim().is_empty() {
-            last_block.trim()
-        } else {
-            last_text.trim()
-        };
+        let mut answer = shown(last_text.trim());
+        if answer.trim().is_empty() {
+            answer = shown(last_block.trim());
+        }
+        let answer = answer.trim();
         if !answer.is_empty() {
             let _ = writeln!(rep.out, "{answer}");
         }
@@ -750,16 +847,16 @@ pub async fn run_headless<O: Write, E: Write>(
     // The answer, as -q prints it: the closing text, or the last text block when the closing
     // message had none (the answer came before one more bookkeeping tool call).
     // A failed run has no answer to fall back to: its last text block is narration.
-    let answer = if last_text.trim().is_empty() && !failed {
-        &last_block
-    } else {
-        &last_text
-    };
+    let mut answer = shown(&last_text);
+    if answer.trim().is_empty() && !failed {
+        answer = shown(&last_block);
+    }
     let record = |code: i32, status: &str| RunRecord {
         session_id: &sid,
         exit_code: code,
         status: status.to_string(),
-        result: answer,
+        error: rejection.as_deref().filter(|_| code != EXIT_OK),
+        result: &answer,
         files_changed: &files_changed,
         tool_calls,
         usage: usage.as_ref(),
@@ -844,6 +941,9 @@ pub async fn run_headless<O: Write, E: Write>(
                 .join(", ")
         ));
     }
+    if opts.quiet && human && goal_label.is_some() && code != EXIT_OK {
+        rep.error(&label);
+    }
     rep.note(&summary);
     if opts.json {
         record(code, &label).write(rep.out);
@@ -890,6 +990,7 @@ struct RunRecord<'a> {
     session_id: &'a str,
     exit_code: i32,
     status: String,
+    error: Option<&'a str>,
     result: &'a str,
     files_changed: &'a [String],
     tool_calls: usize,
@@ -900,7 +1001,7 @@ struct RunRecord<'a> {
 
 impl RunRecord<'_> {
     fn write(&self, out: &mut impl Write) {
-        let v = serde_json::json!({
+        let mut v = serde_json::json!({
             "type": "result",
             "sessionId": self.session_id,
             "exitCode": self.exit_code,
@@ -913,6 +1014,9 @@ impl RunRecord<'_> {
             "costUsd": self.cost_usd,
             "durationMs": self.duration_ms,
         });
+        if let Some(e) = self.error {
+            v["error"] = e.into();
+        }
         let _ = writeln!(out, "{v}");
         let _ = out.flush();
     }
@@ -955,6 +1059,130 @@ mod tests {
 
     fn text(s: &str) -> Event {
         Event::TextDelta { content: s.into() }
+    }
+
+    #[test]
+    fn the_delivery_block_is_held_out_of_streamed_text() {
+        let mut f = DeliveryFilter::default();
+        let mut out = String::new();
+        for c in [
+            "Fixed [1] ",
+            "add().\n[[DEL",
+            "IVERY]]\n{\"summary\":",
+            "\"x\"}\n[[/DELI",
+            "VERY]] ok [[",
+        ] {
+            out.push_str(&f.push(c));
+        }
+        out.push_str(&f.finish());
+        assert_eq!(out, "Fixed [1] add().\n ok [[");
+        let mut f = DeliveryFilter::default();
+        assert_eq!(f.push("a [[DELIVERY]] unclosed"), "a ");
+        assert_eq!(f.finish(), "[[DELIVERY]] unclosed");
+    }
+
+    #[tokio::test]
+    async fn the_answer_has_no_delivery_block_or_goal_line() {
+        let reply = "Fixed it.\n\n[[DELIVERY]]\n{\"summary\":\"s\",\"files_changed\":[],\"commands_run\":[]}\n[[/DELIVERY]]\nGOAL MET";
+        for (json, quiet) in [(false, true), (false, false), (true, false)] {
+            let (t, _rec) = mock::spawn(vec![
+                text(reply),
+                Event::TurnComplete { token_usage: None },
+                Event::CompletionUpdate {
+                    state: CompletionState::Accepted,
+                    detail: None,
+                },
+            ]);
+            let (c, ev) = Client::connect(Box::new(t));
+            let (mut o, mut e) = (Vec::new(), Vec::new());
+            let opts = RunOptions {
+                json,
+                quiet,
+                accept: vec!["true".into()],
+                goal: Some("it works".into()),
+                ..RunOptions::new("go", PermissionMode::AllowAll)
+            };
+            assert_eq!(run_headless(c, ev, opts, &mut o, &mut e).await, 0);
+            let out = String::from_utf8(o).unwrap();
+            if json {
+                let last: serde_json::Value =
+                    serde_json::from_str(out.lines().last().unwrap()).unwrap();
+                assert_eq!(last["result"], "Fixed it.");
+            } else if quiet {
+                assert_eq!(out, "Fixed it.\n");
+            } else {
+                assert!(
+                    out.contains("Fixed it.") && !out.contains("DELIVERY"),
+                    "{out}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejection_is_explained_under_quiet_and_in_the_record() {
+        for json in [false, true] {
+            let (t, _rec) = mock::spawn(vec![
+                text("tried"),
+                Event::CompletionUpdate {
+                    state: CompletionState::Rejected,
+                    detail: Some(
+                        "acceptance_failed: `t` exited with 1.\n--- `t` (exit 1)\nAssertionError: 3"
+                            .into(),
+                    ),
+                },
+                Event::Error {
+                    error: "Completion rejected".into(),
+                    token_usage: None,
+                },
+            ]);
+            let (c, ev) = Client::connect(Box::new(t));
+            let (mut o, mut e) = (Vec::new(), Vec::new());
+            let opts = RunOptions {
+                json,
+                quiet: !json,
+                accept: vec!["t".into()],
+                ..RunOptions::new("go", PermissionMode::AllowAll)
+            };
+            assert_eq!(run_headless(c, ev, opts, &mut o, &mut e).await, EXIT_FAILED);
+            let err = String::from_utf8(e).unwrap();
+            assert!(
+                err.contains("`t` (exit 1)") && err.contains("AssertionError: 3"),
+                "{err}"
+            );
+            if json {
+                let out = String::from_utf8(o).unwrap();
+                let last: serde_json::Value =
+                    serde_json::from_str(out.lines().last().unwrap()).unwrap();
+                assert!(last["error"].as_str().unwrap().contains("AssertionError"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn accept_timeout_travels_with_each_command() {
+        let (t, rec) = mock::spawn(vec![
+            text("ok"),
+            Event::TurnComplete { token_usage: None },
+            Event::CompletionUpdate {
+                state: CompletionState::Accepted,
+                detail: None,
+            },
+        ]);
+        let (c, ev) = Client::connect(Box::new(t));
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let opts = RunOptions {
+            accept: vec!["sleep 125".into()],
+            accept_timeout: Some(300),
+            ..RunOptions::new("go", PermissionMode::AllowAll)
+        };
+        assert_eq!(run_headless(c, ev, opts, &mut o, &mut e).await, 0);
+        let sent = rec.lock().unwrap();
+        let turn = sent.iter().find(|(m, _)| m == "turn.send").unwrap();
+        assert_eq!(
+            turn.1["acceptanceCommands"],
+            serde_json::json!([{"command": "sleep 125", "timeoutMs": 300000}])
+        );
     }
 
     #[tokio::test]
@@ -1369,17 +1597,18 @@ more",
         assert_eq!(out, "Writing the file\nDone.\n");
         let lines: Vec<&str> = err.lines().collect();
         assert_eq!(lines[0], "  \u{2713} write_file src/a.rs");
+        assert_eq!(lines[1], "  \u{2026} execute_command cargo test --all");
         assert_eq!(
-            lines[1],
+            lines[2],
             "  \u{2717} execute_command cargo test --all  (error: boom)"
         );
-        assert_eq!(lines[2], "  files changed: src/a.rs");
+        assert_eq!(lines[3], "  files changed: src/a.rs");
         assert!(
-            lines[3].starts_with("\u{2713} complete \u{b7} 1,234 in / 56 out tokens \u{b7} "),
+            lines[4].starts_with("\u{2713} complete \u{b7} 1,234 in / 56 out tokens \u{b7} "),
             "{}",
-            lines[3]
+            lines[4]
         );
-        assert!(lines[3].ends_with('s'));
+        assert!(lines[4].ends_with('s'));
         assert!(!err.contains("[tool]") && !err.contains("[completion]"));
     }
 
