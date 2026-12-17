@@ -197,7 +197,8 @@ struct SessionState {
     tools_on: Mutex<HashSet<String>>,
     /// The environment block for the system prompt, per project folder: built once so the
     /// prompt (and its cache) stays the same while the agent switches branches or adds files.
-    env_block: Mutex<Option<(Option<String>, String)>>,
+    #[allow(clippy::type_complexity)] // (folder, can write) -> block
+    env_block: Mutex<Option<((Option<String>, bool), String)>>,
     ledger: Mutex<CompletionLedger>,
     /// Token usage of the most recent turn (also set when it failed).
     last_usage: Mutex<TokenUsage>,
@@ -1752,13 +1753,14 @@ impl TurnCtx {
             }
             if self.rt.inner.config.environment_prompt && !crate::envinfo::disabled() {
                 let folder = self.state.meta.lock().unwrap().project_folder.clone();
+                let key = (folder.clone(), self.can_write(false));
                 let block = {
                     let mut cached = self.state.env_block.lock().unwrap();
                     match &*cached {
-                        Some((f, b)) if *f == folder => b.clone(),
+                        Some((k, b)) if *k == key => b.clone(),
                         _ => {
-                            let b = crate::envinfo::system_block(folder.as_deref());
-                            *cached = Some((folder.clone(), b.clone()));
+                            let b = crate::envinfo::system_block(folder.as_deref(), key.1);
+                            *cached = Some((key, b.clone()));
                             b
                         }
                     }
