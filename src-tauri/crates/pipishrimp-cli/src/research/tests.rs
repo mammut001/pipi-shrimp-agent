@@ -206,6 +206,45 @@ fn eval_timeout_is_a_failed_experiment_not_a_hang() {
 }
 
 #[test]
+fn a_failing_eval_is_not_a_measurement_and_bad_bytes_do_not_hide_the_metric() {
+    let d = tempfile::tempdir().unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut b = brief();
+    // the eval's own non-zero verdict ("3 tests failed") is still a measurement
+    b.eval_cmd = "echo METRIC: 3; exit 3".into();
+    assert_eq!(
+        run_eval(d.path(), &b, &d.path().join("e0.log"), &cancel).unwrap(),
+        Some(3.0)
+    );
+    // a crash is not
+    for (i, cmd) in ["echo METRIC: 99; exit 127", "echo METRIC: 99; kill -9 $$"]
+        .iter()
+        .enumerate()
+    {
+        b.eval_cmd = (*cmd).into();
+        let err = run_eval(d.path(), &b, &d.path().join(format!("c{i}.log")), &cancel).unwrap_err();
+        assert!(err.to_string().contains("crashed"), "{cmd}: {err}");
+    }
+    // a stray invalid byte before the metric line
+    b.eval_cmd = "printf 'warn \\377\\n'; echo METRIC: 7".into();
+    let m = run_eval(d.path(), &b, &d.path().join("e2.log"), &cancel).unwrap();
+    assert_eq!(m, Some(7.0));
+}
+
+#[test]
+fn a_huge_eval_timeout_in_a_brief_does_not_panic() {
+    let d = tempfile::tempdir().unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut b = brief();
+    b.eval_cmd = "echo METRIC: 5".into();
+    b.eval_timeout_secs = u64::MAX;
+    assert_eq!(
+        run_eval(d.path(), &b, &d.path().join("t.log"), &cancel).unwrap(),
+        Some(5.0)
+    );
+}
+
+#[test]
 fn brief_roundtrips_and_validates() {
     let b = Brief::template();
     let json = serde_json::to_string(&b).unwrap();

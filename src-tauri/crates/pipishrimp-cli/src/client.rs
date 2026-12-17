@@ -159,6 +159,8 @@ pub struct ResumeInfo {
     /// The last few user/assistant messages, oldest first.
     #[serde(default)]
     pub recent: Vec<pipishrimp_protocol::RecentMessage>,
+    #[serde(default)]
+    pub session: Option<SessionSummary>,
 }
 
 struct Inner {
@@ -250,9 +252,35 @@ impl Client {
             .await
     }
 
+    /// Resume by full id, or by the start of one (the footer shows the first 8 characters).
     pub async fn session_resume(&self, session_id: &str) -> Result<ResumeInfo, ClientError> {
-        self.call_typed(method::SESSION_RESUME, json!({"sessionId": session_id}))
-            .await
+        let resume = |id: String| {
+            self.call_typed::<ResumeInfo>(method::SESSION_RESUME, json!({ "sessionId": id }))
+        };
+        let err = match resume(session_id.to_string()).await {
+            Err(ClientError::Rpc(e)) if e.message.starts_with("session not found") => e,
+            other => return other,
+        };
+        if session_id.len() < 4 {
+            return Err(ClientError::Rpc(err));
+        }
+        let mut ids: Vec<String> = self
+            .session_list()
+            .await?
+            .into_iter()
+            .map(|s| s.session_id)
+            .filter(|id| id.starts_with(session_id))
+            .collect();
+        match ids.len() {
+            0 => Err(ClientError::Rpc(err)),
+            1 => resume(ids.remove(0)).await,
+            n => Err(ClientError::Rpc(RpcError {
+                message: format!(
+                    "{n} sessions start with {session_id}: type more of the id (see /sessions)"
+                ),
+                ..err
+            })),
+        }
     }
 
     /// Accepts either a bare array or `{ "sessions": [...] }`.
@@ -602,5 +630,53 @@ mod tests {
             ev.recv().await.is_none(),
             "event stream closes with the connection"
         );
+    }
+}
+
+#[cfg(test)]
+mod resume_prefix_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    fn core(ids: &'static [&'static str]) -> Client {
+        let (t, server_end) = DuplexTransport::pair();
+        let (client, events) = Client::connect(Box::new(t));
+        tokio::spawn(async move {
+            let _keep = events;
+            let (r, mut w) = tokio::io::split(server_end);
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req["params"]["sessionId"].as_str().unwrap_or_default();
+                let m = if req["method"] == "session.list" {
+                    let list: Vec<Value> = ids.iter().map(|i| json!({"sessionId": i})).collect();
+                    json!({"id": req["id"], "result": {"sessions": list}})
+                } else if ids.contains(&id) {
+                    json!({"id": req["id"], "result": {"sessionId": id}})
+                } else {
+                    let message = format!("session not found: {id}");
+                    json!({"id": req["id"], "error": {"code": -32602, "message": message}})
+                };
+                w.write_all(format!("{m}\n").as_bytes()).await.unwrap();
+            }
+        });
+        client
+    }
+
+    #[tokio::test]
+    async fn resume_accepts_a_unique_id_prefix() {
+        let c = core(&["bb83c8f6-cef6", "b535e992-543e", "b535aaaa-1111"]);
+        let id = |r: Result<ResumeInfo, ClientError>| r.map(|i| i.session_id);
+        assert_eq!(id(c.session_resume("bb83").await).unwrap(), "bb83c8f6-cef6");
+        assert_eq!(
+            id(c.session_resume("b535e992-543e").await).unwrap(),
+            "b535e992-543e"
+        );
+        let e = c.session_resume("b535").await.unwrap_err().to_string();
+        assert!(e.contains("2 sessions start with b535"), "{e}");
+        for missing in ["zzzz", "bb", ""] {
+            let e = c.session_resume(missing).await.unwrap_err().to_string();
+            assert!(e.contains("session not found"), "{e}");
+        }
     }
 }

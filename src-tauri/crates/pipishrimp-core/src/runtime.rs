@@ -51,6 +51,8 @@ pub enum RuntimeError {
     InvalidOptions(String),
     #[error("session limit reached ({0} live sessions)")]
     SessionLimit(u32),
+    #[error("session {0} has orchestrator workers still running; wait for them (or stop them) and try again")]
+    WorkersRunning(String),
 }
 
 #[derive(Clone)]
@@ -195,7 +197,8 @@ struct SessionState {
     tools_on: Mutex<HashSet<String>>,
     /// The environment block for the system prompt, per project folder: built once so the
     /// prompt (and its cache) stays the same while the agent switches branches or adds files.
-    env_block: Mutex<Option<(Option<String>, String)>>,
+    #[allow(clippy::type_complexity)] // (folder, can write) -> block
+    env_block: Mutex<Option<((Option<String>, bool), String)>>,
     ledger: Mutex<CompletionLedger>,
     /// Token usage of the most recent turn (also set when it failed).
     last_usage: Mutex<TokenUsage>,
@@ -677,7 +680,9 @@ impl SessionRuntime {
     }
 
     /// Put back the files the session's most recent file-changing turn wrote with write_file or
-    /// edit_file. `Ok(None)` when there is nothing to undo; refused while a turn runs.
+    /// edit_file. `Ok(None)` when there is nothing to undo; refused while a turn runs, or while
+    /// one of the session's workers does (their edits are checkpointed under this session, so the
+    /// newest checkpoint may be a running worker's).
     pub async fn undo_last_turn(
         &self,
         session_id: &str,
@@ -685,6 +690,21 @@ impl SessionRuntime {
         let state = self.ensure_state(session_id).await?;
         if state.active.lock().unwrap().is_some() {
             return Err(RuntimeError::SessionBusy(session_id.to_string()));
+        }
+        // A worker counts until its own turn has ended: one marked cancelled or timed out may
+        // still be writing for a moment.
+        let workers_busy = self.inner.hub.list(session_id).iter().any(|a| {
+            a.status == pipishrimp_protocol::AgentStatus::Running
+                || self
+                    .inner
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .get(&a.session_id)
+                    .is_some_and(|w| w.active.lock().unwrap().is_some())
+        });
+        if workers_busy {
+            return Err(RuntimeError::WorkersRunning(session_id.to_string()));
         }
         let Some(u) = self
             .inner
@@ -928,6 +948,10 @@ impl SessionRuntime {
             Ok(None) => Ok(none("nothing old enough to compact")),
             Err(CompactError::Cancelled) => Ok(none("cancelled")),
             Err(CompactError::Failed(e)) => Err(RuntimeError::Compaction(e)),
+            // A summary that is no smaller than what it replaces is dropped: history stays.
+            Ok(Some(marker)) if marker.after_tokens >= marker.before_tokens => Ok(none(&format!(
+                "nothing to compact yet (~{before} tokens; a summary would not be smaller)"
+            ))),
             Ok(Some(marker)) => {
                 store
                     .append_messages(session_id, std::slice::from_ref(&marker.to_message()))
@@ -1183,7 +1207,10 @@ impl SessionRuntime {
                 });
             }
             Outcome::Failed(error) => {
-                emitter.emit(Event::Error { error });
+                emitter.emit(Event::Error {
+                    error,
+                    token_usage: Some(usage),
+                });
             }
         }
     }
@@ -1232,10 +1259,10 @@ const READ_ONLY_PROMPT: &str =
 (no shell commands, no file edits); do not try to change anything.";
 
 /// Appended to the system prompt of an unattended turn (`TurnOptions::unattended`).
-pub const UNATTENDED_PROMPT: &str = "Nobody can answer questions during this run: if you cannot reproduce the problem, make the most plausible change consistent with the task and the repository's own precedent (changelog, sibling code), state your assumption, and finish.";
+pub const UNATTENDED_PROMPT: &str = "Nobody can answer questions during this run. If the task only asks for an answer (a question, an explanation, a review or a plan), answer it and do not change any file. If it asks for a change or reports a bug to fix and you cannot reproduce the problem, make the most plausible change consistent with the task and the repository's own precedent (changelog, sibling code), state your assumption, and finish.";
 
 /// The one nudge an unattended turn gets when its final answer asks for input and no file changed.
-pub const UNATTENDED_REMINDER: &str = "[pipishrimp check] Nobody can answer this run. Make the most plausible change now (state the assumption), check it, then give the final answer. If the task needs no change, give the final answer without asking anything.";
+pub const UNATTENDED_REMINDER: &str = "[pipishrimp check] Nobody can answer this run. If the task asked you to change or fix something, make the most plausible change now (state the assumption), check it, then give the final answer. If it only asked a question or needs no change, give the final answer without changing anything and without asking anything.";
 
 /// Apply a turn's tool allowlist to the advertised tool specs. Orchestrator
 /// tools are exempt: they only appear when orchestrator mode is on for the turn.
@@ -1545,7 +1572,7 @@ impl TurnCtx {
             match self.rt.inner.hub.take_results_message(&self.state.id) {
                 Some((block, n)) => {
                     self.emitter.emit(Event::StatusUpdate {
-                        message: format!("{n} agent result(s) delivered to the orchestrator"),
+                        message: format!("{n} agent result(s) {AGENT_RESULTS_DELIVERED}"),
                     });
                     text = if text.trim().is_empty() {
                         block
@@ -1657,9 +1684,16 @@ impl TurnCtx {
                 command_outputs: vec![],
                 stalled: stall.stalled,
             };
+            // First line: the reasons. Then what the failing commands printed, for the client
+            // to show (`run -q` has nothing else to say why it exited 1).
+            let mut detail = reasons.join("; ");
+            let tail = crate::completion::acceptance_failure_tail(&acceptance);
+            if !tail.is_empty() {
+                detail = format!("{detail}\n{tail}");
+            }
             self.emitter.emit(Event::CompletionUpdate {
                 state: CompletionState::Rejected,
-                detail: Some(reasons.join("; ")),
+                detail: Some(detail),
             });
             return Outcome::Failed(err.to_string());
         }
@@ -1706,6 +1740,9 @@ impl TurnCtx {
             .unwrap_or(self.rt.inner.config.max_tool_rounds);
         let mut rounds_here = 0u32;
         let warn_at = round_budget_warning_at(max_rounds);
+        // The round-budget note for the next request: a message of its own, never part of a tool
+        // result and never stored, so no tool content can pass for it.
+        let mut round_note: Option<String> = None;
         // Calls that failed this turn, by tool and arguments: (failures, last error).
         let mut failed_calls: HashMap<(String, String), (u32, String)> = HashMap::new();
         loop {
@@ -1730,13 +1767,14 @@ impl TurnCtx {
             }
             if self.rt.inner.config.environment_prompt && !crate::envinfo::disabled() {
                 let folder = self.state.meta.lock().unwrap().project_folder.clone();
+                let key = (folder.clone(), self.can_write(false));
                 let block = {
                     let mut cached = self.state.env_block.lock().unwrap();
                     match &*cached {
-                        Some((f, b)) if *f == folder => b.clone(),
+                        Some((k, b)) if *k == key => b.clone(),
                         _ => {
-                            let b = crate::envinfo::system_block(folder.as_deref());
-                            *cached = Some((folder.clone(), b.clone()));
+                            let b = crate::envinfo::system_block(folder.as_deref(), key.1);
+                            *cached = Some((key, b.clone()));
                             b
                         }
                     }
@@ -1774,10 +1812,14 @@ impl TurnCtx {
             if let Err(end) = self.prepare_context(&model, system.as_deref()).await {
                 return end;
             }
+            let mut messages = self.ctx.view(self.trunc_upto);
+            if let Some(note) = round_note.take() {
+                messages.push(ChatMessage::user(note));
+            }
             let request = ChatRequest {
                 model,
                 system,
-                messages: self.ctx.view(self.trunc_upto),
+                messages,
                 // Still offered past the limit: a history with tool calls but no tool definitions
                 // is refused by some providers. Calls made now are dropped below, never run.
                 tools: self.offered_specs(),
@@ -1814,6 +1856,14 @@ impl TurnCtx {
                     }
                     Some(Ok(LlmChunk::Reasoning(t))) => {
                         self.emitter.emit(Event::ReasoningDelta { content: t });
+                    }
+                    Some(Ok(LlmChunk::Restart(why))) => {
+                        // Only the retry's text is the reply that is stored and answered.
+                        text.clear();
+                        calls.clear();
+                        self.emitter.emit(Event::StatusUpdate {
+                            message: format!("{MODEL_RETRY_PREFIX}{why}"),
+                        });
                     }
                     Some(Ok(LlmChunk::ToolCall(c))) => {
                         // Observers see the call as it will run (after path rewrites). Past the
@@ -1946,13 +1996,13 @@ impl TurnCtx {
             }
             rounds_here += 1;
             self.tool_rounds += 1;
-            let round_note = if rounds_here >= max_rounds {
+            round_note = if rounds_here >= max_rounds {
                 Some(format!(
-                    "this was the last tool round of this turn ({max_rounds}). No more tools: reply now with what is done, what is left, and the files you changed.]"
+                    "[pipishrimp: this was the last tool round of this turn ({max_rounds}). No more tools: reply now with what is done, what is left, and the files you changed.]"
                 ))
             } else if Some(rounds_here) == warn_at {
                 Some(format!(
-                    "{} tool rounds left in this turn. Finish the essential part, verify it, and wrap up.]",
+                    "[pipishrimp: {} tool rounds left in this turn. Finish the essential part, verify it, and wrap up.]",
                     max_rounds - rounds_here
                 ))
             } else {
@@ -1966,10 +2016,7 @@ impl TurnCtx {
                 }
                 let key = (call.name.clone(), canonical_args(&call.arguments));
                 if let Some((n, last)) = failed_calls.get(&key).filter(|(n, _)| *n >= 2) {
-                    let mut content = repeated_failure_message(*n, last);
-                    if let Some(note) = round_note.as_ref().filter(|_| i + 1 == calls.len()) {
-                        content = format!("{content}{ROUND_NOTE_SEP}{note}");
-                    }
+                    let content = repeated_failure_message(*n, last);
                     self.emitter.emit(Event::StatusUpdate {
                         message: format!(
                             "skipped a repeat of a {} call that already failed {n} times",
@@ -2086,12 +2133,7 @@ impl TurnCtx {
                     // earlier failures may pass now.
                     failed_calls.clear();
                 }
-                // The note is for the model only: clients parse results (a command's JSON
-                // envelope) and must see them as the tool returned them.
-                let mut for_model = match round_note.as_ref().filter(|_| i + 1 == calls.len()) {
-                    Some(note) => format!("{content}{ROUND_NOTE_SEP}{note}"),
-                    None => content.clone(),
-                };
+                let mut for_model = content.clone();
                 if i + 1 == calls.len() {
                     // Messages the user sent during this round go with its last result.
                     let inbox = std::mem::take(&mut *self.state.inbox.lock().unwrap());
@@ -2525,6 +2567,14 @@ pub fn finish_check(
 
 /// `status_update` when the finish check asked for one more step: the answer that follows
 /// replaces the one before it.
+/// End of the `status_update` that opens an orchestrator continuation turn ("2 agent result(s)
+/// delivered to the orchestrator"); clients waiting for that turn key on it.
+pub const AGENT_RESULTS_DELIVERED: &str = "delivered to the orchestrator";
+
+/// Start of the `status_update` sent when the model is asked again (the reason follows): the text
+/// shown since the last step belonged to the dropped attempt and is replaced by what follows.
+pub const MODEL_RETRY_PREFIX: &str = "asking the model again (the text above is replaced): ";
+
 pub const FINISH_CHECK_STATUS: &str = "checking the answer: one more step";
 
 /// `status_update` when a `turn.inject` message reached the model.
@@ -2532,8 +2582,9 @@ pub const INJECTED_STATUS: &str = "your message was passed to the agent";
 /// `status_update` prefix for `turn.inject` messages the turn ended without: the text follows.
 pub const NOT_INJECTED_PREFIX: &str = "not delivered (the turn ended first): ";
 
-/// Separates a tool result from the round-budget note appended for the model. Clients that
-/// re-render stored results strip it with [`strip_round_note`].
+/// Starts what the core appends to a stored tool result for the model (messages the user sent
+/// meanwhile; in history from older versions also the round-budget note, which is now a message of
+/// its own). Clients that re-render stored results strip it with [`strip_round_note`].
 pub const ROUND_NOTE_SEP: &str = "\n\n[pipishrimp: ";
 
 /// A stored tool result without the round-budget note the core added for the model.

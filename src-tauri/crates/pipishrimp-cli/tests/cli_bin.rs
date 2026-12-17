@@ -152,14 +152,18 @@ async fn human_output_is_clean_and_engine_is_quiet() {
     );
     let lines: Vec<&str> = err.lines().collect();
     assert_eq!(
-        lines[0], "  \u{2713} execute_command echo hi > out.txt",
+        lines[0], "  \u{2026} execute_command echo hi > out.txt",
+        "a command is announced when it starts: {err}"
+    );
+    assert_eq!(
+        lines[1], "  \u{2713} execute_command echo hi > out.txt",
         "{err}"
     );
     assert!(
-        lines[1].starts_with("\u{2713} complete \u{b7} 1,220 in / 8 out tokens \u{b7} "),
+        lines[2].starts_with("\u{2713} complete \u{b7} 1,220 in / 8 out tokens \u{b7} "),
         "{err}"
     );
-    assert_eq!(lines.len(), 2, "{err}");
+    assert_eq!(lines.len(), 3, "{err}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -227,9 +231,7 @@ async fn retired_model_error_gets_a_hint() {
     assert_eq!(o.status.code(), Some(1));
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(
-        err.contains(
-            "hint: your configured model \"fake-model\" is unavailable. Run `pipishrimp models`"
-        ),
+        err.contains("hint: the model \"fake-model\" is unavailable. Run `pipishrimp models`"),
         "{err}"
     );
 }
@@ -1051,6 +1053,65 @@ async fn run_continue_and_session_pick_up_a_conversation() {
     assert!(
         body.contains("PINEAPPLE") && body.contains("which word?") && body.contains("and now?")
     );
+}
+
+/// Continuing a session whose folder was deleted is refused before the model is called.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn run_refuses_a_session_whose_folder_was_deleted() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(final_turn())
+        .mount(&server)
+        .await;
+    let (cfg, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let work = tempfile::tempdir().unwrap();
+    let gone = work.path().join("gone-project");
+    std::fs::create_dir(&gone).unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        format!(
+            "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let run = |dir: &std::path::Path, args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pipishrimp"));
+        c.args(["run", "hi", "--no-plugins", "--json"])
+            .args(args)
+            .current_dir(dir)
+            .env("HOME", data.path())
+            .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+            .env("PIPI_SHRIMP_DATA_DIR", data.path())
+            .env("OPENAI_API_KEY", "sk-fake")
+            .stdin(Stdio::null());
+        c
+    };
+    let last = |o: &std::process::Output| -> serde_json::Value {
+        let text = String::from_utf8_lossy(&o.stdout);
+        serde_json::from_str(text.lines().last().unwrap()).unwrap()
+    };
+    let first = run(&gone, &[]).output().await.unwrap();
+    assert_eq!(first.status.code(), Some(0));
+    let sid = last(&first)["sessionId"].as_str().unwrap().to_string();
+    let calls = server.received_requests().await.unwrap().len();
+    std::fs::remove_dir_all(&gone).unwrap();
+
+    let out = run(work.path(), &["--session", &sid])
+        .output()
+        .await
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains("gone-project") && err.contains("no longer exists"),
+        "{err}"
+    );
+    let v = last(&out);
+    assert_eq!(v["exitCode"].as_i64(), Some(2));
+    assert!(v["error"].as_str().unwrap().contains("gone-project"), "{v}");
+    assert_eq!(server.received_requests().await.unwrap().len(), calls);
 }
 
 /// `run -C <dir>` works in that folder (its AGENTS.md, tools and session folder) and

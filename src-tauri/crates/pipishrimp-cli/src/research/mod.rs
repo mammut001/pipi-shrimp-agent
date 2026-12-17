@@ -341,7 +341,7 @@ impl Agent for ExeAgent {
             }
         };
         let _live = LiveAgent::new(child.id());
-        let deadline = Instant::now() + Duration::from_secs(self.timeout_secs);
+        let deadline = Instant::now() + Duration::from_secs(self.timeout_secs.min(MAX_RUN_SECS));
         let status = loop {
             if let Some(st) = child.try_wait()? {
                 break st;
@@ -384,6 +384,10 @@ fn kill_group(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// Longest an agent or an eval may run (a week); a larger number in a brief is read as this (adding it
+/// to the clock would panic).
+const MAX_RUN_SECS: u64 = 7 * 24 * 60 * 60;
+
 /// Run `eval_cmd` in `wt`; output goes to `log_path`. Killed (whole group) on timeout.
 fn run_eval(wt: &Path, brief: &Brief, log_path: &Path, cancel: &AtomicBool) -> Result<Option<f64>> {
     let log = std::fs::File::create(log_path)?;
@@ -397,10 +401,12 @@ fn run_eval(wt: &Path, brief: &Brief, log_path: &Path, cancel: &AtomicBool) -> R
         cmd.process_group(0);
     }
     let mut child = cmd.spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(brief.eval_timeout_secs);
-    loop {
-        if child.try_wait()?.is_some() {
-            break;
+    // Registered like an agent: a second Ctrl-C, SIGTERM or SIGHUP takes its process group down too.
+    let _live = LiveAgent::new(child.id());
+    let deadline = Instant::now() + Duration::from_secs(brief.eval_timeout_secs.min(MAX_RUN_SECS));
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
         }
         let timed_out = Instant::now() >= deadline;
         if timed_out || cancel.load(Ordering::SeqCst) {
@@ -411,8 +417,19 @@ fn run_eval(wt: &Path, brief: &Brief, log_path: &Path, cancel: &AtomicBool) -> R
             bail!("eval cancelled");
         }
         std::thread::sleep(Duration::from_millis(100));
+    };
+    // An eval that crashed is not a measurement, even if it printed a METRIC line before it died
+    // (a run that aborts half way can print a flattering partial number): killed by a signal, or
+    // the shell could not run it (126 not executable, 127 not found, 128+ a fatal signal).
+    // Exit codes 1..=125 are the eval's own verdict (e.g. "12 tests failed" with METRIC: 12), so
+    // its metric stands.
+    if status.code().is_none_or(|c| c >= 126) {
+        bail!("eval crashed or could not run ({status}); see its log");
     }
-    let text = std::fs::read_to_string(log_path).unwrap_or_default();
+    // Lossy: one stray non-UTF-8 byte in the output must not hide the METRIC line.
+    let text = std::fs::read(log_path)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
     Ok(parse_metric(&text, &brief.metric_prefix))
 }
 
@@ -623,10 +640,24 @@ pub fn run_loop(
             break format!("reached maxExperiments ({})", brief.max_experiments);
         }
         if stale >= brief.patience {
-            break format!(
-                "plateau: {} experiments in a row without improvement",
-                brief.patience
-            );
+            // Say so when the streak was errors (agent crashed, commit failed, eval failed or
+            // printed nothing) rather than measured experiments that did not beat the best.
+            let all_failed = log
+                .iter()
+                .rev()
+                .take(brief.patience as usize)
+                .all(|e| e.outcome == Outcome::Failed);
+            break if all_failed {
+                format!(
+                    "plateau: {} experiments in a row without improvement (all {} were errors - agent, commit or eval failures, see the log - not measured results)",
+                    brief.patience, brief.patience
+                )
+            } else {
+                format!(
+                    "plateau: {} experiments in a row without improvement",
+                    brief.patience
+                )
+            };
         }
         n += 1;
         let t = Instant::now();
@@ -649,6 +680,13 @@ pub fn run_loop(
         };
         let mut keep = false;
         match agent.attempt(&wt, &prompt) {
+            Err(_) if cancel.load(Ordering::SeqCst) => {
+                // Interrupted (the agent stops with an error): not an experiment result either.
+                git::worktree_remove(repo, &wt);
+                git::branch_delete(repo, &branch);
+                n -= 1;
+                break "interrupted".to_string();
+            }
             Err(e) => entry.summary = format!("agent error: {e}"),
             Ok(text) => {
                 entry.summary = summary_of(&text);
@@ -659,7 +697,12 @@ pub fn run_loop(
                     n -= 1;
                     break "interrupted".to_string();
                 } else {
-                    match git::commit_all(&wt, &format!("research exp {n}: {}", entry.summary)) {
+                    match git::commit_all(
+                        &wt,
+                        &format!("research exp {n}: {}", entry.summary),
+                        &best_commit,
+                        &branch,
+                    ) {
                         Err(e) => entry.summary = format!("{} [commit failed: {e}]", entry.summary),
                         Ok(None) => entry.outcome = Outcome::NoChange,
                         Ok(Some(commit)) => {

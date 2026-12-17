@@ -223,6 +223,16 @@ impl ProviderAdapter for AnthropicAdapter {
                 }
                 events.push(StreamEvent::Done);
             }
+            // An error sent inside a 200 stream (`overloaded_error`, ...): it ends the answer and
+            // must not read as an empty but complete one.
+            "error" => {
+                let e = &json["error"];
+                let kind = e["type"].as_str().unwrap_or("error");
+                let message = e["message"]
+                    .as_str()
+                    .unwrap_or("the provider ended the stream");
+                events.push(StreamEvent::Error(format!("{kind}: {message}")));
+            }
             _ => {}
         }
 

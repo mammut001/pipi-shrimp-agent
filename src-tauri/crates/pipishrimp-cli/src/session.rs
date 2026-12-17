@@ -197,13 +197,34 @@ pub async fn start_with(
         apply_provider(client, r).await?;
     }
     let info = client.session_resume(&id).await?;
-    Ok((
-        id.clone(),
-        Some(format!(
-            "continuing session {id} ({} earlier messages)",
-            info.message_count
-        )),
-    ))
+    // `--session` may have been given the start of an id.
+    let id = info.session_id;
+    let elsewhere = info.session.as_ref().filter(|s| !in_this_folder(s));
+    let note = continuing_note(
+        &id,
+        info.message_count,
+        elsewhere.and_then(|s| s.project_folder.as_deref()),
+    );
+    Ok((id, Some(note)))
+}
+
+/// Why a continued session cannot run: its tools work in a folder that no longer exists.
+pub async fn missing_folder(client: &Client, id: &str) -> Option<String> {
+    let sessions = client.session_list().await.ok()?;
+    let s = sessions.into_iter().find(|s| s.session_id == id)?;
+    let folder = s.project_folder.filter(|f| !f.is_empty())?;
+    (!std::path::Path::new(&folder).is_dir()).then(|| {
+        format!("session {id} works in {folder}, which no longer exists; restore that folder or start a new session")
+    })
+}
+
+/// `run --session <id>` from another folder: the tools run in the session's folder, so say which.
+fn continuing_note(id: &str, messages: u64, other_folder: Option<&str>) -> String {
+    let note = format!("continuing session {id} ({messages} earlier messages)");
+    match other_folder {
+        Some(f) => format!("{note}\nthis session works in {f}, not the current folder"),
+        None => note,
+    }
 }
 
 pub async fn start(
@@ -269,6 +290,18 @@ mod tests {
         );
         assert!(!p.contains("project-context"));
         assert!(l.plugins().expand_command("/review x").is_some());
+    }
+
+    #[test]
+    fn continuing_note_names_a_folder_that_is_not_the_current_one() {
+        assert_eq!(
+            continuing_note("abc", 2, None),
+            "continuing session abc (2 earlier messages)"
+        );
+        assert_eq!(
+            continuing_note("abc", 2, Some("/tmp/a")),
+            "continuing session abc (2 earlier messages)\nthis session works in /tmp/a, not the current folder"
+        );
     }
 
     // ---- connect sequence, against a scripted in-memory core ----

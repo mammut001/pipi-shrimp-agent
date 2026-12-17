@@ -126,7 +126,11 @@ fn convert_messages(request: &ChatRequest) -> (Vec<Message>, Option<String>) {
                 } else {
                     m.content.clone()
                 };
-                let mut msg = plain("user", format!("__TOOL_RESULT__:{id}:{body}"));
+                // The id travels in `tool_call_id`. The engine strips everything up to the first ':'
+                // after the prefix, so an id that itself holds one (`functions.get_weather:0`) must
+                // not be written into the text: the prefix then carries an empty id.
+                let text_id = if id.contains(':') { "" } else { id.as_str() };
+                let mut msg = plain("user", format!("__TOOL_RESULT__:{text_id}:{body}"));
                 msg.tool_call_id = Some(id);
                 if !m.images.is_empty() {
                     msg.attachments = Some(m.images.iter().map(attachment).collect());
@@ -310,10 +314,17 @@ impl LlmClient for EngineLlmClient {
                             && e.to_string().contains("malformed_tool_call") =>
                     {
                         malformed_retries += 1;
+                        // The dropped attempt's text already streamed: the core discards it.
+                        let _ = tx.send(Ok(LlmChunk::Restart(
+                            "the reply had a malformed tool call".into(),
+                        )));
                     }
                     // A model we guessed reads images may not: retry once without them.
                     Err(e) if mentions_images(&e.to_string()) && drop_images(&mut messages) => {
                         refuses_images().lock().unwrap().insert(image_key.clone());
+                        let _ = tx.send(Ok(LlmChunk::Restart(
+                            "the model does not read images; sent again without them".into(),
+                        )));
                     }
                     _ => break attempt,
                 }
@@ -377,6 +388,34 @@ mod tests {
     use pipishrimp_core::{ChatMessage, ToolSpec};
     use pipishrimp_protocol::RiskLevel;
     use wiremock::matchers::{header, method, path};
+
+    #[test]
+    fn a_tool_call_id_with_a_colon_does_not_eat_the_result() {
+        let req = ChatRequest {
+            model: None,
+            system: None,
+            messages: vec![
+                ChatMessage::assistant(
+                    "",
+                    vec![pipishrimp_protocol::ToolCall {
+                        id: "functions.get_weather:0".into(),
+                        name: "get_weather".into(),
+                        arguments: "{}".into(),
+                    }],
+                ),
+                ChatMessage::tool_result("functions.get_weather:0", "sunny: 21C", false),
+            ],
+            tools: vec![],
+            provider: None,
+            effort: None,
+        };
+        let (out, _) = convert_messages(&req);
+        let m = out.last().unwrap();
+        assert_eq!(m.tool_call_id.as_deref(), Some("functions.get_weather:0"));
+        // what the engine's stripper leaves is exactly the output
+        let rest = m.content.strip_prefix("__TOOL_RESULT__:").unwrap();
+        assert_eq!(&rest[rest.find(':').unwrap() + 1..], "sunny: 21C");
+    }
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn sse(lines: &[&str]) -> ResponseTemplate {

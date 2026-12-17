@@ -257,6 +257,40 @@ async fn headless_expands_plugin_commands_and_lists_skills() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn headless_refuses_a_mistyped_plugin_command() {
+    let d = dirs();
+    install_fixture(&d).await;
+    let (code, err, bodies) = run_prompt(&d, "/reveiw", &[]).await;
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("did you mean /review?"), "{err}");
+    assert!(bodies.is_empty(), "the model must not be called");
+
+    // Chinese has no spaces: the text after the name is not part of a typo
+    let (code, err, bodies) = run_prompt(&d, "/review代码", &[]).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("did you mean") && !bodies.is_empty(), "{err}");
+
+    // with more text it may well be a message about a route or an endpoint: hint, never stop
+    for prompt in [
+        "/preview returns a 500, find out why",
+        "/reveiw the auth module",
+    ] {
+        let (code, err, bodies) = run_prompt(&d, prompt, &[]).await;
+        assert_eq!(code, 0, "{err}");
+        assert!(err.contains("did you mean /review?"), "{err}");
+        assert!(bodies.iter().any(|b| b.contains(prompt)), "{prompt}");
+    }
+
+    // a path, and a word close to no command, still go to the model
+    for prompt in ["/etc/hosts what is in it", "/frobnicate the logs"] {
+        let (code, err, bodies) = run_prompt(&d, prompt, &[]).await;
+        assert_eq!(code, 0, "{err}");
+        assert!(!err.contains("did you mean"), "{err}");
+        assert!(bodies.iter().any(|b| b.contains(prompt)), "{prompt}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_plugins_flag_and_env_disable_everything() {
     let d = dirs();
     install_fixture(&d).await;

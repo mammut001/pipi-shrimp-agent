@@ -183,7 +183,10 @@ impl From<reqwest::Error> for ClaudeHttpError {
 }
 
 pub fn map_http_status(status: u16, body: Option<&str>) -> ClaudeHttpError {
-    let sanitized = body.map(sanitize_provider_message);
+    // An empty body says nothing: fall back to text that carries the status.
+    let sanitized = body
+        .map(sanitize_provider_message)
+        .filter(|m| !m.is_empty());
     match status {
         400 | 422 => ClaudeHttpError::Validation {
             field: "request".to_string(),
@@ -202,7 +205,10 @@ pub fn map_http_status(status: u16, body: Option<&str>) -> ClaudeHttpError {
         },
         _ => ClaudeHttpError::Provider {
             provider: "http".to_string(),
-            message: sanitized.unwrap_or_else(|| format!("HTTP {}", status)),
+            message: match sanitized {
+                Some(body) => format!("HTTP {status}: {body}"),
+                None => format!("HTTP {status}"),
+            },
         },
     }
 }
@@ -267,17 +273,29 @@ pub fn sanitize_provider_message(message: &str) -> String {
     let redacted = BEARER_TOKEN_RE.replace_all(&redacted, "Bearer [redacted]");
     let redacted = API_KEY_RE.replace_all(&redacted, "[redacted]");
 
-    redacted
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_string()
+    // The whole message on one line (a pretty-printed JSON body used to shrink to "{"), capped.
+    let one_line = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    one_line.chars().take(MAX_PROVIDER_MESSAGE_CHARS).collect()
 }
+
+const MAX_PROVIDER_MESSAGE_CHARS: usize = 600;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pretty_printed_error_body_keeps_its_message() {
+        let body = "{\n  \"error\": {\n    \"message\": \"credit balance is too low\"\n  }\n}";
+        let s = sanitize_provider_message(body);
+        assert!(s.contains("credit balance is too low"), "{s}");
+        assert!(!s.contains('\n'));
+        assert!(sanitize_provider_message("\n\nrate limited").contains("rate limited"));
+        assert!(
+            sanitize_provider_message(&"x".repeat(5000)).chars().count()
+                <= MAX_PROVIDER_MESSAGE_CHARS
+        );
+    }
 
     #[test]
     fn maps_timeout_and_network_errors() {
@@ -354,6 +372,20 @@ mod tests {
         // No mention of retry → None
         let body = r#"{"error":"something else"}"#;
         assert_eq!(extract_retry_after(Some(body)), None);
+    }
+
+    #[test]
+    fn provider_errors_keep_the_status() {
+        for body in [None, Some(""), Some(" \n ")] {
+            assert_eq!(
+                map_http_status(404, body).to_string(),
+                "provider http error: HTTP 404"
+            );
+        }
+        assert_eq!(
+            map_http_status(404, Some("no such route")).to_string(),
+            "provider http error: HTTP 404: no such route"
+        );
     }
 
     #[test]

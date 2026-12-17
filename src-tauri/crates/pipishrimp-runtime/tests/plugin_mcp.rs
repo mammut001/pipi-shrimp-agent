@@ -531,6 +531,8 @@ async fn crash_mid_call_then_restart_then_failed_after_the_budget() {
         notices[0].starts_with(NOTICE_PREFIX) && notices[0].contains("echo-mcp/tools"),
         "{notices:?}"
     );
+    // the first crash is the one the user hears about: it says where the stderr went
+    assert!(notices[0].contains("(log: "), "{notices:?}");
     assert!(rig.exec.take_notices().is_empty());
 }
 

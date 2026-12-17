@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 
 use crate::manifest::{valid_plugin_name, Manifest};
 use crate::package::{copy_tree, scan, sha256_tree};
-use crate::state::{load_lock, load_state, save_lock, save_state, LockEntry, Paths, PluginState};
+use crate::state::{
+    load_lock, load_state, lock_state, save_lock, save_state, LockEntry, Paths, PluginState,
+};
 
 /// How the install question is answered. Always asked, also in turbo mode.
 pub enum Consent<'a> {
@@ -114,7 +116,8 @@ pub fn consent_text(v: &ConsentView<'_>) -> String {
     }
     let mut s = format!("Install plugin \"{}\" {}\n", v.name, v.version);
     if !v.description.is_empty() {
-        s.push_str(&format!("  {}\n", v.description));
+        // one line: a newline in a manifest's description must not fake the lines below it
+        s.push_str(&format!("  {}\n", v.description.replace(['\n', '\r'], " ")));
     }
     s.push_str(&format!("  source:     {}\n", v.source));
     if let Some(sig) = &v.signature {
@@ -262,33 +265,66 @@ pub fn install(
         return Ok(None);
     }
 
+    // A lock that cannot be read is not replaced by one with only this plugin (every other
+    // plugin's checksum and source would be lost): stop before anything changes.
+    let _state_lock = lock_state(paths)?;
+    let mut lock = load_lock(paths)?;
+    let mut state = load_state(paths)?;
     let plugin_dir = paths.plugin_dir(&name);
     fs::create_dir_all(&plugin_dir)?;
-    if exists {
-        remove_version_dir(&target)?;
+    // The new copy is made and checked next to the old one first; the installed version is
+    // replaced only once it is ready (a failed copy used to leave no version at all).
+    let tmp = plugin_dir.join(format!(".install-{version}-{}", std::process::id()));
+    if fs::symlink_metadata(&tmp).is_ok() {
+        remove_version_dir(&tmp)?;
     }
-    if opts.link {
+    let staged: Result<()> = if opts.link {
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&canon_src, &target)?;
-    } else {
-        let tmp = plugin_dir.join(format!(".install-{version}-{}", std::process::id()));
-        if tmp.exists() {
-            fs::remove_dir_all(&tmp)?;
+        {
+            std::os::unix::fs::symlink(&canon_src, &tmp).map_err(Into::into)
         }
-        let res = copy_tree(&canon_src, &tmp).and_then(|_| {
+        #[cfg(not(unix))]
+        {
+            Err(anyhow!("--link needs a unix system"))
+        }
+    } else {
+        copy_tree(&canon_src, &tmp).and_then(|_| {
             let copied = sha256_tree(&tmp)?;
             if copied != sha {
                 bail!("package changed while it was being copied; try again");
             }
-            fs::rename(&tmp, &target).map_err(Into::into)
-        });
-        if let Err(e) = res {
-            let _ = fs::remove_dir_all(&tmp);
-            return Err(e);
+            Ok(())
+        })
+    };
+    // Swap: the old version is moved aside, the new one moved in, the old one deleted last; on a
+    // failure the old one is put back, so the plugin is never left half there.
+    let backup = plugin_dir.join(format!(".old-{version}-{}", std::process::id()));
+    let res = staged.and_then(|_| {
+        if fs::symlink_metadata(&backup).is_ok() {
+            remove_version_dir(&backup)?;
         }
+        let moved_aside = exists && fs::rename(&target, &backup).is_ok();
+        if exists && !moved_aside {
+            bail!("cannot replace the installed version {version}: it could not be moved aside");
+        }
+        match fs::rename(&tmp, &target) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if moved_aside {
+                    let _ = fs::rename(&backup, &target);
+                }
+                Err(e.into())
+            }
+        }
+    });
+    if let Err(e) = res {
+        let _ = remove_version_dir(&tmp);
+        return Err(e);
+    }
+    if fs::symlink_metadata(&backup).is_ok() {
+        let _ = remove_version_dir(&backup);
     }
 
-    let mut lock = load_lock(paths).unwrap_or_default();
     lock.plugins
         .retain(|e| !(e.name == name && e.version == version));
     lock.plugins.push(LockEntry {
@@ -304,7 +340,6 @@ pub fn install(
         archive_sha256: opts.extra.archive_sha256.clone(),
         verified_by: opts.extra.verified_by.clone(),
     });
-    let mut state = load_state(paths)?;
     // An update or reinstall keeps the user's `plugin env` settings.
     let env = state
         .plugins
@@ -340,6 +375,7 @@ pub(crate) fn remove_version_dir(p: &Path) -> Result<()> {
 }
 
 pub fn set_enabled(paths: &Paths, name: &str, enabled: bool) -> Result<()> {
+    let _state_lock = lock_state(paths)?;
     let mut state = load_state(paths)?;
     let st = state
         .plugins
@@ -357,6 +393,7 @@ pub fn set_env(
     set: &[(String, String)],
     unset: &[String],
 ) -> Result<std::collections::BTreeMap<String, String>> {
+    let _state_lock = lock_state(paths)?;
     let mut state = load_state(paths)?;
     let st = state
         .plugins
@@ -393,27 +430,49 @@ pub fn remove(paths: &Paths, name: &str) -> Result<()> {
     if !valid_plugin_name(name) {
         bail!("invalid plugin name '{name}'");
     }
+    let _state_lock = lock_state(paths)?;
     let mut state = load_state(paths)?;
     if state.plugins.remove(name).is_none() {
         bail!("plugin '{name}' is not installed");
     }
-    let mut lock = load_lock(paths).unwrap_or_default();
+    let mut lock = load_lock(paths)?;
     lock.plugins.retain(|e| e.name != name);
     save_state(paths, &state)?;
     save_lock(paths, &lock)?;
     let dir = paths.plugin_dir(name);
+    // The plugin is already out of the list; say so if its files could not all be deleted
+    // (a locked file on Windows, a read-only folder) instead of reporting a clean removal.
+    let mut first_error: Option<String> = None;
+    let mut note = |what: &Path, e: std::io::Error| {
+        if first_error.is_none() {
+            first_error = Some(format!("{}: {e}", what.display()));
+        }
+    };
     if let Ok(rd) = fs::read_dir(&dir) {
         for e in rd.flatten() {
             let p = e.path();
-            let _ = match fs::symlink_metadata(&p) {
+            let r = match fs::symlink_metadata(&p) {
                 Ok(m) if m.file_type().is_dir() => fs::remove_dir_all(&p),
                 Ok(_) => fs::remove_file(&p),
                 Err(_) => Ok(()),
             };
+            if let Err(err) = r {
+                note(&p, err);
+            }
         }
-        let _ = fs::remove_dir(&dir);
+        if let Err(err) = fs::remove_dir(&dir) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                note(&dir, err);
+            }
+        }
     }
-    Ok(())
+    match first_error {
+        None => Ok(()),
+        Some(e) => bail!(
+            "'{name}' is removed from the plugin list, but its files could not all be deleted ({e}); delete {} by hand",
+            dir.display()
+        ),
+    }
 }
 
 #[cfg(test)]

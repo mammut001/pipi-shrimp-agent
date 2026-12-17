@@ -160,6 +160,47 @@ pub fn headless_hint(prompt: &str) -> Option<String> {
     Some(pipishrimp_plugins::suggest::headless_hint(&word, &plugin))
 }
 
+/// The installed command a mistyped `/name` was probably meant to be. `None` when the first word
+/// is a path, a known command, or not close to any command: the prompt is plain text then.
+pub fn command_typo(prompt: &str, plugins: &pipishrimp_plugins::PluginRegistry) -> Option<String> {
+    let word = prompt.split_whitespace().next()?;
+    let typed = word.strip_prefix('/')?;
+    // Command names are ASCII; anything else is text, such as `/review` run into Chinese.
+    let name_like = |c: char| c.is_ascii_alphanumeric() || "-_:".contains(c);
+    if typed.is_empty() || !typed.chars().all(name_like) || std::path::Path::new(word).exists() {
+        return None;
+    }
+    let commands = plugins.commands();
+    if commands
+        .iter()
+        .any(|c| c.name == typed || c.qualified_name == typed)
+        || reserved_commands().iter().any(|n| n == typed)
+        || typed == "init"
+    {
+        return None;
+    }
+    commands
+        .iter()
+        .map(|c| {
+            if c.ambiguous {
+                &c.qualified_name
+            } else {
+                &c.name
+            }
+        })
+        .filter_map(|name| {
+            let allowed = match name.chars().count() {
+                0..=2 => 0,
+                3..=5 => 1,
+                _ => 2,
+            };
+            let d = crate::tui::commands::edit_distance(typed, name);
+            (d <= allowed).then_some((d, name))
+        })
+        .min()
+        .map(|(_, name)| name.clone())
+}
+
 /// [`suggest_ctx`] for this process; `None` when plugins are disabled (`--no-plugins`).
 pub fn process_suggest_ctx() -> Option<pipishrimp_plugins::suggest::SuggestCtx> {
     if pipishrimp_plugins::truthy(
@@ -280,7 +321,11 @@ pub fn install_cmd(
         }
         Err(e) => {
             let _ = writeln!(err, "error: {e:#}");
-            if refused {
+            // 2 only for the missing confirmation; a broken or incompatible plugin is a failure (1).
+            if refused
+                && e.to_string()
+                    .starts_with("refusing to install without confirmation")
+            {
                 2
             } else {
                 1
@@ -576,6 +621,38 @@ mod tests {
         for n in ["diff", "mode", "export", "goal", "cd", "permissions"] {
             assert!(r.iter().any(|x| x == n), "{n}");
         }
+    }
+
+    #[test]
+    fn a_broken_plugin_is_a_failure_not_a_missing_confirmation() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: t.path().join("cfg"),
+            data_dir: t.path().join("data"),
+        };
+        let broken = t.path().join("broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("plugin.toml"), "this is not a manifest = [").unwrap();
+        let run = |src: &std::path::Path| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = install_cmd(
+                &paths,
+                src,
+                (false, false, false),
+                false,
+                &mut std::io::empty(),
+                &mut out,
+                &mut err,
+            );
+            (code, String::from_utf8(err).unwrap())
+        };
+        let (code, err) = run(&broken);
+        assert_eq!(code, 1, "{err}");
+        // A valid plugin without --yes and without a terminal: the confirmation is missing (2).
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pipishrimp-plugins/tests/fixtures/docs-skills");
+        let (code, err) = run(&fixture);
+        assert_eq!(code, 2, "{err}");
     }
 
     #[test]

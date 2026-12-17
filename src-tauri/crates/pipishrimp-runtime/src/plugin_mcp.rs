@@ -734,7 +734,15 @@ impl ServerHandle {
             if message.starts_with("MCP server '") {
                 message.to_string()
             } else {
-                format!("MCP server '{}' has a problem: {message}", self.label())
+                // what the server printed before it died is only in its log
+                let log = match &self.sup {
+                    Ok(s) => format!(" (log: {})", s.status().log_path.display()),
+                    Err(_) => String::new(),
+                };
+                format!(
+                    "MCP server '{}' has a problem: {message}{log}",
+                    self.label()
+                )
             }
         });
         if !self.notified.swap(true, Ordering::Relaxed) {
@@ -906,7 +914,7 @@ struct State {
 }
 
 /// What decides which plugins load; read at every listing (two small files).
-fn plugin_stamp(paths: Option<&Paths>) -> String {
+pub(crate) fn plugin_stamp(paths: Option<&Paths>) -> String {
     let Some(p) = paths else {
         return String::new();
     };
@@ -1042,6 +1050,10 @@ impl Shared {
     }
 
     fn handle(&self, slot: &Slot, workdir: &str) -> Arc<ServerHandle> {
+        // The state is taken BEFORE the slot lock. `refresh` holds the state write lock while it
+        // takes slot locks; asking for the state while holding a slot lock (the old order) let
+        // the two wait for each other forever.
+        let state = self.state();
         let mut hs = slot.handles.lock().unwrap();
         if let Some(h) = hs.iter().find(|h| h.workdir == workdir) {
             return h.clone();
@@ -1049,7 +1061,7 @@ impl Shared {
         let h = ServerHandle::new(
             slot.entry.clone(),
             workdir.to_string(),
-            self.state().paths.as_ref(),
+            state.paths.as_ref(),
             &self.sup_opts,
             self.notices.clone(),
         );

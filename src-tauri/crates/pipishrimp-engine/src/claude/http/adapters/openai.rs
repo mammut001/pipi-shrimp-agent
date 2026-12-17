@@ -5,6 +5,9 @@ use crate::utils::{AppError, AppResult};
 use super::super::{request_builder, stream::split_think_content};
 use super::{detect_artifacts, ProviderAdapter, StreamContext, StreamEvent};
 
+/// Most tool calls accepted in one streamed answer (a provider's `index` above this is ignored).
+const MAX_STREAMED_TOOL_CALLS: usize = 256;
+
 pub struct OpenAIAdapter {
     #[allow(dead_code)]
     provider: ProviderId,
@@ -201,6 +204,17 @@ impl ProviderAdapter for OpenAIAdapter {
             }
         }
 
+        // An error sent inside the stream (`data: {"error": {...}}`) ends the answer.
+        if let Some(e) = json.get("error").filter(|e| !e.is_null()) {
+            let message = e
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| e.to_string());
+            events.push(StreamEvent::Error(message));
+            return Ok(events);
+        }
+
         if let Some(choices) = json.get("choices").and_then(|value| value.as_array()) {
             for choice in choices {
                 if let Some(delta) = choice.get("delta") {
@@ -259,6 +273,11 @@ impl ProviderAdapter for OpenAIAdapter {
                                 .unwrap_or("")
                                 .to_string();
 
+                            // The index is the provider's number: a huge one would make the loop below push
+                            // billions of placeholders. No real answer has this many calls.
+                            if index.is_some_and(|i| i >= MAX_STREAMED_TOOL_CALLS) {
+                                continue;
+                            }
                             if let Some(index) = index {
                                 // AUDIT-FIX [fix-2#15] — The loop used to
                                 // push empty `ToolCall` placeholders so it
@@ -340,6 +359,19 @@ impl ProviderAdapter for OpenAIAdapter {
             ctx.usage.output_tokens = usage
                 .get("completion_tokens")
                 .and_then(|value| value.as_i64())
+                .unwrap_or(0) as i32;
+            // Cached prompt tokens (part of prompt_tokens): OpenAI-style
+            // `prompt_tokens_details.cached_tokens`, DeepSeek `prompt_cache_hit_tokens`. Without
+            // them every cached token was priced as a fresh one.
+            ctx.usage.cache_read_tokens = usage
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(|v| v.as_i64())
+                .or_else(|| {
+                    usage
+                        .get("prompt_cache_hit_tokens")
+                        .and_then(|v| v.as_i64())
+                })
                 .unwrap_or(0) as i32;
             ctx.emit_usage();
         }

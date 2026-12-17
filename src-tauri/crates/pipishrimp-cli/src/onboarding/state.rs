@@ -68,6 +68,61 @@ pub struct Outcome {
     pub key_unchanged: bool,
 }
 
+/// URL schemes are case-insensitive.
+pub fn has_http_scheme(url: &str) -> bool {
+    let b = url.as_bytes();
+    ["http://", "https://"]
+        .iter()
+        .any(|p| b.len() >= p.len() && b[..p.len()].eq_ignore_ascii_case(p.as_bytes()))
+}
+
+fn key_chars(s: &str) -> usize {
+    s.chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .count()
+}
+
+/// True when `text` has the shape of an API key. Used to keep a key that was pasted on the
+/// wrong screen out of config.toml and off the screen.
+pub fn looks_like_api_key(text: &str) -> bool {
+    let t = text.trim();
+    if has_http_scheme(t) {
+        // Hosts and path segments may well start with `sk-` (a LiteLLM proxy, say): in a URL
+        // only an unmistakable key counts, or a key glued onto a provider's prefilled endpoint.
+        let known = ["sk-ant-api", "sk-proj-"].iter().any(|p| {
+            t.match_indices(p)
+                .any(|(i, _)| key_chars(&t[i + p.len()..]) >= 20)
+        });
+        return known
+            || providers::PROVIDERS.iter().any(|p| {
+                std::iter::once(p.base_url)
+                    .chain(p.regions.iter().map(|r| r.base_url))
+                    .any(|base| key_glued_to(t, base))
+            });
+    }
+    if ["sk-", "gsk_", "xai-", "AIza"]
+        .iter()
+        .any(|p| t.starts_with(p) && t.len() >= 12)
+    {
+        return true;
+    }
+    t.match_indices("sk-").any(|(i, _)| {
+        !t[..i].ends_with(|c: char| c.is_ascii_alphabetic()) && key_chars(&t[i + 3..]) >= 12
+    })
+}
+
+/// `text` is the endpoint `base` with a key typed or pasted after it ("/v1sk-...").
+fn key_glued_to(text: &str, base: &str) -> bool {
+    let base = base.trim_end_matches('/');
+    if base.is_empty() {
+        return false;
+    }
+    text.strip_prefix(base).is_some_and(|rest| {
+        let rest = rest.trim_start_matches('/');
+        !has_http_scheme(rest) && looks_like_api_key(rest)
+    })
+}
+
 /// Result slot shared with the background model fetch.
 type ModelSlot = Arc<Mutex<Option<Result<Vec<String>, String>>>>;
 
@@ -289,6 +344,15 @@ impl OnboardState {
 
     pub fn on_paste(&mut self, text: &str) {
         let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        if matches!(self.step, Step::Provider | Step::BaseUrl) && looks_like_api_key(&clean) {
+            self.error = Some(if self.step == Step::Provider {
+                "that looks like an API key; pick the provider first, the key comes later".into()
+            } else {
+                "that looks like an API key; press Enter to keep this endpoint, then paste the key"
+                    .into()
+            });
+            return;
+        }
         match self.step {
             Step::ApiKey => {
                 self.replace_prefilled_key();
@@ -358,7 +422,20 @@ impl OnboardState {
                     KeyCode::Esc => self.step = Step::Provider,
                     KeyCode::Enter => {
                         let u = self.base_url.trim().to_string();
-                        if !(u.starts_with("https://") || u.starts_with("http://")) {
+                        let glued = self
+                            .configured_base_url
+                            .as_deref()
+                            .is_some_and(|b| key_glued_to(&u, b));
+                        if looks_like_api_key(&u) || glued {
+                            self.base_url = self
+                                .provider
+                                .map(|p| p.base_url.to_string())
+                                .unwrap_or_default();
+                            self.error = Some(
+                                "that looked like an API key and was removed; the key goes in the next step"
+                                    .into(),
+                            );
+                        } else if !has_http_scheme(&u) {
                             self.error =
                                 Some("Base URL must start with https:// (or http://)".into());
                         } else {
@@ -519,6 +596,60 @@ mod tests {
     use super::*;
     use crate::onboarding::secrets::SecretStore;
 
+    #[test]
+    fn an_endpoint_with_an_sk_segment_is_not_a_key() {
+        for url in [
+            "https://sk-litellm-proxy.example.internal/v1",
+            "https://gateway.example.com/sk-team-production/v1",
+            "HTTP://sk-ant-gateway-production.internal:4000/v1",
+        ] {
+            assert!(!looks_like_api_key(url), "{url}");
+        }
+        assert!(looks_like_api_key(
+            "https://my.proxy/v1sk-ant-api03-fake0123456789abcdefghij"
+        ));
+        let mut s = OnboardState::new(Box::new(|_| None));
+        assert!(s.start_at_provider("openai-compatible"));
+        s.step = Step::BaseUrl;
+        s.base_url = "https://sk-litellm-proxy.example.internal/v1".into();
+        s.on_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(s.step, Step::ApiKey);
+        assert_eq!(s.base_url, "https://sk-litellm-proxy.example.internal/v1");
+    }
+
+    #[test]
+    fn a_key_is_kept_out_of_the_endpoint_and_the_filter() {
+        let key = "sk-ant-fake123456789";
+        for url in [
+            "https://api.anthropic.com/v1",
+            "https://desk-api.example.com/v1",
+            "http://localhost:11434/v1",
+            "anthro",
+        ] {
+            assert!(!looks_like_api_key(url), "{url}");
+        }
+        assert!(looks_like_api_key(&format!(
+            "https://api.anthropic.com/v1{key}"
+        )));
+        let mut s = OnboardState::new(Box::new(|_| None));
+        s.step = Step::Provider;
+        s.on_paste(key);
+        assert!(s.filter.is_empty() && s.error.is_some());
+        assert!(s.start_at_provider("anthropic"));
+        s.step = Step::BaseUrl;
+        s.on_paste(key);
+        assert_eq!(s.base_url, "https://api.anthropic.com/v1");
+        assert!(s.error.is_some());
+        // typed (or pasted without bracketed paste): caught on Enter
+        for c in key.chars() {
+            s.on_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        s.on_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(s.step, Step::BaseUrl);
+        assert_eq!(s.base_url, "https://api.anthropic.com/v1");
+        assert!(s.error.is_some());
+    }
+
     fn k(c: KeyCode) -> KeyEvent {
         KeyEvent::new(c, KeyModifiers::NONE)
     }
@@ -658,7 +789,11 @@ mod tests {
         assert!(o.key_unchanged);
         assert_eq!(o.api_key, "sk-ant-SAVED-1234");
         let store = crate::onboarding::secrets::MemorySecretStore::default();
+        let dir = tempfile::tempdir().unwrap();
+        crate::onboarding::config::TEST_CONFIG_DIR
+            .with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
         crate::onboarding::persist(&o, &store).unwrap();
+        crate::onboarding::config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
         assert_eq!(
             store.get("provider-api-key:anthropic").unwrap(),
             None,
@@ -679,7 +814,11 @@ mod tests {
         let o = s.outcome().unwrap();
         assert!(!o.key_unchanged);
         let store = crate::onboarding::secrets::MemorySecretStore::default();
+        let dir = tempfile::tempdir().unwrap();
+        crate::onboarding::config::TEST_CONFIG_DIR
+            .with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
         crate::onboarding::persist(&o, &store).unwrap();
+        crate::onboarding::config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
         assert_eq!(
             store.get("provider-api-key:anthropic").unwrap().as_deref(),
             Some("n")

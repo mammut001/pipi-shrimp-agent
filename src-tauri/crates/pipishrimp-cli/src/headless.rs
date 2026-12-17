@@ -22,6 +22,8 @@ pub struct RunOptions {
     pub prompt: String,
     pub json: bool,
     pub accept: Vec<String>,
+    /// `--accept-timeout`: seconds each acceptance command may take; `None` keeps the core's default.
+    pub accept_timeout: Option<u64>,
     pub permission_mode: PermissionMode,
     pub resolved: Option<Resolved>,
     /// No progress notes on stderr (errors are still printed).
@@ -55,6 +57,7 @@ impl RunOptions {
             prompt: prompt.into(),
             json: false,
             accept: vec![],
+            accept_timeout: None,
             permission_mode,
             resolved: None,
             quiet: false,
@@ -203,6 +206,22 @@ pub fn worker_finished_line(
 
 /// What to do once the orchestrator's turn is over and acceptance has settled:
 /// true = stop now; false = keep reading (workers still running, or `grace` armed).
+/// Add one turn's token usage to the run total (a goal run is several turns).
+fn add_usage(
+    total: &mut Option<pipishrimp_protocol::TokenUsage>,
+    u: pipishrimp_protocol::TokenUsage,
+) {
+    let t = total.get_or_insert_with(Default::default);
+    t.input_tokens += u.input_tokens;
+    t.output_tokens += u.output_tokens;
+    t.cache_read_tokens += u.cache_read_tokens;
+    t.cache_write_tokens += u.cache_write_tokens;
+    t.cache_write_1h_tokens += u.cache_write_1h_tokens;
+    if u.model.is_some() {
+        t.model = u.model;
+    }
+}
+
 fn settle(orch: bool, running: usize, spawned: usize, grace: &mut bool) -> bool {
     if !orch || spawned == 0 {
         return true;
@@ -262,6 +281,13 @@ impl<O: Write, E: Write> Reporter<'_, O, E> {
     }
 }
 
+static SESSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The session of the headless run in this process, once it has one (for the signal message).
+pub fn current_session_id() -> Option<String> {
+    SESSION.lock().ok()?.clone()
+}
+
 pub async fn run_headless<O: Write, E: Write>(
     client: Client,
     mut events: EventRx,
@@ -277,6 +303,29 @@ pub async fn run_headless<O: Write, E: Write>(
         notes: human && !opts.quiet,
         open_line: false,
     };
+    // A mistyped plugin command would otherwise cost a turn as plain text. Only a prompt that is
+    // nothing but the word is stopped: `/preview returns a 500` is a message, and gets a hint.
+    // A word some uninstalled plugin provides is not a typo; it gets the install hint.
+    let typo = crate::plugin_cmds::command_typo(&opts.prompt, opts.context.plugins())
+        .filter(|_| crate::plugin_cmds::missing_plugin(&opts.prompt).is_none());
+    let mut words = opts.prompt.split_whitespace();
+    let typed = words.next().unwrap_or_default();
+    let alone = words.next().is_none();
+    if let Some(name) = typo.as_deref().filter(|_| !alone) {
+        if rep.notes {
+            rep.error(&format!(
+                "note: {typed} is not a command, so this is sent as a message (did you mean /{name}?)"
+            ));
+        }
+    }
+    if let Some(name) = typo.filter(|_| alone) {
+        let msg = format!("unknown command {typed}; did you mean /{name}?");
+        rep.error(&format!("error: {msg}"));
+        if opts.json {
+            write_failure_record(rep.out, EXIT_USAGE, &msg);
+        }
+        return EXIT_USAGE;
+    }
     let sid = match session::start_with(
         &client,
         ClientKind::Headless,
@@ -300,6 +349,18 @@ pub async fn run_headless<O: Write, E: Write>(
             return EXIT_FAILED;
         }
     };
+    if let Ok(mut s) = SESSION.lock() {
+        *s = Some(sid.clone());
+    }
+    if opts.session != session::SessionPick::New {
+        if let Some(msg) = session::missing_folder(&client, &sid).await {
+            rep.error(&format!("error: {msg}"));
+            if opts.json {
+                write_failure_record(rep.out, EXIT_USAGE, &msg);
+            }
+            return EXIT_USAGE;
+        }
+    }
     // Repo-supplied context is untrusted: say which files are being used.
     if !opts.quiet {
         for line in opts.context.notices() {
@@ -357,6 +418,16 @@ pub async fn run_headless<O: Write, E: Write>(
         params.overrides.effort = opts.effort.clone();
         params.overrides.system_prompt_suffix = opts.append_system_prompt.clone();
         params.overrides.unattended = true;
+        if let Some(secs) = opts.accept_timeout {
+            // Per-command timeouts travel as `acceptanceCommands`.
+            params.overrides.acceptance_commands = std::mem::take(&mut params.accept_commands)
+                .into_iter()
+                .map(|command| pipishrimp_protocol::AcceptanceCommandSpec {
+                    command,
+                    timeout_ms: Some(secs.saturating_mul(1000)),
+                })
+                .collect();
+        }
         crate::client::with_orchestrator(params, opts.orchestrator.clone())
     };
     let mut first = build_params(&prompt);
@@ -390,6 +461,10 @@ pub async fn run_headless<O: Write, E: Write>(
     let mut write_paths: HashMap<String, String> = HashMap::new();
     let mut files_changed: Vec<String> = Vec::new();
     let mut tool_calls = 0usize;
+    // The repair round of `--accept` asks for a [[DELIVERY]] block: it is for the gate, not the reader.
+    let mut delivery = pipishrimp_core::completion::DeliveryFilter::default();
+    // Why the gate rejected the run, for the --json record.
+    let mut rejection: Option<String> = None;
     'turns: loop {
         loop {
             let next = if grace {
@@ -410,10 +485,16 @@ pub async fn run_headless<O: Write, E: Write>(
             if env.session_id != sid {
                 continue;
             }
-            if matches!(
-                env.event,
-                Event::TextDelta { .. } | Event::ToolCall { .. } | Event::ReasoningDelta { .. }
-            ) {
+            // The first sign of a continuation turn: its first text or tool call, or (before the
+            // model has answered at all) the core's note that worker results were delivered.
+            let continuation_note = matches!(&env.event, Event::StatusUpdate { message }
+                if message.ends_with(pipishrimp_core::runtime::AGENT_RESULTS_DELIVERED));
+            if continuation_note
+                || matches!(
+                    env.event,
+                    Event::TextDelta { .. } | Event::ToolCall { .. } | Event::ReasoningDelta { .. }
+                )
+            {
                 // A continuation turn started after the first one ended: its text is the answer.
                 if finished {
                     last_text.clear();
@@ -461,15 +542,25 @@ pub async fn run_headless<O: Write, E: Write>(
                 }
                 Event::TextDelta { content } => {
                     if opts.goal.is_some() {
+                        // A new step's text starts on its own line: a closing `GOAL MET` must
+                        // not be glued to the narration before the tool call.
+                        if last_text.is_empty() && !reply.is_empty() && !reply.ends_with('\n') {
+                            reply.push('\n');
+                        }
                         reply.push_str(&content);
                     }
                     last_text.push_str(&content);
                     if human && !opts.quiet {
-                        rep.text(&content);
+                        if opts.accept.is_empty() {
+                            rep.text(&content);
+                        } else {
+                            rep.text(&delivery.push(&content));
+                        }
                     }
                 }
                 Event::ToolCall { tool } => {
                     // Narration before a tool call ends its line on stdout.
+                    rep.text(&delivery.finish());
                     rep.close_line();
                     if !last_text.trim().is_empty() {
                         last_block = std::mem::take(&mut last_text);
@@ -481,6 +572,13 @@ pub async fn run_headless<O: Write, E: Write>(
                     }
                     order.push(tool.id.clone());
                     let name = crate::tui::tools::short_tool_name(&tool.name).to_string();
+                    if name == "execute_command" {
+                        // A command can run for minutes: say what is running before it ends.
+                        rep.note(&format!(
+                            "  \u{2026} {name} {}",
+                            summarize_args(&tool.arguments)
+                        ));
+                    }
                     pending.insert(tool.id, (name, summarize_args(&tool.arguments)));
                 }
                 Event::ToolResult {
@@ -518,6 +616,20 @@ pub async fn run_headless<O: Write, E: Write>(
                     if message.starts_with(pipishrimp_plugins::NOTICE_PREFIX) =>
                 {
                     rep.error(&format!("  ! {message}"));
+                }
+                // The model was asked again: only the text of this request (all of it since the
+                // last tool call) belonged to the dropped attempt; earlier steps' text stays.
+                Event::StatusUpdate { message }
+                    if message.starts_with(pipishrimp_core::runtime::MODEL_RETRY_PREFIX) =>
+                {
+                    if reply.ends_with(last_text.as_str()) {
+                        reply.truncate(reply.len() - last_text.len());
+                    }
+                    last_text.clear();
+                    if human {
+                        rep.close_line();
+                    }
+                    rep.note(&format!("  . {message}"));
                 }
                 // The answer after a finish-check reminder replaces the one before it.
                 Event::StatusUpdate { message }
@@ -564,6 +676,7 @@ pub async fn run_headless<O: Write, E: Write>(
                     }
                 }
                 Event::CompletionUpdate { state: s, detail } => {
+                    rep.text(&delivery.finish());
                     match s {
                         // A repair round after a failed acceptance check: a new answer follows
                         // in the same turn and replaces the one before it.
@@ -581,17 +694,31 @@ pub async fn run_headless<O: Write, E: Write>(
                         CompletionState::Stalled => rep.note("  . run looks stalled"),
                         CompletionState::Rejected => {
                             if let Some(d) = detail.as_deref().filter(|d| !d.trim().is_empty()) {
-                                rep.note(&format!(
+                                // An error, not a note: -q must still say why it exits 1.
+                                rep.error(&format!(
                                     "  \u{2717} acceptance failed: {}",
-                                    first_line(d)
+                                    d.trim_end()
                                 ));
+                                if d.contains("timed out (") {
+                                    rep.error("hint: give the command longer with --accept-timeout <secs>");
+                                }
+                                rejection = Some(d.to_string());
                             }
                         }
                         _ => {}
                     }
                     state = Some(s);
                 }
-                Event::Error { error } => {
+                Event::Error { error, token_usage } => {
+                    if let Some(u) = token_usage {
+                        add_usage(&mut usage, u);
+                    }
+                    // `--accept` still failing after the repair turns ends the turn with an
+                    // error; the run is a rejection and is reported as one.
+                    if matches!(state, Some(CompletionState::Rejected)) {
+                        finished = true;
+                        break;
+                    }
                     if human {
                         rep.error(&format!("error: {error}"));
                         let model = opts
@@ -613,16 +740,7 @@ pub async fn run_headless<O: Write, E: Write>(
                 Event::TurnComplete { token_usage } => {
                     finished = true;
                     if let Some(u) = token_usage {
-                        // A goal run is several turns: report the total.
-                        let t = usage.get_or_insert_with(Default::default);
-                        t.input_tokens += u.input_tokens;
-                        t.output_tokens += u.output_tokens;
-                        t.cache_read_tokens += u.cache_read_tokens;
-                        t.cache_write_tokens += u.cache_write_tokens;
-                        t.cache_write_1h_tokens += u.cache_write_1h_tokens;
-                        if u.model.is_some() {
-                            t.model = u.model;
-                        }
+                        add_usage(&mut usage, u);
                     }
                     // Verification may still report after turn_complete; stop here only
                     // when no acceptance gate was requested or it already settled.
@@ -667,6 +785,7 @@ pub async fn run_headless<O: Write, E: Write>(
                 ));
                 reply.clear();
                 last_text.clear();
+                last_block.clear();
                 state = None;
                 finished = false;
                 grace = false;
@@ -686,15 +805,27 @@ pub async fn run_headless<O: Write, E: Write>(
         }
     }
     if human {
+        rep.text(&delivery.finish());
         rep.close_line();
     }
+    // The answer as a person or a script gets it: without the gate's and the goal's control text.
+    let shown = |text: &str| {
+        let mut t = text.to_string();
+        if !opts.accept.is_empty() {
+            t = pipishrimp_core::completion::strip_delivery(&t);
+        }
+        if opts.goal.is_some() {
+            t = crate::goal::strip_met_line(&t);
+        }
+        t
+    };
     // Quiet mode: stdout carries only the final answer.
     if opts.quiet && human {
-        let answer = if last_text.trim().is_empty() {
-            last_block.trim()
-        } else {
-            last_text.trim()
-        };
+        let mut answer = shown(last_text.trim());
+        if answer.trim().is_empty() {
+            answer = shown(last_block.trim());
+        }
+        let answer = answer.trim();
         if !answer.is_empty() {
             let _ = writeln!(rep.out, "{answer}");
         }
@@ -705,11 +836,19 @@ pub async fn run_headless<O: Write, E: Write>(
             rep.note(&format!("  - {name} {summary} (no result)"));
         }
     }
+    // The answer, as -q prints it: the closing text, or the last text block when the closing
+    // message had none (the answer came before one more bookkeeping tool call).
+    // A failed run has no answer to fall back to: its last text block is narration.
+    let mut answer = shown(&last_text);
+    if answer.trim().is_empty() && !failed {
+        answer = shown(&last_block);
+    }
     let record = |code: i32, status: &str| RunRecord {
         session_id: &sid,
         exit_code: code,
         status: status.to_string(),
-        result: &last_text,
+        error: rejection.as_deref().filter(|_| code != EXIT_OK),
+        result: &answer,
         files_changed: &files_changed,
         tool_calls,
         usage: usage.as_ref(),
@@ -794,6 +933,9 @@ pub async fn run_headless<O: Write, E: Write>(
                 .join(", ")
         ));
     }
+    if opts.quiet && human && goal_label.is_some() && code != EXIT_OK {
+        rep.error(&label);
+    }
     rep.note(&summary);
     if opts.json {
         record(code, &label).write(rep.out);
@@ -840,6 +982,7 @@ struct RunRecord<'a> {
     session_id: &'a str,
     exit_code: i32,
     status: String,
+    error: Option<&'a str>,
     result: &'a str,
     files_changed: &'a [String],
     tool_calls: usize,
@@ -850,7 +993,7 @@ struct RunRecord<'a> {
 
 impl RunRecord<'_> {
     fn write(&self, out: &mut impl Write) {
-        let v = serde_json::json!({
+        let mut v = serde_json::json!({
             "type": "result",
             "sessionId": self.session_id,
             "exitCode": self.exit_code,
@@ -863,6 +1006,9 @@ impl RunRecord<'_> {
             "costUsd": self.cost_usd,
             "durationMs": self.duration_ms,
         });
+        if let Some(e) = self.error {
+            v["error"] = e.into();
+        }
         let _ = writeln!(out, "{v}");
         let _ = out.flush();
     }
@@ -905,6 +1051,161 @@ mod tests {
 
     fn text(s: &str) -> Event {
         Event::TextDelta { content: s.into() }
+    }
+
+    #[tokio::test]
+    async fn a_delivery_mention_in_the_answer_hides_nothing() {
+        let kept = "I fixed it: a `[[DELIVERY]]` tag may be lowercase.\n\nWARNING: I deleted config/prod.yaml.";
+        let reply = format!(
+            "{kept}\n\n[[DELIVERY]]\n{{\"summary\":\"parser fix\",\"files_changed\":[],\"commands_run\":[]}}\n[[/DELIVERY]]"
+        );
+        for (json, quiet) in [(false, true), (false, false), (true, false)] {
+            let out = accepted_run(&reply, json, quiet).await;
+            if json {
+                let rec: serde_json::Value =
+                    serde_json::from_str(out.lines().last().unwrap()).unwrap();
+                assert_eq!(rec["result"], kept);
+            } else {
+                assert_eq!(out.trim(), kept, "quiet={quiet}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_is_only_the_delivery_block_prints_its_summary() {
+        let reply = "[[DELIVERY]]\n{\"summary\":\"The port is 8080\",\"files_changed\":[],\"commands_run\":[]}\n[[/DELIVERY]]";
+        for quiet in [false, true] {
+            assert_eq!(
+                accepted_run(reply, false, quiet).await,
+                "The port is 8080\n",
+                "quiet={quiet}"
+            );
+        }
+    }
+
+    async fn accepted_run(reply: &str, json: bool, quiet: bool) -> String {
+        let (t, _rec) = mock::spawn(vec![
+            text(reply),
+            Event::TurnComplete { token_usage: None },
+            Event::CompletionUpdate {
+                state: CompletionState::Accepted,
+                detail: None,
+            },
+        ]);
+        let (c, ev) = Client::connect(Box::new(t));
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let opts = RunOptions {
+            json,
+            quiet,
+            accept: vec!["true".into()],
+            ..RunOptions::new("go", PermissionMode::AllowAll)
+        };
+        assert_eq!(run_headless(c, ev, opts, &mut o, &mut e).await, 0);
+        String::from_utf8(o).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_answer_has_no_delivery_block_or_goal_line() {
+        let reply = "Fixed it.\n\n[[DELIVERY]]\n{\"summary\":\"s\",\"files_changed\":[],\"commands_run\":[]}\n[[/DELIVERY]]\nGOAL MET";
+        for (json, quiet) in [(false, true), (false, false), (true, false)] {
+            let (t, _rec) = mock::spawn(vec![
+                text(reply),
+                Event::TurnComplete { token_usage: None },
+                Event::CompletionUpdate {
+                    state: CompletionState::Accepted,
+                    detail: None,
+                },
+            ]);
+            let (c, ev) = Client::connect(Box::new(t));
+            let (mut o, mut e) = (Vec::new(), Vec::new());
+            let opts = RunOptions {
+                json,
+                quiet,
+                accept: vec!["true".into()],
+                goal: Some("it works".into()),
+                ..RunOptions::new("go", PermissionMode::AllowAll)
+            };
+            assert_eq!(run_headless(c, ev, opts, &mut o, &mut e).await, 0);
+            let out = String::from_utf8(o).unwrap();
+            if json {
+                let last: serde_json::Value =
+                    serde_json::from_str(out.lines().last().unwrap()).unwrap();
+                assert_eq!(last["result"], "Fixed it.");
+            } else if quiet {
+                assert_eq!(out, "Fixed it.\n");
+            } else {
+                assert!(
+                    out.contains("Fixed it.") && !out.contains("DELIVERY"),
+                    "{out}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejection_is_explained_under_quiet_and_in_the_record() {
+        for json in [false, true] {
+            let (t, _rec) = mock::spawn(vec![
+                text("tried"),
+                Event::CompletionUpdate {
+                    state: CompletionState::Rejected,
+                    detail: Some(
+                        "acceptance_failed: `t` exited with 1.\n--- `t` (exit 1)\nAssertionError: 3"
+                            .into(),
+                    ),
+                },
+                Event::Error {
+                    error: "Completion rejected".into(),
+                    token_usage: None,
+                },
+            ]);
+            let (c, ev) = Client::connect(Box::new(t));
+            let (mut o, mut e) = (Vec::new(), Vec::new());
+            let opts = RunOptions {
+                json,
+                quiet: !json,
+                accept: vec!["t".into()],
+                ..RunOptions::new("go", PermissionMode::AllowAll)
+            };
+            assert_eq!(run_headless(c, ev, opts, &mut o, &mut e).await, EXIT_FAILED);
+            let err = String::from_utf8(e).unwrap();
+            assert!(
+                err.contains("`t` (exit 1)") && err.contains("AssertionError: 3"),
+                "{err}"
+            );
+            if json {
+                let out = String::from_utf8(o).unwrap();
+                let last: serde_json::Value =
+                    serde_json::from_str(out.lines().last().unwrap()).unwrap();
+                assert!(last["error"].as_str().unwrap().contains("AssertionError"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn accept_timeout_travels_with_each_command() {
+        let (t, rec) = mock::spawn(vec![
+            text("ok"),
+            Event::TurnComplete { token_usage: None },
+            Event::CompletionUpdate {
+                state: CompletionState::Accepted,
+                detail: None,
+            },
+        ]);
+        let (c, ev) = Client::connect(Box::new(t));
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let opts = RunOptions {
+            accept: vec!["sleep 125".into()],
+            accept_timeout: Some(300),
+            ..RunOptions::new("go", PermissionMode::AllowAll)
+        };
+        assert_eq!(run_headless(c, ev, opts, &mut o, &mut e).await, 0);
+        let sent = rec.lock().unwrap();
+        let turn = sent.iter().find(|(m, _)| m == "turn.send").unwrap();
+        assert_eq!(
+            turn.1["acceptanceCommands"],
+            serde_json::json!([{"command": "sleep 125", "timeoutMs": 300000}])
+        );
     }
 
     #[tokio::test]
@@ -1023,6 +1324,7 @@ mod tests {
         let (code, out, _, _) = run(
             vec![Event::Error {
                 error: "model request failed: 401".into(),
+                token_usage: None,
             }],
             PermissionMode::AllowAll,
             vec![],
@@ -1064,10 +1366,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_turn_reports_what_it_spent() {
+        let (code, out, _, _) = run(
+            vec![
+                text("working"),
+                Event::Error {
+                    error: "exceeded max tool rounds (50)".into(),
+                    token_usage: Some(pipishrimp_protocol::TokenUsage {
+                        input_tokens: 120_000,
+                        output_tokens: 3_000,
+                        model: Some("claude-sonnet-5-5".into()),
+                        ..Default::default()
+                    }),
+                },
+            ],
+            PermissionMode::AllowAll,
+            vec![],
+            true,
+        )
+        .await;
+        assert_eq!(code, EXIT_FAILED);
+        let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(last["status"], "failed");
+        assert_eq!(last["usage"]["inputTokens"], 120_000, "{last}");
+        assert!(last["costUsd"].as_f64().is_some_and(|c| c > 0.0), "{last}");
+    }
+
+    #[tokio::test]
+    async fn acceptance_that_gives_up_is_a_rejection_not_a_failure() {
+        // What the core sends when the checks still fail after the repair turns.
+        let (code, out, err, _) = run(
+            vec![
+                text("fixed it"),
+                Event::CompletionUpdate {
+                    state: CompletionState::Rejected,
+                    detail: Some("cargo test: 2 failed".into()),
+                },
+                Event::Error {
+                    error: "completion rejected: acceptance commands still fail".into(),
+                    token_usage: Some(pipishrimp_protocol::TokenUsage {
+                        input_tokens: 10,
+                        output_tokens: 2,
+                        ..Default::default()
+                    }),
+                },
+            ],
+            PermissionMode::AllowAll,
+            vec!["cargo test".into()],
+            true,
+        )
+        .await;
+        assert_eq!(code, EXIT_FAILED);
+        let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(last["status"], "rejected", "{last}");
+        assert_eq!(last["usage"]["inputTokens"], 10, "{last}");
+        assert!(!err.contains("error: completion rejected"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_retried_reply_replaces_the_dropped_text() {
+        let (_, out, _, _) = run(
+            vec![
+                text("I'll read the config first."),
+                Event::StatusUpdate {
+                    message: format!(
+                        "{}the reply had a malformed tool call",
+                        pipishrimp_core::runtime::MODEL_RETRY_PREFIX
+                    ),
+                },
+                text("Here is the answer."),
+                usage(5, 1),
+            ],
+            PermissionMode::AllowAll,
+            vec![],
+            true,
+        )
+        .await;
+        let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(last["result"], "Here is the answer.", "{last}");
+    }
+
+    #[tokio::test]
+    async fn a_retry_keeps_the_answer_of_an_earlier_step() {
+        let retry = format!(
+            "{}the reply had a malformed tool call",
+            pipishrimp_core::runtime::MODEL_RETRY_PREFIX
+        );
+        let (_, out, _, _) = run(
+            vec![
+                text("Fixed foo.rs; all tests pass."),
+                call("p1", "update_plan", "{}"),
+                result("p1", "ok", false),
+                Event::StatusUpdate { message: retry },
+                call("p2", "update_plan", "{}"),
+                result("p2", "ok", false),
+                usage(5, 1),
+            ],
+            PermissionMode::AllowAll,
+            vec![],
+            true,
+        )
+        .await;
+        let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(last["result"], "Fixed foo.rs; all tests pass.", "{last}");
+    }
+
+    #[tokio::test]
+    async fn json_result_is_the_answer_when_a_tool_call_follows_it() {
+        let (code, out, _, _) = run(
+            vec![
+                text("The summary: all good."),
+                call("p1", "update_plan", "{}"),
+                result("p1", "ok", false),
+                usage(5, 1),
+            ],
+            PermissionMode::AllowAll,
+            vec![],
+            true,
+        )
+        .await;
+        assert_eq!(code, EXIT_OK);
+        let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(last["result"], "The summary: all good.", "{last}");
+    }
+
+    #[tokio::test]
     async fn error_event_is_exit_1() {
         let (code, _, err, _) = run(
             vec![Event::Error {
                 error: "boom".into(),
+                token_usage: None,
             }],
             PermissionMode::Deny,
             vec![],
@@ -1192,17 +1620,18 @@ more",
         assert_eq!(out, "Writing the file\nDone.\n");
         let lines: Vec<&str> = err.lines().collect();
         assert_eq!(lines[0], "  \u{2713} write_file src/a.rs");
+        assert_eq!(lines[1], "  \u{2026} execute_command cargo test --all");
         assert_eq!(
-            lines[1],
+            lines[2],
             "  \u{2717} execute_command cargo test --all  (error: boom)"
         );
-        assert_eq!(lines[2], "  files changed: src/a.rs");
+        assert_eq!(lines[3], "  files changed: src/a.rs");
         assert!(
-            lines[3].starts_with("\u{2713} complete \u{b7} 1,234 in / 56 out tokens \u{b7} "),
+            lines[4].starts_with("\u{2713} complete \u{b7} 1,234 in / 56 out tokens \u{b7} "),
             "{}",
-            lines[3]
+            lines[4]
         );
-        assert!(lines[3].ends_with('s'));
+        assert!(lines[4].ends_with('s'));
         assert!(!err.contains("[tool]") && !err.contains("[completion]"));
     }
 

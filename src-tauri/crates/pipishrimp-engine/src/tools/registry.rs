@@ -87,10 +87,13 @@ impl ToolRegistry {
         }
 
         if let Some(object) = args.as_object_mut() {
+            // The session's bound folder always wins: a `work_dir` in the model's arguments
+            // (edit_file accepts extra keys) must not widen where the tool may write.
             if let Some(work_dir) = &req.work_dir {
-                object
-                    .entry("work_dir".to_string())
-                    .or_insert_with(|| serde_json::Value::String(work_dir.clone()));
+                object.insert(
+                    "work_dir".to_string(),
+                    serde_json::Value::String(work_dir.clone()),
+                );
             }
         }
 

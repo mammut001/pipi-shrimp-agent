@@ -19,11 +19,12 @@ pub use contract::{
     DEFAULT_ACCEPTANCE_TIMEOUT_MS,
 };
 pub use delivery::{
-    parse_delivery_report, DeliveryParseFailureKind, DeliveryReport, DELIVERY_EXAMPLE,
+    parse_delivery_report, strip_delivery, DeliveryFilter, DeliveryParseFailureKind,
+    DeliveryReport, DELIVERY_EXAMPLE,
 };
 pub use evaluate::{
-    build_completion_repair_message, build_repair_user_message, evaluate_completion,
-    CompletionEvaluation, CompletionFailureReason,
+    acceptance_failure_tail, build_completion_repair_message, build_repair_user_message,
+    evaluate_completion, CompletionEvaluation, CompletionFailureReason,
 };
 pub use ledger::{
     append_completion_ledger_entry, estimate_cost_usd, render_completion_ledger_markdown,

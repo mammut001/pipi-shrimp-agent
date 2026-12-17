@@ -323,6 +323,10 @@ enum Command {
         /// Command that must pass for the run to count as accepted (repeatable)
         #[arg(long = "accept", value_name = "CMD")]
         accept: Vec<String>,
+        /// Seconds each --accept command may take before it is stopped (default 120)
+        #[arg(long, value_name = "SECS", requires = "accept",
+              value_parser = clap::value_parser!(u64).range(1..=86400))]
+        accept_timeout: Option<u64>,
         #[arg(long, value_enum, default_value = "allow-all")]
         permission_mode: PermissionModeArg,
         /// Provider id (see `pipishrimp login`); overrides saved config
@@ -471,8 +475,50 @@ fn own_dir_on_path() {
     }
 }
 
+/// `pipishrimp "fix the bug"`: a whole task given where a subcommand belongs.
+fn task_tip(e: &clap::Error) -> Option<String> {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    if e.kind() != ErrorKind::InvalidSubcommand {
+        return None;
+    }
+    match e.get(ContextKind::InvalidSubcommand)? {
+        ContextValue::String(s) if s.trim().contains(char::is_whitespace) => Some(format!(
+            "tip: to run a task, use `pipishrimp run \"{s}\"`; for the chat, run `pipishrimp` with no arguments"
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod task_tip_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_sentence_gets_the_run_tip() {
+        let tip = |arg: &str| {
+            Cli::try_parse_from(["pipishrimp", arg])
+                .err()
+                .and_then(|e| task_tip(&e))
+        };
+        assert!(tip("fix the bug")
+            .unwrap()
+            .contains("pipishrimp run \"fix the bug\""));
+        assert_eq!(tip("docter"), None);
+        assert_eq!(tip("--help"), None);
+    }
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            if let Some(tip) = task_tip(&e) {
+                eprintln!("\n{tip}");
+            }
+            return ExitCode::from(e.exit_code() as u8);
+        }
+    };
     // Engine startup chatter (database paths, migrations) would corrupt the TUI
     // and pollute `run` output. Set this before the runtime spawns any threads.
     let verbose = std::env::var("PIPISHRIMP_VERBOSE")
@@ -789,6 +835,7 @@ async fn real_main(cli: Cli) -> i32 {
             append_system_prompt,
             no_stdin,
             accept,
+            accept_timeout,
             permission_mode,
             provider,
             model,
@@ -801,19 +848,30 @@ async fn real_main(cli: Cli) -> i32 {
             max_rounds,
             goal,
         }) => {
+            // Usage errors: scripts reading --json still get their result record.
+            let usage_error = |msg: String| -> i32 {
+                eprintln!("error: {msg}");
+                if json {
+                    pipishrimp_cli::headless::write_failure_record(
+                        &mut std::io::stdout(),
+                        EXIT_USAGE,
+                        &msg,
+                    );
+                }
+                EXIT_USAGE
+            };
             if let Some(dir) = &cd {
                 if let Err(e) = std::env::set_current_dir(dir) {
-                    eprintln!("error: cannot work in {}: {e}", dir.display());
-                    return EXIT_USAGE;
+                    return usage_error(format!("cannot work in {}: {e}", dir.display()));
                 }
+                CD_USED.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             let prompt = if prompt == "-" {
                 let mut text = String::new();
                 match std::io::Read::read_to_string(&mut std::io::stdin(), &mut text) {
                     Ok(_) => text,
                     Err(e) => {
-                        eprintln!("error: could not read the prompt from stdin: {e}");
-                        return EXIT_USAGE;
+                        return usage_error(format!("could not read the prompt from stdin: {e}"));
                     }
                 }
             } else if !no_stdin
@@ -842,8 +900,7 @@ async fn real_main(cli: Cli) -> i32 {
                 prompt
             };
             if prompt.trim().is_empty() {
-                eprintln!("error: prompt must not be empty");
-                EXIT_USAGE
+                usage_error("prompt must not be empty".into())
             } else {
                 run(
                     prompt,
@@ -857,7 +914,11 @@ async fn real_main(cli: Cli) -> i32 {
                     },
                     (quiet, verbose),
                     (orchestrate, worker_model),
-                    (max_rounds, goal.filter(|g| !g.trim().is_empty())),
+                    (
+                        max_rounds,
+                        goal.filter(|g| !g.trim().is_empty()),
+                        accept_timeout,
+                    ),
                     effort,
                     append_system_prompt.filter(|t| !t.trim().is_empty()),
                     {
@@ -865,10 +926,7 @@ async fn real_main(cli: Cli) -> i32 {
                         for p in &images {
                             match pipishrimp_cli::tui::mentions::load_image(p) {
                                 Ok(i) => loaded.push(i),
-                                Err(e) => {
-                                    eprintln!("error: --image {e}");
-                                    return EXIT_USAGE;
-                                }
+                                Err(e) => return usage_error(format!("--image {e}")),
                             }
                         }
                         loaded
@@ -1043,6 +1101,13 @@ async fn login(provider: Option<String>) -> i32 {
         }
         state::set_start_provider(&id);
     }
+    {
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            eprintln!("login needs a terminal; for scripts, export the provider's API key (for example ANTHROPIC_API_KEY) and run `pipishrimp config set provider <id>`");
+            return EXIT_USAGE;
+        }
+    }
     let store: Arc<dyn secrets::SecretStore> = Arc::from(secrets::default_store());
     report(tui::run_login(store)).await
 }
@@ -1137,6 +1202,29 @@ async fn research(action: ResearchCmd) -> i32 {
 /// SIGINT/SIGTERM/SIGHUP end a headless run cleanly: tool processes live in their own process
 /// groups (so a timeout can kill them whole), which means neither Ctrl-C in a terminal nor a
 /// `kill` reaches them. Without this they outlive the CLI.
+/// Set when `run --cd` moved the process: the printed resume command must move there too.
+static CD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The command that resumes this run from the shell it was started in.
+fn resume_command(session: Option<&str>, cd: Option<&std::path::Path>) -> String {
+    let mut cmd = String::from("pipishrimp run");
+    if let Some(dir) = cd {
+        let d = dir.display().to_string();
+        if d.chars()
+            .all(|c| c.is_alphanumeric() || "/._-+".contains(c))
+        {
+            cmd.push_str(&format!(" --cd {d}"));
+        } else {
+            cmd.push_str(&format!(" --cd '{}'", d.replace('\'', r"'\''")));
+        }
+    }
+    match session {
+        Some(id) => cmd.push_str(&format!(" --session {id}")),
+        None => cmd.push_str(" -c"),
+    }
+    cmd + " \"continue\""
+}
+
 fn exit_on_signal() {
     #[cfg(unix)]
     tokio::spawn(async {
@@ -1148,11 +1236,24 @@ fn exit_on_signal() {
         ) else {
             return;
         };
-        let code = tokio::select! {
-            _ = int.recv() => 130,
-            _ = term.recv() => 143,
-            _ = hup.recv() => 129,
+        let (code, name) = tokio::select! {
+            _ = int.recv() => (130, "SIGINT"),
+            _ = term.recv() => (143, "SIGTERM"),
+            _ = hup.recv() => (129, "SIGHUP"),
         };
+        let cd = CD_USED
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then(|| std::env::current_dir().ok())
+            .flatten();
+        let resume = resume_command(
+            pipishrimp_cli::headless::current_session_id().as_deref(),
+            cd.as_deref(),
+        );
+        // Not eprintln!: the terminal may already be gone (SIGHUP).
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            format!("\ninterrupted ({name}); resume with: {resume}\n").as_bytes(),
+        );
         pipishrimp_engine::tools::process_manager::kill_all();
         pipishrimp_core::completion::acceptance::kill_running();
         pipishrimp_plugins::supervisor::shutdown_all();
@@ -1179,7 +1280,7 @@ async fn run(
     ov: Overrides,
     (quiet, verbose): (bool, bool),
     (orchestrate, worker_model): (bool, Option<String>),
-    (max_rounds, goal): (Option<u32>, Option<String>),
+    (max_rounds, goal, accept_timeout): (Option<u32>, Option<String>, Option<u64>),
     effort: Option<String>,
     append_system_prompt: Option<String>,
     images: Vec<pipishrimp_protocol::ToolImage>,
@@ -1218,6 +1319,7 @@ async fn run(
     let opts = RunOptions {
         json,
         accept,
+        accept_timeout,
         resolved: Some(resolved),
         quiet,
         verbose,
@@ -1250,6 +1352,23 @@ async fn run(
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn the_resume_command_names_the_session_and_the_cd_folder() {
+        use std::path::Path;
+        assert_eq!(
+            resume_command(Some("s-1"), Some(Path::new("/w/proj"))),
+            "pipishrimp run --cd /w/proj --session s-1 \"continue\""
+        );
+        assert_eq!(
+            resume_command(Some("s-1"), None),
+            "pipishrimp run --session s-1 \"continue\""
+        );
+        assert_eq!(
+            resume_command(None, Some(Path::new("/w/it's here"))),
+            "pipishrimp run --cd '/w/it'\\''s here' -c \"continue\""
+        );
+    }
 
     #[test]
     fn man_page_renders_with_the_commands() {

@@ -5,10 +5,33 @@ use pipishrimp_protocol::{
     ToolCall,
 };
 use ratatui::crossterm::event::{
-    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use std::cell::Cell;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// A permission prompt ignores keys for this long after it appears: what the user was typing
+/// into the input box (a `y`, an `a`, an `n`) must not answer a question they have not seen.
+pub const PROMPT_GRACE: Duration = Duration::from_millis(350);
+
+/// While a prompt is up, `y` / `a` / `n` are text for the input box for this long after the last
+/// printable key: someone in the middle of a message is not answering the prompt.
+pub const TYPING_HOLD: Duration = Duration::from_millis(1000);
+
+/// A lone `y` / `a` / `n` answers a prompt only after no other key followed it for this long:
+/// "actually wait" starts with the same key as "allow for session".
+pub const ANSWER_HOLD: Duration = Duration::from_millis(500);
+
+/// A `y` / `a` / `n` pressed while a prompt is up that has not (yet) become anything: an answer
+/// once `answer_hold` passes in silence, or the first letter of a message if a key follows.
+#[derive(Debug, Clone)]
+pub struct HeldKey {
+    c: char,
+    at: Instant,
+    request_id: String,
+    /// False for a key that cannot answer (pressed in the grace window, `a` on a deleting call).
+    answerable: bool,
+}
 
 use super::agents::{role_name, Agents, Hit};
 use super::input::{History, InputBuffer};
@@ -222,6 +245,12 @@ pub struct ChatState {
     pub price: Option<(f64, f64)>,
     /// Prices of cache reads and cache writes of the current model, when the table has them.
     pub cache_price: (Option<f64>, Option<f64>),
+    /// The session's usage when the price last changed (`/model`): turns before it are priced
+    /// at the model they ran on (`cost_before`), not the current one.
+    pub usage_at_price: TokenUsage,
+    pub cost_before: f64,
+    /// A model before the last switch had no known price: the session total is unknown.
+    pub cost_before_unknown: bool,
     pub status: Option<String>,
     pub session_id: Option<String>,
     /// Lines scrolled up from the bottom (0 = follow the newest output).
@@ -266,6 +295,11 @@ pub struct ChatState {
     pub mode: ChatMode,
     /// Permission prompts waiting behind `pending` (several workers can ask at once).
     pub pending_more: std::collections::VecDeque<PendingPermission>,
+    /// How long a newly shown prompt ignores keys (`PROMPT_GRACE` in the app; zero by default so
+    /// state-level tests can answer at once).
+    pub prompt_grace: Duration,
+    /// When the prompt now showing appeared.
+    pub pending_since: Option<Instant>,
     /// Output of `!command`s run since the last message: sent with the next one as context.
     pub shell_context: Vec<String>,
     /// Ring the terminal bell at the next draw (a long turn ended, or a prompt waits).
@@ -274,6 +308,17 @@ pub struct ChatState {
     pub shell_running: Option<(String, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     /// Steered messages shown in the transcript that the agent has not confirmed yet.
     pub steered_shown: Vec<String>,
+    /// When a printable key last went into the input box.
+    pub last_typed: Option<Instant>,
+    /// How long after `last_typed` a prompt cannot be answered (`TYPING_HOLD` in the app; zero by
+    /// default, like `prompt_grace`).
+    pub typing_hold: Duration,
+    /// How long a lone `y` / `a` / `n` waits for a following key before it answers
+    /// (`ANSWER_HOLD` in the app; zero by default: it answers at once).
+    pub answer_hold: Duration,
+    pub held: Option<HeldKey>,
+    /// Tool calls of the running turn that have no result yet: (call id, short tool name).
+    pub tools_running: Vec<(String, String)>,
 }
 
 /// A turn at least this long rings the bell when it ends (you may have switched windows).
@@ -401,6 +446,10 @@ pub fn parse_command(text: &str) -> Option<Command> {
     let rest = t.strip_prefix('/')?;
     let mut it = rest.split_whitespace();
     let word = it.next()?;
+    // `/Users/me/notes.md explain this` is a message about a path, not a command.
+    if word.contains('/') {
+        return None;
+    }
     let name = super::commands::canonical_builtin(word).unwrap_or("");
     Some(match (name, it.next()) {
         ("sessions", Some("all")) => Command::SessionsAll,
@@ -491,31 +540,73 @@ impl ChatState {
         self.blocks.push(Block::Notice(s.into()));
     }
 
-    /// Rough session cost from the token counts and the model's list price, each class at its own
-    /// price: plain input, cache reads, cache writes (when the table has no price for a cache
-    /// class, the usual ratios: a tenth for reads, one and a quarter for writes) and output.
+    /// Rough session cost: turns since the last model switch at the current model's list price,
+    /// earlier ones at the price of the model they ran on. Each class at its own price: plain
+    /// input, cache reads, cache writes (when the table has no price for a cache class, the usual
+    /// ratios: a tenth for reads, one and a quarter for writes) and output.
     pub fn estimated_cost(&self) -> Option<f64> {
-        let (input, output) = self.price?;
         let u = &self.usage;
-        (u.input_tokens + u.output_tokens > 0).then(|| {
-            let read = u.cache_read_tokens.min(u.input_tokens);
-            let write = u.cache_write_tokens.min(u.input_tokens - read);
-            let plain = u.input_tokens - read - write;
-            // One-hour writes cost twice the input price; the rest is the five-minute price.
-            let write_1h = u.cache_write_1h_tokens.min(write);
-            let write = write - write_1h;
-            let read_price = self.cache_price.0.unwrap_or(input * CACHE_READ_PRICE_RATIO);
-            let write_price = self
-                .cache_price
-                .1
-                .unwrap_or(input * CACHE_WRITE_PRICE_RATIO);
-            (plain as f64 * input
+        if u.input_tokens + u.output_tokens == 0 || self.cost_before_unknown {
+            return None;
+        }
+        Some(self.cost_before + self.cost_since_price()?)
+    }
+
+    /// The cost of the usage since the price last changed, at the current price (0 without any).
+    fn cost_since_price(&self) -> Option<f64> {
+        let (u, b) = (&self.usage, &self.usage_at_price);
+        let input = u.input_tokens.saturating_sub(b.input_tokens);
+        let out = u.output_tokens.saturating_sub(b.output_tokens);
+        if input + out == 0 {
+            return Some(0.0);
+        }
+        let (in_price, out_price) = self.price?;
+        let read = u
+            .cache_read_tokens
+            .saturating_sub(b.cache_read_tokens)
+            .min(input);
+        let write = u
+            .cache_write_tokens
+            .saturating_sub(b.cache_write_tokens)
+            .min(input - read);
+        let plain = input - read - write;
+        // One-hour writes cost twice the input price; the rest is the five-minute price.
+        let write_1h = u
+            .cache_write_1h_tokens
+            .saturating_sub(b.cache_write_1h_tokens)
+            .min(write);
+        let write = write - write_1h;
+        let read_price = self
+            .cache_price
+            .0
+            .unwrap_or(in_price * CACHE_READ_PRICE_RATIO);
+        let write_price = self
+            .cache_price
+            .1
+            .unwrap_or(in_price * CACHE_WRITE_PRICE_RATIO);
+        Some(
+            (plain as f64 * in_price
                 + read as f64 * read_price
                 + write as f64 * write_price
-                + write_1h as f64 * input * 2.0
-                + u.output_tokens as f64 * output)
-                / 1e6
-        })
+                + write_1h as f64 * in_price * 2.0
+                + out as f64 * out_price)
+                / 1e6,
+        )
+    }
+
+    /// A new model (and price) from now on: what was used so far keeps the old price.
+    pub fn set_price(
+        &mut self,
+        price: Option<(f64, f64)>,
+        cache_price: (Option<f64>, Option<f64>),
+    ) {
+        match self.cost_since_price() {
+            Some(c) => self.cost_before += c,
+            None => self.cost_before_unknown = true,
+        }
+        self.usage_at_price = self.usage.clone();
+        self.price = price;
+        self.cache_price = cache_price;
     }
 
     /// What became of a message typed while the agent worked: in the running turn (shown in the
@@ -524,6 +615,12 @@ impl ChatState {
         if accepted {
             self.steered_shown.push(text.clone());
             self.blocks.push(Block::User(text));
+            if let Some((_, tool)) = self.tools_running.first() {
+                let tool = tool.clone();
+                self.notice(format!(
+                    "(queued: the agent sees it when {tool} finishes; Ctrl-C to stop it now)"
+                ));
+            }
         } else {
             self.queued.push(text);
         }
@@ -665,6 +762,10 @@ impl ChatState {
             return;
         }
         let home = super::cwd::home_dir();
+        let only_changed = !r.changed.is_empty()
+            && r.restored.is_empty()
+            && r.removed.is_empty()
+            && r.failed.is_empty();
         let short = |p: &String| {
             let cwd = self.cwd.as_deref().and_then(|c| c.to_str());
             match cwd.and_then(|c| p.strip_prefix(&format!("{c}/"))) {
@@ -672,6 +773,13 @@ impl ChatState {
                 None => super::cwd::display_path(std::path::Path::new(p), home.as_deref()),
             }
         };
+        if only_changed {
+            let files = r.changed.iter().map(short).collect::<Vec<_>>().join(", ");
+            self.notice(format!(
+                "nothing undone: {files} changed since that turn. The saved copy is kept: put it back as the agent left it and /undo again (until then /undo goes to older turns, if there are any)"
+            ));
+            return;
+        }
         let mut parts = Vec::new();
         if !r.restored.is_empty() {
             parts.push(format!(
@@ -702,11 +810,21 @@ impl ChatState {
         self.notice(text);
     }
 
+    /// The next queued prompt becomes the one showing (its grace period starts now).
+    fn next_prompt(&mut self) {
+        self.pending = self.pending_more.pop_front();
+        self.pending_since = self.pending.as_ref().map(|_| Instant::now());
+    }
+
     /// Show a permission prompt now, or after the one already showing.
     fn ask_permission(&mut self, p: PendingPermission) {
         self.bell = true;
         if self.pending.is_none() {
             self.pending = Some(p);
+            self.pending_since = Some(Instant::now());
+            // The prompt is drawn over the chat, not over a worker's transcript: leave that view,
+            // or the question would wait unseen.
+            self.agents.view = None;
         } else {
             self.pending_more.push_back(p);
         }
@@ -747,6 +865,8 @@ impl ChatState {
         let q = self.queued.len();
         if self.busy && q > 0 {
             format!(" message ({q} queued, sent when this turn ends · Up edits · Ctrl-C cancels) ")
+        } else if let Some((_, tool)) = self.tools_running.first().filter(|_| self.busy) {
+            format!(" message (Enter queues it until {tool} finishes · Esc/Ctrl-C stops it) ")
         } else if self.busy {
             " message (Enter sends it to the agent now · Esc/Ctrl-C cancels) ".into()
         } else if self.quit_armed.is_some_and(|t| t.elapsed() < QUIT_WINDOW) {
@@ -762,6 +882,8 @@ impl ChatState {
         self.busy = true;
         self.cancel_requested = false;
         self.completion = None;
+        self.status = None;
+        self.tools_running.clear();
         self.scroll.set(0);
         self.turn_started = Some(Instant::now());
         if !std::mem::take(&mut self.auto_turn) {
@@ -843,9 +965,13 @@ impl ChatState {
         self.queue_due = false;
         self.shell_context.clear();
         self.busy = false;
+        self.tools_running.clear();
         self.pending = None;
         self.pending_more.clear();
         self.usage = TokenUsage::default();
+        self.usage_at_price = TokenUsage::default();
+        self.cost_before = 0.0;
+        self.cost_before_unknown = false;
         self.agents.reset();
         self.orch_panel = None;
         self.goal = None;
@@ -856,6 +982,21 @@ impl ChatState {
         self.sessions_fetch = super::menu::Fetch::Idle;
     }
 
+    /// Add a turn's token usage to the session totals (context fill is the latest, not a sum).
+    fn add_usage(&mut self, u: pipishrimp_protocol::TokenUsage) {
+        self.usage.input_tokens += u.input_tokens;
+        self.usage.output_tokens += u.output_tokens;
+        self.usage.cache_read_tokens += u.cache_read_tokens;
+        self.usage.cache_write_tokens += u.cache_write_tokens;
+        self.usage.cache_write_1h_tokens += u.cache_write_1h_tokens;
+        if u.context_window > 0 {
+            self.usage.context_tokens = u.context_tokens;
+            self.usage.context_window = u.context_window;
+        }
+        if u.model.is_some() {
+            self.usage.model = u.model;
+        }
+    }
     pub fn apply_event(&mut self, env: EventEnvelope) {
         // A worker that asks for permission (ask mode) is answered here, in the main prompt:
         // its transcript is not interactive, and unanswered it would wait until its timeout.
@@ -896,6 +1037,17 @@ impl ChatState {
         }
         if env.turn_id.is_some() {
             self.turn_id = env.turn_id.clone();
+        }
+        match &env.event {
+            Event::ToolCall { tool } => self.tools_running.push((
+                tool.id.clone(),
+                super::tools::short_tool_name(&tool.name).to_string(),
+            )),
+            Event::ToolResult { id, .. } => self.tools_running.retain(|(i, _)| i != id),
+            Event::ToolsCancelled { .. } | Event::TurnComplete { .. } | Event::Error { .. } => {
+                self.tools_running.clear()
+            }
+            _ => {}
         }
         match env.event {
             Event::TextDelta { content } => match self.blocks.last_mut() {
@@ -978,7 +1130,10 @@ impl ChatState {
             }
             // The finish check asked for one more step: what follows is a new answer, not a
             // continuation of the last one (and the goal check reads the new one).
-            Event::StatusUpdate { message } if message == pipishrimp_core::FINISH_CHECK_STATUS => {
+            Event::StatusUpdate { message }
+                if message == pipishrimp_core::FINISH_CHECK_STATUS
+                    || message.starts_with(pipishrimp_core::runtime::MODEL_RETRY_PREFIX) =>
+            {
                 self.notice(message);
             }
             Event::StatusUpdate { message } if message == pipishrimp_core::INJECTED_STATUS => {
@@ -1000,7 +1155,8 @@ impl ChatState {
             Event::CompletionUpdate { state, detail } => {
                 self.completion = Some(state);
                 if let Some(d) = detail {
-                    self.status = Some(d);
+                    // A rejection's detail goes on with command output; the status is one line.
+                    self.status = Some(d.lines().next().unwrap_or("").to_string());
                 }
             }
             Event::TurnComplete { token_usage } => {
@@ -1019,25 +1175,17 @@ impl ChatState {
                 self.cancel_requested = false;
                 // The main agent's prompt ends with its turn; a worker's waits for an answer.
                 if self.pending.as_ref().is_some_and(|p| p.worker.is_none()) {
-                    self.pending = self.pending_more.pop_front();
+                    self.next_prompt();
                 }
                 if let Some(u) = token_usage {
-                    self.usage.input_tokens += u.input_tokens;
-                    self.usage.output_tokens += u.output_tokens;
-                    self.usage.cache_read_tokens += u.cache_read_tokens;
-                    self.usage.cache_write_tokens += u.cache_write_tokens;
-                    self.usage.cache_write_1h_tokens += u.cache_write_1h_tokens;
-                    // How full the context is now (not a sum).
-                    if u.context_window > 0 {
-                        self.usage.context_tokens = u.context_tokens;
-                        self.usage.context_window = u.context_window;
-                    }
-                    if u.model.is_some() {
-                        self.usage.model = u.model;
-                    }
+                    self.add_usage(u);
                 }
             }
-            Event::Error { error } => {
+            Event::Error { error, token_usage } => {
+                // A failed turn was paid for too.
+                if let Some(u) = token_usage {
+                    self.add_usage(u);
+                }
                 let hint = crate::model_hint::error_hint(
                     &error,
                     self.model.as_deref().unwrap_or_default(),
@@ -1092,6 +1240,11 @@ impl ChatState {
     }
 
     pub fn on_paste(&mut self, text: &str) {
+        if self.pending.is_some() {
+            // Dropped, but it is not the silence that lets a held key answer.
+            self.held = None;
+            self.last_typed = Some(Instant::now());
+        }
         if self.pending.is_none() && self.orch_panel.is_none() {
             self.history.stop_browsing();
             self.input
@@ -1300,6 +1453,54 @@ impl ChatState {
         Action::None
     }
 
+    /// Answer the prompt that is showing with `y`, `a` or `n`.
+    fn answer_prompt(&mut self, c: char) -> Action {
+        let Some(p) = self.pending.as_ref() else {
+            return Action::None;
+        };
+        let d = match c {
+            'y' => PermissionDecision::AllowOnce,
+            'a' if p.destructive_reason().is_none() => PermissionDecision::AllowSession,
+            'n' => PermissionDecision::Deny,
+            _ => return Action::None,
+        };
+        let id = p.request_id.clone();
+        let tool = super::tools::short_tool_name(&p.tool.name).to_string();
+        if d == PermissionDecision::AllowSession {
+            self.notice(format!("{tool} allowed for the rest of this session"));
+        }
+        self.next_prompt();
+        Action::Permission(id, d)
+    }
+
+    /// When a held `y` / `a` / `n` becomes an answer; `None` when no key is waiting to.
+    pub fn held_deadline(&self) -> Option<Instant> {
+        self.held
+            .as_ref()
+            .filter(|h| h.answerable)
+            .map(|h| h.at + self.answer_hold)
+    }
+
+    /// The timer side of [`Self::held_deadline`]: answer with the held key if its time has come.
+    pub fn fire_held(&mut self, now: Instant) -> Action {
+        if self.held_deadline().is_none_or(|t| now < t) {
+            return Action::None;
+        }
+        let Some(h) = self.held.take() else {
+            return Action::None;
+        };
+        let hidden = self.orch_panel.is_some()
+            || (self.agents.view.is_some() && self.agents.viewed().is_some());
+        let same = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.request_id == h.request_id);
+        if hidden || !same || !self.input.is_empty() {
+            return Action::None;
+        }
+        self.answer_prompt(h.c)
+    }
+
     fn page(&self) -> usize {
         self.view_h.get().saturating_sub(1).max(1)
     }
@@ -1317,6 +1518,8 @@ impl ChatState {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // Whatever this key turns out to be, a key held from before it is no longer "lone".
+        let held = self.held.take();
         if ctrl && key.code == KeyCode::Char('c') {
             if let Some((_, stop)) = &self.shell_running {
                 stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1347,24 +1550,86 @@ impl ChatState {
         if ctrl && key.code == KeyCode::Char('l') {
             return Action::Redraw;
         }
-        if let Some(p) = &self.pending {
-            let d = match key.code {
-                KeyCode::Char('y') => Some(PermissionDecision::AllowOnce),
+        // Not drawn while a worker's transcript is open: keys then belong to that view.
+        let prompt_hidden = self.agents.view.is_some() && self.agents.viewed().is_some();
+        let plain = match key.code {
+            KeyCode::Char(c) if !ctrl && !alt => Some(c),
+            _ => None,
+        };
+        if let Some(h) = held {
+            let same = !prompt_hidden
+                && self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.request_id == h.request_id);
+            if same && (h.answerable || h.at.elapsed() < self.typing_hold) {
+                let bare = key.modifiers.is_empty() && key.kind != KeyEventKind::Repeat;
+                if key.kind == KeyEventKind::Repeat {
+                    // held down: not an answer
+                    self.last_typed = Some(Instant::now());
+                    return Action::None;
+                } else if plain.is_some() {
+                    // Another character right behind it: this is a message.
+                    self.input.insert_char(h.c);
+                    self.last_typed = Some(Instant::now());
+                } else if h.answerable && bare && key.code == KeyCode::Enter {
+                    return self.answer_prompt(h.c);
+                } else if matches!(key.code, KeyCode::Backspace | KeyCode::Delete) {
+                    // taken back
+                    self.last_typed = Some(Instant::now());
+                    return Action::None;
+                }
+            }
+        }
+        if self.pending.is_some() && !prompt_hidden {
+            if matches!(key.code, KeyCode::Backspace | KeyCode::Delete) {
+                self.last_typed = Some(Instant::now());
+            }
+            // Someone writing a message is not answering the prompt: a draft, or a key a moment
+            // ago, keeps `y` / `a` / `n` out of it. Any other printable key starts a draft, in the
+            // grace window too (dropping it would make the next letter look like the first).
+            let typing = !self.input.is_empty()
+                || self
+                    .last_typed
+                    .is_some_and(|t| t.elapsed() < self.typing_hold);
+            let starts_draft = key.kind != KeyEventKind::Repeat
+                && plain.is_some_and(|c| !matches!(c, 'y' | 'a' | 'n'));
+            if typing || starts_draft {
+                if let Some(a) = self.prompt_draft_key(key) {
+                    return a;
+                }
+            }
+        }
+        if let Some(p) = self.pending.as_ref().filter(|_| !prompt_hidden) {
+            let in_grace = self
+                .pending_since
+                .is_some_and(|t| t.elapsed() < self.prompt_grace);
+            let answer = plain.filter(|c| matches!(c, 'y' | 'a' | 'n'));
+            // A held key repeats, and keys typed before the prompt was on screen are in flight:
+            // neither answers it (one `y` held down would approve every queued call).
+            let early = key.kind == KeyEventKind::Repeat || in_grace;
+            if let Some(c) = answer {
                 // A deleting call is confirmed every single time: there is no session grant.
-                KeyCode::Char('a') if p.destructive_reason().is_none() => {
-                    Some(PermissionDecision::AllowSession)
+                let valid = c != 'a' || p.destructive_reason().is_none();
+                let answerable = valid && !early;
+                if answerable && self.answer_hold.is_zero() {
+                    return self.answer_prompt(c);
                 }
-                KeyCode::Char('n') | KeyCode::Esc => Some(PermissionDecision::Deny),
-                _ => None,
-            };
-            return match d {
-                Some(d) => {
-                    let id = p.request_id.clone();
-                    self.pending = self.pending_more.pop_front();
-                    Action::Permission(id, d)
+                if key.kind != KeyEventKind::Repeat {
+                    self.held = Some(HeldKey {
+                        c,
+                        at: Instant::now(),
+                        request_id: p.request_id.clone(),
+                        answerable,
+                    });
                 }
-                None => Action::None,
-            };
+                if !answerable {
+                    self.last_typed = Some(Instant::now());
+                }
+            } else if key.code == KeyCode::Esc && !early {
+                return self.answer_prompt('n');
+            }
+            return Action::None;
         }
         if self.offer_awaiting() {
             return self.offer_key(key);
@@ -1411,14 +1676,17 @@ impl ChatState {
             }
             KeyCode::Char('u') if ctrl => {
                 self.input.kill_to_start();
+                self.last_typed = Some(Instant::now());
                 Action::None
             }
             KeyCode::Char('k') if ctrl => {
                 self.input.kill_to_end();
+                self.last_typed = Some(Instant::now());
                 Action::None
             }
             KeyCode::Char('w') if ctrl => {
                 self.input.delete_word();
+                self.last_typed = Some(Instant::now());
                 Action::None
             }
             KeyCode::Char('b') if alt => {
@@ -1433,12 +1701,18 @@ impl ChatState {
                 self.set_mode(self.mode.next());
                 Action::None
             }
-            KeyCode::Esc if self.input.is_empty() && self.busy && !self.cancel_requested => {
+            // The draft stays: interrupting the turn must not cost what was typed.
+            KeyCode::Esc if self.busy && !self.cancel_requested => {
                 self.cancel_requested = true;
                 Action::Cancel
             }
             KeyCode::Esc => {
-                self.input.clear();
+                // Cleared, but reachable with Up.
+                if !self.input.is_empty() {
+                    let t = self.input.text().to_string();
+                    self.history.push(&t);
+                    self.input.clear();
+                }
                 Action::None
             }
             KeyCode::Enter => {
@@ -1504,14 +1778,17 @@ impl ChatState {
             }
             KeyCode::Backspace if alt || ctrl => {
                 self.input.delete_word();
+                self.last_typed = Some(Instant::now());
                 Action::None
             }
             KeyCode::Backspace => {
                 self.input.backspace();
+                self.last_typed = Some(Instant::now());
                 Action::None
             }
             KeyCode::Delete => {
                 self.input.delete();
+                self.last_typed = Some(Instant::now());
                 Action::None
             }
             KeyCode::Left if ctrl || alt => {
@@ -1575,10 +1852,77 @@ impl ChatState {
             }
             KeyCode::Char(c) if !ctrl => {
                 self.input.insert_char(c);
+                self.last_typed = Some(Instant::now());
                 Action::None
             }
             _ => Action::None,
         }
+    }
+
+    /// A key that belongs to the message being written while a permission prompt is up.
+    /// `None`: not an input key (Esc and the like), the prompt decides.
+    fn prompt_draft_key(&mut self, key: KeyEvent) -> Option<Action> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            // The whole draft, not the current line: the prompt's hint says Ctrl-U and then y / a / n.
+            KeyCode::Char('u') if ctrl => {
+                if !self.input.is_empty() {
+                    let t = self.input.text().to_string();
+                    self.history.push(&t);
+                    self.input.clear();
+                }
+            }
+            KeyCode::Char('k') if ctrl => self.input.kill_to_end(),
+            KeyCode::Char('w') if ctrl => {
+                self.input.delete_word();
+            }
+            KeyCode::Char('a') if ctrl => self.input.home(),
+            KeyCode::Char('e') if ctrl => self.input.end(),
+            KeyCode::Char('j') if ctrl => self.input.insert_char('\n'),
+            KeyCode::Char(c) if !ctrl => self.input.insert_char(c),
+            KeyCode::Backspace if alt || ctrl => {
+                self.input.delete_word();
+            }
+            KeyCode::Backspace => {
+                self.input.backspace();
+            }
+            KeyCode::Delete => {
+                self.input.delete();
+            }
+            KeyCode::Left => {
+                self.input.left();
+            }
+            KeyCode::Right => {
+                self.input.right();
+            }
+            KeyCode::Home => self.input.home(),
+            KeyCode::End => self.input.end(),
+            KeyCode::Enter => {
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                {
+                    self.input.insert_char('\n');
+                    self.last_typed = Some(Instant::now());
+                    return Some(Action::None);
+                }
+                self.last_typed = Some(Instant::now());
+                let text = self.input.text().trim().to_string();
+                // Commands wait until the prompt is answered; a message goes to the agent.
+                if text.is_empty() || text.starts_with(['/', '!']) || !self.busy {
+                    return Some(Action::None);
+                }
+                self.history.push(&text);
+                self.input.clear();
+                return Some(Action::Steer(text));
+            }
+            _ => return None,
+        }
+        // Editing a draft is typing as much as adding to it: erasing one and starting over must
+        // not leave the next `a` free to grant the tool.
+        self.last_typed = Some(Instant::now());
+        Some(Action::None)
     }
 }
 
@@ -1599,6 +1943,281 @@ mod tests {
     fn key(c: KeyCode) -> KeyEvent {
         KeyEvent::new(c, KeyModifiers::NONE)
     }
+    fn asking() -> ChatState {
+        let mut s = ChatState {
+            session_id: Some("s1".into()),
+            typing_hold: Duration::from_secs(60),
+            ..Default::default()
+        };
+        s.begin_turn("go");
+        s.apply_event(env(Event::PermissionRequest {
+            request_id: "p1".into(),
+            tool: ToolCall {
+                id: "c1".into(),
+                name: "write_file".into(),
+                arguments: "{}".into(),
+            },
+            risk: RiskLevel::Medium,
+            suggested_scope: None,
+        }));
+        assert!(s.pending.is_some());
+        s
+    }
+
+    /// A prompt with the app's real timings.
+    fn asking_live(shown_ago: Duration) -> ChatState {
+        let mut s = asking();
+        s.prompt_grace = PROMPT_GRACE;
+        s.typing_hold = TYPING_HOLD;
+        s.answer_hold = ANSWER_HOLD;
+        s.pending_since = Some(Instant::now() - shown_ago);
+        s
+    }
+    fn type_burst(s: &mut ChatState, text: &str) {
+        for c in text.chars() {
+            assert_eq!(s.on_key(key(KeyCode::Char(c))), Action::None, "{c}");
+        }
+    }
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
+    #[test]
+    fn a_message_started_in_the_grace_window_grants_nothing() {
+        let mut s = asking_live(Duration::from_millis(220));
+        assert_eq!(s.on_key(key(KeyCode::Char('w'))), Action::None);
+        // the grace is over by the second letter
+        s.pending_since = Some(Instant::now() - Duration::from_millis(390));
+        type_burst(&mut s, "ait, I wanted to look");
+        assert_eq!(s.input.text(), "wait, I wanted to look");
+        assert_eq!(s.fire_held(later()), Action::None);
+        assert!(s.pending.is_some());
+    }
+
+    #[test]
+    fn a_message_whose_first_letter_is_in_the_grace_window_keeps_it() {
+        let mut s = asking_live(Duration::from_millis(300));
+        assert_eq!(s.on_key(key(KeyCode::Char('a'))), Action::None);
+        assert!(s.held_deadline().is_none(), "cannot answer from the grace");
+        s.pending_since = Some(Instant::now() - Duration::from_millis(470));
+        type_burst(&mut s, "ctually wait");
+        assert_eq!(s.input.text(), "actually wait");
+        assert_eq!(s.fire_held(later()), Action::None);
+        assert!(s.pending.is_some());
+    }
+
+    #[test]
+    fn a_burst_that_starts_with_an_answer_key_is_a_message() {
+        for text in ["actually wait", "yes but first", "no, use sed", "aa"] {
+            let mut s = asking_live(Duration::from_secs(5));
+            type_burst(&mut s, text);
+            assert_eq!(s.input.text(), text);
+            assert_eq!(s.fire_held(later()), Action::None);
+            assert!(s.pending.is_some());
+        }
+    }
+
+    #[test]
+    fn a_deliberate_single_press_answers_after_the_hold() {
+        for (c, d) in [
+            ('a', PermissionDecision::AllowSession),
+            ('y', PermissionDecision::AllowOnce),
+            ('n', PermissionDecision::Deny),
+        ] {
+            let mut s = asking_live(Duration::from_secs(5));
+            assert_eq!(s.on_key(key(KeyCode::Char(c))), Action::None);
+            let due = s.held_deadline().expect("armed");
+            assert_eq!(s.fire_held(due - Duration::from_millis(1)), Action::None);
+            assert_eq!(s.fire_held(due), Action::Permission("p1".into(), d));
+            assert!(s.pending.is_none());
+        }
+        // Enter confirms at once
+        let mut s = asking_live(Duration::from_secs(5));
+        s.on_key(key(KeyCode::Char('y')));
+        assert_eq!(
+            s.on_key(key(KeyCode::Enter)),
+            Action::Permission("p1".into(), PermissionDecision::AllowOnce)
+        );
+    }
+
+    #[test]
+    fn a_held_answer_is_dropped_by_backspace_paste_and_other_keys() {
+        for k in [key(KeyCode::Backspace), key(KeyCode::Left)] {
+            let mut s = asking_live(Duration::from_secs(5));
+            s.on_key(key(KeyCode::Char('a')));
+            s.on_key(k);
+            assert_eq!(s.fire_held(later()), Action::None);
+            assert!(s.pending.is_some());
+        }
+        let mut s = asking_live(Duration::from_secs(5));
+        s.on_key(key(KeyCode::Char('a')));
+        s.on_paste("ctually wait");
+        assert_eq!(s.fire_held(later()), Action::None);
+    }
+
+    #[test]
+    fn modified_a_is_not_a_grant() {
+        for m in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            let mut s = asking();
+            assert_eq!(s.on_key(KeyEvent::new(KeyCode::Char('a'), m)), Action::None);
+            assert!(s.pending.is_some());
+        }
+    }
+
+    #[test]
+    fn erasing_a_draft_counts_as_typing() {
+        for k in [
+            key(KeyCode::Backspace),
+            key(KeyCode::Delete),
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        ] {
+            let mut s = asking();
+            s.input.set("x");
+            if k.code == KeyCode::Delete || k.code == KeyCode::Char('k') {
+                s.input.home();
+            }
+            s.last_typed = Instant::now().checked_sub(Duration::from_secs(120));
+            s.on_key(k);
+            assert!(s.input.is_empty(), "{k:?}");
+            assert_eq!(s.on_key(key(KeyCode::Char('a'))), Action::None);
+            assert!(s.pending.is_some(), "{k:?}");
+            assert_eq!(s.input.text(), "a");
+        }
+    }
+
+    #[test]
+    fn erasing_before_the_prompt_appears_counts_as_typing() {
+        for k in [
+            key(KeyCode::Backspace),
+            key(KeyCode::Delete),
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        ] {
+            let mut s = ChatState {
+                typing_hold: Duration::from_secs(60),
+                ..Default::default()
+            };
+            s.input.set("x");
+            if k.code == KeyCode::Delete || k.code == KeyCode::Char('k') {
+                s.input.home();
+            }
+            s.on_key(k);
+            assert!(s.last_typed.is_some(), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn ctrl_u_clears_a_multi_line_draft_while_a_prompt_waits() {
+        for home in [false, true] {
+            let mut s = asking();
+            s.input.set("x\nz");
+            if home {
+                s.input.home();
+            }
+            s.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+            assert!(s.input.is_empty());
+            s.last_typed = None;
+            assert_eq!(
+                s.on_key(key(KeyCode::Char('y'))),
+                Action::Permission("p1".into(), PermissionDecision::AllowOnce)
+            );
+        }
+    }
+
+    #[test]
+    fn typing_a_message_never_answers_the_prompt() {
+        // was typing when the prompt appeared
+        let mut s = asking();
+        s.last_typed = Some(Instant::now());
+        for c in "ally yes no".chars() {
+            assert_eq!(s.on_key(key(KeyCode::Char(c))), Action::None);
+        }
+        assert!(s.pending.is_some());
+        assert_eq!(s.input.text(), "ally yes no");
+        // a draft blocks the answer however old it is
+        s.last_typed = None;
+        assert_eq!(s.on_key(key(KeyCode::Char('y'))), Action::None);
+        assert!(s.pending.is_some());
+        // Enter sends the draft, the prompt stays
+        assert_eq!(
+            s.on_key(key(KeyCode::Enter)),
+            Action::Steer("ally yes noy".into())
+        );
+        assert!(s.pending.is_some());
+        // a word that starts with another letter becomes a draft, its `a` grants nothing
+        let mut s = asking();
+        for c in "wait".chars() {
+            assert_eq!(s.on_key(key(KeyCode::Char(c))), Action::None);
+        }
+        assert!(s.pending.is_some());
+        assert_eq!(s.input.text(), "wait");
+    }
+
+    #[test]
+    fn a_session_grant_is_announced() {
+        let mut s = asking();
+        assert_eq!(
+            s.on_key(key(KeyCode::Char('a'))),
+            Action::Permission("p1".into(), PermissionDecision::AllowSession)
+        );
+        assert!(s.blocks.iter().any(|b| matches!(b, Block::Notice(t)
+            if t == "write_file allowed for the rest of this session")));
+    }
+
+    #[test]
+    fn esc_interrupts_a_running_turn_and_keeps_the_draft() {
+        let mut s = ChatState::default();
+        s.begin_turn("go");
+        s.input.set("half a thought");
+        assert_eq!(s.on_key(key(KeyCode::Esc)), Action::Cancel);
+        assert_eq!(s.input.text(), "half a thought");
+        // idle: cleared, and Up brings it back
+        let mut s = ChatState::default();
+        s.input.set("never mind");
+        assert_eq!(s.on_key(key(KeyCode::Esc)), Action::None);
+        assert!(s.input.is_empty());
+        s.on_key(key(KeyCode::Up));
+        assert_eq!(s.input.text(), "never mind");
+    }
+
+    #[test]
+    fn a_new_turn_clears_the_old_status() {
+        let mut s = ChatState {
+            status: Some("turn cancelled".into()),
+            ..Default::default()
+        };
+        s.begin_turn("again");
+        assert_eq!(s.status, None);
+    }
+
+    #[test]
+    fn a_message_sent_during_a_tool_call_is_called_queued() {
+        let mut s = ChatState {
+            session_id: Some("s1".into()),
+            ..Default::default()
+        };
+        s.begin_turn("go");
+        assert!(s.input_title().contains("to the agent now"));
+        s.apply_event(env(Event::ToolCall {
+            tool: ToolCall {
+                id: "c1".into(),
+                name: "execute_command".into(),
+                arguments: "{}".into(),
+            },
+        }));
+        assert!(s
+            .input_title()
+            .contains("queues it until execute_command finishes"));
+        s.steered("stop that".into(), true);
+        assert!(matches!(s.blocks.last(), Some(Block::Notice(t))
+            if t.contains("sees it when execute_command finishes")));
+        s.tools_running.clear();
+        assert!(s.input_title().contains("to the agent now"));
+    }
+
     fn ctrl(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
     }
@@ -1971,6 +2590,7 @@ mod tests {
         }
         s.apply_event(env(Event::Error {
             error: "boom".into(),
+            token_usage: None,
         }));
         assert_eq!(s.input.text(), "next");
         assert!(s.queued.is_empty());
@@ -2079,14 +2699,88 @@ mod tests {
     }
 
     #[test]
-    fn esc_cancels_a_running_turn_only_when_the_input_is_empty() {
+    fn esc_cancels_a_running_turn_once_and_then_clears_the_draft() {
         let mut s = st();
         s.begin_turn("first");
         type_str(&mut s, "draft");
-        assert_eq!(s.on_key(key(KeyCode::Esc)), Action::None);
-        assert!(s.input.is_empty());
         assert_eq!(s.on_key(key(KeyCode::Esc)), Action::Cancel);
+        assert_eq!(s.input.text(), "draft");
         assert_eq!(s.on_key(key(KeyCode::Esc)), Action::None, "only once");
+        assert!(s.input.is_empty());
+    }
+
+    #[test]
+    fn a_new_prompt_ignores_keys_for_a_moment_and_a_held_key_answers_nothing() {
+        let ask = |s: &mut ChatState, rid: &str| {
+            s.apply_event(env(Event::PermissionRequest {
+                request_id: rid.into(),
+                tool: ToolCall {
+                    id: "c".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                },
+                risk: RiskLevel::High,
+                suggested_scope: None,
+            }))
+        };
+        let mut s = st();
+        s.prompt_grace = Duration::from_secs(60);
+        ask(&mut s, "p1");
+        // typed text that arrives right after the prompt does not answer it
+        assert_eq!(s.on_key(key(KeyCode::Char('y'))), Action::None);
+        assert!(s.pending.is_some());
+        // once it has been on screen a while, a key answers it ...
+        s.pending_since = Some(Instant::now() - Duration::from_secs(61));
+        let repeat =
+            KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Repeat);
+        // ... but a repeat of a held key does not
+        assert_eq!(s.on_key(repeat), Action::None);
+        assert!(s.pending.is_some());
+        assert_eq!(
+            s.on_key(key(KeyCode::Char('y'))),
+            Action::Permission("p1".into(), PermissionDecision::AllowOnce)
+        );
+    }
+
+    #[test]
+    fn a_prompt_leaves_a_worker_view_so_it_is_seen_before_it_can_be_answered() {
+        let mut s = st();
+        s.agents.started_as(
+            "a1",
+            "w1",
+            pipishrimp_protocol::AgentRole::Code,
+            None,
+            "m",
+            "task",
+        );
+        s.agents.view = Some("a1".into());
+        s.apply_event(env(Event::PermissionRequest {
+            request_id: "p1".into(),
+            tool: ToolCall {
+                id: "c".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            },
+            risk: RiskLevel::High,
+            suggested_scope: None,
+        }));
+        assert!(s.agents.view.is_none());
+        assert!(s.pending.is_some());
+    }
+
+    #[test]
+    fn a_message_that_starts_with_a_path_is_sent_not_taken_for_a_command() {
+        assert_eq!(parse_command("/Users/me/notes.md explain this"), None);
+        assert_eq!(parse_command("/tmp/x"), None);
+        assert!(matches!(
+            parse_command("/nosuchcommand"),
+            Some(Command::Unknown(_))
+        ));
+        let mut s = st();
+        type_str(&mut s, "/tmp/x.log why did it fail");
+        assert!(
+            matches!(s.on_key(key(KeyCode::Enter)), Action::Submit(t) if t.starts_with("/tmp/x.log"))
+        );
     }
 
     #[test]
@@ -2109,6 +2803,10 @@ mod tests {
             }));
             assert_eq!(s.on_key(key(KeyCode::Char('x'))), Action::None);
             assert!(s.pending.is_some());
+            // the `x` started a draft: nothing answers until it is gone
+            assert_eq!(s.on_key(key(KeyCode::Char(c))), Action::None);
+            assert!(s.pending.is_some());
+            s.input.clear();
             assert_eq!(
                 s.on_key(key(KeyCode::Char(c))),
                 Action::Permission("p1".into(), d)
@@ -2341,6 +3039,7 @@ mod tests {
         s.model = Some("claude-old".into());
         s.apply_event(env(Event::Error {
             error: "model: claude-old was not found. It was retired on 2026-11-30".into(),
+            token_usage: None,
         }));
         assert!(
             matches!(s.blocks.last(), Some(Block::Notice(n)) if n.contains("claude-old") && n.contains("config set model"))
@@ -2349,6 +3048,7 @@ mod tests {
         let mut s = st();
         s.apply_event(env(Event::Error {
             error: "network down".into(),
+            token_usage: None,
         }));
         assert!(matches!(s.blocks.last(), Some(Block::Error(_))));
     }
@@ -3045,6 +3745,7 @@ mod tests {
         s.begin_turn("x");
         s.apply_event(env(Event::Error {
             error: "boom".into(),
+            token_usage: None,
         }));
         assert!(s.goal.is_none());
         s.goal = Some(GoalState {
@@ -3106,5 +3807,38 @@ mod tests {
         s.cache_price = (None, None);
         let want = 0.4 * 2.0 + 0.5 * 0.2 + 0.1 * 2.5 + 0.1 * 10.0;
         assert!((s.estimated_cost().unwrap() - want).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_model_switch_keeps_the_price_earlier_turns_ran_at() {
+        let mut s = ChatState {
+            price: Some((15.0, 75.0)),
+            ..Default::default()
+        };
+        s.add_usage(TokenUsage {
+            input_tokens: 2_000_000,
+            output_tokens: 200_000,
+            ..Default::default()
+        });
+        let before = 2.0 * 15.0 + 0.2 * 75.0; // $45
+        assert!((s.estimated_cost().unwrap() - before).abs() < 1e-9);
+        // `/model` to a cheap one: the $45 stay, new turns cost the new price
+        s.set_price(Some((0.8, 4.0)), (None, None));
+        assert!((s.estimated_cost().unwrap() - before).abs() < 1e-9);
+        s.add_usage(TokenUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 100_000,
+            ..Default::default()
+        });
+        let after = before + 1.0 * 0.8 + 0.1 * 4.0;
+        assert!((s.estimated_cost().unwrap() - after).abs() < 1e-9);
+        // a model without a known price makes the total unknown from then on
+        s.set_price(None, (None, None));
+        s.add_usage(TokenUsage {
+            input_tokens: 10,
+            ..Default::default()
+        });
+        s.set_price(Some((1.0, 1.0)), (None, None));
+        assert_eq!(s.estimated_cost(), None);
     }
 }

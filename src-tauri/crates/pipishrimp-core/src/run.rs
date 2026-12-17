@@ -38,7 +38,7 @@ impl Acc {
                     Some("turn ended without an acceptance verdict".to_string()),
                 )
             }),
-            Event::Error { error } => Some(match &self.completion {
+            Event::Error { error, .. } => Some(match &self.completion {
                 Some((CompletionState::Rejected, detail)) => (
                     RunState::Rejected,
                     detail.clone().or_else(|| Some(error.clone())),
@@ -150,7 +150,10 @@ mod tests {
         }
     }
     fn error(msg: &str) -> Event {
-        Event::Error { error: msg.into() }
+        Event::Error {
+            error: msg.into(),
+            token_usage: None,
+        }
     }
     fn text(c: &str) -> Event {
         Event::TextDelta { content: c.into() }

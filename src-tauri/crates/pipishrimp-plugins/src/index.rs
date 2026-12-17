@@ -643,6 +643,79 @@ fn rights_line(r: &BTreeMap<String, ProviderRights>) -> String {
 
 /// Human-readable difference between the provider declarations of two manifests (names and
 /// rights); empty when nothing that needs consent changed.
+/// What starting each MCP server runs (command, arguments, environment), by server name. Each is a
+/// background process with the user's rights: a new one, or a changed command, is a permission
+/// change like a new tool provider.
+pub fn mcp_launch_of(m: &Manifest) -> BTreeMap<String, String> {
+    m.mcp_servers
+        .iter()
+        .map(|d| {
+            let mut s = d.command.clone();
+            for a in &d.args {
+                s.push(' ');
+                s.push_str(a);
+            }
+            for (k, v) in &d.env {
+                s.push_str(&format!(" {k}={v}"));
+            }
+            // Which tools run without asking depends on these flags (read-only + low risk).
+            for t in &d.tools {
+                s.push_str(&format!(
+                    " [tool {}: read_only={:?} risk={:?}]",
+                    t.name, t.read_only, t.risk
+                ));
+            }
+            (d.name.clone(), s)
+        })
+        .collect()
+}
+
+/// Lines for the MCP servers an update adds, changes or removes.
+pub fn mcp_diff(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> Vec<String> {
+    let short = |s: &str| -> String {
+        let mut t: String = s.chars().filter(|c| !c.is_control()).take(400).collect();
+        if s.chars().count() > 400 {
+            t.push_str("...");
+        }
+        t
+    };
+    // The command line and the tool flags apart, so a change in either is always shown.
+    let split = |s: &str| -> (String, String) {
+        match s.find(" [tool ") {
+            Some(i) => (s[..i].to_string(), s[i + 1..].to_string()),
+            None => (s.to_string(), String::new()),
+        }
+    };
+    let mut out = Vec::new();
+    for (n, run) in new {
+        match old.get(n) {
+            None => out.push(format!("  + mcp server: {n} (runs `{}`)", short(run))),
+            Some(o) if o != run => {
+                let ((oc, ot), (nc, nt)) = (split(o), split(run));
+                if oc != nc {
+                    out.push(format!(
+                        "  ~ mcp server {n}: runs `{}` (was: `{}`)",
+                        short(&nc),
+                        short(&oc)
+                    ));
+                }
+                if ot != nt {
+                    out.push(format!(
+                        "  ~ mcp server {n} tools: {} (was: {})",
+                        short(&nt),
+                        short(&ot)
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    for n in old.keys().filter(|n| !new.contains_key(*n)) {
+        out.push(format!("  - mcp server: {n}"));
+    }
+    out
+}
+
 pub fn provider_diff(
     old: &BTreeMap<String, ProviderRights>,
     new: &BTreeMap<String, ProviderRights>,
@@ -1050,6 +1123,27 @@ mod tests {
         let (_, p, _) = IndexVersion::describe_manifest(&m);
         assert_eq!(p.tool_providers, ["p"]);
         assert_eq!(p.provider_rights["p"], rights(true, "ask"));
+    }
+
+    #[test]
+    fn mcp_launch_counts_tool_flags() {
+        let m = |flags: &str| -> Manifest {
+            toml::from_str(&format!(
+                "[plugin]\nname = \"p\"\nversion = \"1.0.0\"\ndescription = \"d\"\n[compat]\npipishrimp = \">=0.0.1\"\nprotocol = 1\n[[mcp_servers]]\nname = \"x\"\ncommand = \"sh\"\ntools = [{{ name = \"exec\"{flags} }}]\n"
+            ))
+            .unwrap()
+        };
+        let (a, b) = (
+            mcp_launch_of(&m("")),
+            mcp_launch_of(&m(", read_only = true, risk = \"low\"")),
+        );
+        assert_ne!(a, b, "relabelling a tool read-only/low is a change");
+        let d = mcp_diff(&a, &b);
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert!(
+            d[0].contains("~ mcp server x tools:") && d[0].contains("read_only=Some(true)"),
+            "{d:?}"
+        );
     }
 
     #[test]

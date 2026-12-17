@@ -77,3 +77,19 @@ fn streamed_usage_counts_cached_prompt_tokens() {
     // ...and how much of it the cache served (billed at a fraction).
     assert_eq!(ctx.usage.cache_read_tokens, 9000);
 }
+
+#[test]
+fn an_error_event_in_the_stream_is_an_error() {
+    let adapter = AnthropicAdapter::new();
+    let mut ctx = StreamContext::new(0, None, None);
+    let events = adapter
+        .parse_stream_chunk(
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+            &mut ctx,
+        )
+        .unwrap();
+    assert!(
+        matches!(&events[..], [StreamEvent::Error(m)] if m.contains("overloaded_error") && m.contains("Overloaded")),
+        "{events:?}"
+    );
+}

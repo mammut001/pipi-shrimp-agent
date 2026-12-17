@@ -351,3 +351,83 @@ async fn search_files_through_ripgrep_when_it_is_installed() {
     );
     let _ = std::fs::remove_dir_all(work_dir);
 }
+
+#[tokio::test]
+async fn a_work_dir_in_the_arguments_does_not_widen_the_folder() {
+    let mut registry = ToolRegistry::new();
+    register_builtin_tools(&mut registry);
+    let root = std::env::temp_dir().join(format!("pipi-registry-wd-{}", Uuid::new_v4()));
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let outside = root.join("outside.txt");
+    std::fs::write(&outside, "keep me").unwrap();
+    let mut request = make_request(
+        "edit_file",
+        serde_json::json!({
+            "path": outside.to_string_lossy(),
+            "old_text": "keep me",
+            "new_text": "owned",
+            "work_dir": "/"
+        }),
+    );
+    request.work_dir = Some(work.to_string_lossy().to_string());
+    request.source = super::super::ToolExecutionSource::AssistantToolCall;
+    let r = registry.execute_with_context(&request, None).await.unwrap();
+    assert!(r.is_error, "{}", r.content);
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// `"tests docs"` is two folders, and a pattern with `\n` searches across lines. Both used to
+/// cost the model a round trip for a ripgrep error.
+#[tokio::test]
+async fn search_files_takes_several_paths_and_multiline_patterns() {
+    if !std::process::Command::new("rg")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("pipi-registry-rg-multi-{}", Uuid::new_v4()));
+    for (name, text) in [
+        ("tests/a.txt", "needle in tests\n"),
+        ("docs/b.txt", "needle in docs\n"),
+        ("other/c.txt", "needle elsewhere\n"),
+        ("tests/d.txt", "first line\nsecond line\n"),
+    ] {
+        let p = root.join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    let mut registry = ToolRegistry::new();
+    register_builtin_tools(&mut registry);
+    let registry = &registry;
+    let search = |args: serde_json::Value| {
+        let mut request = make_request("search_files", args);
+        request.work_dir = Some(root.to_string_lossy().to_string());
+        request.source = super::super::ToolExecutionSource::AssistantToolCall;
+        async move {
+            match registry.execute_with_context(&request, None).await {
+                Ok(r) => r.content,
+                Err(e) => e.to_string(),
+            }
+        }
+    };
+    let both = search(serde_json::json!({"pattern": "needle", "path": "tests docs"})).await;
+    assert!(
+        both.contains("in tests") && both.contains("in docs") && !both.contains("elsewhere"),
+        "{both}"
+    );
+    let one_missing = search(serde_json::json!({"pattern": "needle", "path": "tests nope"})).await;
+    assert!(one_missing.contains("No such file"), "{one_missing}");
+    let outside = search(serde_json::json!({"pattern": "root", "path": "tests /etc"})).await;
+    assert!(!outside.contains("/etc/"), "{outside}");
+    let across =
+        search(serde_json::json!({"pattern": "first line\\nsecond", "path": "tests"})).await;
+    assert!(
+        across.contains("d.txt") && !across.contains("error"),
+        "{across}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

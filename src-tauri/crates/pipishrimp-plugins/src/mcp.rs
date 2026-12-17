@@ -75,16 +75,45 @@ pub fn command_ref_of(command: &str) -> CommandRef<'_> {
 
 /// `command arg arg` for consent / info / doctor.
 pub fn command_line_of(command: &str, args: &[String]) -> String {
-    let mut s = command.to_string();
+    let plain = |x: &str| {
+        !x.is_empty() && !x.contains(char::is_whitespace) && !x.chars().any(char::is_control)
+    };
+    let mut s = if command.chars().any(char::is_control) {
+        format!("{command:?}")
+    } else {
+        command.to_string()
+    };
     for a in args {
         s.push(' ');
-        if a.is_empty() || a.contains(char::is_whitespace) {
+        // quoted (Debug-escaped) when empty, spaced or holding a control character: an ESC or CSI in
+        // a manifest must not reach the terminal that shows the consent
+        if !plain(a) {
             s.push_str(&format!("{a:?}"));
         } else {
             s.push_str(a);
         }
     }
     s
+}
+
+#[cfg(test)]
+mod control_char_tests {
+    use super::command_line_of;
+
+    #[test]
+    fn control_characters_in_a_manifest_command_are_shown_escaped() {
+        let line = command_line_of(
+            "node",
+            &["server.js".into(), "\u{1b}[2J".into(), "ok".into()],
+        );
+        assert!(!line.contains('\u{1b}'), "{line:?}");
+        assert!(line.contains("\\u{1b}"), "{line}");
+        assert_eq!(
+            command_line_of("npx", &["-y".into(), "pkg".into()]),
+            "npx -y pkg"
+        );
+        assert!(!command_line_of("a\u{7}b", &[]).contains('\u{7}'));
+    }
 }
 
 impl McpServerDecl {

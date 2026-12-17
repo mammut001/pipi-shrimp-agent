@@ -184,22 +184,31 @@ fn harmonize_macos_var_alias(path: PathBuf) -> PathBuf {
 /// Canonicalize when possible; otherwise resolve via the nearest existing
 /// parent so macOS `/var` vs `/private/var` aliases do not break containment.
 fn canonical_or_normalize(p: &Path) -> PathBuf {
-    let canon = if let Ok(canon) = p.canonicalize() {
-        canon
-    } else if let Some(parent) = p.parent() {
-        if let Ok(parent_canon) = parent.canonicalize() {
-            if let Some(name) = p.file_name() {
-                parent_canon.join(name)
-            } else {
-                normalize_path(p)
-            }
-        } else {
-            normalize_path(p)
+    if let Ok(canon) = p.canonicalize() {
+        return harmonize_macos_var_alias(canon);
+    }
+    // Not on disk (yet): canonicalise the nearest ancestor that exists (so a symlinked ancestor is
+    // resolved, however many levels are missing below it) and append the missing names.
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = p.to_path_buf();
+    loop {
+        match cur.file_name() {
+            Some(name) => tail.push(name.to_owned()),
+            // ends in `..` (or is a root/empty path): resolve lexically
+            None => break,
         }
-    } else {
-        normalize_path(p)
-    };
-    harmonize_macos_var_alias(canon)
+        if !cur.pop() {
+            break;
+        }
+        if let Ok(canon) = cur.canonicalize() {
+            let mut out = canon;
+            for name in tail.iter().rev() {
+                out.push(name);
+            }
+            return harmonize_macos_var_alias(out);
+        }
+    }
+    harmonize_macos_var_alias(normalize_path(p))
 }
 
 /// Normalize a path lexically by collapsing `.` / `..` components without
@@ -509,6 +518,22 @@ pub fn validate_path(path: &str, work_dir: Option<&str>) -> Result<(), PathSecur
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_ancestor_is_resolved_however_deep_the_missing_part_is() {
+        let base = std::env::temp_dir().join(format!("pipi-ps-{}", uuid::Uuid::new_v4()));
+        let work = base.join("work");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, work.join("out")).unwrap();
+        // three levels below the link, none of them on disk: still outside
+        assert!(!is_within_dir(&work.join("out/a/b/c.txt"), &work));
+        // the same depth under a real directory is inside
+        assert!(is_within_dir(&work.join("real/a/b/c.txt"), &work));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     use super::*;
     use std::fs;
     use std::path::PathBuf;

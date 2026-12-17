@@ -172,6 +172,40 @@ fn newer_schema_database_is_refused_and_left_byte_identical() {
 }
 
 #[test]
+fn restoring_the_oldest_kept_backup_survives_the_rotation_its_own_safety_backup_causes() {
+    with_temp_data_dir(|dir| {
+        init_database().expect("init");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&backups).expect("mkdir");
+        // as many backups as are kept: the next one taken pushes the oldest out
+        let mut oldest = None;
+        for i in 0..10 {
+            let p = backups.join(format!("db-1999010{i}000000000-v1.sqlite"));
+            let conn = Connection::open(&p).expect("open backup");
+            conn.execute_batch(&format!(
+                "CREATE TABLE schema_version (version INTEGER, applied_at INTEGER);
+                 INSERT INTO schema_version VALUES (1, 1);
+                 CREATE TABLE marker (id INTEGER); INSERT INTO marker VALUES ({i});"
+            ))
+            .expect("seed");
+            if i == 0 {
+                oldest = Some(p);
+            }
+        }
+        let oldest = oldest.unwrap();
+        // the restore may fail at the migration of the tiny fixture; what matters is that the
+        // restored file got into place before the old backup was rotated away
+        let _ = restore_database_from_backup(&oldest);
+        let conn = Connection::open(get_db_path()).expect("live db exists after the restore");
+        let id: i64 = conn
+            .query_row("SELECT id FROM marker", [], |r| r.get(0))
+            .expect("the restored content is there");
+        assert_eq!(id, 0);
+        assert!(!path_with_suffix(&get_db_path(), ".restore-tmp").exists());
+    });
+}
+
+#[test]
 fn restoring_a_newer_backup_is_refused_before_touching_the_live_db() {
     with_temp_data_dir(|dir| {
         init_database().expect("init");

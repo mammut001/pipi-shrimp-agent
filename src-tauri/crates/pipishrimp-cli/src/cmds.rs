@@ -89,7 +89,10 @@ pub fn config_show(
         }
     );
     let key = match store.get(&account_for(&id)) {
-        Ok(Some(_)) => "stored (OS keychain)".to_string(),
+        Ok(Some(_)) => match store.file_location(&account_for(&id)) {
+            Some(p) => format!("stored in {} (no OS keychain available)", p.display()),
+            None => "stored (OS keychain)".to_string(),
+        },
         Ok(None) => "not stored".to_string(),
         Err(e) => format!("unknown ({e})"),
     };
@@ -236,8 +239,13 @@ pub fn logout(
         match config::save_to(
             cfg_path,
             &Config {
-                orchestrator: cfg.as_ref().and_then(|c| c.orchestrator.clone()),
+                orchestrator: crate::orchestrator::for_new_provider(
+                    cfg.as_ref().and_then(|c| c.orchestrator.clone()),
+                ),
                 plugins: cfg.as_ref().and_then(|c| c.plugins.clone()),
+                // Settings that have nothing to do with the provider stay.
+                mouse: cfg.as_ref().is_some_and(|c| c.mouse),
+                effort: cfg.as_ref().and_then(|c| c.effort.clone()),
                 ..Default::default()
             },
         ) {
@@ -348,10 +356,7 @@ pub async fn models(
         let _ = writeln!(out, "{mark} {m}");
     }
     if let Some(cur) = current.filter(|c| !list.contains(c)) {
-        let _ = writeln!(
-            err,
-            "note: your configured model \"{cur}\" is not in this list"
-        );
+        let _ = writeln!(err, "note: the model \"{cur}\" is not in this list");
     }
     0
 }
@@ -429,10 +434,13 @@ pub fn config_set_provider(
     let new_cfg = if cfg.provider.as_deref() == Some(info.id) {
         cfg
     } else {
+        // The model and base URL belong to the old provider; settings that do not stay.
         Config {
             provider: Some(info.id.into()),
-            orchestrator: cfg.orchestrator.clone(),
+            orchestrator: crate::orchestrator::for_new_provider(cfg.orchestrator.clone()),
             plugins: cfg.plugins.clone(),
+            mouse: cfg.mouse,
+            effort: cfg.effort.clone(),
             ..Default::default()
         }
     };
@@ -858,7 +866,13 @@ pub async fn doctor(
                 }
             }
             if key.is_some() {
-                c.pass("api key", "saved in the OS keychain");
+                match store.file_location(&account_for(p.id)) {
+                    Some(f) => c.pass(
+                        "api key",
+                        &format!("saved in {} (no OS keychain available)", f.display()),
+                    ),
+                    None => c.pass("api key", "saved in the OS keychain"),
+                }
             } else {
                 c.fail(
                     "api key",
@@ -869,7 +883,13 @@ pub async fn doctor(
         }
     } else {
         c.skip("keychain access", "no provider");
-        c.skip("api key", "no provider");
+        match crate::onboarding::resolve::env_key_hint(env) {
+            Some(h) => c.skip(
+                "api key",
+                &format!("no provider; {}", h.replace('\n', "; ")),
+            ),
+            None => c.skip("api key", "no provider"),
+        }
     }
 
     // 4. reachability
@@ -888,7 +908,10 @@ pub async fn doctor(
             } else {
                 match validate_key(p.style, &url, &k).await {
                     Ok(()) => {
-                        c.pass("provider reachable", &format!("{url}/models answered OK"));
+                        c.pass(
+                            "provider reachable",
+                            &format!("the model list at {url} answered OK"),
+                        );
                         let configured = cfg.as_ref().and_then(|cf| cf.model.clone());
                         match (configured, fetch_models(p.style, &url, &k).await) {
                             (Some(m), Ok(list)) if list.contains(&m) => {
@@ -1659,6 +1682,47 @@ mod tests {
         let pl = after.plugins.unwrap();
         assert_eq!(pl.signatures.as_deref(), Some("required"));
         assert_eq!(pl.trusted_keys.len(), 1);
+    }
+
+    #[test]
+    fn set_provider_keeps_unrelated_settings_and_drops_a_suggested_worker_model() {
+        let (_d, p) = setup("anthropic", None);
+        let mut cfg = config::load_from(&p).unwrap().unwrap();
+        cfg.mouse = true;
+        cfg.effort = Some("high".into());
+        cfg.orchestrator = Some(config::OrchestratorSettings {
+            enabled: true,
+            default_worker_model: Some("claude-haiku-5-5".into()),
+            worker_model_chosen: false,
+            ..Default::default()
+        });
+        config::save_to(&p, &cfg).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(config_set_provider(&p, "openai", &mut out, &mut err), 0);
+        let after = config::load_from(&p).unwrap().unwrap();
+        assert!(after.mouse);
+        assert_eq!(after.effort.as_deref(), Some("high"));
+        let o = after.orchestrator.unwrap();
+        assert!(o.enabled);
+        assert_eq!(
+            o.default_worker_model, None,
+            "an anthropic suggestion on openai"
+        );
+        // A model the user chose is theirs to change.
+        let mut cfg = config::load_from(&p).unwrap().unwrap();
+        cfg.orchestrator = Some(config::OrchestratorSettings {
+            default_worker_model: Some("gpt-mini".into()),
+            worker_model_chosen: true,
+            ..Default::default()
+        });
+        config::save_to(&p, &cfg).unwrap();
+        assert_eq!(config_set_provider(&p, "groq", &mut out, &mut err), 0);
+        let o = config::load_from(&p)
+            .unwrap()
+            .unwrap()
+            .orchestrator
+            .unwrap();
+        assert_eq!(o.default_worker_model.as_deref(), Some("gpt-mini"));
     }
 
     #[test]

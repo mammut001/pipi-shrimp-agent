@@ -30,6 +30,24 @@ impl std::fmt::Debug for Resolved {
     }
 }
 
+/// What to say when no provider is configured but a provider's key variable is set. The key is
+/// not used on its own; this only names the command that would use it.
+pub fn env_key_hint(env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let lines: Vec<String> = providers::PROVIDERS
+        .iter()
+        .filter(|p| !p.base_url.is_empty())
+        .filter(|p| env(p.env_var).is_some_and(|k| !k.is_empty()))
+        .map(|p| {
+            format!(
+                "${} is set: run `pipishrimp config set provider {id}` to use it, or pass `--provider {id}`",
+                p.env_var,
+                id = p.id
+            )
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 #[derive(Debug, PartialEq)]
 pub enum ResolveError {
     /// Nothing configured: point the user at `pipishrimp login`.
@@ -56,7 +74,12 @@ pub fn resolve(
         .provider
         .clone()
         .or_else(|| cfg.and_then(|c| c.provider.clone()))
-        .ok_or_else(|| ResolveError::NotConfigured(format!("no provider configured; {hint}")))?;
+        .ok_or_else(|| {
+            let extra = env_key_hint(env)
+                .map(|h| format!("\n{h}"))
+                .unwrap_or_default();
+            ResolveError::NotConfigured(format!("no provider configured; {hint}{extra}"))
+        })?;
     let provider = providers::find(&id)
         .ok_or_else(|| ResolveError::Invalid(format!("unknown provider '{id}'")))?;
     // Saved model/base URL only apply to the saved provider.
@@ -71,6 +94,12 @@ pub fn resolve(
             "provider '{}' needs --base-url (or run `pipishrimp login`)",
             provider.id
         )));
+    }
+    if !super::state::has_http_scheme(&base_url) {
+        return Err(ResolveError::Invalid(
+            "the base URL must start with https:// (or http://); check --base-url or `pipishrimp config show`"
+                .into(),
+        ));
     }
     let model = ov
         .model
@@ -125,6 +154,46 @@ mod tests {
             &MemorySecretStore::default(),
         );
         assert!(matches!(r, Err(ResolveError::NotConfigured(m)) if m.contains("pipishrimp login")));
+    }
+
+    #[test]
+    fn an_exported_key_is_mentioned_but_not_used() {
+        let env = |k: &str| (k == "ANTHROPIC_API_KEY").then(|| "sk-env-secret".to_string());
+        match resolve(
+            &Overrides::default(),
+            None,
+            &env,
+            &MemorySecretStore::default(),
+        ) {
+            Err(ResolveError::NotConfigured(m)) => {
+                assert!(m.contains("config set provider anthropic"), "{m}");
+                assert!(!m.contains("sk-env-secret"), "{m}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_base_url_scheme_is_case_insensitive() {
+        let ov = Overrides {
+            provider: Some("openai".into()),
+            base_url: Some("HTTP://127.0.0.1:38417".into()),
+            ..Default::default()
+        };
+        let env = |k: &str| (k == "OPENAI_API_KEY").then(|| "fake".to_string());
+        let r = resolve(&ov, None, &env, &MemorySecretStore::default());
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    #[test]
+    fn a_base_url_without_a_scheme_is_refused() {
+        let ov = Overrides {
+            provider: Some("openai".into()),
+            base_url: Some("api.example.com/v1".into()),
+            ..Default::default()
+        };
+        let r = resolve(&ov, None, &no_env, &MemorySecretStore::default());
+        assert!(matches!(r, Err(ResolveError::Invalid(m)) if m.contains("https://")));
     }
 
     #[test]

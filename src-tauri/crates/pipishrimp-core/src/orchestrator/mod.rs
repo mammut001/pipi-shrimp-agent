@@ -1193,13 +1193,20 @@ impl Fold {
                 if message == crate::runtime::TURN_CANCELLED_MESSAGE {
                     self.saw_cancelled = true;
                 }
+                // The model was asked again, or the finish check asked for a new final answer:
+                // the text since the last step is replaced by what follows.
+                if message.starts_with(crate::runtime::MODEL_RETRY_PREFIX)
+                    || message == crate::runtime::FINISH_CHECK_STATUS
+                {
+                    self.buf.clear();
+                }
                 None
             }
             Event::TurnComplete { .. } => {
                 self.terminal = Some(Terminal::Done);
                 None
             }
-            Event::Error { error } => {
+            Event::Error { error, .. } => {
                 self.terminal = Some(Terminal::Failed(error.clone()));
                 None
             }

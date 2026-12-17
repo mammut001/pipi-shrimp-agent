@@ -36,26 +36,39 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
             let work_dir = args.get("work_dir").and_then(|v| v.as_str());
             let resolved = resolve_tool_path(path, work_dir)
                 .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            let roots = search_roots(path, &resolved, work_dir);
 
             let glob = args.get("glob").and_then(|v| v.as_str()).filter(|g| !g.trim().is_empty());
 
             // ripgrep's default engine is the linear-time Rust regex engine (there is no
             // `--engine rust`: that value made every search fail). Without ripgrep the same
             // search runs through grep.
-            let rg = |fixed: bool| {
+            let run_rg = |fixed: bool, multiline: bool| {
                 let mut cmd = std::process::Command::new("rg");
+                if multiline {
+                    cmd.arg("--multiline");
+                }
                 cmd.arg("--line-number")
                     .arg("--no-heading")
                     .arg("--color=never")
                     .arg("--max-count")
-                    .arg("50");
+                    .arg(RG_MAX_COUNT.to_string());
                 if fixed {
                     cmd.arg("--fixed-strings");
                 }
                 if let Some(g) = glob {
                     cmd.arg("--glob").arg(g);
                 }
-                cmd.arg("--").arg(pattern).arg(&resolved).output()
+                cmd.arg("--").arg(pattern).args(&roots).output()
+            };
+            // A pattern with `\n` in it is meant to match across lines.
+            let rg = |fixed: bool| match run_rg(fixed, false) {
+                Ok(o) if o.status.code() == Some(2)
+                    && String::from_utf8_lossy(&o.stderr).contains("--multiline") =>
+                {
+                    run_rg(fixed, true)
+                }
+                other => other,
             };
             let mut plain = false;
             let output = match rg(false) {
@@ -80,11 +93,22 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
                 if stdout.is_empty() {
                     Ok(ToolHandlerOutput::success(note(no_matches(pattern, path))))
                 } else {
-                    Ok(ToolHandlerOutput::success(note(cap_matches(
+                    let mut text = cap_matches(
                         &stdout,
                         work_dir.map(std::path::Path::new),
                         MAX_MATCH_LINES,
-                    ))))
+                        Some(RG_MAX_COUNT),
+                    );
+                    // One file searched: ripgrep prints no file names, so the count per file
+                    // above cannot see its cap.
+                    if resolved.is_file()
+                        && stdout.lines().filter(|l| !l.is_empty()).count() >= RG_MAX_COUNT
+                    {
+                        text.push_str(&format!(
+                            "\n[at most {RG_MAX_COUNT} matches per file are searched; this file may have more. Search it with a narrower pattern.]"
+                        ));
+                    }
+                    Ok(ToolHandlerOutput::success(note(text)))
                 }
             } else {
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -124,6 +148,27 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
     );
 }
 
+/// What a search runs over: the path as given, or its parts when the path does not exist but is
+/// several existing paths separated by spaces (models write `"tests docs"`).
+fn search_roots(
+    path: &str,
+    resolved: &std::path::Path,
+    work_dir: Option<&str>,
+) -> Vec<std::path::PathBuf> {
+    if !resolved.exists() {
+        let parts: Vec<_> = path
+            .split_whitespace()
+            .map(|p| resolve_tool_path(p, work_dir).ok().filter(|r| r.exists()))
+            .collect();
+        if parts.len() > 1 {
+            if let Some(all) = parts.into_iter().collect::<Option<Vec<_>>>() {
+                return all;
+            }
+        }
+    }
+    vec![resolved.to_path_buf()]
+}
+
 /// Lists the files matching `pattern` below `expanded_path` as a JSON array of paths.
 fn glob_files(
     pattern: &str,
@@ -138,7 +183,8 @@ fn glob_files(
     } else {
         pattern.to_string()
     };
-    let full_pattern = format!("{}/{}", expanded_path.display(), effective);
+    // The folder is literal: `src/app/[slug]` must not become a character class.
+    let full_pattern = format!("{}/{}", escape_glob_folder(expanded_path), effective);
     let mut files = Vec::new();
     let mut total = 0usize;
     let mut saw_dir = false;
@@ -247,7 +293,20 @@ pub(super) fn register_glob_and_grep(registry: &mut ToolRegistry) {
 
 /// Most matching lines one search returns. A broad pattern over a big repo can print tens of
 /// thousands of lines; the model needs to know how many there are and where, not all of them.
+/// The folder as the literal prefix of a glob: `[`, `]`, `*` and `?` in its names are escaped,
+/// but not the `?` of a Windows verbatim prefix (`\\?\` first), which glob must still read.
+fn escape_glob_folder(p: &std::path::Path) -> String {
+    let s = p.display().to_string();
+    let (prefix, rest) = match s.strip_prefix("\\\\?\\") {
+        Some(r) => ("\\\\?\\", r),
+        None => ("", s.as_str()),
+    };
+    format!("{prefix}{}", glob::Pattern::escape(rest))
+}
+
 const MAX_MATCH_LINES: usize = 100;
+/// Matches ripgrep reports per file (`--max-count`).
+const RG_MAX_COUNT: usize = 50;
 /// Most paths one glob returns.
 const MAX_GLOB_PATHS: usize = 200;
 /// One matching line longer than this (minified code, data files) is cut.
@@ -385,6 +444,7 @@ fn grep_search(
             &String::from_utf8_lossy(&output.stdout),
             work_dir.map(std::path::Path::new),
             MAX_MATCH_LINES,
+            None,
         )))
     } else if output.status.code() == Some(1) {
         Ok(note(no_matches(pattern, path)))
@@ -456,7 +516,12 @@ fn match_file(line: &str) -> &str {
 /// `path:line:text` lines from rg/grep: paths made relative to the searched directory, long lines
 /// cut, and past `max` lines a count with the files that hold most of the matches, so the next
 /// search can be narrowed instead of paging through everything.
-fn cap_matches(output: &str, work_dir: Option<&std::path::Path>, max: usize) -> String {
+fn cap_matches(
+    output: &str,
+    work_dir: Option<&std::path::Path>,
+    max: usize,
+    per_file_cap: Option<usize>,
+) -> String {
     let prefixes = work_dir_prefixes(work_dir);
     let mut kept = Vec::new();
     let mut per_file: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
@@ -475,6 +540,21 @@ fn cap_matches(output: &str, work_dir: Option<&std::path::Path>, max: usize) -> 
         }
     }
     let mut text = kept.join("\n");
+    // ripgrep stops each file at `per_file_cap` matches: a file that reached it has more.
+    if let Some(cap) = per_file_cap {
+        let mut full: Vec<&str> = per_file
+            .iter()
+            .filter(|(_, n)| **n >= cap)
+            .map(|(f, _)| *f)
+            .collect();
+        if !full.is_empty() {
+            full.sort();
+            text.push_str(&format!(
+                "\n[at most {cap} matches per file are searched; these may have more: {}. Search that file with a narrower pattern.]",
+                full.into_iter().take(8).collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
     if total > kept.len() {
         let mut per_file: Vec<(&str, usize)> = per_file.into_iter().collect();
         per_file.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
@@ -502,7 +582,7 @@ mod cap_tests {
     fn small_output_is_only_made_relative() {
         let out = "/repo/src/a.rs:3:fn main() {}\n/repo/src/b.rs:9:let x = 1;\n";
         assert_eq!(
-            cap_matches(out, Some(Path::new("/repo")), 100),
+            cap_matches(out, Some(Path::new("/repo")), 100, None),
             "src/a.rs:3:fn main() {}\nsrc/b.rs:9:let x = 1;"
         );
     }
@@ -514,7 +594,7 @@ mod cap_tests {
             let f = if i < 200 { "big.rs" } else { "small.rs" };
             out.push_str(&format!("/repo/{f}:{i}:hit\n"));
         }
-        let text = cap_matches(&out, Some(Path::new("/repo/")), 100);
+        let text = cap_matches(&out, Some(Path::new("/repo/")), 100, None);
         assert_eq!(text.lines().filter(|l| l.contains(":hit")).count(), 100);
         assert!(
             text.contains("[100 of 250 matching lines shown, in 2 files; most in: big.rs (200), small.rs (50)."),
@@ -526,7 +606,7 @@ mod cap_tests {
     #[test]
     fn long_lines_are_cut() {
         let out = format!("/repo/min.js:1:{}\n", "x".repeat(5000));
-        let text = cap_matches(&out, None, 100);
+        let text = cap_matches(&out, None, 100, None);
         assert!(
             text.len() < 400 && text.ends_with("[line cut]"),
             "{}",
@@ -582,7 +662,7 @@ mod cap_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let canon = dir.canonicalize().unwrap();
         let out = format!("{}/src/a.rs:1:hit\n", canon.display());
-        assert_eq!(cap_matches(&out, Some(&dir), 100), "src/a.rs:1:hit");
+        assert_eq!(cap_matches(&out, Some(&dir), 100, None), "src/a.rs:1:hit");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -603,7 +683,7 @@ mod cap_tests {
             }
         }
         let t = std::time::Instant::now();
-        let text = cap_matches(&out, Some(Path::new("/repo")), 100);
+        let text = cap_matches(&out, Some(Path::new("/repo")), 100, None);
         assert!(
             text.contains("of 400000 matching lines shown, in 20000 files"),
             "{}",
@@ -707,5 +787,31 @@ mod cap_tests {
         // A missing path is still an error.
         assert!(grep_search("x", "nope", &canon.join("nope"), w, None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod hunt3_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn a_file_at_the_per_file_cap_is_named() {
+        let out: String = (0..50).map(|i| format!("/repo/big.rs:{i}:hit\n")).collect();
+        let text = cap_matches(&out, Some(Path::new("/repo")), 100, Some(50));
+        assert!(text.contains("these may have more: big.rs"), "{text}");
+        let small = "/repo/a.rs:1:hit\n";
+        assert!(!cap_matches(small, Some(Path::new("/repo")), 100, Some(50)).contains("have more"));
+    }
+
+    #[test]
+    fn a_folder_with_brackets_is_globbed_literally() {
+        let d = std::env::temp_dir().join(format!("pipi-glob-{}", uuid::Uuid::new_v4()));
+        let dir = d.join("app").join("[slug]");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("page.tsx"), "x").unwrap();
+        let out = glob_files("*.tsx", &dir, d.to_str()).unwrap();
+        assert!(out.contains("page.tsx"), "{out}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

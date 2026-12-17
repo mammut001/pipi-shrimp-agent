@@ -62,7 +62,10 @@ fn prepare_command(command: &mut Command) {
 
     unsafe {
         command.pre_exec(|| {
-            if libc::setpgid(0, 0) != 0 {
+            // A new session: the child leads its own process group (pgid == pid, what group
+            // kills and the memory watchdog use) and has no controlling terminal, so a
+            // prompt on /dev/tty fails at once instead of stopping it until the timeout.
+            if libc::setsid() == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -109,12 +112,58 @@ fn kill_managed_process(process: &mut ManagedProcess) {
 struct Drain {
     /// `None` once collected: a background process may keep the pipe open for good, and its
     /// later output must not pile up in memory.
-    buf: Arc<Mutex<Option<Vec<u8>>>>,
+    buf: Arc<Mutex<Option<Bounded>>>,
     reader: JoinHandle<()>,
 }
 
+/// Bytes kept from the start and from the end of a pipe's output: a command that prints without
+/// end (`yes`, a log loop, `cat` of a huge file) must not fill memory. What lies between is
+/// counted and replaced by a note.
+const KEEP_EACH_END: usize = 1 << 20;
+
+#[derive(Debug, Default)]
+struct Bounded {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    dropped: u64,
+}
+
+impl Bounded {
+    fn push(&mut self, mut bytes: &[u8]) {
+        if self.head.len() < KEEP_EACH_END {
+            let n = (KEEP_EACH_END - self.head.len()).min(bytes.len());
+            self.head.extend_from_slice(&bytes[..n]);
+            bytes = &bytes[n..];
+        }
+        self.tail.extend(bytes.iter().copied());
+        let over = self.tail.len().saturating_sub(KEEP_EACH_END);
+        if over > 0 {
+            self.tail.drain(..over);
+            self.dropped += over as u64;
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        // The note comes first: the result is cut down further (start and end are kept), and a
+        // note in the middle would go with the cut.
+        let mut out = Vec::new();
+        if self.dropped > 0 {
+            out.extend_from_slice(
+                format!(
+                    "[{} bytes of output in the middle were left out; the start and the end follow]\n",
+                    self.dropped
+                )
+                .as_bytes(),
+            );
+        }
+        out.extend(self.head);
+        out.extend(self.tail);
+        out
+    }
+}
+
 fn drain<R: Read + Send + 'static>(mut pipe: R) -> Drain {
-    let buf = Arc::new(Mutex::new(Some(Vec::new())));
+    let buf = Arc::new(Mutex::new(Some(Bounded::default())));
     let sink = Arc::clone(&buf);
     let reader = std::thread::spawn(move || {
         let mut chunk = [0u8; 8192];
@@ -123,7 +172,7 @@ fn drain<R: Read + Send + 'static>(mut pipe: R) -> Drain {
                 break;
             }
             if let Some(buf) = sink.lock().expect("drain buffer poisoned").as_mut() {
-                buf.extend_from_slice(&chunk[..n]);
+                buf.push(&chunk[..n]);
             }
         }
     });
@@ -144,6 +193,7 @@ impl Drain {
             .lock()
             .expect("drain buffer poisoned")
             .take()
+            .map(Bounded::into_bytes)
             .unwrap_or_default()
     }
 }
@@ -231,6 +281,15 @@ pub fn spawn_shell_process(
     if let Some(dir) = cwd {
         child_command.current_dir(dir);
     }
+    // Python block-buffers stdout when it is a pipe, so a command stopped by its timeout would
+    // report nothing of what it printed. The user's own setting, when there is one, wins.
+    if std::env::var_os("PYTHONUNBUFFERED").is_none() {
+        child_command.env("PYTHONUNBUFFERED", "1");
+    }
+    // Nobody can type a username or password into a tool command.
+    if std::env::var_os("GIT_TERMINAL_PROMPT").is_none() {
+        child_command.env("GIT_TERMINAL_PROMPT", "0");
+    }
     if let Some(envs) = extra_env {
         for (key, value) in envs {
             child_command.env(key, value);
@@ -262,6 +321,9 @@ pub fn wait_for_managed_process(
 ) -> AppResult<ManagedProcessOutput> {
     wait_for_managed_process_with_machine(handle, timeout_secs, memory_guard::machine_memory)
 }
+
+/// Longest a command may be given to run (a day); a larger request is treated as this.
+const MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 
 /// How often the memory watchdog samples a running command.
 const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
@@ -311,7 +373,8 @@ fn wait_for_managed_process_with_machine(
     machine: fn() -> Option<memory_guard::MachineMemory>,
 ) -> AppResult<ManagedProcessOutput> {
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(timeout_secs);
+    // A model-supplied timeout can be any number: `Instant + Duration` panics past the clock's range.
+    let deadline = started + Duration::from_secs(timeout_secs.min(MAX_TIMEOUT_SECS));
     // The command leads its own process group (see `prepare_command`).
     let pgid = handle
         .process
@@ -566,6 +629,52 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn what_python_printed_before_a_timeout_is_reported() {
+        if !std::process::Command::new("python3")
+            .arg("-V")
+            .output()
+            .is_ok_and(|o| o.status.success())
+            || std::env::var_os("PYTHONUNBUFFERED").is_some()
+        {
+            return;
+        }
+        let command = "exec python3 -c 'import time; print(\"got this far\"); time.sleep(60)'";
+        let handle = spawn_shell_process(
+            "bash",
+            &["-c".to_string(), command.to_string()],
+            Some("/tmp"),
+            Some("timeout-python-output-test"),
+            None,
+        )
+        .unwrap();
+        let result = wait_for_managed_process(handle, 3).unwrap();
+        assert_eq!(result.status, ToolExecutionStatus::TimedOut);
+        assert_eq!(
+            String::from_utf8_lossy(&result.output.stdout).trim(),
+            "got this far"
+        );
+    }
+
+    #[test]
+    fn a_command_runs_in_its_own_session_without_a_terminal() {
+        let handle = spawn_shell_process(
+            "sh",
+            &["-c".to_string(), "sleep 1".to_string()],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let pid = handle.process.lock().unwrap().child.as_ref().unwrap().id() as libc::pid_t;
+        let (sid, pgid) = unsafe { (libc::getsid(pid), libc::getpgid(pid)) };
+        wait_for_managed_process(handle, 10).unwrap();
+        assert_eq!(sid, pid, "session leader");
+        assert_eq!(pgid, pid, "group leader");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn timeout_kills_background_process_group() {
         let marker_path = unique_temp_file("timeout-marker");
@@ -667,5 +776,28 @@ mod tests {
                 && notice.contains("pipishrimp stopped this command"),
             "{notice}"
         );
+    }
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::*;
+
+    #[test]
+    fn endless_output_keeps_both_ends_and_counts_the_rest() {
+        let mut b = Bounded::default();
+        let chunk = vec![b'x'; 8192];
+        for _ in 0..1000 {
+            b.push(&chunk); // ~8 MB
+        }
+        b.push(b"THE END");
+        let out = b.into_bytes();
+        assert!(out.len() < 2 * KEEP_EACH_END + 100, "{}", out.len());
+        let s = String::from_utf8_lossy(&out);
+        assert!(s.starts_with('[') && s.contains("bytes of output in the middle were left out"));
+        assert!(s.ends_with("THE END"));
+        let mut small = Bounded::default();
+        small.push(b"hello");
+        assert_eq!(small.into_bytes(), b"hello");
     }
 }

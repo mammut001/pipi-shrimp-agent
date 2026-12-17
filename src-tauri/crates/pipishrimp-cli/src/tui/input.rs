@@ -289,11 +289,40 @@ pub fn should_record(s: &str) -> bool {
     if t.is_empty() || t.starts_with('/') {
         return false;
     }
-    let lower = t.to_lowercase();
-    !(lower.contains("sk-")
-        || lower.contains("bearer ")
-        || lower.contains("api_key")
-        || lower.contains("apikey"))
+    !looks_like_secret(t)
+}
+
+/// A credential-shaped word or an assignment that names one. Matches whole words: `task-runner`
+/// and `risk-free` are not keys, `ghp_...`, `AKIA...`, `xoxb-...`, `password=...` are.
+fn looks_like_secret(s: &str) -> bool {
+    let lower = s.to_lowercase();
+    const NAMES: [&str; 10] = [
+        "bearer ",
+        "authorization:",
+        "api_key",
+        "apikey",
+        "api-key",
+        "password=",
+        "passwd=",
+        "secret=",
+        "token=",
+        "private key",
+    ];
+    if NAMES.iter().any(|k| lower.contains(k)) {
+        return true;
+    }
+    s.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '=' | ':' | ','))
+        .any(|w| {
+            let wl = w.to_lowercase();
+            wl.starts_with("sk-")
+                || wl.starts_with("ghp_")
+                || wl.starts_with("gho_")
+                || wl.starts_with("github_pat_")
+                || wl.starts_with("glpat-")
+                || (wl.starts_with("xox") && w.len() > 10)
+                || (w.starts_with("AKIA") && w.len() >= 16)
+                || (w.starts_with("eyJ") && w.len() >= 30)
+        })
 }
 
 pub fn history_path() -> Option<PathBuf> {
@@ -328,15 +357,60 @@ pub fn append_history(path: &Path, entry: &str) {
         .iter()
         .map(|e| format!("{}\n", serde_json::to_string(e).unwrap_or_default()))
         .collect();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(path, out);
+    // Replaced in one step and readable by the owner only: a crash cannot leave a half-written
+    // history, and it holds what the user typed.
+    let _ = crate::onboarding::config::write_atomic(path, out.as_bytes(), true);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_are_not_recorded_but_ordinary_words_with_sk_are() {
+        for secret in [
+            "export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwx",
+            "aws key AKIAIOSFODNN7EXAMPLE",
+            "curl -H 'Authorization: Basic dXNlcjpwYXNz' x",
+            "password=hunter2",
+            "use sk-abcdefghij1234 for it",
+            "slack xoxb-1234567890-abc",
+        ] {
+            assert!(!should_record(secret), "{secret}");
+        }
+        for fine in [
+            "fix the task-runner",
+            "is risk-free ok",
+            "disk-usage report",
+        ] {
+            assert!(should_record(fine), "{fine}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_history_file_is_written_whole_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("h.jsonl");
+        std::fs::write(&p, "").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        append_history(&p, "first");
+        append_history(&p, "second");
+        assert_eq!(
+            load_history(&p),
+            vec!["first".to_string(), "second".to_string()]
+        );
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let names: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+    }
 
     fn buf(s: &str) -> InputBuffer {
         let mut b = InputBuffer::default();

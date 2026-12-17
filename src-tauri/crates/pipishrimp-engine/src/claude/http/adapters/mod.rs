@@ -298,12 +298,52 @@ pub fn get_adapter(provider: ProviderId) -> Box<dyn ProviderAdapter> {
 }
 
 pub fn get_adapter_for_config(config: &ResolvedProviderConfig) -> Box<dyn ProviderAdapter> {
-    get_adapter(config.provider_id)
+    // The wire format wins over the guessed provider id: an Anthropic-style endpoint at a custom URL
+    // is detected as `Custom` (an OpenAI-style adapter) although its api format says Anthropic.
+    match (config.api_format, config.provider_id) {
+        (ApiFormat::Anthropic, _) => Box::new(AnthropicAdapter::new()),
+        (ApiFormat::OpenAI, ProviderId::Anthropic) => Box::new(OpenAIAdapter::custom()),
+        (ApiFormat::OpenAI, id) => get_adapter(id),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_adapter_follows_the_api_format_not_only_the_guessed_provider() {
+        use crate::claude::http::resolve_provider_config;
+        // an Anthropic-style proxy at a custom URL
+        let c = resolve_provider_config(
+            "k",
+            "some-model",
+            Some("https://proxy.example.com"),
+            None,
+            Some("anthropic"),
+            None,
+        );
+        assert_eq!(
+            get_adapter_for_config(&c).api_format(),
+            ApiFormat::Anthropic
+        );
+        // an OpenAI-style endpoint for a model whose name looks like Anthropic's
+        let c = resolve_provider_config(
+            "k",
+            "claude-x",
+            Some("https://proxy.example.com"),
+            Some("anthropic"),
+            Some("openai"),
+            None,
+        );
+        assert_eq!(get_adapter_for_config(&c).api_format(), ApiFormat::OpenAI);
+        // unchanged when both agree
+        let c = resolve_provider_config("sk-ant-x", "claude-3-7-sonnet", None, None, None, None);
+        assert_eq!(
+            get_adapter_for_config(&c).provider_id(),
+            ProviderId::Anthropic
+        );
+    }
 
     #[test]
     fn resolves_known_adapter_variants() {

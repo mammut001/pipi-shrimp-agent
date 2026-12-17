@@ -134,6 +134,49 @@ pub fn resolve_path(path: &str, work_dir: Option<&str>) -> AppResult<PathBuf> {
         candidate
             .canonicalize()
             .map_err(|e| AppError::FileError(format!("Cannot resolve path '{}': {}", path, e)))?
+    } else if fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink()) {
+        // A link whose target does not exist yet: a write follows the link (and any link that
+        // target is), so what is checked is where the last one points, hop by hop.
+        let mut at = candidate.clone();
+        for hop in 0.. {
+            if hop > 40 {
+                return Err(AppError::FileError(format!(
+                    "Cannot resolve path '{}': too many levels of symbolic links",
+                    path
+                )));
+            }
+            if !fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
+                break;
+            }
+            let link = fs::read_link(&at).map_err(|e| {
+                AppError::FileError(format!("Cannot resolve path '{}': {}", path, e))
+            })?;
+            // Relative to the link's real parent folder.
+            let parent = at.parent().unwrap_or(Path::new("/"));
+            let parent = resolve_existing_ancestor(parent)?.0;
+            let target = if link.is_absolute() {
+                link
+            } else {
+                parent.join(link)
+            };
+            let mut lexical = PathBuf::new();
+            for c in target.components() {
+                match c {
+                    std::path::Component::ParentDir => {
+                        // `..` is the parent of where the path so far really is, as the kernel
+                        // resolves it: `sub/..` is not `.` when `sub` is a link.
+                        if let Ok(real) = lexical.canonicalize() {
+                            lexical = real;
+                        }
+                        lexical.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    other => lexical.push(other.as_os_str()),
+                }
+            }
+            at = lexical;
+        }
+        resolve_existing_ancestor(&at)?.0
     } else {
         resolve_existing_ancestor(&candidate)?.0
     };
@@ -149,8 +192,16 @@ pub fn read_file_for_tool(
 ) -> Result<FileResponse, LocalFileToolError> {
     let expanded_path = resolve_path(path, work_dir)
         .map_err(|e| build_local_file_tool_error(path, "read file", e.to_string()))?;
-    let content = fs::read_to_string(&expanded_path)
-        .map_err(|e| build_local_file_tool_error(path, "read file", e.to_string()))?;
+    let content = fs::read_to_string(&expanded_path).map_err(|e| {
+        let cause = match (e.kind() == std::io::ErrorKind::InvalidData)
+            .then(|| fs::read(&expanded_path).ok())
+            .flatten()
+        {
+            Some(bytes) => describe_non_text(&bytes).unwrap_or_else(|| e.to_string()),
+            None => e.to_string(),
+        };
+        build_local_file_tool_error(path, "read file", cause)
+    })?;
 
     Ok(FileResponse {
         content,
@@ -188,13 +239,17 @@ pub fn slice_for_read(
     let max_lines = limit.unwrap_or(usize::MAX);
     let mut out = String::new();
     let (mut shown, mut last) = (0usize, start.saturating_sub(1));
+    // A line longer than the cap is shown cut: say so, or it reads as the whole line.
+    let mut cut: Option<(usize, usize)> = None;
     for line in content.split_inclusive('\n').skip(start - 1) {
-        let width = line.chars().count();
+        // The text of the line, not its terminator (a full line is not a cut one).
+        let width = line.trim_end_matches(['\n', '\r']).chars().count();
         if shown >= max_lines || (cap != 0 && shown > 0 && out.chars().count() + width > cap) {
             break;
         }
         if cap != 0 && shown == 0 && width > cap {
             out.extend(line.chars().take(cap)); // a single huge line: show its start
+            cut = Some((start, width));
         } else {
             out.push_str(line);
         }
@@ -203,6 +258,14 @@ pub fn slice_for_read(
     }
     if shown == 0 {
         return format!("[file has {total} lines; offset {start} is past the end]");
+    }
+    if let Some((line_no, width)) = cut {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "[line {line_no} has {width} characters; only the first {cap} are shown. The file cannot be read whole: change it with edit_file, not by writing back what is shown]\n"
+        ));
     }
     if last < total || start > 1 {
         if !out.ends_with('\n') {
@@ -294,6 +357,119 @@ pub fn elision_error(new_text: &str, old_text: &str) -> Option<String> {
     ))
 }
 
+/// Why `bytes` cannot be handled as text, worded for the model (with the way out); `None` when
+/// they are valid UTF-8.
+pub(crate) fn describe_non_text(bytes: &[u8]) -> Option<String> {
+    let err = std::str::from_utf8(bytes).err()?;
+    let magic: &[(&[u8], &str)] = &[
+        (b"\x89PNG", "PNG image"),
+        (b"\xFF\xD8\xFF", "JPEG image"),
+        (b"GIF8", "GIF image"),
+        (b"%PDF", "PDF"),
+        (b"PK\x03\x04", "zip archive"),
+        (b"\x1F\x8B", "gzip data"),
+        (b"\x7FELF", "ELF executable"),
+    ];
+    let kind = magic
+        .iter()
+        .find(|(m, _)| bytes.starts_with(m))
+        .map(|k| k.1);
+    if let Some(kind) = kind {
+        return Some(format!(
+            "binary file ({kind}, {} bytes); not readable or editable as text",
+            bytes.len()
+        ));
+    }
+    if bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF") {
+        return Some("not UTF-8: the file is UTF-16 text (it starts with a byte order mark). View or convert it with a command such as `iconv -f UTF-16 -t UTF-8 <file>`".to_string());
+    }
+    if bytes.contains(&0) {
+        return Some(format!(
+            "binary file ({} bytes, contains NUL bytes); not readable or editable as text",
+            bytes.len()
+        ));
+    }
+    let at = err.valid_up_to();
+    let line = bytes[..at].iter().filter(|b| **b == b'\n').count() + 1;
+    Some(format!(
+        "not UTF-8 text (first invalid byte 0x{:02X} at offset {at}, line {line}; possibly Latin-1). View it with a command such as `iconv -f latin1 -t utf-8 <file>`; change it with a byte-safe command such as `LC_ALL=C sed -i`, keeping its encoding",
+        bytes[at]
+    ))
+}
+
+#[cfg(test)]
+mod text_form_tests {
+    use super::*;
+
+    struct Dir(PathBuf);
+    impl Dir {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!("pipi-textform-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&p).unwrap();
+            Dir(fs::canonicalize(p).unwrap())
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn non_text_files_are_described() {
+        assert_eq!(describe_non_text(b"fine"), None);
+        assert!(describe_non_text(b"\x89PNG\r\n\x1a\n\0\0")
+            .unwrap()
+            .starts_with("binary file (PNG image, 10 bytes)"));
+        assert!(describe_non_text(b"a\nname=Caf\xe9\n")
+            .unwrap()
+            .starts_with("not UTF-8 text (first invalid byte 0xE9 at offset 10, line 2"));
+        assert!(describe_non_text(b"\0\xff")
+            .unwrap()
+            .contains("contains NUL bytes"));
+    }
+
+    #[test]
+    fn read_file_explains_a_latin1_file() {
+        let dir = Dir::new();
+        fs::write(dir.path().join("s.ini"), b"name=Caf\xe9\n").unwrap();
+        let err = read_file_for_tool("s.ini", dir.path().to_str())
+            .err()
+            .unwrap();
+        assert!(
+            err.message.contains("first invalid byte 0xE9"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("sed -i"), "{}", err.message);
+    }
+
+    #[test]
+    fn write_file_keeps_crlf_of_a_pure_crlf_file() {
+        let dir = Dir::new();
+        let wd = dir.path().to_str();
+        let f = dir.path().join("a.ini");
+        fs::write(&f, "a\r\nb\r\n").unwrap();
+        let out = write_file_for_tool("a.ini", "a\nc\n", wd).unwrap();
+        assert!(out.contains("kept the file's CRLF"), "{out}");
+        assert_eq!(fs::read_to_string(&f).unwrap(), "a\r\nc\r\n");
+        // Content that brings its own CRs is written as given.
+        write_file_for_tool("a.ini", "a\r\nb\n", wd).unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "a\r\nb\n");
+        // A mixed file is not converted, nor is a new one.
+        write_file_for_tool("a.ini", "x\ny\n", wd).unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "x\ny\n");
+        write_file_for_tool("new.ini", "x\ny\n", wd).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("new.ini")).unwrap(),
+            "x\ny\n"
+        );
+    }
+}
+
 pub fn write_file_for_tool(
     path: &str,
     content: &str,
@@ -302,11 +478,24 @@ pub fn write_file_for_tool(
     let expanded_path = resolve_path(path, work_dir)
         .map_err(|e| build_local_file_tool_error(path, "write file", e.to_string()))?;
     // Overwriting a file with "// ... existing code ..." would delete that code.
+    let mut keep_crlf = false;
     if let Ok(old) = fs::read_to_string(&expanded_path) {
         if let Some(e) = elision_error(content, &old) {
             return Err(build_local_file_tool_error(path, "write file", e));
         }
+        // Models write LF; rewriting a CRLF file must not change its line endings.
+        keep_crlf = old.contains("\r\n")
+            && !old.replace("\r\n", "").contains('\n')
+            && content.contains('\n')
+            && !content.contains('\r');
     }
+    let converted;
+    let content = if keep_crlf {
+        converted = content.replace('\n', "\r\n");
+        converted.as_str()
+    } else {
+        content
+    };
 
     if let Some(parent) = expanded_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -320,9 +509,14 @@ pub fn write_file_for_tool(
         .map_err(|e| build_local_file_tool_error(path, "write file", e.to_string()))?;
 
     Ok(format!(
-        "Successfully wrote {} bytes to {}",
+        "Successfully wrote {} bytes to {}{}",
         content.len(),
-        expanded_path.display()
+        expanded_path.display(),
+        if keep_crlf {
+            " (kept the file's CRLF line endings)"
+        } else {
+            ""
+        }
     ))
 }
 
@@ -380,5 +574,25 @@ mod elision_tests {
         let old = "a\n// ... existing code ...\nb";
         assert!(elision_error(old, old).is_none());
         assert!(elision_error("// ... existing code ...", "a").is_some());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod dangling_parent_tests {
+    use super::resolve_path;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn dot_dot_after_a_linked_folder_resolves_like_the_kernel() {
+        let tmp = std::env::temp_dir().join(format!("pipi-dangling-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("deep/r")).unwrap();
+        let root = tmp.canonicalize().unwrap();
+        std::fs::write(root.join("t.txt"), "precious").unwrap();
+        symlink(root.join("deep/r"), root.join("sub")).unwrap();
+        symlink("sub/../t.txt", root.join("L")).unwrap();
+
+        let got = resolve_path("L", Some(root.to_str().unwrap()));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(got.unwrap(), root.join("deep/t.txt"));
     }
 }

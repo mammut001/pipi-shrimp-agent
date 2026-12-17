@@ -100,6 +100,10 @@ pub enum LlmChunk {
     /// A fully assembled tool call (arguments complete).
     ToolCall(ToolCall),
     Usage(TokenUsage),
+    /// The client is asking the model again, for the reason given (its previous attempt ended in
+    /// a malformed tool call, or the provider refused an attachment): the text streamed so far
+    /// for this request was part of the dropped attempt and is not the answer.
+    Restart(String),
 }
 
 pub type LlmStream = BoxStream<'static, anyhow::Result<LlmChunk>>;

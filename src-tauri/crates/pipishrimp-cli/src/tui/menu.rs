@@ -429,6 +429,20 @@ impl ChatState {
                     if self.catalog.resolve(typed).is_some() {
                         return None; // exactly a command: just run it
                     }
+                    // Enter takes the highlighted entry when what was typed is the start of its name or
+                    // of an alias (`/cle` -> /new), or when the user moved the highlight; a mere
+                    // subsequence match must not run: `/ndo` + Enter is not `/undo`.
+                    // An alias counts only when it is unambiguous (`/c` also starts the alias `clear`
+                    // of /new, ahead of /cd, /context and /compact: it must not run /new).
+                    let name_prefix = item
+                        .insert
+                        .trim_start_matches('/')
+                        .to_ascii_lowercase()
+                        .starts_with(&typed.to_ascii_lowercase());
+                    let unique = v.menu.items.iter().filter(|i| i.prefix).count() == 1;
+                    if !self.menu_ui.touched && !(item.prefix && (name_prefix || unique)) {
+                        return None;
+                    }
                     let name = item.insert.trim_start_matches('/');
                     let needs_arg = self.catalog.resolve(name).is_some_and(|e| e.arg_required);
                     if needs_arg {
@@ -723,6 +737,32 @@ mod tests {
         s.menu_view()
             .map(|v| v.menu.items.iter().map(|i| i.label.clone()).collect())
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn enter_on_a_mistyped_command_does_not_run_a_fuzzy_match() {
+        use crate::tui::state::Command;
+        let mut s = st();
+        type_str(&mut s, "/ndo");
+        // the menu may offer /undo for the letters n-d-o, but the user typed no such command
+        let a = press(&mut s, key(KeyCode::Enter));
+        assert!(!matches!(a, Action::Command(Command::Undo)), "{a:?}");
+        assert!(!matches!(a, Action::Command(Command::Quit)));
+        // an ambiguous prefix whose first hit is only an ALIAS (`/c`: new has the alias clear) runs nothing
+        let mut s = st();
+        type_str(&mut s, "/c");
+        let a = press(&mut s, key(KeyCode::Enter));
+        assert!(!matches!(a, Action::Command(Command::New)), "{a:?}");
+        // an unambiguous alias prefix completes
+        let mut s = st();
+        type_str(&mut s, "/cle");
+        let a = press(&mut s, key(KeyCode::Enter));
+        assert!(matches!(a, Action::Command(Command::New)), "{a:?}");
+        // a prefix still completes and runs
+        let mut s = st();
+        type_str(&mut s, "/und");
+        let a = press(&mut s, key(KeyCode::Enter));
+        assert!(matches!(a, Action::Command(Command::Undo)), "{a:?}");
     }
 
     #[test]

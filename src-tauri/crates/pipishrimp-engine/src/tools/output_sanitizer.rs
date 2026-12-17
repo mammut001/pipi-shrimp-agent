@@ -88,18 +88,109 @@ pub fn sanitize_execute_code_output(
     }
 }
 
+/// The value after `authorization =` / `x-api-key:` is code or a placeholder, not a credential:
+/// a call, a variable reference, or nothing but a scheme word. Anything else is redacted.
+fn header_value_is_code(value: &str) -> bool {
+    static CODE_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(concat!(
+            r"(?i)^(?:",
+            // a call that is the whole value: request.headers.get(  auth_header(cfg)
+            r"(?:await\s+)?[a-z_][\w.:]*\((?:(?-i:[a-z_][a-z_.]*)?\);?)?",
+            // a member path: req.headers.authorization
+            r"|[a-z_]+(?:\.[a-z_]+)+;?",
+            // nothing, a scheme word, a string prefix, or a variable after either
+            r"|(?:f|b|none|null|nil|undefined)?",
+            r"|(?:(?:bearer|basic|token)\s*)?(?:(?-i:\$\{?[A-Z_][A-Z0-9_]*)|\{(?-i:[a-z_][a-z_.]*)|%s)?",
+            r")$"
+        ))
+        .expect("valid header code regex")
+    });
+    CODE_RE.is_match(value.trim())
+}
+
+/// `NAME=value` that matched the secret pattern but is a setting about a secret or a reference.
+fn assignment_is_not_a_secret(name: &str, value: &str) -> bool {
+    static SETTING_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)(TOKEN|SECRET|PASSWORD|API_KEY)S?_(TTL|EXPIRY|EXPIRES(_IN)?|EXPIRATION|TIMEOUT|LIFETIME|MAX_AGE|LENGTH|MIN_LENGTH|MAX_LENGTH|LEN|SIZE|LIMIT|COUNT|POLICY|ALGORITHM|ALGO)(_(MS|SEC|SECS|SECONDS|MINUTES|HOURS|DAYS))?=$")
+            .expect("valid setting regex")
+    });
+    static REF_RE: Lazy<Regex> = Lazy::new(|| {
+        // Only `${NAME}` and `$UPPER_SNAKE`: a password may start with `$` or look like a call.
+        Regex::new(r"^(\$\{[A-Z_][A-Z0-9_]*\}|\$[A-Z][A-Z0-9]*(_[A-Z0-9]+)+)$")
+            .expect("valid ref regex")
+    });
+    (SETTING_RE.is_match(name) && value.len() < 24) || REF_RE.is_match(value)
+}
+
+fn redact_header_values(re: &Regex, input: &str) -> String {
+    re.replace_all(input, |c: &regex::Captures| {
+        if header_value_is_code(&c[2]) {
+            c[0].to_string()
+        } else {
+            format!("{}[redacted]", &c[1])
+        }
+    })
+    .into_owned()
+}
+
+/// `x-api-key: <value>` in command output. Only a value that looks like a key is replaced (one
+/// token of 16+ characters with a digit, not the name of a call or an index), so code that reads
+/// or sets the header stays readable.
+fn redact_x_api_key(input: &str) -> String {
+    static VALUE_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r#"(?i)(\bx-api-key["']?[ \t]*[:=][ \t]*["']?)([a-z0-9._~+/-]{16,}=*)"#)
+            .expect("valid x-api-key value regex")
+    });
+    VALUE_RE
+        .replace_all(input, |c: &regex::Captures| {
+            let m = c.get(2).expect("value group");
+            let code = matches!(input.as_bytes().get(m.end()), Some(b'(' | b'[' | b':'));
+            if code
+                || is_identifier_like(m.as_str())
+                || !m.as_str().bytes().any(|b| b.is_ascii_digit())
+            {
+                c[0].to_string()
+            } else {
+                format!("{}[redacted]", &c[1])
+            }
+        })
+        .into_owned()
+}
+
+/// A variable rather than a key: a dotted path of short names (`settings.oauth2.apiKey`) or a
+/// single-case snake name (`anthropic_api_key_v2`, `API_KEY_2`).
+fn is_identifier_like(value: &str) -> bool {
+    let name = |s: &str| {
+        s.len() <= 40
+            && s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    if value.contains('.') {
+        return value.split('.').all(name);
+    }
+    value.contains('_')
+        && name(value)
+        && (!value.bytes().any(|b| b.is_ascii_uppercase())
+            || !value.bytes().any(|b| b.is_ascii_lowercase()))
+}
+
 fn sanitize_text(input: &str) -> String {
     let mut sanitized = ANSI_ESCAPE_RE.replace_all(input, "").to_string();
     sanitized = CONTROL_CHAR_RE.replace_all(&sanitized, "").to_string();
-    sanitized = AUTH_HEADER_RE
-        .replace_all(&sanitized, "$1[redacted]")
-        .to_string();
+    sanitized = redact_header_values(&AUTH_HEADER_RE, &sanitized);
+    sanitized = redact_x_api_key(&sanitized);
     sanitized = BEARER_TOKEN_RE
         .replace_all(&sanitized, "Bearer [redacted]")
         .to_string();
     sanitized = SECRET_ASSIGNMENT_RE
-        .replace_all(&sanitized, "$1[redacted]")
-        .to_string();
+        .replace_all(&sanitized, |c: &regex::Captures| {
+            if assignment_is_not_a_secret(&c[1], &c[3]) {
+                c[0].to_string()
+            } else {
+                format!("{}[redacted]", &c[1])
+            }
+        })
+        .into_owned();
     sanitized = API_KEY_RE.replace_all(&sanitized, "[redacted]").to_string();
     sanitized = URL_CREDENTIAL_RE
         .replace_all(&sanitized, "https://[redacted]@")
@@ -208,6 +299,126 @@ mod tests {
         assert!(result.stdout.contains("Authorization: [redacted]"));
         assert!(result.stdout.contains("OPENAI_API_KEY=[redacted]"));
         assert!(!result.stdout.contains("sk-test-secret"));
+    }
+
+    #[test]
+    fn ordinary_auth_code_passes_through() {
+        for code in [
+            r#"    authorization = request.headers.get("Authorization") or """#,
+            r#"HEADERS = {"authorization": auth_header(cfg), "version": 2}"#,
+            r#"  authorization: req.headers.authorization,"#,
+            r#"headers = {"Authorization": f"Bearer {token}"}"#,
+            r#"  "Authorization": "Bearer " + t,"#,
+            "curl -H Authorization:$AUTH_VALUE",
+            "API_TOKEN_TTL=3600_seconds",
+            "PASSWORD_MIN_LENGTH=12345678",
+            "API_TOKEN=${OTHER_TOKEN}",
+        ] {
+            assert_eq!(sanitize_text(code), code);
+        }
+    }
+
+    #[test]
+    fn real_credentials_are_still_redacted() {
+        for (input, secret) in [
+            ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+            ("authorization=abc123def456ghi789", "abc123def456ghi789"),
+            (
+                r#"{"Authorization": "Token 9944b09199c62bcf9418"}"#,
+                "9944b09199c62bcf9418",
+            ),
+            (
+                r#""authorization": "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE""#,
+                "AKIAEXAMPLE",
+            ),
+            (
+                "Authorization: Bearer abcdefgh12345678 (expires soon)",
+                "abcdefgh12345678",
+            ),
+            (
+                "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIK7MDENG",
+                "wJalrXUtnFEMIK7MDENG",
+            ),
+            ("DB_PASSWORD=correcthorsebattery", "correcthorsebattery"),
+            ("API_TOKEN_V2=abcd1234efgh5678", "abcd1234efgh5678"),
+            (
+                "API_TOKEN_TTL=abcdefghijklmnopqrstuvwxyz0123",
+                "abcdefghijklmnopqrstuvwxyz0123",
+            ),
+        ] {
+            let out = sanitize_text(input);
+            assert!(!out.contains(secret), "{input} -> {out}");
+            assert!(out.contains("[redacted]"), "{input} -> {out}");
+        }
+    }
+
+    #[test]
+    fn a_password_that_looks_like_a_reference_is_redacted() {
+        for (input, secret) in [
+            ("DB_PASSWORD=$uperSecret123", "uperSecret123"),
+            ("SMTP_PASSWORD=Winter2026(prod)", "Winter2026"),
+            ("ADMIN_PASSWORD=$Tr0ub4dor", "Tr0ub4dor"),
+            ("ADMIN_PASSWORD=$TR0UB4DOR", "TR0UB4DOR"),
+            ("ADMIN_PASSWORD=hunter(two)", "hunter"),
+            ("authorization=$uperSecret123", "uperSecret123"),
+            ("Authorization: Basic $Tr0ub4dor", "Tr0ub4dor"),
+        ] {
+            let out = sanitize_text(input);
+            assert!(!out.contains(secret), "{input} -> {out}");
+            assert!(out.contains("[redacted]"), "{input} -> {out}");
+        }
+    }
+
+    #[test]
+    fn a_call_looking_value_does_not_exempt_the_rest_of_the_line() {
+        for input in [
+            "DEBUG authorization=check_scope(user=svc) upstream request sent with Authorization: Basic c3ZjOmh1bnRlcjJodW50ZXIy",
+            "DEBUG authorization=check_scope(user) sent c3ZjOmh1bnRlcjJodW50ZXIy",
+            "authorization=wrap(c3ZjOmh1bnRlcjJodW50ZXIy)",
+        ] {
+            let out = sanitize_text(input);
+            assert!(!out.contains("c3ZjOmh1bnRlcjJodW50ZXIy"), "{input} -> {out}");
+        }
+    }
+
+    #[test]
+    fn x_api_key_header_values_are_redacted() {
+        for (input, expected) in [
+            ("x-api-key: abc123def456ghi789", "x-api-key: [redacted]"),
+            ("> X-Api-Key:9f8e7d6c5b4a39281706", "> X-Api-Key:[redacted]"),
+            (
+                r#"{"x-api-key": "Zm9vYmFyMTIzNDU2Nzg5MA==", "n": 1}"#,
+                r#"{"x-api-key": "[redacted]", "n": 1}"#,
+            ),
+            (
+                "curl -H 'x-api-key: live_51H8xQ2eZvKYlo2C' https://api.example.com",
+                "curl -H 'x-api-key: [redacted]' https://api.example.com",
+            ),
+            (
+                "x-api-key: $API_KEY -H x-api-key: abc123def456ghi789",
+                "x-api-key: $API_KEY -H x-api-key: [redacted]",
+            ),
+        ] {
+            assert_eq!(sanitize_text(input), expected);
+        }
+    }
+
+    #[test]
+    fn ordinary_x_api_key_code_passes_through() {
+        for code in [
+            r#"headers["x-api-key"] = load_key(cfg)"#,
+            "x-api-key: $API_KEY",
+            r#"-H "x-api-key: ${ANTHROPIC_API_KEY}""#,
+            r#"{"x-api-key": api_key, "v": 2}"#,
+            r#"  "x-api-key": process.env.ANTHROPIC_API_KEY,"#,
+            "x-api-key = load_key_from_vault_v2(cfg)",
+            r#"  "x-api-key": process.env.ANTHROPIC_API_KEY_2,"#,
+            "x-api-key: settings.oauth2.apiKey",
+            r#"headers = {"x-api-key": anthropic_api_key_v2}"#,
+            "x-api-key: <your-key>",
+        ] {
+            assert_eq!(sanitize_text(code), code);
+        }
     }
 
     #[test]

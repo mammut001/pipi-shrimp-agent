@@ -160,7 +160,9 @@ pub async fn load_index(
     let cached = read_cache(paths, source);
     if let Some((idx, at)) = &cached {
         let age = now.saturating_sub(*at);
-        if !opts.force_refresh && !opts.offline && age < opts.ttl() {
+        // A cache stamped in the future (clock moved back, a copied file) is never fresh: it
+        // would otherwise count as zero seconds old for as long as the clock stays behind it.
+        if !opts.force_refresh && !opts.offline && *at <= now && age < opts.ttl() {
             return Ok(done(idx.clone(), IndexOrigin::Cache { age_secs: age }));
         }
     }

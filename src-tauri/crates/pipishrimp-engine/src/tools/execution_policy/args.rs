@@ -40,9 +40,11 @@ pub(super) fn inject_work_dir_into_args(req: &ToolCallRequest, args: &mut serde_
             .map(|v| v.trim())
             .filter(|v| !v.is_empty())
         {
-            object
-                .entry("work_dir".to_string())
-                .or_insert_with(|| serde_json::Value::String(work_dir.to_string()));
+            // Overwrite: the model cannot choose its own folder (see registry::validate_request).
+            object.insert(
+                "work_dir".to_string(),
+                serde_json::Value::String(work_dir.to_string()),
+            );
         }
     }
 }

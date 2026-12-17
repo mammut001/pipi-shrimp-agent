@@ -150,16 +150,67 @@ pub fn load_lock(paths: &Paths) -> Result<LockFile> {
     read_toml(&paths.lock_file(), "plugin lock file")
 }
 
+thread_local! {
+    /// How many `StateLock`s this thread holds (taking one inside another must not wait on itself).
+    static LOCK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Held while a command reads the plugin state/lock files, changes them and writes them back:
+/// two `pipishrimp plugin ...` processes (or a TUI offer and a terminal) at the same time would
+/// otherwise each write back a copy that lacks the other's change. An advisory lock on
+/// `<config dir>/.plugins.lock`; released on drop. Taking it again on the same thread is free.
+#[must_use = "the lock is released when this is dropped"]
+pub struct StateLock {
+    file: Option<fs::File>,
+}
+
+pub fn lock_state(paths: &Paths) -> Result<StateLock> {
+    let nested = LOCK_DEPTH.with(|d| d.get()) > 0;
+    let file = if nested {
+        None
+    } else {
+        let dir = paths
+            .state_file()
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        fs::create_dir_all(&dir)?;
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(".plugins.lock"))
+            .map_err(|e| anyhow!("cannot open the plugin state lock: {e}"))?;
+        // Where the platform has no file locks the commands still run, unlocked as before.
+        let _ = f.lock();
+        Some(f)
+    };
+    LOCK_DEPTH.with(|d| d.set(d.get() + 1));
+    Ok(StateLock { file })
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        LOCK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        if let Some(f) = self.file.take() {
+            let _ = f.unlock();
+        }
+    }
+}
+
 /// Write via a temp file in the same directory, then rename.
 pub fn atomic_write(path: &Path, content: &str) -> Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| anyhow!("no parent directory for {}", path.display()))?;
     fs::create_dir_all(dir)?;
+    // Unique per call: two threads writing the same file at once must not share a temp file.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = dir.join(format!(
-        ".{}.tmp-{}",
+        ".{}.tmp-{}-{}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("state"),
-        std::process::id()
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     fs::write(&tmp, content)?;
     fs::rename(&tmp, path).map_err(|e| {
@@ -195,6 +246,40 @@ mod tests {
             config_dir: t.join("cfg"),
             data_dir: t.join("data"),
         }
+    }
+
+    #[test]
+    fn concurrent_changes_are_not_lost_and_a_nested_lock_does_not_wait_on_itself() {
+        let d = tempfile::tempdir().unwrap();
+        let p = paths(d.path());
+        {
+            let _a = lock_state(&p).unwrap();
+            let _b = lock_state(&p).unwrap(); // same thread: no deadlock
+        }
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                let p = p.clone();
+                std::thread::spawn(move || {
+                    for i in 0..15 {
+                        let _l = lock_state(&p).unwrap();
+                        let mut s = load_state(&p).unwrap();
+                        s.plugins.insert(
+                            format!("p{t}-{i}"),
+                            PluginState {
+                                enabled: true,
+                                version: "1.0.0".into(),
+                                env: Default::default(),
+                            },
+                        );
+                        save_state(&p, &s).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(load_state(&p).unwrap().plugins.len(), 8 * 15);
     }
 
     #[test]

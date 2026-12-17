@@ -226,12 +226,64 @@ pub fn load_from(path: &Path) -> anyhow::Result<Option<Config>> {
     }
 }
 
-pub fn save_to(path: &Path, cfg: &Config) -> anyhow::Result<()> {
+/// Replace `path` with `body` in one step: write a sibling temp file, then rename it over the
+/// target, so a crash or a full disk leaves the old file whole instead of a truncated one.
+/// `private` makes the new file readable by its owner only (0600 on Unix), whatever the old file's
+/// mode was.
+pub fn write_atomic(path: &Path, body: &[u8], private: bool) -> anyhow::Result<()> {
+    use std::io::Write;
+    // A symlinked config (kept in a dotfiles repo) stays a symlink: the file it points to is
+    // the one replaced.
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = real.as_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, toml::to_string_pretty(cfg)?)?;
-    Ok(())
+    let old_mode = std::fs::metadata(path).ok().map(|m| m.permissions());
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // Unique per call, not only per process: two threads saving at once must not share a temp file
+    // (one rename would take it from under the other).
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.tmp-{}-{seq}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let result = (|| -> anyhow::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if private {
+                opts.mode(0o600);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        let mut f = opts.open(&tmp)?;
+        f.write_all(body)?;
+        f.sync_all()?;
+        drop(f);
+        // A public file keeps the mode the old one had (a chmod 600 or a group-writable setup
+        // survives a save); a private one is always owner-only.
+        if !private {
+            if let Some(perm) = old_mode {
+                let _ = std::fs::set_permissions(&tmp, perm);
+            }
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+pub fn save_to(path: &Path, cfg: &Config) -> anyhow::Result<()> {
+    write_atomic(path, toml::to_string_pretty(cfg)?.as_bytes(), false)
 }
 
 pub fn load() -> anyhow::Result<Option<Config>> {
@@ -249,6 +301,56 @@ pub fn save(cfg: &Config) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_atomic_replaces_the_file_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.toml");
+        std::fs::write(&p, "old").unwrap();
+        write_atomic(&p, b"new", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, vec!["c.toml".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_config_stays_a_link_and_a_saved_file_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("dotfiles/config.toml");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, "old").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_atomic(&link, b"new", false).unwrap();
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
+        assert_eq!(
+            std::fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_is_0600_even_when_it_replaces_a_looser_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("secrets.toml");
+        std::fs::write(&p, "old").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic(&p, b"k = \"v\"", true).unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 
     #[test]
     fn roundtrip_in_tempdir() {

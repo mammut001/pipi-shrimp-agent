@@ -752,12 +752,30 @@ impl RegistryInstaller {
     }
 }
 
+/// Why a plugin may not be installed from the TUI offer: it starts MCP servers, whose command
+/// lines the offer cannot show before the answer (a tool provider's rights, by contrast, are
+/// stated exactly by the index and shown).
+pub fn needs_terminal(provides: &pipishrimp_plugins::index::Provides) -> Option<String> {
+    let n = provides.mcp_servers.len();
+    (n > 0).then(|| {
+        format!(
+            "this plugin starts {n} MCP server(s) on your machine; their commands are shown only when you install it from a terminal: pipishrimp plugin install <name>"
+        )
+    })
+}
+
 impl PluginInstaller for RegistryInstaller {
     fn prepare(&self, plugin: &str) -> BoxFut<Result<OfferPlan, String>> {
         let (paths, net, plugin) = (self.paths.clone(), self.net.clone(), plugin.to_string());
         Box::pin(async move {
             let l = net.load(&paths, false).await?;
             let entry = resolve(&l, &plugin, CLI_VERSION).map_err(|e| format!("{e:#}"))?;
+            // The summary here comes from the index: the commands of background programs are
+            // only known once the package is downloaded. Those are installed from a terminal,
+            // where the real summary is shown before the question.
+            if let Some(why) = needs_terminal(&entry.version.provides) {
+                return Err(why);
+            }
             Ok(OfferPlan {
                 plugin: entry.name.clone(),
                 version: entry.version.version.clone(),
@@ -782,5 +800,29 @@ impl PluginInstaller for RegistryInstaller {
                 sig.line()
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod offer_tests {
+    use super::*;
+
+    #[test]
+    fn plugins_with_background_programs_are_installed_from_a_terminal() {
+        let none = pipishrimp_plugins::index::Provides::default();
+        assert!(needs_terminal(&none).is_none());
+        let mcp = pipishrimp_plugins::index::Provides {
+            mcp_servers: vec!["x".into()],
+            ..Default::default()
+        };
+        assert!(needs_terminal(&mcp)
+            .unwrap()
+            .contains("pipishrimp plugin install"));
+        // a tool provider's rights are in the index and shown by the offer, so it may be offered
+        let prov = pipishrimp_plugins::index::Provides {
+            tool_providers: vec!["p".into()],
+            ..Default::default()
+        };
+        assert!(needs_terminal(&prov).is_none());
     }
 }

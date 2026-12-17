@@ -241,10 +241,15 @@ impl ToolExecutor for EngineToolExecutor {
                     });
                 }
                 let s = schemas.iter().find(|s| s["name"] == *name)?;
+                let mut input_schema = s["input_schema"].clone();
+                // Set by `execute` for cancellation; a model that sees it invents values.
+                if let Some(p) = input_schema["properties"].as_object_mut() {
+                    p.remove("executionId");
+                }
                 Some(ToolSpec {
                     name: name.to_string(),
                     description: s["description"].as_str().unwrap_or_default().to_string(),
-                    input_schema: s["input_schema"].clone(),
+                    input_schema,
                     read_only: self.registry.is_read_only(name),
                     risk: *risk,
                     grant_group: None,
@@ -832,6 +837,19 @@ fn plan_reply(arguments: &str) -> ToolOutput {
 #[cfg(test)]
 mod plan_tests {
     use super::*;
+
+    #[test]
+    fn no_offered_schema_has_the_internal_execution_id() {
+        let specs = EngineToolExecutor::new().list_tools();
+        assert!(specs.iter().any(|s| s.name == "execute_command"));
+        for s in specs {
+            assert!(
+                s.input_schema["properties"]["executionId"].is_null(),
+                "{}",
+                s.name
+            );
+        }
+    }
 
     #[test]
     fn the_plan_tool_confirms_and_nudges() {

@@ -160,6 +160,7 @@ fn event_error() {
     pin(
         env(Event::Error {
             error: "boom".into(),
+            token_usage: None,
         }),
         json!({"sessionId":"s1","turnId":"t1","seq":3,"type":"error","error":"boom"}),
     );

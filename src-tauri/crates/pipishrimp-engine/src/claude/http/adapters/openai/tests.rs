@@ -470,3 +470,39 @@ fn marks_eof_without_finish_reason_as_truncated() {
     assert!(response.finish_reason.is_none());
     assert!(response.truncated);
 }
+
+#[test]
+fn an_error_in_the_stream_is_an_error_and_cached_tokens_are_read() {
+    let adapter = OpenAIAdapter::new(ProviderId::DeepSeek);
+    let mut ctx = StreamContext::new(0, None, None);
+    let events = adapter
+        .parse_stream_chunk(
+            r#"{"error":{"message":"rate limited","type":"rate_limit"}}"#,
+            &mut ctx,
+        )
+        .unwrap();
+    assert!(
+        matches!(&events[..], [StreamEvent::Error(m)] if m == "rate limited"),
+        "{events:?}"
+    );
+    // OpenAI style and DeepSeek style cache counts both land in cache_read_tokens.
+    let mut ctx = StreamContext::new(0, None, None);
+    adapter
+        .parse_stream_chunk(
+            r#"{"choices":[],"usage":{"prompt_tokens":100000,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":95000}}}"#,
+            &mut ctx,
+        )
+        .unwrap();
+    assert_eq!(
+        (ctx.usage.input_tokens, ctx.usage.cache_read_tokens),
+        (100000, 95000)
+    );
+    let mut ctx = StreamContext::new(0, None, None);
+    adapter
+        .parse_stream_chunk(
+            r#"{"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":5,"prompt_cache_hit_tokens":900}}"#,
+            &mut ctx,
+        )
+        .unwrap();
+    assert_eq!(ctx.usage.cache_read_tokens, 900);
+}

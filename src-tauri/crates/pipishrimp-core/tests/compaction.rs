@@ -248,7 +248,7 @@ async fn too_large_after_fallback_ends_the_turn_with_an_error() {
     preload(&r, &[ChatMessage::user("x".repeat(2000))]).await;
     let ev = send(&r, "next", allow_all()).await;
     match &ev.last().unwrap().event {
-        Event::Error { error } => assert!(error.contains("context window"), "{error}"),
+        Event::Error { error, .. } => assert!(error.contains("context window"), "{error}"),
         other => panic!("expected error, got {other:?}"),
     }
     // Only the (failed) summary attempt reached the model: no looping.
@@ -376,9 +376,9 @@ async fn manual_compact_summarises_and_keeps_history() {
     preload(
         &r,
         &[
-            ChatMessage::user("one"),
-            ChatMessage::assistant("two", vec![]),
-            ChatMessage::user("three"),
+            ChatMessage::user(format!("one {}", "x".repeat(400))),
+            ChatMessage::assistant(format!("two {}", "x".repeat(400)), vec![]),
+            ChatMessage::user(format!("three {}", "x".repeat(400))),
             ChatMessage::assistant("four", vec![]),
         ],
     )
@@ -437,6 +437,27 @@ async fn manual_compact_with_nothing_to_do_and_failures() {
     let err = r.rt.compact_session(&r.session, None).await.unwrap_err();
     assert!(matches!(err, RuntimeError::Compaction(_)));
     assert!(!r.rt.is_busy(&r.session));
+}
+
+#[tokio::test]
+async fn manual_compact_that_would_not_shrink_keeps_the_history() {
+    let long = "a summary far longer than the two words it replaces ".repeat(20);
+    let r = rig_small(vec![MockStep::text(&long)], MockTools::new()).await;
+    preload(
+        &r,
+        &[
+            ChatMessage::user("a"),
+            ChatMessage::assistant("b", vec![]),
+            ChatMessage::user("c"),
+        ],
+    )
+    .await;
+    let out = r.rt.compact_session(&r.session, None).await.unwrap();
+    assert!(!out.compacted);
+    assert_eq!(out.before_tokens, out.after_tokens);
+    assert!(out.reason.unwrap().contains("nothing to compact yet"));
+    let stored = r.store.load_messages(&r.session).await.unwrap();
+    assert_eq!(stored.len(), 3, "no marker was stored");
 }
 
 #[tokio::test]

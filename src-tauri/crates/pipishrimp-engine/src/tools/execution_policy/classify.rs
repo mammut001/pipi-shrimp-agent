@@ -95,39 +95,45 @@ pub(super) fn command_uses_network(command: &str) -> bool {
     static SEGMENT_RE: Lazy<Regex> = Lazy::new(|| {
         // Split on common shell chaining operators. We keep the operator
         // groups out by matching non-operator runs.
-        Regex::new(r"[^&|;]+").expect("command chain regex must compile")
+        // A newline separates commands too.
+        Regex::new(r"[^&|;\n]+").expect("command chain regex must compile")
     });
+    // Regex fragments; `\s+` between words (any run of spaces or tabs, not exactly one space).
     static NETWORK_TOKENS: &[&str] = &[
-        "curl",
-        "wget",
-        "ssh",
-        "scp",
-        "rsync",
-        "ping",
-        "ncat",
-        "nmap",
-        "fetch",
-        "git clone",
-        "npm install",
-        "npm i ",
-        "pnpm add",
-        "pnpm install",
-        "yarn add",
-        "pip install",
-        "cargo install",
-        "brew install",
-        "apt install",
-        "apt-get install",
+        r"curl",
+        r"wget",
+        r"ssh",
+        r"scp",
+        r"sftp",
+        r"rsync",
+        r"ping",
+        r"ncat",
+        r"netcat",
+        r"nmap",
+        r"telnet",
+        r"fetch",
+        r"git\s+(?:clone|fetch|pull|push|ls-remote|remote\s+update|submodule\s+update)",
+        r"(?:npm|pnpm|yarn|bun)\s+(?:install|i|add|ci|update|upgrade|up)",
+        r"pip3?\s+install",
+        r"python3?\s+-m\s+pip\s+install",
+        r"pipx\s+install",
+        r"uv\s+(?:pip\s+install|add|sync|tool\s+install)",
+        r"poetry\s+(?:install|add|update)",
+        r"cargo\s+(?:install|add|fetch|update)",
+        r"go\s+(?:get|install|mod\s+download)",
+        r"gem\s+install",
+        r"bundle\s+(?:install|update)",
+        r"composer\s+(?:install|require|update)",
+        r"brew\s+(?:install|upgrade|update)",
+        r"apt(?:-get)?\s+(?:install|update|upgrade)",
+        r"(?:dnf|yum)\s+install",
+        r"apk\s+add",
+        r"docker\s+(?:pull|push|login)",
     ];
     static TOKEN_RE: Lazy<Regex> = Lazy::new(|| {
-        // Word-boundary match on each token. We surround the token with
-        // `\b` so e.g. `curl` matches but `echocurl` does not.
-        let escaped = NETWORK_TOKENS
-            .iter()
-            .map(|t| regex::escape(t))
-            .collect::<Vec<_>>()
-            .join("|");
-        Regex::new(&format!(r"(?i)\b(?:{})\b", escaped)).expect("network-token regex must compile")
+        // Word-boundary match on each token (`curl` matches, `echocurl` does not).
+        Regex::new(&format!(r"(?i)\b(?:{})\b", NETWORK_TOKENS.join("|")))
+            .expect("network-token regex must compile")
     });
 
     for segment in SEGMENT_RE.find_iter(command) {
@@ -136,6 +142,61 @@ pub(super) fn command_uses_network(command: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod network_tests {
+    use super::command_uses_network;
+
+    #[test]
+    fn fetching_and_installing_commands_are_network_commands() {
+        for c in [
+            "curl https://x.y",
+            "git   pull",
+            "git\tfetch origin",
+            "git push origin main",
+            "npm ci",
+            "npm i",
+            "pnpm   install",
+            "yarn add left-pad",
+            "bun add x",
+            "pip3 install x",
+            "python3 -m pip install x",
+            "uv sync",
+            "poetry add x",
+            "cargo add serde",
+            "go get ./...",
+            "go mod download",
+            "gem install rails",
+            "brew update",
+            "apt-get   update",
+            "docker pull alpine",
+            "echo hi\ncurl https://x.y",
+            "cd x && npm  install",
+        ] {
+            assert!(command_uses_network(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn local_commands_are_not() {
+        for c in [
+            "git status",
+            "git diff HEAD~1",
+            "git commit -m 'fix'",
+            "npm run build",
+            "npm test",
+            "pip list",
+            "cargo build --release",
+            "cargo test",
+            "go build ./...",
+            "echocurl",
+            "ls -la",
+            "docker ps",
+        ] {
+            assert!(!command_uses_network(c), "{c:?}");
+        }
+    }
 }
 
 pub(super) fn command_is_long_running(command: &str) -> bool {

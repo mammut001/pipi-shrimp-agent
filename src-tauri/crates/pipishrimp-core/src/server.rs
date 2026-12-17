@@ -116,6 +116,8 @@ struct Conn {
     bucket: Option<Mutex<TokenBucket>>,
     /// Provider tools this connection attached (dropped on disconnect).
     provider: Mutex<Option<ProviderHandle>>,
+    /// Compactions a plugin may run at once (its turn limit; they are model requests too).
+    compactions: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl Conn {
@@ -140,6 +142,11 @@ impl Conn {
                     s.limits.rate_per_sec,
                 ))
             }),
+            compactions: scope.as_ref().map(|s| {
+                Arc::new(tokio::sync::Semaphore::new(
+                    s.limits.max_concurrent_turns as usize,
+                ))
+            }),
             scope,
             provider: Mutex::new(None),
         })
@@ -149,8 +156,9 @@ impl Conn {
 /// One line read from the peer.
 enum Line {
     Ok(String),
-    /// Longer than the limit; the rest of it was discarded.
-    TooLong,
+    /// Longer than the limit; the rest of it was discarded. Holds the start and the end of the
+    /// line (where the id of an answer is).
+    TooLong(String, String),
     /// A complete line that is not valid UTF-8: answered with a parse error, the connection stays.
     NotUtf8,
     Eof,
@@ -158,19 +166,57 @@ enum Line {
 
 /// `read_line` with a size cap: a line over `max` bytes is skipped without
 /// buffering it. Like `lines()`, a final unterminated line is returned.
+/// The string id of a JSON-RPC answer from the start or the end of its line: the top-level `id`
+/// comes before `result`/`error` (`{"jsonrpc":"2.0","id":"cap-3","result":...`) or after them
+/// (`...,"id":"cap-3"}`). Never for a line with a `method` (a request, not an answer).
+fn answer_id(head: &str, tail: &str) -> Option<String> {
+    let id_at = |s: &str, at: usize| -> Option<String> {
+        let rest = s[at + 4..].trim_start().strip_prefix(':')?.trim_start();
+        let rest = rest.strip_prefix('"')?;
+        let end = rest.find('"')?;
+        let id = &rest[..end];
+        (!id.is_empty() && !id.contains('\\')).then(|| id.to_string())
+    };
+    if let Some(at) = head.find("\"id\"") {
+        let before = &head[..at];
+        if before.contains("\"method\"") {
+            return None;
+        }
+        if !before.contains("\"result\"") && !before.contains("\"error\"") {
+            return id_at(head, at);
+        }
+    }
+    // After the payload: the last `"id"` of the line, followed only by the closing brace.
+    let at = tail.rfind("\"id\"")?;
+    let after = &tail[at..];
+    let id = id_at(tail, at)?;
+    let close = after.find(&format!("\"{id}\""))? + id.len() + 2;
+    (after[close..].trim() == "}").then_some(id)
+}
+
 async fn read_line_bounded<R: AsyncBufRead + Unpin>(
     r: &mut R,
     max: usize,
 ) -> std::io::Result<Line> {
+    const HEAD: usize = 512;
     let mut buf: Vec<u8> = Vec::new();
+    let mut head: Vec<u8> = Vec::new();
+    let mut tail: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
     let mut overflow = false;
     let mut any = false;
+    let too_long = |head: &[u8], tail: &std::collections::VecDeque<u8>| {
+        let t: Vec<u8> = tail.iter().copied().collect();
+        Line::TooLong(
+            String::from_utf8_lossy(head).into_owned(),
+            String::from_utf8_lossy(&t).into_owned(),
+        )
+    };
     loop {
         let chunk = r.fill_buf().await?;
         if chunk.is_empty() {
             return Ok(match (any, overflow) {
                 (false, _) => Line::Eof,
-                (true, true) => Line::TooLong,
+                (true, true) => too_long(&head, &tail),
                 (true, false) => finish_line(buf),
             });
         }
@@ -179,6 +225,18 @@ async fn read_line_bounded<R: AsyncBufRead + Unpin>(
             Some(i) => (i + 1, true),
             None => (chunk.len(), false),
         };
+        if head.len() < HEAD {
+            let n = (HEAD - head.len()).min(take);
+            head.extend_from_slice(&chunk[..n]);
+        }
+        for b in &chunk[..take] {
+            if *b != b'\n' {
+                tail.push_back(*b);
+                if tail.len() > HEAD {
+                    tail.pop_front();
+                }
+            }
+        }
         if !overflow {
             if buf.len() + take > max.saturating_add(1) {
                 overflow = true;
@@ -190,7 +248,7 @@ async fn read_line_bounded<R: AsyncBufRead + Unpin>(
         r.consume(take);
         if done {
             return Ok(if overflow {
-                Line::TooLong
+                too_long(&head, &tail)
             } else {
                 finish_line(buf)
             });
@@ -286,7 +344,18 @@ where
     loop {
         let line = match read_line_bounded(&mut reader, max_line).await {
             Ok(Line::Ok(l)) => l,
-            Ok(Line::TooLong) => {
+            Ok(Line::TooLong(head, tail)) => {
+                // An answer to one of our calls (`capability.invoke`) that is too large: fail that
+                // call now, or it waits for its full timeout for an answer that never comes.
+                if let Some(id) = answer_id(&head, &tail) {
+                    link.handle_response(&json!({
+                        "id": id,
+                        "error": {
+                            "code": error_code::LIMIT_EXCEEDED,
+                            "message": format!("the answer was larger than {max_line} bytes and was discarded"),
+                        }
+                    }));
+                }
                 let r = err_response(
                     None,
                     error_code::LIMIT_EXCEEDED,
@@ -374,9 +443,9 @@ impl From<RuntimeError> for RpcFail {
             RuntimeError::SessionNotFound(_) | RuntimeError::InvalidOptions(_) => {
                 error_code::INVALID_PARAMS
             }
-            RuntimeError::SessionBusy(_) | RuntimeError::SessionInUse(_) => {
-                error_code::SESSION_BUSY
-            }
+            RuntimeError::SessionBusy(_)
+            | RuntimeError::SessionInUse(_)
+            | RuntimeError::WorkersRunning(_) => error_code::SESSION_BUSY,
             RuntimeError::SessionLimit(_) => error_code::LIMIT_EXCEEDED,
             RuntimeError::Store(_) | RuntimeError::Compaction(_) => error_code::INTERNAL_ERROR,
         };
@@ -494,6 +563,98 @@ async fn handle_line(
             let _ = out.send(reply.to_string());
         });
         return None;
+    }
+    // `session.compact` (a model request on the whole history) and `models.list` (a provider
+    // request) are answered from a task too: meanwhile the read loop keeps reading this client's
+    // `turn.cancel` (which can stop the compaction), answers to our calls, and its disconnect.
+    if req.method == method::SESSION_COMPACT {
+        let c: SessionCompactParams = match params(req.params.clone()) {
+            Ok(c) => c,
+            Err(RpcFail(code, msg)) => return Some(err_response(Some(&req.id), code, msg)),
+        };
+        if let Err(RpcFail(code, msg)) = require_owned(runtime, conn, &c.session_id) {
+            return Some(err_response(Some(&req.id), code, msg));
+        }
+        // A plugin's compactions count against its turn limit, with its running turns (and a
+        // running compaction marks its session busy, so turns count it too).
+        let at_limit = conn.scope.as_ref().is_some_and(|s| {
+            runtime.running_turns_of(conn.id) >= s.limits.max_concurrent_turns as usize
+        });
+        let permit = match &conn.compactions {
+            None => None,
+            Some(_) if at_limit => {
+                return Some(err_response(
+                    Some(&req.id),
+                    error_code::LIMIT_EXCEEDED,
+                    "too many turns or compactions at once for this plugin".to_string(),
+                ))
+            }
+            Some(sem) => match sem.clone().try_acquire_owned() {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    return Some(err_response(
+                        Some(&req.id),
+                        error_code::LIMIT_EXCEEDED,
+                        "too many compactions at once for this plugin".to_string(),
+                    ))
+                }
+            },
+        };
+        let runtime = runtime.clone();
+        let out = out_tx.clone();
+        let id = req.id.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let reply = match runtime.compact_session(&c.session_id, c.instructions).await {
+                Ok(o) => ok_response(
+                    &id,
+                    serde_json::to_value(SessionCompactResult {
+                        compacted: o.compacted,
+                        before_tokens: o.before_tokens,
+                        after_tokens: o.after_tokens,
+                        summarized_messages: o.summarized_messages as u64,
+                        reason: o.reason,
+                    })
+                    .unwrap(),
+                ),
+                Err(e) => {
+                    let RpcFail(code, msg) = e.into();
+                    err_response(Some(&id), code, msg)
+                }
+            };
+            let _ = out.send(reply.to_string());
+        });
+        return None;
+    }
+    if req.method == method::MODELS_LIST {
+        if let Some(catalog) = options.models.clone() {
+            let m: ModelsListParams = if req.params.is_null() {
+                Default::default()
+            } else {
+                match params(req.params.clone()) {
+                    Ok(m) => m,
+                    Err(RpcFail(code, msg)) => return Some(err_response(Some(&req.id), code, msg)),
+                }
+            };
+            let out = out_tx.clone();
+            let id = req.id.clone();
+            tokio::spawn(async move {
+                let reply = match catalog.list(m.provider_id.as_deref()).await {
+                    Ok((provider, models)) => ok_response(
+                        &id,
+                        serde_json::to_value(ModelsListResult { models, provider }).unwrap(),
+                    ),
+                    Err(CatalogError::NotConfigured(msg)) => {
+                        err_response(Some(&id), error_code::PROVIDER_NOT_CONFIGURED, msg)
+                    }
+                    Err(CatalogError::Failed(msg)) => {
+                        err_response(Some(&id), error_code::INTERNAL_ERROR, msg)
+                    }
+                };
+                let _ = out.send(reply.to_string());
+            });
+            return None;
+        }
     }
     match dispatch(runtime, options, conn, link, &req, initialized).await {
         Ok(result) => Some(ok_response(&req.id, result)),

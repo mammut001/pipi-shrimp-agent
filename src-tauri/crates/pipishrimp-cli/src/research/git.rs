@@ -119,11 +119,24 @@ pub fn branch_exists(repo: &Path, branch: &str) -> bool {
     .is_ok()
 }
 
-/// Commit everything in the worktree. `None` when the agent changed nothing.
-pub fn commit_all(wt: &Path, message: &str) -> Result<Option<String>> {
+/// Commit everything in the worktree. `None` when the agent changed nothing since `base`
+/// (a commit the agent made itself is a change too, though the worktree is then clean).
+pub fn commit_all(wt: &Path, message: &str, base: &str, branch: &str) -> Result<Option<String>> {
+    // Where HEAD is, clean or not: a HEAD that is not on top of the base (reset to an older
+    // commit) is no result; one off the experiment branch (detached, another branch) is brought
+    // back onto it, keeping the working tree, so the branch that is kept holds what is scored.
+    let at = head(wt)?;
+    if git(wt, &["merge-base", "--is-ancestor", base, &at]).is_err() {
+        return Ok(None);
+    }
+    let on_branch =
+        git(wt, &["symbolic-ref", "-q", "--short", "HEAD"]).is_ok_and(|b| b.trim() == branch);
+    if !on_branch {
+        git(wt, &["checkout", "-q", "-B", branch])?;
+    }
     git(wt, &["add", "-A"])?;
     if git(wt, &["status", "--porcelain"])?.is_empty() {
-        return Ok(None);
+        return Ok((at != base).then_some(at));
     }
     git(
         wt,
@@ -276,11 +289,16 @@ mod tests {
         assert!(branch_exists(d.path(), "research/exp-1"));
 
         // nothing changed: nothing to commit
-        assert_eq!(commit_all(&wt, "exp 1").unwrap(), None);
+        assert_eq!(
+            commit_all(&wt, "exp 1", &base, "research/exp-1").unwrap(),
+            None
+        );
         // a change commits (no git identity configured here: commit_all brings its own)
         std::fs::write(wt.join("a.txt"), "2").unwrap();
         std::fs::write(wt.join("b.txt"), "new").unwrap();
-        let sha = commit_all(&wt, "exp 1").unwrap().expect("a commit");
+        let sha = commit_all(&wt, "exp 1", &base, "research/exp-1")
+            .unwrap()
+            .expect("a commit");
         assert_eq!(sha.len(), 40);
         assert_ne!(sha, base);
         assert_eq!(
@@ -293,6 +311,47 @@ mod tests {
         assert!(!wt.exists());
         // the commit survives on its branch until the branch is deleted
         assert!(branch_exists(d.path(), "research/exp-1"));
+
+        // the agent committed its change itself: the worktree is clean, but it is a change
+        let wt2 = d.path().join("wt/exp-2");
+        worktree_add(d.path(), &wt2, Some("research/exp-2"), &base).unwrap();
+        std::fs::write(wt2.join("a.txt"), "3").unwrap();
+        sh(
+            &wt2,
+            "git -c user.name=a -c user.email=a@a commit -qam mine",
+        );
+        let own = commit_all(&wt2, "exp 2", &base, "research/exp-2")
+            .unwrap()
+            .expect("its own commit");
+        assert_ne!(own, base);
+        worktree_remove(d.path(), &wt2);
+
+        // HEAD detached with a commit and one more edit left: the branch ends up holding both
+        let wt3 = d.path().join("wt/exp-3");
+        worktree_add(d.path(), &wt3, Some("research/exp-3"), &base).unwrap();
+        sh(
+            &wt3,
+            "git checkout -q --detach && echo 4 > a.txt && git -c user.name=a -c user.email=a@a commit -qam off && echo 5 > b.txt",
+        );
+        let sha = commit_all(&wt3, "exp 3", &base, "research/exp-3")
+            .unwrap()
+            .expect("a commit");
+        assert_eq!(
+            git(d.path(), &["rev-parse", "research/exp-3"])
+                .unwrap()
+                .trim(),
+            sha
+        );
+        worktree_remove(d.path(), &wt3);
+        // reset to an older commit than the base is no result
+        let wt4 = d.path().join("wt/exp-4");
+        worktree_add(d.path(), &wt4, Some("research/exp-4"), &own).unwrap();
+        sh(&wt4, "git reset -q --hard HEAD~1 && echo 9 > c.txt");
+        assert_eq!(
+            commit_all(&wt4, "exp 4", &own, "research/exp-4").unwrap(),
+            None
+        );
+        worktree_remove(d.path(), &wt4);
     }
 
     #[test]
