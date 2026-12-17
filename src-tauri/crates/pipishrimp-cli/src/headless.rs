@@ -329,6 +329,15 @@ pub async fn run_headless<O: Write, E: Write>(
     if let Ok(mut s) = SESSION.lock() {
         *s = Some(sid.clone());
     }
+    if opts.session != session::SessionPick::New {
+        if let Some(msg) = session::missing_folder(&client, &sid).await {
+            rep.error(&format!("error: {msg}"));
+            if opts.json {
+                write_failure_record(rep.out, EXIT_USAGE, &msg);
+            }
+            return EXIT_USAGE;
+        }
+    }
     // Repo-supplied context is untrusted: say which files are being used.
     if !opts.quiet {
         for line in opts.context.notices() {

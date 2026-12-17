@@ -208,6 +208,16 @@ pub async fn start_with(
     Ok((id, Some(note)))
 }
 
+/// Why a continued session cannot run: its tools work in a folder that no longer exists.
+pub async fn missing_folder(client: &Client, id: &str) -> Option<String> {
+    let sessions = client.session_list().await.ok()?;
+    let s = sessions.into_iter().find(|s| s.session_id == id)?;
+    let folder = s.project_folder.filter(|f| !f.is_empty())?;
+    (!std::path::Path::new(&folder).is_dir()).then(|| {
+        format!("session {id} works in {folder}, which no longer exists; restore that folder or start a new session")
+    })
+}
+
 /// `run --session <id>` from another folder: the tools run in the session's folder, so say which.
 fn continuing_note(id: &str, messages: u64, other_folder: Option<&str>) -> String {
     let note = format!("continuing session {id} ({messages} earlier messages)");
