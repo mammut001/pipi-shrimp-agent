@@ -133,10 +133,32 @@ fn redact_header_values(re: &Regex, input: &str) -> String {
     .into_owned()
 }
 
+/// `x-api-key: <value>` in command output. Only a value that looks like a key is replaced (one
+/// token of 16+ characters with a digit, not the name of a call or an index), so code that reads
+/// or sets the header stays readable.
+fn redact_x_api_key(input: &str) -> String {
+    static VALUE_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r#"(?i)(\bx-api-key["']?[ \t]*[:=][ \t]*["']?)([a-z0-9._~+/-]{16,}=*)"#)
+            .expect("valid x-api-key value regex")
+    });
+    VALUE_RE
+        .replace_all(input, |c: &regex::Captures| {
+            let m = c.get(2).expect("value group");
+            let code = matches!(input.as_bytes().get(m.end()), Some(b'(' | b'[' | b':'));
+            if code || !m.as_str().bytes().any(|b| b.is_ascii_digit()) {
+                c[0].to_string()
+            } else {
+                format!("{}[redacted]", &c[1])
+            }
+        })
+        .into_owned()
+}
+
 fn sanitize_text(input: &str) -> String {
     let mut sanitized = ANSI_ESCAPE_RE.replace_all(input, "").to_string();
     sanitized = CONTROL_CHAR_RE.replace_all(&sanitized, "").to_string();
     sanitized = redact_header_values(&AUTH_HEADER_RE, &sanitized);
+    sanitized = redact_x_api_key(&sanitized);
     sanitized = BEARER_TOKEN_RE
         .replace_all(&sanitized, "Bearer [redacted]")
         .to_string();
@@ -336,6 +358,43 @@ mod tests {
         ] {
             let out = sanitize_text(input);
             assert!(!out.contains("c3ZjOmh1bnRlcjJodW50ZXIy"), "{input} -> {out}");
+        }
+    }
+
+    #[test]
+    fn x_api_key_header_values_are_redacted() {
+        for (input, expected) in [
+            ("x-api-key: abc123def456ghi789", "x-api-key: [redacted]"),
+            ("> X-Api-Key:9f8e7d6c5b4a39281706", "> X-Api-Key:[redacted]"),
+            (
+                r#"{"x-api-key": "Zm9vYmFyMTIzNDU2Nzg5MA==", "n": 1}"#,
+                r#"{"x-api-key": "[redacted]", "n": 1}"#,
+            ),
+            (
+                "curl -H 'x-api-key: live_51H8xQ2eZvKYlo2C' https://api.example.com",
+                "curl -H 'x-api-key: [redacted]' https://api.example.com",
+            ),
+            (
+                "x-api-key: $API_KEY -H x-api-key: abc123def456ghi789",
+                "x-api-key: $API_KEY -H x-api-key: [redacted]",
+            ),
+        ] {
+            assert_eq!(sanitize_text(input), expected);
+        }
+    }
+
+    #[test]
+    fn ordinary_x_api_key_code_passes_through() {
+        for code in [
+            r#"headers["x-api-key"] = load_key(cfg)"#,
+            "x-api-key: $API_KEY",
+            r#"-H "x-api-key: ${ANTHROPIC_API_KEY}""#,
+            r#"{"x-api-key": api_key, "v": 2}"#,
+            r#"  "x-api-key": process.env.ANTHROPIC_API_KEY,"#,
+            "x-api-key = load_key_from_vault_v2(cfg)",
+            "x-api-key: <your-key>",
+        ] {
+            assert_eq!(sanitize_text(code), code);
         }
     }
 
