@@ -6,6 +6,62 @@ use crate::file_ops::{
     write_file_for_tool,
 };
 
+/// Entries `list_files` returns at most: one listing of a folder with thousands of files
+/// otherwise fills the context window.
+const LIST_MAX_ENTRIES: usize = 300;
+
+/// `entries` are sorted `📁 name` / `📄 name` lines.
+fn render_listing(mut entries: Vec<String>) -> String {
+    let total = entries.len();
+    if total <= LIST_MAX_ENTRIES {
+        return entries.join("\n");
+    }
+    let mut kinds: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for e in &entries {
+        let kind = match e.strip_prefix("📄 ") {
+            None => "folders".to_string(),
+            Some(name) => match std::path::Path::new(name).extension() {
+                Some(x) => format!("*.{}", x.to_string_lossy()),
+                None => "no extension".to_string(),
+            },
+        };
+        *kinds.entry(kind).or_default() += 1;
+    }
+    let mut kinds: Vec<(String, usize)> = kinds.into_iter().collect();
+    kinds.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let counts: Vec<String> = kinds
+        .iter()
+        .take(6)
+        .map(|(k, n)| format!("{n} {k}"))
+        .collect();
+    entries.truncate(LIST_MAX_ENTRIES);
+    format!(
+        "{}\n[{LIST_MAX_ENTRIES} of {total} entries shown; in all: {}. Use glob_search or a narrower path to see the rest.]",
+        entries.join("\n"),
+        counts.join(", ")
+    )
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::render_listing;
+
+    #[test]
+    fn a_big_listing_is_capped_with_counts() {
+        let small: Vec<String> = (0..300).map(|i| format!("📄 f{i:05}.jpg")).collect();
+        assert_eq!(render_listing(small.clone()), small.join("\n"));
+        let mut big: Vec<String> = (0..12_000).map(|i| format!("📄 f{i:05}.jpg")).collect();
+        big.push("📁 raw".to_string());
+        let out = render_listing(big);
+        assert_eq!(out.lines().count(), 301);
+        assert!(
+            out.ends_with("[300 of 12001 entries shown; in all: 12000 *.jpg, 1 folders. Use glob_search or a narrower path to see the rest.]"),
+            "{}",
+            out.lines().last().unwrap()
+        );
+    }
+}
+
 pub(super) fn register_filesystem_tools(registry: &mut ToolRegistry) {
     // --- read_file ---
     registry.register(
@@ -22,7 +78,7 @@ pub(super) fn register_filesystem_tools(registry: &mut ToolRegistry) {
         }),
         ToolMetadata {
             name: "read_file".to_string(),
-            description: "Read a text file. A long file is returned in parts: pass offset (first line, 1-based) and limit (number of lines) to read a range; to locate code first, search with a shell command.".to_string(),
+            description: "Read a text file. A long file is returned in parts: pass offset (first line, 1-based) and limit (number of lines) to read a range; to locate code first, use search_files.".to_string(),
             is_read_only: true,
             is_concurrency_safe: true,
             input_schema: serde_json::json!({
@@ -109,7 +165,7 @@ pub(super) fn register_filesystem_tools(registry: &mut ToolRegistry) {
                 entries.push(format!("{}{}", prefix, name));
             }
             entries.sort();
-            Ok(ToolHandlerOutput::success(entries.join("\n")))
+            Ok(ToolHandlerOutput::success(render_listing(entries)))
         }),
         ToolMetadata {
             name: "list_files".to_string(),
