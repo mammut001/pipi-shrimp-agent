@@ -187,8 +187,16 @@ pub fn read_file_for_tool(
 ) -> Result<FileResponse, LocalFileToolError> {
     let expanded_path = resolve_path(path, work_dir)
         .map_err(|e| build_local_file_tool_error(path, "read file", e.to_string()))?;
-    let content = fs::read_to_string(&expanded_path)
-        .map_err(|e| build_local_file_tool_error(path, "read file", e.to_string()))?;
+    let content = fs::read_to_string(&expanded_path).map_err(|e| {
+        let cause = match (e.kind() == std::io::ErrorKind::InvalidData)
+            .then(|| fs::read(&expanded_path).ok())
+            .flatten()
+        {
+            Some(bytes) => describe_non_text(&bytes).unwrap_or_else(|| e.to_string()),
+            None => e.to_string(),
+        };
+        build_local_file_tool_error(path, "read file", cause)
+    })?;
 
     Ok(FileResponse {
         content,
@@ -344,6 +352,119 @@ pub fn elision_error(new_text: &str, old_text: &str) -> Option<String> {
     ))
 }
 
+/// Why `bytes` cannot be handled as text, worded for the model (with the way out); `None` when
+/// they are valid UTF-8.
+pub(crate) fn describe_non_text(bytes: &[u8]) -> Option<String> {
+    let err = std::str::from_utf8(bytes).err()?;
+    let magic: &[(&[u8], &str)] = &[
+        (b"\x89PNG", "PNG image"),
+        (b"\xFF\xD8\xFF", "JPEG image"),
+        (b"GIF8", "GIF image"),
+        (b"%PDF", "PDF"),
+        (b"PK\x03\x04", "zip archive"),
+        (b"\x1F\x8B", "gzip data"),
+        (b"\x7FELF", "ELF executable"),
+    ];
+    let kind = magic
+        .iter()
+        .find(|(m, _)| bytes.starts_with(m))
+        .map(|k| k.1);
+    if let Some(kind) = kind {
+        return Some(format!(
+            "binary file ({kind}, {} bytes); not readable or editable as text",
+            bytes.len()
+        ));
+    }
+    if bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF") {
+        return Some("not UTF-8: the file is UTF-16 text (it starts with a byte order mark). View or convert it with a command such as `iconv -f UTF-16 -t UTF-8 <file>`".to_string());
+    }
+    if bytes.contains(&0) {
+        return Some(format!(
+            "binary file ({} bytes, contains NUL bytes); not readable or editable as text",
+            bytes.len()
+        ));
+    }
+    let at = err.valid_up_to();
+    let line = bytes[..at].iter().filter(|b| **b == b'\n').count() + 1;
+    Some(format!(
+        "not UTF-8 text (first invalid byte 0x{:02X} at offset {at}, line {line}; possibly Latin-1). View it with a command such as `iconv -f latin1 -t utf-8 <file>`; change it with a byte-safe command such as `LC_ALL=C sed -i`, keeping its encoding",
+        bytes[at]
+    ))
+}
+
+#[cfg(test)]
+mod text_form_tests {
+    use super::*;
+
+    struct Dir(PathBuf);
+    impl Dir {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!("pipi-textform-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&p).unwrap();
+            Dir(fs::canonicalize(p).unwrap())
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn non_text_files_are_described() {
+        assert_eq!(describe_non_text(b"fine"), None);
+        assert!(describe_non_text(b"\x89PNG\r\n\x1a\n\0\0")
+            .unwrap()
+            .starts_with("binary file (PNG image, 10 bytes)"));
+        assert!(describe_non_text(b"a\nname=Caf\xe9\n")
+            .unwrap()
+            .starts_with("not UTF-8 text (first invalid byte 0xE9 at offset 10, line 2"));
+        assert!(describe_non_text(b"\0\xff")
+            .unwrap()
+            .contains("contains NUL bytes"));
+    }
+
+    #[test]
+    fn read_file_explains_a_latin1_file() {
+        let dir = Dir::new();
+        fs::write(dir.path().join("s.ini"), b"name=Caf\xe9\n").unwrap();
+        let err = read_file_for_tool("s.ini", dir.path().to_str())
+            .err()
+            .unwrap();
+        assert!(
+            err.message.contains("first invalid byte 0xE9"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("sed -i"), "{}", err.message);
+    }
+
+    #[test]
+    fn write_file_keeps_crlf_of_a_pure_crlf_file() {
+        let dir = Dir::new();
+        let wd = dir.path().to_str();
+        let f = dir.path().join("a.ini");
+        fs::write(&f, "a\r\nb\r\n").unwrap();
+        let out = write_file_for_tool("a.ini", "a\nc\n", wd).unwrap();
+        assert!(out.contains("kept the file's CRLF"), "{out}");
+        assert_eq!(fs::read_to_string(&f).unwrap(), "a\r\nc\r\n");
+        // Content that brings its own CRs is written as given.
+        write_file_for_tool("a.ini", "a\r\nb\n", wd).unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "a\r\nb\n");
+        // A mixed file is not converted, nor is a new one.
+        write_file_for_tool("a.ini", "x\ny\n", wd).unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "x\ny\n");
+        write_file_for_tool("new.ini", "x\ny\n", wd).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("new.ini")).unwrap(),
+            "x\ny\n"
+        );
+    }
+}
+
 pub fn write_file_for_tool(
     path: &str,
     content: &str,
@@ -352,11 +473,24 @@ pub fn write_file_for_tool(
     let expanded_path = resolve_path(path, work_dir)
         .map_err(|e| build_local_file_tool_error(path, "write file", e.to_string()))?;
     // Overwriting a file with "// ... existing code ..." would delete that code.
+    let mut keep_crlf = false;
     if let Ok(old) = fs::read_to_string(&expanded_path) {
         if let Some(e) = elision_error(content, &old) {
             return Err(build_local_file_tool_error(path, "write file", e));
         }
+        // Models write LF; rewriting a CRLF file must not change its line endings.
+        keep_crlf = old.contains("\r\n")
+            && !old.replace("\r\n", "").contains('\n')
+            && content.contains('\n')
+            && !content.contains('\r');
     }
+    let converted;
+    let content = if keep_crlf {
+        converted = content.replace('\n', "\r\n");
+        converted.as_str()
+    } else {
+        content
+    };
 
     if let Some(parent) = expanded_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -370,9 +504,14 @@ pub fn write_file_for_tool(
         .map_err(|e| build_local_file_tool_error(path, "write file", e.to_string()))?;
 
     Ok(format!(
-        "Successfully wrote {} bytes to {}",
+        "Successfully wrote {} bytes to {}{}",
         content.len(),
-        expanded_path.display()
+        expanded_path.display(),
+        if keep_crlf {
+            " (kept the file's CRLF line endings)"
+        } else {
+            ""
+        }
     ))
 }
 

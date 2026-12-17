@@ -118,7 +118,7 @@ pub fn worker_system_prompt(
     profile: Option<(&str, &str)>,
 ) -> String {
     let role_text = match role {
-        AgentRole::Explore => "You are an EXPLORE worker: you only read and search the code base (read_file, list_files, glob_search, grep_files, search_files, path_exists). You cannot modify anything.",
+        AgentRole::Explore => "You are an EXPLORE worker: you only read and search the code base (read_file, list_files, glob_search, search_files, path_exists). You cannot modify anything.",
         AgentRole::Review => "You are a REVIEW worker: you read code and run commands (tests, builds, linters) to verify things. You must not modify source files.",
         AgentRole::Code => "You are a CODE worker: you implement the requested change by editing files. Touch only the files named in your task; other workers own the rest (a write to a file another worker holds fails; report that instead of retrying forever).",
         AgentRole::General => "You are a GENERAL worker: you carry out the task with whatever tools you need. Touch only the files named in your task.",

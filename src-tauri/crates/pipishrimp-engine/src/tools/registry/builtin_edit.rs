@@ -479,13 +479,15 @@ pub fn edit_file_for_tool(
         )));
     }
     let bytes = fs::read(&resolved).map_err(|e| fail(e.to_string()))?;
+    if let Some(why) = crate::file_ops::describe_non_text(&bytes) {
+        return Err(fail(format!("{why}. No changes were made.")));
+    }
     if bytes.contains(&0) {
         return Err(fail(
             "file looks binary (contains NUL bytes); refusing to edit".into(),
         ));
     }
-    let original = String::from_utf8(bytes)
-        .map_err(|_| fail("file is not valid UTF-8; refusing to edit".into()))?;
+    let original = String::from_utf8(bytes).map_err(|e| fail(e.to_string()))?;
 
     let updated =
         apply_edits(&original, edits).map_err(|e| fail(format!("{e} No changes were made.")))?;

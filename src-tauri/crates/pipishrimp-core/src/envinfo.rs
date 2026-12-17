@@ -23,11 +23,23 @@ pub fn disabled() -> bool {
     std::env::var(DISABLE_ENV).is_ok_and(|v| v == "1")
 }
 
-/// The environment block plus [`WORKING_RULES`].
-pub fn system_block(work_dir: Option<&str>) -> String {
+/// The same for a turn that cannot change files (read-only or plan mode, no write tools).
+pub const READ_ONLY_RULES: &str = "\
+## Working on code
+- Find before reading: search_files or glob_search, then read_file with offset/limit.
+- Answer with file paths and line numbers. Say what you could not verify without running anything.";
+
+/// The environment block plus [`WORKING_RULES`], or [`READ_ONLY_RULES`] when the turn cannot
+/// change files.
+pub fn system_block(work_dir: Option<&str>, can_write: bool) -> String {
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let rules = if can_write {
+        WORKING_RULES
+    } else {
+        READ_ONLY_RULES
+    };
     format!(
-        "{}\n\n{WORKING_RULES}",
+        "{}\n\n{rules}",
         environment(work_dir.map(Path::new), &today)
     )
 }
@@ -181,8 +193,14 @@ mod tests {
     fn the_block_is_stable_for_the_same_folder_and_day() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().to_str();
-        assert_eq!(system_block(p), system_block(p));
-        assert!(system_block(p).contains("## Working on code"));
+        assert_eq!(system_block(p, true), system_block(p, true));
+        assert!(system_block(p, true).contains("## Working on code"));
+        let ro = system_block(p, false);
+        assert!(ro.contains(READ_ONLY_RULES), "{ro}");
+        assert!(
+            !ro.contains("edit_file") && !ro.contains("run the narrowest"),
+            "{ro}"
+        );
     }
 
     #[test]

@@ -62,7 +62,10 @@ fn prepare_command(command: &mut Command) {
 
     unsafe {
         command.pre_exec(|| {
-            if libc::setpgid(0, 0) != 0 {
+            // A new session: the child leads its own process group (pgid == pid, what group
+            // kills and the memory watchdog use) and has no controlling terminal, so a
+            // prompt on /dev/tty fails at once instead of stopping it until the timeout.
+            if libc::setsid() == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -282,6 +285,10 @@ pub fn spawn_shell_process(
     // report nothing of what it printed. The user's own setting, when there is one, wins.
     if std::env::var_os("PYTHONUNBUFFERED").is_none() {
         child_command.env("PYTHONUNBUFFERED", "1");
+    }
+    // Nobody can type a username or password into a tool command.
+    if std::env::var_os("GIT_TERMINAL_PROMPT").is_none() {
+        child_command.env("GIT_TERMINAL_PROMPT", "0");
     }
     if let Some(envs) = extra_env {
         for (key, value) in envs {
@@ -650,6 +657,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_command_runs_in_its_own_session_without_a_terminal() {
+        let handle = spawn_shell_process(
+            "sh",
+            &["-c".to_string(), "sleep 1".to_string()],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let pid = handle.process.lock().unwrap().child.as_ref().unwrap().id() as libc::pid_t;
+        let (sid, pgid) = unsafe { (libc::getsid(pid), libc::getpgid(pid)) };
+        wait_for_managed_process(handle, 10).unwrap();
+        assert_eq!(sid, pid, "session leader");
+        assert_eq!(pgid, pid, "group leader");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn timeout_kills_background_process_group() {
         let marker_path = unique_temp_file("timeout-marker");
