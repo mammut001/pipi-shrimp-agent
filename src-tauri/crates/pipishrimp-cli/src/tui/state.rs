@@ -18,6 +18,21 @@ pub const PROMPT_GRACE: Duration = Duration::from_millis(350);
 /// printable key: someone in the middle of a message is not answering the prompt.
 pub const TYPING_HOLD: Duration = Duration::from_millis(1000);
 
+/// A lone `y` / `a` / `n` answers a prompt only after no other key followed it for this long:
+/// "actually wait" starts with the same key as "allow for session".
+pub const ANSWER_HOLD: Duration = Duration::from_millis(500);
+
+/// A `y` / `a` / `n` pressed while a prompt is up that has not (yet) become anything: an answer
+/// once `answer_hold` passes in silence, or the first letter of a message if a key follows.
+#[derive(Debug, Clone)]
+pub struct HeldKey {
+    c: char,
+    at: Instant,
+    request_id: String,
+    /// False for a key that cannot answer (pressed in the grace window, `a` on a deleting call).
+    answerable: bool,
+}
+
 use super::agents::{role_name, Agents, Hit};
 use super::input::{History, InputBuffer};
 use super::slots::{Item, Slot};
@@ -298,6 +313,10 @@ pub struct ChatState {
     /// How long after `last_typed` a prompt cannot be answered (`TYPING_HOLD` in the app; zero by
     /// default, like `prompt_grace`).
     pub typing_hold: Duration,
+    /// How long a lone `y` / `a` / `n` waits for a following key before it answers
+    /// (`ANSWER_HOLD` in the app; zero by default: it answers at once).
+    pub answer_hold: Duration,
+    pub held: Option<HeldKey>,
     /// Tool calls of the running turn that have no result yet: (call id, short tool name).
     pub tools_running: Vec<(String, String)>,
 }
@@ -1221,6 +1240,11 @@ impl ChatState {
     }
 
     pub fn on_paste(&mut self, text: &str) {
+        if self.pending.is_some() {
+            // Dropped, but it is not the silence that lets a held key answer.
+            self.held = None;
+            self.last_typed = Some(Instant::now());
+        }
         if self.pending.is_none() && self.orch_panel.is_none() {
             self.history.stop_browsing();
             self.input
@@ -1429,6 +1453,54 @@ impl ChatState {
         Action::None
     }
 
+    /// Answer the prompt that is showing with `y`, `a` or `n`.
+    fn answer_prompt(&mut self, c: char) -> Action {
+        let Some(p) = self.pending.as_ref() else {
+            return Action::None;
+        };
+        let d = match c {
+            'y' => PermissionDecision::AllowOnce,
+            'a' if p.destructive_reason().is_none() => PermissionDecision::AllowSession,
+            'n' => PermissionDecision::Deny,
+            _ => return Action::None,
+        };
+        let id = p.request_id.clone();
+        let tool = super::tools::short_tool_name(&p.tool.name).to_string();
+        if d == PermissionDecision::AllowSession {
+            self.notice(format!("{tool} allowed for the rest of this session"));
+        }
+        self.next_prompt();
+        Action::Permission(id, d)
+    }
+
+    /// When a held `y` / `a` / `n` becomes an answer; `None` when no key is waiting to.
+    pub fn held_deadline(&self) -> Option<Instant> {
+        self.held
+            .as_ref()
+            .filter(|h| h.answerable)
+            .map(|h| h.at + self.answer_hold)
+    }
+
+    /// The timer side of [`Self::held_deadline`]: answer with the held key if its time has come.
+    pub fn fire_held(&mut self, now: Instant) -> Action {
+        if self.held_deadline().is_none_or(|t| now < t) {
+            return Action::None;
+        }
+        let Some(h) = self.held.take() else {
+            return Action::None;
+        };
+        let hidden = self.orch_panel.is_some()
+            || (self.agents.view.is_some() && self.agents.viewed().is_some());
+        let same = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.request_id == h.request_id);
+        if hidden || !same || !self.input.is_empty() {
+            return Action::None;
+        }
+        self.answer_prompt(h.c)
+    }
+
     fn page(&self) -> usize {
         self.view_h.get().saturating_sub(1).max(1)
     }
@@ -1446,6 +1518,8 @@ impl ChatState {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // Whatever this key turns out to be, a key held from before it is no longer "lone".
+        let held = self.held.take();
         if ctrl && key.code == KeyCode::Char('c') {
             if let Some((_, stop)) = &self.shell_running {
                 stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1478,58 +1552,84 @@ impl ChatState {
         }
         // Not drawn while a worker's transcript is open: keys then belong to that view.
         let prompt_hidden = self.agents.view.is_some() && self.agents.viewed().is_some();
+        let plain = match key.code {
+            KeyCode::Char(c) if !ctrl && !alt => Some(c),
+            _ => None,
+        };
+        if let Some(h) = held {
+            let same = !prompt_hidden
+                && self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.request_id == h.request_id);
+            if same && (h.answerable || h.at.elapsed() < self.typing_hold) {
+                let bare = key.modifiers.is_empty() && key.kind != KeyEventKind::Repeat;
+                if key.kind == KeyEventKind::Repeat {
+                    // held down: not an answer
+                    self.last_typed = Some(Instant::now());
+                    return Action::None;
+                } else if plain.is_some() {
+                    // Another character right behind it: this is a message.
+                    self.input.insert_char(h.c);
+                    self.last_typed = Some(Instant::now());
+                } else if h.answerable && bare && key.code == KeyCode::Enter {
+                    return self.answer_prompt(h.c);
+                } else if matches!(key.code, KeyCode::Backspace | KeyCode::Delete) {
+                    // taken back
+                    self.last_typed = Some(Instant::now());
+                    return Action::None;
+                }
+            }
+        }
         if self.pending.is_some() && !prompt_hidden {
-            // Someone writing a message is not answering the prompt: a draft, or a printable key
-            // a moment ago, keeps `y` / `a` / `n` out of it. Any other printable key starts a draft.
+            if matches!(key.code, KeyCode::Backspace | KeyCode::Delete) {
+                self.last_typed = Some(Instant::now());
+            }
+            // Someone writing a message is not answering the prompt: a draft, or a key a moment
+            // ago, keeps `y` / `a` / `n` out of it. Any other printable key starts a draft, in the
+            // grace window too (dropping it would make the next letter look like the first).
             let typing = !self.input.is_empty()
                 || self
                     .last_typed
                     .is_some_and(|t| t.elapsed() < self.typing_hold);
-            let in_grace = self
-                .pending_since
-                .is_some_and(|t| t.elapsed() < self.prompt_grace);
-            let starts_draft = !in_grace
-                && !ctrl
-                && !alt
-                && key.kind != KeyEventKind::Repeat
-                && matches!(key.code, KeyCode::Char(c) if !matches!(c, 'y' | 'a' | 'n'));
+            let starts_draft = key.kind != KeyEventKind::Repeat
+                && plain.is_some_and(|c| !matches!(c, 'y' | 'a' | 'n'));
             if typing || starts_draft {
                 if let Some(a) = self.prompt_draft_key(key) {
                     return a;
                 }
             }
-            // A held key repeats, and keys typed before the prompt was on screen are in flight:
-            // neither answers it (one `y` held down would approve every queued call).
-            if key.kind == KeyEventKind::Repeat
-                || self
-                    .pending_since
-                    .is_some_and(|t| t.elapsed() < self.prompt_grace)
-            {
-                return Action::None;
-            }
         }
         if let Some(p) = self.pending.as_ref().filter(|_| !prompt_hidden) {
-            let d = match key.code {
-                KeyCode::Char('y') => Some(PermissionDecision::AllowOnce),
+            let in_grace = self
+                .pending_since
+                .is_some_and(|t| t.elapsed() < self.prompt_grace);
+            let answer = plain.filter(|c| matches!(c, 'y' | 'a' | 'n'));
+            // A held key repeats, and keys typed before the prompt was on screen are in flight:
+            // neither answers it (one `y` held down would approve every queued call).
+            let early = key.kind == KeyEventKind::Repeat || in_grace;
+            if let Some(c) = answer {
                 // A deleting call is confirmed every single time: there is no session grant.
-                KeyCode::Char('a') if p.destructive_reason().is_none() => {
-                    Some(PermissionDecision::AllowSession)
+                let valid = c != 'a' || p.destructive_reason().is_none();
+                let answerable = valid && !early;
+                if answerable && self.answer_hold.is_zero() {
+                    return self.answer_prompt(c);
                 }
-                KeyCode::Char('n') | KeyCode::Esc => Some(PermissionDecision::Deny),
-                _ => None,
-            };
-            return match d {
-                Some(d) => {
-                    let id = p.request_id.clone();
-                    let tool = super::tools::short_tool_name(&p.tool.name).to_string();
-                    if d == PermissionDecision::AllowSession {
-                        self.notice(format!("{tool} allowed for the rest of this session"));
-                    }
-                    self.next_prompt();
-                    Action::Permission(id, d)
+                if key.kind != KeyEventKind::Repeat {
+                    self.held = Some(HeldKey {
+                        c,
+                        at: Instant::now(),
+                        request_id: p.request_id.clone(),
+                        answerable,
+                    });
                 }
-                None => Action::None,
-            };
+                if !answerable {
+                    self.last_typed = Some(Instant::now());
+                }
+            } else if key.code == KeyCode::Esc && !early {
+                return self.answer_prompt('n');
+            }
+            return Action::None;
         }
         if self.offer_awaiting() {
             return self.offer_key(key);
@@ -1576,14 +1676,17 @@ impl ChatState {
             }
             KeyCode::Char('u') if ctrl => {
                 self.input.kill_to_start();
+                self.last_typed = Some(Instant::now());
                 Action::None
             }
             KeyCode::Char('k') if ctrl => {
                 self.input.kill_to_end();
+                self.last_typed = Some(Instant::now());
                 Action::None
             }
             KeyCode::Char('w') if ctrl => {
                 self.input.delete_word();
+                self.last_typed = Some(Instant::now());
                 Action::None
             }
             KeyCode::Char('b') if alt => {
@@ -1675,14 +1778,17 @@ impl ChatState {
             }
             KeyCode::Backspace if alt || ctrl => {
                 self.input.delete_word();
+                self.last_typed = Some(Instant::now());
                 Action::None
             }
             KeyCode::Backspace => {
                 self.input.backspace();
+                self.last_typed = Some(Instant::now());
                 Action::None
             }
             KeyCode::Delete => {
                 self.input.delete();
+                self.last_typed = Some(Instant::now());
                 Action::None
             }
             KeyCode::Left if ctrl || alt => {
@@ -1759,7 +1865,14 @@ impl ChatState {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
-            KeyCode::Char('u') if ctrl => self.input.kill_to_start(),
+            // The whole draft, not the current line: the prompt's hint says Ctrl-U and then y / a / n.
+            KeyCode::Char('u') if ctrl => {
+                if !self.input.is_empty() {
+                    let t = self.input.text().to_string();
+                    self.history.push(&t);
+                    self.input.clear();
+                }
+            }
             KeyCode::Char('k') if ctrl => self.input.kill_to_end(),
             KeyCode::Char('w') if ctrl => {
                 self.input.delete_word();
@@ -1767,10 +1880,7 @@ impl ChatState {
             KeyCode::Char('a') if ctrl => self.input.home(),
             KeyCode::Char('e') if ctrl => self.input.end(),
             KeyCode::Char('j') if ctrl => self.input.insert_char('\n'),
-            KeyCode::Char(c) if !ctrl => {
-                self.input.insert_char(c);
-                self.last_typed = Some(Instant::now());
-            }
+            KeyCode::Char(c) if !ctrl => self.input.insert_char(c),
             KeyCode::Backspace if alt || ctrl => {
                 self.input.delete_word();
             }
@@ -1794,8 +1904,10 @@ impl ChatState {
                     .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
                 {
                     self.input.insert_char('\n');
+                    self.last_typed = Some(Instant::now());
                     return Some(Action::None);
                 }
+                self.last_typed = Some(Instant::now());
                 let text = self.input.text().trim().to_string();
                 // Commands wait until the prompt is answered; a message goes to the agent.
                 if text.is_empty() || text.starts_with(['/', '!']) || !self.busy {
@@ -1807,6 +1919,9 @@ impl ChatState {
             }
             _ => return None,
         }
+        // Editing a draft is typing as much as adding to it: erasing one and starting over must
+        // not leave the next `a` free to grant the tool.
+        self.last_typed = Some(Instant::now());
         Some(Action::None)
     }
 }
@@ -1847,6 +1962,169 @@ mod tests {
         }));
         assert!(s.pending.is_some());
         s
+    }
+
+    /// A prompt with the app's real timings.
+    fn asking_live(shown_ago: Duration) -> ChatState {
+        let mut s = asking();
+        s.prompt_grace = PROMPT_GRACE;
+        s.typing_hold = TYPING_HOLD;
+        s.answer_hold = ANSWER_HOLD;
+        s.pending_since = Some(Instant::now() - shown_ago);
+        s
+    }
+    fn type_burst(s: &mut ChatState, text: &str) {
+        for c in text.chars() {
+            assert_eq!(s.on_key(key(KeyCode::Char(c))), Action::None, "{c}");
+        }
+    }
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
+    #[test]
+    fn a_message_started_in_the_grace_window_grants_nothing() {
+        let mut s = asking_live(Duration::from_millis(220));
+        assert_eq!(s.on_key(key(KeyCode::Char('w'))), Action::None);
+        // the grace is over by the second letter
+        s.pending_since = Some(Instant::now() - Duration::from_millis(390));
+        type_burst(&mut s, "ait, I wanted to look");
+        assert_eq!(s.input.text(), "wait, I wanted to look");
+        assert_eq!(s.fire_held(later()), Action::None);
+        assert!(s.pending.is_some());
+    }
+
+    #[test]
+    fn a_message_whose_first_letter_is_in_the_grace_window_keeps_it() {
+        let mut s = asking_live(Duration::from_millis(300));
+        assert_eq!(s.on_key(key(KeyCode::Char('a'))), Action::None);
+        assert!(s.held_deadline().is_none(), "cannot answer from the grace");
+        s.pending_since = Some(Instant::now() - Duration::from_millis(470));
+        type_burst(&mut s, "ctually wait");
+        assert_eq!(s.input.text(), "actually wait");
+        assert_eq!(s.fire_held(later()), Action::None);
+        assert!(s.pending.is_some());
+    }
+
+    #[test]
+    fn a_burst_that_starts_with_an_answer_key_is_a_message() {
+        for text in ["actually wait", "yes but first", "no, use sed", "aa"] {
+            let mut s = asking_live(Duration::from_secs(5));
+            type_burst(&mut s, text);
+            assert_eq!(s.input.text(), text);
+            assert_eq!(s.fire_held(later()), Action::None);
+            assert!(s.pending.is_some());
+        }
+    }
+
+    #[test]
+    fn a_deliberate_single_press_answers_after_the_hold() {
+        for (c, d) in [
+            ('a', PermissionDecision::AllowSession),
+            ('y', PermissionDecision::AllowOnce),
+            ('n', PermissionDecision::Deny),
+        ] {
+            let mut s = asking_live(Duration::from_secs(5));
+            assert_eq!(s.on_key(key(KeyCode::Char(c))), Action::None);
+            let due = s.held_deadline().expect("armed");
+            assert_eq!(s.fire_held(due - Duration::from_millis(1)), Action::None);
+            assert_eq!(s.fire_held(due), Action::Permission("p1".into(), d));
+            assert!(s.pending.is_none());
+        }
+        // Enter confirms at once
+        let mut s = asking_live(Duration::from_secs(5));
+        s.on_key(key(KeyCode::Char('y')));
+        assert_eq!(
+            s.on_key(key(KeyCode::Enter)),
+            Action::Permission("p1".into(), PermissionDecision::AllowOnce)
+        );
+    }
+
+    #[test]
+    fn a_held_answer_is_dropped_by_backspace_paste_and_other_keys() {
+        for k in [key(KeyCode::Backspace), key(KeyCode::Left)] {
+            let mut s = asking_live(Duration::from_secs(5));
+            s.on_key(key(KeyCode::Char('a')));
+            s.on_key(k);
+            assert_eq!(s.fire_held(later()), Action::None);
+            assert!(s.pending.is_some());
+        }
+        let mut s = asking_live(Duration::from_secs(5));
+        s.on_key(key(KeyCode::Char('a')));
+        s.on_paste("ctually wait");
+        assert_eq!(s.fire_held(later()), Action::None);
+    }
+
+    #[test]
+    fn modified_a_is_not_a_grant() {
+        for m in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            let mut s = asking();
+            assert_eq!(s.on_key(KeyEvent::new(KeyCode::Char('a'), m)), Action::None);
+            assert!(s.pending.is_some());
+        }
+    }
+
+    #[test]
+    fn erasing_a_draft_counts_as_typing() {
+        for k in [
+            key(KeyCode::Backspace),
+            key(KeyCode::Delete),
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        ] {
+            let mut s = asking();
+            s.input.set("x");
+            if k.code == KeyCode::Delete || k.code == KeyCode::Char('k') {
+                s.input.home();
+            }
+            s.last_typed = Instant::now().checked_sub(Duration::from_secs(120));
+            s.on_key(k);
+            assert!(s.input.is_empty(), "{k:?}");
+            assert_eq!(s.on_key(key(KeyCode::Char('a'))), Action::None);
+            assert!(s.pending.is_some(), "{k:?}");
+            assert_eq!(s.input.text(), "a");
+        }
+    }
+
+    #[test]
+    fn erasing_before_the_prompt_appears_counts_as_typing() {
+        for k in [
+            key(KeyCode::Backspace),
+            key(KeyCode::Delete),
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        ] {
+            let mut s = ChatState {
+                typing_hold: Duration::from_secs(60),
+                ..Default::default()
+            };
+            s.input.set("x");
+            if k.code == KeyCode::Delete || k.code == KeyCode::Char('k') {
+                s.input.home();
+            }
+            s.on_key(k);
+            assert!(s.last_typed.is_some(), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn ctrl_u_clears_a_multi_line_draft_while_a_prompt_waits() {
+        for home in [false, true] {
+            let mut s = asking();
+            s.input.set("x\nz");
+            if home {
+                s.input.home();
+            }
+            s.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+            assert!(s.input.is_empty());
+            s.last_typed = None;
+            assert_eq!(
+                s.on_key(key(KeyCode::Char('y'))),
+                Action::Permission("p1".into(), PermissionDecision::AllowOnce)
+            );
+        }
     }
 
     #[test]

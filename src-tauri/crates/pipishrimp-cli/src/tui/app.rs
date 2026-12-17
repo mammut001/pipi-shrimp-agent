@@ -147,6 +147,7 @@ async fn run(
     let mut chat = ChatState {
         prompt_grace: super::state::PROMPT_GRACE,
         typing_hold: super::state::TYPING_HOLD,
+        answer_hold: super::state::ANSWER_HOLD,
         ..Default::default()
     };
     chat.catalog.extend(extra_commands);
@@ -338,6 +339,20 @@ async fn run(
                             request_arg_data(&mut chat, client.as_ref(), &int_tx);
                         }
                         _ => {}
+                    }
+                }
+                // A lone y / a / n answers the prompt once nothing followed it for a moment. Keys
+                // already waiting go first: they may make it the start of a message.
+                _ = tokio::time::sleep_until(
+                    chat.held_deadline().unwrap_or_else(std::time::Instant::now).into()
+                ), if matches!(mode, Mode::Chat) && chat.held_deadline().is_some() => {
+                    if key_rx.is_empty() {
+                        let action = chat.fire_held(std::time::Instant::now());
+                        if handle_action(action, &mut chat, &mut client, &mut events, &mut mode, launcher, store.as_ref(), &svc).await {
+                            break;
+                        }
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 }
                 _ = ticker.tick() => {
