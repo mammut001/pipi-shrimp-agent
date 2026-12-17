@@ -94,13 +94,13 @@ fn header_value_is_code(value: &str) -> bool {
     static CODE_RE: Lazy<Regex> = Lazy::new(|| {
         Regex::new(concat!(
             r"(?i)^(?:",
-            // a call: request.headers.get(  auth_header(cfg)
-            r"(?:await\s+)?[a-z_][\w.:]*\(.*",
+            // a call that is the whole value: request.headers.get(  auth_header(cfg)
+            r"(?:await\s+)?[a-z_][\w.:]*\((?:(?-i:[a-z_][a-z_.]*)?\);?)?",
             // a member path: req.headers.authorization
             r"|[a-z_]+(?:\.[a-z_]+)+;?",
             // nothing, a scheme word, a string prefix, or a variable after either
             r"|(?:f|b|none|null|nil|undefined)?",
-            r"|(?:(?:bearer|basic|token)\s*)?(?:\$\{?[a-z_]\w*|\{[a-z_][\w.]*|%s)?",
+            r"|(?:(?:bearer|basic|token)\s*)?(?:(?-i:\$\{?[A-Z_][A-Z0-9_]*)|\{(?-i:[a-z_][a-z_.]*)|%s)?",
             r")$"
         ))
         .expect("valid header code regex")
@@ -115,7 +115,9 @@ fn assignment_is_not_a_secret(name: &str, value: &str) -> bool {
             .expect("valid setting regex")
     });
     static REF_RE: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r"^(\$\{?[A-Za-z_]\w*\}?|[A-Za-z_][\w.]*\(.*\))$").expect("valid ref regex")
+        // Only `${NAME}` and `$UPPER_SNAKE`: a password may start with `$` or look like a call.
+        Regex::new(r"^(\$\{[A-Z_][A-Z0-9_]*\}|\$[A-Z][A-Z0-9]*(_[A-Z0-9]+)+)$")
+            .expect("valid ref regex")
     });
     (SETTING_RE.is_match(name) && value.len() < 24) || REF_RE.is_match(value)
 }
@@ -305,6 +307,35 @@ mod tests {
             let out = sanitize_text(input);
             assert!(!out.contains(secret), "{input} -> {out}");
             assert!(out.contains("[redacted]"), "{input} -> {out}");
+        }
+    }
+
+    #[test]
+    fn a_password_that_looks_like_a_reference_is_redacted() {
+        for (input, secret) in [
+            ("DB_PASSWORD=$uperSecret123", "uperSecret123"),
+            ("SMTP_PASSWORD=Winter2026(prod)", "Winter2026"),
+            ("ADMIN_PASSWORD=$Tr0ub4dor", "Tr0ub4dor"),
+            ("ADMIN_PASSWORD=$TR0UB4DOR", "TR0UB4DOR"),
+            ("ADMIN_PASSWORD=hunter(two)", "hunter"),
+            ("authorization=$uperSecret123", "uperSecret123"),
+            ("Authorization: Basic $Tr0ub4dor", "Tr0ub4dor"),
+        ] {
+            let out = sanitize_text(input);
+            assert!(!out.contains(secret), "{input} -> {out}");
+            assert!(out.contains("[redacted]"), "{input} -> {out}");
+        }
+    }
+
+    #[test]
+    fn a_call_looking_value_does_not_exempt_the_rest_of_the_line() {
+        for input in [
+            "DEBUG authorization=check_scope(user=svc) upstream request sent with Authorization: Basic c3ZjOmh1bnRlcjJodW50ZXIy",
+            "DEBUG authorization=check_scope(user) sent c3ZjOmh1bnRlcjJodW50ZXIy",
+            "authorization=wrap(c3ZjOmh1bnRlcjJodW50ZXIy)",
+        ] {
+            let out = sanitize_text(input);
+            assert!(!out.contains("c3ZjOmh1bnRlcjJodW50ZXIy"), "{input} -> {out}");
         }
     }
 
