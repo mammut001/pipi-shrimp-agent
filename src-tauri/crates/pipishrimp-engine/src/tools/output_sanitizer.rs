@@ -88,18 +88,65 @@ pub fn sanitize_execute_code_output(
     }
 }
 
+/// The value after `authorization =` / `x-api-key:` is code or a placeholder, not a credential:
+/// a call, a variable reference, or nothing but a scheme word. Anything else is redacted.
+fn header_value_is_code(value: &str) -> bool {
+    static CODE_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(concat!(
+            r"(?i)^(?:",
+            // a call: request.headers.get(  auth_header(cfg)
+            r"(?:await\s+)?[a-z_][\w.:]*\(.*",
+            // a member path: req.headers.authorization
+            r"|[a-z_]+(?:\.[a-z_]+)+;?",
+            // nothing, a scheme word, a string prefix, or a variable after either
+            r"|(?:f|b|none|null|nil|undefined)?",
+            r"|(?:(?:bearer|basic|token)\s*)?(?:\$\{?[a-z_]\w*|\{[a-z_][\w.]*|%s)?",
+            r")$"
+        ))
+        .expect("valid header code regex")
+    });
+    CODE_RE.is_match(value.trim())
+}
+
+/// `NAME=value` that matched the secret pattern but is a setting about a secret or a reference.
+fn assignment_is_not_a_secret(name: &str, value: &str) -> bool {
+    static SETTING_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)(TOKEN|SECRET|PASSWORD|API_KEY)S?_(TTL|EXPIRY|EXPIRES(_IN)?|EXPIRATION|TIMEOUT|LIFETIME|MAX_AGE|LENGTH|MIN_LENGTH|MAX_LENGTH|LEN|SIZE|LIMIT|COUNT|POLICY|ALGORITHM|ALGO)(_(MS|SEC|SECS|SECONDS|MINUTES|HOURS|DAYS))?=$")
+            .expect("valid setting regex")
+    });
+    static REF_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"^(\$\{?[A-Za-z_]\w*\}?|[A-Za-z_][\w.]*\(.*\))$").expect("valid ref regex")
+    });
+    (SETTING_RE.is_match(name) && value.len() < 24) || REF_RE.is_match(value)
+}
+
+fn redact_header_values(re: &Regex, input: &str) -> String {
+    re.replace_all(input, |c: &regex::Captures| {
+        if header_value_is_code(&c[2]) {
+            c[0].to_string()
+        } else {
+            format!("{}[redacted]", &c[1])
+        }
+    })
+    .into_owned()
+}
+
 fn sanitize_text(input: &str) -> String {
     let mut sanitized = ANSI_ESCAPE_RE.replace_all(input, "").to_string();
     sanitized = CONTROL_CHAR_RE.replace_all(&sanitized, "").to_string();
-    sanitized = AUTH_HEADER_RE
-        .replace_all(&sanitized, "$1[redacted]")
-        .to_string();
+    sanitized = redact_header_values(&AUTH_HEADER_RE, &sanitized);
     sanitized = BEARER_TOKEN_RE
         .replace_all(&sanitized, "Bearer [redacted]")
         .to_string();
     sanitized = SECRET_ASSIGNMENT_RE
-        .replace_all(&sanitized, "$1[redacted]")
-        .to_string();
+        .replace_all(&sanitized, |c: &regex::Captures| {
+            if assignment_is_not_a_secret(&c[1], &c[3]) {
+                c[0].to_string()
+            } else {
+                format!("{}[redacted]", &c[1])
+            }
+        })
+        .into_owned();
     sanitized = API_KEY_RE.replace_all(&sanitized, "[redacted]").to_string();
     sanitized = URL_CREDENTIAL_RE
         .replace_all(&sanitized, "https://[redacted]@")
@@ -208,6 +255,57 @@ mod tests {
         assert!(result.stdout.contains("Authorization: [redacted]"));
         assert!(result.stdout.contains("OPENAI_API_KEY=[redacted]"));
         assert!(!result.stdout.contains("sk-test-secret"));
+    }
+
+    #[test]
+    fn ordinary_auth_code_passes_through() {
+        for code in [
+            r#"    authorization = request.headers.get("Authorization") or """#,
+            r#"HEADERS = {"authorization": auth_header(cfg), "version": 2}"#,
+            r#"  authorization: req.headers.authorization,"#,
+            r#"headers = {"Authorization": f"Bearer {token}"}"#,
+            r#"  "Authorization": "Bearer " + t,"#,
+            "curl -H Authorization:$AUTH_VALUE",
+            "API_TOKEN_TTL=3600_seconds",
+            "PASSWORD_MIN_LENGTH=12345678",
+            "API_TOKEN=${OTHER_TOKEN}",
+        ] {
+            assert_eq!(sanitize_text(code), code);
+        }
+    }
+
+    #[test]
+    fn real_credentials_are_still_redacted() {
+        for (input, secret) in [
+            ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+            ("authorization=abc123def456ghi789", "abc123def456ghi789"),
+            (
+                r#"{"Authorization": "Token 9944b09199c62bcf9418"}"#,
+                "9944b09199c62bcf9418",
+            ),
+            (
+                r#""authorization": "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE""#,
+                "AKIAEXAMPLE",
+            ),
+            (
+                "Authorization: Bearer abcdefgh12345678 (expires soon)",
+                "abcdefgh12345678",
+            ),
+            (
+                "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIK7MDENG",
+                "wJalrXUtnFEMIK7MDENG",
+            ),
+            ("DB_PASSWORD=correcthorsebattery", "correcthorsebattery"),
+            ("API_TOKEN_V2=abcd1234efgh5678", "abcd1234efgh5678"),
+            (
+                "API_TOKEN_TTL=abcdefghijklmnopqrstuvwxyz0123",
+                "abcdefghijklmnopqrstuvwxyz0123",
+            ),
+        ] {
+            let out = sanitize_text(input);
+            assert!(!out.contains(secret), "{input} -> {out}");
+            assert!(out.contains("[redacted]"), "{input} -> {out}");
+        }
     }
 
     #[test]
