@@ -1259,10 +1259,10 @@ const READ_ONLY_PROMPT: &str =
 (no shell commands, no file edits); do not try to change anything.";
 
 /// Appended to the system prompt of an unattended turn (`TurnOptions::unattended`).
-pub const UNATTENDED_PROMPT: &str = "Nobody can answer questions during this run: if you cannot reproduce the problem, make the most plausible change consistent with the task and the repository's own precedent (changelog, sibling code), state your assumption, and finish.";
+pub const UNATTENDED_PROMPT: &str = "Nobody can answer questions during this run. If the task only asks for an answer (a question, an explanation, a review or a plan), answer it and do not change any file. If it asks for a change or reports a bug to fix and you cannot reproduce the problem, make the most plausible change consistent with the task and the repository's own precedent (changelog, sibling code), state your assumption, and finish.";
 
 /// The one nudge an unattended turn gets when its final answer asks for input and no file changed.
-pub const UNATTENDED_REMINDER: &str = "[pipishrimp check] Nobody can answer this run. Make the most plausible change now (state the assumption), check it, then give the final answer. If the task needs no change, give the final answer without asking anything.";
+pub const UNATTENDED_REMINDER: &str = "[pipishrimp check] Nobody can answer this run. If the task asked you to change or fix something, make the most plausible change now (state the assumption), check it, then give the final answer. If it only asked a question or needs no change, give the final answer without changing anything and without asking anything.";
 
 /// Apply a turn's tool allowlist to the advertised tool specs. Orchestrator
 /// tools are exempt: they only appear when orchestrator mode is on for the turn.

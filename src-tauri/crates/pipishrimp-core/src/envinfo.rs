@@ -17,7 +17,7 @@ pub const WORKING_RULES: &str = "\
 - For a bug, reproduce it first when that is cheap (a test or a one-line command), fix it, then run the reproduction again.
 - After changing code, run the narrowest relevant test or build and read the result. Never say something passes without having run it; if you could not check, say so.
 - When a command fails, read the error and change something before running it again.
-- Finish with a short summary: what changed (files), how it was checked, and anything left open.";
+- Finish in a few short lines, no headings: the outcome first, then the files changed and the check you ran with its result, then anything the user must know or do. Do not retell how you found it or walk through the diff.";
 
 pub fn disabled() -> bool {
     std::env::var(DISABLE_ENV).is_ok_and(|v| v == "1")
@@ -76,15 +76,24 @@ fn environment(work_dir: Option<&Path>, today: &str) -> String {
     let shell = if cfg!(windows) {
         "commands run in PowerShell (WSL for WSL paths)"
     } else {
-        "commands run in bash (`bash -lc`)"
+        "commands run in bash (`bash -lc`), each in a new shell that already starts in the working folder, so do not prefix them with `cd` to it"
     };
     lines.push(format!(
         "- Platform: {} {}, {shell}",
         std::env::consts::OS,
         std::env::consts::ARCH,
     ));
+    if !cfg!(windows) && !on_path("python") && on_path("python3") {
+        lines.push("- `python` is not on PATH; use `python3`.".into());
+    }
     lines.push(format!("- Date: {today}"));
     lines.join("\n")
+}
+
+/// Whether a program of this name is in one of the PATH folders (no subprocess).
+fn on_path(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
 }
 
 /// The repository root above `dir` and its checked-out branch (`None` when detached or odd).

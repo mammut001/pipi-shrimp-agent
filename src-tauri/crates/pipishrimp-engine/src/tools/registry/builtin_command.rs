@@ -49,7 +49,7 @@ pub(super) fn register_command_tools(registry: &mut ToolRegistry) {
             description: if cfg!(windows) {
                 "Run a shell command in the work directory (PowerShell for Windows paths, WSL only for WSL/Linux workspaces; do not mix their installs or build artifacts). Returns stdout, stderr and the exit code."
             } else {
-                "Run a shell command in the work directory. Returns stdout, stderr and the exit code."
+                "Run a shell command in the work directory. Returns stdout, stderr and the exit code. Long output is shortened automatically (start and end are kept), so run tests and builds without `| tail` or `| head`: a pipe hides the exit code of a failing command."
             }
             .to_string(),
             is_read_only: false,
