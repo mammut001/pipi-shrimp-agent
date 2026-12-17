@@ -77,29 +77,25 @@ pub fn parse_verdict(reply: &str) -> Verdict {
 }
 
 /// `reply` without its closing `GOAL MET` control line: the verdict is reported as the run's
-/// status, so it is not part of the answer a script reads.
+/// status, so it is not part of the answer a script reads. Only the line that produced a met
+/// verdict goes, and only as the last line; "goal met" anywhere else is part of the answer.
 pub fn strip_met_line(reply: &str) -> String {
+    if parse_verdict(reply) != Verdict::Met {
+        return reply.to_string();
+    }
     let lines: Vec<&str> = reply.lines().collect();
-    let found = lines
-        .iter()
-        .enumerate()
-        .rev()
-        .filter(|(_, l)| !l.trim().is_empty())
-        .take(4)
-        .find(|(_, l)| {
-            l.trim()
-                .trim_matches(|c: char| matches!(c, '*' | '`' | '>' | '_' | ' ' | '"' | '.' | '!'))
-                .eq_ignore_ascii_case("GOAL MET")
-        });
-    let Some((i, _)) = found else {
+    // Only as the closing line: with text after it, it may well be quoted.
+    let found = lines.iter().rposition(|l| !l.trim().is_empty());
+    let Some(i) = found.filter(|i| {
+        lines[*i]
+            .trim()
+            .trim_matches(|c: char| matches!(c, '*' | '`' | '>' | '_' | ' ' | '"' | '.' | '!'))
+            .eq_ignore_ascii_case("GOAL MET")
+    }) else {
         return reply.to_string();
     };
-    let kept: Vec<&str> = lines
-        .iter()
-        .enumerate()
-        .filter(|(j, _)| *j != i)
-        .map(|(_, l)| *l)
-        .collect();
+    let mut kept = lines;
+    kept.remove(i);
     kept.join("\n").trim_end().to_string()
 }
 
@@ -163,6 +159,19 @@ mod tests {
         ] {
             assert_eq!(strip_met_line(keep), keep);
         }
+    }
+
+    #[test]
+    fn a_goal_met_line_that_is_part_of_the_answer_stays() {
+        for keep in [
+            "status.txt:\nunit: ok\ngoal met\ne2e: NOT RUN\nGOAL BLOCKED: need the prod key",
+            "status.txt:\ngoal met\nGOAL NOT MET: e2e",
+            "goal met\nand that was the file",
+            "goal met\nGOAL MET, with notes",
+        ] {
+            assert_eq!(strip_met_line(keep), keep);
+        }
+        assert_eq!(strip_met_line("goal met\nx\nGOAL MET"), "goal met\nx");
     }
 
     #[test]

@@ -95,7 +95,7 @@ pub fn resolve(
             provider.id
         )));
     }
-    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+    if !super::state::has_http_scheme(&base_url) {
         return Err(ResolveError::Invalid(
             "the base URL must start with https:// (or http://); check --base-url or `pipishrimp config show`"
                 .into(),
@@ -171,6 +171,18 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn the_base_url_scheme_is_case_insensitive() {
+        let ov = Overrides {
+            provider: Some("openai".into()),
+            base_url: Some("HTTP://127.0.0.1:38417".into()),
+            ..Default::default()
+        };
+        let env = |k: &str| (k == "OPENAI_API_KEY").then(|| "fake".to_string());
+        let r = resolve(&ov, None, &env, &MemorySecretStore::default());
+        assert!(r.is_ok(), "{r:?}");
     }
 
     #[test]

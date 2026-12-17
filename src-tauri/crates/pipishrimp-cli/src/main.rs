@@ -864,6 +864,7 @@ async fn real_main(cli: Cli) -> i32 {
                 if let Err(e) = std::env::set_current_dir(dir) {
                     return usage_error(format!("cannot work in {}: {e}", dir.display()));
                 }
+                CD_USED.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             let prompt = if prompt == "-" {
                 let mut text = String::new();
@@ -1201,6 +1202,29 @@ async fn research(action: ResearchCmd) -> i32 {
 /// SIGINT/SIGTERM/SIGHUP end a headless run cleanly: tool processes live in their own process
 /// groups (so a timeout can kill them whole), which means neither Ctrl-C in a terminal nor a
 /// `kill` reaches them. Without this they outlive the CLI.
+/// Set when `run --cd` moved the process: the printed resume command must move there too.
+static CD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The command that resumes this run from the shell it was started in.
+fn resume_command(session: Option<&str>, cd: Option<&std::path::Path>) -> String {
+    let mut cmd = String::from("pipishrimp run");
+    if let Some(dir) = cd {
+        let d = dir.display().to_string();
+        if d.chars()
+            .all(|c| c.is_alphanumeric() || "/._-+".contains(c))
+        {
+            cmd.push_str(&format!(" --cd {d}"));
+        } else {
+            cmd.push_str(&format!(" --cd '{}'", d.replace('\'', r"'\''")));
+        }
+    }
+    match session {
+        Some(id) => cmd.push_str(&format!(" --session {id}")),
+        None => cmd.push_str(" -c"),
+    }
+    cmd + " \"continue\""
+}
+
 fn exit_on_signal() {
     #[cfg(unix)]
     tokio::spawn(async {
@@ -1217,11 +1241,18 @@ fn exit_on_signal() {
             _ = term.recv() => (143, "SIGTERM"),
             _ = hup.recv() => (129, "SIGHUP"),
         };
+        let cd = CD_USED
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then(|| std::env::current_dir().ok())
+            .flatten();
+        let resume = resume_command(
+            pipishrimp_cli::headless::current_session_id().as_deref(),
+            cd.as_deref(),
+        );
         // Not eprintln!: the terminal may already be gone (SIGHUP).
         let _ = std::io::Write::write_all(
             &mut std::io::stderr(),
-            format!("\ninterrupted ({name}); resume with: pipishrimp run -c \"continue\"\n")
-                .as_bytes(),
+            format!("\ninterrupted ({name}); resume with: {resume}\n").as_bytes(),
         );
         pipishrimp_engine::tools::process_manager::kill_all();
         pipishrimp_core::completion::acceptance::kill_running();
@@ -1321,6 +1352,23 @@ async fn run(
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn the_resume_command_names_the_session_and_the_cd_folder() {
+        use std::path::Path;
+        assert_eq!(
+            resume_command(Some("s-1"), Some(Path::new("/w/proj"))),
+            "pipishrimp run --cd /w/proj --session s-1 \"continue\""
+        );
+        assert_eq!(
+            resume_command(Some("s-1"), None),
+            "pipishrimp run --session s-1 \"continue\""
+        );
+        assert_eq!(
+            resume_command(None, Some(Path::new("/w/it's here"))),
+            "pipishrimp run --cd '/w/it'\\''s here' -c \"continue\""
+        );
+    }
 
     #[test]
     fn man_page_renders_with_the_commands() {

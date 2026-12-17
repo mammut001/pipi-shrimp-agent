@@ -115,56 +115,6 @@ pub fn summarize_args(arguments: &str) -> String {
     pick.map(clip).unwrap_or_default()
 }
 
-/// Keeps `[[DELIVERY]]...[[/DELIVERY]]` out of text that is printed while it streams. Text that
-/// could be the start of the opening tag is held back until it is clear.
-#[derive(Default)]
-struct DeliveryFilter {
-    buf: String,
-    in_block: bool,
-}
-
-impl DeliveryFilter {
-    const OPEN: &'static str = "[[DELIVERY]]";
-    const CLOSE: &'static str = "[[/DELIVERY]]";
-
-    fn push(&mut self, chunk: &str) -> String {
-        self.buf.push_str(chunk);
-        let mut out = String::new();
-        loop {
-            if self.in_block {
-                let Some(i) = self.buf.find(Self::CLOSE) else {
-                    return out;
-                };
-                self.buf.drain(..i + Self::CLOSE.len());
-                self.in_block = false;
-            } else if let Some(i) = self.buf.find(Self::OPEN) {
-                out.push_str(&self.buf[..i]);
-                self.buf.drain(..i + Self::OPEN.len());
-                self.in_block = true;
-            } else {
-                let held = (1..Self::OPEN.len())
-                    .rev()
-                    .find(|n| self.buf.ends_with(&Self::OPEN[..*n]))
-                    .unwrap_or(0);
-                let keep = self.buf.len() - held;
-                out.push_str(&self.buf[..keep]);
-                self.buf.drain(..keep);
-                return out;
-            }
-        }
-    }
-
-    /// End of a message: whatever was held is printed (an unclosed block too).
-    fn finish(&mut self) -> String {
-        let rest = std::mem::take(&mut self.buf);
-        if std::mem::take(&mut self.in_block) {
-            format!("{}{rest}", Self::OPEN)
-        } else {
-            rest
-        }
-    }
-}
-
 fn clip(s: &str) -> String {
     let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if one.chars().count() > 60 {
@@ -331,6 +281,13 @@ impl<O: Write, E: Write> Reporter<'_, O, E> {
     }
 }
 
+static SESSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The session of the headless run in this process, once it has one (for the signal message).
+pub fn current_session_id() -> Option<String> {
+    SESSION.lock().ok()?.clone()
+}
+
 pub async fn run_headless<O: Write, E: Write>(
     client: Client,
     mut events: EventRx,
@@ -369,6 +326,9 @@ pub async fn run_headless<O: Write, E: Write>(
             return EXIT_FAILED;
         }
     };
+    if let Ok(mut s) = SESSION.lock() {
+        *s = Some(sid.clone());
+    }
     // Repo-supplied context is untrusted: say which files are being used.
     if !opts.quiet {
         for line in opts.context.notices() {
@@ -470,7 +430,7 @@ pub async fn run_headless<O: Write, E: Write>(
     let mut files_changed: Vec<String> = Vec::new();
     let mut tool_calls = 0usize;
     // The repair round of `--accept` asks for a [[DELIVERY]] block: it is for the gate, not the reader.
-    let mut delivery = DeliveryFilter::default();
+    let mut delivery = pipishrimp_core::completion::DeliveryFilter::default();
     // Why the gate rejected the run, for the --json record.
     let mut rejection: Option<String> = None;
     'turns: loop {
@@ -1061,24 +1021,55 @@ mod tests {
         Event::TextDelta { content: s.into() }
     }
 
-    #[test]
-    fn the_delivery_block_is_held_out_of_streamed_text() {
-        let mut f = DeliveryFilter::default();
-        let mut out = String::new();
-        for c in [
-            "Fixed [1] ",
-            "add().\n[[DEL",
-            "IVERY]]\n{\"summary\":",
-            "\"x\"}\n[[/DELI",
-            "VERY]] ok [[",
-        ] {
-            out.push_str(&f.push(c));
+    #[tokio::test]
+    async fn a_delivery_mention_in_the_answer_hides_nothing() {
+        let kept = "I fixed it: a `[[DELIVERY]]` tag may be lowercase.\n\nWARNING: I deleted config/prod.yaml.";
+        let reply = format!(
+            "{kept}\n\n[[DELIVERY]]\n{{\"summary\":\"parser fix\",\"files_changed\":[],\"commands_run\":[]}}\n[[/DELIVERY]]"
+        );
+        for (json, quiet) in [(false, true), (false, false), (true, false)] {
+            let out = accepted_run(&reply, json, quiet).await;
+            if json {
+                let rec: serde_json::Value =
+                    serde_json::from_str(out.lines().last().unwrap()).unwrap();
+                assert_eq!(rec["result"], kept);
+            } else {
+                assert_eq!(out.trim(), kept, "quiet={quiet}");
+            }
         }
-        out.push_str(&f.finish());
-        assert_eq!(out, "Fixed [1] add().\n ok [[");
-        let mut f = DeliveryFilter::default();
-        assert_eq!(f.push("a [[DELIVERY]] unclosed"), "a ");
-        assert_eq!(f.finish(), "[[DELIVERY]] unclosed");
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_is_only_the_delivery_block_prints_its_summary() {
+        let reply = "[[DELIVERY]]\n{\"summary\":\"The port is 8080\",\"files_changed\":[],\"commands_run\":[]}\n[[/DELIVERY]]";
+        for quiet in [false, true] {
+            assert_eq!(
+                accepted_run(reply, false, quiet).await,
+                "The port is 8080\n",
+                "quiet={quiet}"
+            );
+        }
+    }
+
+    async fn accepted_run(reply: &str, json: bool, quiet: bool) -> String {
+        let (t, _rec) = mock::spawn(vec![
+            text(reply),
+            Event::TurnComplete { token_usage: None },
+            Event::CompletionUpdate {
+                state: CompletionState::Accepted,
+                detail: None,
+            },
+        ]);
+        let (c, ev) = Client::connect(Box::new(t));
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let opts = RunOptions {
+            json,
+            quiet,
+            accept: vec!["true".into()],
+            ..RunOptions::new("go", PermissionMode::AllowAll)
+        };
+        assert_eq!(run_headless(c, ev, opts, &mut o, &mut e).await, 0);
+        String::from_utf8(o).unwrap()
     }
 
     #[tokio::test]
