@@ -136,6 +136,17 @@ fn absolute(cmd: &str) -> Result<String, String> {
         .map_err(|e| format!("{cmd}: {e}"))
 }
 
+/// Arguments after the command that name a file in `cwd` by a relative path. They are passed
+/// on as typed (some are meant per project), but `python3 server.py` only works in this folder.
+fn relative_file_args<'a>(command: &'a [String], cwd: &Path) -> Vec<&'a str> {
+    command
+        .iter()
+        .skip(1)
+        .map(String::as_str)
+        .filter(|x| !x.starts_with('-') && !Path::new(x).is_absolute() && cwd.join(x).is_file())
+        .collect()
+}
+
 /// Generate the package and install it (replacing an earlier `mcp add` of the same name).
 pub fn add(a: &McpAdd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let paths = match crate::plugin_cmds::paths_or_err(err) {
@@ -209,6 +220,14 @@ pub fn add(a: &McpAdd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             "the server starts on the first message of a chat; its tools appear as {}__mcp__<tool>.\nmanage it with `pipishrimp plugin info|disable|remove {}`",
             a.name, a.name
         );
+        let cwd = std::env::current_dir().unwrap_or_default();
+        for f in relative_file_args(&a.command, &cwd) {
+            let _ = writeln!(
+                out,
+                "warning: `{f}` is a file in this folder, but the server starts in each chat's folder, where that path will not be found. If it should always be this file, run `mcp add` again with {}",
+                cwd.join(f).display()
+            );
+        }
         if !a.env.is_empty() {
             let _ = writeln!(
                 out,
@@ -264,6 +283,18 @@ mod tests {
         assert_eq!(m.mcp_servers[0].command, "./bin/run");
         let run = std::fs::read_to_string(dir.join("bin/run")).unwrap();
         assert_eq!(run, "#!/bin/sh\nexec '/opt/my server/bin/mcp' \"$@\"\n");
+    }
+
+    #[test]
+    fn relative_file_arguments_are_noticed() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("srv.py"), "").unwrap();
+        std::fs::create_dir(d.path().join("data")).unwrap();
+        let abs = d.path().join("srv.py").to_string_lossy().into_owned();
+        let a = add_of(&["python3", "-u", "srv.py", "data", "missing.py", &abs]);
+        assert_eq!(relative_file_args(&a.command, d.path()), ["srv.py"]);
+        let a = add_of(&["srv.py"]);
+        assert!(relative_file_args(&a.command, d.path()).is_empty());
     }
 
     #[test]
