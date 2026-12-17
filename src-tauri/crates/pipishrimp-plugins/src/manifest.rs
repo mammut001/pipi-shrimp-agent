@@ -21,6 +21,16 @@ const KNOWN_TABLES: &[&str] = &[
     "permissions",
 ];
 
+/// The keys of [`PluginMeta`], for the hint when one is written at the top level.
+const PLUGIN_KEYS: &[&str] = &[
+    "name",
+    "version",
+    "description",
+    "authors",
+    "license",
+    "homepage",
+];
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PluginMeta {
@@ -152,6 +162,9 @@ impl Manifest {
             .ok_or_else(|| anyhow!("plugin.toml must be a table"))?;
         for key in table.keys() {
             if !KNOWN_TABLES.contains(&key.as_str()) {
+                if PLUGIN_KEYS.contains(&key.as_str()) {
+                    bail!("`{key}` belongs under a `[plugin]` table in plugin.toml: put a `[plugin]` line above it");
+                }
                 bail!("unknown key `{key}` in plugin.toml");
             }
         }
@@ -442,6 +455,15 @@ fs_read = ["{workdir}"]
         assert!(err(&t).contains("unknown key `hooks`"));
         let t = GOOD.replace("[compat]", "[compat]\nfoo = 1");
         assert!(err(&t).contains("foo"));
+    }
+
+    #[test]
+    fn plugin_keys_at_the_top_level_point_to_the_plugin_table() {
+        for key in PLUGIN_KEYS {
+            let e = err(&format!("{key} = \"x\"\n"));
+            assert!(e.contains("belongs under a `[plugin]` table"), "{e}");
+        }
+        assert!(err("nmae = \"x\"\n").contains("unknown key `nmae`"));
     }
 
     #[test]

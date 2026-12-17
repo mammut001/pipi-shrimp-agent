@@ -734,7 +734,15 @@ impl ServerHandle {
             if message.starts_with("MCP server '") {
                 message.to_string()
             } else {
-                format!("MCP server '{}' has a problem: {message}", self.label())
+                // what the server printed before it died is only in its log
+                let log = match &self.sup {
+                    Ok(s) => format!(" (log: {})", s.status().log_path.display()),
+                    Err(_) => String::new(),
+                };
+                format!(
+                    "MCP server '{}' has a problem: {message}{log}",
+                    self.label()
+                )
             }
         });
         if !self.notified.swap(true, Ordering::Relaxed) {
