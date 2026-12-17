@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 /// into the input box (a `y`, an `a`, an `n`) must not answer a question they have not seen.
 pub const PROMPT_GRACE: Duration = Duration::from_millis(350);
 
+/// While a prompt is up, `y` / `a` / `n` are text for the input box for this long after the last
+/// printable key: someone in the middle of a message is not answering the prompt.
+pub const TYPING_HOLD: Duration = Duration::from_millis(1000);
+
 use super::agents::{role_name, Agents, Hit};
 use super::input::{History, InputBuffer};
 use super::slots::{Item, Slot};
@@ -289,6 +293,13 @@ pub struct ChatState {
     pub shell_running: Option<(String, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     /// Steered messages shown in the transcript that the agent has not confirmed yet.
     pub steered_shown: Vec<String>,
+    /// When a printable key last went into the input box.
+    pub last_typed: Option<Instant>,
+    /// How long after `last_typed` a prompt cannot be answered (`TYPING_HOLD` in the app; zero by
+    /// default, like `prompt_grace`).
+    pub typing_hold: Duration,
+    /// Tool calls of the running turn that have no result yet: (call id, short tool name).
+    pub tools_running: Vec<(String, String)>,
 }
 
 /// A turn at least this long rings the bell when it ends (you may have switched windows).
@@ -585,6 +596,12 @@ impl ChatState {
         if accepted {
             self.steered_shown.push(text.clone());
             self.blocks.push(Block::User(text));
+            if let Some((_, tool)) = self.tools_running.first() {
+                let tool = tool.clone();
+                self.notice(format!(
+                    "(queued: the agent sees it when {tool} finishes; Ctrl-C to stop it now)"
+                ));
+            }
         } else {
             self.queued.push(text);
         }
@@ -726,6 +743,10 @@ impl ChatState {
             return;
         }
         let home = super::cwd::home_dir();
+        let only_changed = !r.changed.is_empty()
+            && r.restored.is_empty()
+            && r.removed.is_empty()
+            && r.failed.is_empty();
         let short = |p: &String| {
             let cwd = self.cwd.as_deref().and_then(|c| c.to_str());
             match cwd.and_then(|c| p.strip_prefix(&format!("{c}/"))) {
@@ -733,6 +754,13 @@ impl ChatState {
                 None => super::cwd::display_path(std::path::Path::new(p), home.as_deref()),
             }
         };
+        if only_changed {
+            let files = r.changed.iter().map(short).collect::<Vec<_>>().join(", ");
+            self.notice(format!(
+                "nothing undone: {files} changed since that turn. The saved copy is kept: put it back as the agent left it and /undo again (until then /undo goes to older turns, if there are any)"
+            ));
+            return;
+        }
         let mut parts = Vec::new();
         if !r.restored.is_empty() {
             parts.push(format!(
@@ -818,6 +846,8 @@ impl ChatState {
         let q = self.queued.len();
         if self.busy && q > 0 {
             format!(" message ({q} queued, sent when this turn ends · Up edits · Ctrl-C cancels) ")
+        } else if let Some((_, tool)) = self.tools_running.first().filter(|_| self.busy) {
+            format!(" message (Enter queues it until {tool} finishes · Esc/Ctrl-C stops it) ")
         } else if self.busy {
             " message (Enter sends it to the agent now · Esc/Ctrl-C cancels) ".into()
         } else if self.quit_armed.is_some_and(|t| t.elapsed() < QUIT_WINDOW) {
@@ -833,6 +863,8 @@ impl ChatState {
         self.busy = true;
         self.cancel_requested = false;
         self.completion = None;
+        self.status = None;
+        self.tools_running.clear();
         self.scroll.set(0);
         self.turn_started = Some(Instant::now());
         if !std::mem::take(&mut self.auto_turn) {
@@ -914,6 +946,7 @@ impl ChatState {
         self.queue_due = false;
         self.shell_context.clear();
         self.busy = false;
+        self.tools_running.clear();
         self.pending = None;
         self.pending_more.clear();
         self.usage = TokenUsage::default();
@@ -985,6 +1018,17 @@ impl ChatState {
         }
         if env.turn_id.is_some() {
             self.turn_id = env.turn_id.clone();
+        }
+        match &env.event {
+            Event::ToolCall { tool } => self.tools_running.push((
+                tool.id.clone(),
+                super::tools::short_tool_name(&tool.name).to_string(),
+            )),
+            Event::ToolResult { id, .. } => self.tools_running.retain(|(i, _)| i != id),
+            Event::ToolsCancelled { .. } | Event::TurnComplete { .. } | Event::Error { .. } => {
+                self.tools_running.clear()
+            }
+            _ => {}
         }
         match env.event {
             Event::TextDelta { content } => match self.blocks.last_mut() {
@@ -1434,6 +1478,25 @@ impl ChatState {
         // Not drawn while a worker's transcript is open: keys then belong to that view.
         let prompt_hidden = self.agents.view.is_some() && self.agents.viewed().is_some();
         if self.pending.is_some() && !prompt_hidden {
+            // Someone writing a message is not answering the prompt: a draft, or a printable key
+            // a moment ago, keeps `y` / `a` / `n` out of it. Any other printable key starts a draft.
+            let typing = !self.input.is_empty()
+                || self
+                    .last_typed
+                    .is_some_and(|t| t.elapsed() < self.typing_hold);
+            let in_grace = self
+                .pending_since
+                .is_some_and(|t| t.elapsed() < self.prompt_grace);
+            let starts_draft = !in_grace
+                && !ctrl
+                && !alt
+                && key.kind != KeyEventKind::Repeat
+                && matches!(key.code, KeyCode::Char(c) if !matches!(c, 'y' | 'a' | 'n'));
+            if typing || starts_draft {
+                if let Some(a) = self.prompt_draft_key(key) {
+                    return a;
+                }
+            }
             // A held key repeats, and keys typed before the prompt was on screen are in flight:
             // neither answers it (one `y` held down would approve every queued call).
             if key.kind == KeyEventKind::Repeat
@@ -1457,6 +1520,10 @@ impl ChatState {
             return match d {
                 Some(d) => {
                     let id = p.request_id.clone();
+                    let tool = super::tools::short_tool_name(&p.tool.name).to_string();
+                    if d == PermissionDecision::AllowSession {
+                        self.notice(format!("{tool} allowed for the rest of this session"));
+                    }
                     self.next_prompt();
                     Action::Permission(id, d)
                 }
@@ -1530,12 +1597,18 @@ impl ChatState {
                 self.set_mode(self.mode.next());
                 Action::None
             }
-            KeyCode::Esc if self.input.is_empty() && self.busy && !self.cancel_requested => {
+            // The draft stays: interrupting the turn must not cost what was typed.
+            KeyCode::Esc if self.busy && !self.cancel_requested => {
                 self.cancel_requested = true;
                 Action::Cancel
             }
             KeyCode::Esc => {
-                self.input.clear();
+                // Cleared, but reachable with Up.
+                if !self.input.is_empty() {
+                    let t = self.input.text().to_string();
+                    self.history.push(&t);
+                    self.input.clear();
+                }
                 Action::None
             }
             KeyCode::Enter => {
@@ -1672,10 +1745,68 @@ impl ChatState {
             }
             KeyCode::Char(c) if !ctrl => {
                 self.input.insert_char(c);
+                self.last_typed = Some(Instant::now());
                 Action::None
             }
             _ => Action::None,
         }
+    }
+
+    /// A key that belongs to the message being written while a permission prompt is up.
+    /// `None`: not an input key (Esc and the like), the prompt decides.
+    fn prompt_draft_key(&mut self, key: KeyEvent) -> Option<Action> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Char('u') if ctrl => self.input.kill_to_start(),
+            KeyCode::Char('k') if ctrl => self.input.kill_to_end(),
+            KeyCode::Char('w') if ctrl => {
+                self.input.delete_word();
+            }
+            KeyCode::Char('a') if ctrl => self.input.home(),
+            KeyCode::Char('e') if ctrl => self.input.end(),
+            KeyCode::Char('j') if ctrl => self.input.insert_char('\n'),
+            KeyCode::Char(c) if !ctrl => {
+                self.input.insert_char(c);
+                self.last_typed = Some(Instant::now());
+            }
+            KeyCode::Backspace if alt || ctrl => {
+                self.input.delete_word();
+            }
+            KeyCode::Backspace => {
+                self.input.backspace();
+            }
+            KeyCode::Delete => {
+                self.input.delete();
+            }
+            KeyCode::Left => {
+                self.input.left();
+            }
+            KeyCode::Right => {
+                self.input.right();
+            }
+            KeyCode::Home => self.input.home(),
+            KeyCode::End => self.input.end(),
+            KeyCode::Enter => {
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                {
+                    self.input.insert_char('\n');
+                    return Some(Action::None);
+                }
+                let text = self.input.text().trim().to_string();
+                // Commands wait until the prompt is answered; a message goes to the agent.
+                if text.is_empty() || text.starts_with(['/', '!']) || !self.busy {
+                    return Some(Action::None);
+                }
+                self.history.push(&text);
+                self.input.clear();
+                return Some(Action::Steer(text));
+            }
+            _ => return None,
+        }
+        Some(Action::None)
     }
 }
 
@@ -1696,6 +1827,118 @@ mod tests {
     fn key(c: KeyCode) -> KeyEvent {
         KeyEvent::new(c, KeyModifiers::NONE)
     }
+    fn asking() -> ChatState {
+        let mut s = ChatState {
+            session_id: Some("s1".into()),
+            typing_hold: Duration::from_secs(60),
+            ..Default::default()
+        };
+        s.begin_turn("go");
+        s.apply_event(env(Event::PermissionRequest {
+            request_id: "p1".into(),
+            tool: ToolCall {
+                id: "c1".into(),
+                name: "write_file".into(),
+                arguments: "{}".into(),
+            },
+            risk: RiskLevel::Medium,
+            suggested_scope: None,
+        }));
+        assert!(s.pending.is_some());
+        s
+    }
+
+    #[test]
+    fn typing_a_message_never_answers_the_prompt() {
+        // was typing when the prompt appeared
+        let mut s = asking();
+        s.last_typed = Some(Instant::now());
+        for c in "ally yes no".chars() {
+            assert_eq!(s.on_key(key(KeyCode::Char(c))), Action::None);
+        }
+        assert!(s.pending.is_some());
+        assert_eq!(s.input.text(), "ally yes no");
+        // a draft blocks the answer however old it is
+        s.last_typed = None;
+        assert_eq!(s.on_key(key(KeyCode::Char('y'))), Action::None);
+        assert!(s.pending.is_some());
+        // Enter sends the draft, the prompt stays
+        assert_eq!(
+            s.on_key(key(KeyCode::Enter)),
+            Action::Steer("ally yes noy".into())
+        );
+        assert!(s.pending.is_some());
+        // a word that starts with another letter becomes a draft, its `a` grants nothing
+        let mut s = asking();
+        for c in "wait".chars() {
+            assert_eq!(s.on_key(key(KeyCode::Char(c))), Action::None);
+        }
+        assert!(s.pending.is_some());
+        assert_eq!(s.input.text(), "wait");
+    }
+
+    #[test]
+    fn a_session_grant_is_announced() {
+        let mut s = asking();
+        assert_eq!(
+            s.on_key(key(KeyCode::Char('a'))),
+            Action::Permission("p1".into(), PermissionDecision::AllowSession)
+        );
+        assert!(s.blocks.iter().any(|b| matches!(b, Block::Notice(t)
+            if t == "write_file allowed for the rest of this session")));
+    }
+
+    #[test]
+    fn esc_interrupts_a_running_turn_and_keeps_the_draft() {
+        let mut s = ChatState::default();
+        s.begin_turn("go");
+        s.input.set("half a thought");
+        assert_eq!(s.on_key(key(KeyCode::Esc)), Action::Cancel);
+        assert_eq!(s.input.text(), "half a thought");
+        // idle: cleared, and Up brings it back
+        let mut s = ChatState::default();
+        s.input.set("never mind");
+        assert_eq!(s.on_key(key(KeyCode::Esc)), Action::None);
+        assert!(s.input.is_empty());
+        s.on_key(key(KeyCode::Up));
+        assert_eq!(s.input.text(), "never mind");
+    }
+
+    #[test]
+    fn a_new_turn_clears_the_old_status() {
+        let mut s = ChatState {
+            status: Some("turn cancelled".into()),
+            ..Default::default()
+        };
+        s.begin_turn("again");
+        assert_eq!(s.status, None);
+    }
+
+    #[test]
+    fn a_message_sent_during_a_tool_call_is_called_queued() {
+        let mut s = ChatState {
+            session_id: Some("s1".into()),
+            ..Default::default()
+        };
+        s.begin_turn("go");
+        assert!(s.input_title().contains("to the agent now"));
+        s.apply_event(env(Event::ToolCall {
+            tool: ToolCall {
+                id: "c1".into(),
+                name: "execute_command".into(),
+                arguments: "{}".into(),
+            },
+        }));
+        assert!(s
+            .input_title()
+            .contains("queues it until execute_command finishes"));
+        s.steered("stop that".into(), true);
+        assert!(matches!(s.blocks.last(), Some(Block::Notice(t))
+            if t.contains("sees it when execute_command finishes")));
+        s.tools_running.clear();
+        assert!(s.input_title().contains("to the agent now"));
+    }
+
     fn ctrl(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
     }
@@ -2177,14 +2420,14 @@ mod tests {
     }
 
     #[test]
-    fn esc_cancels_a_running_turn_only_when_the_input_is_empty() {
+    fn esc_cancels_a_running_turn_once_and_then_clears_the_draft() {
         let mut s = st();
         s.begin_turn("first");
         type_str(&mut s, "draft");
-        assert_eq!(s.on_key(key(KeyCode::Esc)), Action::None);
-        assert!(s.input.is_empty());
         assert_eq!(s.on_key(key(KeyCode::Esc)), Action::Cancel);
+        assert_eq!(s.input.text(), "draft");
         assert_eq!(s.on_key(key(KeyCode::Esc)), Action::None, "only once");
+        assert!(s.input.is_empty());
     }
 
     #[test]
@@ -2281,6 +2524,10 @@ mod tests {
             }));
             assert_eq!(s.on_key(key(KeyCode::Char('x'))), Action::None);
             assert!(s.pending.is_some());
+            // the `x` started a draft: nothing answers until it is gone
+            assert_eq!(s.on_key(key(KeyCode::Char(c))), Action::None);
+            assert!(s.pending.is_some());
+            s.input.clear();
             assert_eq!(
                 s.on_key(key(KeyCode::Char(c))),
                 Action::Permission("p1".into(), d)
