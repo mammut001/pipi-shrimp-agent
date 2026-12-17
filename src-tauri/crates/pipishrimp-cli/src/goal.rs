@@ -76,6 +76,33 @@ pub fn parse_verdict(reply: &str) -> Verdict {
     Verdict::Missing
 }
 
+/// `reply` without its closing `GOAL MET` control line: the verdict is reported as the run's
+/// status, so it is not part of the answer a script reads.
+pub fn strip_met_line(reply: &str) -> String {
+    let lines: Vec<&str> = reply.lines().collect();
+    let found = lines
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .take(4)
+        .find(|(_, l)| {
+            l.trim()
+                .trim_matches(|c: char| matches!(c, '*' | '`' | '>' | '_' | ' ' | '"' | '.' | '!'))
+                .eq_ignore_ascii_case("GOAL MET")
+        });
+    let Some((i, _)) = found else {
+        return reply.to_string();
+    };
+    let kept: Vec<&str> = lines
+        .iter()
+        .enumerate()
+        .filter(|(j, _)| *j != i)
+        .map(|(_, l)| *l)
+        .collect();
+    kept.join("\n").trim_end().to_string()
+}
+
 /// What the loop does after a turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
@@ -122,6 +149,20 @@ mod tests {
         );
         assert_eq!(parse_verdict("all good, finished"), Verdict::Missing);
         assert_eq!(parse_verdict(""), Verdict::Missing);
+    }
+
+    #[test]
+    fn the_met_line_is_dropped_from_the_answer() {
+        assert_eq!(strip_met_line("2 + 2 = 4.\n\nGOAL MET"), "2 + 2 = 4.");
+        assert_eq!(strip_met_line("done\n**GOAL MET**\n"), "done");
+        assert_eq!(strip_met_line("GOAL MET"), "");
+        for keep in [
+            "x\nGOAL NOT MET: tests red",
+            "GOAL BLOCKED: key",
+            "no verdict",
+        ] {
+            assert_eq!(strip_met_line(keep), keep);
+        }
     }
 
     #[test]

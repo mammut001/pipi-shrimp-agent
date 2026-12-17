@@ -103,6 +103,37 @@ pub fn evaluate_completion(
     }
 }
 
+/// For the person who ran the gate: each command that did not pass, why, and the last lines of
+/// what it printed. Empty when every command passed.
+pub fn acceptance_failure_tail(acceptance: &[AcceptanceCommandResult]) -> String {
+    const LINES: usize = 20;
+    let mut out = Vec::new();
+    for r in acceptance {
+        if r.status == AcceptanceRunStatus::Pass {
+            continue;
+        }
+        let why = match (r.exit_code, r.detail.as_deref()) {
+            (Some(code), _) => format!("exit {code}"),
+            (None, Some(why)) => why.trim_end_matches('.').to_string(),
+            (None, None) => "exit code unknown".to_string(),
+        };
+        out.push(format!("--- `{}` ({why})", r.command));
+        let text = [r.stdout.trim_end(), r.stderr.trim_end()]
+            .into_iter()
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.is_empty() {
+            out.push("(no output)".to_string());
+        }
+        for line in &lines[lines.len().saturating_sub(LINES)..] {
+            out.push(line.chars().take(500).collect());
+        }
+    }
+    out.join("\n")
+}
+
 pub fn build_completion_repair_message(
     evaluation: &CompletionEvaluation,
     attempt: u32,
@@ -170,6 +201,18 @@ mod tests {
             detail: Some("d".into()),
             duration_ms: 1,
         }
+    }
+
+    #[test]
+    fn failure_tail_names_the_command_and_keeps_the_last_lines() {
+        let mut failed = res(AcceptanceRunStatus::Failed, Some(1));
+        failed.stdout = (1..=40).map(|i| format!("line {i}\n")).collect();
+        failed.stderr = "AssertionError: add(2, 2)".into();
+        let t = acceptance_failure_tail(&[res(AcceptanceRunStatus::Pass, Some(0)), failed]);
+        assert!(t.starts_with("--- `pnpm test` (exit 1)"), "{t}");
+        assert!(t.ends_with("AssertionError: add(2, 2)"), "{t}");
+        assert!(t.contains("line 40") && !t.contains("line 10\n"), "{t}");
+        assert!(acceptance_failure_tail(&[res(AcceptanceRunStatus::Pass, Some(0))]).is_empty());
     }
 
     #[test]

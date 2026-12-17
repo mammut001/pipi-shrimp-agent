@@ -1092,7 +1092,8 @@ impl ChatState {
             Event::CompletionUpdate { state, detail } => {
                 self.completion = Some(state);
                 if let Some(d) = detail {
-                    self.status = Some(d);
+                    // A rejection's detail goes on with command output; the status is one line.
+                    self.status = Some(d.lines().next().unwrap_or("").to_string());
                 }
             }
             Event::TurnComplete { token_usage } => {

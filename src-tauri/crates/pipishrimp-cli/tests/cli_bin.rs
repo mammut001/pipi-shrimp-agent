@@ -152,14 +152,18 @@ async fn human_output_is_clean_and_engine_is_quiet() {
     );
     let lines: Vec<&str> = err.lines().collect();
     assert_eq!(
-        lines[0], "  \u{2713} execute_command echo hi > out.txt",
+        lines[0], "  \u{2026} execute_command echo hi > out.txt",
+        "a command is announced when it starts: {err}"
+    );
+    assert_eq!(
+        lines[1], "  \u{2713} execute_command echo hi > out.txt",
         "{err}"
     );
     assert!(
-        lines[1].starts_with("\u{2713} complete \u{b7} 1,220 in / 8 out tokens \u{b7} "),
+        lines[2].starts_with("\u{2713} complete \u{b7} 1,220 in / 8 out tokens \u{b7} "),
         "{err}"
     );
-    assert_eq!(lines.len(), 2, "{err}");
+    assert_eq!(lines.len(), 3, "{err}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

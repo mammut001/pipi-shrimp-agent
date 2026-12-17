@@ -1679,9 +1679,16 @@ impl TurnCtx {
                 command_outputs: vec![],
                 stalled: stall.stalled,
             };
+            // First line: the reasons. Then what the failing commands printed, for the client
+            // to show (`run -q` has nothing else to say why it exited 1).
+            let mut detail = reasons.join("; ");
+            let tail = crate::completion::acceptance_failure_tail(&acceptance);
+            if !tail.is_empty() {
+                detail = format!("{detail}\n{tail}");
+            }
             self.emitter.emit(Event::CompletionUpdate {
                 state: CompletionState::Rejected,
-                detail: Some(reasons.join("; ")),
+                detail: Some(detail),
             });
             return Outcome::Failed(err.to_string());
         }
