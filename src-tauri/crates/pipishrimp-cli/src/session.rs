@@ -197,13 +197,13 @@ pub async fn start_with(
         apply_provider(client, r).await?;
     }
     let info = client.session_resume(&id).await?;
-    Ok((
-        id.clone(),
-        Some(format!(
-            "continuing session {id} ({} earlier messages)",
-            info.message_count
-        )),
-    ))
+    // `--session` may have been given the start of an id.
+    let id = info.session_id;
+    let note = format!(
+        "continuing session {id} ({} earlier messages)",
+        info.message_count
+    );
+    Ok((id, Some(note)))
 }
 
 pub async fn start(
