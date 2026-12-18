@@ -191,12 +191,9 @@ fn canonical_or_normalize(p: &Path) -> PathBuf {
     // resolved, however many levels are missing below it) and append the missing names.
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let mut cur = p.to_path_buf();
-    loop {
-        match cur.file_name() {
-            Some(name) => tail.push(name.to_owned()),
-            // ends in `..` (or is a root/empty path): resolve lexically
-            None => break,
-        }
+    // `file_name()` is None for a path ending in `..` (or a root/empty path): resolve lexically.
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_owned());
         if !cur.pop() {
             break;
         }

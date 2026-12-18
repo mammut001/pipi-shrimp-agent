@@ -144,6 +144,23 @@ pub(super) fn command_uses_network(command: &str) -> bool {
     false
 }
 
+pub(super) fn command_is_long_running(command: &str) -> bool {
+    let normalized = command.to_lowercase();
+    [
+        "tail -f",
+        "watch ",
+        "sleep ",
+        "npm run dev",
+        "pnpm dev",
+        "next dev",
+        "vite",
+        "python -m http.server",
+        "while true",
+    ]
+    .iter()
+    .any(|needle| normalized.contains(needle))
+}
+
 #[cfg(test)]
 mod network_tests {
     use super::command_uses_network;
@@ -197,21 +214,4 @@ mod network_tests {
             assert!(!command_uses_network(c), "{c:?}");
         }
     }
-}
-
-pub(super) fn command_is_long_running(command: &str) -> bool {
-    let normalized = command.to_lowercase();
-    [
-        "tail -f",
-        "watch ",
-        "sleep ",
-        "npm run dev",
-        "pnpm dev",
-        "next dev",
-        "vite",
-        "python -m http.server",
-        "while true",
-    ]
-    .iter()
-    .any(|needle| normalized.contains(needle))
 }
