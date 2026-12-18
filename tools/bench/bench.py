@@ -5,6 +5,7 @@
              --tasks easy,hard --out /tmp/bench-1
     bench.py ... --real tasks/real.jsonl --python /path/to/venv/bin/python      # real repository tasks
     bench.py ... --variant default= --variant minimal=PIPISHRIMP_HARNESS=bash    # compare settings
+    bench.py ... --variant off= --variant orch= --variant-args "orch=--orchestrate --worker-model claude-haiku-5-5"
     bench.py ... --real hard.jsonl --hidden-tests --agents pipishrimp,claude      # against Claude Code
 
 With --hidden-tests the agent sees only the issue text and the test command for the whole tests
@@ -42,7 +43,7 @@ def price_of(model):
 
 def usage_rows(path):
     """One row per request: plain input, cache write (+ its 1h part), cache read, output, thinking."""
-    rows, cc = [], {}
+    rows, cc, model = [], {}, None
     if not os.path.exists(path):
         return rows
     for line in open(path):
@@ -53,17 +54,25 @@ def usage_rows(path):
         u = j["usage"]
         if j["kind"] == "start":
             cc = u.get("cache_creation") or {}
+            model = j.get("model")  # the answering model (a worker's may differ from the run's)
         elif j["kind"] == "delta":
             rows.append(dict(inp=u.get("input_tokens", 0), cw=u.get("cache_creation_input_tokens", 0),
                              cw1=cc.get("ephemeral_1h_input_tokens", 0), cr=u.get("cache_read_input_tokens", 0),
                              out=u.get("output_tokens", 0),
-                             think=(u.get("output_tokens_details") or {}).get("thinking_tokens", 0)))
+                             think=(u.get("output_tokens_details") or {}).get("thinking_tokens", 0), model=model))
     return rows
 
 
 def cost_of(model, rows):
-    i, o, cr, cw = price_of(model)
-    return sum(r["inp"] * i + (r["cw"] - r["cw1"]) * cw + r["cw1"] * i * 2 + r["cr"] * cr + r["out"] * o for r in rows) / 1e6
+    """Each request at the price of the model that answered it (the run's model when not logged)."""
+    total = 0.0
+    for r in rows:
+        try:
+            i, o, cr, cw = price_of(re.sub(r"-\d{8}$", "", r.get("model") or model))
+        except SystemExit:  # an answering model the price table does not know: the run's model
+            i, o, cr, cw = price_of(model)
+        total += r["inp"] * i + (r["cw"] - r["cw1"]) * cw + r["cw1"] * i * 2 + r["cr"] * cr + r["out"] * o
+    return total / 1e6
 
 
 def real_task(spec, workdir, python, cache, hidden=False):
@@ -123,9 +132,14 @@ def run_claude(a, model, prompt, work, timeout):
     return rc, out + "\n--stderr--\n" + err, j
 
 
+def d_of(a, job):
+    model, variant, _, tid, rep, _, agent = job
+    return os.path.join(a.out, "runs", f"{agent}__{variant}__{model}__{tid}__{rep}")
+
+
 def run_one(a, job):
     model, variant, env_extra, tid, rep, maker, agent = job
-    d = os.path.join(a.out, "runs", f"{agent}__{variant}__{model}__{tid}__{rep}")
+    d = d_of(a, job)
     shutil.rmtree(d, ignore_errors=True)
     for x in ("cfg", "data", "work"):
         os.makedirs(os.path.join(d, x))
@@ -143,15 +157,20 @@ def run_one(a, job):
         j = j or {}
         return dict(agent=agent, model=model, variant=variant, task=tid, rep=rep, exit=rc, accepted=ok,
                     secs=round(time.time() - t0, 1), requests=j.get("num_turns", 0),
-                    out_tokens=(j.get("usage") or {}).get("output_tokens", 0), cost=j.get("total_cost_usd"))
+                    out_tokens=(j.get("usage") or {}).get("output_tokens", 0), cost=j.get("total_cost_usd"),
+                    infra=infra_error(out) if rc != 0 else None)
     log = os.path.join(d, "usage.log")
     cmd = [a.bin, "run", prompt, "--model", model, "--no-context-files", "--no-plugins", "--offline", "--max-rounds", str(a.max_rounds)]
+    cmd += a.extra_args.get(variant, [])
     for c in accept:
         cmd += ["--accept", c]
     env = dict(os.environ, PIPISHRIMP_CONFIG_DIR=os.path.join(d, "cfg"), PIPI_SHRIMP_DATA_DIR=os.path.join(d, "data"),
                PIPISHRIMP_USAGE_LOG=log, **env_extra)
-    for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
-        env.pop(k, None)
+    # macOS reads the key from the keychain, so the environment is cleared; BENCH_KEEP_API_KEY=1
+    # (a machine without a keychain, e.g. a Linux VPS) passes the key in the environment instead.
+    if not os.environ.get("BENCH_KEEP_API_KEY"):
+        for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
+            env.pop(k, None)
     t0 = time.time()
     rc, out, err = guard.run(cmd, a.timeout, cwd=os.path.join(d, "work"), env=env, stdin=subprocess.DEVNULL)
     out = ("timeout\n" if rc == 124 else "") + out + "\n--stderr--\n" + err
@@ -160,10 +179,30 @@ def run_one(a, job):
         guard.run(c, 300, shell=True, cwd=work, stdin=subprocess.DEVNULL)[0] == 0 for c in accept)
     rows = usage_rows(log)
     return dict(agent=agent, model=model, variant=variant, task=tid, rep=rep, exit=rc, accepted=ok, secs=round(time.time() - t0, 1),
-                requests=len(rows), out_tokens=sum(r["out"] for r in rows), cost=cost_of(model, rows) if rows else None)
+                requests=len(rows), out_tokens=sum(r["out"] for r in rows), cost=cost_of(model, rows) if rows else None,
+                infra=infra_error(out) if rc != 0 else None)
+
+
+# A run cut short by the provider, not by the agent: it says nothing about the agent and is left out of
+# results. Billing and authentication failures stop the whole bench (every later run would fail the same way:
+# on 2026-12-11 an exhausted credit balance turned 166 of 312 runs into fake failures).
+INFRA = (("billing", ("purchase credits", "out of credit", "credit balance is too low")),
+         ("auth", ("authentication_error", "invalid x-api-key")),
+         ("overloaded", ("overloaded_error",)))
+
+
+def infra_error(out):
+    low = out.lower()
+    return next((kind for kind, pats in INFRA if any(p in low for p in pats)), None)
 
 
 def summarize(results):
+    bad = [r for r in results if r.get("infra")]
+    if bad:
+        print(f"\n{len(bad)} runs left out: cut short by the provider ({', '.join(sorted({r['infra'] for r in bad}))})")
+    results = [r for r in results if not r.get("infra")]
+    if not results:
+        return
     groups = {}
     for r in results:
         groups.setdefault((r.get("agent", "pipishrimp"), r["model"], r["variant"]), []).append(r)
@@ -189,6 +228,8 @@ def main():
     ap.add_argument("--python", help="python with pytest, for the real tasks")
     ap.add_argument("--cache", default=os.environ.get("BENCH_CACHE", os.path.expanduser("~/.cache/pipishrimp-bench")))
     ap.add_argument("--variant", action="append", default=[], help="name=ENV=val,ENV2=val2 (empty value list = defaults)")
+    ap.add_argument("--variant-args", action="append", default=[],
+                    help="name=ARGS: extra `pipishrimp run` arguments for that variant (shell-quoted)")
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--parallel", type=int, default=4)
     ap.add_argument("--max-rounds", type=int, default=40)
@@ -197,12 +238,18 @@ def main():
     ap.add_argument("--agents", default="pipishrimp", help="comma list of: pipishrimp, claude")
     ap.add_argument("--claude-bin", default="claude")
     ap.add_argument("--hidden-tests", action="store_true", help="real tasks: hide the failing test, grade with it afterwards")
+    ap.add_argument("--split", help="real tasks: only this split (dev or holdout, set by select_tasks.py)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     # Agents run arbitrary commands in third-party code: never without the memory watchdog,
     # which judges from this machine's own memory (no limit to set).
     guard.start(log=os.path.join(a.out, "guard.log"))
 
+    import shlex
+    a.extra_args = {}
+    for v in a.variant_args:
+        name, _, rest = v.partition("=")
+        a.extra_args[name] = shlex.split(rest)
     variants = []
     for v in a.variant or ["default="]:
         name, _, rest = v.partition("=")
@@ -220,6 +267,10 @@ def main():
             sys.exit("--real needs --python (a python with pytest installed)")
         for line in open(a.real):
             spec = json.loads(line)
+            if a.split and spec.get("split") != a.split:
+                continue
+            if spec.get("excluded"):  # found unfair after selection (see EXPERIMENTS.md); kept for the record
+                continue
             tasks.append((spec["id"], (lambda s: lambda d: real_task(s, d, a.python, a.cache, a.hidden_tests))(spec)))
     if not tasks:
         sys.exit("no tasks selected")
@@ -231,19 +282,31 @@ def main():
     print(f"{len(jobs)} runs ({len(tasks)} tasks x {len(variants)} variants x {len(a.models.split(','))} models x "
           f"{len(a.agents.split(','))} agents x {a.reps} reps)", flush=True)
     results, lock, sem = [], threading.Lock(), threading.Semaphore(a.parallel)
+    stop = threading.Event()
 
     def work(j):
         with sem:
+            if stop.is_set():
+                return
             r = run_one(a, j)
+            first_stop = r.get("infra") in ("billing", "auth") and not stop.is_set()
+            if first_stop:
+                stop.set()
         with lock:
             results.append(r)
             open(os.path.join(a.out, "results.jsonl"), "a").write(json.dumps(r) + "\n")
-            print(f"  {len(results):>3}/{len(jobs)} {r['agent']}/{r['variant']}/{r['model']}/{r['task']} {'ok' if r['accepted'] else 'FAILED'} ${r['cost'] or 0:.4f}", flush=True)
+            state = f"PROVIDER ERROR ({r['infra']})" if r.get("infra") else ("ok" if r["accepted"] else "FAILED")
+            print(f"  {len(results):>3}/{len(jobs)} {r['agent']}/{r['variant']}/{r['model']}/{r['task']} {state} ${r['cost'] or 0:.4f}", flush=True)
+            if first_stop:
+                print(f"stopping: the provider refused the run ({r['infra']}); see {d_of(a, j)}/out.txt", flush=True)
 
     ts = [threading.Thread(target=work, args=(j,)) for j in jobs]
     [t.start() for t in ts]
     [t.join() for t in ts]
     summarize(results)
+    if stop.is_set():
+        print(f"stopped early: {len(jobs) - len(results)} runs not started", flush=True)
+        sys.exit(2)
 
 
 if __name__ == "__main__":

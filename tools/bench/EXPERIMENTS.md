@@ -1,0 +1,540 @@
+# Experiment log
+
+What we tried on the pipishrimp agent harness, how it was measured and what the numbers said, in order.
+Every comparison is paired by task (the mean of a task's runs, then a bootstrap over tasks, 10,000
+resamples, fixed seed) and reported as "difference [95% CI]". "Pass" is the task's own tests, re-run by
+the benchmark, never the agent's claim. Costs are computed from the provider's usage numbers
+(`PIPISHRIMP_USAGE_LOG`), each request at the price of the model that answered it.
+
+Raw results live outside the repository (they embed third-party test diffs): `~/dev/experiments-archive/`
+on the benchmark machine, one folder per experiment.
+
+## 2026-12-06 · First benchmark: synthetic tasks separate nothing
+
+- Setup: `tools/bench` synthetic groups (`easy`, `hard`, `long`); Sonnet 5.5 and Haiku 5.5.
+- Result: every model passed every task. Pass rate cannot tell models or settings apart here; cost can.
+- First real-repository tasks (15 bug fixes from toolz, boltons, tabulate, more-itertools): also all passed.
+  One two-line fix cost $0.18 because the model read a 4,000-line module in one `read_file` call (about
+  62,000 tokens, 88% of the run's cost).
+- Changed: `read_file` returns long files in parts (30,000 characters) and says how to read on (0.1.4).
+
+## 2026-12-07 · Traces: tool bugs cost a quarter of all requests
+
+- Setup: `traces.py` over the runs' own databases: tool errors by kind, requests after the last passing test.
+- Result: three tool bugs (broken nested `edit_file` lists, basic-regex grep, an over-wide edit diff) together
+  cost more than 25% of all requests.
+- Changed: the three tools fixed (released in 0.1.6).
+
+## 2026-12-08 · Prompt rules and a gap reminder: no gain, 14-16% more cost (reverted)
+
+- Setup: extra working rules in the system prompt plus a reminder when the agent admitted a gap;
+  105 Haiku 5.5 and 42 Sonnet 5.5 runs per side.
+- Result: pass rate Haiku -1.9 pp [-4.8, 0], Sonnet 0; cost +14% to +16%.
+- Decision: reverted (commit 248ad772). Lesson kept since: no prompt addition ships without a measurement.
+
+## 2026-12-08 · A reproduction script that ate 284 GB
+
+- An agent's reproduction of its own task's bug (`peekable` over an infinite generator) grew to 284 GB in
+  two minutes on a 24 GB Mac and froze it (macOS enforces no address-space limit).
+- Changed: an adaptive memory watchdog for agent commands (in the CLI) and for the benchmark (`guard.py`),
+  with no threshold to configure: it stops the largest process only when the machine itself is short and the
+  agent's processes are the cause (released in 0.1.7).
+
+## 2026-12-08 · pipishrimp 0.1.7 vs Claude Code on 21 hard tasks
+
+- Tasks: 21 real bug fixes (boltons, click, jinja, marshmallow, attrs, more-itertools, sqlparse), hidden
+  tests: the agent sees the commit message and the test command, the commit's own test changes grade it.
+- Claude Code: `claude -p` with user settings, MCP servers and slash commands off; its own reported cost.
+
+| model | agent | runs | pass | $/run | requests/run* | median time |
+|---|---|---|---|---|---|---|
+| Haiku 5.5 | pipishrimp 0.1.7 | 42 | 26 (61.9%) | 0.0110 | 11.2 | 33 s |
+| Haiku 5.5 | Claude Code | 42 | 27 (64.3%) | 0.0197 | 13.4 | 35 s |
+| Sonnet 5.5 | pipishrimp 0.1.7 | 21 | 13 (61.9%) | 0.0563 | 7.2 | 18 s |
+| Sonnet 5.5 | Claude Code | 21 | 13 (61.9%) | 0.0957 | 6.9 | 27 s |
+
+\* Claude Code's count is its own `num_turns`, not the same measure.
+
+- Reading: same pass rate within noise, pipishrimp at 41-44% lower cost per run.
+
+## 2026-12-09 · Four "agent signals" and a task budget (same machine, 21 tasks, 2 runs each)
+
+- Signals: the environment block names the machine (cores, memory) and shell pitfalls (no `python`, BSD
+  `sed`, no `timeout`, no `rg`); `execute_command` reports `duration_s` for commands of 2 s or more; acceptance
+  commands run once before the model starts (not measurable here: hidden tests give no acceptance command).
+- Task budget: Anthropic's task-budget beta (`PIPISHRIMP_TASK_BUDGET`), Haiku 60,000 and Sonnet 20,000
+  (the minimum), from the token distribution of earlier runs (Haiku passing runs p90 43k; Sonnet p90 9k).
+- Machine: a 4-core aarch64 Linux server, Python 3.10 (baseline re-run there: Haiku 26/42 again).
+
+| model | arm | pass | $/run | requests/run | median time |
+|---|---|---|---|---|---|
+| Haiku 5.5 | v0.1.7 | 26/42 | 0.0119 | 11.6 | 65 s |
+| Haiku 5.5 | signals | 26/42 | 0.0124 | 11.8 | 63 s |
+| Haiku 5.5 | signals + budget 60k | 26/42 | 0.0094 | 11.5 | 68 s |
+| Sonnet 5.5 | v0.1.7 | 25/42 | 0.0555 | 7.2 | 26 s |
+| Sonnet 5.5 | signals | 26/42 | 0.0508 | 6.7 | 27 s |
+| Sonnet 5.5 | signals + budget 20k | 24/42 | 0.0522 | 6.9 | 26 s |
+
+Paired differences against v0.1.7:
+
+| model | arm | pass rate | cost/run | requests/run | seconds/run |
+|---|---|---|---|---|---|
+| Haiku | signals | 0 [0, 0] | +0.0005 [-0.0013, +0.0023] | +0.21 [-0.71, +1.24] | -0.6 [-20.0, +17.4] |
+| Haiku | + budget | 0 [-0.071, +0.071] | **-0.0026 [-0.0054, -0.0004]** | -0.07 [-1.67, +1.52] | **-22.1 [-47.1, -2.4]** |
+| Sonnet | signals | +0.024 [-0.048, +0.119] | **-0.0047 [-0.0099, -0.0007]** | **-0.52 [-1.05, -0.05]** | -2.1 [-7.9, +3.7] |
+| Sonnet | + budget | -0.024 [-0.071, 0] | -0.0033 [-0.0076, +0.0011] | -0.29 [-0.81, +0.26] | -1.4 [-6.2, +4.0] |
+
+- Tool errors (traces): Haiku 8 / 9 / 8, Sonnet 0 / 0 / 1: no change.
+- Decision: keep the task budget for Haiku (same pass rate, 22% cheaper, no extra requests, so none of the
+  "false efficiency" where shorter thinking is paid back with more tool calls); off for Sonnet. Drop the
+  signals: the one interval that excludes zero (Sonnet cost) does not repeat on Haiku, and 4 of 16 intervals
+  excluding zero is what noise gives at this sample size.
+
+## 2026-12-09 · Blind review of every failed run
+
+- Why: two arms with identical pass rates (26/42) failed the same 8 tasks in every run; were the tests fair?
+- Setup: each of the 32 failed runs judged by a reviewer that did not know the arm (issue, hidden tests, real
+  fix, agent diff, grading output); "the test is unfair" verdicts then had to survive two skeptics.
+- Result: partial fix 14, test asks for something the issue does not say 11, wrong fix 5, no relevant change 2.
+  Of the 11 "unfair test" verdicts only 2 survived both skeptics. So the failures are the agent's, but 3 of the 8
+  failing tasks had a one-line commit title as their whole problem statement.
+- Consequence: the benchmark was rebuilt (next entry). The largest failure class, partial fixes of issues that
+  list several items, is the target of experiment E2.
+
+## 2026-12-10 · Bench v2: issue-backed tasks with gates
+
+- Mined from 24 Python libraries: the problem statement is the GitHub issue the fix closes (title and body);
+  the parent must fail and the fix pass on 3 runs each (flaky tests dropped); a parent that fails on import
+  or collection is dropped; tests over 90 s are dropped.
+- Spec adequacy (pipishrimp + Haiku 5.5, 3 votes): a task stays only if a reasonable fix of the issue as written
+  would pass its hidden tests.
+
+| pool | mined | adequate | calibration (v0.1.7, Haiku, 4 runs per task) |
+|---|---|---|---|
+| fixes of 3-120 lines, up to 3 files | 163 | 97 (60%) | 71 tasks 4/4, 11 tasks 0/4, 15 in between (80% of runs pass) |
+| fixes of 30-300 lines, up to 5 files | 56 | 16 (29%) | 13 tasks 4/4, 2 tasks 0/4, 1 task 3/4 |
+
+- Kept: 111 tasks from 20 repositories (at most 8 per repository): 82 in the dev split, 29 held out.
+  Calibration cost $2.75 (388 runs) and $0.64 (64 runs) on Haiku 5.5.
+- Finding: with a real issue as the problem statement Haiku 5.5 solves most tasks, and it is very consistent
+  per task: almost every task passes 4/4 or 0/4. Keeping only tasks in a 20-80% band (the original plan) kept
+  1 of 16. So every adequate task is kept and a change is read as tasks that flip.
+- Bigger fixes are less often adequate (29% against 60%): they tend to add behaviour the issue never states.
+
+## 2026-12-10 · E1: does orchestrator mode pay off? The main agent never delegated
+
+- Question: orchestrator mode only adds `spawn_agent`/`wait_agents` and a guide that tells the main agent to
+  delegate ("Do not spend your own tokens on bulk reading, searching or mechanical edits"); whether it does is
+  its own call. In a demo it delegated a three-module task only when the request asked for parallel workers,
+  and with Opus workers under a Sonnet main agent the workers cost 4.5x the main agent ($0.136 against $0.030).
+- Setup: bench v2 dev split (82 tasks), Sonnet 5.5 main agent, off against
+  `--orchestrate --worker-model claude-haiku-5-5`, 1 run per task (164 runs, about $6.8).
+
+| arm | pass | $/run | requests/run | median time |
+|---|---|---|---|---|
+| off | 67/82 (81.7%) | 0.0412 | 6.2 | 17 s |
+| orchestrator on | 71/82 (86.6%) | 0.0414 | 5.9 | 16 s |
+
+Paired (on minus off): pass +0.049 [-0.012, +0.122], cost +0.0002 [-0.0031, +0.0031], requests -0.32
+[-0.76, +0.11], seconds +3.3 [-3.0, +11.3].
+
+- The finding: **0 of 82 orchestrator runs spawned a worker** (no `spawn_agent` call in any run's database, no
+  Haiku request in any usage log, every run's footer `workers $0.00`). On single-issue tasks Sonnet 5.5 ignores
+  the guide and does the work itself. The pass-rate difference (6 tasks passed only with the mode on, 2 only
+  with it off) is therefore run-to-run variation of Sonnet, not delegation.
+- What the mode costs when unused: nothing measurable (the guide and two tool definitions are cached).
+
+## 2026-12-10 · E2: a "check every requirement" instruction: no gain, 10% more cost
+
+- Question: does telling the agent to list every behaviour the request asks for, and check each one with a
+  quick test before finishing, reduce partial fixes (the largest failure class in the blind review)?
+- Setup: bench v2 dev split (82 tasks), Haiku 5.5, with and without the instruction (`--append-system-prompt`),
+  2 runs per task (328 runs, $2.41).
+
+| arm | pass | $/run | requests/run | median time |
+|---|---|---|---|---|
+| without | 136/164 (82.9%) | 0.0070 | 10.5 | 43 s |
+| with the instruction | 137/164 (83.5%) | 0.0077 | 11.1 | 49 s |
+
+Paired (with minus without): pass +0.006 [-0.037, +0.055], **cost +0.0007 [+0.0001, +0.0014]** (+10%),
+requests +0.58 [-0.13, +1.35], seconds +9.8 [-2.5, +23.3]. Six tasks did better with it and six worse.
+
+- Decision: not shipped. This is the second prompt addition (after 2026-12-08) that costs more and moves no
+  pass rate; telling a model to be careful does not make it find what it misses.
+
+## 2026-12-10 · E3: forcing delegation: slower, no better
+
+- Question: E1 showed the main agent never delegates on its own. Is delegation itself useful when it happens?
+- Setup: the same 82 dev tasks, Sonnet 5.5 main agent with `--orchestrate --worker-model claude-haiku-5-5` and an
+  appended instruction to delegate all reading, searching and editing to workers (it may still run tests);
+  1 run per task (82 runs, $3.50), compared with E1's arms (same binary and tasks, run a few hours later).
+- Delegation did happen: 77 of 82 runs spawned a worker (usually one); the Haiku workers were 9% of a run's cost.
+
+| arm | pass | $/run | requests/run* | median time |
+|---|---|---|---|---|
+| E1 off | 67/82 (81.7%) | 0.0412 | 6.2 | 17 s |
+| E1 orchestrator on (never delegated) | 71/82 (86.6%) | 0.0414 | 5.9 | 16 s |
+| E3 forced delegation | 69/82 (84.1%) | 0.0426 | 11.1 | 41 s |
+
+\* Includes the workers' requests.
+
+Paired (forced minus off): pass +0.024 [-0.049, +0.098], cost +0.0015 [-0.0029, +0.0056],
+**requests +4.9 [+4.1, +5.7], seconds +24.0 [+17.8, +31.0]**.
+
+- Reading: on single-issue tasks a delegated run is 2.4x slower (median 41 s against 17 s) at the same pass
+  rate and cost. The main agent's own choice not to delegate (E1) is the right one at this task size. The
+  saving the mode is designed for (cheap workers read so the expensive model does not) does not appear: the
+  main agent still reads the workers' reports and checks the result.
+- Implication for the product: the orchestrator guide's "do not spend your own tokens on bulk reading ... or
+  edits" describes a goal the data does not support for single-issue work; delegation should be presented as
+  something for work that splits into independent parts or needs reading far more code than fits in one context.
+  Not yet measured on such tasks (this benchmark has none).
+
+## 2026-12-11 · The tasks nobody solves: not the harness
+
+- Question: 8 dev tasks failed in all 4 Haiku 5.5 runs of E2 (7 of them also failed for Sonnet 5.5 in E1). Is
+  there something in the harness (tools, tool results, the loop) that would have saved them?
+- Setup: one reviewer per task read a Haiku run and the Sonnet run in full (issue, hidden tests, real fix, the
+  agent's diff, the grading output and the agent's own transcript of tool calls); any proposed harness change
+  had to survive two skeptics (would it change this run; is it general and safe).
+
+| cause | tasks | example |
+|---|---|---|
+| spec gap: the hidden test needs what the issue does not say | 5 | the source already contained the fix the issue asks for and the test checks a behaviour from a later pull-request comment; the issue's own proposed fix fails the test |
+| model reasoning: fixed the example, not the rule | 3 | changed one branch and left the sibling branch with the same condition; applied the patch quoted in the issue although it had said itself the patch might be wrong, without testing that doubt |
+
+- No harness change survived: the one proposal (a prompt rule to treat a patch in the issue as a hypothesis and
+  test it) was rejected by both skeptics, and E2 had just shown such rules do not work.
+- Two lessons: the remaining failures are about the model generalising from one example, which prompts did not
+  fix; and the Haiku adequacy judge let 5 under-specified tasks through (they fail in every arm, so they do not
+  bias comparisons, but they cap the pass rate; a stronger judge would remove them).
+
+## 2026-12-11 · E4: fixing the tool-argument errors: the errors go, the pass rate does not move
+
+- Question: the traces of E2 showed calls that failed on argument shape alone: `read_file` with a range written
+  into `offset` ("560, 590", "1, limit 1"), `search_files` with several folders in one `path` ("src tests").
+  Fixed on `fix/backlog-small`: the range is read as numbers, a space-separated path whose parts all exist is
+  searched as several folders, and the grep-fallback note is shown once per run. Does it pay off?
+- Setup: bench v2 dev split (82 tasks), Haiku 5.5, 2 runs per task (164 runs, $1.14), compared with E2's arm
+  without the instruction (same tasks and settings, main's binary, run a day earlier).
+
+| arm | pass | $/run | requests/run | median time | tool errors | of which the fixed kinds |
+|---|---|---|---|---|---|---|
+| E2 base (main) | 136/164 (82.9%) | 0.0070 | 10.5 | 43 s | 21 | 5 (3 read_file range, 2 several folders) |
+| tool fixes | 138/164 (84.1%) | 0.0070 | 10.5 | 41 s | 15 | 0 |
+
+Paired (fixes minus base): pass +0.012 [-0.031, +0.061], cost -0.0001 [-0.0005, +0.0005], requests +0.02
+[-0.58, +0.61], seconds +6.6 [-6.9, +22.6]. Eight tasks flipped, four each way: the run-to-run noise of a
+2-run arm.
+
+- Reading: the fixed kinds of error are gone, but they were rare (5 in 1721 requests) and cheap (the model
+  retried with the right shape at once), so pass rate and cost cannot move. Fixes like these are worth keeping
+  because they remove a wasted request and a confusing error, not because they show up in a benchmark.
+- New in the traces: 2 `execute_command` calls with `timeout` instead of `timeoutSecs` (values 600, in seconds),
+  refused by the schema although the handler already read `timeout`. Fixed on the same branch (43f9346):
+  `timeout` is taken as seconds, or as milliseconds when over an hour.
+- Left as they are: editing with identical old and new text (5), a folder that does not exist (3), writing to
+  /tmp outside the work directory (2). The error messages already say what to do.
+
+## 2026-12-11 · E5: telling the model to use python3: the error goes, the cost gap is noise
+
+- Question: Sonnet 5.5 called `python` (not installed on the bench machine, only `python3`) in about 1 of 6 runs
+  (27 of 164 in E1, 20 of 82 in E3); each costs one request on "command not found". Haiku almost never does.
+  Change on `fix/backlog-small`: the environment block gets one line, only where it applies:
+  "- Python: `python3` (there is no `python` command)" (15 tokens; checked: every run's first request was exactly
+  15 tokens larger). The binary also carries E4's tool-argument fixes.
+- Setup: dev split (82 tasks), Sonnet 5.5, 1 run per task, against a control arm with main's binary run the same
+  day (E1's "off" arm from the day before is shown for scale). $3.63 + $3.25.
+
+| arm | pass | $/run | requests/run | median time | `python: command not found` |
+|---|---|---|---|---|---|
+| E1 off (main, day before) | 67/82 | 0.0412 | 6.2 | 17 s | 12 runs |
+| control (main, same day) | 69/82 | 0.0396 | 6.1 | 19 s | 12 runs |
+| python3 line | 69/82 | 0.0442 | 6.5 | 17 s | 0 runs |
+
+Paired (python3 line minus control): pass 0.000 [-0.061, +0.061], **cost +0.0047 [+0.0004, +0.0101]**, requests
++0.46 [-0.01, +1.04], seconds -1.0 [-10.5, +6.2].
+
+- The cost gap is significant on paper, so it was traced. It is five long runs (+4 to +13 requests each, together
+  more than the whole difference); 26 tasks took more requests, 22 fewer, 34 the same. One reader per task compared
+  both transcripts and two more tried to refute each reading: all five are ordinary run-to-run variance (a wrong
+  first hypothesis, a failed first fix, a shell glob that matched other runs' folders), none touched `python`,
+  the python3 line or any changed tool argument. Main against itself moved $0.0016 per run between two days.
+- Reading: with 1 run per task, a Sonnet arm's cost is decided by its few longest runs, so a ±10% cost
+  difference on 82 runs is within noise even when the bootstrap interval excludes 0; cost claims need 2+ runs per
+  task or a look at what the extra requests did. The change does what it is for (12 failed calls to 0) and is kept.
+
+## 2026-12-11 · Review of the tool-argument fixes
+
+- A multi-agent review of `fix/backlog-small` (4 reviewers, every finding challenged by 3 skeptics, 46 agents)
+  upheld 10 findings in the new code, all fixed in 6d7d20a. The one that mattered: the `timeout` rewrite ran after the
+  approval preview had recorded the arguments, so an approved network or long command sent with `timeout` would
+  have failed as an approval mismatch (the bench runs unattended and never asked, so E4 could not see it; a test
+  now covers it and fails without the fix). Others: read_file's `end` alias read from line 1 when the start had
+  another name; dropping every unknown key hid the range the model meant; a multi-folder search silently left out a
+  part outside the work folder; grep's per-folder results contradicted each other; a test failed on macOS only.
+- Lesson: an argument rewrite has to run before anything that records the arguments (approval, logging), not
+  just before validation.
+
+## 2026-12-11 · Which tasks are unfair, and which judge can tell
+
+- Question: the Haiku adequacy judge kept tasks that the transcript review of E2's always-failing tasks called
+  spec gaps. Does a stronger judge catch them, and how many unfair tasks are left?
+- Step 1, Sonnet 5.5 as the judge (same prompt and setup as the Haiku judge: issue, hidden tests and real fix, no
+  tools, 3 votes) on the 41 tasks that are not always solved (calibration rate < 1 or a failure in E1-E5); $4.
+  It flagged 2 dev and 2 holdout tasks, and passed 3 of the 4 dev tasks the transcript review had called gaps.
+- Step 2, a panel: 3 agents per disputed task, each from a different angle (the issue as a maintainer reads it;
+  each hidden assertion against the issue; a strong engineer fixing the general rule), with the parent-commit
+  source of the touched files to check claims against. 10 tasks.
+
+| task | Haiku judge | Sonnet judge (no tools) | transcript review | panel (underspecified) | decision |
+|---|---|---|---|---|---|
+| click-6de2121 | ok | 3/3 underspecified | spec gap | 3/3 | excluded |
+| isort-999961a | ok | ok 3/3 | spec gap | 2/3 | excluded |
+| marshmallow-070dde0 | ok | ok 3/3 | spec gap | 3/3 | excluded |
+| markdown-it-py-f5af61f | ok | 1/3 | spec gap | 2/3 | excluded |
+| sqlparse-b126ba5 (holdout) | ok | 3/3 | - | 3/3 | excluded |
+| packaging-d3e7f5d (holdout) | ok | 2/3 | - | 2/3 | excluded |
+| marshmallow-ec2178c, marshmallow-b047565, attrs-e59c360, sqlglot-c8f86a3 | ok | ok | (model reasoning for sqlglot) | 0/3 each | kept |
+
+- Finding: a judge that sees only the issue, the tests and the fix misses gaps that show only in the code: "the
+  parent already contains the fix the issue asks for" (click), or a test that needs a second, separate change
+  (isort: multi-line strings and input without a trailing newline). The panel, with the source in hand, agreed with
+  the transcript review on all four. A stronger model alone is not the fix; the judge needs the code.
+- Result: 6 of 111 tasks marked `excluded` in the task file with the reason (kept for the record); bench.py
+  skips them and `compare.py --tasks <file>` leaves their past runs out. Dev split: 78 tasks, holdout: 27.
+  The exclusions are also in `excluded.json` next to the task file (a re-run of select_tasks.py rebuilds the task
+  file and must re-apply them).
+- E1-E5 recomputed on the 78 fair dev tasks: every conclusion stands. Pass rates rise 3-5 points (the unfair tasks
+  failed in every arm). E5's cost gap is no longer significant (+0.0036 [-0.0002, +0.0084]). One borderline new
+  signal: E1 orchestrator-on (which never delegated) used fewer requests, -0.42 [-0.86, -0.01] per run.
+
+| experiment (78 dev tasks) | pass, base -> change | paired pass | paired cost | other |
+|---|---|---|---|---|
+| E1 orchestrator on (Sonnet) | 85.9% -> 91.0% | +0.051 [-0.013, +0.128] | -0.0005 [-0.0038, +0.0023] | requests -0.42 [-0.86, -0.01] |
+| E2 checklist (Haiku) | 87.2% -> 87.8% | +0.006 [-0.039, +0.058] | +0.0006 [+0.0000, +0.0014] | seconds +14.1 [+3.7, +26.8] |
+| E3 forced delegation (Sonnet) | 85.9% -> 88.5% | +0.026 [-0.051, +0.103] | +0.0024 [-0.0019, +0.0064] | seconds +24.7 [+18.4, +32.0] |
+| E4 tool fixes (Haiku) | 87.2% -> 88.5% | +0.013 [-0.032, +0.064] | -0.0001 [-0.0006, +0.0004] | |
+| E5 python3 line (Sonnet) | 88.5% -> 88.5% | 0.000 [-0.064, +0.064] | +0.0036 [-0.0002, +0.0084] | |
+
+## 2026-12-11 · E6: orchestrator mode helps Sonnet even when it never delegates
+
+- Question: E1's one borderline signal (orchestrator mode on, 0 delegations, fewer requests). Replicated with the
+  same binary on the 78 fair dev tasks, Sonnet 5.5, both arms the same day, 1 run each (156 runs, $7.01).
+  Again 0 of 78 orchestrator runs spawned a worker.
+
+| | off | orchestrator on (never delegating) |
+|---|---|---|
+| E6 pass | 65/78 | 71/78 |
+| E1 pass (day before) | 67/78 | 71/78 |
+| pooled pass | 132/156 (84.6%) | 142/156 (91.0%) |
+| pooled $/run, requests/run | 0.0453, 6.3 | 0.0390, 5.6 |
+
+E6 alone (on minus off): pass +0.077 [+0.013, +0.154], requests -0.91 [-1.86, -0.26], seconds -13.7 [-27.6, -3.2],
+cost -0.0120 [-0.0323, +0.0006]. Pooled over both days (2 runs per arm per task): **pass +0.064 [+0.019, +0.115]**,
+**requests -0.67 [-1.31, -0.21]**, cost -0.0063 [-0.0168, +0.0009], seconds -6.1 [-14.3, +0.9].
+
+- The effect is diffuse, not a task class: of 16 task-days where the arms disagreed, orchestrator won 13 and lost
+  3 (sign test p about 0.02), but only 2 tasks flipped the same way on both days. Requests: fewer on 64 task-days,
+  more on 34 (median difference 0; 10%-trimmed mean -0.41), so the request drop is partly a few long off runs.
+- What the guide adds when nobody delegates: one reader per flipped task (8 tasks) compared the two transcripts and
+  final diffs, a synthesis proposed mechanisms, a skeptic checked them. Per task, readers mostly saw single
+  judgement forks (which file to search first; whether to fix a Python 2 `unicode` NameError in the library or only
+  in the check script; stopping after one failed attempt vs iterating). Candidate mechanisms: (1) the worker-result
+  rule "Verify important claims (read the changed code yourself) before reporting them as done" applied to its own
+  edits; (2) the role framing ("a strong, expensive model", "synthesize one concise answer") making it close gaps it
+  had seen instead of handing them back; (3) a diffuse perturbation from the extra text or tool schemas. The skeptic
+  found two readings wrong (in rich both arms had read-back evidence; in sqlparse the off run widened scope on
+  purpose and lost), so no mechanism is established from transcripts; E7 tests them directly.
+
+## 2026-12-11 · E7 (aborted): the API credit ran out; the bench now stops on provider errors
+
+- Planned: same-day ablation of E6 on the 78 fair dev tasks, Sonnet 5.5, 4 arms (off; `--orchestrate`; the
+  guide text appended without the agent tools; only the guide's non-delegation sentences: "You are a strong,
+  expensive model. Plan, then act. Verify important claims (read the changed code yourself) before reporting them
+  as done. When all work is done, synthesize one concise answer for the user.").
+- What happened: the account's credit ran out early in the run. 166 of 312 runs failed at their first request
+  ("credit balance is too low ... purchase credits") and bench.py recorded them as ordinary failures, so the raw
+  summary showed off at 52.6% and orchestrator at 35.9%. Only 3 tasks finished in all four arms; nothing can be
+  concluded. $5.58 was spent on the runs that did go through. The question stays open (re-run when there is
+  credit; with 2 runs per arm the comparison has about the power of E1+E6 pooled).
+- Harness fix: a run whose output carries a provider billing, authentication or overload error is marked
+  `infra` in results.jsonl and left out of the summary and of compare.py; on a billing or authentication error
+  bench.py stops starting new runs and exits 2 (tested with a fake binary that prints the billing error: 1 run, 11
+  not started). Lesson: a harness must tell "the agent failed" from "the provider refused", or an outage reads as
+  a regression.
+
+## 2026-12-11 · Process note: a bug hunt and how many review rounds its fixes needed
+
+- Not a benchmark run (the API credit was out); recorded because it says something about agent-written fixes.
+- Hunt: six reviewers over main's core, CLI and runtime (one area each, at most 3 findings), every finding
+  challenged by two skeptics: 16 confirmed (failed turns reported no cost, a failed edit made /undo revert the
+  wrong turn, `git reset \` + newline + `--hard` passed the destructive check, `rg --files ~` passed the
+  outside-the-folder check, a symlinked AGENTS.md in an extracted archive could feed ~/.ssh/id_rsa to the model, ...).
+- Fixes for 12 of them, then adversarial review rounds of the fixes (3 skeptics per finding):
+
+| round | upheld findings in the fixes | worst one |
+|---|---|---|
+| 1 | 11 | a rewritten quote-aware destructive parser missed commands after an apostrophe in a comment and inside `python -c "os.system(..)"`: worse than the code it replaced (reverted) |
+| 2 | 6 | joining continuations hid the line after a comment ending in a backslash |
+| 3 | 1 | a comment line followed by a real continuation |
+
+- Lesson: for a security check, a fix must be monotonic (only ever add findings to what the old check saw);
+  the version that was, "check as written and also joined", stopped producing regressions. Each fix round
+  roughly halved the findings; one review was not enough.
+
+## 2026-12-11 · Process note: second bug hunt, and a fix that needed seven review rounds
+
+- Second hunt over the areas the first did not cover (serve protocol, capabilities, external agents, TUI, CLI
+  commands, plugin network): 15 confirmed (2 skeptics each), 13 fixed; one was already fixed on another branch.
+- The fixes for external agents (claude/agy run in a git worktree) went through seven adversarial review rounds,
+  each finding 2-10 new cases, because every version tried to infer from git's reflog which stray commit the agent
+  "meant": detached-HEAD detection by checkout target (git logs what was typed: HEAD~1, a tag, a short sha),
+  rebase entries, amended versions crowding out a cap, merges hiding commits, reverts, a disabled reflog,
+  author-based checkpoint detection broken by `author.name`.
+- What converged: stop guessing. The result is only what is on a branch; every commit the agent made that is not
+  on it is kept as a ref and named in the summary; the worktree is removed only when git confirms everything is
+  covered (failing toward keeping it); our own commits are known by the shas we made.
+- Lesson (for the blog): when a heuristic keeps needing patches, replace it with a rule that cannot lose data and
+  is checked by the tool that owns the data. Also: a commit step chained after a check must be gated on the
+  check's exit code; one run committed despite a failing (flaky) test.
+
+## 2026-12-11 · Process note: third bug hunt (engine, orchestrator, research, plugin install)
+
+- Third hunt (six areas, two skeptics per finding): 17 confirmed, 15 fixed, 2 left (low value / needs a usage
+  plumbing change). The review round on those fixes upheld 8 more problems in them (a symlink fix that followed
+  only one hop, a glob escape that broke Windows verbatim paths, a "note" placed where the output trim removes
+  it, a commit check that ignored which branch HEAD was on). Counts per round across the three hunts: first
+  fixes 11 / 6 / 1 upheld problems, second 10 / 7 / 3 / 3 / 2 / 3, third 8.
+- Patterns worth writing down: (1) the model can pass any argument the schema allows, including ones the host
+  sets itself (work_dir): the host's value must overwrite, never default; (2) every cap needs a visible marker
+  that survives later truncation; (3) "no files changed" is not "nothing happened": decisions to delete state
+  must be proven by the tool that owns the state.
+
+## 2026-12-11 · Process note: four agy agents in parallel on the desktop team view
+
+- Task: give the desktop Agents panel a "team dashboard" look (main agent "Pipi", workers' area "The Reef",
+  pixel sea-animal avatars, Overview / Board / Members / Graph tabs, progress timeline). Frontend only; no CLI,
+  core or protocol file touched.
+- Method: one shared contract file (module paths, exported names, prop shapes) plus four task briefs with disjoint
+  file ownership (avatars; overview + shell; board + members; timeline + wiring into existing files). Four `agy`
+  runs (gemini-4-hydrogen-medium) started at once, each in its own git worktree from origin/main, told not to run
+  tests. All four finished in a few minutes; the four branches merged with no conflicts.
+- What the supervisor still had to fix after the merge (found only by running it and looking at it): (1) the
+  avatar was an HTML <span> wrapper, which does not render inside the graph's <svg> (nodes showed empty circles):
+  a bare nested-svg variant was needed; (2) the main character was blue and read as a fish: fixed colour per
+  character; (3) a name clash between a data type and the new component, caught by tsc. Typecheck and 106 jest
+  tests passed BEFORE any of this: green tests did not show that the picture was missing. Lesson: for UI work the
+  check that matters is a screenshot of the running page; parallel executors need a contract AND a supervisor who
+  integrates and looks.
+
+## 2026-12-11 · E7 (rerun, complete): the E6 gain from orchestrator mode did not replicate
+
+- Question: E1+E6 found pass +6.4 pts [+1.9, +11.5] and -0.67 requests with `--orchestrate` even though the agent
+  never delegated. Which part causes it?
+- Setup: same day, same binary, Sonnet 5.5, the 78 fair dev tasks, 1 run per arm, 4 arms: `off`; `orch`
+  (`--orchestrate --worker-model claude-haiku-5-5`); `guide` (the orchestrator guide text appended, no agent
+  tools); `short` (only the guide's non-delegation sentences). 312 runs, none cut short by the provider, about $13.3.
+- Result (paired over tasks, 95% bootstrap CI, difference to `off`):
+
+| arm | pass | pass diff | cost/run diff | requests/run diff | seconds/run diff |
+|---|---|---|---|---|---|
+| off | 72/78 (92.3%) | - | $0.0426 | 6.3 | median 18 s |
+| orch | 71/78 (91.0%) | -1.3 pts [-6.4, +3.9] | +$0.0001 [-0.0051, +0.0040] | -0.17 [-0.83, +0.42] | -6.7 s [-16.9, -0.8] |
+| guide | 68/78 (87.2%) | -5.1 pts [-11.5, 0.0] | -$0.0017 [-0.0071, +0.0028] | -0.06 [-0.72, +0.49] | -1.7 s [-14.3, +10.1] |
+| short | 71/78 (91.0%) | -1.3 pts [-6.4, +2.6] | +$0.0016 [-0.0009, +0.0041] | +0.14 [-0.29, +0.56] | +3.9 s [-7.4, +15.8] |
+
+- Reading: no arm is better than `off` on pass rate; the E6 effect (+6.4) is not there (orch -1.3, CI well below
+  +6.4). The only difference that excludes zero is orch being a little faster (-6.7 s per run), which nobody
+  claimed. The `guide` arm (delegation text but no tools to delegate with) is the worst, borderline (-5.1, upper
+  bound 0.0): plausible that instructions the agent cannot follow cost a little, not established.
+- Conclusion for the blog: the E6 "orchestrator helps even without delegating" result was most likely noise or
+  specific to that day's tasks/baseline; with 78 tasks and 1 run per arm a difference under about 5 pts cannot be
+  told from noise, and the pass rate is near a ceiling (92%) here. Orchestrator mode's value should be judged on
+  tasks where delegation actually happens (cost and wall-clock), not on pass rate alone. E6 stays recorded as
+  measured, with this note that its headline did not replicate.
+- Harness behaved: no infra-marked runs this time; compare.py's paired bootstrap again showed how wide the
+  intervals are at this size (+-5 pts).
+- Review rounds on the team view (2 skeptics per finding): round 1 upheld 9 (+4 plausible), round 2 upheld 3 (all introduced by round 1's fixes: a capture-phase Escape that closed the dialog over the model picker, tab keys that did nothing while a worker was open, a focus trap that counted tabindex=-1 buttons), round 3 upheld 0. Same shape as the Rust bug hunts (11/6/1, 10/7/3/...): each fix round roughly halves the findings and the fixes themselves are the main source of the next round's findings.
+
+## 2026-12-12 · Process note: fourth bug hunt (runtime, store, MCP, TUI, CLI config, engine policy)
+
+- Six areas the earlier hunts barely touched, 2 skeptics per finding: 24 reported, 15 confirmed, 3 plausible,
+  6 rejected. 12 fixed in four batches. Review of those fixes upheld 5 more problems, ALL introduced by the
+  fixes: the biggest was my first repair for sessions killed mid-tool (insert a synthetic result): it moved
+  message indexes, so a stored compaction marker drifted and later hid the user's newest message. The rule that
+  replaced it: repair by removing (the dangling call) instead of inserting, so the count of messages and every
+  index into them stay what was stored.
+- Two process failures worth the blog: (1) a "commit if the log says CK_RC=0" waiter read a STALE log from the
+  previous batch and committed a half-applied, never-compiled patch; fixed by tagging every check run with a
+  unique RUN id and having the waiter wait for and require its own id; (2) an existing test caught my "count
+  the compaction summary's tokens" fix (the turn's usage also drives the context-size meter): a test that pins
+  behaviour is documentation of a decision, not only a regression guard.
+- Counts across hunts (confirmed problems per review round of the fixes): hunt 1: 11/6/1, hunt 2: 10/7/3/3/2/3,
+  hunt 3: 8/2/(0 on the last), hunt 4: 5/(next round pending).
+
+## 2026-12-12 · Process note: fifth bug hunt (plugins, engine http/db/tools, research)
+
+- Six more areas, 2 skeptics per finding: 24 reported, 11 confirmed, 6 plausible, 7 rejected; 13 fixed in three
+  batches. The review of those fixes upheld 2 more, both "my fix was too blunt": (1) capping pdf_read at 100k
+  characters left everything after the cut unreachable and the note promised a way (page arguments) that did not
+  exist: the fix needs the escape hatch, not just the limit; (2) treating every non-zero eval exit as a failed
+  measurement would have broken the normal "METRIC: 12, exit 1 because 12 tests fail" script: exit status and
+  measurement validity are different things, so only a crash (signal, 126+) invalidates it.
+- Two of my own mistakes were caught by the checks, not by me: an existing test pinned that errors count toward
+  patience as a "plateau" (I had changed the word), and an onboarding test that wrote the REAL config dir
+  exposed that my atomic-write helper used one temp name per process (two threads shared it). Tests that
+  pin behaviour and tests that touch real state are both worth keeping.
+- Cumulative: 5 hunts, about 85 confirmed problems, about 70 fixed; confirmed problems in the fixes of each
+  hunt: 18, 25, 10, 6, 2 so far (fifth hunt's second round pending).
+
+## 2026-12-12 · E8: the 53 commits of fix/bug-hunt did not make the agent worse
+
+- Question: seven bug hunts changed the network-approval list, timeouts, adapter choice, tool-call id handling,
+  history repair, ssh/path checks and more. Tests passed after every batch; did the agent still do its job?
+- Setup: same day, Haiku 5.5, the 78 fair dev tasks, 1 run per arm, headless `run`. Arm `base`: main (6d434b7),
+  the existing release build. Arm `fix`: fix/bug-hunt at 6c80401, built fresh. 156 runs, none cut short by the
+  provider, a few dollars.
+- Result (paired over tasks, 95% bootstrap CI, fix minus base): pass 69/78 -> 71/78 (+2.6 pts [0.0, +6.4]);
+  cost/run -$0.0004 [-0.0012, +0.0003]; requests/run -0.36 [-1.13, +0.41]; seconds/run -0.6 [-11.0, +10.5].
+  No task passed only on main; two passed only on fix (boltons-55dfe50, rich-0dc3985; one sample each, so
+  probably noise); seven failed on both (the known hard ones).
+- Reading: no sign of a regression, and none of an improvement either (the difference is inside the noise at this
+  size, as in E7: about 5 points is the smallest change this setup can tell). What this does and does not cover:
+  it exercises the headless agent loop, tools, the HTTP adapter and history handling; it does not exercise the
+  TUI, the desktop, plugins or the research loop, whose fixes are covered by tests only.
+- Blog note: "tests pass" and "the product still works" are different claims; a small paired benchmark against the
+  previous release is a cheap way to make the second one. It costs less than one hour of review.
+
+## E9 — 从真实使用里找提示词改动（2026-12-17）
+
+**问题。** 先让 5 个 agent 在 VPS 上真的用 pipishrimp，再统计 E8 的 156 份对话记录，得到几条可测的假设：模型在 80% 的 shell 命令前面写 `cd <工作目录> &&`；最终总结中位数 185 词；`run` 里只问一个问题它也会动手改代码。
+
+**改动**（一个提交，5 处措辞）：
+1. 无人值守提示：任务只是提问 / 解释 / review / 要计划时，回答且不改文件
+2. 环境信息：每条命令已经从工作目录开始，不用 `cd`
+3. 环境信息：PATH 上没有 `python` 时告诉它用 `python3`
+4. 最终回复：几行以内，先说结果，不复述过程
+5. `execute_command` 描述：输出会自动截短，测试不用接 `| tail`，管道会吞退出码
+
+**方法。** 两个二进制只差这一个提交（基线已含当晚全部 harness 修复）。78 道 dev 题 × 2 次 × 2 组 = 312 次，Haiku 5.5，隐藏测试判分，按题配对 bootstrap。infra 失败 0。第 1 条在修 bug 题上测不出来，另做 E9q：一个带 bug 的两文件项目，10 个纯问题 × 2 次 × 2 组，看文件有没有变。
+
+**结果**
+
+| | 旧提示词 | 新提示词 | 差值 (95% CI) |
+|---|---|---|---|
+| 通过 | 139/156 (89.1%) | 137/156 (87.8%) | -1.3 点 [-5.8, +2.6] |
+| 成本/次 | $0.0068 | $0.0056 | **-$0.0012 [-0.0021, -0.0003]** |
+| 请求/次 | 10.0 | 9.4 | **-0.69 [-1.33, -0.10]** |
+| 秒/次（均值差） | | | -7.1 [-16.6, +1.5] |
+| 输出 token/次 | 7695 | 6120 | -20% |
+| 以 `cd /` 开头的命令 | 475/677 (70%) | 50/677 (7%) | |
+| 最终回复平均字符 | 1231 | 771 | -37% |
+| pytest 接了 tail/head/grep | 404/407 (99%) | 390/393 (99%) | 没变 |
+| **E9q：被问问题时改了文件** | **8/20** | **0/20** | |
+
+**结论。** 合并。通过率看不出差异，成本和请求数下降，"问问题却改代码"消失。
+
+**没起作用的部分。** 第 5 条完全无效：Haiku 照样 99% 接 `| tail`。对模型已经根深蒂固的习惯，工具描述里说一句话没用；如果要解决，得在 harness 里做（比如结果里报告管道前段的退出码）。第 3 条在这套题里触发不到（评测给了明确的 python 路径），未被验证。
+
+**局限。** 单一模型、Python 修 bug 题；E9q 只有一个项目、每组 20 次，但效应很大。
