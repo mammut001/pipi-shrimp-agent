@@ -36,6 +36,7 @@ impl ProviderAdapter for AnthropicAdapter {
         request_builder::build_anthropic_headers(
             &config.api_key,
             config.capabilities.supports_thinking,
+            request_builder::task_budget_tokens(config).is_some(),
         )
         .unwrap_or_default()
     }

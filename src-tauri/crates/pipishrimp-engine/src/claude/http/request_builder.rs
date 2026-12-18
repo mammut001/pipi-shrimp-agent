@@ -9,7 +9,9 @@ use super::provider_adapter::{ProviderId, ResolvedProviderConfig};
 use super::telemetry::sanitize_endpoint;
 use super::tool_catalog::{convert_tools_to_openai_format, get_tools, merge_system_prompt};
 use crate::claude::message::{ImageAttachment, Message, ToolCall};
-use crate::claude::provider::{anthropic_thinking, default_effort, AnthropicThinking};
+use crate::claude::provider::{
+    anthropic_thinking, default_effort, supports_task_budget, AnthropicThinking,
+};
 
 mod artifacts;
 mod cache;
@@ -350,6 +352,7 @@ pub fn build_openai_url(config: &ResolvedProviderConfig) -> String {
 pub fn build_anthropic_headers(
     api_key: &str,
     thinking_enabled: bool,
+    task_budget: bool,
 ) -> Result<reqwest::header::HeaderMap, ClaudeHttpError> {
     let mut headers = reqwest::header::HeaderMap::new();
     // AUDIT-FIX [fix-2#18] — `clean_key` was filtering out *all* non-ASCII
@@ -371,11 +374,15 @@ pub fn build_anthropic_headers(
     );
     headers.insert("anthropic-version", "2023-06-01".parse().unwrap());
     headers.insert("content-type", "application/json".parse().unwrap());
+    let mut betas = Vec::new();
     if thinking_enabled {
-        headers.insert(
-            "anthropic-beta",
-            "interleaved-thinking-2025-05-14".parse().unwrap(),
-        );
+        betas.push("interleaved-thinking-2025-05-14");
+    }
+    if task_budget {
+        betas.push("task-budgets-2026-03-13");
+    }
+    if !betas.is_empty() {
+        headers.insert("anthropic-beta", betas.join(",").parse().unwrap());
     }
     Ok(headers)
 }
@@ -420,6 +427,30 @@ pub fn build_anthropic_body(
     system_prompt: Option<&str>,
     no_tools: bool,
     streaming: bool,
+) -> Value {
+    let effort_env = std::env::var("PIPISHRIMP_EFFORT").ok();
+    let budget_env = std::env::var("PIPISHRIMP_TASK_BUDGET").ok();
+    build_anthropic_body_with(
+        config,
+        messages,
+        system_prompt,
+        no_tools,
+        streaming,
+        effort_env.as_deref(),
+        budget_env.as_deref(),
+    )
+}
+
+/// [`build_anthropic_body`] with the two environment values (`PIPISHRIMP_EFFORT`,
+/// `PIPISHRIMP_TASK_BUDGET`) passed in, so tests do not depend on the process environment.
+pub fn build_anthropic_body_with(
+    config: &ResolvedProviderConfig,
+    messages: &[Message],
+    system_prompt: Option<&str>,
+    no_tools: bool,
+    streaming: bool,
+    effort_env: Option<&str>,
+    budget_env: Option<&str>,
 ) -> Value {
     let thinking_enabled = config.capabilities.supports_thinking;
     let max_tokens = if thinking_enabled { 64_000 } else { 16_384 };
@@ -466,16 +497,45 @@ pub fn build_anthropic_body(
             anthropic_thinking(&config.model),
             Some(AnthropicThinking::Adaptive { .. })
         ) {
-            let env = std::env::var("PIPISHRIMP_EFFORT").ok();
-            if let Some(effort) =
-                pick_effort(config.effort.as_deref(), env.as_deref(), &config.model)
-            {
+            if let Some(effort) = pick_effort(config.effort.as_deref(), effort_env, &config.model) {
                 body["output_config"] = serde_json::json!({ "effort": effort });
             }
         }
     }
 
+    // Task budget is independent of thinking. Merge into output_config so effort is kept.
+    if let Some(total) = pick_task_budget(budget_env, config.provider_id, &config.model) {
+        merge_task_budget(&mut body, total);
+    }
+
     body
+}
+
+/// Adds `task_budget` to `body["output_config"]`, creating the object if needed and keeping
+/// every other key (`effort`).
+pub fn merge_task_budget(body: &mut Value, total: u64) {
+    body["output_config"]["task_budget"] = serde_json::json!({ "type": "tokens", "total": total });
+}
+
+/// Task budget tokens for a request: `PIPISHRIMP_TASK_BUDGET` read from the environment and
+/// validated by [`pick_task_budget`]. Unset or invalid means no task budget (default OFF).
+pub fn task_budget_tokens(config: &ResolvedProviderConfig) -> Option<u64> {
+    let env = std::env::var("PIPISHRIMP_TASK_BUDGET").ok();
+    pick_task_budget(env.as_deref(), config.provider_id, &config.model)
+}
+
+/// Task budget (in tokens) to send. `env` is the raw `PIPISHRIMP_TASK_BUDGET` value.
+/// Returns None unless the value is a number of at least 20000, the provider is Anthropic,
+/// and the model supports task budgets.
+pub fn pick_task_budget(env: Option<&str>, provider_id: ProviderId, model: &str) -> Option<u64> {
+    let total: u64 = env?.trim().parse().ok()?;
+    if total < 20_000 {
+        return None;
+    }
+    if provider_id != ProviderId::Anthropic {
+        return None;
+    }
+    supports_task_budget(model).then_some(total)
 }
 
 /// Thinking effort for a request: the first valid explicit value, then a valid `env` value

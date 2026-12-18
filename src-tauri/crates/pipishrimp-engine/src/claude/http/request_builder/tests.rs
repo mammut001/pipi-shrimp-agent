@@ -112,7 +112,7 @@ fn builds_provider_specific_urls_and_headers() {
         build_anthropic_url("https://proxy.example.com/anthropic/v1"),
         "https://proxy.example.com/anthropic/v1/messages"
     );
-    assert!(build_anthropic_headers("sk-ant-test", true).is_ok());
+    assert!(build_anthropic_headers("sk-ant-test", true, false).is_ok());
 }
 
 #[test]
@@ -419,8 +419,74 @@ fn anthropic_output_config(model: &str, effort: Option<&str>) -> Value {
         Some(ProviderId::Anthropic),
     );
     config.effort = effort.map(str::to_string);
-    let body = build_anthropic_body(&config, &[sample_message("user", "hi")], None, true, true);
+    // The environment values are passed in (none): the test does not depend on the process env.
+    let body = build_anthropic_body_with(
+        &config,
+        &[sample_message("user", "hi")],
+        None,
+        true,
+        true,
+        None,
+        None,
+    );
     body.get("output_config").cloned().unwrap_or(Value::Null)
+}
+
+fn body_with_budget(
+    model: &str,
+    effort: Option<&str>,
+    provider: ProviderId,
+    budget: &str,
+) -> Value {
+    let mut config = crate::claude::provider::ResolvedProviderConfig::resolve(
+        model,
+        "token",
+        None,
+        Some(provider),
+    );
+    config.effort = effort.map(str::to_string);
+    build_anthropic_body_with(
+        &config,
+        &[sample_message("user", "hi")],
+        None,
+        true,
+        true,
+        None,
+        Some(budget),
+    )
+}
+
+#[test]
+fn the_built_body_carries_effort_and_task_budget_together() {
+    // The wiring, not only the helper: both keys in one output_config.
+    let body = body_with_budget(
+        "claude-sonnet-5-5",
+        Some("low"),
+        ProviderId::Anthropic,
+        "25000",
+    );
+    assert_eq!(
+        body["output_config"],
+        serde_json::json!({"effort": "low", "task_budget": {"type": "tokens", "total": 25000}})
+    );
+    // A model without task budgets (Sonnet 5), a too-small value: effort alone, no budget.
+    let body = body_with_budget(
+        "claude-sonnet-5",
+        Some("low"),
+        ProviderId::Anthropic,
+        "25000",
+    );
+    assert!(body["output_config"].get("task_budget").is_none(), "{body}");
+    let body = body_with_budget(
+        "claude-sonnet-5-5",
+        Some("low"),
+        ProviderId::Anthropic,
+        "19999",
+    );
+    assert!(body["output_config"].get("task_budget").is_none(), "{body}");
+    // A budget alone (effort not applicable to this model) still creates output_config.
+    let body = body_with_budget("claude-opus-4-8", None, ProviderId::Anthropic, "30000");
+    assert_eq!(body["output_config"]["task_budget"]["total"], 30000);
 }
 
 #[test]
@@ -482,6 +548,135 @@ fn anthropic_body_defaults_effort_when_env_is_unset() {
     assert_eq!(
         anthropic_output_config("claude-haiku-5-5", None),
         Value::Null
+    );
+}
+
+#[test]
+fn pick_task_budget_accepts_valid_value_for_supported_anthropic_model() {
+    assert_eq!(
+        pick_task_budget(Some("25000"), ProviderId::Anthropic, "claude-opus-5"),
+        Some(25_000)
+    );
+    // Trimmed before parsing.
+    assert_eq!(
+        pick_task_budget(Some("  20000 "), ProviderId::Anthropic, "claude-opus-4-8"),
+        Some(20_000)
+    );
+    for model in [
+        "claude-opus-5-5",
+        "claude-fable-5",
+        "claude-fable-5-1",
+        "claude-fable-5-2",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "claude-opus-4-7",
+    ] {
+        assert_eq!(
+            pick_task_budget(Some("30000"), ProviderId::Anthropic, model),
+            Some(30_000),
+            "{model}"
+        );
+    }
+}
+
+#[test]
+fn pick_task_budget_rejects_small_or_non_numeric_values() {
+    assert_eq!(
+        pick_task_budget(None, ProviderId::Anthropic, "claude-opus-5"),
+        None
+    );
+    assert_eq!(
+        pick_task_budget(Some("19999"), ProviderId::Anthropic, "claude-opus-5"),
+        None
+    );
+    assert_eq!(
+        pick_task_budget(Some("0"), ProviderId::Anthropic, "claude-opus-5"),
+        None
+    );
+    for value in ["", "abc", "25k", "-25000", "25000.5"] {
+        assert_eq!(
+            pick_task_budget(Some(value), ProviderId::Anthropic, "claude-opus-5"),
+            None,
+            "{value:?}"
+        );
+    }
+}
+
+#[test]
+fn pick_task_budget_rejects_unsupported_models() {
+    for model in [
+        "claude-sonnet-5",
+        "claude-sonnet-4-6",
+        "claude-opus-4-6",
+        "claude-haiku-4-5-20251001",
+        "claude-3-5-sonnet-20241022",
+        "claude-fable-5-3",
+    ] {
+        assert_eq!(
+            pick_task_budget(Some("25000"), ProviderId::Anthropic, model),
+            None,
+            "{model}"
+        );
+    }
+}
+
+#[test]
+fn pick_task_budget_rejects_non_anthropic_providers() {
+    assert_eq!(
+        pick_task_budget(Some("25000"), ProviderId::OpenAI, "claude-opus-5"),
+        None
+    );
+    assert_eq!(
+        pick_task_budget(Some("25000"), ProviderId::Custom, "claude-opus-5"),
+        None
+    );
+}
+
+#[test]
+fn anthropic_headers_add_task_budget_beta_only_when_enabled() {
+    let off = build_anthropic_headers("sk-ant-test", false, false).unwrap();
+    assert!(off.get("anthropic-beta").is_none());
+
+    let on = build_anthropic_headers("sk-ant-test", false, true).unwrap();
+    assert_eq!(on.get("anthropic-beta").unwrap(), "task-budgets-2026-03-13");
+}
+
+#[test]
+fn anthropic_headers_combine_thinking_and_task_budget_betas() {
+    let both = build_anthropic_headers("sk-ant-test", true, true).unwrap();
+    assert_eq!(
+        both.get("anthropic-beta").unwrap(),
+        "interleaved-thinking-2025-05-14,task-budgets-2026-03-13"
+    );
+    let thinking_only = build_anthropic_headers("sk-ant-test", true, false).unwrap();
+    assert_eq!(
+        thinking_only.get("anthropic-beta").unwrap(),
+        "interleaved-thinking-2025-05-14"
+    );
+}
+
+#[test]
+fn merge_task_budget_keeps_effort_in_output_config() {
+    let mut config = crate::claude::provider::ResolvedProviderConfig::resolve(
+        "claude-sonnet-5-5",
+        "token",
+        None,
+        Some(ProviderId::Anthropic),
+    );
+    config.effort = Some("low".to_string());
+    let mut body = build_anthropic_body(&config, &[sample_message("user", "hi")], None, true, true);
+    merge_task_budget(&mut body, 25_000);
+    assert_eq!(
+        body["output_config"],
+        serde_json::json!({ "effort": "low", "task_budget": { "type": "tokens", "total": 25000 } })
+    );
+
+    // No output_config yet (model without effort): the object is created.
+    let mut bare = serde_json::json!({ "model": "claude-haiku-5-5" });
+    merge_task_budget(&mut bare, 20_000);
+    assert_eq!(
+        bare["output_config"],
+        serde_json::json!({ "task_budget": { "type": "tokens", "total": 20000 } })
     );
 }
 
@@ -591,4 +786,18 @@ fn models_without_vision_get_a_note_instead_of_tool_images() {
         body["messages"][2]["content"][0]["content"][1]["type"],
         "image"
     );
+}
+
+#[test]
+fn mythos_takes_a_task_budget_like_fable() {
+    use crate::claude::provider::supports_task_budget;
+    for m in [
+        "claude-mythos-5",
+        "claude-mythos-5-1",
+        "claude-mythos-5-2",
+        "claude-fable-5-2",
+    ] {
+        assert!(supports_task_budget(m), "{m}");
+    }
+    assert!(!supports_task_budget("claude-mythos-6"));
 }
