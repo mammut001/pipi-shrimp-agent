@@ -66,7 +66,7 @@ pub fn validate_in_scope(
         // so a sibling like `workdir-evil` cannot pass the workdir check.
         if !is_within_dir(canonical, root) {
             return Err(AppError::FileError(format!(
-                "Access denied: path '{}' is outside the bound work directory '{}'",
+                "Access denied: path '{}' is outside the bound work directory '{}'. Use a path inside it (scratch files too); to use files elsewhere, start the session in a folder that contains both (pipishrimp -C <dir>).",
                 original_path,
                 root.display()
             )));
@@ -594,5 +594,239 @@ mod dangling_parent_tests {
         let got = resolve_path("L", Some(root.to_str().unwrap()));
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(got.unwrap(), root.join("deep/t.txt"));
+    }
+}
+
+/// `read_file` arguments as a model sometimes writes them: a range packed into `offset`
+/// (`"560, 590"`, `"[560, 590]"`, `"1, limit 1"`), a number as a string, or the range under another
+/// tool's names (`start`/`start_line`/`line`/`from`, `end`/`end_line`, `length`/`count`,
+/// `view_range: [a, b]`). Read as the offset and limit they mean instead of failing schema
+/// validation. A name is removed only when it was read (or offset/limit already said it); anything
+/// else, and any negative value, is left for the validator, which names it.
+pub fn coerce_read_range(args: &mut serde_json::Value) {
+    use serde_json::Value;
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    // The numbers in a string; `None` for a negative value ("-1"), which is not a range.
+    let numbers = |s: &str| -> Option<Vec<u64>> {
+        if s.trim_start().starts_with('-') {
+            return None;
+        }
+        Some(
+            s.split(|c: char| !c.is_ascii_digit())
+                .filter(|t| !t.is_empty())
+                .filter_map(|t| t.parse().ok())
+                .collect(),
+        )
+    };
+    let num = |v: &Value| -> Option<u64> {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+    };
+    let set =
+        |obj: &serde_json::Map<String, Value>, k: &str| obj.get(k).is_some_and(|v| !v.is_null());
+    // Lines `first..=last` as a limit; `None` when last is before first.
+    let span = |first: u64, last: u64| (last >= first).then(|| (last - first).saturating_add(1));
+
+    if let Some(Value::String(s)) = obj.get("limit").cloned() {
+        if let Some([n]) = numbers(&s).as_deref() {
+            obj.insert("limit".into(), (*n).into());
+        }
+    }
+    if let Some(Value::String(s)) = obj.get("offset").cloned() {
+        if let Some(nums) = numbers(&s) {
+            if let Some(&first) = nums.first() {
+                obj.insert("offset".into(), first.into());
+                if let (Some(&second), false) = (nums.get(1), set(obj, "limit")) {
+                    if s.to_ascii_lowercase().contains("limit") {
+                        obj.insert("limit".into(), second.into());
+                    } else if let Some(n) = span(first, second) {
+                        // "560, 590": lines 560 to 590.
+                        obj.insert("limit".into(), n.into());
+                    }
+                }
+            }
+        }
+    }
+
+    const START: &[&str] = &["start", "start_line", "line", "from"];
+    const END: &[&str] = &["end", "end_line"];
+    const LEN: &[&str] = &["length", "count"];
+    let mut read: Vec<&str> = Vec::new();
+    if let Some(Value::Array(r)) = obj.get("view_range").cloned() {
+        // The text-editor tool's [first, last]; last -1 means to the end.
+        if let (Some(a), Some(b)) = (r.first().and_then(num), r.get(1).and_then(Value::as_i64)) {
+            if !set(obj, "offset") {
+                obj.insert("offset".into(), a.into());
+            }
+            if !set(obj, "limit") && b >= 0 {
+                if let Some(n) = span(a.max(1), b as u64) {
+                    obj.insert("limit".into(), n.into());
+                }
+            }
+            read.push("view_range");
+        }
+    }
+    for k in START {
+        match obj.get(*k).and_then(num) {
+            Some(v) if !set(obj, "offset") => {
+                obj.insert("offset".into(), v.into());
+                read.push(k);
+            }
+            Some(_) => read.push(k),
+            None => {}
+        }
+    }
+    let first = obj.get("offset").and_then(num).unwrap_or(1).max(1);
+    for k in LEN {
+        match obj.get(*k).and_then(num) {
+            Some(n) if n > 0 && !set(obj, "limit") => {
+                obj.insert("limit".into(), n.into());
+                read.push(k);
+            }
+            Some(_) if set(obj, "limit") => read.push(k),
+            _ => {}
+        }
+    }
+    for k in END {
+        match obj.get(*k).and_then(num) {
+            Some(last) if !set(obj, "limit") => {
+                if let Some(n) = span(first, last) {
+                    obj.insert("limit".into(), n.into());
+                    read.push(k);
+                }
+            }
+            Some(_) => read.push(k),
+            None => {}
+        }
+    }
+    obj.retain(|k, _| !read.contains(&k.as_str()));
+}
+
+#[cfg(test)]
+mod coerce_tests {
+    use super::coerce_read_range;
+    use serde_json::json;
+
+    fn c(v: serde_json::Value) -> serde_json::Value {
+        let mut v = v;
+        coerce_read_range(&mut v);
+        v
+    }
+
+    #[test]
+    fn other_names_for_the_range() {
+        let r = |v| c(v);
+        assert_eq!(
+            r(json!({"path": "a", "offset": 276, "length": 70})),
+            json!({"path": "a", "offset": 276, "limit": 70})
+        );
+        assert_eq!(
+            r(json!({"path": "a", "offset": 10, "end": 19})),
+            json!({"path": "a", "offset": 10, "limit": 10})
+        );
+        // The start under another name is kept with its end (not read from line 1).
+        assert_eq!(
+            r(json!({"path": "a", "start": 100, "end": 150})),
+            json!({"path": "a", "offset": 100, "limit": 51})
+        );
+        assert_eq!(
+            r(json!({"path": "a", "start_line": 400, "end_line": 450})),
+            json!({"path": "a", "offset": 400, "limit": 51})
+        );
+        assert_eq!(
+            r(json!({"path": "a", "line": 400})),
+            json!({"path": "a", "offset": 400})
+        );
+        assert_eq!(
+            r(json!({"path": "a", "view_range": [400, 450]})),
+            json!({"path": "a", "offset": 400, "limit": 51})
+        );
+        assert_eq!(
+            r(json!({"path": "a", "view_range": [400, -1]})),
+            json!({"path": "a", "offset": 400})
+        );
+        // A valid limit wins over the junk next to it (both seen in bench runs).
+        assert_eq!(
+            r(json!({"path": "a", "offset": 276, "length": 70, "limit": 60})),
+            json!({"path": "a", "offset": 276, "limit": 60})
+        );
+        assert_eq!(
+            r(json!({"path": "a", "offset": 285, "end": 0, "limit": 30})),
+            json!({"path": "a", "offset": 285, "limit": 30})
+        );
+    }
+
+    #[test]
+    fn what_is_not_understood_is_left_for_the_validator() {
+        // An unknown key stays, so the schema error names it.
+        assert_eq!(
+            c(json!({"path": "a", "offset": 325, "t": 0, "limit": 120})),
+            json!({"path": "a", "offset": 325, "t": 0, "limit": 120})
+        );
+        // An end before the start is not a range.
+        assert_eq!(
+            c(json!({"path": "a", "offset": 50, "end": 3})),
+            json!({"path": "a", "offset": 50, "end": 3})
+        );
+        // Negative values are not ranges and keep their sign.
+        assert_eq!(
+            c(json!({"path": "a", "limit": "-1"})),
+            json!({"path": "a", "limit": "-1"})
+        );
+        assert_eq!(
+            c(json!({"path": "a", "offset": "-50"})),
+            json!({"path": "a", "offset": "-50"})
+        );
+        // No overflow at the extremes.
+        assert_eq!(
+            c(json!({"path": "a", "offset": 0, "end": u64::MAX})),
+            json!({"path": "a", "offset": 0, "limit": u64::MAX})
+        );
+        assert_eq!(
+            c(json!({"path": "a", "offset": format!("0, {}", u64::MAX)})),
+            json!({"path": "a", "offset": 0, "limit": u64::MAX})
+        );
+    }
+
+    #[test]
+    fn a_range_packed_into_offset_is_read_as_a_range() {
+        assert_eq!(
+            c(json!({"path": "a", "offset": "560, 590"})),
+            json!({"path": "a", "offset": 560, "limit": 31})
+        );
+        assert_eq!(
+            c(json!({"path": "a", "offset": "[560, 590]"})),
+            json!({"path": "a", "offset": 560, "limit": 31})
+        );
+        assert_eq!(
+            c(json!({"path": "a", "offset": "1, limit 1"})),
+            json!({"path": "a", "offset": 1, "limit": 1})
+        );
+        assert_eq!(
+            c(json!({"path": "a", "offset": "40"})),
+            json!({"path": "a", "offset": 40})
+        );
+        assert_eq!(
+            c(json!({"path": "a", "limit": "20"})),
+            json!({"path": "a", "limit": 20})
+        );
+    }
+
+    #[test]
+    fn an_explicit_limit_wins_and_nonsense_is_left_for_the_validator() {
+        assert_eq!(
+            c(json!({"path": "a", "offset": "10, 90", "limit": 5})),
+            json!({"path": "a", "offset": 10, "limit": 5})
+        );
+        assert_eq!(
+            c(json!({"path": "a", "offset": "start"})),
+            json!({"path": "a", "offset": "start"})
+        );
+        assert_eq!(
+            c(json!({"path": "a", "offset": 3})),
+            json!({"path": "a", "offset": 3})
+        );
     }
 }

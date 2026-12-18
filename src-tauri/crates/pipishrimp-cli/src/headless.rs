@@ -297,6 +297,14 @@ pub async fn run_headless<O: Write, E: Write>(
 ) -> i32 {
     let started = Instant::now();
     let human = !opts.json;
+    // `-q` at a terminal: one line a minute on stderr, so a quiet run that is still working is not
+    // taken for a hung one. Never when stderr is captured (scripts, CI): -q stays silent there.
+    let calls_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _heartbeat = {
+        use std::io::IsTerminal;
+        (opts.quiet && human && std::io::stderr().is_terminal())
+            .then(|| Heartbeat::start(calls_seen.clone()))
+    };
     let mut rep = Reporter {
         out,
         err,
@@ -477,7 +485,7 @@ pub async fn run_headless<O: Write, E: Write>(
             };
             let Some(env) = next else { break };
             if opts.json {
-                if let Ok(line) = serde_json::to_string(&env) {
+                if let Ok(line) = json_event_line(&env) {
                     let _ = writeln!(rep.out, "{line}");
                 }
             }
@@ -567,6 +575,7 @@ pub async fn run_headless<O: Write, E: Write>(
                     }
                     last_text.clear();
                     tool_calls += 1;
+                    calls_seen.store(tool_calls, std::sync::atomic::Ordering::Relaxed);
                     if let Some(p) = written_path(&tool.name, &tool.arguments) {
                         write_paths.insert(tool.id.clone(), p);
                     }
@@ -1270,6 +1279,11 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(v["type"], "text_delta");
         assert_eq!(v["seq"], 1);
+        // Every event line carries the time it was received (Unix ms); the result record has durationMs.
+        let ts = v["ts"].as_u64().unwrap();
+        assert!(ts > 1_700_000_000_000, "{v}");
+        let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert!(second["ts"].as_u64().unwrap() >= ts, "{second}");
         let last: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
         assert_eq!(last["type"], "result");
         assert_eq!(last["result"], "x");
@@ -2108,5 +2122,82 @@ more",
         )
         .await;
         assert!(!err.contains('\u{2248}'), "{err}");
+    }
+}
+
+/// How often a quiet run says it is still working.
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(60);
+
+/// The stderr heartbeat of `run -q` at a terminal; stops when dropped (the run ended).
+/// One `--json` event line: the event as the core sent it plus `ts`, the Unix time in milliseconds
+/// when this run received it, so idle gaps and slow tools can be read from the log alone (BL-013).
+fn json_event_line<T: serde::Serialize>(env: &T) -> serde_json::Result<String> {
+    let mut v = serde_json::to_value(env)?;
+    if let Some(obj) = v.as_object_mut() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        obj.insert("ts".into(), ts.into());
+    }
+    serde_json::to_string(&v)
+}
+
+struct Heartbeat(tokio::task::JoinHandle<()>);
+
+impl Heartbeat {
+    fn start(calls: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        let started = Instant::now();
+        Self(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(HEARTBEAT_EVERY);
+            // After Ctrl-Z and fg, one line, not one per missed minute.
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            tick.tick().await; // the first tick is immediate
+            loop {
+                tick.tick().await;
+                let n = calls.load(std::sync::atomic::Ordering::Relaxed);
+                eprintln!("{}", heartbeat_line(started.elapsed(), n));
+            }
+        }))
+    }
+}
+
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn heartbeat_line(elapsed: Duration, tool_calls: usize) -> String {
+    let calls = if tool_calls == 1 {
+        "1 tool call".to_string()
+    } else {
+        format!("{tool_calls} tool calls")
+    };
+    format!(
+        "pipishrimp: still working ({}, {calls})",
+        fmt_elapsed(elapsed.as_millis() as u64, false)
+    )
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::*;
+
+    #[test]
+    fn the_heartbeat_line_says_how_long_and_how_many_tool_calls() {
+        let l = heartbeat_line(Duration::from_secs(125), 7);
+        assert!(l.starts_with("pipishrimp: still working ("), "{l}");
+        assert!(l.ends_with(", 7 tool calls)"), "{l}");
+        assert!(heartbeat_line(Duration::from_secs(60), 1).ends_with(", 1 tool call)"));
+    }
+
+    #[tokio::test]
+    async fn the_heartbeat_stops_when_the_run_ends() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = Heartbeat::start(calls);
+        let task = h.0.abort_handle();
+        drop(h);
+        tokio::task::yield_now().await;
+        assert!(task.is_finished());
     }
 }

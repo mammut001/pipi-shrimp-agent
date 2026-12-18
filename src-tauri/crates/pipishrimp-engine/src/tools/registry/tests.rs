@@ -431,3 +431,110 @@ async fn search_files_takes_several_paths_and_multiline_patterns() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A range packed into read_file's `offset` used to fail the call (bench v2 traces, 2026-12-10).
+#[tokio::test]
+async fn read_file_range_packed_into_offset_is_understood() {
+    let mut registry = ToolRegistry::new();
+    register_builtin_tools(&mut registry);
+    let work_dir = std::env::temp_dir().join(format!("pipi-registry-lenient-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(work_dir.join("src")).unwrap();
+    let lines: String = (1..=50).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(work_dir.join("src/a.py"), &lines).unwrap();
+    let wd = work_dir.to_string_lossy().to_string();
+
+    let mut request = make_request(
+        "read_file",
+        serde_json::json!({"path": "src/a.py", "offset": "10, 12"}),
+    );
+    request.work_dir = Some(wd);
+    request.source = super::super::ToolExecutionSource::AssistantToolCall;
+    let r = registry.execute_with_context(&request, None).await.unwrap();
+    assert!(!r.is_error, "{}", r.content);
+    assert!(
+        r.content.starts_with("line 10\nline 11\nline 12\n"),
+        "{}",
+        r.content
+    );
+    assert!(!r.content.contains("line 13\n"), "{}", r.content);
+
+    let _ = std::fs::remove_dir_all(work_dir);
+}
+
+#[tokio::test]
+async fn execute_command_accepts_a_plain_timeout() {
+    let mut registry = ToolRegistry::new();
+    register_builtin_tools(&mut registry);
+    let work_dir = std::env::temp_dir().join(format!("pipi-registry-timeout-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let wd = work_dir.to_string_lossy().to_string();
+    for timeout in [
+        serde_json::json!(600),
+        serde_json::json!(120000),
+        serde_json::json!("30"),
+    ] {
+        let mut request = make_request(
+            "execute_command",
+            serde_json::json!({"command": "echo timeout-ok", "timeout": timeout}),
+        );
+        request.work_dir = Some(wd.clone());
+        request.source = super::super::ToolExecutionSource::AssistantToolCall;
+        let r = registry.execute_with_context(&request, None).await.unwrap();
+        assert!(!r.is_error, "{timeout}: {}", r.content);
+        assert!(r.content.contains("timeout-ok"), "{}", r.content);
+    }
+    let _ = std::fs::remove_dir_all(work_dir);
+}
+
+#[tokio::test]
+async fn an_approved_command_with_a_plain_timeout_still_matches_its_approval() {
+    // The preview records the approved arguments; validation rewrites `timeout` to `timeoutSecs`.
+    // Both must see the same arguments, or the approved call fails as an approval mismatch.
+    let mut registry = ToolRegistry::new();
+    register_builtin_tools(&mut registry);
+    let work_dir = std::env::temp_dir().join(format!("pipi-registry-appr-to-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let args = serde_json::json!({"command": "sleep 0", "timeout": 120000});
+    let mut request = make_request("execute_command", args.clone());
+    request.work_dir = Some(work_dir.to_string_lossy().to_string());
+    request.source = super::super::ToolExecutionSource::AssistantToolCall;
+    let preview = crate::tools::execution_policy::preview_request_policy(
+        &request,
+        &args,
+        Some("session-appr-to"),
+    )
+    .unwrap();
+    assert_eq!(preview.decision, "awaiting_confirmation");
+    request.approval_token = preview.approval_token;
+    let r = registry
+        .execute_with_context(&request, Some("session-appr-to"))
+        .await
+        .unwrap();
+    assert!(!r.is_error, "{}", r.content);
+    let _ = std::fs::remove_dir_all(work_dir);
+}
+
+#[tokio::test]
+async fn searching_a_missing_path_says_so_plainly() {
+    let mut registry = ToolRegistry::new();
+    register_builtin_tools(&mut registry);
+    let work_dir = std::env::temp_dir().join(format!("pipi-registry-missing-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(work_dir.join("src/utils")).unwrap();
+    for tool in ["search_files", "grep_files"] {
+        let mut request = make_request(
+            tool,
+            serde_json::json!({"pattern": "x", "path": "src/utils.rs"}),
+        );
+        request.work_dir = Some(work_dir.to_string_lossy().to_string());
+        request.source = super::super::ToolExecutionSource::AssistantToolCall;
+        let r = registry.execute_with_context(&request, None).await.unwrap();
+        assert!(r.is_error, "{tool}: {}", r.content);
+        assert!(
+            r.content
+                .contains("No such file or folder: src/utils.rs. Similar names there: src/utils/"),
+            "{tool}: {}",
+            r.content
+        );
+    }
+    let _ = std::fs::remove_dir_all(work_dir);
+}
