@@ -24,7 +24,7 @@ function DrawerBody({ coreSessionId, agentId }: { coreSessionId: string; agentId
       role="complementary"
       aria-label={w.profile ?? t(`orch.role.${w.role}` as 'orch.role.general')}
       data-testid="worker-drawer"
-      className="orch-slide flex max-h-[480px] flex-col overflow-y-auto border-t border-[#e9e9e7] p-3"
+      className="orch-slide flex h-full min-h-0 flex-col overflow-y-auto border-t border-[#e9e9e7] p-3"
     >
       <button
         type="button"
@@ -51,7 +51,9 @@ function DrawerBody({ coreSessionId, agentId }: { coreSessionId: string; agentId
         {w.costUsd != null && <span className="text-[11px] tabular-nums text-amber-700">{formatUsd(w.costUsd)}</span>}
       </header>
       <Section title={t('orch.drawer.task')}>
-        <p className="whitespace-pre-wrap break-words text-xs text-[#2f251a]">{w.task}</p>
+        <p className="max-h-28 overflow-y-auto whitespace-pre-wrap break-words text-xs text-[#2f251a]" data-testid="drawer-task">
+          {w.task}
+        </p>
       </Section>
       <Section title={t('orch.drawer.now')}>
         {w.lastActivity ? (
@@ -66,12 +68,12 @@ function DrawerBody({ coreSessionId, agentId }: { coreSessionId: string; agentId
       <Section title={t('orch.drawer.activity')}>
         <ActivityTimeline w={w} />
       </Section>
-      <Section title={t('orch.drawer.transcript')}>
+      <Section title={t('orch.drawer.transcript')} grow>
         <Transcript w={w} />
       </Section>
       <Section title={t('orch.drawer.summary')}>
         {w.summary ? (
-          <p className="whitespace-pre-wrap break-words text-xs text-[#2f251a]" data-testid="drawer-summary">
+          <p className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words text-xs text-[#2f251a]" data-testid="drawer-summary">
             {w.summary}
           </p>
         ) : (

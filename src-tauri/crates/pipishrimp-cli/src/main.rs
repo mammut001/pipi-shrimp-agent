@@ -818,9 +818,16 @@ async fn real_main(cli: Cli) -> i32 {
         Some(Command::Serve) => {
             // stdout carries the protocol; diagnostics go to stderr.
             report(async {
-                pipishrimp_runtime::serve_engine(tokio::io::stdin(), tokio::io::stdout())
-                    .await
-                    .map_err(Into::into)
+                // The desktop's Agents panel settings live in config.toml, shared with the CLI.
+                let config =
+                    std::sync::Arc::new(pipishrimp_cli::serve_config::SavedConfigStore::load());
+                pipishrimp_runtime::serve_engine_with_config(
+                    tokio::io::stdin(),
+                    tokio::io::stdout(),
+                    Some(config),
+                )
+                .await
+                .map_err(Into::into)
             })
             .await
         }

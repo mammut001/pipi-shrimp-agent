@@ -861,7 +861,7 @@ impl Orchestrator {
                 },
             }
         };
-        throttle.flush();
+        throttle.flush_final();
 
         let usage = rt.last_turn_usage(&w.session_id);
         self.set_usage(&w, usage);
@@ -1303,6 +1303,13 @@ impl<'a> Throttle<'a> {
             self.emit(kind, line);
         } else {
             self.pending = Some((kind, line));
+        }
+    }
+    /// The worker's last line, whatever the spacing: nothing comes after it to carry it (a
+    /// reply streamed in one burst used to leave its first fragment as the last activity).
+    fn flush_final(&mut self) {
+        if let Some((k, l)) = self.pending.take() {
+            self.emit(k, l);
         }
     }
     fn flush(&mut self) {

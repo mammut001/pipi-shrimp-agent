@@ -25,6 +25,6 @@ pub use plugin_mcp::PluginMcpToolExecutor;
 pub use plugin_provider::PluginProviderHost;
 pub use pricing::EnginePricing;
 pub use provider::{ProviderConfig, ProviderStyle, SharedProvider};
-pub use serve::{engine_deps, serve_engine, serve_with_deps};
+pub use serve::{engine_deps, serve_engine, serve_engine_with_config, serve_with_deps};
 pub use store::SqliteSessionStore;
 pub use tools::EngineToolExecutor;
