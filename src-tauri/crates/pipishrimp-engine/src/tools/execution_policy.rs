@@ -148,7 +148,7 @@ impl ApprovalConsumeOutcome {
                     "Approval token identity mismatch ({}).",
                     fields.join(", ")
                 );
-                if fields.iter().any(|field| *field == "session_id") {
+                if fields.contains(&"session_id") {
                     detail.push_str(&format!(
                         " stored_session_prefix={} expected_session_prefix={}",
                         stored_session_prefix.as_deref().unwrap_or("<none>"),

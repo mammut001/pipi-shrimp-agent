@@ -94,7 +94,7 @@ async fn execute_single(
 ) -> ToolCallResult {
     // Emit tool-start event
     if let Some(w) = window {
-        let _ = w.emit(
+        w.emit(
             "tool-start",
             serde_json::json!({
                 "session_id": session_id,
@@ -110,7 +110,7 @@ async fn execute_single(
         Ok(tool_result) => {
             // Emit tool-complete event
             if let Some(w) = window {
-                let _ = w.emit(
+                w.emit(
                     "tool-complete",
                     serde_json::json!({
                         "session_id": session_id,
@@ -131,7 +131,7 @@ async fn execute_single(
                 Some(classify_tool_error_code(&e.to_string()).to_string()),
             );
             if let Some(w) = window {
-                let _ = w.emit(
+                w.emit(
                     "tool-error",
                     serde_json::json!({
                         "session_id": session_id,

@@ -35,17 +35,17 @@ jobs:
           key: cli-crates
       - name: Format
         working-directory: src-tauri
-        run: cargo fmt -p pipishrimp-protocol -p pipishrimp-core -p pipishrimp-runtime -p pipishrimp-cli -p pipishrimp-plugins -- --check
+        run: cargo fmt -p pipishrimp-protocol -p pipishrimp-core -p pipishrimp-runtime -p pipishrimp-cli -p pipishrimp-plugins -p pipishrimp-engine -- --check
       - name: Clippy
         working-directory: src-tauri
-        run: cargo clippy --no-deps -p pipishrimp-protocol -p pipishrimp-core -p pipishrimp-runtime -p pipishrimp-cli -p pipishrimp-plugins --all-targets -- -D warnings
+        run: cargo clippy --no-deps -p pipishrimp-protocol -p pipishrimp-core -p pipishrimp-runtime -p pipishrimp-cli -p pipishrimp-plugins -p pipishrimp-engine --all-targets -- -D warnings
       - name: Test
         working-directory: src-tauri
         run: cargo test -p pipishrimp-protocol -p pipishrimp-core -p pipishrimp-runtime -p pipishrimp-cli -p pipishrimp-plugins
-      - name: Test the command memory watchdog
+      - name: Test the engine (tools, file operations, request building, memory watchdog)
         working-directory: src-tauri
-        # Its tests fake a 512 MB machine; the hogs they start cap themselves at 600 MB.
-        run: cargo test -p pipishrimp-engine --lib -- memory_guard memory_watchdog
+        # The memory watchdog tests fake a 512 MB machine; the hogs they start cap themselves at 600 MB.
+        run: cargo test -p pipishrimp-engine
       - name: CLI must not link desktop-only stacks
         working-directory: src-tauri
         run: |

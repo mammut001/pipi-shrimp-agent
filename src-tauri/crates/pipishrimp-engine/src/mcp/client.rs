@@ -163,6 +163,12 @@ pub struct MCPClientManager {
     connections: HashMap<String, MCPConnection>,
 }
 
+impl Default for MCPClientManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MCPClientManager {
     pub fn new() -> Self {
         Self {

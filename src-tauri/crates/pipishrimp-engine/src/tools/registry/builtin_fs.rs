@@ -42,26 +42,6 @@ fn render_listing(mut entries: Vec<String>) -> String {
     )
 }
 
-#[cfg(test)]
-mod listing_tests {
-    use super::render_listing;
-
-    #[test]
-    fn a_big_listing_is_capped_with_counts() {
-        let small: Vec<String> = (0..300).map(|i| format!("📄 f{i:05}.jpg")).collect();
-        assert_eq!(render_listing(small.clone()), small.join("\n"));
-        let mut big: Vec<String> = (0..12_000).map(|i| format!("📄 f{i:05}.jpg")).collect();
-        big.push("📁 raw".to_string());
-        let out = render_listing(big);
-        assert_eq!(out.lines().count(), 301);
-        assert!(
-            out.ends_with("[300 of 12001 entries shown; in all: 12000 *.jpg, 1 folders. Use glob_search or a narrower path to see the rest.]"),
-            "{}",
-            out.lines().last().unwrap()
-        );
-    }
-}
-
 pub(super) fn register_filesystem_tools(registry: &mut ToolRegistry) {
     // --- read_file ---
     registry.register(
@@ -251,4 +231,24 @@ pub(super) fn register_filesystem_tools(registry: &mut ToolRegistry) {
             }),
         },
     );
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::render_listing;
+
+    #[test]
+    fn a_big_listing_is_capped_with_counts() {
+        let small: Vec<String> = (0..300).map(|i| format!("📄 f{i:05}.jpg")).collect();
+        assert_eq!(render_listing(small.clone()), small.join("\n"));
+        let mut big: Vec<String> = (0..12_000).map(|i| format!("📄 f{i:05}.jpg")).collect();
+        big.push("📁 raw".to_string());
+        let out = render_listing(big);
+        assert_eq!(out.lines().count(), 301);
+        assert!(
+            out.ends_with("[300 of 12001 entries shown; in all: 12000 *.jpg, 1 folders. Use glob_search or a narrower path to see the rest.]"),
+            "{}",
+            out.lines().last().unwrap()
+        );
+    }
 }

@@ -202,7 +202,7 @@ pub async fn list_sessions_service() -> AppResult<Vec<SessionData>> {
         });
     }
 
-    result.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+    result.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
     Ok(result)
 }
 

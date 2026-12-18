@@ -238,7 +238,6 @@ impl ToolCallResult {
         status: ToolTerminalStatus,
         error_code: Option<String>,
     ) -> Self {
-        let status = status;
         Self {
             id: id.into(),
             name: name.into(),

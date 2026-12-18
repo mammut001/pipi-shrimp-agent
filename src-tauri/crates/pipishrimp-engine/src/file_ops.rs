@@ -333,8 +333,8 @@ pub fn elision_marker(text: &str) -> Option<&str> {
             .trim_end_matches("-->")
             .trim();
         let body = body
-            .trim_start_matches(|c: char| matches!(c, '/' | '*' | '!' | '[' | '(' | ' '))
-            .trim_end_matches(|c: char| matches!(c, ']' | ')' | ' '));
+            .trim_start_matches(['/', '*', '!', '[', '(', ' '])
+            .trim_end_matches([']', ')', ' ']);
         let lower = body.to_ascii_lowercase();
         // `... existing code` or `existing code ...`: the ellipsis frames the comment.
         (lower.starts_with("...")

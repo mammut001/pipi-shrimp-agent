@@ -172,8 +172,8 @@ pub async fn send_request_impl(
     // Request-scoped extra tool definitions (tools defined by the caller, not in the catalog).
     if !no_tools
         && config.capabilities.supports_tool_calls
-        && !(config.api_format == super::ApiFormat::OpenAI
-            && !config.capabilities.supports_tool_openai)
+        && (config.api_format != super::ApiFormat::OpenAI
+            || config.capabilities.supports_tool_openai)
     {
         if let Ok(extras) = super::tool_catalog::EXTRA_TOOLS.try_with(|e| e.clone()) {
             if !extras.is_empty() {
