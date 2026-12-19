@@ -33,7 +33,7 @@ pub fn info_lines(paths: &Paths, s: &PluginStatus, out: &mut dyn Write) {
             .unwrap_or_else(|| "not started".to_string());
         let _ = writeln!(
             out,
-            "      state:   {state} (servers start on first use in a session, and are not restarted once failed)"
+            "      state:   {state} (servers start on first use in a session; one that stops is restarted on the next call, at most 3 times in 5 minutes, then it stays failed until a new session)"
         );
         let log = log_path(paths, &s.name, &d.name);
         let size = std::fs::metadata(&log).map(|m| m.len()).ok();
