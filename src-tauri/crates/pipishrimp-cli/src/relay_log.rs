@@ -171,6 +171,12 @@ impl RunLog {
         self.save();
     }
 
+    /// Add one fact about the whole run to `run.json`.
+    pub fn set(&mut self, key: &str, value: Value) {
+        self.run[key] = value;
+        self.save();
+    }
+
     pub fn finish(&mut self, accepted: bool) {
         self.run["finished"] = Value::Bool(true);
         self.run["accepted"] = Value::Bool(accepted);
