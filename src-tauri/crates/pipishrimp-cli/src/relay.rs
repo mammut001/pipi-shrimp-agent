@@ -28,6 +28,8 @@ pub struct RelayOptions {
     pub repo: PathBuf,
     /// Where the record of this run goes (`None`: no record). See [`crate::relay_log`].
     pub log_root: Option<PathBuf>,
+    /// Untracked paths of the user's checkout (`node_modules`, `.venv`) to link into the worktree.
+    pub link: Vec<String>,
 }
 
 /// The prompt for stage `stage` (2 or later): the task, then facts, then the previous agent's claim.
@@ -123,6 +125,51 @@ fn ignored_entries(dir: &std::path::Path) -> std::collections::BTreeSet<String> 
     .collect()
 }
 
+/// Link `name` (a relative path inside the user's checkout, e.g. `node_modules`) into the worktree,
+/// and keep it out of the relay branch. The agent works on the user's real copy of it.
+#[cfg(unix)]
+fn link_into(wt: &Worktree, name: &str) -> Result<(), String> {
+    let rel = std::path::Path::new(name);
+    if name.trim().is_empty()
+        || rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err("must be a relative path inside the repository (no `..`)".into());
+    }
+    let src = wt.repo.join(rel);
+    if !src.exists() {
+        return Err(format!("{} does not exist", src.display()));
+    }
+    let dst = wt.path.join(rel);
+    if dst.symlink_metadata().is_ok() {
+        return Err(
+            "is already in the repository's last commit, so there is nothing to link".into(),
+        );
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::os::unix::fs::symlink(&src, &dst).map_err(|e| e.to_string())?;
+    let exclude = git(&wt.path, &["rev-parse", "--git-path", "info/exclude"]);
+    let exclude = wt.path.join(exclude.trim());
+    if let Some(parent) = exclude.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&exclude)
+        .map_err(|e| e.to_string())?;
+    writeln!(f, "/{name}").map_err(|e| e.to_string())
+}
+
+#[cfg(not(unix))]
+fn link_into(_wt: &Worktree, _name: &str) -> Result<(), String> {
+    Err("not supported on this platform".into())
+}
+
 fn note_log<W: Write>(w: &mut W, log: &Option<RunLog>) {
     if let Some(log) = log {
         let _ = writeln!(
@@ -160,6 +207,17 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
     };
     if !git(&wt.repo, &["status", "--porcelain"]).trim().is_empty() {
         let _ = writeln!(w, "note: uncommitted changes in your checkout are not part of the relay (it starts from the last commit)");
+    }
+    for name in &opts.link {
+        if let Err(e) = link_into(&wt, name) {
+            let _ = writeln!(w, "relay: --link {name}: {e}");
+            git(
+                &wt.repo,
+                &["worktree", "remove", "--force", &wt.path.to_string_lossy()],
+            );
+            git(&wt.repo, &["branch", "-D", &wt.branch]);
+            return 2;
+        }
     }
     // Started from a subdirectory (a package of a monorepo): the agent and the acceptance command
     // work in the same subdirectory of the worktree, as they would in the user's checkout.
@@ -435,6 +493,7 @@ mod tests {
             stage_timeout: timeout,
             repo: repo.to_path_buf(),
             log_root: None,
+            link: Vec::new(),
         }
     }
 
@@ -866,6 +925,48 @@ mod tests {
             !text.contains("before any agent ran") && !text.contains("could not run"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn link_makes_untracked_dependencies_visible_without_committing_them() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "cat deps/x > state.txt");
+        let r = repo();
+        std::fs::create_dir_all(r.path().join("deps")).unwrap();
+        std::fs::write(r.path().join("deps/x"), "fixed").unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.link = vec!["deps".into()];
+        let mut out = Vec::new();
+        assert_eq!(
+            run(&mut out, bin.path().as_os_str(), &o),
+            0,
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+        let branch = git(r.path(), &["branch", "--list", "relay/*"])
+            .trim()
+            .trim_start_matches(['*', '+', ' '])
+            .to_string();
+        let files = git(r.path(), &["ls-tree", "-r", "--name-only", &branch]);
+        assert!(
+            !files.contains("deps"),
+            "the link must not be committed: {files}"
+        );
+        // refused: outside the repository, or missing
+        for bad in ["../x", "/etc", "nope"] {
+            let r = repo();
+            let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+            o.link = vec![bad.into()];
+            let mut out = Vec::new();
+            assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 2, "{bad}");
+            assert!(String::from_utf8(out).unwrap().contains("--link"), "{bad}");
+            assert!(
+                git(r.path(), &["branch", "--list", "relay/*"])
+                    .trim()
+                    .is_empty(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

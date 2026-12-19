@@ -403,6 +403,9 @@ enum Command {
         /// Seconds each agent may take
         #[arg(long, default_value_t = 900)]
         stage_timeout: u64,
+        /// Untracked paths of your checkout to link into the worktree (e.g. `node_modules,.venv`); the agent sees your real copy
+        #[arg(long, value_delimiter = ',')]
+        link: Vec<String>,
     },
     /// Look at recorded `relay` runs: a list, or one run's stages and the end of its failed logs
     #[command(name = "relay-log")]
@@ -738,6 +741,7 @@ async fn real_main(cli: Cli) -> i32 {
             chain,
             accept,
             stage_timeout,
+            link,
         }) => {
             let task = if prompt == "-" {
                 let mut text = String::new();
@@ -754,6 +758,7 @@ async fn real_main(cli: Cli) -> i32 {
                 stage_timeout: std::time::Duration::from_secs(stage_timeout),
                 repo: std::env::current_dir().unwrap_or_default(),
                 log_root: pipishrimp_cli::relay_log::default_root(),
+                link,
             };
             std::process::exit(pipishrimp_cli::relay::run(
                 &mut std::io::stdout(),
