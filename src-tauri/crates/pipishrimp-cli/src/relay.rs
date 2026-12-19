@@ -121,8 +121,57 @@ fn ignored_entries(dir: &std::path::Path) -> std::collections::BTreeSet<String> 
         ],
     )
     .lines()
+    .filter(|l| !l.starts_with("fatal:") && !l.starts_with("error:"))
     .map(str::to_string)
     .collect()
+}
+
+/// Things on the relay branch the user should look at before merging: a git repository inside the
+/// project (committed only as a submodule pointer), a symlink that leaves the repository, a huge file.
+fn review_notes(dir: &std::path::Path, from: &str) -> Vec<String> {
+    const BIG: u64 = 10 * 1024 * 1024;
+    let mut out = Vec::new();
+    for line in git(dir, &["diff", "--raw", "--no-renames", from, "HEAD"]).lines() {
+        // ":100644 100644 <old sha> <new sha> M<TAB><path>"
+        let Some((meta, path)) = line.split_once('\t') else {
+            continue;
+        };
+        let f: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+        if f.len() < 5 || f[4].starts_with('D') {
+            continue;
+        }
+        let (mode, sha) = (f[1], f[3]);
+        match mode {
+            "160000" => out.push(format!(
+                "note: {path} is a git repository inside the project; it is on the branch only as a submodule pointer, not its files"
+            )),
+            "120000" => {
+                let target = git(dir, &["cat-file", "-p", sha]);
+                let t = target.trim();
+                if t.starts_with('/') || t.split('/').any(|c| c == "..") {
+                    out.push(format!(
+                        "note: {path} is a symlink to {t}, outside the repository"
+                    ));
+                }
+            }
+            _ => {
+                let size = git(dir, &["cat-file", "-s", sha])
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(0);
+                if size > BIG {
+                    out.push(format!(
+                        "note: {path} is {} MB and is now on the relay branch",
+                        size / (1024 * 1024)
+                    ));
+                }
+            }
+        }
+        if out.len() >= 5 {
+            break;
+        }
+    }
+    out
 }
 
 /// Link `name` (a relative path inside the user's checkout, e.g. `node_modules`) into the worktree,
@@ -338,7 +387,13 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
         };
         // Whatever the agent did with branches (made its own, committed itself, went detached),
         // make the relay branch hold its work: that is the branch the user is told to merge.
-        let settled = wt.settle(&before, &format!("relay stage {stage}: {}", f.agent.binary));
+        // An agent that deleted its worktree (or the .git inside it) leaves nothing to take.
+        let worktree_gone = !wt.path.join(".git").exists();
+        let settled = if worktree_gone {
+            Settled::Unrelated
+        } else {
+            wt.settle(&before, &format!("relay stage {stage}: {}", f.agent.binary))
+        };
         let taken = !matches!(
             settled,
             Settled::UserBranch(_) | Settled::Unrelated | Settled::CommitFailed
@@ -388,6 +443,9 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
             Settled::UserBranch(b) => Some(format!(
                 "note: {name} switched its worktree to your branch {b}; nothing was committed there and nothing was taken from it"
             )),
+            Settled::Unrelated if worktree_gone => Some(format!(
+                "note: {name} deleted its worktree (or the .git folder in it); nothing could be taken from it"
+            )),
             Settled::Unrelated => Some(format!(
                 "note: {name} left its worktree on a commit that does not come from where it started; nothing was taken from it"
             )),
@@ -397,6 +455,11 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
         };
         if let Some(n) = &settle_note {
             let _ = writeln!(w, "{n}");
+        }
+        if taken && !worktree_gone {
+            for n in review_notes(&wt.path, &tip_before) {
+                let _ = writeln!(w, "{n}");
+            }
         }
         // Files the agent made that the project's .gitignore hides are not committed: they are in
         // the worktree (so the acceptance command may pass on them) but not on the relay branch.
@@ -1002,6 +1065,40 @@ mod tests {
         assert!(git(r.path(), &["branch", "--list", "relay/*"])
             .trim()
             .is_empty());
+    }
+
+    #[test]
+    fn things_to_look_at_before_merging_are_called_out() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "echo fixed > state.txt; head -c 11000000 /dev/zero > big.bin; ln -s /etc/passwd leak; mkdir sub; (cd sub; git init -q; echo a > f; git add f; git -c user.email=a@a -c user.name=a commit -qm x)",
+        );
+        let r = repo();
+        let mut out = Vec::new();
+        let o = opts(r.path(), &["agy"], Duration::from_secs(30));
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("big.bin is 10 MB"), "{text}");
+        assert!(text.contains("leak is a symlink to /etc/passwd"), "{text}");
+        assert!(
+            text.contains("sub is a git repository inside the project"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_agent_that_deletes_its_git_folder_is_named_not_blamed_on_the_commit() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt; rm -rf .git");
+        let r = repo();
+        let mut out = Vec::new();
+        let o = opts(r.path(), &["agy"], Duration::from_secs(30));
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("deleted its worktree"), "{text}");
+        assert!(!text.contains("fatal:"), "{text}");
     }
 
     #[test]
