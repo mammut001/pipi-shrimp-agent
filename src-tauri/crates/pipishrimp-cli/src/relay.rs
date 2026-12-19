@@ -89,6 +89,23 @@ fn resolve_chain<'a>(chain: &[String], found: &'a [Found]) -> Result<Vec<&'a Fou
     Ok(out)
 }
 
+/// Files and directories git ignores in the worktree (untracked, so never committed).
+fn ignored_entries(dir: &std::path::Path) -> std::collections::BTreeSet<String> {
+    git(
+        dir,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+        ],
+    )
+    .lines()
+    .map(str::to_string)
+    .collect()
+}
+
 fn note_log<W: Write>(w: &mut W, log: &Option<RunLog>) {
     if let Some(log) = log {
         let _ = writeln!(
@@ -170,6 +187,7 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
             .current_dir(&wt.path)
             .args(unattended_argv(f.agent, &prompt));
         let before = wt.branch_names();
+        let ignored_before = ignored_entries(&wt.path);
         let tip_before = git(&wt.path, &["rev-parse", &wt.branch]).trim().to_string();
         let started = Instant::now();
         let outcome = run_limited(command, opts.stage_timeout, Some(&never)).unwrap_or(Outcome {
@@ -241,6 +259,23 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
         if let Some(n) = &settle_note {
             let _ = writeln!(w, "{n}");
         }
+        // Files the agent made that the project's .gitignore hides are not committed: they are in
+        // the worktree (so the acceptance command may pass on them) but not on the relay branch.
+        let ignored_new: Vec<String> = ignored_entries(&wt.path)
+            .difference(&ignored_before)
+            .cloned()
+            .collect();
+        if !ignored_new.is_empty() {
+            let shown: Vec<&str> = ignored_new.iter().take(4).map(String::as_str).collect();
+            let _ = writeln!(
+                w,
+                "note: {} ignored by .gitignore ({}{}): not on the relay branch, so `git merge` will not bring {}",
+                if ignored_new.len() == 1 { "1 new path is" } else { "new paths are" },
+                shown.join(", "),
+                if ignored_new.len() > 4 { ", ..." } else { "" },
+                if ignored_new.len() == 1 { "it" } else { "them" },
+            );
+        }
         if let Some(log) = log.as_mut() {
             log.stage(
                 stage,
@@ -257,6 +292,7 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
                     "accepted": accepted,
                     "usage_limit": limit,
                     "settled": format!("{settled:?}"),
+                    "ignored_new": ignored_new,
                 }),
             );
         }
@@ -603,6 +639,33 @@ mod tests {
             "no hand-over from an unusable state: {text}"
         );
         assert!(!text.contains("Accepted"));
+    }
+
+    #[test]
+    fn files_the_gitignore_hides_are_called_out_because_they_will_not_be_merged() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "echo fixed > state.txt; mkdir -p out; echo doc > out/notes.md",
+        );
+        let r = repo();
+        std::fs::write(r.path().join(".gitignore"), "out/\n").unwrap();
+        git(r.path(), &["add", "-A"]);
+        git(r.path(), &["commit", "-q", "-m", "ignore out"]);
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.accept = "grep -q fixed state.txt && test -f out/notes.md".into();
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("ignored by .gitignore") && text.contains("out/"),
+            "{text}"
+        );
+        assert!(
+            text.contains("1 file(s) changed"),
+            "only state.txt is committed: {text}"
+        );
     }
 
     #[test]
