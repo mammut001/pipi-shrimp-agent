@@ -7,9 +7,11 @@
 //! words, labelled as an unverified claim. The result is left on a branch for the user to review; nothing
 //! is applied to the user's own checkout.
 
+use crate::relay_log::{self, RunLog};
 use pipishrimp_core::external::{
     clean_command, git, run_limited, scan, tail, unattended_argv, Found, Outcome, Worktree,
 };
+use serde_json::json;
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::PathBuf;
@@ -23,6 +25,8 @@ pub struct RelayOptions {
     pub accept: String,
     pub stage_timeout: Duration,
     pub repo: PathBuf,
+    /// Where the record of this run goes (`None`: no record). See [`crate::relay_log`].
+    pub log_root: Option<PathBuf>,
 }
 
 /// The prompt for stage `stage` (2 or later): the task, then facts, then the previous agent's claim.
@@ -85,6 +89,16 @@ fn resolve_chain<'a>(chain: &[String], found: &'a [Found]) -> Result<Vec<&'a Fou
     Ok(out)
 }
 
+fn note_log<W: Write>(w: &mut W, log: &Option<RunLog>) {
+    if let Some(log) = log {
+        let _ = writeln!(
+            w,
+            "Log:  {}   (pipishrimp relay-log last)",
+            log.dir().display()
+        );
+    }
+}
+
 /// `pipishrimp relay`. Returns 0 when some stage passed the acceptance command, 1 when none did,
 /// 2 when it could not start.
 pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
@@ -107,6 +121,21 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
         let _ = writeln!(w, "note: uncommitted changes in your checkout are not part of the relay (it starts from the last commit)");
     }
     let _ = writeln!(w, "relay on branch {} in {}", wt.branch, wt.path.display());
+    let mut log = opts.log_root.as_deref().and_then(|root| {
+        RunLog::create(
+            root,
+            &wt.branch,
+            json!({
+                "task": opts.task,
+                "chain": opts.chain,
+                "accept": opts.accept,
+                "repo": opts.repo.display().to_string(),
+                "base": wt.base,
+                "branch": wt.branch,
+                "worktree": wt.path.display().to_string(),
+            }),
+        )
+    });
 
     let mut previous: Option<(String, Outcome)> = None;
     let mut accepted = false;
@@ -156,17 +185,47 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
             (false, Some(c)) => format!("exit {c}"),
             (false, None) => "did not run".to_string(),
         };
+        let secs = started.elapsed().as_secs();
+        // A fast failure that changed nothing may be an agent that ran out of usage; relay never
+        // sees why an agent stopped, so look at what it printed.
+        let limit = (!accepted && outcome.exit != Some(0) && files == 0)
+            .then(|| relay_log::usage_limit_line(&outcome.output()))
+            .flatten();
         let _ = writeln!(
             w,
-            "stage {stage}  {:<13} {how}, {}s, {files} file(s) changed, acceptance: {}",
+            "stage {stage}  {:<13} {how}, {secs}s, {files} file(s) changed, acceptance: {}{}",
             f.agent.binary,
-            started.elapsed().as_secs(),
-            if accepted { "PASSED" } else { "FAILED" }
+            if accepted { "PASSED" } else { "FAILED" },
+            limit
+                .as_deref()
+                .map(|l| format!("  (looks like a usage limit: \"{l}\")"))
+                .unwrap_or_default()
         );
+        if let Some(log) = log.as_mut() {
+            log.stage(
+                stage,
+                &outcome.stdout,
+                &outcome.stderr,
+                &acceptance_output,
+                json!({
+                    "agent": f.agent.binary,
+                    "how": how,
+                    "exit": outcome.exit,
+                    "timed_out": outcome.timed_out,
+                    "secs": secs,
+                    "files": files,
+                    "accepted": accepted,
+                    "usage_limit": limit,
+                }),
+            );
+        }
         if accepted {
             break;
         }
         previous = Some((f.agent.binary.to_string(), outcome));
+    }
+    if let Some(log) = log.as_mut() {
+        log.finish(accepted);
     }
     let (base, branch, work) = (&wt.base, &wt.branch, wt.path.display());
     if accepted {
@@ -174,6 +233,7 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
             w,
             "\nAccepted. Review:  git diff {base}..{branch}\nKeep it:  git merge {branch}   (worktree: {work})"
         );
+        note_log(w, &log);
         0
     } else {
         let _ = writeln!(
@@ -181,6 +241,7 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
             "\nNo stage passed `{}`. The work so far is on {branch} ({work}) for you to inspect.",
             opts.accept
         );
+        note_log(w, &log);
         1
     }
 }
@@ -213,6 +274,7 @@ mod tests {
             accept: "grep -q fixed state.txt".into(),
             stage_timeout: timeout,
             repo: repo.to_path_buf(),
+            log_root: None,
         }
     }
 
@@ -327,6 +389,68 @@ mod tests {
             );
             assert!(String::from_utf8(out).unwrap().contains(needle));
         }
+    }
+
+    #[test]
+    fn a_run_is_recorded_and_an_agent_that_ran_out_of_usage_is_named_as_such() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "echo 'Error: you have reached your usage limit. Resets at 5pm.' >&2; exit 1",
+        );
+        script(bin.path(), "cursor-agent", "echo fixed > state.txt");
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("looks like a usage limit") && text.contains("Resets at 5pm"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Log:  "),
+            "the run says where its record is: {text}"
+        );
+        let runs = crate::relay_log::runs(logs.path());
+        assert_eq!(runs.len(), 1);
+        let run = &runs[0];
+        assert_eq!(run["finished"], true);
+        assert_eq!(run["accepted"], true);
+        assert_eq!(run["task"], "make state.txt say fixed");
+        assert_eq!(run["stages"][0]["agent"], "agy");
+        assert_eq!(run["stages"][0]["accepted"], false);
+        assert!(run["stages"][0]["usage_limit"]
+            .as_str()
+            .unwrap()
+            .contains("usage limit"));
+        assert!(run["stages"][1]["usage_limit"].is_null());
+        let dir = logs.path().join(run["id"].as_str().unwrap());
+        let agy_log = std::fs::read_to_string(dir.join("stage1.agent.log")).unwrap();
+        assert!(agy_log.contains("--- stderr ---") && agy_log.contains("usage limit"));
+        assert!(dir.join("stage2.accept.log").is_file());
+    }
+
+    #[test]
+    fn a_failing_stage_that_changed_files_is_not_called_a_usage_limit() {
+        let bin = tempfile::tempdir().unwrap();
+        // prints a limit-like word, but did real work and exited 0
+        script(
+            bin.path(),
+            "agy",
+            "echo 'the quota table is now sorted'; echo wip > state.txt",
+        );
+        let r = repo();
+        let mut out = Vec::new();
+        run(
+            &mut out,
+            bin.path().as_os_str(),
+            &opts(r.path(), &["agy"], Duration::from_secs(10)),
+        );
+        assert!(!String::from_utf8(out).unwrap().contains("usage limit"));
     }
 
     #[test]

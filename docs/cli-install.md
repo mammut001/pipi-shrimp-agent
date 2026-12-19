@@ -341,6 +341,15 @@ the session you start the relay from. Be aware they can edit files and run comma
 asking. On small bug fixes a relay saves neither time nor tokens (we measured it); it is for when one agent
 fails, runs out of time or hits a limit and another should pick up with the work checked.
 
+**Run records.** Every relay is recorded in `relay-runs/<id>/` under the data directory (`PIPI_SHRIMP_DATA_DIR`, else
+the user data directory): `run.json` (task, chain, acceptance command, base commit, branch, and per stage the agent,
+how it ended, seconds, files changed, acceptance result), plus `stageN.agent.log` (everything the agent printed) and
+`stageN.accept.log`. A stage that failed, changed nothing and printed a usage-limit message is marked
+`(looks like a usage limit: "...")` in the output and in `run.json`. `pipishrimp relay-log` lists recent runs,
+`pipishrimp relay-log last` (or an id, or the start of one) shows a run's stages and the end of each failed log, and
+`--json` prints the raw record. The files are readable only by you, each log keeps its last 1 MiB, and the newest 30
+runs are kept. The logs contain your task text and whatever the agents printed, so they stay on this machine.
+
 ## Orchestrator mode
 
 `/orchestrate` turns orchestrator mode on and opens a panel: **Left/Right** switch the agent (`main`, `subs` =
