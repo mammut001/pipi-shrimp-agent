@@ -350,6 +350,22 @@ how it ended, seconds, files changed, acceptance result), plus `stageN.agent.log
 `--json` prints the raw record. The files are readable only by you, each log keeps its last 1 MiB, and the newest 30
 runs are kept. The logs contain your task text and whatever the agents printed, so they stay on this machine.
 
+**Options and checks.**
+- `--chain agy:gemini-helium-high,claude:claude-sonnet-5-5`: a chain entry may name the model for that agent (passed to
+  its own `--model`). Needed for `claude` when your global setting names a model only a router understands, because the
+  child is started without `ANTHROPIC_*` variables.
+- `--link node_modules,.venv`: links those untracked paths of your checkout into the worktree and keeps them out of the
+  relay branch. The agent works on your real copy of them.
+- Started from a subdirectory, the agent and `--accept` run in the same subdirectory of the worktree.
+- Before any agent starts, `--accept` is run once on the untouched checkout; a note says if it already passes (it then
+  cannot show the task was done) or cannot run (exit 126/127).
+- Notes after a stage: files the agent made that `.gitignore` hides are not on the relay branch; an agent that made its
+  own branch has its commits moved onto the relay branch; a pass with no file changed means `--accept` may not test the task.
+- When no stage passes, the end of the acceptance output is printed.
+- `pipishrimp relay-clean [--days 3] [--yes]` previews (or with `--yes` does) removing old relay worktrees and the
+  branches that hold nothing the user lacks (no commit of their own, or already merged). A branch with unmerged work
+  is never deleted.
+
 ## Orchestrator mode
 
 `/orchestrate` turns orchestrator mode on and opens a panel: **Left/Right** switch the agent (`main`, `subs` =
