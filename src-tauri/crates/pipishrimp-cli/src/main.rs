@@ -404,6 +404,15 @@ enum Command {
         #[arg(long, default_value_t = 900)]
         stage_timeout: u64,
     },
+    /// Look at recorded `relay` runs: a list, or one run's stages and the end of its failed logs
+    #[command(name = "relay-log")]
+    RelayLog {
+        /// A run id (or the start of one, or `last`); with none, list recent runs
+        id: Option<String>,
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
     /// List the other coding-agent command lines installed here (claude, agy, cursor-agent, ...)
     Agents {
         /// Also run `<tool> --version` on each (some tools update themselves when started)
@@ -734,11 +743,24 @@ async fn real_main(cli: Cli) -> i32 {
                 accept,
                 stage_timeout: std::time::Duration::from_secs(stage_timeout),
                 repo: std::env::current_dir().unwrap_or_default(),
+                log_root: pipishrimp_cli::relay_log::default_root(),
             };
             std::process::exit(pipishrimp_cli::relay::run(
                 &mut std::io::stdout(),
                 &path,
                 &opts,
+            ));
+        }
+        Some(Command::RelayLog { id, json }) => {
+            let Some(root) = pipishrimp_cli::relay_log::default_root() else {
+                eprintln!("relay-log: no data directory available (set PIPI_SHRIMP_DATA_DIR)");
+                std::process::exit(2);
+            };
+            std::process::exit(pipishrimp_cli::relay_log::show(
+                &mut std::io::stdout(),
+                &root,
+                id.as_deref(),
+                json,
             ));
         }
         Some(Command::Agents { probe, json }) => {
