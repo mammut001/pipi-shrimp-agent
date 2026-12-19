@@ -38,7 +38,8 @@ pub struct AcceptanceRunDeps {
     pub cancel: Option<CancellationToken>,
 }
 
-/// Cap kept per stream so a chatty command cannot exhaust memory.
+/// Cap kept per stream so a chatty command cannot exhaust memory: the first and the last half,
+/// because a failure is announced at the end (a summary, a traceback) as often as at the start.
 const MAX_CAPTURE_BYTES: usize = 64 * 1024;
 
 fn truncate_chars(text: &str, max: usize) -> String {
@@ -49,10 +50,8 @@ fn truncate_chars(text: &str, max: usize) -> String {
     format!("{head}\n... [truncated]")
 }
 
-pub fn format_acceptance_output_for_repair(
-    result: &AcceptanceCommandResult,
-    max_chars: usize,
-) -> String {
+/// stdout, stderr and detail of a finished command, untruncated.
+fn full_output(result: &AcceptanceCommandResult) -> String {
     let mut parts = Vec::new();
     if !result.stdout.is_empty() {
         parts.push(format!("stdout:\n{}", result.stdout));
@@ -63,7 +62,14 @@ pub fn format_acceptance_output_for_repair(
     if let Some(d) = &result.detail {
         parts.push(format!("detail: {d}"));
     }
-    let combined = parts.join("\n");
+    parts.join("\n")
+}
+
+pub fn format_acceptance_output_for_repair(
+    result: &AcceptanceCommandResult,
+    max_chars: usize,
+) -> String {
+    let combined = full_output(result);
     truncate_chars(
         if combined.is_empty() {
             "(no output)"
@@ -72,6 +78,55 @@ pub fn format_acceptance_output_for_repair(
         },
         max_chars,
     )
+}
+
+/// Note saying which acceptance commands already fail before the model changes anything, worded
+/// by what happened (a command that could not run or timed out is not "failing"). A failing
+/// command shows the END of its output, where the error is.
+pub fn baseline_note(results: &[AcceptanceCommandResult]) -> String {
+    let mut blocks = Vec::new();
+    for r in results
+        .iter()
+        .filter(|r| r.status != AcceptanceRunStatus::Pass)
+    {
+        let what = match (r.status, r.exit_code) {
+            (AcceptanceRunStatus::Blocked, _) => "could not run".to_string(),
+            (_, Some(c)) => format!("already fails (exit {c})"),
+            (_, None) => "did not finish (timed out or was killed)".to_string(),
+        };
+        // stdout then stderr, as a terminal shows them: the end is the end of the stderr. The
+        // detail line only when there is nothing else to show.
+        let mut output = [r.stdout.as_str(), r.stderr.as_str()]
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n");
+        if output.is_empty() {
+            output = r.detail.clone().unwrap_or_default();
+        }
+        let lines: Vec<&str> = output.lines().collect();
+        let tail = lines[lines.len().saturating_sub(20)..].join("\n");
+        let n = tail.chars().count();
+        let tail: String = if n > 1500 {
+            tail.chars().skip(n - 1500).collect()
+        } else {
+            tail
+        };
+        let tail = if tail.is_empty() {
+            "(no output)".to_string()
+        } else {
+            tail
+        };
+        blocks.push(format!(
+            "Before any change, `{}` {what}:\n{tail}",
+            r.command
+        ));
+    }
+    if blocks.is_empty() {
+        return "Before any change, the acceptance commands already pass.".into();
+    }
+    truncate_chars(&blocks.join("\n"), 4000)
 }
 
 fn blocked(command: &str, detail: String) -> AcceptanceCommandResult {
@@ -87,20 +142,37 @@ fn blocked(command: &str, detail: String) -> AcceptanceCommandResult {
 }
 
 async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R) -> String {
-    let mut buf = Vec::new();
+    let half = MAX_CAPTURE_BYTES / 2;
+    let mut head = Vec::new();
+    let mut tail: Vec<u8> = Vec::new();
+    let mut omitted = 0usize;
     let mut chunk = [0u8; 8192];
     loop {
         match r.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                if buf.len() < MAX_CAPTURE_BYTES {
-                    let take = n.min(MAX_CAPTURE_BYTES - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
+                let mut bytes = &chunk[..n];
+                if head.len() < half {
+                    let take = bytes.len().min(half - head.len());
+                    head.extend_from_slice(&bytes[..take]);
+                    bytes = &bytes[take..];
+                }
+                // Past the head: keep the last `half` bytes, counting what falls out.
+                tail.extend_from_slice(bytes);
+                if tail.len() > half {
+                    let drop = tail.len() - half;
+                    tail.drain(..drop);
+                    omitted += drop;
                 }
             }
         }
     }
-    String::from_utf8_lossy(&buf).into_owned()
+    let mut out = String::from_utf8_lossy(&head).into_owned();
+    if omitted > 0 {
+        out.push_str(&format!("\n... [{omitted} bytes omitted] ...\n"));
+    }
+    out.push_str(&String::from_utf8_lossy(&tail));
+    out
 }
 
 /// Process groups of the acceptance commands running now, so a host that is about to exit can
@@ -363,5 +435,141 @@ mod tests {
         let r = run_acceptance_commands(&[cmd], &deps(dir.path())).await;
         assert_eq!(r[0].status, AcceptanceRunStatus::Pass);
         assert!(r[0].duration_ms < 4500, "took {} ms", r[0].duration_ms);
+    }
+
+    fn result(
+        command: &str,
+        status: AcceptanceRunStatus,
+        exit_code: Option<i32>,
+        stdout: &str,
+    ) -> AcceptanceCommandResult {
+        AcceptanceCommandResult {
+            command: command.into(),
+            status,
+            exit_code,
+            stdout: stdout.into(),
+            stderr: String::new(),
+            detail: None,
+            duration_ms: 0,
+        }
+    }
+
+    #[test]
+    fn baseline_note_says_so_when_everything_passes() {
+        let r = [result(
+            "make check",
+            AcceptanceRunStatus::Pass,
+            Some(0),
+            "ok",
+        )];
+        assert_eq!(
+            baseline_note(&r),
+            "Before any change, the acceptance commands already pass."
+        );
+    }
+
+    #[test]
+    fn baseline_note_keeps_the_last_20_lines_of_a_failure() {
+        let out: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+        let r = [result(
+            "make check",
+            AcceptanceRunStatus::Failed,
+            Some(2),
+            &out,
+        )];
+        let note = baseline_note(&r);
+        assert!(note.starts_with("Before any change, `make check` already fails (exit 2):\n"));
+        assert!(note.contains("line 11\n"));
+        assert!(note.ends_with("line 30"));
+        assert!(!note.contains("line 10"));
+    }
+
+    #[test]
+    fn baseline_note_caps_the_tail_at_1500_chars_keeping_the_end() {
+        let out = format!("{}END", "a".repeat(3000));
+        let r = [result(
+            "make check",
+            AcceptanceRunStatus::Failed,
+            Some(1),
+            &out,
+        )];
+        let note = baseline_note(&r);
+        assert!(note.ends_with(&format!("{}END", "a".repeat(1497))));
+        assert!(!note.contains(&"a".repeat(1498)));
+    }
+
+    #[test]
+    fn baseline_note_names_a_blocked_command_without_exit_code() {
+        let mut r = result("make check", AcceptanceRunStatus::Blocked, None, "");
+        r.detail = Some("no project folder".into());
+        let note = baseline_note(&[r]);
+        // Not "already fails": nothing ran.
+        assert!(note.contains("`make check` could not run:"), "{note}");
+        assert!(!note.contains("already fails"));
+        assert!(note.ends_with("no project folder"), "{note}");
+    }
+
+    #[test]
+    fn baseline_note_says_when_a_command_did_not_finish() {
+        let mut r = result("make check", AcceptanceRunStatus::Failed, None, "");
+        r.detail = Some("the command timed out (120000 ms).".into());
+        let note = baseline_note(&[r]);
+        assert!(
+            note.contains("`make check` did not finish (timed out or was killed):"),
+            "{note}"
+        );
+        assert!(
+            note.ends_with("the command timed out (120000 ms)."),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn baseline_note_ends_with_the_stderr_not_with_a_detail_line() {
+        let mut r = result(
+            "pytest",
+            AcceptanceRunStatus::Failed,
+            Some(1),
+            "collected 3 items",
+        );
+        r.stderr = "Traceback...\nValueError: boom".into();
+        r.detail = Some("exit code 1".into());
+        let note = baseline_note(&[r]);
+        assert!(note.ends_with("ValueError: boom"), "{note}");
+        assert!(!note.contains("detail:"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn a_long_stream_keeps_its_start_and_its_end() {
+        let big: String = (0..40_000).map(|i| format!("line {i}\n")).collect();
+        assert!(big.len() > 2 * MAX_CAPTURE_BYTES);
+        let got = read_capped(std::io::Cursor::new(big.clone().into_bytes())).await;
+        assert!(got.starts_with("line 0\n"), "start");
+        assert!(
+            got.ends_with("line 39999\n"),
+            "the end is kept, not cut off"
+        );
+        assert!(got.contains("bytes omitted"));
+        assert!(got.len() <= MAX_CAPTURE_BYTES + 64);
+        // A short stream is returned whole.
+        let small = read_capped(std::io::Cursor::new(b"ok\n".to_vec())).await;
+        assert_eq!(small, "ok\n");
+    }
+
+    #[test]
+    fn baseline_note_lists_only_failing_commands_and_caps_the_whole_note() {
+        let long = "b".repeat(1400);
+        let r = [
+            result("fine", AcceptanceRunStatus::Pass, Some(0), "ok"),
+            result("bad 1", AcceptanceRunStatus::Failed, Some(1), &long),
+            result("bad 2", AcceptanceRunStatus::Failed, Some(1), &long),
+            result("bad 3", AcceptanceRunStatus::Failed, Some(1), &long),
+            result("bad 4", AcceptanceRunStatus::Failed, Some(1), &long),
+        ];
+        let note = baseline_note(&r);
+        assert!(!note.contains("`fine`"));
+        assert!(note.contains("`bad 1`"));
+        assert!(note.chars().count() <= 4100);
+        assert!(note.ends_with("[truncated]"));
     }
 }

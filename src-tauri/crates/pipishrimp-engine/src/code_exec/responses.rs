@@ -9,8 +9,9 @@ pub fn build_execute_code_response(
     timed_out: bool,
     execution_id: &str,
     status: ToolExecutionStatus,
+    duration: Option<std::time::Duration>,
 ) -> ExecuteCodeResponse {
-    sanitize_execute_code_output(
+    let mut response = sanitize_execute_code_output(
         stdout,
         stderr,
         exit_code,
@@ -18,7 +19,12 @@ pub fn build_execute_code_response(
         timed_out,
         execution_id,
         status,
-    )
+    );
+    // Only slow commands report their duration: the model needs the timing when a command took a while.
+    response.duration_s = duration
+        .filter(|d| *d >= std::time::Duration::from_secs(2))
+        .map(|d| (d.as_secs_f64() * 10.0).round() / 10.0);
+    response
 }
 
 pub fn build_failed_command_response(
@@ -37,6 +43,7 @@ pub fn build_failed_command_response(
         false,
         execution_id.as_str(),
         ToolExecutionStatus::Failed,
+        None,
     )
 }
 

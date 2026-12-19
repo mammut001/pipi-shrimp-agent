@@ -51,6 +51,8 @@ pub struct ExecuteCodeResponse {
     pub stderr: String,
     pub exit_code: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     pub stdout_bytes: usize,
     pub stderr_bytes: usize,

@@ -11,7 +11,7 @@ use crate::compaction::{
     self, compact_context, CompactError, CompactParams, CompactionConfig, CompactionMarker,
     SessionContext,
 };
-use crate::completion::acceptance::AcceptanceRunDeps;
+use crate::completion::acceptance::{baseline_note, AcceptanceRunDeps};
 use crate::completion::{
     append_completion_ledger_entry, build_completion_repair_message, build_stall_nudge,
     detect_stall, estimate_cost_usd, evaluate_completion, parse_delivery_report,
@@ -1585,6 +1585,7 @@ impl TurnCtx {
             }
         }
         let images = std::mem::take(&mut self.options.images);
+        // The user's message is stored first: a cancel during the baseline keeps it.
         if let Err(e) = self
             .persist(ChatMessage {
                 images,
@@ -1593,6 +1594,37 @@ impl TurnCtx {
             .await
         {
             return Outcome::Failed(e);
+        }
+
+        // Acceptance baseline: what already fails before the model changes anything (a project
+        // folder is needed to run the commands; without one the acceptance gate reports blocked).
+        // Sent as its own message, like the other checks, not inside the user's.
+        let work_dir = self.state.meta.lock().unwrap().project_folder.clone();
+        let commands = self
+            .options
+            .completion
+            .as_ref()
+            .map(|c| c.acceptance_commands.clone())
+            .unwrap_or_default();
+        if !self.continuation && !commands.is_empty() && work_dir.is_some() {
+            self.emitter.emit(Event::StatusUpdate {
+                message: BASELINE_STATUS.into(),
+            });
+            let results = run_acceptance_commands(
+                &commands,
+                &AcceptanceRunDeps {
+                    work_dir,
+                    cancel: Some(self.cancel.clone()),
+                },
+            )
+            .await;
+            if self.cancel.is_cancelled() {
+                return Outcome::Cancelled;
+            }
+            let note = format!("[pipishrimp check] {}", baseline_note(&results));
+            if let Err(e) = self.persist(ChatMessage::user(note)).await {
+                return Outcome::Failed(e);
+            }
         }
 
         let mut repairs = 0u32;
@@ -1773,7 +1805,12 @@ impl TurnCtx {
                     match &*cached {
                         Some((k, b)) if *k == key => b.clone(),
                         _ => {
-                            let b = crate::envinfo::system_block(folder.as_deref(), key.1);
+                            // A session that cannot run commands (read-only) gets no shell facts.
+                            let shell = self
+                                .offered_specs()
+                                .iter()
+                                .any(|s| s.name == "execute_command");
+                            let b = crate::envinfo::system_block(folder.as_deref(), key.1, shell);
                             *cached = Some((key, b.clone()));
                             b
                         }
@@ -2576,6 +2613,9 @@ pub const AGENT_RESULTS_DELIVERED: &str = "delivered to the orchestrator";
 pub const MODEL_RETRY_PREFIX: &str = "asking the model again (the text above is replaced): ";
 
 pub const FINISH_CHECK_STATUS: &str = "checking the answer: one more step";
+
+/// `status_update` before the acceptance commands run ahead of a turn (the baseline).
+pub const BASELINE_STATUS: &str = "checking the acceptance commands before starting";
 
 /// `status_update` when a `turn.inject` message reached the model.
 pub const INJECTED_STATUS: &str = "your message was passed to the agent";
