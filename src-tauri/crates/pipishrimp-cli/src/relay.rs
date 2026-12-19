@@ -9,7 +9,8 @@
 
 use crate::relay_log::{self, RunLog};
 use pipishrimp_core::external::{
-    clean_command, git, run_limited, scan, tail, unattended_argv, Found, Outcome, Settled, Worktree,
+    clean_command, git, run_limited, scan, tail, unattended_argv_with_model, Found, Outcome,
+    Settled, Worktree,
 };
 use serde_json::json;
 use std::ffi::OsStr;
@@ -60,9 +61,20 @@ pub fn handoff_packet(
     )
 }
 
-fn resolve_chain<'a>(chain: &[String], found: &'a [Found]) -> Result<Vec<&'a Found>, String> {
+/// One chain entry: `agent` or `agent:model` (the model goes to the agent's own model flag).
+fn resolve_chain<'a>(
+    chain: &[String],
+    found: &'a [Found],
+) -> Result<Vec<(&'a Found, Option<String>)>, String> {
     let mut out = Vec::new();
-    for name in chain {
+    for entry in chain {
+        let (name, model) = match entry.split_once(':') {
+            Some((n, m)) => (
+                n.trim(),
+                Some(m.trim().to_string()).filter(|m| !m.is_empty()),
+            ),
+            None => (entry.trim(), None),
+        };
         let Some(f) = found.iter().find(|f| f.agent.binary == name) else {
             let known: Vec<&str> = crate::agents::KNOWN.iter().map(|a| a.binary).collect();
             return Err(format!(
@@ -81,7 +93,12 @@ fn resolve_chain<'a>(chain: &[String], found: &'a [Found]) -> Result<Vec<&'a Fou
                 ok.join(", ")
             ));
         }
-        out.push(f);
+        if model.is_some() && f.agent.model_flag.is_none() {
+            return Err(format!(
+                "`{name}` has no model flag relay knows, so `{name}:<model>` cannot choose its model"
+            ));
+        }
+        out.push((f, model));
     }
     if out.is_empty() {
         return Err("the chain is empty".to_string());
@@ -144,7 +161,20 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
     if !git(&wt.repo, &["status", "--porcelain"]).trim().is_empty() {
         let _ = writeln!(w, "note: uncommitted changes in your checkout are not part of the relay (it starts from the last commit)");
     }
+    // Started from a subdirectory (a package of a monorepo): the agent and the acceptance command
+    // work in the same subdirectory of the worktree, as they would in the user's checkout.
+    let prefix = git(&opts.repo, &["rev-parse", "--show-prefix"])
+        .trim()
+        .to_string();
+    let work_dir = if !prefix.is_empty() && wt.path.join(&prefix).is_dir() {
+        wt.path.join(&prefix)
+    } else {
+        wt.path.clone()
+    };
     let _ = writeln!(w, "relay on branch {} in {}", wt.branch, wt.path.display());
+    if work_dir != wt.path {
+        let _ = writeln!(w, "working in {prefix} (where you started it)");
+    }
     let mut log = opts.log_root.as_deref().and_then(|root| {
         RunLog::create(
             root,
@@ -165,7 +195,7 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
     let mut accepted = false;
     let mut acceptance_output = String::new();
     let never = AtomicBool::new(false);
-    for (i, f) in chain.iter().enumerate() {
+    for (i, (f, model)) in chain.iter().enumerate() {
         let stage = i + 1;
         let prompt = match &previous {
             None => opts.task.clone(),
@@ -184,8 +214,12 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
         };
         let mut command = clean_command(&f.path);
         command
-            .current_dir(&wt.path)
-            .args(unattended_argv(f.agent, &prompt));
+            .current_dir(&work_dir)
+            .args(unattended_argv_with_model(
+                f.agent,
+                &prompt,
+                model.as_deref(),
+            ));
         let before = wt.branch_names();
         let ignored_before = ignored_entries(&wt.path);
         let tip_before = git(&wt.path, &["rev-parse", &wt.branch]).trim().to_string();
@@ -212,7 +246,7 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
             0
         };
         let mut accept = Command::new("sh");
-        accept.current_dir(&wt.path).args(["-c", &opts.accept]);
+        accept.current_dir(&work_dir).args(["-c", &opts.accept]);
         let verdict = run_limited(accept, Duration::from_secs(600), None);
         // Passing on files that are not on the relay branch is not a result the user can keep.
         accepted = matches!(&verdict, Ok(o) if o.exit == Some(0)) && taken;
@@ -284,6 +318,7 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
                 &acceptance_output,
                 json!({
                     "agent": f.agent.binary,
+                    "model": model,
                     "how": how,
                     "exit": outcome.exit,
                     "timed_out": outcome.timed_out,
@@ -666,6 +701,83 @@ mod tests {
             text.contains("1 file(s) changed"),
             "only state.txt is committed: {text}"
         );
+    }
+
+    #[test]
+    fn started_from_a_subdirectory_the_agent_and_the_acceptance_command_work_there() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "pwd > where.txt; echo fixed > state.txt");
+        let r = repo();
+        std::fs::create_dir_all(r.path().join("pkg/app")).unwrap();
+        std::fs::write(r.path().join("pkg/app/state.txt"), "broken\n").unwrap();
+        git(r.path(), &["add", "-A"]);
+        git(r.path(), &["commit", "-q", "-m", "package"]);
+        let mut o = opts(&r.path().join("pkg/app"), &["agy"], Duration::from_secs(20));
+        o.accept = "grep -q fixed state.txt".into();
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("working in pkg/app/"), "{text}");
+        let branch = git(r.path(), &["branch", "--list", "relay/*"])
+            .trim()
+            .trim_start_matches(['*', '+', ' '])
+            .to_string();
+        assert_eq!(
+            git(r.path(), &["show", &format!("{branch}:pkg/app/state.txt")]).trim(),
+            "fixed"
+        );
+        // the root file was not the one that changed
+        assert_eq!(
+            git(r.path(), &["show", &format!("{branch}:state.txt")]).trim(),
+            "broken"
+        );
+    }
+
+    #[test]
+    fn a_chain_entry_can_name_the_model_for_that_agent() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            &format!(
+                "echo \"$@\" > {}/args.txt; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        let mut out = Vec::new();
+        let code = run(
+            &mut out,
+            bin.path().as_os_str(),
+            &opts(
+                r.path(),
+                &["agy:gemini-helium-high"],
+                Duration::from_secs(20),
+            ),
+        );
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&out));
+        let args = std::fs::read_to_string(rec.path().join("args.txt")).unwrap();
+        assert!(args.contains("--model gemini-helium-high"), "{args}");
+        // without a model the flag is not sent
+        let rec2 = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            &format!(
+                "echo \"$@\" > {}/args.txt; echo fixed > state.txt",
+                rec2.path().display()
+            ),
+        );
+        let r2 = repo();
+        let mut out = Vec::new();
+        run(
+            &mut out,
+            bin.path().as_os_str(),
+            &opts(r2.path(), &["agy"], Duration::from_secs(20)),
+        );
+        let args = std::fs::read_to_string(rec2.path().join("args.txt")).unwrap();
+        assert!(!args.contains("--model"), "{args}");
     }
 
     #[test]

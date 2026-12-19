@@ -394,7 +394,7 @@ enum Command {
     Relay {
         /// The task; `-` reads it from stdin
         prompt: String,
-        /// Agents in order, e.g. `agy,cursor-agent` (see `pipishrimp agents`)
+        /// Agents in order, e.g. `agy,cursor-agent` (see `pipishrimp agents`); `agent:model` picks that agent's model, e.g. `agy:gemini-helium-high,claude:claude-sonnet-5-5`
         #[arg(long, value_delimiter = ',', required = true)]
         chain: Vec<String>,
         /// A shell command that exits 0 when the work is right; run by pipishrimp after every stage
