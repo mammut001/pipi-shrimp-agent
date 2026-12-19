@@ -180,6 +180,9 @@ fn note_log<W: Write>(w: &mut W, log: &Option<RunLog>) {
     }
 }
 
+/// The longest task relay passes on (the prompt is one argument of the agent's command line).
+const MAX_TASK_BYTES: usize = 100_000;
+
 /// `pipishrimp relay`. Returns 0 when some stage passed the acceptance command, 1 when none did,
 /// 2 when it could not start.
 pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
@@ -187,6 +190,15 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
         let _ = writeln!(
             w,
             "relay: the task is empty (give a prompt, or `-` with the task on stdin)"
+        );
+        return 2;
+    }
+    // The task travels as one command-line argument: Linux refuses one over about 128 KB.
+    if opts.task.len() > MAX_TASK_BYTES {
+        let _ = writeln!(
+            w,
+            "relay: the task is {} KB; agents take it as a command-line argument, which operating systems limit (about 128 KB on Linux). Put the details in a file in the repository and tell the agent to read it.",
+            opts.task.len() / 1024
         );
         return 2;
     }
@@ -311,13 +323,19 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
         let ignored_before = ignored_entries(&wt.path);
         let tip_before = git(&wt.path, &["rev-parse", &wt.branch]).trim().to_string();
         let started = Instant::now();
-        let outcome = run_limited(command, opts.stage_timeout, Some(&never)).unwrap_or(Outcome {
-            exit: None,
-            stdout: "could not start".to_string(),
-            stderr: String::new(),
-            timed_out: false,
-            cancelled: false,
-        });
+        let outcome = match run_limited(command, opts.stage_timeout, Some(&never)) {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = writeln!(w, "note: {} could not be started: {e}", f.agent.binary);
+                Outcome {
+                    exit: None,
+                    stdout: format!("could not start: {e}"),
+                    stderr: String::new(),
+                    timed_out: false,
+                    cancelled: false,
+                }
+            }
+        };
         // Whatever the agent did with branches (made its own, committed itself, went detached),
         // make the relay branch hold its work: that is the branch the user is told to merge.
         let settled = wt.settle(&before, &format!("relay stage {stage}: {}", f.agent.binary));
@@ -967,6 +985,23 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn a_task_too_long_for_a_command_line_is_refused_with_a_reason() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(10));
+        o.task = "x".repeat(MAX_TASK_BYTES + 1);
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 2);
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("command-line argument"));
+        assert!(git(r.path(), &["branch", "--list", "relay/*"])
+            .trim()
+            .is_empty());
     }
 
     #[test]
