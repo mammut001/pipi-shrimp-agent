@@ -9,7 +9,7 @@
 
 use crate::relay_log::{self, RunLog};
 use pipishrimp_core::external::{
-    clean_command, git, run_limited, scan, tail, unattended_argv, Found, Outcome, Worktree,
+    clean_command, git, run_limited, scan, tail, unattended_argv, Found, Outcome, Settled, Worktree,
 };
 use serde_json::json;
 use std::ffi::OsStr;
@@ -102,6 +102,13 @@ fn note_log<W: Write>(w: &mut W, log: &Option<RunLog>) {
 /// `pipishrimp relay`. Returns 0 when some stage passed the acceptance command, 1 when none did,
 /// 2 when it could not start.
 pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
+    if opts.task.trim().is_empty() {
+        let _ = writeln!(
+            w,
+            "relay: the task is empty (give a prompt, or `-` with the task on stdin)"
+        );
+        return 2;
+    }
     let found = scan(path_var);
     let chain = match resolve_chain(&opts.chain, &found) {
         Ok(c) => c,
@@ -162,6 +169,8 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
         command
             .current_dir(&wt.path)
             .args(unattended_argv(f.agent, &prompt));
+        let before = wt.branch_names();
+        let tip_before = git(&wt.path, &["rev-parse", &wt.branch]).trim().to_string();
         let started = Instant::now();
         let outcome = run_limited(command, opts.stage_timeout, Some(&never)).unwrap_or(Outcome {
             exit: None,
@@ -170,14 +179,25 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
             timed_out: false,
             cancelled: false,
         });
-        wt.checkpoint(&format!("relay stage {stage}: {}", f.agent.binary));
-        let files = git(&wt.path, &["diff", "--name-only", "HEAD~1", "HEAD"])
-            .lines()
-            .count();
+        // Whatever the agent did with branches (made its own, committed itself, went detached),
+        // make the relay branch hold its work: that is the branch the user is told to merge.
+        let settled = wt.settle(&before, &format!("relay stage {stage}: {}", f.agent.binary));
+        let taken = !matches!(
+            settled,
+            Settled::UserBranch(_) | Settled::Unrelated | Settled::CommitFailed
+        );
+        let files = if taken {
+            git(&wt.path, &["diff", "--name-only", &tip_before, "HEAD"])
+                .lines()
+                .count()
+        } else {
+            0
+        };
         let mut accept = Command::new("sh");
         accept.current_dir(&wt.path).args(["-c", &opts.accept]);
         let verdict = run_limited(accept, Duration::from_secs(600), None);
-        accepted = matches!(&verdict, Ok(o) if o.exit == Some(0));
+        // Passing on files that are not on the relay branch is not a result the user can keep.
+        accepted = matches!(&verdict, Ok(o) if o.exit == Some(0)) && taken;
         acceptance_output = verdict.map(|o| o.output()).unwrap_or_default();
         let how = match (outcome.timed_out, outcome.exit) {
             (true, _) => "stopped at the time limit".to_string(),
@@ -201,6 +221,26 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
                 .map(|l| format!("  (looks like a usage limit: \"{l}\")"))
                 .unwrap_or_default()
         );
+        let name = f.agent.binary;
+        let settle_note = match &settled {
+            Settled::Ours => None,
+            Settled::Adopted(b) => Some(format!(
+                "note: {name} left the relay branch (it worked on {b}); its work was moved onto {}",
+                wt.branch
+            )),
+            Settled::UserBranch(b) => Some(format!(
+                "note: {name} switched its worktree to your branch {b}; nothing was committed there and nothing was taken from it"
+            )),
+            Settled::Unrelated => Some(format!(
+                "note: {name} left its worktree on a commit that does not come from where it started; nothing was taken from it"
+            )),
+            Settled::CommitFailed => Some(format!(
+                "note: a hook or setting refused the commit of what {name} left; its edits are uncommitted in the worktree"
+            )),
+        };
+        if let Some(n) = &settle_note {
+            let _ = writeln!(w, "{n}");
+        }
         if let Some(log) = log.as_mut() {
             log.stage(
                 stage,
@@ -216,13 +256,26 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
                     "files": files,
                     "accepted": accepted,
                     "usage_limit": limit,
+                    "settled": format!("{settled:?}"),
                 }),
             );
         }
-        if accepted {
+        if accepted || !taken {
+            // nothing usable to hand to the next agent: it would start from a worktree the relay
+            // branch does not describe
             break;
         }
         previous = Some((f.agent.binary.to_string(), outcome));
+    }
+    if accepted && wt.changed_files().is_empty() {
+        let _ = writeln!(
+            w,
+            "note: the acceptance command passed but no file differs from {}: the agent changed nothing, so `--accept` may not test this task",
+            wt.base
+        );
+        if let Some(log) = log.as_mut() {
+            log.set("vacuous", json!(true));
+        }
     }
     if let Some(log) = log.as_mut() {
         log.finish(accepted);
@@ -451,6 +504,121 @@ mod tests {
             &opts(r.path(), &["agy"], Duration::from_secs(10)),
         );
         assert!(!String::from_utf8(out).unwrap().contains("usage limit"));
+    }
+
+    #[test]
+    fn an_empty_task_is_refused_before_any_agent_starts() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo ran > ../ran.txt");
+        let r = repo();
+        for task in ["", "   \n"] {
+            let mut o = opts(r.path(), &["agy"], Duration::from_secs(10));
+            o.task = task.to_string();
+            let mut out = Vec::new();
+            assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 2);
+            assert!(String::from_utf8(out).unwrap().contains("task is empty"));
+        }
+        assert!(git(r.path(), &["branch", "--list", "relay/*"])
+            .trim()
+            .is_empty());
+    }
+
+    #[test]
+    fn output_that_is_not_utf8_is_kept_and_a_usage_limit_in_it_is_still_seen() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "printf '\\377\\376 usage limit reached\\n' >&2; exit 1",
+        );
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(10));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("looks like a usage limit"), "{text}");
+        let run = &crate::relay_log::runs(logs.path())[0];
+        let dir = logs.path().join(run["id"].as_str().unwrap());
+        let log = std::fs::read_to_string(dir.join("stage1.agent.log")).unwrap();
+        assert!(log.contains("usage limit reached"), "{log}");
+    }
+
+    #[test]
+    fn an_agent_that_works_on_a_branch_of_its_own_still_leaves_its_work_on_the_relay_branch() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "git checkout -q -b rogue; echo fixed > state.txt; git add -A; git commit -qm by-agent",
+        );
+        let r = repo();
+        let mut out = Vec::new();
+        let code = run(
+            &mut out,
+            bin.path().as_os_str(),
+            &opts(r.path(), &["agy"], Duration::from_secs(20)),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("left the relay branch"), "{text}");
+        assert!(text.contains("1 file(s) changed"), "{text}");
+        let branch = git(r.path(), &["branch", "--list", "relay/*"])
+            .trim()
+            .trim_start_matches(['*', '+', ' '])
+            .to_string();
+        let shown = git(r.path(), &["show", &format!("{branch}:state.txt")]);
+        assert_eq!(
+            shown.trim(),
+            "fixed",
+            "the branch the user is told to merge"
+        );
+    }
+
+    #[test]
+    fn an_agent_that_switches_to_a_branch_of_the_users_stops_the_relay_and_nothing_is_called_accepted(
+    ) {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "git checkout -q other; echo fixed > state.txt",
+        );
+        script(bin.path(), "cursor-agent", "echo fixed > state.txt");
+        let r = repo();
+        git(r.path(), &["branch", "other"]);
+        let mut out = Vec::new();
+        let code = run(
+            &mut out,
+            bin.path().as_os_str(),
+            &opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20)),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("switched its worktree to your branch other"));
+        assert!(text.contains("acceptance: FAILED"));
+        assert!(
+            !text.contains("stage 2"),
+            "no hand-over from an unusable state: {text}"
+        );
+        assert!(!text.contains("Accepted"));
+    }
+
+    #[test]
+    fn passing_acceptance_with_no_change_is_called_out() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "true");
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(10));
+        o.accept = "true".into();
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("the agent changed nothing"), "{text}");
+        assert_eq!(crate::relay_log::runs(logs.path())[0]["vacuous"], true);
     }
 
     #[test]
