@@ -316,7 +316,7 @@ of tokens into the context. `PIPISHRIMP_OUTPUT_CAP_CHARS=<n>` changes the limit.
 ## Other coding agents on this machine
 
 `pipishrimp agents` lists the other coding-agent command lines it finds on PATH (Claude Code, Antigravity,
-Command Code, Grok, opencode, Cursor Agent, Qwen Code, GitHub Copilot CLI) and, for each, how it takes one
+Grok, opencode, Cursor Agent, Qwen Code, GitHub Copilot CLI) and, for each, how it takes one
 prompt non-interactively, whether it can run as an ACP server and how it lists its models. The commands come
 from each tool's own `--help`. By default nothing is run, only PATH is searched. `--probe` also runs
 `<tool> --version` (without the credentials of the session you are in; some tools update themselves when

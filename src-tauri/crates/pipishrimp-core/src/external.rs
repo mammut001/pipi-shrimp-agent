@@ -55,15 +55,6 @@ pub const KNOWN: &[KnownAgent] = &[
         model_flag: Some("--model"),
     },
     KnownAgent {
-        name: "Command Code",
-        binary: "cmd",
-        headless: "cmd -p <prompt>",
-        acp: Some("cmd acp"),
-        models: Some("cmd --list-models"),
-        unattended: None,
-        model_flag: None,
-    },
-    KnownAgent {
         name: "Grok",
         binary: "grok",
         headless: "grok -p <prompt>",
