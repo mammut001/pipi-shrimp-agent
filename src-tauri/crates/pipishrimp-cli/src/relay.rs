@@ -365,6 +365,13 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
             "\nNo stage passed `{}`. The work so far is on {branch} ({work}) for you to inspect.",
             opts.accept
         );
+        let last = tail(acceptance_output.trim(), 600);
+        if !last.trim().is_empty() {
+            let _ = writeln!(w, "The acceptance command's last output:");
+            for line in last.trim().lines() {
+                let _ = writeln!(w, "  | {line}");
+            }
+        }
         note_log(w, &log);
         1
     }
@@ -778,6 +785,22 @@ mod tests {
         );
         let args = std::fs::read_to_string(rec2.path().join("args.txt")).unwrap();
         assert!(!args.contains("--model"), "{args}");
+    }
+
+    #[test]
+    fn a_failed_run_shows_the_end_of_the_acceptance_output() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo changed > state.txt");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(10));
+        o.accept = "echo 'MISSING: the-thing' >&2; exit 1".into();
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("last output") && text.contains("| MISSING: the-thing"),
+            "{text}"
+        );
     }
 
     #[test]
