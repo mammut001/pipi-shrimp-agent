@@ -413,6 +413,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Remove the worktrees and empty branches that old `relay` runs left (a preview unless `--yes`)
+    #[command(name = "relay-clean")]
+    RelayClean {
+        /// Only runs older than this many days
+        #[arg(long, default_value_t = 3)]
+        days: u64,
+        /// Do it (without this it only prints what it would do)
+        #[arg(long)]
+        yes: bool,
+    },
     /// List the other coding-agent command lines installed here (claude, agy, cursor-agent, ...)
     Agents {
         /// Also run `<tool> --version` on each (some tools update themselves when started)
@@ -749,6 +759,18 @@ async fn real_main(cli: Cli) -> i32 {
                 &mut std::io::stdout(),
                 &path,
                 &opts,
+            ));
+        }
+        Some(Command::RelayClean { days, yes }) => {
+            let Some(root) = pipishrimp_cli::relay_log::default_root() else {
+                eprintln!("relay-clean: no data directory available (set PIPI_SHRIMP_DATA_DIR)");
+                std::process::exit(2);
+            };
+            std::process::exit(pipishrimp_cli::relay_clean::run(
+                &mut std::io::stdout(),
+                &root,
+                days,
+                yes,
             ));
         }
         Some(Command::RelayLog { id, json }) => {
