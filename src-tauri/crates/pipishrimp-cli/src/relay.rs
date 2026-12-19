@@ -195,6 +195,35 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
     let mut accepted = false;
     let mut acceptance_output = String::new();
     let never = AtomicBool::new(false);
+    // The acceptance command on the untouched checkout: if it already passes it cannot tell whether
+    // the task was done, and if it cannot even run (exit 126/127) no agent can satisfy it.
+    {
+        let mut pre = Command::new("sh");
+        pre.current_dir(&work_dir).args(["-c", &opts.accept]);
+        match run_limited(pre, Duration::from_secs(600), None) {
+            Ok(o) if o.exit == Some(0) && !o.timed_out => {
+                let _ = writeln!(
+                    w,
+                    "note: the acceptance command already passes before any agent ran, so a pass will not show the task was done"
+                );
+                if let Some(l) = log.as_mut() {
+                    l.set("preflight", json!("passes"));
+                }
+            }
+            Ok(o) if matches!(o.exit, Some(126) | Some(127)) => {
+                let _ = writeln!(
+                    w,
+                    "note: the acceptance command could not run (exit {}): {}",
+                    o.exit.unwrap_or(0),
+                    tail(o.output().trim(), 200).trim()
+                );
+                if let Some(l) = log.as_mut() {
+                    l.set("preflight", json!("cannot run"));
+                }
+            }
+            _ => {}
+        }
+    }
     for (i, (f, model)) in chain.iter().enumerate() {
         let stage = i + 1;
         let prompt = match &previous {
@@ -799,6 +828,42 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(
             text.contains("last output") && text.contains("| MISSING: the-thing"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_acceptance_that_already_passes_or_cannot_run_is_called_out_up_front() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo changed > state.txt");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(10));
+        o.accept = "true".into();
+        let mut out = Vec::new();
+        run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("already passes before any agent ran"),
+            "{text}"
+        );
+
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(10));
+        o.accept = "no-such-command-xyz".into();
+        let mut out = Vec::new();
+        run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("could not run (exit 127)"), "{text}");
+
+        // an ordinary failing check says nothing extra
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(10));
+        o.accept = "grep -q fixed state.txt".into();
+        let mut out = Vec::new();
+        run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            !text.contains("before any agent ran") && !text.contains("could not run"),
             "{text}"
         );
     }
