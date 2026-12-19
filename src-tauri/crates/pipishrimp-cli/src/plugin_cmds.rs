@@ -362,7 +362,7 @@ pub fn list_cmd(paths: &Paths, out: &mut dyn Write, err: &mut dyn Write) -> i32 
             let source = if s.linked {
                 format!("{} (linked)", s.source)
             } else {
-                s.source.clone()
+                source_label(&s.source)
             };
             [
                 s.name.clone(),
@@ -429,7 +429,11 @@ pub fn info_cmd(paths: &Paths, name: &str, out: &mut dyn Write, err: &mut dyn Wr
     let _ = writeln!(
         out,
         "  source:   {}{}",
-        s.source,
+        if s.linked {
+            s.source.clone()
+        } else {
+            source_label(&s.source)
+        },
         if s.linked { " (linked)" } else { "" }
     );
     let _ = writeln!(out, "  signature: {}", signature_status(paths, s));
@@ -490,6 +494,16 @@ pub fn info_cmd(paths: &Paths, name: &str, out: &mut dyn Write, err: &mut dyn Wr
         }
     }
     0
+}
+
+/// `mcp add` installs from a private temp folder that is deleted right after: naming that folder as
+/// the source points at nothing, so say what made the plugin.
+pub fn source_label(source: &str) -> String {
+    if source.contains("pipishrimp-mcp-") {
+        "pipishrimp mcp add".to_string()
+    } else {
+        source.to_string()
+    }
 }
 
 /// Signature status of an installed version, from the lock file (what was verified at install).
@@ -694,5 +708,20 @@ mod tests {
         );
         set_enabled(&paths, "docs-skills", false).unwrap();
         assert!(plugins_summary_for(&paths).contains("disabled"));
+    }
+}
+
+#[cfg(test)]
+mod source_label_tests {
+    use super::source_label;
+
+    #[test]
+    fn an_mcp_add_temp_folder_is_not_shown_as_the_source() {
+        assert_eq!(
+            source_label("/var/folders/hv/T/pipishrimp-mcp-AbC123/fs"),
+            "pipishrimp mcp add"
+        );
+        assert_eq!(source_label("/home/me/plugins/fs"), "/home/me/plugins/fs");
+        assert_eq!(source_label("registry:fs"), "registry:fs");
     }
 }
