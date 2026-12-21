@@ -6,8 +6,9 @@ description: >-
   and hands a failure to the next agent. Use when the user asks to "let agy / cursor-agent write it", to delegate
   implementation, to run a task unattended, or to try a task on several agents. You write the prompt and the
   acceptance command, then review the diff and run the real tests yourself.
-<!-- pipishrimp-managed: installed by `pipishrimp skill install`; `pipishrimp skill install` replaces this file -->
 ---
+
+<!-- pipishrimp-managed: this file is installed and replaced by `pipishrimp skill install` -->
 
 # pipishrimp relay
 
