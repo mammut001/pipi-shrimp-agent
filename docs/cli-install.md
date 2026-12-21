@@ -366,6 +366,16 @@ runs are kept. The logs contain your task text and whatever the agents printed, 
   branches that hold nothing the user lacks (no commit of their own, or already merged). A branch with unmerged work
   is never deleted.
 
+### Teaching Claude the relay workflow
+
+```sh
+pipishrimp skill install   # writes ~/.claude/skills/pipishrimp-relay/SKILL.md (--dir overrides the skills folder)
+pipishrimp skill show      # prints the embedded skill text
+```
+
+Rerun `pipishrimp skill install` after `brew upgrade` to update the installed copy. A file you wrote yourself is
+never overwritten without `--force`.
+
 ## Orchestrator mode
 
 `/orchestrate` turns orchestrator mode on and opens a panel: **Left/Right** switch the agent (`main`, `subs` =

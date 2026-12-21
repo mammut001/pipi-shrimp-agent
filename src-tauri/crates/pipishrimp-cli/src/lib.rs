@@ -20,6 +20,7 @@ pub mod plugin_net;
 pub mod plugin_trust;
 pub mod relay;
 pub mod relay_clean;
+pub mod skill_cmd;
 pub mod relay_log;
 pub mod research;
 pub mod serve_config;
