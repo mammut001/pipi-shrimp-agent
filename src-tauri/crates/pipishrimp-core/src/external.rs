@@ -239,11 +239,13 @@ pub fn run_limited(
         .spawn()?;
     let reader = |pipe: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
-            let mut buf = String::new();
+            // Bytes, not a String: one invalid UTF-8 byte (a legacy code page, a binary blob) made
+            // `read_to_string` give up and the whole output was lost.
+            let mut raw = Vec::new();
             if let Some(mut p) = pipe {
-                let _ = p.read_to_string(&mut buf);
+                let _ = p.read_to_end(&mut raw);
             }
-            buf
+            String::from_utf8_lossy(&raw).into_owned()
         })
     };
     let out = reader(

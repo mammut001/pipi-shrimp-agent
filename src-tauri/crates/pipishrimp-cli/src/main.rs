@@ -394,7 +394,7 @@ enum Command {
     Relay {
         /// The task; `-` reads it from stdin
         prompt: String,
-        /// Agents in order, e.g. `agy,cursor-agent` (see `pipishrimp agents`)
+        /// Agents in order, e.g. `agy,cursor-agent` (see `pipishrimp agents`); `agent:model` picks that agent's model, e.g. `agy:gemini-helium-high,claude:claude-sonnet-5-5`
         #[arg(long, value_delimiter = ',', required = true)]
         chain: Vec<String>,
         /// A shell command that exits 0 when the work is right; run by pipishrimp after every stage
@@ -403,6 +403,9 @@ enum Command {
         /// Seconds each agent may take
         #[arg(long, default_value_t = 900)]
         stage_timeout: u64,
+        /// Untracked paths of your checkout to link into the worktree (e.g. `node_modules,.venv`); the agent sees your real copy
+        #[arg(long, value_delimiter = ',')]
+        link: Vec<String>,
     },
     /// Look at recorded `relay` runs: a list, or one run's stages and the end of its failed logs
     #[command(name = "relay-log")]
@@ -412,6 +415,16 @@ enum Command {
         /// Print JSON instead of text
         #[arg(long)]
         json: bool,
+    },
+    /// Remove the worktrees and empty branches that old `relay` runs left (a preview unless `--yes`)
+    #[command(name = "relay-clean")]
+    RelayClean {
+        /// Only runs older than this many days
+        #[arg(long, default_value_t = 3)]
+        days: u64,
+        /// Do it (without this it only prints what it would do)
+        #[arg(long)]
+        yes: bool,
     },
     /// List the other coding-agent command lines installed here (claude, agy, cursor-agent, ...)
     Agents {
@@ -728,6 +741,7 @@ async fn real_main(cli: Cli) -> i32 {
             chain,
             accept,
             stage_timeout,
+            link,
         }) => {
             let task = if prompt == "-" {
                 let mut text = String::new();
@@ -744,11 +758,24 @@ async fn real_main(cli: Cli) -> i32 {
                 stage_timeout: std::time::Duration::from_secs(stage_timeout),
                 repo: std::env::current_dir().unwrap_or_default(),
                 log_root: pipishrimp_cli::relay_log::default_root(),
+                link,
             };
             std::process::exit(pipishrimp_cli::relay::run(
                 &mut std::io::stdout(),
                 &path,
                 &opts,
+            ));
+        }
+        Some(Command::RelayClean { days, yes }) => {
+            let Some(root) = pipishrimp_cli::relay_log::default_root() else {
+                eprintln!("relay-clean: no data directory available (set PIPI_SHRIMP_DATA_DIR)");
+                std::process::exit(2);
+            };
+            std::process::exit(pipishrimp_cli::relay_clean::run(
+                &mut std::io::stdout(),
+                &root,
+                days,
+                yes,
             ));
         }
         Some(Command::RelayLog { id, json }) => {
