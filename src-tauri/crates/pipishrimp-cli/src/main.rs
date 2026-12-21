@@ -292,6 +292,21 @@ enum PricingCmd {
 }
 
 #[derive(Subcommand)]
+enum SkillAction {
+    /// Copy the skill to ~/.claude/skills/pipishrimp-relay (or `--dir <skills folder>`)
+    Install {
+        /// Skills directory (defaults to ~/.claude/skills)
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+        /// Replace an existing file even if it was not installed by pipishrimp
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print the skill text
+    Show,
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Run a task headless and exit (exit code reflects acceptance result)
     Run {
@@ -425,6 +440,11 @@ enum Command {
         /// Do it (without this it only prints what it would do)
         #[arg(long)]
         yes: bool,
+    },
+    /// Install the Claude Code skill that teaches Claude to use `relay`
+    Skill {
+        #[command(subcommand)]
+        action: SkillAction,
     },
     /// List the other coding-agent command lines installed here (claude, agy, cursor-agent, ...)
     Agents {
@@ -778,6 +798,25 @@ async fn real_main(cli: Cli) -> i32 {
                 yes,
             ));
         }
+        Some(Command::Skill { action }) => match action {
+            SkillAction::Install { dir, force } => {
+                let base = match dir.or_else(pipishrimp_cli::skill_cmd::default_base) {
+                    Some(b) => b,
+                    None => {
+                        eprintln!("skill install: HOME is not set, pass --dir");
+                        std::process::exit(2);
+                    }
+                };
+                std::process::exit(pipishrimp_cli::skill_cmd::install(
+                    &mut std::io::stdout(),
+                    &base,
+                    force,
+                ));
+            }
+            SkillAction::Show => {
+                std::process::exit(pipishrimp_cli::skill_cmd::show(&mut std::io::stdout()));
+            }
+        },
         Some(Command::RelayLog { id, json }) => {
             let Some(root) = pipishrimp_cli::relay_log::default_root() else {
                 eprintln!("relay-log: no data directory available (set PIPI_SHRIMP_DATA_DIR)");

@@ -24,6 +24,7 @@ pub mod relay_log;
 pub mod research;
 pub mod serve_config;
 pub mod session;
+pub mod skill_cmd;
 pub mod stdin_ctx;
 pub mod tui;
 pub mod update_check;
