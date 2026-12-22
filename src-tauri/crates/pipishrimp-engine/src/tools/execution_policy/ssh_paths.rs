@@ -18,6 +18,12 @@ pub(super) fn require_remote_work_dir(
     Ok(remote_work_dir.to_string())
 }
 
+/// A leading `~` (`~`, `~/a`, `~other/x`) is expanded by the remote shell and
+/// by scp. Only the filesystem root is guaranteed to contain every expansion.
+fn tilde_not_certainly_inside(path: &str, normalized_root: &str) -> bool {
+    path.trim().starts_with('~') && normalized_root != "/"
+}
+
 pub(super) fn normalize_remote_path(path: &str, remote_work_dir: &str) -> Option<String> {
     let base = if path.starts_with('/') {
         path.to_string()
@@ -52,6 +58,14 @@ pub(super) fn validate_remote_path(
 
     let normalized_root = normalize_remote_path(&remote_work_dir, "/")
         .ok_or_else(|| AppError::SecurityError("Invalid remoteWorkDir/root".to_string()))?;
+    // Lexical checks treat `~` as a plain directory name, so `~/../../etc`
+    // or `~other/x` can look inside the root while the shell leaves it.
+    if tilde_not_certainly_inside(remote_path, &normalized_root) {
+        return Err(AppError::SecurityError(format!(
+            "Tool '{}' cannot use remote path '{}' because '~' is expanded by the remote shell and is not certainly inside remote root '{}'.",
+            tool_name, remote_path, normalized_root
+        )));
+    }
     let normalized_path = normalize_remote_path(remote_path, &normalized_root)
         .ok_or_else(|| AppError::SecurityError(format!("Invalid remote path for {}", tool_name)))?;
 

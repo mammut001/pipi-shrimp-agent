@@ -169,10 +169,12 @@ pub fn looks_like_bash_only_command(command: &str) -> bool {
     }
 
     let lowered = trimmed.to_ascii_lowercase();
+    // `./script.ps1` and `./tool.exe` are valid PowerShell. A leading `./`
+    // is not itself a bash-only marker; `.sh`, `bash`, `source`, and
+    // `export` still are.
     lowered.starts_with("bash ")
         || lowered.starts_with("source ")
         || lowered.contains(".sh")
-        || lowered.contains("./")
         || lowered.contains(" export ")
         || lowered.starts_with("export ")
         || lowered.contains(" && export ")
@@ -599,6 +601,40 @@ mod tests {
         .expect("plan");
 
         assert!(plan
+            .blocking_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("bash-only"));
+    }
+
+    #[test]
+    fn powershell_allows_dot_slash_scripts_and_executables() {
+        for command in ["./script.ps1", "./tool.exe"] {
+            let plan = resolve_command_shell_for_platform(
+                true,
+                WindowsShellProfile::Powershell,
+                Some(r"C:\Users\Payton\project"),
+                command,
+                true,
+            )
+            .expect("plan");
+            assert!(
+                plan.blocking_message.is_none(),
+                "{command} is valid PowerShell, blocked: {:?}",
+                plan.blocking_message
+            );
+        }
+
+        // `.sh` is still bash-only even when the path also uses `./`.
+        let sh = resolve_command_shell_for_platform(
+            true,
+            WindowsShellProfile::Powershell,
+            Some(r"C:\Users\Payton\project"),
+            "./tools/smoke.sh",
+            true,
+        )
+        .expect("plan");
+        assert!(sh
             .blocking_message
             .as_deref()
             .unwrap_or_default()

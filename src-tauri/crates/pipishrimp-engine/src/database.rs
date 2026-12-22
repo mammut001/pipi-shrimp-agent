@@ -46,14 +46,8 @@ fn get_db() -> SqliteResult<std::sync::MutexGuard<'static, Option<Connection>>> 
     })
 }
 
-/// AUDIT-FIX [fix-8#1] — Wraps a closure with a clear error when the
-/// database is uninitialised. The old `if let Some(conn) = guard.as_ref()`
-/// pattern silently returned `Ok(())`, which is a fail-open for every
-/// write path (sessions, messages, projects, telegram tasks, etc.).
-/// Callers should pass `&mut guard` and the connection will be available
-/// as `Some(conn)` inside the closure; otherwise we surface
-/// `DatabaseNotInitialized` so the Tauri command layer can render a
-/// visible error to the user.
+/// Run `f` against the open database. A missing connection is an error so
+/// a write cannot report success when nothing was stored.
 pub fn with_connection<F, T>(f: F) -> SqliteResult<T>
 where
     F: FnOnce(&Connection) -> SqliteResult<T>,
@@ -61,10 +55,15 @@ where
     let guard = get_db()?;
     match guard.as_ref() {
         Some(conn) => f(conn),
-        None => Err(rusqlite::Error::InvalidParameterName(
-            "Database is not initialized; please restart the application".to_string(),
-        )),
+        None => Err(database_not_initialized()),
     }
+}
+
+/// Lost writes must not look saved. Reads may still return empty.
+pub(super) fn database_not_initialized() -> rusqlite::Error {
+    rusqlite::Error::InvalidParameterName(
+        "Database is not initialized; please restart the application".to_string(),
+    )
 }
 
 /**

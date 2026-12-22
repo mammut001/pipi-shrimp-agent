@@ -131,6 +131,40 @@ fn reserve_backup_path(backup_dir: &Path, schema_version: i64) -> SqliteResult<P
     Err(storage_error("Failed to find a free database backup name"))
 }
 
+/// `busy == 0` means every committed frame is in the main database file.
+fn wal_checkpoint_finished(conn: &Connection) -> SqliteResult<bool> {
+    // `execute` / `execute_batch` drop the result row. A blocked checkpoint
+    // still returns SQLITE_OK with busy=1, so the flag has to be read.
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(FULL)", [], |row| row.get(0))?;
+    Ok(busy == 0)
+}
+
+/// Retry a blocked checkpoint a few times. A copy taken while it is still
+/// busy omits commits that exist only in the WAL.
+fn checkpoint_finished_for_copy(conn: &Connection) -> SqliteResult<bool> {
+    const ATTEMPTS: u32 = 5;
+    // Readers make FULL return busy=1. Keep each attempt short so a long
+    // busy_timeout on this connection cannot stall the export.
+    struct RestoreTimeout<'a>(&'a Connection);
+    impl Drop for RestoreTimeout<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.busy_timeout(std::time::Duration::from_secs(15));
+        }
+    }
+    let _restore = RestoreTimeout(conn);
+    conn.busy_timeout(std::time::Duration::from_millis(50))?;
+
+    for attempt in 0..ATTEMPTS {
+        if wal_checkpoint_finished(conn)? {
+            return Ok(true);
+        }
+        if attempt + 1 < ATTEMPTS {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    Ok(false)
+}
+
 /// `VACUUM INTO` writes a consistent snapshot that includes committed data
 /// still sitting in the `-wal` file, even while other connections are open.
 fn vacuum_into(db_path: &Path, backup_path: &Path) -> SqliteResult<()> {
@@ -214,22 +248,67 @@ fn copy_database_file(source_path: &Path, destination_path: &Path) -> SqliteResu
     Ok(destination_path.to_path_buf())
 }
 
+/// Snapshot via `VACUUM INTO` when a checkpoint cannot fold the WAL.
+/// rusqlite is built without the `backup` feature, so the online backup API
+/// is not linked; `VACUUM INTO` is the same snapshot and is in the bundled
+/// SQLite.
+fn vacuum_snapshot(db_path: &Path, destination_path: &Path) -> SqliteResult<PathBuf> {
+    if let Some(parent) = destination_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                storage_error(format!(
+                    "Failed to prepare export directory {}: {}",
+                    parent.display(),
+                    e
+                ))
+            })?;
+        }
+    }
+    let partial = path_with_suffix(destination_path, ".partial");
+    let _ = fs::remove_file(&partial);
+    if let Err(e) = vacuum_into(db_path, &partial) {
+        let _ = fs::remove_file(&partial);
+        return Err(e);
+    }
+    if destination_path.exists() {
+        if let Err(e) = fs::remove_file(destination_path) {
+            let _ = fs::remove_file(&partial);
+            return Err(storage_error(format!(
+                "Failed to replace export {}: {}",
+                destination_path.display(),
+                e
+            )));
+        }
+    }
+    fs::rename(&partial, destination_path).map_err(|e| {
+        storage_error(format!(
+            "Failed to finish export at {}: {}",
+            destination_path.display(),
+            e
+        ))
+    })?;
+    Ok(destination_path.to_path_buf())
+}
+
 pub fn export_database_backup_file(
     destination_path: &Path,
     backup_source_path: Option<&Path>,
 ) -> SqliteResult<PathBuf> {
-    let source_path = if let Some(backup_source_path) = backup_source_path {
-        validate_backup_path(backup_source_path)?
-    } else {
-        let db_path = get_db_path();
-        let guard = get_db()?;
-        if let Some(conn) = guard.as_ref() {
-            checkpoint_database(conn)?;
-        }
-        db_path
-    };
+    if let Some(backup_source_path) = backup_source_path {
+        let source_path = validate_backup_path(backup_source_path)?;
+        return copy_database_file(&source_path, destination_path);
+    }
 
-    copy_database_file(&source_path, destination_path)
+    let db_path = get_db_path();
+    let guard = get_db()?;
+    if let Some(conn) = guard.as_ref() {
+        if !checkpoint_finished_for_copy(conn)? {
+            // A busy checkpoint leaves the newest commits in the WAL. Copying
+            // the main file would drop them.
+            return vacuum_snapshot(&db_path, destination_path);
+        }
+    }
+    copy_database_file(&db_path, destination_path)
 }
 
 pub fn restore_database_from_backup(backup_path: &Path) -> SqliteResult<()> {
