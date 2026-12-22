@@ -29,7 +29,7 @@ pipishrimp relay - --chain agy,grok:grok-4.7 --stage-timeout 2400 \
 Run it in the background. `agy`, `cursor-agent` and `grok` print one JSON event per line while they work, so a
 live run shows what the agent is doing. `claude` prints nothing until it finishes, so the idle limit does not apply
 to it. `pipishrimp relay-status` (a run id, or none for every current relay; `--json`) shows what each agent is
-doing, how long it has been quiet, and files changed so far. After the agent stops, status says "checking the
+doing, how long it has been quiet, and files changed so far (`--here`: only this repository's runs). After the agent stops, status says "checking the
 result" while relay commits and runs `--accept`. relay makes its own worktree and branch `relay/<id>`,
 runs each agent in turn, runs `--accept` after every stage, and commits what the agent left. Your own branch is
 never touched. The log ends with `Accepted. Review: git diff <base>..<branch>` and `Keep it: git merge <branch>`,

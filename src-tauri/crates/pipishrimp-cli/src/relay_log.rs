@@ -17,8 +17,9 @@
 //! remove `checking.json`. A killed relay does not run that drop, so its `live.json` stays. Nothing
 //! here ever makes a relay fail: a log that cannot be written is skipped.
 
-use pipishrimp_core::external::tail;
+use pipishrimp_core::external::{git, tail};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -652,6 +653,56 @@ pub(crate) fn one_line(s: &str, max: usize) -> String {
     }
 }
 
+/// Last component of the repository recorded in `run.json`, safe to print. Empty when unknown.
+pub(crate) fn repo_name(run: &Value) -> String {
+    Path::new(run["repo"].as_str().unwrap_or(""))
+        .file_name()
+        .map(|n| one_line(&n.to_string_lossy(), usize::MAX))
+        .unwrap_or_default()
+}
+
+/// The git common directory of `dir`, which all worktrees of one repository share.
+fn common_dir(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let out = git(dir, &["rev-parse", "--git-common-dir"]);
+    let line = out.lines().next().filter(|l| !l.is_empty())?;
+    // Relative to `dir` in a main checkout. An error message is not a path and fails here.
+    dir.join(line).canonicalize().ok()
+}
+
+/// Which runs belong to the repository of the current directory.
+pub(crate) struct Here {
+    common: Option<PathBuf>,
+    /// By recorded repo, so git runs once for each.
+    seen: HashMap<String, bool>,
+}
+
+impl Here {
+    pub(crate) fn new(cwd: &Path) -> Here {
+        Here {
+            common: common_dir(cwd),
+            seen: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn in_git(&self) -> bool {
+        self.common.is_some()
+    }
+
+    pub(crate) fn owns(&mut self, run: &Value) -> bool {
+        let Some(common) = &self.common else {
+            return false;
+        };
+        let repo = run["repo"].as_str().unwrap_or("");
+        *self
+            .seen
+            .entry(repo.to_string())
+            .or_insert_with(|| common_dir(Path::new(repo)).as_ref() == Some(common))
+    }
+}
+
 fn result_word(r: &Value) -> &'static str {
     match (r["finished"].as_bool(), r["accepted"].as_bool()) {
         (Some(true), Some(true)) if r["cautions"].as_array().is_some_and(|c| !c.is_empty()) => {
@@ -701,8 +752,16 @@ pub(crate) fn pick_run<'a>(all: &'a [Value], which: &str) -> RunPick<'a> {
 
 /// `pipishrimp relay-log`: with no `which`, a list of recent runs; with a run id (or a unique
 /// start of one, or `last`), that run's stages and the end of each failed stage's agent log.
-pub fn show<W: Write>(w: &mut W, root: &Path, which: Option<&str>, json_out: bool) -> i32 {
-    let all = match try_runs(root) {
+/// `here` limits the list to the repository of `cwd`.
+pub fn show<W: Write>(
+    w: &mut W,
+    root: &Path,
+    cwd: &Path,
+    which: Option<&str>,
+    here: bool,
+    json_out: bool,
+) -> i32 {
+    let mut all = match try_runs(root) {
         Ok(all) => all,
         Err(e) => {
             eprintln!("relay-log: cannot read {}: {e}", root.display());
@@ -710,6 +769,14 @@ pub fn show<W: Write>(w: &mut W, root: &Path, which: Option<&str>, json_out: boo
         }
     };
     let Some(which) = which else {
+        if here {
+            let mut this = Here::new(cwd);
+            if !this.in_git() {
+                eprintln!("relay-log: --here needs a git repository");
+                return 2;
+            }
+            all.retain(|r| this.owns(r));
+        }
         // Records past the newest KEEP_RUNS still exist when their worktree does. The list
         // stays short; the count is what tells the user to run relay-clean.
         let older_with_worktree = all
@@ -720,6 +787,10 @@ pub fn show<W: Write>(w: &mut W, root: &Path, which: Option<&str>, json_out: boo
         if json_out {
             let listed: Vec<Value> = all.into_iter().take(KEEP_RUNS).collect();
             let _ = writeln!(w, "{}", Value::Array(listed));
+            return 0;
+        }
+        if all.is_empty() && here {
+            let _ = writeln!(w, "no relay runs recorded for this repository");
             return 0;
         }
         if all.is_empty() {
@@ -736,13 +807,15 @@ pub fn show<W: Write>(w: &mut W, root: &Path, which: Option<&str>, json_out: boo
                         .join(",")
                 })
                 .unwrap_or_default();
+            let repo = repo_name(r);
             let _ = writeln!(
                 w,
-                "{}  {:>8}  {:<12} {:<22} {}",
+                "{}  {:>8}  {:<12} {:<22} {:<16} {}",
                 r["id"].as_str().unwrap_or("?"),
                 ago(r["started"].as_u64().unwrap_or(0)),
                 result_word(r),
                 one_line(&chain, usize::MAX),
+                if repo.is_empty() { "-" } else { &repo },
                 one_line(r["task"].as_str().unwrap_or(""), 50)
             );
         }
@@ -959,7 +1032,10 @@ mod tests {
         log.stage(1, "", "usage limit hit", "", json!({"agent":"agy","how":"exit 1","secs":1,"files":0,"accepted":false,"usage_limit":"usage limit hit"}));
         log.finish(false);
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), None, false), 0);
+        assert_eq!(
+            show(&mut out, root.path(), Path::new(""), None, false, false),
+            0
+        );
         let list = String::from_utf8(out).unwrap();
         assert!(
             list.contains("relay-5-5-0")
@@ -969,7 +1045,14 @@ mod tests {
         for which in ["last", "relay-5-5-0", "relay-5"] {
             let mut out = Vec::new();
             assert_eq!(
-                show(&mut out, root.path(), Some(which), false),
+                show(
+                    &mut out,
+                    root.path(),
+                    Path::new(""),
+                    Some(which),
+                    false,
+                    false
+                ),
                 0,
                 "{which}"
             );
@@ -980,9 +1063,29 @@ mod tests {
             );
         }
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("nope"), false), 1);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("nope"),
+                false,
+                false
+            ),
+            1
+        );
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("last"), true), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("last"),
+                false,
+                true
+            ),
+            0
+        );
         assert!(serde_json::from_slice::<Value>(&out).is_ok());
     }
 
@@ -1043,11 +1146,24 @@ mod tests {
         );
         log.finish(true);
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), None, false), 0);
+        assert_eq!(
+            show(&mut out, root.path(), Path::new(""), None, false, false),
+            0
+        );
         let list = String::from_utf8(out).unwrap();
         assert!(list.contains("accepted (!)"), "{list}");
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("last"), false), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("last"),
+                false,
+                false
+            ),
+            0
+        );
         let text = String::from_utf8(out).unwrap();
         assert!(
             text.contains("check    the diff is empty")
@@ -1236,7 +1352,10 @@ mod tests {
             .unwrap()
             .contains('\u{7}'));
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), None, false), 0);
+        assert_eq!(
+            show(&mut out, root.path(), Path::new(""), None, false, false),
+            0
+        );
         let list = String::from_utf8(out).unwrap();
         assert!(list.contains("fix it now"), "{list}");
         assert!(list.contains("agy claude,grok"), "{list}");
@@ -1245,7 +1364,17 @@ mod tests {
             "{list:?}"
         );
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("last"), false), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("last"),
+                false,
+                false
+            ),
+            0
+        );
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("cursor agent"), "{text}");
         assert!(text.contains("fix it now"), "{text}");
@@ -1682,7 +1811,10 @@ mod tests {
         write_run(root.path(), "old-gone", 2, "/no/such", true, None, true);
 
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), None, false), 0);
+        assert_eq!(
+            show(&mut out, root.path(), Path::new(""), None, false, false),
+            0
+        );
         let list = String::from_utf8(out).unwrap();
         assert!(list.contains("new-00") && list.contains("new-29"), "{list}");
         assert!(!list.contains("old-wt"), "{list}");
@@ -1704,7 +1836,10 @@ mod tests {
             true,
         );
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), None, false), 0);
+        assert_eq!(
+            show(&mut out, root.path(), Path::new(""), None, false, false),
+            0
+        );
         let list = String::from_utf8(out).unwrap();
         assert!(
             list.contains(
@@ -1715,7 +1850,10 @@ mod tests {
         assert!(!list.contains("old-wt-2"), "{list}");
 
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), None, true), 0);
+        assert_eq!(
+            show(&mut out, root.path(), Path::new(""), None, false, true),
+            0
+        );
         let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
         assert_eq!(rows.len(), KEEP_RUNS);
         assert!(rows.iter().all(|r| {
@@ -1724,7 +1862,17 @@ mod tests {
         }));
 
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("old-wt"), false), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("old-wt"),
+                false,
+                false
+            ),
+            0
+        );
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("old-wt"), "{text}");
     }
@@ -1822,6 +1970,36 @@ mod tests {
         std::fs::write(&file, "").unwrap();
         assert!(try_runs(&file).is_err());
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, &file, None, false), 2);
+        assert_eq!(show(&mut out, &file, Path::new(""), None, false, false), 2);
+    }
+
+    #[test]
+    fn the_list_names_the_repository_and_here_filters_before_the_cut() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "-q"]);
+        let mut mine = meta("mine");
+        mine["repo"] = json!(repo.path().display().to_string());
+        let mut log = RunLog::create(root.path(), "relay/1-0-0", mine).unwrap();
+        log.set("started", json!(1));
+        for i in 0..KEEP_RUNS {
+            // Written by hand: `create` would prune the old run above.
+            let id = format!("relay-{i}-2-0");
+            std::fs::create_dir(root.path().join(&id)).unwrap();
+            let run = json!({"id": id, "started": 100 + i, "finished": true, "repo": "/x/other"});
+            std::fs::write(root.path().join(&id).join("run.json"), run.to_string()).unwrap();
+        }
+        let list = |cwd: &Path, here: bool| {
+            let mut out = Vec::new();
+            let code = show(&mut out, root.path(), cwd, None, here, false);
+            (code, String::from_utf8(out).unwrap())
+        };
+        let (_, all) = list(repo.path(), false);
+        assert!(all.contains(" other ") && !all.contains("mine"), "{all}");
+        let (code, own) = list(repo.path(), true);
+        assert_eq!(code, 0);
+        assert!(own.contains("mine") && !own.contains("other"), "{own}");
+        let outside = tempfile::tempdir().unwrap();
+        assert_eq!(list(outside.path(), true).0, 2);
     }
 }

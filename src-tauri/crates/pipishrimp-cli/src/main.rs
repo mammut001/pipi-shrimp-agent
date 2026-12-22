@@ -437,6 +437,9 @@ enum Command {
         /// Print JSON instead of text
         #[arg(long)]
         json: bool,
+        /// Only runs of the current directory's repository
+        #[arg(long, conflicts_with = "id")]
+        here: bool,
     },
     /// What `relay` runs are doing right now
     #[command(name = "relay-status")]
@@ -446,6 +449,9 @@ enum Command {
         /// Print JSON instead of text
         #[arg(long)]
         json: bool,
+        /// Only runs of the current directory's repository
+        #[arg(long, conflicts_with = "id")]
+        here: bool,
     },
     /// Remove the worktrees and empty branches that old `relay` runs left (a preview unless `--yes`)
     #[command(name = "relay-clean")]
@@ -926,7 +932,7 @@ async fn real_main(cli: Cli) -> i32 {
                 std::process::exit(pipishrimp_cli::skill_cmd::show(&mut std::io::stdout()));
             }
         },
-        Some(Command::RelayLog { id, json }) => {
+        Some(Command::RelayLog { id, json, here }) => {
             let Some(root) = pipishrimp_cli::relay_log::default_root() else {
                 eprintln!("relay-log: no data directory available (set PIPI_SHRIMP_DATA_DIR)");
                 std::process::exit(2);
@@ -934,11 +940,13 @@ async fn real_main(cli: Cli) -> i32 {
             std::process::exit(pipishrimp_cli::relay_log::show(
                 &mut std::io::stdout(),
                 &root,
+                &std::env::current_dir().unwrap_or_default(),
                 id.as_deref(),
+                here,
                 json,
             ));
         }
-        Some(Command::RelayStatus { id, json }) => {
+        Some(Command::RelayStatus { id, json, here }) => {
             let Some(root) = pipishrimp_cli::relay_log::default_root() else {
                 eprintln!("relay-status: no data directory available (set PIPI_SHRIMP_DATA_DIR)");
                 std::process::exit(2);
@@ -946,7 +954,9 @@ async fn real_main(cli: Cli) -> i32 {
             std::process::exit(pipishrimp_cli::relay_status::show(
                 &mut std::io::stdout(),
                 &root,
+                &std::env::current_dir().unwrap_or_default(),
                 id.as_deref(),
+                here,
                 json,
             ));
         }
@@ -1834,6 +1844,14 @@ mod tests {
             for sub in ["run", "doctor", "plugin", "completions"] {
                 assert!(text.contains(sub), "{shell}: {sub}");
             }
+        }
+    }
+
+    #[test]
+    fn here_conflicts_with_a_run_id() {
+        for cmd in ["relay-status", "relay-log"] {
+            assert!(Cli::try_parse_from(["pipishrimp", cmd, "--here"]).is_ok());
+            assert!(Cli::try_parse_from(["pipishrimp", cmd, "last", "--here"]).is_err());
         }
     }
 

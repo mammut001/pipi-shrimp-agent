@@ -358,7 +358,8 @@ limit is not retried. When the work could not be taken from the worktree (the ag
 deleted the worktree, left a commit that does not come from where it started, or the commit was refused), nothing
 is handed to the next agent and the chain stops. `--stage-timeout` (default
 900 s) is still the hard limit. `pipishrimp relay-status` (optional id; `--json`) shows which relays are running,
-what each agent is doing, how long it has been quiet, and files changed so far. While relay commits and runs the
+what each agent is doing, how long it has been quiet, and files changed so far. Runs of the current repository
+come first (`--here`, also on `relay-log`, shows only those), and with more than 4 the others get one line each. While relay commits and runs the
 acceptance command it says "checking the result". On 30 real runs, 29 chains named one agent and 8 acceptance
 commands already passed before any work: put a second agent in `--chain` when one is installed, and make
 `--accept` require something only the finished task makes true (a new name with `grep`, a new test) beside the
