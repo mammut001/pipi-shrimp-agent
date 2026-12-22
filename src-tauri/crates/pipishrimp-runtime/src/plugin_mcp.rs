@@ -41,9 +41,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 /// Longest tool name providers accept.
@@ -56,6 +56,8 @@ const MAX_TOOLS_PER_SERVER: usize = 200;
 const MAX_LIST_PAGES: usize = 5;
 const MAX_JUNK_LINES: usize = 200;
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const DEFAULT_MAX_INSTANCES: usize = 8;
 const INIT_TIMEOUT_CAP: Duration = Duration::from_secs(30);
 /// The same for a server that has not answered yet in this process: the first start of an
 /// `npx` server downloads it (Playwright MCP is about 40 MB).
@@ -592,6 +594,72 @@ struct Listing {
     tools: Vec<RawTool>,
 }
 
+fn next_use_seq() -> u64 {
+    static NEXT_USE_SEQ: AtomicU64 = AtomicU64::new(1);
+    NEXT_USE_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+struct Activity {
+    in_flight: usize,
+    last_used: Instant,
+    /// Strictly increasing marker so LRU order is deterministic even inside one clock tick.
+    last_use_seq: u64,
+}
+
+/// Keeps a handle pinned against eviction while a call or handshake is using it.
+struct InFlightGuard {
+    handle: Arc<ServerHandle>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut act = self.handle.activity.lock().unwrap();
+        act.in_flight = act.in_flight.saturating_sub(1);
+        act.last_used = Instant::now();
+        act.last_use_seq = next_use_seq();
+    }
+}
+
+/// A handle selected for eviction; `stop` runs outside the slot lock.
+enum EvictedHandle {
+    /// Already removed from `slot.handles` while idle, so no caller can reach it again.
+    Stop(Arc<ServerHandle>),
+    /// Default handle kept in `slot.handles`; only stop if no call touched it since selection.
+    StopIfIdle {
+        handle: Arc<ServerHandle>,
+        expected_seq: u64,
+    },
+}
+
+impl EvictedHandle {
+    async fn stop(&self) {
+        match self {
+            Self::Stop(h) => {
+                if let Ok(sup) = &h.sup {
+                    sup.stop().await;
+                }
+            }
+            Self::StopIfIdle {
+                handle,
+                expected_seq,
+            } => {
+                let Ok(_use) = handle.use_lock.try_lock() else {
+                    return;
+                };
+                let still_idle = {
+                    let act = handle.activity.lock().unwrap();
+                    act.in_flight == 0 && act.last_use_seq == *expected_seq
+                };
+                if still_idle && handle.is_running() {
+                    if let Ok(sup) = &handle.sup {
+                        sup.stop().await;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// One MCP server of one plugin, for one working directory.
 struct ServerHandle {
     entry: McpServerEntry,
@@ -599,6 +667,9 @@ struct ServerHandle {
     /// `Err`: the server cannot even be configured (command not resolvable).
     sup: Result<Arc<Supervisor>, String>,
     listing: Mutex<Option<Listing>>,
+    activity: Mutex<Activity>,
+    /// Serialises eviction stop against active calls on the kept default handle.
+    use_lock: tokio::sync::Mutex<()>,
     /// First starts that ran out of time (see [`FIRST_START_TRIES`]).
     first_start_timeouts: AtomicU32,
     notified: AtomicBool,
@@ -689,10 +760,35 @@ impl ServerHandle {
             workdir,
             sup,
             listing: Mutex::new(None),
+            activity: Mutex::new(Activity {
+                in_flight: 0,
+                last_used: Instant::now(),
+                last_use_seq: next_use_seq(),
+            }),
+            use_lock: tokio::sync::Mutex::new(()),
             first_start_timeouts: AtomicU32::new(0),
             notified: AtomicBool::new(false),
             notices,
         })
+    }
+
+    fn acquire_in_flight(self: &Arc<Self>, now: Instant) -> InFlightGuard {
+        let mut act = self.activity.lock().unwrap();
+        act.in_flight += 1;
+        act.last_used = now;
+        act.last_use_seq = next_use_seq();
+        drop(act);
+        InFlightGuard {
+            handle: Arc::clone(self),
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        matches!(&self.sup, Ok(s) if s.status().state == ProcessState::Running)
+    }
+
+    fn is_not_started(&self) -> bool {
+        matches!(&self.sup, Ok(s) if s.status().state == ProcessState::NotStarted)
     }
 
     fn label(&self) -> String {
@@ -833,6 +929,7 @@ impl ServerHandle {
     }
 
     async fn ensure_listed(&self) {
+        let _use = self.use_lock.lock().await;
         let cancel = CancellationToken::new();
         let _ = self.acquire_ready(&cancel).await;
     }
@@ -843,6 +940,11 @@ impl ServerHandle {
         args: Value,
         cancel: &CancellationToken,
     ) -> Result<Value, CallError> {
+        let _use = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(CallError::Cancelled),
+            g = self.use_lock.lock() => g,
+        };
         let mut guard = self.acquire_ready(cancel).await?;
         let timeout = guard.timeout();
         let params = json!({"name": tool, "arguments": args});
@@ -969,6 +1071,10 @@ struct Shared {
     plugin_opts: Option<LoadOptions>,
     default_work_dir: Option<String>,
     sup_opts: SupervisorOptions,
+    max_instances: usize,
+    idle_timeout: Duration,
+    /// Outermost lock: `reaper_running` -> `state` -> `slot.handles` -> `handle.activity`.
+    reaper_running: Mutex<bool>,
     state: RwLock<Option<Arc<State>>>,
     rt: OnceLock<OwnedRt>,
     notices: Arc<Mutex<Vec<String>>>,
@@ -1070,24 +1176,208 @@ impl Shared {
         }
     }
 
-    fn handle(&self, slot: &Slot, workdir: &str) -> Arc<ServerHandle> {
+    fn handle(&self, slot: &Slot, workdir: &str) -> (InFlightGuard, Vec<EvictedHandle>) {
         // The state is taken BEFORE the slot lock. `refresh` holds the state write lock while it
         // takes slot locks; asking for the state while holding a slot lock (the old order) let
         // the two wait for each other forever.
         let state = self.state();
+        let now = Instant::now();
+        let idle_timeout = self.idle_timeout;
+        let max_instances = self.max_instances;
+        let mut evicted = Vec::new();
         let mut hs = slot.handles.lock().unwrap();
-        if let Some(h) = hs.iter().find(|h| h.workdir == workdir) {
-            return h.clone();
+        let target = if let Some(h) = hs.iter().find(|h| h.workdir == workdir) {
+            h.clone()
+        } else {
+            let h = ServerHandle::new(
+                slot.entry.clone(),
+                workdir.to_string(),
+                state.paths.as_ref(),
+                &self.sup_opts,
+                self.notices.clone(),
+            );
+            hs.push(h.clone());
+            h
+        };
+        // Pin target in flight before eviction so it can never evict itself.
+        let guard = target.acquire_in_flight(now);
+
+        // 1. Evict idle handles in this slot and drop idle NotStarted extras.
+        let mut idx = 0;
+        while idx < hs.len() {
+            if Arc::ptr_eq(&hs[idx], &target) {
+                idx += 1;
+                continue;
+            }
+            let is_default = idx == 0;
+            let (in_flight, last_used, last_use_seq) = {
+                let act = hs[idx].activity.lock().unwrap();
+                (act.in_flight, act.last_used, act.last_use_seq)
+            };
+            if in_flight > 0 {
+                idx += 1;
+                continue;
+            }
+            if now.saturating_duration_since(last_used) >= idle_timeout {
+                if hs[idx].is_running() {
+                    if is_default {
+                        evicted.push(EvictedHandle::StopIfIdle {
+                            handle: hs[idx].clone(),
+                            expected_seq: last_use_seq,
+                        });
+                        idx += 1;
+                    } else {
+                        evicted.push(EvictedHandle::Stop(hs.remove(idx)));
+                    }
+                    continue;
+                }
+                if !is_default && hs[idx].is_not_started() {
+                    hs.remove(idx);
+                    continue;
+                }
+            }
+            idx += 1;
         }
-        let h = ServerHandle::new(
-            slot.entry.clone(),
-            workdir.to_string(),
-            state.paths.as_ref(),
-            &self.sup_opts,
-            self.notices.clone(),
-        );
-        hs.push(h.clone());
-        h
+
+        // 2. Enforce the per-server live-instance cap: LRU idle handles go first.
+        let mut live_count = 0usize;
+        let mut candidates: Vec<(u64, usize)> = Vec::new();
+        for (i, h) in hs.iter().enumerate() {
+            if !h.is_running() {
+                continue;
+            }
+            let already_stopping = i == 0
+                && evicted.iter().any(|e| {
+                    matches!(
+                        e,
+                        EvictedHandle::StopIfIdle { handle, .. } if Arc::ptr_eq(handle, h)
+                    )
+                });
+            if already_stopping {
+                continue;
+            }
+            live_count += 1;
+            if Arc::ptr_eq(h, &target) {
+                continue;
+            }
+            let act = h.activity.lock().unwrap();
+            if act.in_flight == 0 {
+                candidates.push((act.last_use_seq, i));
+            }
+        }
+        let extra = usize::from(!target.is_running());
+        let need_evict = (live_count + extra).saturating_sub(max_instances);
+        if need_evict > 0 && !candidates.is_empty() {
+            candidates.sort_by_key(|(seq, _)| *seq);
+            let mut to_remove = Vec::new();
+            for (expected_seq, i) in candidates.into_iter().take(need_evict) {
+                if i == 0 {
+                    evicted.push(EvictedHandle::StopIfIdle {
+                        handle: hs[0].clone(),
+                        expected_seq,
+                    });
+                } else {
+                    to_remove.push(i);
+                }
+            }
+            // Highest indices first so lower indices stay valid.
+            to_remove.sort_unstable_by(|a, b| b.cmp(a));
+            for i in to_remove {
+                evicted.push(EvictedHandle::Stop(hs.remove(i)));
+            }
+        }
+
+        (guard, evicted)
+    }
+
+    fn has_active_handle(&self) -> bool {
+        let state = match self.state.read().unwrap().as_ref() {
+            Some(s) => s.clone(),
+            None => return false,
+        };
+        for slot in &state.slots {
+            let hs = slot.handles.lock().unwrap();
+            for (idx, h) in hs.iter().enumerate() {
+                if h.activity.lock().unwrap().in_flight > 0
+                    || h.is_running()
+                    || (idx != 0 && h.is_not_started())
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn evict_idle_now(&self) -> (Vec<EvictedHandle>, Option<Duration>) {
+        let state = match self.state.read().unwrap().as_ref() {
+            Some(s) => s.clone(),
+            None => return (Vec::new(), None),
+        };
+        let now = Instant::now();
+        let idle_timeout = self.idle_timeout;
+        let mut evicted = Vec::new();
+        let mut min_wait: Option<Duration> = None;
+        let record_wait = |min_wait: &mut Option<Duration>, d: Duration| {
+            *min_wait = Some(min_wait.map_or(d, |cur| cur.min(d)));
+        };
+        for slot in &state.slots {
+            let mut hs = slot.handles.lock().unwrap();
+            let mut idx = 0;
+            while idx < hs.len() {
+                let is_default = idx == 0;
+                let (in_flight, last_used, last_use_seq) = {
+                    let act = hs[idx].activity.lock().unwrap();
+                    (act.in_flight, act.last_used, act.last_use_seq)
+                };
+                if in_flight > 0 {
+                    record_wait(&mut min_wait, idle_timeout.max(Duration::from_millis(10)));
+                    idx += 1;
+                    continue;
+                }
+                if !hs[idx].is_running() {
+                    if !is_default && hs[idx].is_not_started() {
+                        let elapsed = now.saturating_duration_since(last_used);
+                        if elapsed >= idle_timeout {
+                            hs.remove(idx);
+                            continue;
+                        }
+                        record_wait(&mut min_wait, idle_timeout - elapsed);
+                    }
+                    idx += 1;
+                    continue;
+                }
+                let elapsed = now.saturating_duration_since(last_used);
+                if elapsed >= idle_timeout {
+                    if is_default {
+                        evicted.push(EvictedHandle::StopIfIdle {
+                            handle: hs[idx].clone(),
+                            expected_seq: last_use_seq,
+                        });
+                        idx += 1;
+                    } else {
+                        evicted.push(EvictedHandle::Stop(hs.remove(idx)));
+                    }
+                } else {
+                    record_wait(&mut min_wait, idle_timeout - elapsed);
+                    idx += 1;
+                }
+            }
+        }
+        (evicted, min_wait)
+    }
+
+    /// Start the idle reaper task on the existing plugin runtime if it is not running yet.
+    /// It holds only a `Weak<Shared>` and exits once nothing is live.
+    fn ensure_reaper(shared: &Arc<Self>) {
+        let mut running = shared.reaper_running.lock().unwrap();
+        if *running {
+            return;
+        }
+        *running = true;
+        drop(running);
+        let weak = Arc::downgrade(shared);
+        shared.rt().spawn(run_reaper(weak));
     }
 
     fn rt(&self) -> &tokio::runtime::Handle {
@@ -1137,6 +1427,39 @@ impl Drop for Shared {
     }
 }
 
+async fn run_reaper(weak: Weak<Shared>) {
+    loop {
+        let Some(shared) = weak.upgrade() else {
+            return;
+        };
+        let (evicted, next_wait) = shared.evict_idle_now();
+        if !evicted.is_empty() {
+            futures::future::join_all(evicted.iter().map(|e| e.stop())).await;
+        }
+        let sleep_for = match next_wait {
+            Some(d) => d,
+            None => {
+                // Exit only if nothing became active while we were stopping evicted servers.
+                let should_exit = {
+                    let mut running = shared.reaper_running.lock().unwrap();
+                    let active = shared.has_active_handle();
+                    if !active {
+                        *running = false;
+                    }
+                    !active
+                };
+                if should_exit {
+                    return;
+                }
+                continue;
+            }
+        };
+        // Drop the strong ref while sleeping so dropping the executor shuts down right away.
+        drop(shared);
+        tokio::time::sleep(sleep_for).await;
+    }
+}
+
 pub struct PluginMcpToolExecutor {
     inner: Arc<dyn ToolExecutor>,
     shared: Arc<Shared>,
@@ -1151,6 +1474,9 @@ impl PluginMcpToolExecutor {
                 plugin_opts: None,
                 default_work_dir: None,
                 sup_opts: SupervisorOptions::default(),
+                max_instances: DEFAULT_MAX_INSTANCES,
+                idle_timeout: DEFAULT_IDLE_TIMEOUT,
+                reaper_running: Mutex::new(false),
                 state: RwLock::new(None),
                 rt: OnceLock::new(),
                 notices: Arc::new(Mutex::new(Vec::new())),
@@ -1182,28 +1508,41 @@ impl PluginMcpToolExecutor {
         self
     }
 
+    /// Max live instances per plugin server and how long an idle one stays alive (tests).
+    pub fn with_eviction_limits(mut self, max_instances: usize, idle_timeout: Duration) -> Self {
+        let s = self.shared_mut();
+        s.max_instances = max_instances.max(1);
+        s.idle_timeout = idle_timeout;
+        self
+    }
+
     /// Start (and list) every server that has not been listed yet, blocking up to the
     /// handshake timeout. Failures become notices, not errors.
     fn ensure_listings(&self) {
         let st = self.shared.state();
-        let pending: Vec<Arc<ServerHandle>> = st
+        let now = Instant::now();
+        let pending: Vec<InFlightGuard> = st
             .slots
             .iter()
-            .filter_map(|s| s.handles.lock().unwrap().first().cloned())
-            .filter(|h| h.needs_listing())
+            .filter_map(|s| {
+                let hs = s.handles.lock().unwrap();
+                let h = hs.first()?;
+                h.needs_listing().then(|| h.acquire_in_flight(now))
+            })
             .collect();
         if pending.is_empty() {
             return;
         }
+        Shared::ensure_reaper(&self.shared);
         let budget = pending
             .iter()
-            .map(|h| h.init_timeout())
+            .map(|g| g.handle.init_timeout())
             .max()
             .unwrap_or(INIT_TIMEOUT_CAP)
             + Duration::from_secs(3);
         let (tx, rx) = std::sync::mpsc::channel();
         self.shared.rt().spawn(async move {
-            futures::future::join_all(pending.iter().map(|h| h.ensure_listed())).await;
+            futures::future::join_all(pending.iter().map(|g| g.handle.ensure_listed())).await;
             let _ = tx.send(());
         });
         let _ = rx.recv_timeout(budget);
@@ -1417,12 +1756,18 @@ impl ToolExecutor for PluginMcpToolExecutor {
             .clone()
             .filter(|d| !d.trim().is_empty())
             .unwrap_or_else(|| self.shared.workdir());
-        let handle = self.shared.handle(&slot, &workdir);
+        let (in_flight, evicted) = self.shared.handle(&slot, &workdir);
+        Shared::ensure_reaper(&self.shared);
         let (plugin, server) = (slot.entry.plugin.clone(), slot.entry.decl.name.clone());
         let cancel = ctx.cancel.clone();
         let tool = route.tool.clone();
         let task = self.shared.rt().spawn(async move {
-            handle
+            // Stop evicted servers before starting this one so the cap holds strictly.
+            if !evicted.is_empty() {
+                futures::future::join_all(evicted.iter().map(|e| e.stop())).await;
+            }
+            in_flight
+                .handle
                 .call_tool(&tool, args, &cancel)
                 .await
                 .map(|v| (v, tool))
