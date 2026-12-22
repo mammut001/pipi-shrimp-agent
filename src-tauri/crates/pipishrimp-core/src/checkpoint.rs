@@ -188,7 +188,18 @@ impl Checkpoints {
                 ..entry(true, None)
             },
             Ok(_) => entry(true, None),
-            Err(_) => entry(false, None),
+            // Only a path that truly does not exist (not a dangling symlink or permission error)
+            // may be removed on undo.
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && matches!(
+                        std::fs::symlink_metadata(file),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                    ) =>
+            {
+                entry(false, None)
+            }
+            Err(_) => entry(true, None),
         };
         m.entries.push(e);
         Self::write_manifest(&dir, &m)
@@ -552,6 +563,32 @@ mod tests {
         let u = cp.undo_last("s").unwrap();
         assert_eq!(u.restored, std::slice::from_ref(&link));
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "before");
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_leaves_a_dangling_symlink_alone_and_reports_it() {
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let target = work.path().join("missing.txt");
+        let link = work.path().join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let cp = Checkpoints::open(root.path().to_path_buf());
+        write(&cp, "s", "t", &link, "created through link");
+        let u = cp.undo_last("s").unwrap();
+        assert!(u.removed.is_empty());
+        assert!(u.restored.is_empty());
+        assert_eq!(u.failed.len(), 1);
+        assert_eq!(u.failed[0].0, link);
+        assert!(
+            u.failed[0].1.contains("could not be saved"),
+            "{:?}",
+            u.failed
+        );
         assert!(std::fs::symlink_metadata(&link)
             .unwrap()
             .file_type()

@@ -564,3 +564,241 @@ async fn the_kept_tail_is_sized_by_the_providers_count_not_the_estimate() {
         last.messages.len()
     );
 }
+
+#[tokio::test]
+async fn unmasked_truncation_keeps_provider_count_for_hard_limit() {
+    // Window 400 (threshold 320, hard 400). Provider reports 500 tokens on a
+    // short history with only a short (unmaskable) tool result. When summary
+    // fails, nothing is masked so `last_prompt` stays and the hard-limit guard refuses.
+    let tools = MockTools::new().tool("t", true, RiskLevel::Low, |_| ToolOutput::ok("short"));
+    let steps = vec![
+        MockStep::Chunks(vec![
+            LlmChunk::ToolCall(call("c1", "t", "{}")),
+            LlmChunk::Usage(TokenUsage {
+                input_tokens: 500,
+                output_tokens: 1,
+                model: None,
+                ..Default::default()
+            }),
+        ]),
+        MockStep::Fail("summary boom".into()),
+    ];
+    let r = rig_small(steps, tools).await;
+    preload(
+        &r,
+        &[
+            ChatMessage::user("hello"),
+            ChatMessage::assistant("", vec![call("c0", "t", "{}")]),
+            ChatMessage::tool_result("c0", "ok", false),
+            ChatMessage::assistant("done before", vec![]),
+        ],
+    )
+    .await;
+    let ev = send(&r, "go", allow_all()).await;
+    match &ev.last().unwrap().event {
+        Event::Error { error, .. } => assert!(error.contains("context window"), "{error}"),
+        other => panic!("expected context window error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn scale_does_not_inflate_after_masking_old_tool_output() {
+    // Window 4000, threshold 3200, keep budget 1000. Round 1 stays under threshold
+    // (~3089), then provider reports 6000 (true scale ~1.94x). Masking drops the
+    // old 2004-token tool output, leaving ~4030 > 3200 so auto-compaction runs.
+    // Dividing by the post-masking heuristic (~1128) clamps scale to 4.0 and keeps
+    // only 6 messages; dividing by the pre-masking heuristic (~3109) keeps 8.
+    let tools = MockTools::new().tool("t", true, RiskLevel::Low, |_| ToolOutput::ok("short"));
+    let steps = vec![
+        MockStep::Chunks(vec![
+            LlmChunk::ToolCall(call("c1", "t", "{}")),
+            LlmChunk::Usage(TokenUsage {
+                input_tokens: 6000,
+                output_tokens: 1,
+                model: None,
+                ..Default::default()
+            }),
+        ]),
+        MockStep::text("SUMMARY-TEXT"),
+        MockStep::text("final"),
+    ];
+    let cfg = RuntimeConfig {
+        context_window: Some(4000),
+        compaction: CompactionConfig {
+            reserve_tokens: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let r = rig_with(steps, tools, Arc::new(PolicyGate), cfg, None).await;
+    let mut msgs = vec![
+        ChatMessage::user("start"),
+        ChatMessage::assistant("", vec![call("c_old", "read", "{}")]),
+        ChatMessage::tool_result("c_old", "z".repeat(8000), false),
+    ];
+    for i in 0..10 {
+        msgs.push(if i % 2 == 0 {
+            ChatMessage::user(big(&format!("M{i}")))
+        } else {
+            ChatMessage::assistant(big(&format!("M{i}")), vec![])
+        });
+    }
+    preload(&r, &msgs).await;
+    let ev = send(&r, "go", allow_all()).await;
+    assert!(kinds(&ev).contains(&"compaction"), "{:?}", kinds(&ev));
+    let last = r.llm.requests().into_iter().last().unwrap();
+    assert!(
+        last.messages.len() >= 8,
+        "kept {} messages",
+        last.messages.len()
+    );
+}
+
+#[tokio::test]
+async fn auto_compact_drops_a_summary_larger_than_what_it_replaced() {
+    // Window 400, threshold 320, hard 400. Provider reports 340 (est_now ~360)
+    // so auto-compaction runs on a tiny history, but the summary is far larger
+    // than the prefix. It must be dropped without storing a marker.
+    let long = "a summary far longer than the two words it replaces ".repeat(20);
+    let tools = MockTools::new().tool("t", true, RiskLevel::Low, |_| ToolOutput::ok("short"));
+    let steps = vec![
+        MockStep::Chunks(vec![
+            LlmChunk::ToolCall(call("c1", "t", "{}")),
+            LlmChunk::Usage(TokenUsage {
+                input_tokens: 340,
+                output_tokens: 1,
+                model: None,
+                ..Default::default()
+            }),
+        ]),
+        MockStep::text(&long),
+        MockStep::text("final"),
+    ];
+    let r = rig_small(steps, tools).await;
+    preload(
+        &r,
+        &[
+            ChatMessage::user("hi"),
+            ChatMessage::assistant("yo", vec![]),
+        ],
+    )
+    .await;
+    let ev = send(&r, "go", allow_all()).await;
+    assert_eq!(
+        kinds(&ev).last(),
+        Some(&"turn_complete"),
+        "{:?}",
+        kinds(&ev)
+    );
+    assert!(!kinds(&ev).contains(&"compaction"), "{:?}", kinds(&ev));
+    let stored = r.store.load_messages(&r.session).await.unwrap();
+    assert!(stored.iter().all(|m| CompactionMarker::parse(m).is_none()));
+    let last = r.llm.requests().into_iter().last().unwrap();
+    assert!(last.messages.iter().any(|m| m.content == "hi"));
+    assert!(last
+        .messages
+        .iter()
+        .all(|m| !m.content.starts_with(SUMMARY_HEADER)));
+}
+
+#[tokio::test]
+async fn compact_context_respects_already_masked_tool_outputs() {
+    use pipishrimp_core::compaction::{compact_context, CompactParams};
+    use tokio_util::sync::CancellationToken;
+
+    let ctx = SessionContext {
+        raw: vec![
+            ChatMessage::user("u0"),
+            ChatMessage::assistant("a0", vec![]),
+            ChatMessage::user("u1"),
+            ChatMessage::assistant("", vec![call("c1", "read", "{}")]),
+            ChatMessage::tool_result("c1", "z".repeat(2000), false),
+            ChatMessage::user("u2"),
+            ChatMessage::assistant("a2", vec![]),
+        ],
+        marker: None,
+    };
+    let llm = MockLlm::new(vec![MockStep::text("S"), MockStep::text("S")]);
+    let cfg = CompactionConfig {
+        reserve_tokens: 0,
+        keep_recent_ratio: 0.25,
+        ..Default::default()
+    };
+    // Window 200 -> keep_budget 50. Unmasked, the 504-token tool output pushes
+    // the cut to index 5 and inflates before_tokens over 500.
+    let unmasked = compact_context(
+        &ctx,
+        CompactParams {
+            llm: &llm,
+            model: None,
+            provider: None,
+            window: 200,
+            config: &cfg,
+            overhead_tokens: 0,
+            trunc_upto: 0,
+            keep_cap_ratio: None,
+            instructions: None,
+            cancel: CancellationToken::new(),
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(unmasked.summarized_messages, 5);
+    assert!(unmasked.before_tokens > 500, "{unmasked:?}");
+
+    // With index 4 already masked (~23 tokens), the cut stays at index 3 and
+    // before_tokens reflects the masked view.
+    let masked = compact_context(
+        &ctx,
+        CompactParams {
+            llm: &llm,
+            model: None,
+            provider: None,
+            window: 200,
+            config: &cfg,
+            overhead_tokens: 0,
+            trunc_upto: 5,
+            keep_cap_ratio: None,
+            instructions: None,
+            cancel: CancellationToken::new(),
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(masked.summarized_messages, 3);
+    assert!(masked.before_tokens < 100, "{masked:?}");
+}
+
+#[tokio::test]
+async fn disabled_compaction_still_reports_context_window() {
+    let mut cfg = small_window();
+    cfg.compaction.enabled = false;
+    let r = rig_with(
+        vec![MockStep::Chunks(vec![
+            LlmChunk::Text("ok".into()),
+            LlmChunk::Usage(TokenUsage {
+                input_tokens: 123,
+                output_tokens: 4,
+                model: None,
+                ..Default::default()
+            }),
+        ])],
+        MockTools::new(),
+        Arc::new(PolicyGate),
+        cfg,
+        None,
+    )
+    .await;
+    let ev = send(&r, "hi", allow_all()).await;
+    match &ev.last().unwrap().event {
+        Event::TurnComplete {
+            token_usage: Some(u),
+        } => {
+            assert_eq!(u.context_tokens, 123);
+            assert_eq!(u.context_window, 400);
+        }
+        other => panic!("{other:?}"),
+    }
+}
