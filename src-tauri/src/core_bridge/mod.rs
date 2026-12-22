@@ -12,7 +12,7 @@ mod tests;
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
@@ -39,6 +39,9 @@ struct Running {
     generation: u64,
     stdin: Arc<AsyncMutex<ChildStdin>>,
     pending: Arc<Pending>,
+    /// Set by `stop()` for this core only, so a later `start` cannot make an
+    /// earlier core's death look wanted.
+    stopping: Arc<AtomicBool>,
     kill: Option<oneshot::Sender<()>>,
     done: oneshot::Receiver<()>,
 }
@@ -48,7 +51,6 @@ struct Shared {
     next_id: AtomicU64,
     next_generation: AtomicU64,
     running: AsyncMutex<Option<Running>>,
-    stopping: Mutex<bool>,
 }
 
 #[derive(Clone)]
@@ -65,7 +67,6 @@ impl CoreBridge {
             next_id: AtomicU64::new(1),
             next_generation: AtomicU64::new(1),
             running: AsyncMutex::new(None),
-            stopping: Mutex::new(false),
         }))
     }
 
@@ -97,7 +98,7 @@ impl CoreBridge {
 
         let generation = self.0.next_generation.fetch_add(1, Ordering::Relaxed);
         let pending = Arc::new(Pending(Mutex::new(Some(HashMap::new()))));
-        *self.0.stopping.lock().unwrap() = false;
+        let stopping = Arc::new(AtomicBool::new(false));
 
         // stderr -> tracing, never the protocol.
         let stderr_task = tokio::spawn(async move {
@@ -134,6 +135,7 @@ impl CoreBridge {
         let (done_tx, done_rx) = oneshot::channel::<()>();
         let bridge = self.clone();
         let sup_pending = pending.clone();
+        let sup_stopping = stopping.clone();
         tokio::spawn(async move {
             let status = tokio::select! {
                 s = child.wait() => s,
@@ -154,29 +156,37 @@ impl CoreBridge {
                 }
             }
             sup_pending.close("core process exited");
-            let stopped = *bridge.0.stopping.lock().unwrap();
-            let (code, reason) = match status {
-                Ok(s) => (
-                    s.code(),
-                    if stopped {
-                        "stopped".to_string()
-                    } else {
-                        format!("exited: {s}")
-                    },
-                ),
+            let (code, crash_reason) = match status {
+                Ok(s) => (s.code(), format!("exited: {s}")),
                 Err(e) => (None, format!("wait failed: {e}")),
             };
-            // Clear state only if a newer core has not replaced this one.
+            // Decide and emit under the `running` lock, which `start_with`
+            // holds while it spawns: a core replaced right after this point
+            // cannot then be reported as a crash to the frontend.
             {
                 let mut g = bridge.0.running.lock().await;
                 if g.as_ref().is_some_and(|r| r.generation == generation) {
                     *g = None;
                 }
+                // A generation issued after ours means this core was replaced,
+                // so its death is not news. Compare with the latest one
+                // spawned: the slot may already hold it, or be empty again.
+                let latest = bridge.0.next_generation.load(Ordering::Relaxed) - 1;
+                let replaced = latest != generation;
+                if !replaced {
+                    // Only a stop that named this core counts as wanted; the
+                    // flag dies with the generation.
+                    let reason = if sup_stopping.load(Ordering::SeqCst) {
+                        "stopped".to_string()
+                    } else {
+                        crash_reason
+                    };
+                    bridge
+                        .0
+                        .emitter
+                        .emit(EVENT_EXIT, json!({ "code": code, "reason": reason }));
+                }
             }
-            bridge
-                .0
-                .emitter
-                .emit(EVENT_EXIT, json!({ "code": code, "reason": reason }));
             let _ = done_tx.send(());
         });
 
@@ -184,6 +194,7 @@ impl CoreBridge {
             generation,
             stdin: Arc::new(AsyncMutex::new(stdin)),
             pending,
+            stopping,
             kill: Some(kill_tx),
             done: done_rx,
         });
@@ -267,9 +278,16 @@ impl CoreBridge {
 
     /// Kill the child (if any) and wait for it to be reaped.
     pub async fn stop(&self) -> Result<(), String> {
-        let taken = self.0.running.lock().await.take();
+        // Mark this core as wanted before it can be reaped, so a new core
+        // starting right after cannot make this death look unwanted.
+        let taken = {
+            let mut g = self.0.running.lock().await;
+            if let Some(r) = g.as_ref() {
+                r.stopping.store(true, Ordering::SeqCst);
+            }
+            g.take()
+        };
         let Some(mut r) = taken else { return Ok(()) };
-        *self.0.stopping.lock().unwrap() = true;
         if let Some(k) = r.kill.take() {
             let _ = k.send(());
         }
