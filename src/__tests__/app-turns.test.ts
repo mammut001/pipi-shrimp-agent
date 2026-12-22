@@ -312,6 +312,14 @@ it('a core-started turn lost with the core ends, and the queue comes back', asyn
   expect(takeReturned()).toBe('after that');
 });
 
+it('a turn names the configured default, so an old session does not run its stored model', async () => {
+  expect(useApp.getState().model).toBeNull();
+  void submit('which model');
+  await settle();
+  expect(t.callsOf('turn.send').at(-1)!.params.model).toBe('m1');
+  await complete();
+});
+
 it('reloading keeps a picked model for the same provider and drops it for a new one', async () => {
   useApp.setState({ model: 'picked' });
   await retry();

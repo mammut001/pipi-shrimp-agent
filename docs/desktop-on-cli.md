@@ -16,6 +16,8 @@ of its own.
   PLAYWRIGHT_MCP_BROWSER=msedge` from the `web-browsing` skill) with the app's bundled copy.
 - On Windows the core and the CLI subcommands start without a console window (`CREATE_NO_WINDOW`); what the core
   starts shares that hidden console.
+- On quit (and `core_stop`) the shell closes the core's stdin and waits up to 2 s, so the core can cancel running
+  turns and kill their commands; only a core that is still there is killed.
 - Besides the protocol, the shell runs a short allowlist of CLI subcommands (`cli_run` in `src-tauri/src/commands.rs`):
 
   | Command | Used for |
@@ -44,7 +46,7 @@ of its own.
 | Concern | Owner | Desktop does |
 | --- | --- | --- |
 | Provider and API key | CLI (`pipishrimp login`) | reads it with `config export`; never shows or stores the key |
-| Default model | CLI config | `/model` writes it back with `config set model` |
+| Default model | CLI config | `/model` writes it back with `config set model`; every turn names it, so a session's stored model is not used when a default is set |
 | Sessions and history | core (SQLite) | lists them, replays them with `session.messages` |
 | Context files | CLI (`AGENTS.md`, `CLAUDE.md`) | sends `context --prompt` as the turn's system prompt |
 | Permissions | core | shows the question; destructive calls get no "allow for this session" |

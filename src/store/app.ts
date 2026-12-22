@@ -501,7 +501,8 @@ async function sendTurn(display: string, prompt: string, opts: SendOptions = {})
       await ensureProvider();
       const folder = get().sessions.find((x) => x.sessionId === sessionId)?.projectFolder ?? null;
       const systemPrompt = await contextPrompt(folder);
-      const model = get().model ?? undefined;
+      // Always name it: without one the core uses the model stored with the session, not the default shown.
+      const model = get().model ?? get().provider?.model ?? undefined;
       if (send.stop) {
         updateChat(sessionId, (ch) => giveBack(withdraw(ch), unsent));
         // Typed after Stop: no turn will end to send it.

@@ -211,7 +211,7 @@ async fn stop_then_start_still_reports_the_stop_as_wanted() {
     // gen 1's stop flag must not leak into gen 2.
     let (b, rec) = bridge();
     // The grandchild holds both pipes past the supervisor's 500 ms drain
-    // timeouts, so gen 1 decides about 1 s after the kill, well after gen 2
+    // timeouts, so gen 1 decides about 1 s after it exits, well after gen 2
     // has started.
     b.start_with(sh("sleep 3 & cat >/dev/null")).await.unwrap();
     let stopper = tokio::spawn({
@@ -258,6 +258,51 @@ async fn stop_then_start_still_reports_the_stop_as_wanted() {
             .all(|e| e["code"] == 5 || e["reason"] == "stopped"),
         "wanted stop reported as a crash: {exits:?}"
     );
+}
+
+#[tokio::test]
+async fn stop_closes_stdin_so_the_core_can_clean_up() {
+    // The script's last line stands for the core killing its commands at EOF.
+    let marker = std::env::temp_dir().join(format!("pipi-bridge-stop-{}", std::process::id()));
+    let _ = std::fs::remove_file(&marker);
+    let (b, rec) = bridge();
+    b.start_with(|| {
+        let mut c = sh(r#"cat >/dev/null; : >"$MARKER""#)()?;
+        c.env("MARKER", &marker);
+        Ok(c)
+    })
+    .await
+    .unwrap();
+    // A request still waiting for its answer must not keep the pipe open.
+    let waiting = tokio::spawn({
+        let b = b.clone();
+        async move { b.request("m", json!({})).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    timeout(Duration::from_secs(10), b.stop())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        marker.exists(),
+        "the core was killed before it could clean up"
+    );
+    let _ = std::fs::remove_file(&marker);
+    assert!(waiting.await.unwrap().is_err());
+    let exit = wait_for(&rec, 1, EVENT_EXIT).await.remove(0);
+    assert_eq!(exit, json!({"code": 0, "reason": "stopped"}));
+}
+
+#[tokio::test]
+async fn stop_kills_a_core_that_ignores_eof() {
+    let (b, rec) = bridge();
+    b.start_with(sh("exec sleep 30")).await.unwrap();
+    timeout(Duration::from_secs(10), b.stop())
+        .await
+        .expect("stop must not hang")
+        .unwrap();
+    let exit = wait_for(&rec, 1, EVENT_EXIT).await.remove(0);
+    assert_eq!(exit["reason"], "stopped");
 }
 
 async fn wait_for(rec: &Rec, n: usize, event: &str) -> Vec<Value> {
