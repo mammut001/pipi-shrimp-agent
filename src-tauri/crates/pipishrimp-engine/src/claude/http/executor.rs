@@ -165,6 +165,8 @@ fn drop_output_limit(body: &mut serde_json::Value, message: &str) -> bool {
         "exceed",
         "less than or equal",
         "valid range",
+        // DashScope: "Range of max_tokens should be [1, 8192]"
+        "range of max_",
     ]);
     // "maximum context length is N, however you requested M (.. in the completion)"
     let asked_too_much =
@@ -685,6 +687,7 @@ mod tests {
             "max_tokens is too large: 32768. This model supports at most 16384 completion tokens",
             "This model's maximum context length is 32768 tokens. However, you requested 33000 \
              tokens (232 in the messages, 32768 in the completion).",
+            "<400> InternalError.Algo.InvalidParameter: Range of max_tokens should be [1, 8192]",
         ] {
             let mut body = serde_json::json!({ "max_tokens": 32768 });
             assert!(drop_output_limit(&mut body, message), "{message}");
@@ -696,6 +699,7 @@ mod tests {
             "This model's maximum context length is 8192 tokens. However, your messages resulted \
              in 9000 tokens.",
             "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead",
+            "<400> InternalError.Algo.InvalidParameter: Range of input length should be [1, 30720]",
         ] {
             let mut body = serde_json::json!({ "max_tokens": 32768 });
             assert!(!drop_output_limit(&mut body, message), "{message}");

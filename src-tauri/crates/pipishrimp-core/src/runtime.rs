@@ -1413,6 +1413,10 @@ pub struct CompactOutcome {
     pub reason: Option<String>,
 }
 
+/// See `TurnCtx::note_oversized_round`.
+const OVERSIZED_ROUND_NOTE: &str = "\n[pipishrimp: these results were too large to send together. \
+Make fewer calls at a time, or read smaller ranges.]";
+
 fn emit_compaction(emitter: &Emitter, marker: &CompactionMarker, summarized: usize) {
     emitter.emit(Event::Compaction {
         before_tokens: marker.before_tokens,
@@ -1425,6 +1429,11 @@ fn emit_compaction(emitter: &Emitter, marker: &CompactionMarker, summarized: usi
             marker.before_tokens, marker.after_tokens, summarized
         ),
     });
+    if marker.summary.ends_with(compaction::SUMMARY_CUT_NOTE) {
+        emitter.emit(Event::StatusUpdate {
+            message: "context: the summary was cut off at the model's output limit".to_string(),
+        });
+    }
 }
 
 /// Model-visible refusal in the same JSON shape the desktop's legacy runner
@@ -1703,6 +1712,9 @@ impl TurnCtx {
         }
         let hard = cfg.hard_limit(window);
         if est > hard {
+            est = self.truncate_latest_round(est, hard);
+        }
+        if est > hard {
             return Err(LoopEnd::Failed(format!(
                 "context window exceeded: the conversation needs about {est} tokens but the model allows {hard} \
 (window {window}); compaction could not make it fit. Start a new session or raise the context window."
@@ -1743,6 +1755,61 @@ impl TurnCtx {
             *self.state.mask_upto.lock().unwrap() = self.trunc_upto;
         }
         est
+    }
+
+    /// Last resort, when the latest round's results do not fit by themselves: replace them with
+    /// placeholders too, oldest first, only until the request fits. Returns the new estimate.
+    fn truncate_latest_round(&mut self, mut est: u64, hard: u64) -> u64 {
+        let Some(owner) = self.ctx.raw.iter().rposition(|m| m.role == Role::Assistant) else {
+            return est;
+        };
+        let mut changed = false;
+        for i in owner + 1..self.ctx.raw.len() {
+            if est <= hard {
+                break;
+            }
+            if i < self.trunc_upto || !compaction::is_maskable(&self.ctx.raw, i) {
+                continue;
+            }
+            let before = compaction::estimate_messages_tokens(&self.ctx.view(self.trunc_upto));
+            let after = compaction::estimate_messages_tokens(&self.ctx.view(i + 1));
+            if after < before {
+                est = est.saturating_sub(before - after);
+                self.trunc_upto = i + 1;
+                changed = true;
+            }
+        }
+        if changed {
+            self.last_prompt = None;
+            *self.state.mask_upto.lock().unwrap() = self.trunc_upto;
+            self.emitter.emit(Event::StatusUpdate {
+                message: "context: the latest tool results do not fit together; some were dropped"
+                    .to_string(),
+            });
+        }
+        est
+    }
+
+    /// While the latest round has masked results, tell the model why, or it asks for the same
+    /// again. Added to the round's first result: no extra message, and not after injected words.
+    fn note_oversized_round(&self, messages: &mut [ChatMessage]) {
+        let Some(owner) = self.ctx.raw.iter().rposition(|m| m.role == Role::Assistant) else {
+            return;
+        };
+        if self.trunc_upto <= owner + 1 {
+            return;
+        }
+        let first = messages
+            .iter()
+            .rposition(|m| m.role == Role::Assistant)
+            .map(|a| a + 1);
+        if let Some(m) = first.and_then(|i| messages.get_mut(i)) {
+            let at = m
+                .content
+                .find(compaction::INJECTED_MARKER)
+                .unwrap_or(m.content.len());
+            m.content.insert_str(at, OVERSIZED_ROUND_NOTE);
+        }
     }
 
     async fn drive(&mut self, text: String) -> Outcome {
@@ -2081,6 +2148,7 @@ impl TurnCtx {
                 return end;
             }
             let mut messages = self.ctx.view(self.trunc_upto);
+            self.note_oversized_round(&mut messages);
             if let Some(note) = round_note.take() {
                 messages.push(ChatMessage::user(note));
             }

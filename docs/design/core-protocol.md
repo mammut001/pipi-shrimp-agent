@@ -446,7 +446,9 @@ The core keeps long runs inside the model's context window.
 * **Trigger**: before each model call when the estimate exceeds `window * 0.8 - reserve` (reserve
   default 8192 tokens), or on `session.compact`.
 * **Action**: the system prompt and the most recent ~25% of the window are kept verbatim (a cut never
-  falls between an assistant `tool_calls` message and its tool results); everything older is replaced
+  falls between an assistant `tool_calls` message and its tool results, and a round that alone makes
+  the kept tail more than twice that size is summarised once a later message can start the tail);
+  everything older is replaced
   in model requests by ONE synthetic user message holding a structured summary
   (`[Conversation summary ...]`). One extra model call produces the summary (its usage is not added
   to the turn's `tokenUsage`).
@@ -457,7 +459,12 @@ The core keeps long runs inside the model's context window.
   raw rows (the desktop app) should hide `system` rows with that prefix.
 * **Failure**: if summarising fails, the oldest tool-result bodies are replaced by a short
   placeholder in the request (store unchanged); if the request still exceeds the window minus the
-  reserve, the turn ends with an `error` event.
+  reserve, the latest round's results are replaced too, oldest first and only until the request
+  fits, with a line asking the model for fewer or smaller calls. If it still does not fit, the turn
+  ends with an `error` event.
+* **Cut or filtered summary**: a summary stopped by the provider's filter is a failure. One cut at
+  the output limit is asked for once more, shorter; if that is cut too, it is kept and marked as
+  cut off.
 
 ## 8. Orchestrator mode
 

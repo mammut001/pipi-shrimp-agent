@@ -6,7 +6,7 @@ use pipishrimp_core::compaction::{
 };
 use pipishrimp_core::mock::{call, MockLlm, MockStep, MockTools};
 use pipishrimp_core::*;
-use pipishrimp_protocol::{Event, RiskLevel, TokenUsage};
+use pipishrimp_protocol::{Event, RiskLevel, TokenUsage, ToolCall};
 use std::sync::Arc;
 
 /// Window 400 tokens, no reserve: threshold 320, keep-recent budget 100.
@@ -801,4 +801,177 @@ async fn disabled_compaction_still_reports_context_window() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// Window 4000 tokens, no reserve: threshold 3200, keep-recent budget 1000.
+async fn rig_round(steps: Vec<MockStep>, result_chars: usize) -> Rig {
+    let tools = MockTools::new().tool("big", true, RiskLevel::Low, move |_| {
+        ToolOutput::ok("y".repeat(result_chars))
+    });
+    let cfg = RuntimeConfig {
+        context_window: Some(4000),
+        compaction: CompactionConfig {
+            reserve_tokens: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    rig_with(steps, tools, Arc::new(PolicyGate), cfg, None).await
+}
+
+fn round_calls(n: usize) -> Vec<ToolCall> {
+    (0..n)
+        .map(|i| call(&format!("c{i}"), "big", &format!("{{\"n\":{i}}}")))
+        .collect()
+}
+
+fn tool_bodies(r: &ChatRequest) -> Vec<&str> {
+    r.messages
+        .iter()
+        .filter(|m| m.role == Role::Tool)
+        .map(|m| m.content.as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_round_of_huge_results_is_masked_until_it_fits() {
+    let calls = round_calls(7).into_iter().map(LlmChunk::ToolCall).collect();
+    let steps = vec![
+        MockStep::Chunks(calls),
+        MockStep::text("SUMMARY-TEXT"),
+        MockStep::text("final"),
+    ];
+    let r = rig_round(steps, 3200).await;
+    let ev = send(&r, "go", allow_all()).await;
+    assert_eq!(
+        kinds(&ev).last(),
+        Some(&"turn_complete"),
+        "{:?}",
+        kinds(&ev)
+    );
+    let last = r.llm.requests().into_iter().last().unwrap();
+    assert_tool_pairs(&last);
+    let bodies = tool_bodies(&last);
+    assert_eq!(bodies.len(), 7, "one result per call");
+    assert!(bodies[0].starts_with("[output of big"), "{}", bodies[0]);
+    assert!(bodies[0].contains("too large to send together"));
+    assert_eq!(bodies[6].len(), 3200, "the newest is kept");
+    let stored = r.store.load_messages(&r.session).await.unwrap();
+    assert!(stored
+        .iter()
+        .filter(|m| m.role == Role::Tool)
+        .all(|m| m.content.len() == 3200));
+}
+
+#[tokio::test]
+async fn a_stored_round_of_huge_results_is_summarised_on_the_next_turn() {
+    let steps = vec![MockStep::text("SUMMARY-TEXT"), MockStep::text("final")];
+    let r = rig_round(steps, 0).await;
+    let mut history = vec![
+        ChatMessage::user("go"),
+        ChatMessage::assistant("", round_calls(7)),
+    ];
+    history
+        .extend((0..7).map(|i| ChatMessage::tool_result(format!("c{i}"), "y".repeat(3200), false)));
+    preload(&r, &history).await;
+    let ev = send(&r, "continue", allow_all()).await;
+    assert_eq!(
+        kinds(&ev).last(),
+        Some(&"turn_complete"),
+        "{:?}",
+        kinds(&ev)
+    );
+    let last = r.llm.requests().into_iter().last().unwrap();
+    assert!(last.messages[0].content.contains("SUMMARY-TEXT"));
+    assert!(tool_bodies(&last).is_empty());
+    assert_eq!(last.messages.len(), 2);
+}
+
+#[tokio::test]
+async fn a_round_that_fits_is_left_untouched() {
+    // Over the threshold but under the hard limit.
+    let calls = round_calls(4).into_iter().map(LlmChunk::ToolCall).collect();
+    let steps = vec![
+        MockStep::Chunks(calls),
+        MockStep::text("SUMMARY-TEXT"),
+        MockStep::text("final"),
+    ];
+    let r = rig_round(steps, 3400).await;
+    let ev = send(&r, "go", allow_all()).await;
+    assert_eq!(
+        kinds(&ev).last(),
+        Some(&"turn_complete"),
+        "{:?}",
+        kinds(&ev)
+    );
+    let last = r.llm.requests().into_iter().last().unwrap();
+    let bodies = tool_bodies(&last);
+    assert_eq!(bodies.len(), 4);
+    assert!(bodies.iter().all(|b| b.len() == 3400));
+}
+
+async fn compact_with(
+    steps: Vec<MockStep>,
+) -> (
+    Result<Option<CompactionMarker>, pipishrimp_core::compaction::CompactError>,
+    Vec<ChatRequest>,
+) {
+    use pipishrimp_core::compaction::{compact_context, CompactParams};
+    let ctx = SessionContext {
+        raw: four_big(),
+        marker: None,
+    };
+    let llm = MockLlm::new(steps);
+    let cfg = CompactionConfig::default();
+    let res = compact_context(
+        &ctx,
+        CompactParams {
+            llm: &llm,
+            model: None,
+            provider: None,
+            window: 400,
+            config: &cfg,
+            overhead_tokens: 0,
+            trunc_upto: 0,
+            keep_cap_ratio: None,
+            instructions: None,
+            cancel: tokio_util::sync::CancellationToken::new(),
+        },
+    )
+    .await;
+    (res, llm.requests())
+}
+
+fn stopped(text: &str, reason: StopReason) -> MockStep {
+    MockStep::Chunks(vec![LlmChunk::Text(text.into()), LlmChunk::Stop(reason)])
+}
+
+#[tokio::test]
+async fn a_cut_summary_is_asked_for_again_and_shorter() {
+    let (res, reqs) = compact_with(vec![
+        stopped("HALF", StopReason::Cut),
+        MockStep::text("SHORT"),
+    ])
+    .await;
+    assert_eq!(res.unwrap().unwrap().summary, "SHORT");
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[1].messages[0].content.contains("under 600 words"));
+
+    let (res, _) = compact_with(vec![
+        stopped("HALF", StopReason::Cut),
+        stopped("PART", StopReason::Cut),
+    ])
+    .await;
+    let summary = res.unwrap().unwrap().summary;
+    assert!(
+        summary.starts_with("PART\n[summary was cut off"),
+        "{summary}"
+    );
+}
+
+#[tokio::test]
+async fn a_blocked_summary_is_not_stored() {
+    let (res, reqs) = compact_with(vec![stopped("I can", StopReason::Blocked)]).await;
+    assert!(res.unwrap_err().to_string().contains("filtered"));
+    assert_eq!(reqs.len(), 1);
 }
