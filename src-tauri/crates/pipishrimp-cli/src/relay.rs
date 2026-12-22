@@ -14,6 +14,7 @@ use pipishrimp_core::external::{
     Outcome, Settled, Worktree,
 };
 use serde_json::json;
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::PathBuf;
@@ -133,23 +134,128 @@ fn spoken_on_line(line: &str) -> Vec<String> {
     texts
 }
 
-fn push_spoken(spoken: &mut String, text: &str) {
-    if text.is_empty() {
-        return;
-    }
-    if !spoken.is_empty() {
-        spoken.push('\n');
-    }
-    spoken.push_str(text);
+/// Bytes of kept text, with [`LINE_OVERHEAD`] added for each line still in the tail.
+const TAIL_LIMIT: usize = 1024 * 1024;
+/// Counted on top of a line's own bytes. A flood of empty or tiny lines then hits the cap too,
+/// not only lines that carry a lot of text.
+const LINE_OVERHEAD: usize = 8;
+
+/// The tail of a stream of lines. At most [`TAIL_LIMIT`] accounted bytes are kept. The oldest
+/// text is dropped and the cut stays on a char boundary. The dead prefix is left in place until
+/// it is as big as the cap, then slid down once, so one line does not copy the whole buffer.
+#[derive(Default)]
+struct TailText {
+    buf: String,
+    /// Start of the live suffix in `buf`.
+    head: usize,
+    /// Start index in `buf` of each live line. `starts[0] == head` when this is not empty.
+    starts: VecDeque<usize>,
 }
 
-fn note_stdout_line(spoken: &mut String, plain: &mut Vec<String>, line: &str) {
+impl TailText {
+    /// Append one line. A newline is inserted before every line after the first.
+    fn push_line(&mut self, line: &str) {
+        if !self.starts.is_empty() {
+            self.buf.push('\n');
+        }
+        let start = self.buf.len();
+        self.buf.push_str(line);
+        self.starts.push_back(start);
+        self.evict();
+        self.compact();
+        debug_assert!(self.accounted() <= TAIL_LIMIT);
+        debug_assert!(self.head <= self.buf.len() && self.buf.is_char_boundary(self.head));
+        if let Some(&start) = self.starts.front() {
+            debug_assert_eq!(start, self.head);
+        }
+    }
+
+    /// The kept text: lines joined by `\n`, oldest dropped.
+    fn into_string(mut self) -> String {
+        if self.head == 0 {
+            self.buf
+        } else {
+            self.buf.split_off(self.head)
+        }
+    }
+
+    fn accounted(&self) -> usize {
+        self.buf.len() - self.head + self.starts.len() * LINE_OVERHEAD
+    }
+
+    fn evict(&mut self) {
+        while self.accounted() > TAIL_LIMIT {
+            if self.starts.is_empty() {
+                self.head = self.buf.len();
+                return;
+            }
+            let line_end = self.starts.get(1).copied().unwrap_or(self.buf.len());
+            let line_bytes = line_end - self.head;
+            // What stays if this line, and the overhead charged for it, are both dropped.
+            debug_assert!(self.accounted() >= line_bytes.saturating_add(LINE_OVERHEAD));
+            let following = self.accounted() - line_bytes - LINE_OVERHEAD;
+            let room = TAIL_LIMIT.saturating_sub(following);
+            // No byte of this line fits once its overhead is paid, so the whole line goes.
+            if line_bytes == 0 || room <= LINE_OVERHEAD {
+                self.drop_front(line_end);
+                continue;
+            }
+            self.keep_suffix(line_end, room - LINE_OVERHEAD);
+            return;
+        }
+    }
+
+    /// Keep the last `max_keep` bytes of the oldest line. The cut moves forward onto a char
+    /// boundary so a multibyte character is not split.
+    fn keep_suffix(&mut self, line_end: usize, max_keep: usize) {
+        let line_bytes = line_end - self.head;
+        if max_keep >= line_bytes {
+            return;
+        }
+        let mut target = line_end - max_keep;
+        if !self.buf.is_char_boundary(target) {
+            while target < line_end && !self.buf.is_char_boundary(target) {
+                target += 1;
+            }
+        }
+        if target >= line_end {
+            self.drop_front(line_end);
+            return;
+        }
+        self.head = target;
+        self.starts[0] = target;
+    }
+
+    fn drop_front(&mut self, line_end: usize) {
+        self.head = line_end;
+        self.starts.pop_front();
+        if self.starts.is_empty() {
+            self.head = self.buf.len();
+        }
+    }
+
+    fn compact(&mut self) {
+        // Sliding a short tail on every line would copy about a megabyte each time.
+        if self.head < TAIL_LIMIT {
+            return;
+        }
+        let head = self.head;
+        self.buf.replace_range(..head, "");
+        for start in &mut self.starts {
+            debug_assert!(*start >= head);
+            *start -= head;
+        }
+        self.head = 0;
+    }
+}
+
+fn note_stdout_line(spoken: &mut TailText, plain: &mut TailText, line: &str) {
     for text in spoken_on_line(line) {
-        push_spoken(spoken, &text);
+        spoken.push_line(&text);
     }
     // A blank line is not a report. A JSON object is an event, even when we kept none of its text.
     if !line.is_empty() && !json_object_line(line) {
-        plain.push(line.to_string());
+        plain.push_line(line);
     }
 }
 
@@ -161,21 +267,20 @@ fn json_object_line(line: &str) -> bool {
     )
 }
 
-/// `final_text`, then every stdout line that was not a JSON object.
-fn stage_text(final_text: &str, plain: &[String]) -> String {
+/// `final_text`, then every stdout line that was not a JSON object (already joined by newlines).
+fn stage_text(final_text: &str, plain: &str) -> String {
     if plain.is_empty() {
         return final_text.to_string();
     }
+    if final_text.is_empty() {
+        return plain.to_string();
+    }
     let mut out = String::new();
-    if !final_text.is_empty() {
-        out.push_str(final_text);
+    out.push_str(final_text);
+    if !out.ends_with('\n') {
+        out.push('\n');
     }
-    for line in plain {
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str(line);
-    }
+    out.push_str(plain);
     out
 }
 
@@ -526,8 +631,9 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
         let mut state = StreamState::default();
         // Kept before stdout is replaced by the final answer. A limit phrase in an earlier
         // message, a retry, or a line that is not an event would otherwise be thrown away.
-        let mut spoken = String::new();
-        let mut plain_lines = Vec::new();
+        // Only the tail is kept: an agent that prints for the whole stage must not fill memory.
+        let mut spoken = TailText::default();
+        let mut plain_lines = TailText::default();
         // `live` must not outlive this block: the stage record below borrows `log` again.
         let watched = {
             let mut live = log
@@ -574,7 +680,7 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
         // The hand-off and the stage log want words, not the event stream. Plain lines are kept
         // too: a note printed between JSON lines is not an event, and dropping it loses it.
         if state.saw_events() {
-            outcome.stdout = stage_text(&state.final_text(), &plain_lines);
+            outcome.stdout = stage_text(&state.final_text(), &plain_lines.into_string());
         }
         // Whatever the agent did with branches (made its own, committed itself, went detached),
         // make the relay branch hold its work: that is the branch the user is told to merge.
@@ -630,7 +736,9 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
         // sees why an agent stopped, so look at what it said. The stage text keeps only the final
         // answer, so this searches the words collected above (and stderr), not tool output.
         // Exit 0 still counts when the stream ended without a final answer: that run is retried
-        // like a stall, and a usage limit must stop the retry.
+        // like a stall, and a usage limit must stop the retry. The phrase is searched in the tail
+        // kept above, so one that arrived near the end is still there.
+        let spoken = spoken.into_string();
         let limit = (!accepted && files == 0 && (outcome.exit != Some(0) || ended_early))
             .then(|| {
                 let text = words_for_limit(&spoken, &outcome.stderr);
@@ -832,6 +940,159 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+
+    #[test]
+    fn small_input_is_unchanged() {
+        let mut fresh = TailText::default();
+        assert_eq!(fresh.into_string(), "");
+
+        let mut t = TailText::default();
+        t.push_line("one");
+        t.push_line("two");
+        t.push_line("three");
+        assert_eq!(t.into_string(), "one\ntwo\nthree");
+
+        let mut multi = TailText::default();
+        multi.push_line("α");
+        multi.push_line("");
+        multi.push_line("ββ");
+        multi.push_line("你");
+        assert_eq!(multi.into_string(), "α\n\nββ\n你");
+
+        let mut spoken = TailText::default();
+        let mut plain = TailText::default();
+        let tool = r#"{"type":"tool_call","subtype":"completed","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"echo hi"},"result":{"stdout":"usage limit reached, resets at 5pm"}}}}"#;
+        for line in [
+            "hello",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"said"}]}}"#,
+            "plain line",
+            tool,
+            r#"{"type":"retry","message":"rate limit reached"}"#,
+            "",
+        ] {
+            note_stdout_line(&mut spoken, &mut plain, line);
+        }
+        assert_eq!(
+            spoken.into_string(),
+            "hello\nsaid\nplain line\nrate limit reached"
+        );
+        let plain = plain.into_string();
+        assert_eq!(plain, "hello\nplain line");
+        assert!(!plain.contains("echo hi"));
+        assert_eq!(stage_text("final", &plain), "final\nhello\nplain line");
+        assert_eq!(stage_text("", &plain), "hello\nplain line");
+        assert_eq!(stage_text("final\n", "x"), "final\nx");
+        assert_eq!(stage_text("final", ""), "final");
+    }
+
+    #[test]
+    fn order_is_kept_when_the_oldest_text_is_dropped() {
+        let mut full = String::new();
+        let mut t = TailText::default();
+        for i in 0..80_000 {
+            if !full.is_empty() {
+                full.push('\n');
+            }
+            let line = format!("行{i:05}");
+            full.push_str(&line);
+            t.push_line(&line);
+        }
+        assert!(t.accounted() <= TAIL_LIMIT);
+        let got = t.into_string();
+        assert!(got.len() < full.len(), "the cap should drop the oldest lines");
+        assert!(got.len() <= TAIL_LIMIT);
+        assert!(
+            full.ends_with(&got),
+            "the kept text should be a suffix, len {}",
+            got.len()
+        );
+        assert!(got.ends_with("行79999"), "last line missing");
+        assert!(!got.contains("行00000"));
+    }
+
+    #[test]
+    fn the_cut_falls_on_a_char_boundary() {
+        let mut big = String::new();
+        while big.len() < TAIL_LIMIT + 64 {
+            big.push_str("你");
+        }
+        // A byte cut of the last `TAIL_LIMIT - LINE_OVERHEAD` bytes lands inside `你`.
+        let max_keep = TAIL_LIMIT - LINE_OVERHEAD;
+        assert!(big.len() > max_keep);
+        let naive = big.len() - max_keep;
+        assert!(
+            !big.is_char_boundary(naive),
+            "the fixture should straddle a character at {naive}"
+        );
+
+        let mut t = TailText::default();
+        t.push_line(&big);
+        let out = t.into_string();
+        assert!(!out.is_empty());
+        assert!(out.len() + LINE_OVERHEAD <= TAIL_LIMIT);
+        assert_eq!(out.len() % "你".len(), 0);
+        assert!(out.chars().all(|c| c == '你'));
+        assert!(big.ends_with(&out));
+    }
+
+    #[test]
+    fn millions_of_tiny_lines_stay_bounded() {
+        let started = std::time::Instant::now();
+        let mut t = TailText::default();
+        for _ in 0..2_000_000 {
+            t.push_line("y");
+        }
+        t.push_line("END");
+        assert!(t.accounted() <= TAIL_LIMIT);
+        assert!(t.buf.len() <= TAIL_LIMIT * 2);
+        assert!(t.starts.len() <= TAIL_LIMIT / LINE_OVERHEAD);
+        let out = t.into_string();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(out.len() <= TAIL_LIMIT);
+        assert!(out.ends_with("\nEND"));
+        assert!(out.bytes().all(|b| matches!(b, b'y' | b'\n' | b'E' | b'N' | b'D')));
+        let lines = out.bytes().filter(|&b| b == b'\n').count() + 1;
+        // Without a per-line charge, `y\n` would fill the cap with about half a million lines.
+        assert!(lines <= TAIL_LIMIT / LINE_OVERHEAD, "lines {lines}");
+        assert!(lines < 200_000, "lines {lines}");
+    }
+
+    #[test]
+    fn empty_lines_count_toward_the_cap() {
+        let mut t = TailText::default();
+        for _ in 0..200_000 {
+            t.push_line("");
+        }
+        assert!(t.accounted() <= TAIL_LIMIT);
+        assert!(t.starts.len() < 200_000);
+        assert!(t.starts.len() <= TAIL_LIMIT / LINE_OVERHEAD);
+        let out = t.into_string();
+        assert!(out.len() <= TAIL_LIMIT);
+        assert!(out.len() < TAIL_LIMIT / 2, "len {}", out.len());
+        assert!(out.bytes().all(|b| b == b'\n'));
+    }
+
+    #[test]
+    fn a_usage_limit_phrase_in_the_kept_tail_is_found() {
+        let mut spoken = TailText::default();
+        spoken.push_line("older-marker-9f3a quota exceeded at the start");
+        for _ in 0..200_000 {
+            spoken.push_line("yes");
+        }
+        spoken.push_line("you have reached your usage limit");
+        let spoken = spoken.into_string();
+        assert!(spoken.len() <= TAIL_LIMIT);
+        assert!(!spoken.contains("older-marker-9f3a"));
+        assert!(!spoken.contains("quota exceeded"));
+        assert_eq!(
+            crate::relay_log::usage_limit_line(&words_for_limit(&spoken, "")).as_deref(),
+            Some("you have reached your usage limit")
+        );
+    }
 
     fn script(dir: &Path, name: &str, body: &str) {
         let p = dir.join(name);
