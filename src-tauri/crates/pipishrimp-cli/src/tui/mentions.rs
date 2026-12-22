@@ -28,10 +28,15 @@ pub fn load_image(path: &Path) -> Result<pipishrimp_protocol::ToolImage, String>
     let mime = image_mime(path)
         .ok_or_else(|| format!("{}: not an image (png, jpg, gif or webp)", path.display()))?;
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !meta.is_file() || meta.len() > MAX_IMAGE_BYTES {
+    if !meta.is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    if meta.len() > MAX_IMAGE_BYTES {
+        // Rounded up, so a file just over never reads as the limit itself.
         return Err(format!(
-            "{}: not a regular file of at most {:.1} MB",
+            "{}: {:.1} MB is over the {:.1} MB limit; scale it down",
             path.display(),
+            (meta.len() as f64 / 100_000.0).ceil() / 10.0,
             MAX_IMAGE_BYTES as f64 / 1_000_000.0
         ));
     }
@@ -42,20 +47,61 @@ pub fn load_image(path: &Path) -> Result<pipishrimp_protocol::ToolImage, String>
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The images mentioned in `text` (`@shot.png`), loaded; problems as notes.
-pub fn images(text: &str, cwd: &Path) -> (Vec<pipishrimp_protocol::ToolImage>, Vec<String>) {
-    let mut out = Vec::new();
-    let mut notes = Vec::new();
+/// The images mentioned in one message.
+pub struct Images {
+    pub loaded: Vec<pipishrimp_protocol::ToolImage>,
+    /// `(mention, why)` for each image that was refused.
+    pub refused: Vec<(String, String)>,
+}
+
+/// The images mentioned in `text` (`@shot.png`), loaded.
+pub fn images(text: &str, cwd: &Path) -> Images {
+    let mut out = Images {
+        loaded: Vec::new(),
+        refused: Vec::new(),
+    };
     for (raw, path) in mentioned(text, cwd) {
         if image_mime(&path).is_none() {
             continue;
         }
         match load_image(&path) {
-            Ok(img) => out.push(img),
-            Err(e) => notes.push(format!("@{raw}: {e}")),
+            Ok(img) => out.loaded.push(img),
+            Err(e) => {
+                let why = e
+                    .strip_prefix(&format!("{}: ", path.display()))
+                    .unwrap_or(&e);
+                out.refused.push((raw, why.to_string()));
+            }
         }
     }
-    (out, notes)
+    out
+}
+
+/// What the mentions of `text` add to a turn.
+pub struct Turn {
+    /// The names that are attached, for the transcript (refused images are not).
+    pub attached: Vec<String>,
+    /// To append to the prompt: file contents, and which images the model did not get.
+    pub prompt_suffix: String,
+    pub images: Images,
+}
+
+pub fn for_turn(text: &str, cwd: &Path) -> Turn {
+    let images = images(text, cwd);
+    let attached = mentioned(text, cwd)
+        .into_iter()
+        .map(|(raw, _)| raw)
+        .filter(|raw| !images.refused.iter().any(|(r, _)| r == raw))
+        .collect();
+    let mut prompt_suffix = attachments(text, cwd);
+    for (raw, why) in &images.refused {
+        prompt_suffix.push_str(&format!("\n\n(image {raw} was not attached: {why})"));
+    }
+    Turn {
+        attached,
+        prompt_suffix,
+        images,
+    }
 }
 
 /// The paths mentioned in `text` that exist under (or relative to) `cwd`, in order, once each.
@@ -274,14 +320,42 @@ mod tests {
             .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
             .unwrap();
         std::fs::write(d.path().join("shot.png"), png).unwrap();
-        let (imgs, notes) = images("look at @shot.png please", d.path());
-        assert_eq!(imgs.len(), 1);
-        assert_eq!(imgs[0].mime_type, "image/png");
-        assert!(notes.is_empty());
+        let found = images("look at @shot.png please", d.path());
+        assert_eq!(found.loaded.len(), 1);
+        assert_eq!(found.loaded[0].mime_type, "image/png");
+        assert!(found.refused.is_empty());
         assert_eq!(
             attachments("look at @shot.png", d.path()),
             "",
             "not attached as text"
+        );
+    }
+
+    #[test]
+    fn a_refused_image_is_not_called_attached_and_the_model_is_told() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("huge.png"),
+            vec![0u8; MAX_IMAGE_BYTES as usize + 1],
+        )
+        .unwrap();
+        std::fs::write(d.path().join("a.txt"), "hello").unwrap();
+        let turn = for_turn("compare @huge.png with @a.txt", d.path());
+        assert_eq!(turn.attached, ["a.txt"]);
+        assert!(turn.images.loaded.is_empty());
+        assert_eq!(
+            turn.images.refused,
+            [(
+                "huge.png".to_string(),
+                "2.7 MB is over the 2.6 MB limit; scale it down".to_string()
+            )]
+        );
+        assert!(
+            turn.prompt_suffix.ends_with(
+                "(image huge.png was not attached: 2.7 MB is over the 2.6 MB limit; scale it down)"
+            ),
+            "{}",
+            turn.prompt_suffix
         );
     }
 }

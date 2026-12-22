@@ -1004,6 +1004,14 @@ async fn dispatch(
                         .map(|(p, why)| format!("{}: {why}", p.display()))
                         .collect(),
                     changed: u.changed_since.iter().map(s).collect(),
+                    saved: u
+                        .saved
+                        .iter()
+                        .map(|(path, copy)| pipishrimp_protocol::UndoCopy {
+                            path: s(path),
+                            copy: s(copy),
+                        })
+                        .collect(),
                 },
             })
         }

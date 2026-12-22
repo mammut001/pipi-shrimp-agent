@@ -126,7 +126,7 @@ pub mod method {
     /// context (the stored history is untouched). `SESSION_BUSY` while a turn runs. Emits a
     /// `compaction` event when something was compacted; `compacted: false` + `reason` otherwise.
     pub const SESSION_COMPACT: &str = "session.compact";
-    /// `{sessionId}` -> `{undone, turnId?, restored, removed, failed}`. Puts back the files the
+    /// `{sessionId}` -> `{undone, turnId?, restored, removed, failed, changed, saved}`. Puts back the files the
     /// session's latest file-changing turn wrote with write_file / edit_file (shell commands are
     /// not tracked). Refused while a turn runs.
     pub const SESSION_UNDO: &str = "session.undo";
@@ -1227,6 +1227,17 @@ pub struct SessionUndoResult {
     /// Files changed again after that turn: left as they are.
     #[serde(default)]
     pub changed: Vec<String>,
+    /// Put-back files that something else had also changed during the turn, each with a copy of
+    /// its content from before the undo.
+    #[serde(default)]
+    pub saved: Vec<UndoCopy>,
+}
+
+/// One entry of [`SessionUndoResult::saved`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UndoCopy {
+    pub path: String,
+    pub copy: String,
 }
 
 /// Result of `turn.cancel`: `{cancelled}`.

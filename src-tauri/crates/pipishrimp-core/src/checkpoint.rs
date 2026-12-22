@@ -1,7 +1,9 @@
 //! File checkpoints for `/undo`: before a turn's first write to a file (write_file, edit_file),
 //! its content (or that it did not exist) is saved, and after the write how the turn left it.
 //! Undoing a turn puts every file it touched back, except files changed again since (those are
-//! left alone and reported). Changes made by shell commands are not tracked.
+//! left alone and reported). Changes made by shell commands are not tracked. A file that
+//! something else changed between two of the turn's writes is still put back, and its last
+//! content is first copied to `<root>/<session>/<millis>-<n>-<name>.before-undo`.
 //!
 //! Layout: `<root>/<session>/<millis>-<turn>/manifest.json` plus one blob per file. Turns are
 //! ordered by the time of their first checkpoint; at most [`KEEP_TURNS`] per session, and turns
@@ -32,6 +34,10 @@ struct Entry {
     /// touches a file that still looks like this, so later edits are never overwritten.
     #[serde(default)]
     after: Option<String>,
+    /// Something else changed the file between two of the turn's writes, so `after` holds that
+    /// change too: undo saves a copy of the file before putting the old one back.
+    #[serde(default)]
+    mixed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -56,6 +62,9 @@ pub struct Undone {
     pub failed: Vec<(PathBuf, String)>,
     /// Files changed again after that turn (by you, a command or a later turn): left alone.
     pub changed_since: Vec<PathBuf>,
+    /// `(file, copy)`: restored or removed files that something else had also changed during the
+    /// turn, and where their content from before the undo was saved.
+    pub saved: Vec<(PathBuf, PathBuf)>,
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +177,7 @@ impl Checkpoints {
             blob,
             before: None,
             after: None,
+            mixed: false,
         };
         // Through symlinks: the content is what matters (a copy writes through a link too).
         let e = match std::fs::metadata(file) {
@@ -238,6 +248,8 @@ impl Checkpoints {
         m.entries = kept;
         if now.as_deref() != before {
             for e in m.entries.iter_mut().filter(|e| e.path == file) {
+                // Not what the turn last left: someone else changed it in between.
+                e.mixed |= e.after.is_some() && e.after.as_deref() != before;
                 e.after = now.clone();
             }
         }
@@ -284,6 +296,27 @@ impl Checkpoints {
                 }
                 continue;
             }
+            if e.existed && e.blob.is_none() {
+                out.failed.push((
+                    e.path.clone(),
+                    "it could not be saved (too large or not a regular file)".into(),
+                ));
+                continue;
+            }
+            if e.mixed {
+                match self.save_before_undo(session, &e.path) {
+                    Ok(copy) => out.saved.push((e.path.clone(), copy)),
+                    // Without the copy the other change would be lost: leave the file.
+                    Err(err) => {
+                        out.failed.push((
+                            e.path.clone(),
+                            format!("a copy of it could not be saved first: {err}"),
+                        ));
+                        retry.push(e.clone());
+                        continue;
+                    }
+                }
+            }
             if !e.existed {
                 match std::fs::remove_file(&e.path) {
                     Ok(()) => out.removed.push(e.path.clone()),
@@ -296,10 +329,6 @@ impl Checkpoints {
                 continue;
             }
             let Some(blob) = &e.blob else {
-                out.failed.push((
-                    e.path.clone(),
-                    "it could not be saved (too large or not a regular file)".into(),
-                ));
                 continue;
             };
             let mut in_place = false;
@@ -342,6 +371,23 @@ impl Checkpoints {
         Some(out)
     }
 
+    /// Copy `file` next to the session's turn folders, where it outlives the turn's (and is
+    /// pruned by age like them).
+    fn save_before_undo(&self, session: &str, file: &Path) -> std::io::Result<PathBuf> {
+        let name: String = file
+            .file_name()
+            .map(|n| n.to_string_lossy().chars().take(60).collect())
+            .unwrap_or_default();
+        let dir = self.session_dir(session);
+        let now = now_millis();
+        let copy = (0..)
+            .map(|n| dir.join(format!("{now:015}-{n}-{name}.before-undo")))
+            .find(|p| !p.exists())
+            .expect("a free copy name");
+        std::fs::copy(file, &copy)?;
+        Ok(copy)
+    }
+
     /// Forget a session's checkpoints (the session was deleted).
     pub fn forget(&self, session: &str) {
         let _ = std::fs::remove_dir_all(self.session_dir(session));
@@ -362,7 +408,9 @@ impl Checkpoints {
                 let name = t.file_name().to_string_lossy().into_owned();
                 let born: Option<u128> = name.split('-').next().and_then(|n| n.parse().ok());
                 if born.is_some_and(|b| now.saturating_sub(b) > older_than.as_millis()) {
-                    let _ = std::fs::remove_dir_all(t.path());
+                    // A turn's folder, or a `.before-undo` copy.
+                    let _ = std::fs::remove_dir_all(t.path())
+                        .or_else(|_| std::fs::remove_file(t.path()));
                 } else {
                     left += 1;
                 }
@@ -676,6 +724,46 @@ mod tests {
         assert_eq!(u.restored, std::slice::from_ref(&f));
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "before");
         assert!(cp.undo_last("s").is_none());
+    }
+
+    #[test]
+    fn a_change_between_two_writes_of_a_turn_survives_undo_in_a_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let (a, made, plain) = (
+            work.path().join("a.rs"),
+            work.path().join("made.rs"),
+            work.path().join("plain.rs"),
+        );
+        std::fs::write(&a, "original").unwrap();
+        std::fs::write(&plain, "original").unwrap();
+        let cp = Checkpoints::open(root.path().to_path_buf());
+        write(&cp, "s", "t", &a, "v1");
+        write(&cp, "s", "t", &made, "v1");
+        write(&cp, "s", "t", &plain, "v1");
+        std::fs::write(&a, "v1 + user").unwrap();
+        std::fs::write(&made, "v1 + user").unwrap();
+        write(&cp, "s", "t", &a, "v2 + user");
+        write(&cp, "s", "t", &made, "v2 + user");
+        write(&cp, "s", "t", &plain, "v2");
+
+        let u = cp.undo_last("s").unwrap();
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "original");
+        assert!(!made.exists());
+        assert_eq!(u.restored.len(), 2);
+        assert_eq!(u.removed, std::slice::from_ref(&made));
+        assert_eq!(u.saved.len(), 2, "{:?}", u.saved);
+        for (file, copy) in &u.saved {
+            assert!(file == &a || file == &made);
+            assert_eq!(std::fs::read_to_string(copy).unwrap(), "v2 + user");
+        }
+        // The copies are not turns, and stay after the checkpoint is gone.
+        assert!(cp.undo_last("s").is_none());
+        assert!(u.saved.iter().all(|(_, copy)| copy.exists()));
+        // Old ones go with the other checkpoints.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        cp.prune(std::time::Duration::ZERO);
+        assert!(u.saved.iter().all(|(_, copy)| !copy.exists()));
     }
 
     #[test]

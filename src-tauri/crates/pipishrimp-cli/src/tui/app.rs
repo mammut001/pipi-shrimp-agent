@@ -826,22 +826,20 @@ async fn try_send_user_turn(
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_default();
     // Only what the user typed counts: not command output, goal prompts or plugin templates.
-    let attached = super::mentions::mentioned(display, &cwd);
-    if !attached.is_empty() {
-        let names: Vec<&str> = attached.iter().map(|(r, _)| r.as_str()).collect();
-        chat.notice(format!("attached: {}", names.join(", ")));
+    let mentions = super::mentions::for_turn(display, &cwd);
+    if !mentions.attached.is_empty() {
+        chat.notice(format!("attached: {}", mentions.attached.join(", ")));
     }
-    let prompt = format!("{prompt}{}", super::mentions::attachments(display, &cwd));
-    let (images, notes) = super::mentions::images(display, &cwd);
-    for n in notes {
-        chat.notice(n);
+    let prompt = format!("{prompt}{}", mentions.prompt_suffix);
+    for (raw, why) in &mentions.images.refused {
+        chat.notice(format!("@{raw}: {why}"));
     }
     let mut params = turn_params(&sid, &prompt, Some(chat.mode.permission()), vec![]);
     params.model = chat.model.clone();
     params.overrides.effort = chat.effort.clone();
     params.overrides.system_prompt = chat.context.system_prompt();
     params.overrides.system_prompt_suffix = chat.mode.prompt_suffix().map(str::to_string);
-    params.images = images;
+    params.images = mentions.images.loaded;
     let params = with_orchestrator(
         params,
         chat.agents.enabled().then(|| chat.agents.cfg.clone()),

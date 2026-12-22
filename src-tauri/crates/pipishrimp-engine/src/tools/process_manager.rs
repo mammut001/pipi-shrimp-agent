@@ -1,4 +1,5 @@
 use crate::models::ToolExecutionStatus;
+use crate::tools::login_path::{keep_parent_path, PARENT_PATH_VAR};
 use crate::tools::memory_guard;
 use crate::utils::{AppError, AppResult};
 use once_cell::sync::Lazy;
@@ -324,7 +325,27 @@ pub(crate) fn spawn_managed_command(
     }
 
     let mut child_command = Command::new(program);
-    child_command.args(args);
+    // The login shell must not reorder the PATH we were started with.
+    let login = match args {
+        [flag, script] if !cfg!(windows) && program == "bash" && flag == "-lc" => {
+            let path = extra_env
+                .and_then(|envs| envs.iter().rev().find(|(k, _)| k == "PATH"))
+                .map(|(_, v)| std::ffi::OsString::from(v))
+                .or_else(|| std::env::var_os("PATH"));
+            keep_parent_path(script, path)
+        }
+        _ => None,
+    };
+    match login {
+        Some((script, path)) => {
+            child_command
+                .args(["-lc", &script])
+                .env(PARENT_PATH_VAR, path);
+        }
+        None => {
+            child_command.args(args);
+        }
+    }
     if let Some(dir) = cwd {
         child_command.current_dir(dir);
     }
@@ -751,6 +772,35 @@ mod tests {
             fs::metadata(&marker_path).is_err(),
             "background child should be terminated"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_login_profile_cannot_move_the_inherited_path_back() {
+        let home = std::path::PathBuf::from(unique_temp_file("login-home"));
+        fs::create_dir_all(&home).expect("temp home");
+        // What `path_helper` or a Debian /etc/profile does, made certain.
+        fs::write(home.join(".bash_profile"), "PATH=/usr/bin:/bin\n").expect("profile");
+        let env = [
+            ("HOME".to_string(), home.display().to_string()),
+            ("PATH".to_string(), "/venv/bin:/usr/bin:/bin".to_string()),
+        ];
+        let script = r#"echo "$PATH"; echo "${PIPISHRIMP_PATH-unset}""#;
+        let handle = spawn_shell_process(
+            "bash",
+            &["-lc".to_string(), script.to_string()],
+            Some("/tmp"),
+            None,
+            Some(&env),
+        )
+        .expect("spawn");
+        let output = wait_for_managed_process(handle, 30).expect("wait");
+        let stdout = String::from_utf8_lossy(&output.output.stdout).into_owned();
+        assert_eq!(
+            stdout.lines().collect::<Vec<_>>(),
+            ["/venv/bin:/usr/bin:/bin:/usr/bin:/bin", "unset"]
+        );
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[cfg(unix)]

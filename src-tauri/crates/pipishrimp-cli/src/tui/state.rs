@@ -879,6 +879,13 @@ impl ChatState {
         if !r.failed.is_empty() {
             text.push_str(&format!("; could not undo: {}", r.failed.join("; ")));
         }
+        for saved in &r.saved {
+            text.push_str(&format!(
+                "; {} was also changed by something else during the turn; its last version is saved at {}",
+                short(&saved.path),
+                short(&saved.copy)
+            ));
+        }
         text.push_str(" (changes made by shell commands are not undone; /undo again goes one turn further back)");
         self.notice(text);
     }

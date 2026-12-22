@@ -90,7 +90,8 @@ pub fn sanitize_execute_code_output(
 }
 
 /// The value after `authorization =` / `x-api-key:` is code or a placeholder, not a credential:
-/// a call, a variable reference, or nothing but a scheme word. Anything else is redacted.
+/// a call, a variable reference, a comparison, a type annotation, or nothing but a scheme word.
+/// Every form must be the whole value; anything else is redacted.
 fn header_value_is_code(value: &str) -> bool {
     static CODE_RE: Lazy<Regex> = Lazy::new(|| {
         Regex::new(concat!(
@@ -99,6 +100,19 @@ fn header_value_is_code(value: &str) -> bool {
             r"(?:await\s+)?[a-z_][\w.:]*\((?:(?-i:[a-z_][a-z_.]*)?\);?)?",
             // a member path: req.headers.authorization
             r"|[a-z_]+(?:\.[a-z_]+)+;?",
+            // an index into one: req.headers[
+            r"|[a-z_]+(?:\??\.[a-z_]+)*\[",
+            // a template literal that opens with a variable: `Bearer ${session.token
+            r"|`(?:(?:bearer|basic|token)\s+)?\$\{[a-z_]+(?:\??\.[a-z_]+)*",
+            // the rest of `==` / `===` against a keyword, a small number or a plain name
+            r"|==?\s*(?:(?:null|undefined|none|nil|true|false|[0-9]{1,3}",
+            r"|(?-i:[a-z]{1,24}(?:[A-Z][a-z]+){0,3}|[a-z]+(?:_[a-z]+){1,4}))",
+            r"(?:\s*\))*\s*[;:{]?\s*\{?)?",
+            // a type annotation, maybe with an empty default: str = Header(None)
+            r"|(?-i:(?:Option<|Optional\[)?(?:&?str|[Ss]tring)[>\]]?",
+            r"(?:\s*\|\s*(?:undefined|null|None))*",
+            r"(?:\s*=\s*(?:None|Header\((?:(?:default=)?(?:None|\.\.\.))?\)?))?)",
+            r"(?:\s*\))*(?:\s*->\s*[A-Za-z_]+)?\s*[;:{]?",
             // nothing, a scheme word, a string prefix, or a variable after either
             r"|(?:f|b|none|null|nil|undefined)?",
             r"|(?:(?:bearer|basic|token)\s*)?(?:(?-i:\$\{?[A-Z_][A-Z0-9_]*)|\{(?-i:[a-z_][a-z_.]*)|%s)?",
@@ -316,6 +330,55 @@ mod tests {
             "API_TOKEN=${OTHER_TOKEN}",
         ] {
             assert_eq!(sanitize_text(code), code);
+        }
+    }
+
+    #[test]
+    fn templates_comparisons_types_and_indexing_pass_through() {
+        for code in [
+            "headers: { Authorization: `Bearer ${token}` }",
+            "headers: { authorization: `${auth.token}` }",
+            "  authorization: string;",
+            "  authorization: string | undefined;",
+            "    authorization: String,",
+            "    authorization: Option<String>,",
+            "def me(authorization: str = Header(None)):",
+            "def me(authorization: str = Header(None)) -> dict:",
+            "    authorization: Optional[str] = None,",
+            "fn check(authorization: &str) {",
+            "if (authorization == null) {",
+            "if (authorization === undefined) {",
+            "    if authorization == None:",
+            "if authorization == expected_token {",
+            "const authorization = req.headers['authorization'];",
+            r#"authorization = request.headers["Authorization"]"#,
+        ] {
+            assert_eq!(sanitize_text(code), code);
+        }
+    }
+
+    #[test]
+    fn a_literal_token_in_those_forms_is_still_redacted() {
+        const SECRET: &str = "c3ZjOmh1bnRlcjJodW50ZXIy";
+        for input in [
+            "Authorization: `Bearer S`",
+            "Authorization: `S`",
+            "Authorization: `Bearer S${suffix}`",
+            "Authorization: `Bearer ${a || S}`",
+            "authorization == S",
+            "authorization=== S)",
+            "authorization == null S",
+            "authorization: string S",
+            "authorization: str = S",
+            "authorization: str = Header(S)",
+            "authorization: Option<S>",
+            "authorization = S[",
+            "authorization = req.headers[S",
+        ] {
+            let input = input.replace('S', SECRET);
+            let out = sanitize_text(&input);
+            assert!(!out.contains(SECRET), "{input} -> {out}");
+            assert!(out.contains("[redacted]"), "{input} -> {out}");
         }
     }
 

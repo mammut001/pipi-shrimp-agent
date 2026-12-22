@@ -336,12 +336,71 @@ pub fn elision_marker(text: &str) -> Option<&str> {
             .trim_start_matches(['/', '*', '!', '[', '(', ' '])
             .trim_end_matches([']', ')', ' ']);
         let lower = body.to_ascii_lowercase();
-        // `... existing code` or `existing code ...`: the ellipsis frames the comment.
-        (lower.starts_with("...")
-            || lower.starts_with('…')
-            || lower.ends_with("...")
-            || lower.ends_with('…'))
-            && WORDS.iter().any(|w| lower.contains(w))
+        // `... existing code`: the ellipsis frames the comment.
+        if lower.starts_with("...") || lower.starts_with('…') {
+            return WORDS.iter().any(|w| lower.contains(w));
+        }
+        // `existing code ...`: ordinary comments end so too (`# Stop existing
+        // containers...`), so this one has to open like a placeholder.
+        (lower.ends_with("...") || lower.ends_with('…'))
+            && opens_like_a_placeholder(lower.trim_end_matches(['.', '…', ' ']))
+    })
+}
+
+/// `rest of ...`, `existing methods`, `the remaining code`, `unchanged` and the like.
+fn opens_like_a_placeholder(body: &str) -> bool {
+    const PHRASES: [&str; 6] = [
+        "rest of",
+        "unchanged",
+        "same as before",
+        "previous code",
+        "other code",
+        "omitted",
+    ];
+    const KEPT: [&str; 22] = [
+        "code",
+        "method",
+        "function",
+        "import",
+        "content",
+        "jsx",
+        "field",
+        "propert",
+        "case",
+        "test",
+        "route",
+        "handler",
+        "logic",
+        "implementation",
+        "definition",
+        "type",
+        "style",
+        "component",
+        "export",
+        "variable",
+        "setting",
+        "config",
+    ];
+    let body = body
+        .strip_prefix("the ")
+        .or_else(|| body.strip_prefix("keep "))
+        .unwrap_or(body);
+    if PHRASES.iter().any(|p| body.starts_with(p)) {
+        return true;
+    }
+    let Some(what) = body
+        .strip_prefix("existing ")
+        .or_else(|| body.strip_prefix("remaining "))
+    else {
+        return false;
+    };
+    let word = what
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or_default();
+    KEPT.iter().any(|kept| {
+        word.strip_prefix(kept)
+            .is_some_and(|end| matches!(end, "" | "s" | "y" | "ies"))
     })
 }
 
@@ -559,6 +618,16 @@ pub(crate) fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<
 
     #[cfg(unix)]
     if let Some(meta) = &existing_meta {
+        use std::os::unix::fs::MetadataExt;
+        // A new file has our own group (or the folder's): keep the target's, so a file shared
+        // through its group stays readable. Before the mode, since chown can clear setuid bits.
+        if file.metadata()?.gid() != meta.gid()
+            && std::os::unix::fs::fchown(&file, None, Some(meta.gid())).is_err()
+        {
+            drop(file);
+            drop(guard);
+            return fs::write(path, content);
+        }
         file.set_permissions(meta.permissions())?;
     }
     file.write_all(content)?;
@@ -671,6 +740,9 @@ mod elision_tests {
             "  foo(); // ... rest unchanged",
             "// rest of the file unchanged ...",
             "/* [... existing methods ...] */",
+            "// existing code ...",
+            "# keep existing imports...",
+            "// the remaining properties…",
         ] {
             assert!(elision_marker(t).is_some(), "{t}");
         }
@@ -679,6 +751,10 @@ mod elision_tests {
             "def stub(): ...",
             "// existing users are migrated below",
             "print('...')",
+            "# Stop existing containers...",
+            "// Fetch remaining pages...",
+            "// Loading remaining items...",
+            "# Remove existing build artifacts...",
             "// Note: the cache keeps existing entries... see below",
             "/// The rest of the file is unchanged... by design",
         ] {
@@ -942,5 +1018,38 @@ mod coerce_tests {
             c(json!({"path": "a", "offset": 3})),
             json!({"path": "a", "offset": 3})
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod group_tests {
+    use super::write_file_atomic;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn a_rewritten_file_keeps_its_group() {
+        let dir = std::env::temp_dir().join(format!("pipi-group-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("config.php");
+        std::fs::write(&f, "old").unwrap();
+        // A group a new file in this folder would not get.
+        let fresh = std::fs::metadata(&f).unwrap().gid();
+        let mut groups = [0 as libc::gid_t; 256];
+        // SAFETY: the buffer holds as many entries as the length passed.
+        let n = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
+        let other = groups[..usize::try_from(n).unwrap_or(0)]
+            .iter()
+            .copied()
+            // Root may give a file to any group.
+            .chain((unsafe { libc::geteuid() } == 0).then_some(fresh + 1))
+            .find(|g| *g != fresh && std::os::unix::fs::chown(&f, None, Some(*g)).is_ok());
+        let Some(group) = other else {
+            eprintln!("skipping: this user is in no second group");
+            return;
+        };
+        write_file_atomic(&f, b"new").unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "new");
+        assert_eq!(std::fs::metadata(&f).unwrap().gid(), group);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

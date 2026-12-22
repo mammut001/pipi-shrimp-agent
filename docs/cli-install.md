@@ -245,8 +245,9 @@ field) can still restrict a run:
 - `!command` runs a shell command in the working folder right away (your command, not the agent's: no
   confirmation). Its output is shown and goes with your next message as context, so
   `!cargo test` then "fix what fails" works.
-- `@shot.png` (png, jpg, gif, webp, up to 5 MB) sends the image itself to models that read images;
-  `pipishrimp run "what is wrong on this page?" --image shot.png` does the same headless.
+- `@shot.png` (png, jpg, gif, webp, up to 2.6 MB) sends the image itself to models that read images;
+  `pipishrimp run "what is wrong on this page?" --image shot.png` does the same headless. A larger one is
+  refused (scale it down); in the chat the message still goes, saying the image was not attached.
 - `@path` in a message attaches that file (up to 40,000 characters) or a folder listing: "explain
   @src/main.rs". Only words that start with `@` and name an existing path count, so `me@example.com` stays text.
 - `/init` has the agent look at the project and write an `AGENTS.md` (build and test commands, layout,
@@ -254,7 +255,8 @@ field) can still restrict a run:
   `pipishrimp run "/init"` does the same headless.
 - `/undo` puts back the files the last turn changed with `write_file` / `edit_file` (files it created are deleted);
   `/undo` again goes one more turn back. A file changed again since that turn (by you, a command or a later turn)
-  is left alone and named. Edits by orchestrator workers count as the main session's. The agent is told what was
+  is left alone and named. A file that something else (you, a formatter) changed between two of the turn's writes is
+  put back too, after its last version is copied to the `checkpoints/` folder; `/undo` names the copy. Edits by orchestrator workers count as the main session's. The agent is told what was
   undone (the note is kept in the session). Changes made by shell commands are not tracked: use git for those
   (`/diff` shows them). Checkpoints live in the data folder under
   `checkpoints/` and are deleted after 14 days or with the session.
