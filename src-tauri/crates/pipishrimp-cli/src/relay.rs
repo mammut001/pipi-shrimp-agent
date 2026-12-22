@@ -550,6 +550,8 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
     let mut accepted_stop: Option<&'static str> = None;
     // Set when the stage we accepted exited 0 without a final answer.
     let mut accepted_early = false;
+    // Set when the stage we accepted ended with a non-zero exit code or a signal.
+    let mut accepted_cut_off: Option<String> = None;
     let never = AtomicBool::new(false);
     // The acceptance command on the untouched checkout: if it already passes it cannot tell whether
     // the task was done, and if it cannot even run (exit 126/127) no agent can satisfy it.
@@ -655,6 +657,7 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
                 },
             )
         };
+        let start_failed = watched.is_err();
         let mut outcome = match watched {
             Ok(o) => o,
             Err(e) => {
@@ -723,7 +726,8 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
             match outcome.exit {
                 Some(0) => "finished".to_string(),
                 Some(c) => format!("exit {c}"),
-                None => "did not run".to_string(),
+                None if start_failed => "did not run".to_string(),
+                None => "killed by a signal".to_string(),
             }
         };
         if let Some(action) = last_action
@@ -733,17 +737,20 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
             how = format!("{how} (last: {action})");
         }
         let secs = started.elapsed().as_secs();
-        // A fast failure that changed nothing may be an agent that ran out of usage; relay never
-        // sees why an agent stopped, so look at what it said. The stage text keeps only the final
-        // answer, so this searches the words collected above (and stderr), not tool output.
-        // Exit 0 still counts when the stream ended without a final answer: that run is retried
-        // like a stall, and a usage limit must stop the retry. The phrase is searched in the tail
-        // kept above, so one that arrived near the end is still there.
+        // A failure may be an agent that ran out of usage; relay never sees why an agent stopped,
+        // so look at what it said. When files changed, check only stderr: the agent's own words
+        // may quote limit phrases from code it worked on. Otherwise search the words collected
+        // above (not tool output) and stderr. Exit 0 still counts when the stream ended without a
+        // final answer, so a usage limit stops the retry.
         let spoken = spoken.into_string();
-        let limit = (!accepted && files == 0 && (outcome.exit != Some(0) || ended_early))
+        let limit = (!accepted && (outcome.exit != Some(0) || ended_early))
             .then(|| {
-                let text = words_for_limit(&spoken, &outcome.stderr);
-                relay_log::usage_limit_line(&text)
+                if files == 0 {
+                    let text = words_for_limit(&spoken, &outcome.stderr);
+                    relay_log::usage_limit_line(&text)
+                } else {
+                    relay_log::usage_limit_line(&outcome.stderr)
+                }
             })
             .flatten();
         let _ = writeln!(
@@ -835,6 +842,28 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
             } else {
                 None
             };
+            let ended = if ended_early || outcome.stalled || outcome.timed_out {
+                None
+            } else {
+                match outcome.exit {
+                    Some(0) => None,
+                    Some(c) => Some(format!("exit {c}")),
+                    None if start_failed => None,
+                    None => Some("a signal".to_string()),
+                }
+            };
+            accepted_cut_off = ended.map(|ended| {
+                // Prefer stderr over spoken text: a real limit error arrives there while
+                // stdout may mention limit phrases from code the agent worked on.
+                let line = relay_log::usage_limit_line(&outcome.stderr)
+                    .or_else(|| relay_log::usage_limit_line(&spoken));
+                let suffix = line
+                    .map(|l| format!(" (looks like a usage limit: \"{l}\")"))
+                    .unwrap_or_default();
+                format!(
+                    "the accepted stage ended with {ended}: the agent may have been cut off, so the task may be unfinished{suffix}"
+                )
+            });
         }
         // A stall on the last agent is one silent run, not a result. Ending without a final
         // answer is the same kind of miss. Try that agent once more. A time limit, an ordinary
@@ -882,6 +911,8 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
             cautions.push(format!(
                 "the accepted stage was {why}: the agent was still working, so the task may be unfinished"
             ));
+        } else if let Some(caution) = accepted_cut_off {
+            cautions.push(caution);
         }
         if wt.changed_files().is_empty() {
             cautions.push(format!(
@@ -1945,6 +1976,7 @@ mod tests {
             text.contains("the agent was still working, so the task may be unfinished"),
             "{text}"
         );
+        assert!(!text.contains("may have been cut off"), "{text}");
         assert!(!text.contains("Accepted. Review:"), "{text}");
         let run = &crate::relay_log::runs(logs.path())[0];
         let cautions = run["cautions"].as_array().unwrap();
@@ -2388,6 +2420,7 @@ exit 0\n",
             text.contains("the accepted stage ended without a final answer: the agent was still working, so the task may be unfinished"),
             "{text}"
         );
+        assert!(!text.contains("may have been cut off"), "{text}");
         let run = &crate::relay_log::runs(logs.path())[0];
         assert_eq!(run["stages"][0]["ended_early"], true);
         let cautions = run["cautions"].as_array().unwrap();
@@ -2397,5 +2430,232 @@ exit 0\n",
                 .any(|c| c.as_str().unwrap().contains("ended without a final answer")),
             "{cautions:?}"
         );
+    }
+
+    #[test]
+    fn an_accepted_stage_that_exited_nonzero_with_usage_limit_is_a_caution() {
+        let bin = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let limit_line =
+            "API error (status 402 Payment Required): Grok Build usage balance exhausted";
+        script(
+            bin.path(),
+            "grok",
+            &format!("echo fixed > state.txt\necho '{limit_line}' >&2\nexit 1"),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["grok"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        let stage_line = text
+            .lines()
+            .find(|l| l.contains("acceptance: PASSED"))
+            .unwrap();
+        assert!(stage_line.contains("exit 1"), "{stage_line}");
+        assert!(!stage_line.contains("usage limit"), "{stage_line}");
+        assert!(text.contains("Accepted, but check these first:"), "{text}");
+        let expected = format!(
+            "the accepted stage ended with exit 1: the agent may have been cut off, so the task may be unfinished (looks like a usage limit: \"{limit_line}\")"
+        );
+        assert!(text.contains(&expected), "{text}");
+        assert!(!text.contains("Accepted. Review:"), "{text}");
+        let run_rec = &crate::relay_log::runs(logs.path())[0];
+        assert!(run_rec["stages"][0]["usage_limit"].is_null());
+        let cautions = run_rec["cautions"].as_array().unwrap();
+        assert!(
+            cautions.iter().any(|c| c.as_str() == Some(expected.as_str())),
+            "{cautions:?}"
+        );
+
+        // Non-zero exit without any usage limit still adds the caution without the limit suffix.
+        script(bin.path(), "grok", "echo fixed > state.txt; echo boom >&2; exit 2");
+        let r = repo();
+        let mut out = Vec::new();
+        let code = run(
+            &mut out,
+            bin.path().as_os_str(),
+            &opts(r.path(), &["grok"], Duration::from_secs(20)),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains(
+                "the accepted stage ended with exit 2: the agent may have been cut off, so the task may be unfinished"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("usage limit"), "{text}");
+
+        // Usage limit in stderr takes precedence over a decoy phrase in stdout.
+        script(
+            bin.path(),
+            "grok",
+            &format!(
+                "echo 'the quota table is now sorted'\necho fixed > state.txt\necho '{limit_line}' >&2\nexit 1"
+            ),
+        );
+        let r = repo();
+        let mut out = Vec::new();
+        let code = run(
+            &mut out,
+            bin.path().as_os_str(),
+            &opts(r.path(), &["grok"], Duration::from_secs(20)),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains(&expected), "{text}");
+
+        // Usage limit in plain output is also surfaced when stderr is empty.
+        script(
+            bin.path(),
+            "grok",
+            "echo 'you have reached your usage limit'\necho fixed > state.txt\nexit 1",
+        );
+        let r = repo();
+        let mut out = Vec::new();
+        let code = run(
+            &mut out,
+            bin.path().as_os_str(),
+            &opts(r.path(), &["grok"], Duration::from_secs(20)),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("(looks like a usage limit: \"you have reached your usage limit\")"),
+            "{text}"
+        );
+
+        // Tool output inside JSON events does not trigger the usage-limit suffix.
+        let tool = r#"{"type":"tool_call","subtype":"completed","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"echo hi"},"result":{"stdout":"usage limit reached, resets at 5pm"}}}}"#;
+        script(
+            bin.path(),
+            "grok",
+            &format!("{}\necho fixed > state.txt\nexit 1", echo_json(tool)),
+        );
+        let r = repo();
+        let mut out = Vec::new();
+        let code = run(
+            &mut out,
+            bin.path().as_os_str(),
+            &opts(r.path(), &["grok"], Duration::from_secs(20)),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("the accepted stage ended with exit 1: the agent may have been cut off"),
+            "{text}"
+        );
+        assert!(!text.contains("usage limit"), "{text}");
+    }
+
+    #[test]
+    fn an_accepted_stage_killed_by_a_signal_is_a_caution() {
+        let bin = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "grok",
+            "echo fixed > state.txt\nkill -TERM $$",
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["grok"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("killed by a signal"), "{text}");
+        assert!(text.contains("Accepted, but check these first:"), "{text}");
+        let expected =
+            "the accepted stage ended with a signal: the agent may have been cut off, so the task may be unfinished";
+        assert!(text.contains(expected), "{text}");
+        let run_rec = &crate::relay_log::runs(logs.path())[0];
+        assert!(run_rec["stages"][0]["usage_limit"].is_null());
+        let cautions = run_rec["cautions"].as_array().unwrap();
+        assert!(
+            cautions.iter().any(|c| c.as_str() == Some(expected)),
+            "{cautions:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_stage_that_changed_files_checks_only_stderr_for_a_usage_limit() {
+        let bin = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let limit_line =
+            "API error (status 402 Payment Required): Grok Build usage balance exhausted";
+        script(
+            bin.path(),
+            "grok",
+            &format!("echo wip > state.txt\necho '{limit_line}' >&2\nexit 1"),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["grok"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("1 file(s) changed"), "{text}");
+        assert!(
+            text.contains("looks like a usage limit") && text.contains(limit_line),
+            "{text}"
+        );
+        let run_rec = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(run_rec["stages"][0]["usage_limit"], limit_line);
+
+        // With changed files, a limit-like phrase only in the agent's stdout is ignored.
+        script(
+            bin.path(),
+            "grok",
+            "echo 'the quota table is now sorted'\necho wip > state.txt\nexit 1",
+        );
+        let r = repo();
+        let mut out = Vec::new();
+        let code = run(
+            &mut out,
+            bin.path().as_os_str(),
+            &opts(r.path(), &["grok"], Duration::from_secs(20)),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("1 file(s) changed"), "{text}");
+        assert!(!text.contains("usage limit"), "{text}");
+
+        // A usage limit in stderr with changed files still blocks a retry.
+        let rec = tempfile::tempdir().unwrap();
+        let init = r#"{"type":"system","subtype":"init","model":"grok-4.7"}"#;
+        let tool = r#"{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"cargo test"}}}}"#;
+        script(
+            bin.path(),
+            "grok",
+            &format!(
+                "echo go >> {}/starts.txt\n{}\n{}\necho wip > state.txt\necho '{limit_line}' >&2\nexit 0",
+                rec.path().display(),
+                echo_json(init),
+                echo_json(tool),
+            ),
+        );
+        let r = repo();
+        let mut out = Vec::new();
+        let code = run(
+            &mut out,
+            bin.path().as_os_str(),
+            &opts(r.path(), &["grok"], Duration::from_secs(20)),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("ended without a final answer"), "{text}");
+        assert!(
+            text.contains("looks like a usage limit") && text.contains(limit_line),
+            "{text}"
+        );
+        assert!(!text.contains("trying it once more"), "{text}");
+        assert!(!text.contains("stage 2"), "{text}");
+        let starts = std::fs::read_to_string(rec.path().join("starts.txt")).unwrap();
+        assert_eq!(starts.lines().count(), 1, "{text}\n{starts}");
     }
 }

@@ -368,8 +368,7 @@ action) and removes `live.json` (a killed relay leaves `live.json` instead). Sta
 during the commit and the acceptance command, and "was doing checking the result (last: …)" if relay was killed
 there, with elapsed frozen at that end time. `stageN.events.jsonl` holds the raw events
 without thinking, the first 8 MiB. `stageN.agent.log` holds the agent's words (its final text when it prints
-events). `stageN.accept.log` holds what the acceptance command printed. A stage that failed, changed nothing and
-printed a usage-limit message is marked `(looks like a usage limit: "...")` in the output and in `run.json`.
+events). `stageN.accept.log` holds what the acceptance command printed. A stage that failed and printed a usage-limit message (in its output or stderr when nothing changed, or only in stderr when files changed) is marked `(looks like a usage limit: "...")` in the output and in `run.json`, and an accepted stage that ended with a non-zero exit code or a signal is added to `Accepted, but check these first:` (with any usage-limit line found in its output or stderr).
 `pipishrimp relay-log` lists the newest 30 runs as running, interrupted, unfinished, accepted, accepted (!), or
 not accepted. `pipishrimp relay-log last` (or an id, or the start of one, including an older id) shows a run's
 stages and the end of each failed log, and `--json` prints the raw record. The files are readable only by you,
