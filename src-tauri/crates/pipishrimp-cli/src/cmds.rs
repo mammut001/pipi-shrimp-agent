@@ -100,6 +100,7 @@ pub fn config_show(
                         format!("; ${var} is set, but the saved key is used")
                     }
                     Ok(_) => format!("; ${var} is set and is used"),
+                    Err(e) if is_no_keychain(e) => format!("; ${var} is set and is used"),
                     Err(_) => format!(
                         "; ${var} is set, but is not used while the saved key cannot be read"
                     ),
@@ -874,7 +875,7 @@ pub async fn doctor(
             match find_key(p, env, store) {
                 Ok(Some((k, KeySource::Env))) => {
                     key = Some(k);
-                    c.pass("keychain access", "readable");
+                    c.skip("keychain access", "no saved key");
                     c.pass("api key", &from_env);
                 }
                 Ok(Some((k, KeySource::Store))) => {

@@ -40,10 +40,10 @@ provider's environment variable instead (for example `ANTHROPIC_API_KEY` or
 variable wins over the saved key. The two custom endpoints (`openai-compatible`,
 `anthropic-compatible`) share `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` with the
 official providers, so there the saved key wins and the variable is used only
-when no key is saved. If the keychain cannot be read (access denied, locked, SSH
-session, no secret service) and `secrets.toml` has no key either, the error says
-so. A custom endpoint then does not use the variable: run `pipishrimp login` to
-save its key.
+when no key is saved. If the keychain cannot be read (access denied, locked) and `secrets.toml`
+has no key either, the error says so, and a custom endpoint then does not use the
+variable: run `pipishrimp login` to save its key. A Linux host without a secret
+service has no saved key, so there the variable is used.
 
 **Windows:** the release workflow does not build Windows binaries. Build from
 source.

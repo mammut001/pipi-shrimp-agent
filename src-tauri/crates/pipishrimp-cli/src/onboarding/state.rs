@@ -232,10 +232,12 @@ impl OnboardState {
         let saved = super::config::load().ok().flatten();
         let mut s = Self::new(Box::new(|k| std::env::var(k).ok()))
             .with_saved_keys(Box::new(|id| {
-                super::secrets::default_store()
-                    .get(&super::secrets::account_for(id))
-                    .map(|k| k.filter(|k| !k.is_empty()))
-                    .map_err(|e| e.to_string())
+                match super::secrets::default_store().get(&super::secrets::account_for(id)) {
+                    Err(e) if super::secrets::is_no_keychain(&e) => Ok(None),
+                    k => k
+                        .map(|k| k.filter(|k| !k.is_empty()))
+                        .map_err(|e| e.to_string()),
+                }
             }))
             .with_configured(saved.as_ref().and_then(|c| c.provider.clone()))
             .with_configured_base_url(saved.as_ref().and_then(|c| c.base_url.clone()))

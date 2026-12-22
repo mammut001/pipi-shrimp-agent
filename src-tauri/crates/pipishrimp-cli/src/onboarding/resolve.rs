@@ -83,8 +83,14 @@ pub fn find_key(
     env: &dyn Fn(&str) -> Option<String>,
     store: &dyn SecretStore,
 ) -> anyhow::Result<Option<(String, KeySource)>> {
-    pick_key(provider, env(provider.env_var), || {
-        store.get(&account_for(provider.id))
+    let env_key = env(provider.env_var).filter(|k| !k.is_empty());
+    let has_env = env_key.is_some();
+    pick_key(provider, env_key, || {
+        match store.get(&account_for(provider.id)) {
+            // A host without any keychain (a server, a container) has no saved key there.
+            Err(e) if has_env && super::secrets::is_no_keychain(&e) => Ok(None),
+            saved => saved,
+        }
     })
 }
 
@@ -317,6 +323,26 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_host_without_a_keychain_can_give_a_custom_endpoint_its_key_by_variable() {
+        struct NoService;
+        impl SecretStore for NoService {
+            fn get(&self, _: &str) -> anyhow::Result<Option<String>> {
+                Err(super::super::secrets::NoKeychain("no secret service".into()).into())
+            }
+            fn set(&self, _: &str, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn delete(&self, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        let env = |_: &str| Some("sk-proxy".to_string());
+        let r = resolve(&custom("openai-compatible"), None, &env, &NoService).unwrap();
+        assert_eq!(r.api_key, "sk-proxy");
+        assert!(resolve(&custom("openai-compatible"), None, &no_env, &NoService).is_err());
     }
 
     #[test]
