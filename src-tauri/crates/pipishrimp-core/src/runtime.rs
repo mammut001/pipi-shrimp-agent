@@ -2098,6 +2098,7 @@ impl TurnCtx {
 
             let mut text = String::new();
             let mut calls: Vec<ToolCall> = Vec::new();
+            let mut reasoning = String::new();
             let mut cancelled = false;
             let mut stop = None;
             loop {
@@ -2114,12 +2115,14 @@ impl TurnCtx {
                         self.emitter.emit(Event::TextDelta { content: t });
                     }
                     Some(Ok(LlmChunk::Reasoning(t))) => {
+                        reasoning.push_str(&t);
                         self.emitter.emit(Event::ReasoningDelta { content: t });
                     }
                     Some(Ok(LlmChunk::Restart(why))) => {
                         // Only the retry's text is the reply that is stored and answered.
                         text.clear();
                         calls.clear();
+                        reasoning.clear();
                         stop = None;
                         self.emitter.emit(Event::StatusUpdate {
                             message: format!("{MODEL_RETRY_PREFIX}{why}"),
@@ -2176,10 +2179,11 @@ impl TurnCtx {
             // A reply with no text and no call leaves no message: an empty assistant message
             // makes some providers refuse the whole history.
             if !(calls.is_empty() && text.trim().is_empty()) {
-                if let Err(e) = self
-                    .persist(ChatMessage::assistant(text.clone(), calls.clone()))
-                    .await
-                {
+                let mut reply = ChatMessage::assistant(text.clone(), calls.clone());
+                if !calls.is_empty() && !reasoning.trim().is_empty() {
+                    reply.reasoning = Some(reasoning);
+                }
+                if let Err(e) = self.persist(reply).await {
                     return LoopEnd::Failed(e);
                 }
             }

@@ -92,7 +92,10 @@ pub struct FileSecretStore {
 impl FileSecretStore {
     fn read(&self) -> anyhow::Result<HashMap<String, String>> {
         match std::fs::read_to_string(&self.path) {
-            Ok(s) => Ok(toml::from_str(&s)?),
+            // Only the message: the parser's full text quotes the line, which may hold a key.
+            Ok(s) => toml::from_str(&s).map_err(|e| {
+                anyhow::anyhow!("{} is not valid: {}", self.path.display(), e.message())
+            }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
             Err(e) => Err(e.into()),
         }
@@ -144,6 +147,8 @@ impl SecretStore for FallbackStore {
             Ok(None) => self.fallback.get(a),
             Err(e) => match self.fallback.get(a) {
                 Ok(Some(v)) => Ok(Some(v)),
+                // With no keychain the file is the only place: its own error is the one.
+                Err(file) if is_no_keychain(&e) => Err(file),
                 _ => Err(e),
             },
         }
@@ -415,6 +420,36 @@ mod tests {
         assert_eq!(s.get("a").unwrap(), None);
         s.fallback.set("a", "v").unwrap();
         assert_eq!(s.get("a").unwrap().as_deref(), Some("v"));
+    }
+
+    #[test]
+    fn without_a_keychain_a_broken_secrets_file_is_reported() {
+        struct NoService;
+        impl SecretStore for NoService {
+            fn get(&self, _: &str) -> anyhow::Result<Option<String>> {
+                Err(NoKeychain("no secret service".into()).into())
+            }
+            fn set(&self, _: &str, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn delete(&self, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.toml");
+        std::fs::write(&path, "a = sk-HIDDEN\n").unwrap();
+        let s = FallbackStore {
+            primary: Box::new(NoService),
+            fallback: Box::new(FileSecretStore { path }),
+        };
+        let e = s.get("a").unwrap_err();
+        assert!(!is_no_keychain(&e));
+        let text = e.to_string();
+        assert!(
+            text.contains("secrets.toml") && !text.contains("HIDDEN"),
+            "{text}"
+        );
     }
 
     #[test]

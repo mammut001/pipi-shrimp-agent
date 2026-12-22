@@ -612,7 +612,11 @@ pub fn build_openai_body(
 
     let max_tokens = config.capabilities.max_output_tokens.unwrap_or(32_768);
     if !is_openai_api(config) {
-        body["max_tokens"] = serde_json::json!(max_tokens);
+        // Behind Azure or a proxy the id may carry a prefix (`openai/gpt-4o`).
+        let name = config.model.rsplit('/').next().unwrap_or_default();
+        if !has_small_output_limit(name) {
+            body["max_tokens"] = serde_json::json!(max_tokens);
+        }
     } else if !has_small_output_limit(&config.model) {
         // GPT-5 and later and the o-series reject `max_tokens`.
         body["max_completion_tokens"] = serde_json::json!(max_tokens);
@@ -647,12 +651,16 @@ pub fn build_openai_body(
 }
 
 fn is_openai_api(config: &ResolvedProviderConfig) -> bool {
-    let base = config.base_url.to_ascii_lowercase();
-    let host = base
-        .split_once("://")
-        .map_or(base.as_str(), |(_, rest)| rest);
-    let host = host.split(['/', ':']).next().unwrap_or_default();
-    config.provider_id == ProviderId::OpenAI || host == "api.openai.com"
+    config.provider_id == ProviderId::OpenAI || host_of(&config.base_url) == "api.openai.com"
+}
+
+/// The host of a URL, lowercased, without scheme, port or path.
+pub fn host_of(url: &str) -> String {
+    let url = url.to_ascii_lowercase();
+    let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    host.split(':').next().unwrap_or_default().to_string()
 }
 
 /// Older OpenAI models allow less output than our default: they keep their own limit.
@@ -669,10 +677,34 @@ fn should_disable_deepseek_thinking(config: &ResolvedProviderConfig) -> bool {
     }
     let model = config.model.to_ascii_lowercase();
     let base = config.base_url.to_ascii_lowercase();
-    base.contains("deepseek.com")
-        || model.contains("deepseek")
-        || (config.provider_id == ProviderId::Custom
-            && (model.contains("flash") || model.contains("v4") || model.contains("reasoner")))
+    if base.contains("deepseek.com") || model.contains("deepseek") {
+        return true;
+    }
+    // A DeepSeek proxy may rename its models. Other vendors use the same words.
+    config.provider_id == ProviderId::Custom
+        && (model.contains("flash") || model.contains("v4") || model.contains("reasoner"))
+        && !is_other_vendor(&model, &host_of(&base))
+}
+
+fn is_other_vendor(model: &str, host: &str) -> bool {
+    const MODELS: &[&str] = &[
+        "gemini", "glm", "qwen", "step-", "kimi", "minimax", "gpt", "claude", "grok", "doubao",
+    ];
+    const HOSTS: &[&str] = &[
+        "googleapis.com",
+        "bigmodel.cn",
+        "z.ai",
+        "stepfun.com",
+        "stepfun.ai",
+        "dashscope.aliyuncs.com",
+        "dashscope-intl.aliyuncs.com",
+        "moonshot.cn",
+        "moonshot.ai",
+    ];
+    MODELS.iter().any(|m| model.contains(m))
+        || HOSTS
+            .iter()
+            .any(|h| host == *h || host.ends_with(&format!(".{h}")))
 }
 
 pub fn estimate_request_input_tokens(

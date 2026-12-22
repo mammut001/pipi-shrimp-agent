@@ -36,6 +36,10 @@ pub struct ChatMessage {
     /// For `Role::Tool`: images the tool returned (screenshots), shown to vision models.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ToolImage>,
+    /// For `Role::Assistant` with tool calls: the model's reasoning, kept because some providers
+    /// (Moonshot / Kimi) refuse the history without it. Not part of the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -51,6 +55,7 @@ impl ChatMessage {
             tool_call_id: None,
             is_error: false,
             images: vec![],
+            reasoning: None,
         }
     }
     pub fn assistant(text: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
@@ -61,6 +66,7 @@ impl ChatMessage {
             tool_call_id: None,
             is_error: false,
             images: vec![],
+            reasoning: None,
         }
     }
     pub fn tool_result(id: impl Into<String>, content: impl Into<String>, is_error: bool) -> Self {
@@ -71,6 +77,7 @@ impl ChatMessage {
             tool_call_id: Some(id.into()),
             is_error,
             images: vec![],
+            reasoning: None,
         }
     }
 }

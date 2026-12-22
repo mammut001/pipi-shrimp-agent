@@ -83,23 +83,29 @@ pub fn find_key(
     env: &dyn Fn(&str) -> Option<String>,
     store: &dyn SecretStore,
 ) -> anyhow::Result<Option<(String, KeySource)>> {
-    let env_key = env(provider.env_var).filter(|k| !k.is_empty());
-    let has_env = env_key.is_some();
-    pick_key(provider, env_key, || {
+    pick_key(provider, env(provider.env_var), || {
         match store.get(&account_for(provider.id)) {
             // A host without any keychain (a server, a container) has no saved key there.
-            Err(e) if has_env && super::secrets::is_no_keychain(&e) => Ok(None),
+            Err(e) if super::secrets::is_no_keychain(&e) => Ok(None),
             saved => saved,
         }
     })
 }
 
+/// What a failed key read says. The usual timeout text offers the env variable, which a custom
+/// endpoint does not get while the saved key cannot be read.
+pub fn key_read_error(provider: &ProviderInfo, e: &anyhow::Error) -> String {
+    let var = provider.env_var;
+    if super::secrets::is_keychain_timeout(e) && provider.needs_base_url() {
+        return format!("macOS is waiting for permission to read the saved key from the keychain; approve the dialog, or run `pipishrimp login` (${var} is not used for a custom endpoint while the saved key cannot be read)");
+    }
+    e.to_string().replace("<PROVIDER>_API_KEY", var)
+}
+
 /// Why the saved key could not be read, and what to do about it.
 fn store_error(provider: &ProviderInfo, e: anyhow::Error) -> String {
     if super::secrets::is_keychain_timeout(&e) {
-        return e
-            .to_string()
-            .replace("<PROVIDER>_API_KEY", provider.env_var);
+        return key_read_error(provider, &e);
     }
     let var = provider.env_var;
     let fix = if provider.needs_base_url() {
@@ -343,6 +349,58 @@ mod tests {
         let r = resolve(&custom("openai-compatible"), None, &env, &NoService).unwrap();
         assert_eq!(r.api_key, "sk-proxy");
         assert!(resolve(&custom("openai-compatible"), None, &no_env, &NoService).is_err());
+    }
+
+    #[test]
+    fn a_host_without_a_keychain_and_no_key_is_not_configured() {
+        struct NoService;
+        impl SecretStore for NoService {
+            fn get(&self, _: &str) -> anyhow::Result<Option<String>> {
+                Err(super::super::secrets::NoKeychain("no secret service".into()).into())
+            }
+            fn set(&self, _: &str, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn delete(&self, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        let ov = Overrides {
+            provider: Some("anthropic".into()),
+            ..Default::default()
+        };
+        let r = resolve(&ov, None, &no_env, &NoService);
+        assert!(
+            matches!(&r, Err(ResolveError::NotConfigured(m)) if m.contains("ANTHROPIC_API_KEY")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn a_timeout_on_a_custom_endpoint_does_not_suggest_the_env_variable() {
+        struct Hung;
+        impl SecretStore for Hung {
+            fn get(&self, _: &str) -> anyhow::Result<Option<String>> {
+                Err(crate::onboarding::secrets::KeychainTimeout.into())
+            }
+            fn set(&self, _: &str, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn delete(&self, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        for id in ["openai-compatible", "anthropic-compatible"] {
+            match resolve(&custom(id), None, &no_env, &Hung) {
+                Err(ResolveError::Invalid(m)) => assert!(
+                    m.contains("pipishrimp login")
+                        && m.contains("is not used")
+                        && !m.contains("or set "),
+                    "{m}"
+                ),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[test]

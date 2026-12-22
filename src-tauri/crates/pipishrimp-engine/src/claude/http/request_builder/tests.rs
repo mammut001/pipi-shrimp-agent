@@ -880,3 +880,47 @@ fn thought_signatures_go_back_to_gemini_only() {
     let out = calls(&other, &messages);
     assert!(out[0].get("extra_content").is_none(), "{out}");
 }
+
+#[test]
+fn a_small_limit_model_behind_a_proxy_gets_no_output_limit() {
+    let messages = [sample_message("user", "hi")];
+    for model in ["gpt-4o", "openai/gpt-4o"] {
+        let config = config_for("https://proxy.example.com/v1", model, "custom");
+        let out = build_openai_body(&config, &messages, None, true, true);
+        assert!(out.get("max_tokens").is_none(), "{out}");
+        assert!(out.get("max_completion_tokens").is_none(), "{out}");
+    }
+}
+
+#[test]
+fn thinking_is_only_disabled_for_deepseek_like_requests() {
+    let messages = [sample_message("user", "hi")];
+    let disabled = |base: &str, model: &str| {
+        let config = config_for(base, model, "custom");
+        build_openai_body(&config, &messages, None, true, true)
+            .get("thinking")
+            .is_some()
+    };
+    let proxy = "https://proxy.example.com/v1";
+    for model in ["deepseek-v4-pro", "flash", "my-v4", "x-reasoner"] {
+        assert!(disabled(proxy, model), "{model}");
+    }
+    for model in [
+        "gemini-3.8-flash",
+        "google/gemini-3.8-flash",
+        "glm-5.3-flash",
+        "step-3.7-flash",
+        "qwen3.8-flash",
+    ] {
+        assert!(!disabled(proxy, model), "{model}");
+    }
+    for base in [
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        "https://open.bigmodel.cn/api/paas/v4",
+        "https://api.z.ai/api/paas/v4",
+        "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    ] {
+        assert!(!disabled(base, "renamed-flash"), "{base}");
+    }
+    assert!(disabled("https://api.deepseek.com/v1", "gpt-flash"));
+}

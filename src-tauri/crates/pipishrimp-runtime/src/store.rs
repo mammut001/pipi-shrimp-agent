@@ -168,7 +168,7 @@ pub fn to_db_message(session_id: &str, m: &ChatMessage) -> DbMessage {
         session_id: session_id.to_string(),
         role: role.to_string(),
         content,
-        reasoning: None,
+        reasoning: m.reasoning.clone().filter(|_| m.role == Role::Assistant),
         // Tool screenshots and images sent with a message, as `[{mimeType, data}]`.
         attachments: (matches!(m.role, Role::Tool | Role::User) && !m.images.is_empty())
             .then(|| serde_json::to_string(&m.images).unwrap_or_else(|_| "[]".to_string())),
@@ -210,7 +210,10 @@ pub fn from_db_message(m: DbMessage) -> ChatMessage {
                         .collect()
                 })
                 .unwrap_or_default();
-            ChatMessage::assistant(m.content, calls)
+            ChatMessage {
+                reasoning: m.reasoning.filter(|r| !r.trim().is_empty()),
+                ..ChatMessage::assistant(m.content, calls)
+            }
         }
         "system" => ChatMessage {
             role: Role::System,
@@ -606,6 +609,23 @@ mod tests {
         assert_eq!(back[1].images, vec![shot]);
         assert_eq!(back[1].content, "[image attached]");
         assert!(back[2].images.is_empty());
+    }
+
+    #[test]
+    fn the_reasoning_of_a_tool_call_message_is_stored() {
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+            extra_content: None,
+        };
+        let m = ChatMessage {
+            reasoning: Some("I should read it.".into()),
+            ..ChatMessage::assistant("", vec![call])
+        };
+        let row = to_db_message("s", &m);
+        assert_eq!(row.reasoning.as_deref(), Some("I should read it."));
+        assert_eq!(from_db_message(row), m);
     }
 
     #[test]

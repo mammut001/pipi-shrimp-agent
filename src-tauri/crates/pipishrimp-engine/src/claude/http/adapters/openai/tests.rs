@@ -586,3 +586,64 @@ fn a_call_cut_at_the_output_limit_is_named_as_such() {
         assert!(!error.to_string().contains("malformed_tool_call"));
     }
 }
+
+/// Stream `deltas`, then finalize as the answer to a request offering `tools`.
+fn finish_with_tools(deltas: &[serde_json::Value], tools: &[&str]) -> AppResult<ChatResponse> {
+    let adapter = OpenAIAdapter::custom();
+    let mut ctx = StreamContext::new(1, None, None);
+    for delta in deltas {
+        let chunk = serde_json::json!({"choices": [{"index": 0, "delta": delta}]});
+        adapter
+            .parse_stream_chunk(&chunk.to_string(), &mut ctx)
+            .unwrap();
+    }
+    ctx.finish_reason = Some("stop".to_string());
+    let tools = tools.iter().map(|t| t.to_string()).collect();
+    OFFERED_TOOLS.sync_scope(tools, || adapter.finalize_stream(ctx, &deepseek_config()))
+}
+
+#[test]
+fn xml_in_an_ordinary_answer_is_not_a_tool_call() {
+    for text in [
+        "Add <parameter name=\"browser\" value=\"chrome\"/> to the suite.",
+        "The model writes `<invoke name=\"read_file\">` as text.",
+        "For example:\n```xml\n<invoke name=\"read_file\">\n```\nThat is all.",
+        "Ant has <invoke name=\"something_else\"> too, and <tool_calls>.",
+    ] {
+        let response =
+            finish_with_tools(&[serde_json::json!({"content": text})], &["read_file"]).expect(text);
+        assert_eq!(response.content, text);
+    }
+    let call =
+        "Reading.\n<invoke name=\"read_file\"><parameter name=\"path\">a</parameter></invoke>";
+    let error = finish_with_tools(&[serde_json::json!({"content": call})], &["read_file"])
+        .expect_err("a text-form call of an offered tool");
+    assert!(error.to_string().contains("malformed_tool_call"));
+}
+
+#[test]
+fn a_think_tag_after_the_answer_began_stays_in_the_answer() {
+    let response = finish_with_tools(
+        &[
+            serde_json::json!({"content": "<think>hm</think>Remove "}),
+            serde_json::json!({"content": "<think>x</think> from it."}),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(response.content, "Remove <think>x</think> from it.");
+}
+
+#[test]
+fn the_reasoning_field_is_read_as_reasoning() {
+    let adapter = OpenAIAdapter::custom();
+    let mut ctx = StreamContext::new(1, None, None);
+    let chunk = serde_json::json!({"choices": [{"index": 0, "delta": {
+        "reasoning_content": "", "reasoning": "thinking", "content": ""
+    }}]});
+    adapter
+        .parse_stream_chunk(&chunk.to_string(), &mut ctx)
+        .unwrap();
+    assert_eq!(ctx.reasoning, "thinking");
+    assert!(ctx.content.is_empty());
+}

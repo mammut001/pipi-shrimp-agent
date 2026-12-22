@@ -8,7 +8,7 @@ use std::path::Path;
 
 use crate::onboarding::config::{self, Config};
 use crate::onboarding::providers;
-use crate::onboarding::resolve::{find_key, KeySource};
+use crate::onboarding::resolve::{find_key, key_read_error, KeySource};
 use crate::onboarding::secrets::{account_for, is_no_keychain, SecretStore};
 use crate::onboarding::validate::{fetch_models, validate_key};
 
@@ -296,7 +296,7 @@ fn lookup_key(
 ) -> Result<Option<String>, String> {
     match find_key(info, env, store) {
         Ok(v) => Ok(v.map(|(k, _)| k)),
-        Err(e) => Err(e.to_string().replace("<PROVIDER>_API_KEY", info.env_var)),
+        Err(e) => Err(key_read_error(info, &e)),
     }
 }
 
@@ -923,25 +923,33 @@ pub async fn doctor(
                     }
                 }
                 Ok(None) => {
-                    c.pass("keychain access", "readable");
-                    c.fail("api key", "none found", &none_fix);
-                }
-                Err(e) if is_no_keychain(&e) => {
-                    c.skip(
-                        "keychain access",
-                        "no OS keychain; keys are kept in secrets.toml",
-                    );
-                    c.fail("api key", "none found", "run `pipishrimp login`");
+                    let saved = store.get(&account_for(p.id));
+                    if saved.is_err_and(|e| is_no_keychain(&e)) {
+                        c.skip(
+                            "keychain access",
+                            "no OS keychain; keys are kept in secrets.toml",
+                        );
+                        c.fail("api key", "none found", "run `pipishrimp login`");
+                    } else {
+                        c.pass("keychain access", "readable");
+                        c.fail("api key", "none found", &none_fix);
+                    }
                 }
                 Err(e) => {
-                    let e = e.to_string().replace("<PROVIDER>_API_KEY", p.env_var);
+                    let e = key_read_error(p, &e);
                     let fix = if p.needs_base_url() {
                         "unlock the OS keychain / allow access, or run `pipishrimp login`"
                     } else {
                         "unlock the OS keychain / allow access, or set the provider's API key env var instead"
                     };
                     c.fail("keychain access", &e, fix);
-                    c.fail("api key", "could not be read", &none_fix);
+                    // The variable does not reach a custom endpoint now.
+                    let key_fix = if p.needs_base_url() {
+                        "run `pipishrimp login`"
+                    } else {
+                        &none_fix
+                    };
+                    c.fail("api key", "could not be read", key_fix);
                 }
             }
         }
@@ -1410,6 +1418,31 @@ mod tests {
         let t = String::from_utf8(out).unwrap();
         assert!(t.contains("the key is in secrets.toml"), "{t}");
         assert!(!t.contains("readable") && !t.contains("HIDDEN"), "{t}");
+    }
+
+    #[tokio::test]
+    async fn doctor_on_a_host_without_a_keychain_finds_no_key() {
+        struct NoService;
+        impl SecretStore for NoService {
+            fn get(&self, _: &str) -> anyhow::Result<Option<String>> {
+                Err(crate::onboarding::secrets::NoKeychain("no secret service".into()).into())
+            }
+            fn set(&self, _: &str, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn delete(&self, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        let (d, p) = setup("openai", Some("http://127.0.0.1:1/v1"));
+        let mut out = Vec::new();
+        doctor(&p, &no_env, &NoService, &d.path().join("data"), &mut out).await;
+        let t = String::from_utf8(out).unwrap();
+        assert!(
+            t.contains("no OS keychain") && t.contains("none found"),
+            "{t}"
+        );
+        assert!(!t.contains("readable"), "{t}");
     }
 
     #[test]

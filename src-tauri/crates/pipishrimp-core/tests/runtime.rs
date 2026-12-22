@@ -180,6 +180,34 @@ async fn reasoning_deltas_are_forwarded() {
     );
 }
 
+#[tokio::test]
+async fn the_reasoning_of_a_tool_round_goes_into_the_next_request() {
+    let steps = vec![
+        MockStep::Chunks(vec![
+            LlmChunk::Reasoning("dropped".into()),
+            LlmChunk::Restart("again".into()),
+            LlmChunk::Reasoning("I should ".into()),
+            LlmChunk::Reasoning("echo.".into()),
+            LlmChunk::ToolCall(call("c1", "echo", "{}")),
+        ]),
+        MockStep::text("finished"),
+    ];
+    let r = rig(steps, echo_tools()).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "hi", TurnOptions::default())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    let reqs = r.llm.requests();
+    let asked = reqs[1]
+        .messages
+        .iter()
+        .find(|m| m.role == Role::Assistant)
+        .unwrap();
+    assert_eq!(asked.reasoning.as_deref(), Some("I should echo."));
+    assert_eq!(asked.content, "");
+}
+
 /// Runs one turn calling write (high), peek (read-only, medium) and echo
 /// (read-only, low) under `mode`; returns (is_error per call, executed tools).
 async fn modes_rig(mode: PermissionMode) -> (Vec<bool>, Vec<String>) {

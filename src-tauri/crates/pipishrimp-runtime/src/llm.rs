@@ -17,6 +17,7 @@ use pipishrimp_core::{
 use pipishrimp_engine::claude::http::executor::{
     build_streaming_http_client, send_streaming_request,
 };
+use pipishrimp_engine::claude::http::request_builder::host_of;
 use pipishrimp_engine::claude::http::{ClaudeHttpError, EXTRA_TOOLS, REQUEST_EFFORT};
 use pipishrimp_engine::claude::message::{
     ChatResponse, ImageAttachment, Message, ToolCall as EngineToolCall,
@@ -200,6 +201,7 @@ fn convert_messages(request: &ChatRequest) -> (Vec<Message>, Option<String>) {
             Role::Assistant => {
                 let mut msg = plain("assistant", m.content.clone());
                 if !m.tool_calls.is_empty() {
+                    msg.reasoning = m.reasoning.clone();
                     msg.tool_calls = Some(
                         m.tool_calls
                             .iter()
@@ -236,6 +238,34 @@ fn convert_messages(request: &ChatRequest) -> (Vec<Message>, Option<String>) {
     }
     let system = (!system.is_empty()).then(|| system.join("\n\n"));
     (out, system)
+}
+
+/// Sent for a tool call whose reasoning is not stored (older history, another model's). The
+/// engine leaves out blank values, so it has to say something.
+const NO_REASONING: &str = "(reasoning not recorded)";
+
+/// Moonshot / Kimi refuse a tool-call message without `reasoning_content`. Other strict
+/// servers (Groq) refuse the field itself.
+fn needs_reasoning_passback(cfg: &ProviderConfig, model: &str) -> bool {
+    let host = host_of(&cfg.base_url);
+    let on = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
+    cfg.style == ProviderStyle::OpenAi
+        && !on("groq.com")
+        && (on("moonshot.cn")
+            || on("moonshot.ai")
+            || on("kimi.com")
+            || model.to_ascii_lowercase().contains("kimi"))
+}
+
+/// Keep the reasoning on tool-call messages only for an endpoint that needs it.
+fn pass_back_reasoning(messages: &mut [Message], needed: bool) {
+    for m in messages.iter_mut().filter(|m| m.tool_calls.is_some()) {
+        if !needed {
+            m.reasoning = None;
+        } else if m.reasoning.as_deref().is_none_or(|r| r.trim().is_empty()) {
+            m.reasoning = Some(NO_REASONING.to_string());
+        }
+    }
 }
 
 /// A tool's image in the engine's attachment shape (the engine leaves it out for models
@@ -421,6 +451,7 @@ impl LlmClient for EngineLlmClient {
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| cfg.model.clone());
         let (mut messages, system) = convert_messages(&request);
+        pass_back_reasoning(&mut messages, needs_reasoning_passback(&cfg, &model));
         // An endpoint that refused images once gets none for the rest of the process.
         let image_key = format!("{}|{model}", cfg.base_url);
         if refuses_images().lock().unwrap().contains(&image_key) {
@@ -583,6 +614,59 @@ mod tests {
     use pipishrimp_core::{ChatMessage, ToolSpec};
     use pipishrimp_protocol::RiskLevel;
     use wiremock::matchers::{header, method, path};
+
+    #[tokio::test]
+    async fn reasoning_is_passed_back_to_kimi_only() {
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+            extra_content: None,
+        };
+        for (model, expected) in [("kimi-k3", true), ("llama-3.3-70b", false)] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(sse(&[
+                    r#"data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}"#,
+                    "data: [DONE]",
+                ]))
+                .mount(&server)
+                .await;
+            let c = client(ProviderStyle::OpenAi, "moonshot", server.uri());
+            let mut request = req();
+            request.model = Some(model.into());
+            request.messages = vec![
+                ChatMessage::user("go"),
+                ChatMessage {
+                    reasoning: Some("I should read it.".into()),
+                    ..ChatMessage::assistant("", vec![call.clone()])
+                },
+                ChatMessage::tool_result("c1", "out", false),
+                // stored before reasoning was kept
+                ChatMessage::assistant("", vec![call.clone()]),
+                ChatMessage::tool_result("c1", "out", false),
+            ];
+            let mut s = c.stream_chat(request).await.unwrap();
+            while let Some(i) = s.next().await {
+                i.unwrap();
+            }
+            let sent = &server.received_requests().await.unwrap()[0];
+            let body: serde_json::Value = serde_json::from_slice(&sent.body).unwrap();
+            let reasoning: Vec<_> = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "assistant")
+                .map(|m| m.get("reasoning_content").and_then(|r| r.as_str()))
+                .collect();
+            let want = if expected {
+                vec![Some("I should read it."), Some(NO_REASONING)]
+            } else {
+                vec![None, None]
+            };
+            assert_eq!(reasoning, want, "{model}");
+        }
+    }
 
     #[test]
     fn a_tool_call_id_with_a_colon_does_not_eat_the_result() {

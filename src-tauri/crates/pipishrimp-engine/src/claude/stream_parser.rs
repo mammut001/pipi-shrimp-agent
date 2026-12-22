@@ -337,11 +337,18 @@ impl<'a> Iterator for ThinkSegmentIter<'a> {
 ///
 /// Tags are treated as delimiters - only the content between them is returned.
 ///
+/// A block only opens while the visible answer is still blank (`answered`: it already has
+/// text): a `<think>` the answer mentions later is part of the answer.
+///
 /// AUDIT-FIX [fix-2#5] — Replaced the original implementation, which used
 /// `&remaining[..].to_string()` inside a `while` loop (effectively an
 /// O(N²) string copy for long chunks) with a single-pass iterator that
 /// pushes only *new* bytes once per call.
-pub fn split_think_content(content: &str, in_think: &mut bool) -> Vec<(String, bool)> {
+pub fn split_think_content(
+    content: &str,
+    in_think: &mut bool,
+    mut answered: bool,
+) -> Vec<(String, bool)> {
     let mut result: Vec<(String, bool)> = Vec::new();
     const THINK_OPEN: &str = "<think>";
     const THINK_CLOSE: &str = "</think>";
@@ -365,12 +372,18 @@ pub fn split_think_content(content: &str, in_think: &mut bool) -> Vec<(String, b
                 i = bytes.len();
             }
         } else if let Some(start) = content[i..].find(THINK_OPEN) {
-            current.push_str(&content[i..i + start]);
-            if !current.is_empty() {
-                result.push((std::mem::take(&mut current), false));
-            }
+            let before = &content[i..i + start];
+            answered |= !before.trim().is_empty();
+            current.push_str(before);
             i += start + THINK_OPEN.len();
-            current_is_think = true;
+            if answered {
+                current.push_str(THINK_OPEN);
+            } else {
+                if !current.is_empty() {
+                    result.push((std::mem::take(&mut current), false));
+                }
+                current_is_think = true;
+            }
         } else {
             current.push_str(&content[i..]);
             i = bytes.len();
@@ -675,10 +688,10 @@ mod tests {
     #[test]
     fn test_split_think_content_simple() {
         let mut in_think = false;
-        let input = format!("Hello {} think {} world", THINK_OPEN, THINK_CLOSE);
-        let result = split_think_content(&input, &mut in_think);
+        let input = format!("\n{} think {} world", THINK_OPEN, THINK_CLOSE);
+        let result = split_think_content(&input, &mut in_think, false);
         assert_eq!(result.len(), 3, "Expected 3 segments, got {:?}", result);
-        assert_eq!(result[0].0, "Hello ");
+        assert_eq!(result[0].0, "\n");
         assert!(!result[0].1);
         assert_eq!(result[1].0, " think ");
         assert!(result[1].1);
@@ -691,7 +704,7 @@ mod tests {
         // Chunk starts mid-tag (already in think mode)
         let mut in_think = true;
         let input = format!("think {} world", THINK_CLOSE);
-        let result = split_think_content(&input, &mut in_think);
+        let result = split_think_content(&input, &mut in_think, false);
         assert_eq!(result.len(), 2, "Expected 2 segments, got {:?}", result);
         assert_eq!(result[0].0, "think ");
         assert!(result[0].1);
@@ -703,10 +716,10 @@ mod tests {
     fn test_split_think_content_chunk_boundary_end() {
         // Chunk ends mid-tag (unclosed think block)
         let mut in_think = false;
-        let input = format!("Hello {} think", THINK_OPEN);
-        let result = split_think_content(&input, &mut in_think);
+        let input = format!("\n{} think", THINK_OPEN);
+        let result = split_think_content(&input, &mut in_think, false);
         assert_eq!(result.len(), 2, "Expected 2 segments, got {:?}", result);
-        assert_eq!(result[0].0, "Hello ");
+        assert_eq!(result[0].0, "\n");
         assert!(!result[0].1);
         assert_eq!(result[1].0, " think");
         assert!(result[1].1);
@@ -716,12 +729,24 @@ mod tests {
     fn test_split_think_content_unclosed() {
         // Unclosed think block
         let mut in_think = false;
-        let input = format!("Hello {} unclosed", THINK_OPEN);
-        let result = split_think_content(&input, &mut in_think);
+        let input = format!("\n{} unclosed", THINK_OPEN);
+        let result = split_think_content(&input, &mut in_think, false);
         assert_eq!(result.len(), 2, "Expected 2 segments, got {:?}", result);
-        assert_eq!(result[0].0, "Hello ");
+        assert_eq!(result[0].0, "\n");
         assert!(!result[0].1);
         assert_eq!(result[1].0, " unclosed");
         assert!(result[1].1);
+    }
+
+    #[test]
+    fn a_think_tag_after_text_is_text() {
+        let mut in_think = false;
+        let input = format!("Remove {} and after", THINK_OPEN);
+        let result = split_think_content(&input, &mut in_think, false);
+        assert_eq!(result, vec![(input.clone(), false)]);
+        assert!(!in_think);
+        let result = split_think_content(THINK_OPEN, &mut in_think, true);
+        assert_eq!(result, vec![(THINK_OPEN.to_string(), false)]);
+        assert!(!in_think);
     }
 }

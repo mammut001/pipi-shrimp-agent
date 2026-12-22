@@ -18,8 +18,12 @@ pub fn collect_sse_data_lines(buffer: &mut Vec<u8>, chunk: &[u8]) -> Vec<String>
     lines
 }
 
-pub fn split_think_content(content: &str, in_think: &mut bool) -> Vec<(String, bool)> {
-    super::super::stream_parser::split_think_content(content, in_think)
+pub fn split_think_content(
+    content: &str,
+    in_think: &mut bool,
+    answered: bool,
+) -> Vec<(String, bool)> {
+    super::super::stream_parser::split_think_content(content, in_think, answered)
 }
 
 #[cfg(test)]
@@ -49,12 +53,8 @@ mod tests {
     fn routes_inline_think_tags_between_reasoning_and_text() {
         let mut in_think = false;
         assert_eq!(
-            split_think_content("hello<think>secret</think>world", &mut in_think),
-            vec![
-                ("hello".to_string(), false),
-                ("secret".to_string(), true),
-                ("world".to_string(), false),
-            ],
+            split_think_content("<think>secret</think>world", &mut in_think, false),
+            vec![("secret".to_string(), true), ("world".to_string(), false)],
         );
     }
 }

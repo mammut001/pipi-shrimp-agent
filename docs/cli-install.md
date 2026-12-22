@@ -43,7 +43,9 @@ official providers, so there the saved key wins and the variable is used only
 when no key is saved. If the keychain cannot be read (access denied, locked) and `secrets.toml`
 has no key either, the error says so, and a custom endpoint then does not use the
 variable: run `pipishrimp login` to save its key. A Linux host without a secret
-service has no saved key, so there the variable is used.
+service has no keychain to fail: there the key in `secrets.toml` is used, and
+without one the variable is (also for a custom endpoint). With neither, the setup
+screens open. A `secrets.toml` that cannot be read or parsed is reported as such.
 
 **Windows:** the release workflow does not build Windows binaries. Build from
 source.
@@ -184,6 +186,15 @@ you are on ("step 3 of 5"):
 
 A `config.toml` that cannot be read (a typo from a hand edit) does not open these screens: the chat shows the
 error; fix the file and type `/retry`. `pipishrimp logout` reports it too.
+
+## Provider differences
+
+- **Output limit.** Requests ask for up to 32768 output tokens (less for providers with a known lower limit, and no
+  limit for `gpt-3` / `gpt-4` ids). If an OpenAI-style server refuses that as too large for the model or its context,
+  the request is sent once more without a limit, so the server's default applies.
+- **Moonshot / Kimi** require the reasoning of earlier tool calls. It is saved with the session and sent back only to
+  Moonshot / Kimi endpoints and models (never to Groq); older history gets a short placeholder.
+- A `<think>` block counts as reasoning only before the answer's text starts; later mentions stay in the answer.
 
 ## Permission modes
 

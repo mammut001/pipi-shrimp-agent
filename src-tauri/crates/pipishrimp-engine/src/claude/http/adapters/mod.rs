@@ -10,6 +10,11 @@ mod openai;
 pub use anthropic::AnthropicAdapter;
 pub use openai::OpenAIAdapter;
 
+tokio::task_local! {
+    /// Names of the tools the current request offers. Unset: not known.
+    pub(crate) static OFFERED_TOOLS: Vec<String>;
+}
+
 /// Unified streaming events emitted to frontend.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
