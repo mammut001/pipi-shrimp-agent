@@ -363,6 +363,7 @@ acceptance command it says "checking the result". On 30 real runs, 29 chains nam
 commands already passed before any work: put a second agent in `--chain` when one is installed, and make
 `--accept` require something only the finished task makes true (a new name with `grep`, a new test) beside the
 build. The median task took 16 minutes, so `--stage-timeout 2400` suits a medium feature.
+`--accept-timeout <seconds>` (default 600) limits each run of `--accept`; raise it for a long test suite.
 
 **Run records.** Every relay is recorded in `relay-runs/<id>/` under the data directory (`PIPI_SHRIMP_DATA_DIR`, else
 the user data directory): `run.json` (task, chain, acceptance command, base commit, branch, a top-level `cautions`

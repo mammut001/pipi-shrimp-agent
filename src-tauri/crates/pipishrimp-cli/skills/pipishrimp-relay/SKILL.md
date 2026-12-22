@@ -43,7 +43,8 @@ or `Accepted, but check these first:` when the pass needs a look (below).
   runs in the same subdirectory of the worktree (or at the top, with a note, if missing there). `--accept` runs once before any
   agent: if it already passes, or cannot run, fix the command first. In 30 real runs, 8 checks passed before any
   work. Include something only the finished task makes true (a new name with `grep`, a new test) next to the build.
-- **Time limits.** `--stage-timeout` (default 900 s) is still the hard limit. `--idle-timeout` (default 600 s, `0`
+- **Time limits.** `--accept-timeout` (default 600 s) limits each run of `--accept`; raise it for a long test suite.
+  `--stage-timeout` (default 900 s) is still the hard limit. `--idle-timeout` (default 600 s, `0`
   turns it off) stops an agent that prints events when no event arrives for that long and no command it started is
   still running. A long build the agent started keeps the stage alive. Stderr does not count as activity. An agent
   that ends without a final answer (for example it asked for a command nobody can approve) is treated like a silent

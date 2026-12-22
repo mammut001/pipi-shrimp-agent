@@ -415,6 +415,10 @@ enum Command {
         /// A shell command that exits 0 when the work is right; run by pipishrimp after every stage (in the starting subdirectory, or the worktree root if missing there)
         #[arg(long)]
         accept: String,
+        /// Seconds each run of --accept may take before it is stopped
+        #[arg(long, value_name = "SECS", default_value_t = 600,
+              value_parser = clap::value_parser!(u64).range(1..))]
+        accept_timeout: u64,
         /// Seconds each agent may take
         #[arg(long, default_value_t = 900)]
         stage_timeout: u64,
@@ -857,6 +861,7 @@ async fn real_main(cli: Cli) -> i32 {
             prompt,
             chain,
             accept,
+            accept_timeout,
             stage_timeout,
             idle_timeout,
             link,
@@ -873,6 +878,7 @@ async fn real_main(cli: Cli) -> i32 {
                 task,
                 chain,
                 accept,
+                accept_timeout: std::time::Duration::from_secs(accept_timeout),
                 stage_timeout: std::time::Duration::from_secs(stage_timeout),
                 idle_timeout: (idle_timeout != 0)
                     .then_some(std::time::Duration::from_secs(idle_timeout)),

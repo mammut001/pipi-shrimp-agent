@@ -812,6 +812,8 @@ pub fn show<W: Write>(w: &mut W, root: &Path, which: Option<&str>, json_out: boo
             s["files"],
             if s["accepted"].as_bool() == Some(true) {
                 "PASSED"
+            } else if s["accept_timed_out"].as_bool() == Some(true) {
+                "FAILED (stopped at the time limit; see --accept-timeout)"
             } else {
                 "FAILED"
             },

@@ -65,6 +65,8 @@ pub struct RelayOptions {
     pub task: String,
     pub chain: Vec<String>,
     pub accept: String,
+    /// Time limit of each run of `accept`, the one before the first agent included.
+    pub accept_timeout: Duration,
     pub stage_timeout: Duration,
     /// Stop a streaming agent that has printed no event for this long and is not waiting on a
     /// command it started. `None` turns the limit off.
@@ -109,6 +111,20 @@ pub fn handoff_packet(
          Finish when the acceptance command exits 0.",
         tail(acceptance_output.trim(), 2500)
     )
+}
+
+/// Say in the packet that the acceptance output is partial, on the line before it.
+fn attach_stopped_note(mut packet: String, task: &str, limit: Duration) -> String {
+    const MARK: &str = "(run by the relay, still failing):\n";
+    // Searched after the task, which may contain any text.
+    if let Some(at) = packet[task.len()..].find(MARK) {
+        let note = format!(
+            "(The command was stopped at the {}s time limit, so this output is partial.)\n",
+            limit.as_secs()
+        );
+        packet.insert_str(task.len() + at + MARK.len(), &note);
+    }
+    packet
 }
 
 /// After a stage that left no claim, the next agent gets the last stderr line. One line, cut short,
@@ -711,6 +727,7 @@ pub fn run_with_stop<W: Write>(
     let mut previous: Option<(String, Outcome, bool)> = None;
     let mut accepted = false;
     let mut acceptance_output = String::new();
+    let mut accept_timed_out = false;
     let mut preflight_passes = false;
     // Set when the stage we accepted was killed while it was still working.
     let mut accepted_stop: Option<&'static str> = None;
@@ -726,11 +743,21 @@ pub fn run_with_stop<W: Write>(
     {
         let mut pre = Command::new("sh");
         pre.current_dir(&work_dir).args(["-c", &opts.accept]);
-        match run_limited(pre, Duration::from_secs(600), Some(stop.as_cancel())) {
+        match run_limited(pre, opts.accept_timeout, Some(stop.as_cancel())) {
             Ok(o) if o.cancelled => {
                 return finish_interrupted(w, &wt, &mut log, stop.exit_code().unwrap_or(130));
             }
-            Ok(o) if o.exit == Some(0) && !o.timed_out => {
+            Ok(o) if o.timed_out => {
+                let _ = writeln!(
+                    w,
+                    "note: the acceptance command did not finish within {}s on the untouched checkout; use --accept-timeout to give it longer",
+                    opts.accept_timeout.as_secs()
+                );
+                if let Some(l) = log.as_mut() {
+                    l.set("preflight", json!("timed out"));
+                }
+            }
+            Ok(o) if o.exit == Some(0) => {
                 let _ = writeln!(
                     w,
                     "note: the acceptance command already passes before any agent ran, so a pass will not show the task was done"
@@ -784,6 +811,11 @@ pub fn run_with_stop<W: Write>(
                     &acceptance_output,
                     claim,
                 );
+                let packet = if accept_timed_out {
+                    attach_stopped_note(packet, &opts.task, opts.accept_timeout)
+                } else {
+                    packet
+                };
                 if claim.is_none() {
                     attach_last_error(packet, &outcome.stderr)
                 } else {
@@ -900,6 +932,7 @@ pub fn run_with_stop<W: Write>(
                         "secs": secs,
                         "files": 0,
                         "accepted": false,
+                        "accept_timed_out": false,
                         "usage_limit": json!(null),
                         "settled": "Skipped",
                         "ignored_new": Vec::<String>::new(),
@@ -933,7 +966,7 @@ pub fn run_with_stop<W: Write>(
         } else {
             let mut accept = Command::new("sh");
             accept.current_dir(&work_dir).args(["-c", &opts.accept]);
-            let verdict = run_limited(accept, Duration::from_secs(600), Some(stop.as_cancel()));
+            let verdict = run_limited(accept, opts.accept_timeout, Some(stop.as_cancel()));
             let cancelled = matches!(&verdict, Ok(o) if o.cancelled) || stop.is_requested();
             (cancelled, verdict.ok())
         };
@@ -973,6 +1006,7 @@ pub fn run_with_stop<W: Write>(
                         "secs": secs,
                         "files": files,
                         "accepted": false,
+                        "accept_timed_out": false,
                         "usage_limit": json!(null),
                         "settled": format!("{settled:?}"),
                         "ignored_new": Vec::<String>::new(),
@@ -983,6 +1017,7 @@ pub fn run_with_stop<W: Write>(
         }
         // Passing on files that are not on the relay branch is not a result the user can keep.
         accepted = matches!(&accept_outcome, Some(o) if o.exit == Some(0)) && taken;
+        accept_timed_out = !accepted && matches!(&accept_outcome, Some(o) if o.timed_out);
         acceptance_output = accept_outcome.map(|o| o.output()).unwrap_or_default();
         let idle_secs = match idle {
             Some(d) => d.as_secs(),
@@ -1027,11 +1062,20 @@ pub fn run_with_stop<W: Write>(
                 }
             })
             .flatten();
+        let verdict = if accepted {
+            "PASSED".to_string()
+        } else if accept_timed_out {
+            format!(
+                "FAILED (stopped at the {}s limit; see --accept-timeout)",
+                opts.accept_timeout.as_secs()
+            )
+        } else {
+            "FAILED".to_string()
+        };
         let _ = writeln!(
             w,
-            "stage {stage}  {:<13} {how}, {secs}s, {files} file(s) changed, acceptance: {}{}",
+            "stage {stage}  {:<13} {how}, {secs}s, {files} file(s) changed, acceptance: {verdict}{}",
             f.agent.binary,
-            if accepted { "PASSED" } else { "FAILED" },
             limit
                 .as_deref()
                 .map(|l| format!("  (looks like a usage limit: \"{l}\")"))
@@ -1101,6 +1145,7 @@ pub fn run_with_stop<W: Write>(
                     "secs": secs,
                     "files": files,
                     "accepted": accepted,
+                    "accept_timed_out": accept_timed_out,
                     "usage_limit": limit,
                     "settled": format!("{settled:?}"),
                     "ignored_new": ignored_new,
@@ -1427,12 +1472,79 @@ mod tests {
             task: "make state.txt say fixed".into(),
             chain: chain.iter().map(|s| s.to_string()).collect(),
             accept: "grep -q fixed state.txt".into(),
+            accept_timeout: Duration::from_secs(600),
             stage_timeout: timeout,
             idle_timeout: None,
             repo: repo.to_path_buf(),
             log_root: None,
             link: Vec::new(),
         }
+    }
+
+    #[test]
+    fn an_acceptance_stopped_at_its_limit_is_said_so_and_handed_on() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo slow > state.txt");
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "echo \"$2\" > {}/prompt2.txt; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        o.accept =
+            "echo partial; if grep -q slow state.txt; then sleep 30; fi; grep -q fixed state.txt"
+                .into();
+        o.accept_timeout = Duration::from_secs(1);
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("acceptance: FAILED (stopped at the 1s limit; see --accept-timeout)"),
+            "{text}"
+        );
+        assert!(!text.contains("on the untouched checkout"), "{text}");
+        let prompt = std::fs::read_to_string(rec.path().join("prompt2.txt")).unwrap();
+        assert!(
+            prompt.contains(
+                "(The command was stopped at the 1s time limit, so this output is partial.)\npartial"
+            ),
+            "{prompt}"
+        );
+        let run = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(run["stages"][0]["accept_timed_out"], true);
+        assert_eq!(run["stages"][1]["accept_timed_out"], false);
+    }
+
+    #[test]
+    fn a_pre_run_that_hits_the_limit_is_noted_and_the_relay_goes_on() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.accept = "if grep -q broken state.txt; then sleep 30; fi; grep -q fixed state.txt".into();
+        o.accept_timeout = Duration::from_secs(1);
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        let note = "note: the acceptance command did not finish within 1s on the untouched checkout; use --accept-timeout to give it longer";
+        assert_eq!(text.matches(note).count(), 1, "{text}");
+        assert!(text.find(note) < text.find("stage 1"), "{text}");
+        assert!(text.contains("acceptance: PASSED"), "{text}");
+        assert_eq!(
+            crate::relay_log::runs(logs.path())[0]["preflight"],
+            "timed out"
+        );
     }
 
     #[test]
@@ -1459,6 +1571,7 @@ mod tests {
         assert_eq!(code, 0, "{text}");
         assert!(text.contains("stage 1") && text.contains("acceptance: FAILED"));
         assert!(text.contains("stage 2") && text.contains("acceptance: PASSED"));
+        assert!(!text.contains("--accept-timeout"), "{text}");
         let prompt = std::fs::read_to_string(rec.path().join("prompt2.txt")).unwrap();
         assert!(
             prompt.contains("(no file was changed)"),
