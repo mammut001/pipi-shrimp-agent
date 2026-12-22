@@ -6,6 +6,15 @@ use crate::code_exec::execute_bash_for_tool;
 use crate::tools::shell_profile::WindowsShellProfile;
 use crate::tools::ssh_bridge::{execute_ssh_exec, execute_ssh_read_file, execute_ssh_upload};
 
+fn parse_timeout_secs(value: &serde_json::Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        value
+            .as_f64()
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .map(|n| n.ceil() as u64)
+    })
+}
+
 pub(super) fn register_command_tools(registry: &mut ToolRegistry) {
     // --- execute_command ---
     registry.register(
@@ -19,8 +28,8 @@ pub(super) fn register_command_tools(registry: &mut ToolRegistry) {
             let work_dir = args.get("work_dir").and_then(|v| v.as_str());
             let timeout_secs = args
                 .get("timeoutSecs")
-                .and_then(|v| v.as_u64())
-                .or_else(|| args.get("timeout").and_then(|v| v.as_u64()));
+                .and_then(parse_timeout_secs)
+                .or_else(|| args.get("timeout").and_then(parse_timeout_secs));
             let execution_id = args
                 .get("executionId")
                 .and_then(|v| v.as_str())
@@ -157,4 +166,55 @@ pub(super) fn register_command_tools(registry: &mut ToolRegistry) {
             }),
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::ToolTerminalStatus;
+
+    #[test]
+    fn parse_timeout_secs_handles_integers_and_positive_floats() {
+        assert_eq!(parse_timeout_secs(&serde_json::json!(600)), Some(600));
+        assert_eq!(parse_timeout_secs(&serde_json::json!(600.0)), Some(600));
+        assert_eq!(parse_timeout_secs(&serde_json::json!(1.5)), Some(2));
+        assert_eq!(parse_timeout_secs(&serde_json::json!(0.2)), Some(1));
+        assert_eq!(parse_timeout_secs(&serde_json::json!(0.0)), None);
+        assert_eq!(parse_timeout_secs(&serde_json::json!(-5.0)), None);
+        assert_eq!(parse_timeout_secs(&serde_json::json!("10")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_command_honors_float_timeout_secs() {
+        let mut registry = ToolRegistry::new();
+        register_command_tools(&mut registry);
+        let dir = std::env::temp_dir().join(format!("pipi-cmd-to-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = registry.tools.get("execute_command").unwrap();
+        let args = serde_json::json!({
+            "command": "sleep 10",
+            "timeoutSecs": 1.0,
+        });
+        assert!(entry
+            .compiled_schema
+            .as_ref()
+            .unwrap()
+            .validate(&args)
+            .is_ok());
+        let mut with_work_dir = args;
+        with_work_dir.as_object_mut().unwrap().insert(
+            "work_dir".to_string(),
+            serde_json::Value::String(dir.to_string_lossy().to_string()),
+        );
+        let started = std::time::Instant::now();
+        let out = (entry.handler)(with_work_dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.status, ToolTerminalStatus::TimedOut, "{}", out.content);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
 }
