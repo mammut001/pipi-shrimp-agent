@@ -8,7 +8,7 @@
 //! is applied to the user's own checkout.
 
 use crate::relay_log::{self, RunLog};
-use pipishrimp_core::agent_stream::StreamState;
+use pipishrimp_core::agent_stream::{parse_line, AgentEvent, StreamState};
 use pipishrimp_core::external::{
     clean_command, git, run_limited, run_watched, scan, tail, unattended_argv_with_model, Found,
     Outcome, Settled, Worktree,
@@ -37,6 +37,8 @@ pub struct RelayOptions {
 }
 
 /// The prompt for stage `stage` (2 or later): the task, then facts, then the previous agent's claim.
+///
+/// `claim` of `None` means it did not finish. An empty `Some` means it finished and said nothing.
 pub fn handoff_packet(
     task: &str,
     previous: &str,
@@ -55,7 +57,9 @@ pub fn handoff_packet(
             "What the previous agent said (its own claim, NOT verified; check before relying on it):\n{}\n\n",
             tail(text.trim(), 1200)
         ),
-        _ => "The previous agent did not finish normally (it failed or was stopped), so it left no report.\n\n".to_string(),
+        Some(_) => "The previous agent finished and left no report.\n\n".to_string(),
+        None => "The previous agent did not finish normally (it failed or was stopped), so it left no report.\n\n"
+            .to_string(),
     };
     format!(
         "{task}\n\n---\nThis is stage {stage} of a relay. The previous agent ({previous}) worked on it first and stopped.\n\
@@ -65,6 +69,123 @@ pub fn handoff_packet(
          Finish when the acceptance command exits 0.",
         tail(acceptance_output.trim(), 2500)
     )
+}
+
+/// After a stage that left no claim, the next agent gets the last stderr line. One line, cut short,
+/// so a long dump cannot blow the prompt. A headless run cannot approve a command; say so when the
+/// line is that refusal.
+fn last_error_note(stderr: &str) -> Option<String> {
+    let line = stderr.lines().rev().find(|l| !l.trim().is_empty())?;
+    let line = line.trim();
+    let shown: String = line.chars().take(300).collect();
+    let mut note = format!("The agent's last error output:\n{shown}\n\n");
+    let low = line.to_lowercase();
+    if low.contains("permission") || low.contains("approval") {
+        note.push_str(
+            "Nobody can approve commands in this run: avoid the refused command and work with simple commands and your edit tools.\n\n",
+        );
+    }
+    Some(note)
+}
+
+fn attach_last_error(mut packet: String, stderr: &str) -> String {
+    let Some(note) = last_error_note(stderr) else {
+        return packet;
+    };
+    const MARK: &str = "Continue from the current state of the files.";
+    if let Some(at) = packet.find(MARK) {
+        packet.insert_str(at, &note);
+        return packet;
+    }
+    if !packet.ends_with('\n') {
+        packet.push('\n');
+    }
+    packet.push_str(&note);
+    packet
+}
+
+/// Texts the agent itself said on one stdout line: assistant text, a retry, or the final answer.
+/// A line that is not an event is kept as itself. Tool calls are not the agent's words.
+fn spoken_on_line(line: &str) -> Vec<String> {
+    let events = parse_line(line);
+    if events.is_empty() {
+        return if line.is_empty() {
+            Vec::new()
+        } else {
+            vec![line.to_string()]
+        };
+    }
+    let mut texts = Vec::new();
+    for event in events {
+        let text = match event {
+            AgentEvent::Text(text)
+            | AgentEvent::Retry(text)
+            | AgentEvent::Finished { text, .. } => text,
+            AgentEvent::Started { .. }
+            | AgentEvent::ToolStarted { .. }
+            | AgentEvent::ToolFinished { .. }
+            | AgentEvent::Other => continue,
+        };
+        if !text.is_empty() {
+            texts.push(text);
+        }
+    }
+    texts
+}
+
+fn push_spoken(spoken: &mut String, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if !spoken.is_empty() {
+        spoken.push('\n');
+    }
+    spoken.push_str(text);
+}
+
+fn note_stdout_line(spoken: &mut String, plain: &mut Vec<String>, line: &str) {
+    for text in spoken_on_line(line) {
+        push_spoken(spoken, &text);
+    }
+    // A blank line is not a report. A JSON object is an event, even when we kept none of its text.
+    if !line.is_empty() && !json_object_line(line) {
+        plain.push(line.to_string());
+    }
+}
+
+fn json_object_line(line: &str) -> bool {
+    let line = line.trim().trim_start_matches('\u{feff}');
+    matches!(
+        serde_json::from_str::<serde_json::Value>(line),
+        Ok(serde_json::Value::Object(_))
+    )
+}
+
+/// `final_text`, then every stdout line that was not a JSON object.
+fn stage_text(final_text: &str, plain: &[String]) -> String {
+    if plain.is_empty() {
+        return final_text.to_string();
+    }
+    let mut out = String::new();
+    if !final_text.is_empty() {
+        out.push_str(final_text);
+    }
+    for line in plain {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// What a usage-limit check searches: the agent's words, then stderr. Not the event stream.
+fn words_for_limit(spoken: &str, stderr: &str) -> String {
+    match (spoken.is_empty(), stderr.is_empty()) {
+        (true, _) => stderr.to_string(),
+        (_, true) => spoken.to_string(),
+        _ => format!("{spoken}\n{stderr}"),
+    }
 }
 
 /// One chain entry: `agent` or `agent:model` (the model goes to the agent's own model flag).
@@ -314,12 +435,15 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
         )
     });
 
-    let mut previous: Option<(String, Outcome)> = None;
+    // The bool is "ended without a final answer": exit 0, events seen, no result event.
+    let mut previous: Option<(String, Outcome, bool)> = None;
     let mut accepted = false;
     let mut acceptance_output = String::new();
     let mut preflight_passes = false;
     // Set when the stage we accepted was killed while it was still working.
     let mut accepted_stop: Option<&'static str> = None;
+    // Set when the stage we accepted exited 0 without a final answer.
+    let mut accepted_early = false;
     let never = AtomicBool::new(false);
     // The acceptance command on the untouched checkout: if it already passes it cannot tell whether
     // the task was done, and if it cannot even run (exit 126/127) no agent can satisfy it.
@@ -359,17 +483,26 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
         stage += 1;
         let prompt = match &previous {
             None => opts.task.clone(),
-            Some((name, outcome)) => {
-                let claim = (outcome.exit == Some(0) && !outcome.timed_out && !outcome.stalled)
+            Some((name, outcome, early)) => {
+                // An empty report is still a finish. Ending without a final answer is not.
+                let claim = (outcome.exit == Some(0)
+                    && !outcome.timed_out
+                    && !outcome.stalled
+                    && !*early)
                     .then_some(outcome.stdout.as_str());
-                handoff_packet(
+                let packet = handoff_packet(
                     &opts.task,
                     name,
                     stage,
                     &wt.diff_stat(),
                     &acceptance_output,
                     claim,
-                )
+                );
+                if claim.is_none() {
+                    attach_last_error(packet, &outcome.stderr)
+                } else {
+                    packet
+                }
             }
         };
         let mut command = clean_command(&f.path);
@@ -391,6 +524,10 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
         let tip_before = git(&wt.path, &["rev-parse", &wt.branch]).trim().to_string();
         let started = Instant::now();
         let mut state = StreamState::default();
+        // Kept before stdout is replaced by the final answer. A limit phrase in an earlier
+        // message, a retry, or a line that is not an event would otherwise be thrown away.
+        let mut spoken = String::new();
+        let mut plain_lines = Vec::new();
         // `live` must not outlive this block: the stage record below borrows `log` again.
         let watched = {
             let mut live = log
@@ -406,6 +543,7 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
                     if let Some(live) = live.as_mut() {
                         live.line(line, state.last_action(), state.tool_calls());
                     }
+                    note_stdout_line(&mut spoken, &mut plain_lines, line);
                     state.tool_running()
                 },
             )
@@ -426,9 +564,17 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
         };
         let last_action = state.last_action().map(str::to_string);
         let tool_calls = state.tool_calls();
-        // The hand-off, the stage log and the usage-limit check want words, not the event stream.
+        // Exited 0 with events but no result: it stopped before answering (a headless run cannot
+        // ask for approval, and the process then ends). Not a clean finish and not a stall.
+        let ended_early = state.saw_events()
+            && state.finished().is_none()
+            && outcome.exit == Some(0)
+            && !outcome.stalled
+            && !outcome.timed_out;
+        // The hand-off and the stage log want words, not the event stream. Plain lines are kept
+        // too: a note printed between JSON lines is not an event, and dropping it loses it.
         if state.saw_events() {
-            outcome.stdout = state.final_text();
+            outcome.stdout = stage_text(&state.final_text(), &plain_lines);
         }
         // Whatever the agent did with branches (made its own, committed itself, went detached),
         // make the relay branch hold its work: that is the branch the user is told to merge.
@@ -464,6 +610,8 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
             format!("stopped: no activity for {idle_secs}s")
         } else if outcome.timed_out {
             "stopped at the time limit".to_string()
+        } else if ended_early {
+            "ended without a final answer".to_string()
         } else {
             match outcome.exit {
                 Some(0) => "finished".to_string(),
@@ -473,15 +621,21 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
         };
         if let Some(action) = last_action
             .as_deref()
-            .filter(|_| outcome.stalled || outcome.timed_out)
+            .filter(|_| outcome.stalled || outcome.timed_out || ended_early)
         {
             how = format!("{how} (last: {action})");
         }
         let secs = started.elapsed().as_secs();
         // A fast failure that changed nothing may be an agent that ran out of usage; relay never
-        // sees why an agent stopped, so look at what it printed.
-        let limit = (!accepted && outcome.exit != Some(0) && files == 0)
-            .then(|| relay_log::usage_limit_line(&outcome.output()))
+        // sees why an agent stopped, so look at what it said. The stage text keeps only the final
+        // answer, so this searches the words collected above (and stderr), not tool output.
+        // Exit 0 still counts when the stream ended without a final answer: that run is retried
+        // like a stall, and a usage limit must stop the retry.
+        let limit = (!accepted && files == 0 && (outcome.exit != Some(0) || ended_early))
+            .then(|| {
+                let text = words_for_limit(&spoken, &outcome.stderr);
+                relay_log::usage_limit_line(&text)
+            })
             .flatten();
         let _ = writeln!(
             w,
@@ -551,6 +705,7 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
                     "exit": outcome.exit,
                     "timed_out": outcome.timed_out,
                     "stalled": outcome.stalled,
+                    "ended_early": ended_early,
                     "tool_calls": tool_calls,
                     "last_action": last_action,
                     "secs": secs,
@@ -563,6 +718,7 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
             );
         }
         if accepted {
+            accepted_early = ended_early;
             accepted_stop = if outcome.stalled {
                 Some("stalled")
             } else if outcome.timed_out {
@@ -571,17 +727,24 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
                 None
             };
         }
-        // A stall on the last agent is one silent run, not a result. Try that agent once more.
-        // A time limit or an ordinary failure is not a stall, and one retry is the cap.
-        let retry = index + 1 == chain.len() && outcome.stalled && !accepted && taken && !retried;
+        // A stall on the last agent is one silent run, not a result. Ending without a final
+        // answer is the same kind of miss. Try that agent once more. A time limit, an ordinary
+        // failure, or a usage limit is not worth another run, and one retry is the cap.
+        let retry = index + 1 == chain.len()
+            && (outcome.stalled || ended_early)
+            && !accepted
+            && taken
+            && limit.is_none()
+            && !retried;
         if retry {
-            let _ = writeln!(
-                w,
-                "note: {} went silent; trying it once more",
-                f.agent.binary
-            );
+            let why = if ended_early {
+                "ended without a final answer"
+            } else {
+                "went silent"
+            };
+            let _ = writeln!(w, "note: {name} {why}; trying it once more");
             retried = true;
-            previous = Some((f.agent.binary.to_string(), outcome));
+            previous = Some((name.to_string(), outcome, ended_early));
             continue;
         }
         if accepted || !taken {
@@ -589,7 +752,7 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
             // branch does not describe
             break;
         }
-        previous = Some((f.agent.binary.to_string(), outcome));
+        previous = Some((name.to_string(), outcome, ended_early));
         index += 1;
     }
     // Printed once, on the verdict. The stage line stays "acceptance: PASSED".
@@ -601,7 +764,12 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
                     .to_string(),
             );
         }
-        if let Some(why) = accepted_stop {
+        if accepted_early {
+            cautions.push(
+                "the accepted stage ended without a final answer: the agent was still working, so the task may be unfinished"
+                    .to_string(),
+            );
+        } else if let Some(why) = accepted_stop {
             cautions.push(format!(
                 "the accepted stage was {why}: the agent was still working, so the task may be unfinished"
             ));
@@ -1242,6 +1410,58 @@ mod tests {
         let p = handoff_packet("T", "agy", 2, " a.py | 2 +-", &long, Some("claim"));
         assert!(p.starts_with("T\n"));
         assert!(p.contains("a.py | 2 +-") && p.contains("END") && p.len() < 4500);
+
+        let empty = handoff_packet("T", "agy", 2, "", "nope", Some(""));
+        assert!(empty.contains("finished and left no report"), "{empty}");
+        assert!(!empty.contains("did not finish normally"), "{empty}");
+        let blank = handoff_packet("T", "agy", 2, "", "nope", Some(" \n"));
+        assert!(blank.contains("finished and left no report"), "{blank}");
+
+        let missing = handoff_packet("T", "agy", 2, " a.py | 2 +-", &long, None);
+        let stderr = format!("ignore-this-earlier-error\npermission {}\n", "y".repeat(400));
+        let with_err = attach_last_error(missing, &stderr);
+        assert!(with_err.contains("did not finish normally"), "{with_err}");
+        assert!(
+            with_err.contains("The agent's last error output:"),
+            "{with_err}"
+        );
+        assert!(
+            with_err.contains("Nobody can approve commands in this run: avoid the refused command and work with simple commands and your edit tools."),
+            "{with_err}"
+        );
+        assert!(!with_err.contains("ignore-this-earlier-error"), "{with_err}");
+        assert!(!with_err.contains(&"y".repeat(400)), "{with_err}");
+        assert!(with_err.contains("END") && with_err.len() < 4500, "{}", with_err.len());
+        let err_at = with_err.find("last error output").unwrap();
+        let cont_at = with_err.find("Continue from the current state").unwrap();
+        assert!(err_at < cont_at, "{with_err}");
+
+        let plain_err = attach_last_error(
+            handoff_packet("T", "agy", 2, "", "nope", None),
+            "compiler failed\n",
+        );
+        assert!(plain_err.contains("compiler failed"), "{plain_err}");
+        assert!(!plain_err.contains("Nobody can approve"), "{plain_err}");
+    }
+
+    #[test]
+    fn tool_output_is_not_the_agents_words() {
+        let tool = r#"{"type":"tool_call","subtype":"completed","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"echo hi"},"result":{"stdout":"usage limit reached, resets at 5pm"}}}}"#;
+        assert!(spoken_on_line(tool).is_empty(), "{tool}");
+        let agy_tool = r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"output":"quota exceeded","parameters":{"CommandLine":"echo hi"}}}}"#;
+        assert!(spoken_on_line(agy_tool).is_empty(), "{agy_tool}");
+        let err = r#"{"event":"step_update","step_update":{"step_index":1,"state":"ERROR","step_type":"error","message":"quota exceeded, resets in 2 hours"}}"#;
+        assert_eq!(spoken_on_line(err), vec![err.to_string()]);
+        assert_eq!(
+            spoken_on_line(r#"{"type":"retry","message":"rate limit reached"}"#),
+            vec!["rate limit reached".to_string()]
+        );
+        assert_eq!(
+            spoken_on_line("not json, usage limit"),
+            vec!["not json, usage limit".to_string()]
+        );
+        assert!(json_object_line(tool));
+        assert!(!json_object_line("not json, usage limit"));
     }
 
     /// One JSON line the real agents print. `/bin/echo` flushes before it exits, so a later `sleep`
@@ -1263,15 +1483,12 @@ mod tests {
             format!(
                 r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"{readable}"}}]}}}}"#
             ),
-            format!(
-                r#"{{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{{"shellToolCall":{{"args":{{"command":"cargo test"}}}}}}}}"#
-            ),
-            format!(
-                r#"{{"type":"tool_call","subtype":"completed","call_id":"c1","tool_call":{{"shellToolCall":{{"args":{{"command":"cargo test"}}}}}}}}"#
-            ),
-            format!(
-                r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"Bash","input":{{"command":"cargo test"}}}}]}}}}"#
-            ),
+            r#"{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"cargo test"}}}}"#
+                .to_string(),
+            r#"{"type":"tool_call","subtype":"completed","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"cargo test"}}}}"#
+                .to_string(),
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo test"}}]}}"#
+                .to_string(),
             format!(
                 r#"{{"type":"result","subtype":"success","is_error":false,"result":"{readable}","session_id":"{raw}"}}"#
             ),
@@ -1281,9 +1498,8 @@ mod tests {
             format!(
                 r#"{{"event":"step_update","step_update":{{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"{readable}"}}}}"#
             ),
-            format!(
-                r#"{{"event":"step_update","step_update":{{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{{"name":"run_command","parameters":{{"CommandLine":"cargo test"}}}}}}}}"#
-            ),
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"cargo test"}}}}"#
+                .to_string(),
             format!(
                 r#"{{"event":"result","result":{{"status":"SUCCESS","response":"{readable}","conversation_id":"{raw}"}}}}"#
             ),
@@ -1515,5 +1731,390 @@ mod tests {
         assert!(text.contains("exit 1"), "{text}");
         assert!(!text.contains("trying it once more"), "{text}");
         assert!(!text.contains("stage 2"), "{text}");
+    }
+
+    #[test]
+    fn a_usage_limit_in_the_agents_own_words_is_seen_even_when_the_final_answer_hides_it() {
+        let bin = tempfile::tempdir().unwrap();
+        let stopped = r#"{"type":"result","is_error":true,"result":"stopped"}"#;
+        // The result is all final_text keeps. The limit phrase lives only in an earlier event.
+        let cases = [
+            (
+                "retry",
+                r#"{"type":"retry","message":"rate limit reached, resets at 5pm"}"#,
+                "rate limit reached",
+            ),
+            (
+                "assistant",
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"you have reached your usage limit"}]}}"#,
+                "usage limit",
+            ),
+            (
+                "agy error",
+                r#"{"event":"step_update","step_update":{"step_index":1,"state":"ERROR","step_type":"error","message":"quota exceeded, resets in 2 hours"}}"#,
+                "quota exceeded",
+            ),
+        ];
+        for (label, line, phrase) in cases {
+            script(
+                bin.path(),
+                "agy",
+                &format!("{}\n{}\nexit 1", echo_json(line), echo_json(stopped)),
+            );
+            let r = repo();
+            let mut out = Vec::new();
+            let code = run(
+                &mut out,
+                bin.path().as_os_str(),
+                &opts(r.path(), &["agy"], Duration::from_secs(20)),
+            );
+            let text = String::from_utf8(out).unwrap();
+            assert_eq!(code, 1, "{label}: {text}");
+            assert!(
+                text.contains("looks like a usage limit") && text.contains(phrase),
+                "{label}: the phrase is not in the final answer: {text}"
+            );
+        }
+
+        let tool = r#"{"type":"tool_call","subtype":"completed","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"echo hi"},"result":{"stdout":"usage limit reached, resets at 5pm"}}}}"#;
+        script(
+            bin.path(),
+            "agy",
+            &format!("{}\n{}\nexit 1", echo_json(tool), echo_json(stopped)),
+        );
+        let r = repo();
+        let mut out = Vec::new();
+        run(
+            &mut out,
+            bin.path().as_os_str(),
+            &opts(r.path(), &["agy"], Duration::from_secs(20)),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            !text.contains("looks like a usage limit"),
+            "tool output must not count: {text}"
+        );
+
+        // Exit 0 and no result: a usage limit still blocks the retry a stall would get.
+        let said = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"you have reached your usage limit"}]}}"#;
+        let rec = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            &format!(
+                "{}\necho x >> {}/starts.txt\nexit 0",
+                echo_json(said),
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.idle_timeout = Some(Duration::from_secs(1));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("ended without a final answer"), "{text}");
+        assert!(text.contains("looks like a usage limit"), "{text}");
+        assert!(!text.contains("trying it once more"), "{text}");
+        assert!(!text.contains("stage 2"), "{text}");
+        let starts = std::fs::read_to_string(rec.path().join("starts.txt")).unwrap();
+        assert_eq!(starts.lines().count(), 1, "{text}\n{starts}");
+    }
+
+    #[test]
+    fn plain_stdout_lines_stay_in_the_log_and_the_hand_off() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let readable = "relay-readable-verdict-9f3a";
+        let plain = "plain-note-not-json-9f3a";
+        let secret = "secret-session-9f3a";
+        let result = format!(
+            r#"{{"type":"result","subtype":"success","is_error":false,"result":"{readable}"}}"#
+        );
+        let junk = format!(r#"{{"session_id":"{secret}","leftover":true}}"#);
+        script(
+            bin.path(),
+            "agy",
+            &format!(
+                "{}\n{}\n/bin/echo '{plain}'",
+                echo_json(&result),
+                echo_json(&junk)
+            ),
+        );
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "echo \"$2\" > {}/prompt2.txt; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        let prompt = std::fs::read_to_string(rec.path().join("prompt2.txt")).unwrap();
+        let readable_at = prompt.find(readable).unwrap_or_else(|| panic!("{prompt}"));
+        let plain_at = prompt.find(plain).unwrap_or_else(|| panic!("{prompt}"));
+        assert!(
+            readable_at < plain_at,
+            "the plain line follows the answer: {prompt}"
+        );
+        assert!(
+            !prompt.contains(secret),
+            "a JSON object is not stage text: {prompt}"
+        );
+        let run = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(run["stages"][0]["ended_early"], false);
+        let dir = logs.path().join(run["id"].as_str().unwrap());
+        let agent_log = std::fs::read_to_string(dir.join("stage1.agent.log")).unwrap();
+        assert!(
+            agent_log.contains(readable) && agent_log.contains(plain),
+            "{agent_log}"
+        );
+        assert!(!agent_log.contains(secret), "{agent_log}");
+    }
+
+    #[test]
+    fn an_empty_clean_finish_is_not_described_as_a_failure() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "echo 'permission required: Execute `cargo test` was not run' >&2\nexit 0",
+        );
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "echo \"$2\" > {}/prompt2.txt; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        let mut out = Vec::new();
+        let code = run(
+            &mut out,
+            bin.path().as_os_str(),
+            &opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20)),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        let prompt = std::fs::read_to_string(rec.path().join("prompt2.txt")).unwrap();
+        assert!(
+            prompt.contains("finished and left no report"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("did not finish normally"), "{prompt}");
+        assert!(
+            !prompt.contains("last error output") && !prompt.contains("Nobody can approve"),
+            "an empty report is still a claim, so stderr is not added: {prompt}"
+        );
+    }
+
+    #[test]
+    fn a_stalled_last_agent_that_hit_a_usage_limit_is_not_retried() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let retry = r#"{"type":"retry","message":"rate limit reached, resets at 5pm"}"#;
+        let stopped = r#"{"type":"result","is_error":true,"result":"stopped"}"#;
+        script(
+            bin.path(),
+            "agy",
+            &format!(
+                "{}\n{}\necho x >> {}/starts.txt\nsleep 30",
+                echo_json(retry),
+                echo_json(stopped),
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(8));
+        o.idle_timeout = Some(Duration::from_secs(1));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("stopped: no activity for 1s"), "{text}");
+        assert!(
+            text.contains("looks like a usage limit") && text.contains("rate limit reached"),
+            "{text}"
+        );
+        assert!(!text.contains("trying it once more"), "{text}");
+        assert!(!text.contains("stage 2"), "{text}");
+        let starts = std::fs::read_to_string(rec.path().join("starts.txt")).unwrap();
+        assert_eq!(starts.lines().count(), 1, "{text}\n{starts}");
+    }
+
+    #[test]
+    fn an_agent_that_ends_without_a_final_answer_is_handed_on_with_its_last_error() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let init = r#"{"type":"system","subtype":"init","model":"grok-4.7"}"#;
+        let tool = r#"{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"cargo test"}}}}"#;
+        let trail = "Y".repeat(350);
+        script(
+            bin.path(),
+            "grok",
+            &format!(
+                "{}\n{}\necho 'ignore-this-earlier-error' >&2\necho 'permission required: {trail}' >&2\nexit 0",
+                echo_json(init),
+                echo_json(tool),
+            ),
+        );
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "echo \"$2\" > {}/prompt2.txt; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["grok", "cursor-agent"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("ended without a final answer (last: shell: cargo test)"),
+            "{text}"
+        );
+        assert!(!text.contains("trying it once more"), "{text}");
+        let prompt = std::fs::read_to_string(rec.path().join("prompt2.txt")).unwrap();
+        assert!(prompt.contains("did not finish normally"), "{prompt}");
+        assert!(!prompt.contains("finished and left no report"), "{prompt}");
+        assert!(prompt.contains("The agent's last error output:"), "{prompt}");
+        assert!(!prompt.contains("ignore-this-earlier-error"), "{prompt}");
+        assert!(
+            prompt.contains("Nobody can approve commands in this run: avoid the refused command and work with simple commands and your edit tools."),
+            "{prompt}"
+        );
+        let full = format!("permission required: {trail}");
+        let shown: String = full.chars().take(300).collect();
+        assert!(prompt.contains(&shown), "{prompt}");
+        assert!(
+            !prompt.contains(&full),
+            "the error line is cut to 300 chars"
+        );
+        assert!(prompt.len() < 4500, "{}", prompt.len());
+        let run = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(run["stages"][0]["ended_early"], true);
+        assert_eq!(run["stages"][1]["ended_early"], false);
+    }
+
+    #[test]
+    fn an_agent_that_ends_without_a_final_answer_is_retried_once_when_it_is_last() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let saw = rec.path().join("saw");
+        let init = r#"{"type":"system","subtype":"init","model":"grok-4.7"}"#;
+        let tool = r#"{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"cargo test"}}}}"#;
+        let result = r#"{"type":"result","is_error":false,"result":"fixed it"}"#;
+        script(
+            bin.path(),
+            "grok",
+            &format!(
+                "echo go >> {rec}/starts.txt\n\
+if [ -f {saw} ]; then\n\
+echo \"$2\" > {rec}/second.txt\n\
+{done}\n\
+echo fixed > state.txt\n\
+exit 0\n\
+fi\n\
+touch {saw}\n\
+{init}\n\
+{tool}\n\
+echo 'permission required: Execute `cargo test` was not run, as a headless run cannot ask for approval' >&2\n\
+exit 0\n",
+                rec = rec.path().display(),
+                saw = saw.display(),
+                done = echo_json(result),
+                init = echo_json(init),
+                tool = echo_json(tool),
+            ),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["grok"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(text.matches("trying it once more").count(), 1, "{text}");
+        assert!(
+            text.contains("note: grok ended without a final answer; trying it once more"),
+            "{text}"
+        );
+        assert!(text.contains("stage 1") && text.contains("stage 2"), "{text}");
+        assert!(!text.contains("stage 3"), "{text}");
+        let starts = std::fs::read_to_string(rec.path().join("starts.txt")).unwrap();
+        assert_eq!(starts.lines().count(), 2, "{text}\n{starts}");
+        let second = std::fs::read_to_string(rec.path().join("second.txt")).unwrap();
+        assert!(second.contains("did not finish normally"), "{second}");
+        assert!(second.contains("stage 2"), "{second}");
+        assert!(
+            second.contains("permission required: Execute `cargo test` was not run, as a headless run cannot ask for approval"),
+            "{second}"
+        );
+        assert!(
+            second.contains("Nobody can approve commands in this run: avoid the refused command and work with simple commands and your edit tools."),
+            "{second}"
+        );
+        assert!(!second.contains("finished and left no report"), "{second}");
+        let run = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(run["stages"][0]["ended_early"], true);
+        assert_eq!(run["stages"][1]["ended_early"], false);
+    }
+
+    #[test]
+    fn an_accepted_stage_that_ended_without_a_final_answer_is_a_caution() {
+        let bin = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let tool = r#"{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"cargo test"}}}}"#;
+        script(
+            bin.path(),
+            "grok",
+            &format!(
+                "{}\necho fixed > state.txt\necho 'permission required: Execute `cargo test` was not run, as a headless run cannot ask for approval' >&2\nexit 0",
+                echo_json(tool),
+            ),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["grok"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("acceptance: PASSED"), "{text}");
+        assert!(
+            text.contains("ended without a final answer (last: shell: cargo test)"),
+            "{text}"
+        );
+        assert!(!text.contains("trying it once more"), "{text}");
+        assert!(text.contains("Accepted, but check these first:"), "{text}");
+        assert!(
+            text.contains("the accepted stage ended without a final answer: the agent was still working, so the task may be unfinished"),
+            "{text}"
+        );
+        let run = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(run["stages"][0]["ended_early"], true);
+        let cautions = run["cautions"].as_array().unwrap();
+        assert!(
+            cautions
+                .iter()
+                .any(|c| c.as_str().unwrap().contains("ended without a final answer")),
+            "{cautions:?}"
+        );
     }
 }
