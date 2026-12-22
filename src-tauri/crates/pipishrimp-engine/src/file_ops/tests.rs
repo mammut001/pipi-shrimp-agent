@@ -362,3 +362,16 @@ fn write_file_atomic_leaves_no_temp_file_on_error() {
     assert!(temp_entries(&subdir).is_empty());
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn write_file_does_not_replace_a_read_only_file() {
+    let root = create_temp_root("read-only");
+    let root_str = root.to_string_lossy().to_string();
+    let target = root.join("locked.txt");
+    fs::write(&target, "keep").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(write_file_for_tool("locked.txt", "new", Some(root_str.as_str())).is_err());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    let _ = fs::remove_dir_all(&root);
+}
