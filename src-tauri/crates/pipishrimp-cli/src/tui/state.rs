@@ -3915,6 +3915,7 @@ mod tests {
         s.apply_event(EventEnvelope {
             session_id: "ws1".into(),
             turn_id: None,
+            seq: 1,
             event: Event::PermissionRequest {
                 request_id: "r1".into(),
                 tool: ToolCall {
@@ -3923,7 +3924,7 @@ mod tests {
                     arguments: r#"{"command":"rm -rf tmp"}"#.into(),
                 },
                 risk: RiskLevel::High,
-                reason: None,
+                suggested_scope: None,
             },
         });
         assert!(s.orch_panel.is_none());

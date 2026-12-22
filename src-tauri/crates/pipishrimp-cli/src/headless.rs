@@ -256,32 +256,29 @@ struct Reporter<'a, O: Write, E: Write> {
 }
 
 impl<O: Write, E: Write> Reporter<'_, O, E> {
-    fn check_out(&mut self, r: std::io::Result<()>) -> bool {
-        if matches!(r, Err(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe) {
-            self.pipe_closed = true;
-        }
-        !self.pipe_closed
-    }
-    fn json_line(&mut self, line: &str) {
+    /// Write to stdout and note when nobody reads it any more; other errors are ignored.
+    fn put(&mut self, text: &str) {
         if self.pipe_closed {
             return;
         }
-        if self.check_out(writeln!(self.out, "{line}")) {
-            self.check_out(self.out.flush());
+        let r = self
+            .out
+            .write_all(text.as_bytes())
+            .and_then(|_| self.out.flush());
+        if r.is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) {
+            self.pipe_closed = true;
         }
     }
     fn text(&mut self, s: &str) {
-        if s.is_empty() || self.pipe_closed {
+        if s.is_empty() {
             return;
         }
-        if self.check_out(write!(self.out, "{s}")) {
-            self.check_out(self.out.flush());
-        }
+        self.put(s);
         self.open_line = !s.ends_with('\n');
     }
     fn close_line(&mut self) {
-        if self.open_line && !self.pipe_closed {
-            self.check_out(writeln!(self.out));
+        if self.open_line {
+            self.put("\n");
             self.open_line = false;
         }
     }
@@ -505,7 +502,7 @@ pub async fn run_headless<O: Write, E: Write>(
             let Some(env) = next else { break };
             if opts.json {
                 if let Ok(line) = json_event_line(&env) {
-                    rep.json_line(&line);
+                    rep.put(&format!("{line}\n"));
                     if rep.pipe_closed {
                         let _ = client.turn_cancel(&sid, None).await;
                         pipe_closed = true;
@@ -893,7 +890,7 @@ pub async fn run_headless<O: Write, E: Write>(
         }
         let answer = answer.trim();
         if !answer.is_empty() {
-            rep.check_out(writeln!(rep.out, "{answer}"));
+            rep.put(&format!("{answer}\n"));
             if rep.pipe_closed {
                 return EXIT_FAILED;
             }
@@ -912,11 +909,11 @@ pub async fn run_headless<O: Write, E: Write>(
     if answer.trim().is_empty() && !failed {
         answer = shown(&last_block);
     }
-    let record = |code: i32, status: &str, err_msg: Option<&str>| RunRecord {
+    let record = |code: i32, status: &str, error: Option<String>| RunRecord {
         session_id: &sid,
         exit_code: code,
         status: status.to_string(),
-        error: err_msg.filter(|_| code != EXIT_OK),
+        error: error.filter(|_| code != EXIT_OK),
         result: &answer,
         files_changed: &files_changed,
         tool_calls,
@@ -939,7 +936,7 @@ pub async fn run_headless<O: Write, E: Write>(
             }
         }
         if opts.json {
-            let _ = record(EXIT_FAILED, "failed", failure_reason.as_deref()).write(rep.out);
+            let _ = record(EXIT_FAILED, "failed", failure_reason.clone()).write(rep.out);
         }
         return EXIT_FAILED;
     }
@@ -962,7 +959,7 @@ pub async fn run_headless<O: Write, E: Write>(
             let msg = "acceptance was not confirmed";
             rep.error(&format!("error: {msg}"));
             if opts.json {
-                let _ = record(EXIT_FAILED, "unconfirmed", Some(msg)).write(rep.out);
+                let _ = record(EXIT_FAILED, "unconfirmed", Some(msg.into())).write(rep.out);
             }
             return EXIT_FAILED;
         }
@@ -1011,7 +1008,7 @@ pub async fn run_headless<O: Write, E: Write>(
         rep.error(&label);
     }
     rep.note(&summary);
-    if opts.json && !record(code, &label, failure_reason.as_deref()).write(rep.out) {
+    if opts.json && !record(code, &label, failure_reason.clone()).write(rep.out) {
         return EXIT_FAILED;
     }
     code
@@ -1056,7 +1053,7 @@ struct RunRecord<'a> {
     session_id: &'a str,
     exit_code: i32,
     status: String,
-    error: Option<&'a str>,
+    error: Option<String>,
     result: &'a str,
     files_changed: &'a [String],
     tool_calls: usize,
@@ -1081,7 +1078,7 @@ impl RunRecord<'_> {
             "costUsd": self.cost_usd,
             "durationMs": self.duration_ms,
         });
-        if let Some(e) = self.error {
+        if let Some(e) = self.error.as_deref() {
             v["error"] = e.into();
         }
         if matches!(writeln!(out, "{v}"), Err(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe) {
