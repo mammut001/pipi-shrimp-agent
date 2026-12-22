@@ -2170,25 +2170,12 @@ impl TurnCtx {
                     // earlier failures may pass now.
                     failed_calls.clear();
                 }
-                let mut for_model = content.clone();
-                if i + 1 == calls.len() {
-                    // Messages the user sent during this round go with its last result.
-                    let inbox = std::mem::take(&mut *self.state.inbox.lock().unwrap());
-                    if !inbox.is_empty() {
-                        self.emitter.emit(Event::StatusUpdate {
-                            message: INJECTED_STATUS.into(),
-                        });
-                        for_model.push_str(compaction::INJECTED_MARKER);
-                        for_model.push_str(&inbox.join("\n\n"));
-                    }
-                }
                 self.emitter.emit(Event::ToolResult {
                     id: call.id.clone(),
-                    content,
+                    content: content.clone(),
                     is_error,
                     images: images.clone(),
                 });
-                let content = for_model;
                 if let Err(e) = self
                     .persist(ChatMessage {
                         images,
@@ -2196,6 +2183,17 @@ impl TurnCtx {
                     })
                     .await
                 {
+                    return LoopEnd::Failed(e);
+                }
+            }
+            // Messages the user sent during this round follow as a real user message so
+            // reload/history keep them visible and tools cannot spoof them.
+            let inbox = std::mem::take(&mut *self.state.inbox.lock().unwrap());
+            if !inbox.is_empty() {
+                self.emitter.emit(Event::StatusUpdate {
+                    message: INJECTED_STATUS.into(),
+                });
+                if let Err(e) = self.persist(ChatMessage::user(inbox.join("\n\n"))).await {
                     return LoopEnd::Failed(e);
                 }
             }
