@@ -253,7 +253,12 @@ pub fn scrollback_lines(
                         lines.push(Line::from(Span::styled(
                             format!(
                                 "    ↳ {}",
-                                result_preview_in(content, width.saturating_sub(6).max(8), cwd_str)
+                                result_preview_in(
+                                    content,
+                                    width.saturating_sub(6).max(8),
+                                    // The user's own `!pwd` shows what it printed, not `.`.
+                                    if name == "!" { None } else { cwd_str },
+                                )
                             ),
                             st,
                         )));
@@ -851,6 +856,22 @@ mod tests {
             cwd: Some(std::path::PathBuf::from(path)),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_users_own_pwd_shows_the_whole_path() {
+        let mut s = cwd_state("/work/proj");
+        s.shell_done("pwd", "/work/proj\n", Some(0));
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+        t.draw(|f| draw(f, &s)).unwrap();
+        let screen: String = t
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("↳ /work/proj"), "{screen}");
     }
 
     #[test]
