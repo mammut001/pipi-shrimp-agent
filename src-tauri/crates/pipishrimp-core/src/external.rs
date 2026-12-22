@@ -268,6 +268,9 @@ const REST_GRACE: Duration = Duration::from_secs(5);
 /// grandchild) still holds the pipe, and joining the reader would wait until that process exits.
 /// Same bound as `completion/acceptance.rs`. Never kill a process outside the group.
 const PIPE_WAIT: Duration = Duration::from_secs(2);
+/// Newest queued lines handed to `on_line` when abandoning a flood. The result event is at
+/// the end; walking every queued `y\n` would spend the copy budget again.
+const ABANDON_KEEP: usize = 4096;
 
 struct StopFlags {
     exit: Option<i32>,
@@ -375,14 +378,10 @@ pub fn run_watched(
     let err = spawn_collect(child.stderr.take());
     let bus = Arc::new(LineBus::new());
     let reading = Arc::clone(&bus);
-    // Bytes of the current line that have no newline yet. The reader parks them here before it
-    // blocks, so a pipe that never closes can still be taken without joining the thread.
-    let tail = Arc::new(Mutex::new(Vec::new()));
-    let reading_tail = Arc::clone(&tail);
     let stdout_pipe = child.stdout.take();
     let out_thread = std::thread::spawn(move || {
         if let Some(pipe) = stdout_pipe {
-            read_stdout_lines(pipe, &reading, &reading_tail);
+            read_stdout_lines(pipe, &reading);
         }
         reading.close();
     });
@@ -407,7 +406,6 @@ pub fn run_watched(
     };
     take_rest(
         &bus,
-        &tail,
         &out_thread,
         &mut stdout,
         on_line,
@@ -684,7 +682,6 @@ fn watch_loop(watch: &mut Watch<'_>) -> std::io::Result<StopFlags> {
 
 fn take_rest(
     bus: &LineBus,
-    tail: &Mutex<Vec<u8>>,
     thread: &std::thread::JoinHandle<()>,
     stdout: &mut String,
     on_line: &mut dyn FnMut(&str) -> bool,
@@ -700,7 +697,7 @@ fn take_rest(
     loop {
         let now = Instant::now();
         if now >= copy_deadline {
-            abandon(bus, tail, thread, stdout, on_line);
+            abandon(bus, thread, stdout, on_line);
             break;
         }
         // Past the pipe bound, take a line that is already queued (the stream is still moving)
@@ -725,7 +722,7 @@ fn take_rest(
                         }
                         Popped::Done => break,
                         Popped::Empty => {
-                            abandon(bus, tail, thread, stdout, on_line);
+                            abandon(bus, thread, stdout, on_line);
                             break;
                         }
                     }
@@ -748,7 +745,7 @@ fn take_rest(
                     break;
                 }
                 if !graceful && Instant::now() >= copy_deadline {
-                    abandon(bus, tail, thread, stdout, on_line);
+                    abandon(bus, thread, stdout, on_line);
                     break;
                 }
             }
@@ -756,25 +753,36 @@ fn take_rest(
     }
 }
 
-/// Close the bus and, if the reader is still blocked, keep the unfinished line it parked.
-/// Lines still queued are left there: the copy budget is already over.
+/// Stop the reader and hand over lines it already split off. A finished reader's queue is
+/// taken in full up to [`ABANDON_KEEP`] (a flood keeps the newest lines, where a result
+/// event is). A reader still blocked in `read` is not joined.
 fn abandon(
     bus: &LineBus,
-    tail: &Mutex<Vec<u8>>,
     thread: &std::thread::JoinHandle<()>,
     stdout: &mut String,
     on_line: &mut dyn FnMut(&str) -> bool,
 ) {
-    bus.close();
+    deliver_taken(bus.close_and_take(), stdout, on_line);
+    // The reader may publish the chunk it just read once it sees `done`, then exit.
+    // Take that too. If it is still blocked in `read`, this is empty and we do not wait.
     if thread.is_finished() {
-        return;
+        deliver_taken(bus.take_leftover(), stdout, on_line);
     }
-    let pending = {
-        let mut guard = tail.lock().unwrap_or_else(|p| p.into_inner());
-        std::mem::take(&mut *guard)
-    };
-    if !pending.is_empty() {
-        let _ = hand_over(stdout, &pending, on_line);
+}
+
+fn deliver_taken(
+    taken: Taken,
+    stdout: &mut String,
+    on_line: &mut dyn FnMut(&str) -> bool,
+) {
+    for line in taken.lines {
+        let _ = hand_over(stdout, &line, on_line);
+    }
+    if let Some(line) = taken.staged {
+        let _ = hand_over(stdout, &line, on_line);
+    }
+    if !taken.tail.is_empty() {
+        let _ = hand_over(stdout, &taken.tail, on_line);
     }
 }
 
@@ -845,13 +853,7 @@ fn line_text(raw: &[u8]) -> String {
     String::from_utf8_lossy(raw).into_owned()
 }
 
-fn publish_tail(tail: &Mutex<Vec<u8>>, buf: &[u8]) {
-    let mut guard = tail.lock().unwrap_or_else(|p| p.into_inner());
-    guard.clear();
-    guard.extend_from_slice(buf);
-}
-
-fn read_stdout_lines(mut pipe: impl Read, bus: &LineBus, tail: &Mutex<Vec<u8>>) {
+fn read_stdout_lines(mut pipe: impl Read, bus: &LineBus) {
     let mut buf = Vec::new();
     // How far `buf` has already been searched for a newline. Each read is 8 KiB; searching
     // from the start again would walk a long line on every read.
@@ -860,13 +862,13 @@ fn read_stdout_lines(mut pipe: impl Read, bus: &LineBus, tail: &Mutex<Vec<u8>>) 
     loop {
         // Park the unfinished line before blocking, so the caller can take it if this read
         // never returns (a grandchild still holds the pipe).
-        publish_tail(tail, &buf);
+        if !bus.park_partial(&buf) {
+            return;
+        }
         match pipe.read(&mut tmp) {
             Ok(0) => break,
             Ok(n) => {
-                buf.extend_from_slice(&tmp[..n]);
-                if !flush_ready(&mut buf, bus, &mut scanned) {
-                    publish_tail(tail, &buf);
+                if !bus.consume_chunk(&mut buf, &mut scanned, &tmp[..n]) {
                     return;
                 }
             }
@@ -874,54 +876,29 @@ fn read_stdout_lines(mut pipe: impl Read, bus: &LineBus, tail: &Mutex<Vec<u8>>) 
             Err(_) => break,
         }
     }
-    if !buf.is_empty() {
-        let _ = bus.push(std::mem::take(&mut buf));
-    }
-    publish_tail(tail, &[]);
+    bus.finish_partial(&mut buf);
 }
 
+#[cfg(test)]
 fn flush_ready(buf: &mut Vec<u8>, bus: &LineBus, scanned: &mut usize) -> bool {
-    // `*scanned` is a prefix of `buf` with no newline in it.
-    loop {
-        if *scanned > buf.len() {
-            // A stale cursor would panic on the slice, or skip a newline. Search from the start.
-            *scanned = 0;
-        }
-        let from = *scanned;
-        if let Some(rel) = buf[from..].iter().position(|&b| b == b'\n') {
-            let i = from + rel;
-            if i >= LINE_CAP {
-                let line = buf.drain(..LINE_CAP).collect::<Vec<_>>();
-                // The newline is still there. Bytes now in front of it have none.
-                *scanned = i - LINE_CAP;
-                if !bus.push(line) {
-                    return false;
-                }
-            } else {
-                let line = buf.drain(..=i).collect::<Vec<_>>();
-                // Dropped through the newline. What remains has not been searched.
-                *scanned = 0;
-                if !bus.push(line) {
-                    return false;
-                }
-            }
-        } else {
-            *scanned = buf.len();
-            if buf.len() < LINE_CAP {
-                return true;
-            }
-            let line = buf.drain(..LINE_CAP).collect::<Vec<_>>();
-            // The remainder was inside the searched span, so it still has no newline.
-            *scanned = buf.len();
-            if !bus.push(line) {
-                return false;
-            }
-        }
+    let mut guard = lock_bus(&bus.lock);
+    if guard.done {
+        // Closed before this line could be queued. Park the whole buffer: draining
+        // first and then failing `push` used to drop the line and keep only the tail.
+        guard.tail.clone_from(buf);
+        guard.tail_live = true;
+        return false;
     }
+    bus.split_locked(guard, buf, scanned)
 }
 
 /// Lines the stdout thread has split, capped so a fast child cannot queue without bound.
 /// The caller is woken when a line arrives, which is what keeps delivery inside the poll interval.
+///
+/// The queue, the staged line and the parked tail share `lock`, so a line leaves the tail
+/// and enters the queue in one step. A full queue waits on `cv` with the mutex released;
+/// [`LineBus::close_and_take`] sets `done` and wakes that wait, and never waits for the
+/// reader, so the two cannot deadlock.
 struct LineBus {
     lock: Mutex<LineState>,
     cv: Condvar,
@@ -931,6 +908,19 @@ struct LineState {
     lines: VecDeque<Vec<u8>>,
     bytes: usize,
     done: bool,
+    /// Split off but not queued yet. Held here while the queue is full, and when the bus
+    /// closes before the push lands, so the line is not dropped and not also left in `tail`.
+    staged: Option<Vec<u8>>,
+    /// Bytes not yet split into a line.
+    tail: Vec<u8>,
+    /// `tail` was published by the reader and has not been taken.
+    tail_live: bool,
+}
+
+struct Taken {
+    lines: VecDeque<Vec<u8>>,
+    staged: Option<Vec<u8>>,
+    tail: Vec<u8>,
 }
 
 enum Popped {
@@ -946,14 +936,179 @@ impl LineBus {
                 lines: VecDeque::new(),
                 bytes: 0,
                 done: false,
+                staged: None,
+                tail: Vec::new(),
+                tail_live: false,
             }),
             cv: Condvar::new(),
         }
     }
 
+    /// `false` when the bus is already closed: the partial was taken, so it must not be parked again.
+    fn park_partial(&self, buf: &[u8]) -> bool {
+        let mut guard = lock_bus(&self.lock);
+        if guard.done {
+            return false;
+        }
+        guard.tail.clear();
+        guard.tail.extend_from_slice(buf);
+        guard.tail_live = true;
+        true
+    }
+
+    /// Append one read and split off complete lines. `false` when the bus is closed: the new
+    /// bytes are parked, and a prefix already taken is not written again.
+    fn consume_chunk(&self, buf: &mut Vec<u8>, scanned: &mut usize, chunk: &[u8]) -> bool {
+        let mut guard = lock_bus(&self.lock);
+        if guard.done {
+            // `close_and_take` clears `tail_live` when it copies the tail. Only this
+            // chunk is new then. A tail that is still live has not been delivered.
+            if !guard.tail_live {
+                guard.tail.clear();
+            }
+            guard.tail.extend_from_slice(chunk);
+            guard.tail_live = true;
+            return false;
+        }
+        buf.extend_from_slice(chunk);
+        self.split_locked(guard, buf, scanned)
+    }
+
+    /// Queue a partial line that had no newline, or leave it if the bus just closed.
+    fn finish_partial(&self, buf: &mut Vec<u8>) {
+        let mut guard = lock_bus(&self.lock);
+        if guard.done {
+            // The parked copy was taken with `done`. Queuing `buf` would deliver it twice.
+            return;
+        }
+        if buf.is_empty() {
+            guard.tail.clear();
+            guard.tail_live = false;
+            return;
+        }
+        let line = std::mem::take(buf);
+        let line_len = line.len();
+        guard.tail.clear();
+        guard.tail_live = false;
+        guard.staged = Some(line);
+        while !guard.done
+            && guard.bytes > 0
+            && guard.bytes.saturating_add(line_len) > STDOUT_CAP
+        {
+            guard = match self.cv.wait(guard) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+        if guard.done {
+            return;
+        }
+        if let Some(line) = guard.staged.take() {
+            guard.bytes = guard.bytes.saturating_add(line.len());
+            guard.lines.push_back(line);
+            self.cv.notify_all();
+        }
+    }
+
+    /// `*scanned` is a prefix of `buf` with no newline in it. This holds the lock the whole
+    /// time, so the tail is copied only when the lock is about to be released (the queue is
+    /// full, or the chunk is split). Copying the remainder on every `y\n` would fall behind
+    /// a flood, and abandon would be able to see that copy beside the queued line.
+    fn split_locked(
+        &self,
+        mut guard: std::sync::MutexGuard<'_, LineState>,
+        buf: &mut Vec<u8>,
+        scanned: &mut usize,
+    ) -> bool {
+        let mut queued = false;
+        loop {
+            if *scanned > buf.len() {
+                // A stale cursor would panic on the slice, or skip a newline. Search from the start.
+                *scanned = 0;
+            }
+            let from = *scanned;
+            let line = if let Some(rel) = buf[from..].iter().position(|&b| b == b'\n') {
+                let i = from + rel;
+                if i >= LINE_CAP {
+                    let line = buf.drain(..LINE_CAP).collect::<Vec<_>>();
+                    // The newline is still there. Bytes now in front of it have none.
+                    *scanned = i - LINE_CAP;
+                    line
+                } else {
+                    let line = buf.drain(..=i).collect::<Vec<_>>();
+                    // Dropped through the newline. What remains has not been searched.
+                    *scanned = 0;
+                    line
+                }
+            } else {
+                *scanned = buf.len();
+                if buf.len() < LINE_CAP {
+                    guard.tail.clone_from(buf);
+                    guard.tail_live = true;
+                    if queued {
+                        self.cv.notify_all();
+                    }
+                    return true;
+                }
+                let line = buf.drain(..LINE_CAP).collect::<Vec<_>>();
+                // The remainder was inside the searched span, so it still has no newline.
+                *scanned = buf.len();
+                line
+            };
+            let line_len = line.len();
+            // `bytes == 0` lets one oversized line through. Anything more waits.
+            let must_wait = guard.bytes > 0 && guard.bytes.saturating_add(line_len) > STDOUT_CAP;
+            let ready = if must_wait {
+                // Remainder and the unqueued line move together, before the wait releases
+                // the lock. Abandon then cannot take the old prefix as well as this line.
+                guard.tail.clone_from(buf);
+                guard.tail_live = true;
+                guard.staged = Some(line);
+                self.cv.notify_all();
+                while !guard.done
+                    && guard.bytes > 0
+                    && guard.bytes.saturating_add(line_len) > STDOUT_CAP
+                {
+                    guard = match self.cv.wait(guard) {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                }
+                if guard.done {
+                    // `staged` still holds the line unless abandon already took it.
+                    return false;
+                }
+                guard.staged.take()
+            } else {
+                Some(line)
+            };
+            // Abandon took it while the queue was full.
+            let Some(line) = ready else {
+                return false;
+            };
+            guard.bytes = guard.bytes.saturating_add(line.len());
+            guard.lines.push_back(line);
+            queued = true;
+        }
+    }
+
+    #[cfg(test)]
     fn push(&self, line: Vec<u8>) -> bool {
         let mut guard = lock_bus(&self.lock);
-        while !guard.done && guard.bytes > 0 && guard.bytes.saturating_add(line.len()) > STDOUT_CAP
+        if guard.done {
+            if guard.tail_live {
+                guard.tail.extend_from_slice(&line);
+            } else {
+                guard.tail = line;
+                guard.tail_live = true;
+            }
+            return false;
+        }
+        let line_len = line.len();
+        guard.staged = Some(line);
+        while !guard.done
+            && guard.bytes > 0
+            && guard.bytes.saturating_add(line_len) > STDOUT_CAP
         {
             guard = match self.cv.wait(guard) {
                 Ok(guard) => guard,
@@ -963,10 +1118,43 @@ impl LineBus {
         if guard.done {
             return false;
         }
+        let Some(line) = guard.staged.take() else {
+            return false;
+        };
         guard.bytes = guard.bytes.saturating_add(line.len());
         guard.lines.push_back(line);
         self.cv.notify_all();
         true
+    }
+
+    /// The reader is blocked in [`Self::push`] with a line staged. Tests use this to wait
+    /// until a full queue is actually waiting, without sleeping a fixed time.
+    #[cfg(test)]
+    fn line_is_staged(&self) -> bool {
+        lock_bus(&self.lock).staged.is_some()
+    }
+
+    /// Set `done`, wake a reader blocked on a full queue, and take a consistent snapshot.
+    /// Oldest lines past [`ABANDON_KEEP`] are dropped here: `on_line` is not called for them.
+    fn close_and_take(&self) -> Taken {
+        let mut guard = lock_bus(&self.lock);
+        guard.done = true;
+        let lines = take_newest(&mut guard.lines, ABANDON_KEEP);
+        guard.bytes = 0;
+        let staged = guard.staged.take();
+        let tail = take_tail(&mut guard);
+        self.cv.notify_all();
+        Taken { lines, staged, tail }
+    }
+
+    /// Bytes published after [`Self::close_and_take`], once the reader has noticed `done`.
+    fn take_leftover(&self) -> Taken {
+        let mut guard = lock_bus(&self.lock);
+        let lines = std::mem::take(&mut guard.lines);
+        guard.bytes = 0;
+        let staged = guard.staged.take();
+        let tail = take_tail(&mut guard);
+        Taken { lines, staged, tail }
     }
 
     fn pop(&self, wait: Option<Duration>) -> Popped {
@@ -1011,6 +1199,30 @@ impl LineBus {
         guard.done = true;
         self.cv.notify_all();
     }
+}
+
+fn take_tail(guard: &mut LineState) -> Vec<u8> {
+    if !guard.tail_live {
+        return Vec::new();
+    }
+    guard.tail_live = false;
+    std::mem::take(&mut guard.tail)
+}
+
+/// Keep the newest `keep` lines, in their original order. The rest are dropped.
+fn take_newest(lines: &mut VecDeque<Vec<u8>>, keep: usize) -> VecDeque<Vec<u8>> {
+    if lines.len() <= keep {
+        return std::mem::take(lines);
+    }
+    let mut kept = Vec::with_capacity(keep);
+    for _ in 0..keep {
+        if let Some(line) = lines.pop_back() {
+            kept.push(line);
+        }
+    }
+    lines.clear();
+    kept.reverse();
+    VecDeque::from(kept)
 }
 
 fn lock_bus(mutex: &Mutex<LineState>) -> std::sync::MutexGuard<'_, LineState> {
@@ -2775,6 +2987,185 @@ mod tests {
         assert_eq!(buf.as_slice(), b"Z".as_slice());
         assert_eq!(scanned, 1);
         assert!(matches!(bus.pop(None), Popped::Empty));
+    }
+
+    fn finished_reader(bytes: &'static [u8]) -> (Arc<LineBus>, std::thread::JoinHandle<()>) {
+        let bus = Arc::new(LineBus::new());
+        let reading = Arc::clone(&bus);
+        let handle = std::thread::spawn(move || {
+            read_stdout_lines(std::io::Cursor::new(bytes), &reading);
+            reading.close();
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !handle.is_finished() {
+            assert!(Instant::now() < deadline, "reader did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (bus, handle)
+    }
+
+    #[test]
+    fn abandon_hands_over_lines_a_finished_reader_already_queued() {
+        let (bus, handle) = finished_reader(b"one\ntwo\npartial");
+        let mut got = Vec::new();
+        let mut stdout = String::new();
+        abandon(&bus, &handle, &mut stdout, &mut |line| {
+            got.push(line.to_string());
+            false
+        });
+        assert_eq!(
+            got,
+            vec!["one".to_string(), "two".to_string(), "partial".to_string()]
+        );
+        assert_eq!(stdout.matches("one").count(), 1, "{stdout}");
+        assert_eq!(stdout.matches("two").count(), 1, "{stdout}");
+        assert_eq!(stdout.matches("partial").count(), 1, "{stdout}");
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn lines_already_popped_are_not_delivered_again_on_abandon() {
+        let (bus, handle) = finished_reader(b"one\ntwo\npartial");
+        let mut got = Vec::new();
+        loop {
+            match bus.pop(None) {
+                Popped::Line(raw) => got.push(line_text(&raw)),
+                _ => break,
+            }
+        }
+        let mut stdout = String::new();
+        abandon(&bus, &handle, &mut stdout, &mut |line| {
+            got.push(line.to_string());
+            false
+        });
+        assert_eq!(
+            got,
+            vec!["one".to_string(), "two".to_string(), "partial".to_string()]
+        );
+        assert!(stdout.is_empty(), "{stdout}");
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn a_line_split_after_close_is_kept() {
+        let bus = LineBus::new();
+        bus.close();
+        let mut buf = b"hello\nworld".to_vec();
+        let mut scanned = 0usize;
+        assert!(!flush_ready(&mut buf, &bus, &mut scanned));
+        let taken = bus.close_and_take();
+        let mut all = Vec::new();
+        for line in &taken.lines {
+            all.extend_from_slice(line);
+        }
+        if let Some(line) = &taken.staged {
+            all.extend_from_slice(line);
+        }
+        all.extend_from_slice(&taken.tail);
+        assert_eq!(all, b"hello\nworld");
+    }
+
+    #[test]
+    fn a_queued_line_does_not_leave_its_prefix_in_the_tail() {
+        let bus = LineBus::new();
+        let mut buf = b"hel".to_vec();
+        assert!(bus.park_partial(&buf));
+        let mut scanned = 0usize;
+        assert!(bus.consume_chunk(&mut buf, &mut scanned, b"lo\nZ"));
+        let taken = bus.close_and_take();
+        let queued: Vec<Vec<u8>> = taken.lines.into_iter().chain(taken.staged).collect();
+        assert_eq!(queued, vec![b"hello\n".to_vec()]);
+        assert_eq!(taken.tail, b"Z");
+    }
+
+    #[test]
+    fn a_chunk_read_after_close_does_not_repeat_the_parked_prefix() {
+        let bus = LineBus::new();
+        let mut buf = b"hel".to_vec();
+        assert!(bus.park_partial(&buf));
+        let first = bus.close_and_take();
+        assert_eq!(first.tail, b"hel");
+        let mut scanned = 0usize;
+        assert!(!bus.consume_chunk(&mut buf, &mut scanned, b"lo\n"));
+        let second = bus.take_leftover();
+        assert_eq!(second.tail, b"lo\n");
+        assert!(second.lines.is_empty());
+        assert!(second.staged.is_none());
+    }
+
+    #[test]
+    fn abandon_keeps_the_newest_lines_when_the_reader_is_still_running() {
+        let bus = Arc::new(LineBus::new());
+        let n = ABANDON_KEEP + 1000;
+        for i in 0..n {
+            assert!(bus.push(format!("L{i}\n").into_bytes()));
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _ = rx.recv();
+        });
+        let started = Instant::now();
+        let mut got = Vec::new();
+        let mut stdout = String::new();
+        abandon(&bus, &handle, &mut stdout, &mut |line| {
+            got.push(line.to_string());
+            false
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(got.len(), ABANDON_KEEP);
+        assert_eq!(got[0], format!("L{}", n - ABANDON_KEEP));
+        let last = format!("L{}", n - 1);
+        assert_eq!(got.last().map(String::as_str), Some(last.as_str()));
+        assert!(!got.iter().any(|line| line == "L0"));
+        let _ = tx.send(());
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn abandon_returns_while_a_push_is_blocked_on_a_full_queue() {
+        let bus = Arc::new(LineBus::new());
+        assert!(bus.push(vec![b'x'; STDOUT_CAP]));
+        let pushing = Arc::clone(&bus);
+        let handle = std::thread::spawn(move || {
+            let _ = pushing.push(b"last-line\n".to_vec());
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !bus.line_is_staged() {
+            assert!(Instant::now() < deadline, "push did not block");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let started = Instant::now();
+        let mut got_queued = false;
+        let mut got_last = false;
+        let mut stdout = String::new();
+        abandon(&bus, &handle, &mut stdout, &mut |line| {
+            if line == "last-line" {
+                got_last = true;
+            } else if !line.is_empty() && line.as_bytes().iter().all(|b| *b == b'x') {
+                got_queued = true;
+            }
+            false
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        let joined = Instant::now();
+        while !handle.is_finished() {
+            assert!(
+                joined.elapsed() < Duration::from_secs(1),
+                "push stayed blocked"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = handle.join();
+        assert!(got_queued, "the queued line was dropped");
+        assert!(got_last, "the staged line was dropped");
     }
 
     #[cfg(unix)]
