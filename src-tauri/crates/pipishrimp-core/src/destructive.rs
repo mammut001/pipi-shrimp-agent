@@ -448,8 +448,23 @@ fn reads_input_as_data(stage: &str) -> bool {
     };
     // Code that may run what it reads.
     let runs = [
-        "exec", "execfile", "execv", "execve", "execvp", "execl", "execlp", "eval", "compile",
-        "system", "subprocess", "popen", "spawn", "pty", "runpy", "pickle", "marshal",
+        "exec",
+        "execfile",
+        "execv",
+        "execve",
+        "execvp",
+        "execl",
+        "execlp",
+        "eval",
+        "compile",
+        "system",
+        "subprocess",
+        "popen",
+        "spawn",
+        "pty",
+        "runpy",
+        "pickle",
+        "marshal",
     ];
     python
         && data
