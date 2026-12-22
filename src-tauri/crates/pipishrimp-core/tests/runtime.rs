@@ -2760,3 +2760,17 @@ async fn the_turn_effort_reaches_the_model_request() {
         None
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_next_turn_may_be_sent_the_moment_a_turn_completes() {
+    const TURNS: usize = 400;
+    let steps = (0..TURNS).map(|_| MockStep::text("ok")).collect();
+    let r = rig(steps, echo_tools()).await;
+    let mut rx = r.rt.subscribe();
+    for i in 0..TURNS {
+        r.rt.send_turn(&r.session, "go", TurnOptions::default())
+            .await
+            .unwrap_or_else(|e| panic!("turn {i}: {e}"));
+        while !matches!(rx.recv().await.unwrap().event, Event::TurnComplete { .. }) {}
+    }
+}

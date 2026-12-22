@@ -868,6 +868,20 @@ impl SessionRuntime {
         let state = self.ensure_state(session_id).await?;
         let turn_id = uuid::Uuid::new_v4().to_string();
         let cancel = CancellationToken::new();
+        // A client that sends the next message the moment it sees `turn_complete` comes before
+        // the ended turn has let go of the slot: wait for that instead of refusing.
+        for _ in 0..200 {
+            let ending = {
+                let active = state.active.lock().unwrap();
+                active
+                    .as_ref()
+                    .is_some_and(|t| t.closed && !t.turn_id.is_empty())
+            };
+            if !ending {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         {
             let mut active = state.active.lock().unwrap();
             if active.is_some() {
