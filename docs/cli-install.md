@@ -390,7 +390,11 @@ The logs contain your task text and whatever the agents printed, so they stay on
   understands, because the child is started without `ANTHROPIC_*` variables.
 - `--link node_modules,.venv`: links those untracked paths of your checkout into the worktree and keeps them out of the
   relay branch. The agent works on your real copy of them.
-- Started from a subdirectory, the agent and `--accept` run in the same subdirectory of the worktree.
+- Started from a subdirectory, the agent and `--accept` run in the same subdirectory of the worktree (if that
+  directory does not exist there, relay uses the worktree root and says so).
+- On Ctrl-C (`SIGINT`) or `SIGTERM`, relay kills the running agent or acceptance command group, keeps the worktree
+  and branch, marks the run interrupted, prints where the work is, and exits 130 or 143 (a second signal quits at
+  once).
 - Before any agent starts, `--accept` is run once on the untouched checkout; a note says if it already passes (it then
   cannot show the task was done) or cannot run (exit 126/127).
 - Notes after a stage: files the agent made that `.gitignore` hides are not on the relay branch; an agent that made its

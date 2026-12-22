@@ -39,7 +39,8 @@ or `Accepted, but check these first:` when the pass needs a look (below).
   directory" (relay commits). Tell the agent that nobody can approve commands: avoid `rm -rf`, temp directories
   and anything outside the worktree. Tasks over 100,000 bytes are refused.
 - **`--accept` is the authority.** Make it follow the task text exactly (a build, a test command, a `grep`). A check
-  that is stricter than the task makes the next agent bend the spec to pass it. `--accept` runs once before any
+  that is stricter than the task makes the next agent bend the spec to pass it. Started from a subdirectory, `--accept`
+  runs in the same subdirectory of the worktree (or at the top, with a note, if missing there). `--accept` runs once before any
   agent: if it already passes, or cannot run, fix the command first. In 30 real runs, 8 checks passed before any
   work. Include something only the finished task makes true (a new name with `grep`, a new test) next to the build.
 - **Time limits.** `--stage-timeout` (default 900 s) is still the hard limit. `--idle-timeout` (default 600 s, `0`
@@ -56,6 +57,8 @@ or `Accepted, but check these first:` when the pass needs a look (below).
   relay runs `grok` with `--permission-mode auto --sandbox workspace`. A bare `claude` stage can fail with
   "issue with the selected model": name one. `agy models` lists agy models.
 - **Dependencies:** a worktree is a fresh checkout. `--link node_modules,.venv` links your real untracked copies in.
+- **Stopping:** the first Ctrl-C (`SIGINT`) or `SIGTERM` kills the running agent or acceptance command group, keeps
+  the worktree and branch, marks the run interrupted, and exits 130 or 143; a second signal quits immediately.
 - **Order:** put the agent with the most free quota first; later agents only run if the earlier ones fail.
 
 ## After the run

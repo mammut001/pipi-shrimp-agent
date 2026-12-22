@@ -412,7 +412,7 @@ enum Command {
         /// Agents in order, e.g. `agy,cursor-agent` (see `pipishrimp agents`); `agent:model` picks that agent's model, e.g. `agy:gemini-helium-high,claude:claude-sonnet-5-5`
         #[arg(long, value_delimiter = ',', required = true)]
         chain: Vec<String>,
-        /// A shell command that exits 0 when the work is right; run by pipishrimp after every stage
+        /// A shell command that exits 0 when the work is right; run by pipishrimp after every stage (in the starting subdirectory, or the worktree root if missing there)
         #[arg(long)]
         accept: String,
         /// Seconds each agent may take
@@ -795,11 +795,14 @@ async fn real_main(cli: Cli) -> i32 {
                 log_root: pipishrimp_cli::relay_log::default_root(),
                 link,
             };
-            std::process::exit(pipishrimp_cli::relay::run(
-                &mut std::io::stdout(),
-                &path,
-                &opts,
-            ));
+            let stop = std::sync::Arc::new(pipishrimp_cli::relay::StopFlag::new());
+            spawn_relay_signal_handler(stop.clone());
+            let code = tokio::task::spawn_blocking(move || {
+                pipishrimp_cli::relay::run_with_stop(&mut std::io::stdout(), &path, &opts, &stop)
+            })
+            .await
+            .unwrap_or(2);
+            std::process::exit(code);
         }
         Some(Command::RelayClean { days, yes }) => {
             let Some(root) = pipishrimp_cli::relay_log::default_root() else {
@@ -1345,6 +1348,49 @@ fn resume_command(session: Option<&str>, cd: Option<&std::path::Path>) -> String
         None => cmd.push_str(" -c"),
     }
     cmd + " \"continue\""
+}
+
+fn spawn_relay_signal_handler(stop: Arc<pipishrimp_cli::relay::StopFlag>) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        // Register before relay spawns any child so an early signal is not missed.
+        let (Ok(mut int), Ok(mut term)) = (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+        ) else {
+            return;
+        };
+        tokio::spawn(async move {
+            let first = tokio::select! {
+                _ = int.recv() => 130,
+                _ = term.recv() => 143,
+            };
+            stop.request(first);
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                b"\nstopping: terminating the running command (send SIGINT/SIGTERM again to quit now)...\n",
+            );
+            let second = tokio::select! {
+                _ = int.recv() => 130,
+                _ = term.recv() => 143,
+            };
+            pipishrimp_core::external::kill_live_groups();
+            std::process::exit(second);
+        });
+    }
+    #[cfg(not(unix))]
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        stop.request(130);
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            b"\nstopping: terminating the running command (Ctrl-C again to quit now)...\n",
+        );
+        let _ = tokio::signal::ctrl_c().await;
+        pipishrimp_core::external::kill_live_groups();
+        std::process::exit(130);
+    });
 }
 
 fn exit_on_signal() {

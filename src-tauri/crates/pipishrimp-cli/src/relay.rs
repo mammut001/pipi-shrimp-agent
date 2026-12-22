@@ -19,8 +19,47 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
+
+/// Stop request for a relay run, shared with a signal handler or a test thread.
+///
+/// The first signal code (130 for SIGINT, 143 for SIGTERM) is kept so the run exits with it.
+#[derive(Default)]
+pub struct StopFlag {
+    cancelled: AtomicBool,
+    exit_code: AtomicI32,
+}
+
+impl StopFlag {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ask the running relay to stop cleanly with `exit_code`. Returns true on the first request.
+    pub fn request(&self, exit_code: i32) -> bool {
+        let first = self
+            .exit_code
+            .compare_exchange(0, exit_code, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        self.cancelled.store(true, Ordering::SeqCst);
+        first
+    }
+
+    pub fn is_requested(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// The exit code recorded by the first stop request, if any.
+    pub fn exit_code(&self) -> Option<i32> {
+        let code = self.exit_code.load(Ordering::SeqCst);
+        (code != 0).then_some(code)
+    }
+
+    pub fn as_cancel(&self) -> &AtomicBool {
+        &self.cancelled
+    }
+}
 
 pub struct RelayOptions {
     pub task: String,
@@ -460,12 +499,61 @@ fn note_log<W: Write>(w: &mut W, log: &Option<RunLog>) {
     }
 }
 
+fn signal_name(code: i32) -> &'static str {
+    match code {
+        130 => "interrupted (SIGINT)",
+        143 => "interrupted (SIGTERM)",
+        _ => "interrupted",
+    }
+}
+
+fn interrupted_how(code: i32, last_action: Option<&str>) -> String {
+    match last_action {
+        Some(action) => format!("{} (last: {action})", signal_name(code)),
+        None => signal_name(code).to_string(),
+    }
+}
+
+/// Keep `finished: false` and `accepted: null` so relay-log, relay-status and relay-clean
+/// recognize the stopped run as interrupted once this process exits.
+fn finish_interrupted<W: Write>(
+    w: &mut W,
+    wt: &Worktree,
+    log: &mut Option<RunLog>,
+    code: i32,
+) -> i32 {
+    if let Some(log) = log.as_mut() {
+        log.set("interrupted", json!(true));
+        log.set("exit_code", json!(code));
+        log.set("ended", json!(relay_log::now()));
+    }
+    let (branch, work) = (&wt.branch, wt.path.display());
+    let _ = writeln!(
+        w,
+        "\nInterrupted. The worktree and branch were kept: {branch} ({work})"
+    );
+    note_log(w, log);
+    code
+}
+
 /// The longest task relay passes on (the prompt is one argument of the agent's command line).
 const MAX_TASK_BYTES: usize = 100_000;
 
 /// `pipishrimp relay`. Returns 0 when some stage passed the acceptance command, 1 when none did,
 /// 2 when it could not start.
 pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
+    let stop = StopFlag::new();
+    run_with_stop(w, path_var, opts, &stop)
+}
+
+/// Like [`run`], but stops cleanly when `stop` is requested (for SIGINT/SIGTERM or tests).
+/// Returns 130/143 (or the code passed to [`StopFlag::request`]) when interrupted.
+pub fn run_with_stop<W: Write>(
+    w: &mut W,
+    path_var: &OsStr,
+    opts: &RelayOptions,
+    stop: &StopFlag,
+) -> i32 {
     if opts.task.trim().is_empty() {
         let _ = writeln!(
             w,
@@ -516,14 +604,19 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
     let prefix = git(&opts.repo, &["rev-parse", "--show-prefix"])
         .trim()
         .to_string();
-    let work_dir = if !prefix.is_empty() && wt.path.join(&prefix).is_dir() {
-        wt.path.join(&prefix)
+    let (work_dir, missing_prefix) = if !prefix.is_empty() && wt.path.join(&prefix).is_dir() {
+        (wt.path.join(&prefix), false)
     } else {
-        wt.path.clone()
+        (wt.path.clone(), !prefix.is_empty())
     };
     let _ = writeln!(w, "relay on branch {} in {}", wt.branch, wt.path.display());
     if work_dir != wt.path {
         let _ = writeln!(w, "working in {prefix} (where you started it)");
+    } else if missing_prefix {
+        let _ = writeln!(
+            w,
+            "note: {prefix} does not exist in the worktree; running at the top of the worktree instead"
+        );
     }
     let mut log = opts.log_root.as_deref().and_then(|root| {
         RunLog::create(
@@ -552,13 +645,18 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
     let mut accepted_early = false;
     // Set when the stage we accepted ended with a non-zero exit code or a signal.
     let mut accepted_cut_off: Option<String> = None;
-    let never = AtomicBool::new(false);
     // The acceptance command on the untouched checkout: if it already passes it cannot tell whether
     // the task was done, and if it cannot even run (exit 126/127) no agent can satisfy it.
+    if let Some(code) = stop.exit_code() {
+        return finish_interrupted(w, &wt, &mut log, code);
+    }
     {
         let mut pre = Command::new("sh");
         pre.current_dir(&work_dir).args(["-c", &opts.accept]);
-        match run_limited(pre, Duration::from_secs(600), None) {
+        match run_limited(pre, Duration::from_secs(600), Some(stop.as_cancel())) {
+            Ok(o) if o.cancelled => {
+                return finish_interrupted(w, &wt, &mut log, stop.exit_code().unwrap_or(130));
+            }
             Ok(o) if o.exit == Some(0) && !o.timed_out => {
                 let _ = writeln!(
                     w,
@@ -583,10 +681,16 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
             _ => {}
         }
     }
+    if let Some(code) = stop.exit_code() {
+        return finish_interrupted(w, &wt, &mut log, code);
+    }
     let mut index = 0usize;
     let mut stage = 0usize;
     let mut retried = false;
     while index < chain.len() {
+        if let Some(code) = stop.exit_code() {
+            return finish_interrupted(w, &wt, &mut log, code);
+        }
         let (f, model) = &chain[index];
         stage += 1;
         let prompt = match &previous {
@@ -644,7 +748,7 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
                 command,
                 opts.stage_timeout,
                 idle,
-                Some(&never),
+                Some(stop.as_cancel()),
                 &mut |line| {
                     state.push_line(line);
                     if let Some(live) = live.as_mut() {
@@ -684,6 +788,44 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
         if state.saw_events() {
             outcome.stdout = stage_text(&state.final_text(), &plain_lines.into_string());
         }
+        // Leave uncommitted edits in the worktree when interrupted instead of committing mid-work.
+        if outcome.cancelled || stop.is_requested() {
+            let code = stop.exit_code().unwrap_or(130);
+            let how = interrupted_how(code, last_action.as_deref());
+            let secs = started.elapsed().as_secs();
+            let _ = writeln!(
+                w,
+                "stage {stage}  {:<13} {how}, {secs}s, acceptance: skipped",
+                f.agent.binary,
+            );
+            if let Some(log) = log.as_mut() {
+                log.stage(
+                    stage,
+                    &outcome.stdout,
+                    &outcome.stderr,
+                    "",
+                    json!({
+                        "agent": f.agent.binary,
+                        "model": model,
+                        "how": how,
+                        "exit": outcome.exit,
+                        "timed_out": outcome.timed_out,
+                        "stalled": outcome.stalled,
+                        "interrupted": true,
+                        "ended_early": false,
+                        "tool_calls": tool_calls,
+                        "last_action": last_action,
+                        "secs": secs,
+                        "files": 0,
+                        "accepted": false,
+                        "usage_limit": json!(null),
+                        "settled": "Skipped",
+                        "ignored_new": Vec::<String>::new(),
+                    }),
+                );
+            }
+            return finish_interrupted(w, &wt, &mut log, code);
+        }
         // Whatever the agent did with branches (made its own, committed itself, went detached),
         // make the relay branch hold its work: that is the branch the user is told to merge.
         // An agent that deleted its worktree (or the .git inside it) leaves nothing to take.
@@ -704,12 +846,62 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
         } else {
             0
         };
-        let mut accept = Command::new("sh");
-        accept.current_dir(&work_dir).args(["-c", &opts.accept]);
-        let verdict = run_limited(accept, Duration::from_secs(600), None);
+        let (accept_interrupted, accept_outcome) = if stop.is_requested() {
+            (true, None)
+        } else {
+            let mut accept = Command::new("sh");
+            accept.current_dir(&work_dir).args(["-c", &opts.accept]);
+            let verdict = run_limited(accept, Duration::from_secs(600), Some(stop.as_cancel()));
+            let cancelled = matches!(&verdict, Ok(o) if o.cancelled) || stop.is_requested();
+            (cancelled, verdict.ok())
+        };
+        if accept_interrupted {
+            let code = stop.exit_code().unwrap_or(130);
+            let ran_accept = accept_outcome.is_some();
+            let how = if ran_accept {
+                format!("{} (acceptance interrupted)", signal_name(code))
+            } else {
+                interrupted_how(code, last_action.as_deref())
+            };
+            let accept_out = accept_outcome.map(|o| o.output()).unwrap_or_default();
+            let label = if ran_accept { "interrupted" } else { "skipped" };
+            let secs = started.elapsed().as_secs();
+            let _ = writeln!(
+                w,
+                "stage {stage}  {:<13} {how}, {secs}s, {files} file(s) changed, acceptance: {label}",
+                f.agent.binary,
+            );
+            if let Some(log) = log.as_mut() {
+                log.stage(
+                    stage,
+                    &outcome.stdout,
+                    &outcome.stderr,
+                    &accept_out,
+                    json!({
+                        "agent": f.agent.binary,
+                        "model": model,
+                        "how": how,
+                        "exit": outcome.exit,
+                        "timed_out": outcome.timed_out,
+                        "stalled": outcome.stalled,
+                        "interrupted": true,
+                        "ended_early": ended_early,
+                        "tool_calls": tool_calls,
+                        "last_action": last_action,
+                        "secs": secs,
+                        "files": files,
+                        "accepted": false,
+                        "usage_limit": json!(null),
+                        "settled": format!("{settled:?}"),
+                        "ignored_new": Vec::<String>::new(),
+                    }),
+                );
+            }
+            return finish_interrupted(w, &wt, &mut log, code);
+        }
         // Passing on files that are not on the relay branch is not a result the user can keep.
-        accepted = matches!(&verdict, Ok(o) if o.exit == Some(0)) && taken;
-        acceptance_output = verdict.map(|o| o.output()).unwrap_or_default();
+        accepted = matches!(&accept_outcome, Some(o) if o.exit == Some(0)) && taken;
+        acceptance_output = accept_outcome.map(|o| o.output()).unwrap_or_default();
         let idle_secs = match idle {
             Some(d) => d.as_secs(),
             None => started.elapsed().as_secs(),
@@ -2685,5 +2877,198 @@ exit 0\n",
         assert!(!text.contains("stage 2"), "{text}");
         let starts = std::fs::read_to_string(rec.path().join("starts.txt")).unwrap();
         assert_eq!(starts.lines().count(), 1, "{text}\n{starts}");
+    }
+
+    fn wait_pid(path: &Path, limit: Duration) -> i32 {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    return pid;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "pid file never appeared: {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_gone(pid: i32, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            // SAFETY: signal 0 only checks whether the process exists.
+            let rc = unsafe { libc::kill(pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn stopping_during_an_agent_kills_its_group_keeps_work_and_marks_run_interrupted() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let agent_pid_file = rec.path().join("agent.pid");
+        let child_pid_file = rec.path().join("child.pid");
+        script(
+            bin.path(),
+            "agy",
+            &format!(
+                "echo wip > state.txt\nsleep 30 &\nchild=$!\necho \"$child\" > {}\necho $$ > {}\nwait \"$child\"",
+                child_pid_file.display(),
+                agent_pid_file.display(),
+            ),
+        );
+        script(bin.path(), "cursor-agent", "echo fixed > state.txt");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let stop = StopFlag::new();
+        let mut out = Vec::new();
+        let (code, agent_pid, child_pid) = std::thread::scope(|s| {
+            let stopper = s.spawn(|| {
+                let agent_pid = wait_pid(&agent_pid_file, Duration::from_secs(5));
+                let child_pid = wait_pid(&child_pid_file, Duration::from_secs(5));
+                stop.request(130);
+                (agent_pid, child_pid)
+            });
+            let code = run_with_stop(&mut out, bin.path().as_os_str(), &o, &stop);
+            let (agent_pid, child_pid) = stopper.join().unwrap();
+            (code, agent_pid, child_pid)
+        });
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 130, "{text}");
+        assert!(wait_gone(agent_pid, Duration::from_secs(2)), "agent alive");
+        assert!(wait_gone(child_pid, Duration::from_secs(2)), "child alive");
+        assert!(text.contains("Interrupted."), "{text}");
+        assert!(text.contains("acceptance: skipped"), "{text}");
+        assert!(!text.contains("stage 2"), "{text}");
+        assert!(!text.contains("trying it once more"), "{text}");
+        let run_rec = &crate::relay_log::runs(logs.path())[0];
+        let dir = logs.path().join(run_rec["id"].as_str().unwrap());
+        assert_eq!(run_rec["finished"], false);
+        assert!(run_rec["accepted"].is_null());
+        assert_eq!(run_rec["interrupted"], true);
+        assert_eq!(run_rec["exit_code"], 130);
+        assert_eq!(run_rec["stages"].as_array().unwrap().len(), 1);
+        assert_eq!(run_rec["stages"][0]["interrupted"], true);
+        assert_eq!(run_rec["stages"][0]["accepted"], false);
+        assert!(!dir.join("live.json").exists());
+        assert!(!dir.join("checking.json").exists());
+        let branch = run_rec["branch"].as_str().unwrap();
+        let wt_path = Path::new(run_rec["worktree"].as_str().unwrap());
+        assert!(text.contains(branch), "{text}");
+        assert!(text.contains(&wt_path.display().to_string()), "{text}");
+        assert!(wt_path.is_dir());
+        assert_eq!(
+            git(r.path(), &["show", &format!("{branch}:state.txt")]).trim(),
+            "broken",
+            "interrupted stage must not commit uncommitted edits"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt_path.join("state.txt"))
+                .unwrap()
+                .trim(),
+            "wip"
+        );
+    }
+
+    #[test]
+    fn stopping_during_acceptance_kills_its_group_and_marks_run_interrupted() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let ran = rec.path().join("ran");
+        let accept_pid_file = rec.path().join("accept.pid");
+        let child_pid_file = rec.path().join("accept_child.pid");
+        script(
+            bin.path(),
+            "agy",
+            &format!("echo wip > state.txt; touch {}", ran.display()),
+        );
+        script(bin.path(), "cursor-agent", "echo fixed > state.txt");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        // Preflight exits 1 immediately; stage acceptance waits until killed.
+        o.accept = format!(
+            "if [ -f {} ]; then sleep 30 & child=$!; echo \"$child\" > {}; echo $$ > {}; wait \"$child\"; fi; exit 1",
+            ran.display(),
+            child_pid_file.display(),
+            accept_pid_file.display(),
+        );
+        let stop = StopFlag::new();
+        let mut out = Vec::new();
+        let (code, accept_pid, child_pid) = std::thread::scope(|s| {
+            let stopper = s.spawn(|| {
+                let accept_pid = wait_pid(&accept_pid_file, Duration::from_secs(5));
+                let child_pid = wait_pid(&child_pid_file, Duration::from_secs(5));
+                stop.request(143);
+                (accept_pid, child_pid)
+            });
+            let code = run_with_stop(&mut out, bin.path().as_os_str(), &o, &stop);
+            let (accept_pid, child_pid) = stopper.join().unwrap();
+            (code, accept_pid, child_pid)
+        });
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 143, "{text}");
+        assert!(wait_gone(accept_pid, Duration::from_secs(2)), "accept alive");
+        assert!(wait_gone(child_pid, Duration::from_secs(2)), "child alive");
+        assert!(text.contains("Interrupted."), "{text}");
+        assert!(text.contains("acceptance: interrupted"), "{text}");
+        assert!(!text.contains("stage 2"), "{text}");
+        assert!(!text.contains("trying it once more"), "{text}");
+        let run_rec = &crate::relay_log::runs(logs.path())[0];
+        let dir = logs.path().join(run_rec["id"].as_str().unwrap());
+        assert_eq!(run_rec["finished"], false);
+        assert!(run_rec["accepted"].is_null());
+        assert_eq!(run_rec["interrupted"], true);
+        assert_eq!(run_rec["exit_code"], 143);
+        assert_eq!(run_rec["stages"].as_array().unwrap().len(), 1);
+        assert_eq!(run_rec["stages"][0]["interrupted"], true);
+        assert_eq!(run_rec["stages"][0]["accepted"], false);
+        assert!(!dir.join("live.json").exists());
+        assert!(!dir.join("checking.json").exists());
+        let branch = run_rec["branch"].as_str().unwrap();
+        let wt_path = Path::new(run_rec["worktree"].as_str().unwrap());
+        assert!(text.contains(branch), "{text}");
+        assert!(text.contains(&wt_path.display().to_string()), "{text}");
+        assert!(wt_path.is_dir());
+    }
+
+    #[test]
+    fn missing_subdirectory_falls_back_to_worktree_root_and_says_so() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        let missing = r.path().join("newpkg");
+        std::fs::create_dir_all(&missing).unwrap();
+        let mut o = opts(&missing, &["agy"], Duration::from_secs(20));
+        o.accept = "grep -q fixed state.txt".into();
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains(
+                "note: newpkg/ does not exist in the worktree; running at the top of the worktree instead"
+            ),
+            "{text}"
+        );
+        let branch = git(r.path(), &["branch", "--list", "relay/*"])
+            .trim()
+            .trim_start_matches(['*', '+', ' '])
+            .to_string();
+        assert_eq!(
+            git(r.path(), &["show", &format!("{branch}:state.txt")]).trim(),
+            "fixed"
+        );
     }
 }

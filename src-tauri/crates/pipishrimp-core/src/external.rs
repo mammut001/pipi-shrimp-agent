@@ -245,6 +245,43 @@ fn kill_group(pid: u32) {
 #[cfg(not(unix))]
 fn kill_group(_pid: u32) {}
 
+#[cfg(unix)]
+static LIVE_GROUPS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(unix)]
+struct LiveGroup(u32);
+
+#[cfg(unix)]
+impl LiveGroup {
+    fn new(pid: u32) -> Self {
+        if let Ok(mut groups) = LIVE_GROUPS.lock() {
+            groups.push(pid);
+        }
+        Self(pid)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LiveGroup {
+    fn drop(&mut self) {
+        if let Ok(mut groups) = LIVE_GROUPS.lock() {
+            groups.retain(|p| *p != self.0);
+        }
+    }
+}
+
+/// Kill every process group started by `run_limited` / `run_watched` that is still running.
+/// Call only when the process is about to exit (for example on a second Ctrl-C or SIGTERM).
+pub fn kill_live_groups() {
+    #[cfg(unix)]
+    {
+        let pids = LIVE_GROUPS.lock().map_or_else(|_| Vec::new(), |g| g.clone());
+        for pid in pids {
+            kill_group(pid);
+        }
+    }
+}
+
 /// How often a running child is checked. A streamed line wakes the waiter sooner than this.
 const POLL: Duration = Duration::from_millis(25);
 /// `run_watched` keeps the tail of stdout so a long run cannot fill memory.
@@ -341,6 +378,8 @@ pub fn run_limited(
     cancel: Option<&AtomicBool>,
 ) -> std::io::Result<Outcome> {
     let mut child = spawn_grouped(command)?;
+    #[cfg(unix)]
+    let group = LiveGroup::new(child.id());
     let out = spawn_collect(child.stdout.take());
     let err = spawn_collect(child.stderr.take());
     let start = Instant::now();
@@ -350,6 +389,8 @@ pub fn run_limited(
         }
         std::thread::sleep(POLL);
     };
+    #[cfg(unix)]
+    drop(group);
     let deadline = flags.at + PIPE_WAIT;
     Ok(flags.outcome(out.take_until(deadline), err.take_until(deadline)))
 }
@@ -375,6 +416,8 @@ pub fn run_watched(
     on_line: &mut dyn FnMut(&str) -> bool,
 ) -> std::io::Result<Outcome> {
     let mut child = spawn_grouped(command)?;
+    #[cfg(unix)]
+    let group = LiveGroup::new(child.id());
     let err = spawn_collect(child.stderr.take());
     let bus = Arc::new(LineBus::new());
     let reading = Arc::clone(&bus);
@@ -404,6 +447,8 @@ pub fn run_watched(
         };
         watch_loop(&mut watch)?
     };
+    #[cfg(unix)]
+    drop(group);
     take_rest(
         &bus,
         &out_thread,
