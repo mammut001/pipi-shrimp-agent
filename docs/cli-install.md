@@ -209,8 +209,11 @@ desktop app keeps path checks only for the commands its webview can call, such a
 the terminal folder and database export.) The
 main guard is that **destructive calls are confirmed every single time**, in
 every mode including turbo: `rm`/`rmdir`/`unlink`/`shred`, `find -delete`,
-`git clean`, `git reset --hard`, force pushes, `git branch -D`, discarding
-checkouts, `dd`, `rsync --remove-source-files`, scripting one-liners that call a deletion API
+`git clean`, `git reset --hard`, force pushes and remote branch deletion (`git push -d`), `git branch -D`,
+discarding checkouts, `dd`, `rsync --delete` / `--remove-source-files`, container and cluster deletes
+(including `docker compose down -v` / `--rmi` and `docker compose rm`), these deletions run through
+`ssh`, `docker exec` or `kubectl exec`, a download piped into a shell (also through filters such as
+`tee` or `gunzip`), scripting one-liners that call a deletion API
 (`shutil.rmtree`, `os.remove`, `fs.rmSync`, `FileUtils.rm_rf`, ...), and tools whose name says
 delete/remove/drop. The check is a best-effort scan of the command text (a false alarm costs one
 confirmation; deliberately obfuscated commands are not caught). The prompt is
