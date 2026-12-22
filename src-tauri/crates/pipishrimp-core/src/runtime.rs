@@ -649,23 +649,47 @@ impl SessionRuntime {
         Ok(())
     }
 
+    /// Take the cross-process session lock without waiting. Fails with `SessionInUse` when
+    /// another process holds it; lock-folder errors are ignored (same as `send_turn`).
+    fn try_session_lock(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::session_lock::TurnLock>, RuntimeError> {
+        let Some(dir) = &self.inner.config.lock_dir else {
+            return Ok(None);
+        };
+        match crate::session_lock::try_lock(dir, session_id) {
+            Ok(Some(lock)) => Ok(Some(lock)),
+            Ok(None) => Err(RuntimeError::SessionInUse(session_id.to_string())),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// Delete a session, its messages and its orchestrator worker sessions for good.
-    /// `SessionBusy` while a turn of the session (or one of its workers) is running.
+    /// `SessionBusy` while a turn of the session (or one of its workers) is running;
+    /// `SessionInUse` when another process holds the session lock.
     pub async fn delete_session(&self, id: &str) -> Result<(), RuntimeError> {
         let state = self.ensure_state(id).await?;
         if state.active.lock().unwrap().is_some() {
             return Err(RuntimeError::SessionBusy(id.to_string()));
         }
+        // Hold the lock until deletion finishes so another process cannot write to gone rows.
+        // The `.lock` file itself is kept (see session_lock::try_lock).
+        let _lock = self.try_session_lock(id)?;
         let store = &self.inner.deps.store;
         let workers: Vec<String> = store
             .list_sessions()
             .await?
             .into_iter()
-            .filter(|s| s.parent_session_id.as_deref() == Some(id))
+            .filter(|s| s.parent_session_id.as_deref() == Some(id) && s.id != id)
             .map(|s| s.id)
             .collect();
-        if let Some(busy) = workers.iter().find(|w| self.is_busy(w)) {
-            return Err(RuntimeError::SessionBusy(busy.clone()));
+        let mut worker_locks = Vec::with_capacity(workers.len());
+        for w in &workers {
+            if self.is_busy(w) {
+                return Err(RuntimeError::SessionBusy(w.clone()));
+            }
+            worker_locks.push(self.try_session_lock(w)?);
         }
         for w in &workers {
             store.delete_session(w).await?;
@@ -706,6 +730,7 @@ impl SessionRuntime {
         if workers_busy {
             return Err(RuntimeError::WorkersRunning(session_id.to_string()));
         }
+        let _lock = self.try_session_lock(session_id)?;
         let Some(u) = self
             .inner
             .checkpoints
@@ -906,7 +931,14 @@ impl SessionRuntime {
                 closed: true,
             });
         }
-        let _guard = ActiveGuard(state.clone(), None);
+        let lock = match self.try_session_lock(session_id) {
+            Ok(l) => l,
+            Err(e) => {
+                *state.active.lock().unwrap() = None;
+                return Err(e);
+            }
+        };
+        let _guard = ActiveGuard(state.clone(), lock);
         let emitter = Emitter {
             state: state.clone(),
             tx: self.inner.tx.clone(),

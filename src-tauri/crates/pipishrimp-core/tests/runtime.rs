@@ -2233,6 +2233,228 @@ async fn a_session_running_in_another_process_is_refused() {
     );
 }
 
+#[tokio::test]
+async fn delete_compact_and_undo_refuse_a_session_locked_by_another_process() {
+    let locks = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let cps = tempfile::tempdir().unwrap();
+    let folder = work.path().to_string_lossy().to_string();
+    std::fs::write(work.path().join("a.txt"), "original").unwrap();
+    let w = folder.clone();
+    let tools = MockTools::new().tool("write_file", false, RiskLevel::Medium, move |c| {
+        let v: serde_json::Value = serde_json::from_str(&c.arguments).unwrap();
+        let p = std::path::Path::new(&w).join(v["path"].as_str().unwrap());
+        std::fs::write(p, v["content"].as_str().unwrap()).unwrap();
+        ToolOutput::ok("written")
+    });
+    let cfg = RuntimeConfig {
+        checkpoint_dir: Some(cps.path().to_path_buf()),
+        lock_dir: Some(locks.path().to_path_buf()),
+        ..Default::default()
+    };
+    let r = rig_with(
+        vec![
+            MockStep::tool(
+                "c1",
+                "write_file",
+                r#"{"path":"a.txt","content":"changed"}"#,
+            ),
+            MockStep::text("done"),
+        ],
+        tools,
+        Arc::new(PolicyGate),
+        cfg,
+        Some(folder),
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "edit", allow_all())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    wait_idle(&r.rt, &r.session).await;
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("a.txt")).unwrap(),
+        "changed"
+    );
+
+    // Another process holds the session: all three fail at once without changing anything.
+    let other = pipishrimp_core::session_lock::try_lock(locks.path(), &r.session)
+        .unwrap()
+        .unwrap();
+    let err = r.rt.delete_session(&r.session).await.unwrap_err();
+    assert!(matches!(err, RuntimeError::SessionInUse(_)), "{err}");
+    assert!(
+        err.to_string().contains("another pipishrimp process"),
+        "{err}"
+    );
+    assert!(r
+        .rt
+        .list_sessions()
+        .await
+        .unwrap()
+        .iter()
+        .any(|s| s.id == r.session));
+
+    let err = r.rt.compact_session(&r.session, None).await.unwrap_err();
+    assert!(matches!(err, RuntimeError::SessionInUse(_)), "{err}");
+    assert!(!r.rt.is_busy(&r.session), "turn slot freed on refusal");
+
+    let err = r.rt.undo_last_turn(&r.session).await.unwrap_err();
+    assert!(matches!(err, RuntimeError::SessionInUse(_)), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("a.txt")).unwrap(),
+        "changed",
+        "file left alone while locked"
+    );
+    drop(other);
+
+    // A worker session held by another process also blocks deleting its parent.
+    let worker_id = "worker-locked";
+    r.store
+        .create_session(SessionMeta {
+            id: worker_id.to_string(),
+            title: Some("w".into()),
+            project_folder: None,
+            model: None,
+            created_at: 0,
+            updated_at: 0,
+            parent_session_id: Some(r.session.clone()),
+        })
+        .await
+        .unwrap();
+    let worker_lock = pipishrimp_core::session_lock::try_lock(locks.path(), worker_id)
+        .unwrap()
+        .unwrap();
+    let err = r.rt.delete_session(&r.session).await.unwrap_err();
+    assert!(
+        matches!(&err, RuntimeError::SessionInUse(id) if id == worker_id),
+        "{err}"
+    );
+    let ids: Vec<_> = r
+        .rt
+        .list_sessions()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert!(ids.contains(&r.session) && ids.contains(&worker_id.to_string()));
+    drop(worker_lock);
+
+    // Once released, all three work again.
+    let u = r.rt.undo_last_turn(&r.session).await.unwrap().unwrap();
+    assert_eq!(u.restored.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("a.txt")).unwrap(),
+        "original"
+    );
+    r.rt.compact_session(&r.session, None).await.unwrap();
+    r.rt.delete_session(&r.session).await.unwrap();
+    assert!(r.rt.list_sessions().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_compaction_holds_the_session_lock_and_turns_do_not_self_lock() {
+    let locks = tempfile::tempdir().unwrap();
+    let cfg = RuntimeConfig {
+        lock_dir: Some(locks.path().to_path_buf()),
+        context_window: Some(400),
+        compaction: CompactionConfig {
+            reserve_tokens: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let r = rig_with(
+        vec![MockStep::HangAfter(vec![])],
+        echo_tools(),
+        Arc::new(PolicyGate),
+        cfg,
+        None,
+    )
+    .await;
+
+    // A turn running in this process yields SessionBusy (not SessionInUse).
+    r.rt.send_turn(&r.session, "long", allow_all())
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if !r.llm.requests().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(matches!(
+        r.rt.delete_session(&r.session).await,
+        Err(RuntimeError::SessionBusy(_))
+    ));
+    assert!(matches!(
+        r.rt.compact_session(&r.session, None).await,
+        Err(RuntimeError::SessionBusy(_))
+    ));
+    assert!(matches!(
+        r.rt.undo_last_turn(&r.session).await,
+        Err(RuntimeError::SessionBusy(_))
+    ));
+    r.rt.cancel_turn(&r.session, None);
+    wait_idle(&r.rt, &r.session).await;
+
+    // A manual compaction holds the cross-process lock until it finishes.
+    let s2 = r
+        .rt
+        .create_session(pipishrimp_protocol::SessionCreateParams {
+            title: Some("t2".into()),
+            project_folder: None,
+            model: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    r.store
+        .append_messages(
+            &s2,
+            &[
+                ChatMessage::user(format!("one {}", "x".repeat(400))),
+                ChatMessage::assistant(format!("two {}", "x".repeat(400)), vec![]),
+                ChatMessage::user(format!("three {}", "x".repeat(400))),
+                ChatMessage::assistant("four", vec![]),
+            ],
+        )
+        .await
+        .unwrap();
+    r.llm.push(MockStep::HangAfter(vec![]));
+    let before = r.llm.requests().len();
+    let rt = r.rt.clone();
+    let sid = s2.clone();
+    let task = tokio::spawn(async move { rt.compact_session(&sid, None).await });
+    for _ in 0..200 {
+        if r.llm.requests().len() > before {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        r.llm.requests().len() > before,
+        "compaction reached the provider"
+    );
+    assert!(
+        pipishrimp_core::session_lock::try_lock(locks.path(), &s2)
+            .unwrap()
+            .is_none(),
+        "compaction holds the cross-process lock"
+    );
+    r.rt.cancel_turn(&s2, None);
+    let out = task.await.unwrap().unwrap();
+    assert!(!out.compacted);
+    assert!(
+        pipishrimp_core::session_lock::try_lock(locks.path(), &s2)
+            .unwrap()
+            .is_some(),
+        "compaction releases the lock when done"
+    );
+}
+
 /// Runs a one-text-step turn under `mode` with the runtime's real tool names and risks;
 /// returns the first request sent to the provider.
 async fn first_request_under(mode: PermissionMode) -> ChatRequest {
