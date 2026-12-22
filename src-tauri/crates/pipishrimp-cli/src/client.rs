@@ -294,6 +294,17 @@ impl Client {
         Ok(serde_json::from_value(arr)?)
     }
 
+    /// `session.messages`: the whole stored conversation, oldest first.
+    pub async fn session_messages(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<pipishrimp_protocol::HistoryMessage>, ClientError> {
+        let r: pipishrimp_protocol::SessionMessagesResult = self
+            .call_typed(method::SESSION_MESSAGES, json!({ "sessionId": session_id }))
+            .await?;
+        Ok(r.messages)
+    }
+
     /// `config.set` { key, value }. Cores that do not implement it answer
     /// method-not-found; callers may ignore that.
     pub async fn config_set(&self, key: &str, value: Value) -> Result<(), ClientError> {

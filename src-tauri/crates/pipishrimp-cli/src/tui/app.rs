@@ -1019,6 +1019,30 @@ pub(crate) fn session_lines(
         .collect()
 }
 
+/// What `/export` writes. A resumed chat shows only the end of the earlier conversation, so that
+/// part is read back from the core; the second value says why when that was not possible.
+async fn export_text(chat: &mut ChatState, client: Option<&Client>) -> (String, Option<String>) {
+    let Some(resumed) = chat.resumed else {
+        return (chat.transcript_markdown(), None);
+    };
+    let history = match (client, chat.session_id.as_deref()) {
+        (Some(c), Some(sid)) => c.session_messages(sid).await.map_err(|e| e.to_string()),
+        _ => Err("not connected".to_string()),
+    };
+    match history {
+        Ok(mut messages) => {
+            // Anything stored after the resume is already on screen, in more detail.
+            messages.truncate(resumed.stored);
+            (chat.markdown_after_resume(&messages), None)
+        }
+        Err(why) => {
+            let mut text = chat.transcript_markdown();
+            text.push_str("\n> earlier messages omitted or shortened\n");
+            (text, Some(why))
+        }
+    }
+}
+
 /// Switch to a resumed session and show where the conversation stopped.
 fn apply_resume(chat: &mut ChatState, r: crate::client::ResumeInfo) {
     if let Some(old) = chat.empty_new_session.take() {
@@ -1041,6 +1065,10 @@ fn apply_resume(chat: &mut ChatState, r: crate::client::ResumeInfo) {
             super::state::Block::Assistant(m.text)
         });
     }
+    chat.resumed = (r.message_count > 0).then_some(super::state::Resumed {
+        stored: r.message_count as usize,
+        preloaded: chat.blocks.len(),
+    });
 }
 
 /// The core runs a session's tools in the folder the session was made in, so `/resume` of a
@@ -1296,17 +1324,18 @@ async fn handle_action(
             }
             Command::Research(None) => {
                 // The brief is written under .pipishrimp/: keep it out of `git status` from the start.
-                if let Ok(repo) = std::env::current_dir()
+                let repo = std::env::current_dir()
                     .map_err(anyhow::Error::from)
                     .and_then(|d| crate::research::git::toplevel(&d))
-                {
-                    let _ = crate::research::git::exclude_state_dir(&repo);
+                    .ok();
+                if let Some(repo) = &repo {
+                    let _ = crate::research::git::exclude_state_dir(repo);
                 }
                 if chat.busy {
                     chat.notice("a turn is running: /research when it is done");
                 } else {
-                    send_user_turn(chat, client, "/research", crate::research::IDEATION_PROMPT)
-                        .await;
+                    let prompt = crate::research::ideation_prompt(repo.as_deref());
+                    send_user_turn(chat, client, "/research", &prompt).await;
                 }
             }
             Command::Research(Some(arg)) => research_command(&arg, chat, svc),
@@ -1541,8 +1570,15 @@ async fn handle_action(
                     format!("pipishrimp-{sid}.md")
                 });
                 let path = dir.join(name);
-                match std::fs::write(&path, chat.transcript_markdown()) {
-                    Ok(()) => chat.notice(format!("saved the conversation to {}", path.display())),
+                let (text, partial) = export_text(chat, client.as_ref()).await;
+                match std::fs::write(&path, text) {
+                    Ok(()) => chat.notice(format!(
+                        "saved the conversation to {}{}",
+                        path.display(),
+                        partial
+                            .map(|why| format!(" (earlier messages omitted or shortened: {why})"))
+                            .unwrap_or_default()
+                    )),
                     Err(e) => chat.notice(format!("could not write {}: {e}", path.display())),
                 }
             }
@@ -2551,5 +2587,73 @@ mod lost_input_tests {
         act(goal, &mut chat, &mut None, &mut None).await;
         assert_eq!(chat.input.text(), "/goal all tests pass");
         assert!(chat.goal.is_none());
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+    use crate::tui::state::Block;
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    fn resumed_chat() -> ChatState {
+        let mut chat = ChatState::default();
+        let recent = pipishrimp_protocol::RecentMessage {
+            role: "assistant".into(),
+            text: "cut short…".into(),
+        };
+        let info = crate::client::ResumeInfo {
+            session_id: "s1".into(),
+            message_count: 4,
+            recent: vec![recent],
+            session: None,
+        };
+        apply_resume(&mut chat, info);
+        chat.blocks.push(Block::User("a new question".into()));
+        chat
+    }
+
+    #[tokio::test]
+    async fn export_after_resume_has_the_whole_conversation_once() {
+        let (t, server_end) = crate::client::DuplexTransport::pair();
+        let (client, events) = Client::connect(Box::new(t));
+        tokio::spawn(async move {
+            let _keep = events;
+            let (r, mut w) = tokio::io::split(server_end);
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let call = json!({"id": "c1", "name": "read_file", "arguments": "{}"});
+                let messages = json!([
+                    {"role": "user", "content": "the first question"},
+                    {"role": "assistant", "content": "", "tool_calls": [call]},
+                    {"role": "tool", "content": "x", "tool_call_id": "c1"},
+                    {"role": "assistant", "content": "the whole answer"},
+                    {"role": "user", "content": "a new question"},
+                ]);
+                let m = json!({"id": req["id"], "result": {"messages": messages}});
+                w.write_all(format!("{m}\n").as_bytes()).await.unwrap();
+            }
+        });
+        let (text, partial) = export_text(&mut resumed_chat(), Some(&client)).await;
+        assert_eq!(partial, None);
+        assert!(text.contains("the first question"), "{text}");
+        assert!(text.contains("the whole answer"), "{text}");
+        assert!(text.contains("(ok)"), "{text}");
+        assert!(!text.contains("cut short"), "{text}");
+        assert_eq!(text.matches("a new question").count(), 1, "{text}");
+    }
+
+    #[tokio::test]
+    async fn export_without_the_history_says_it_is_partial() {
+        let mut chat = resumed_chat();
+        let (text, partial) = export_text(&mut chat, None).await;
+        assert!(partial.is_some());
+        assert!(text.contains("earlier messages omitted"), "{text}");
+        assert!(text.contains("cut short"), "{text}");
+
+        chat.reset_session("s2".into());
+        assert_eq!(export_text(&mut chat, None).await.1, None);
     }
 }

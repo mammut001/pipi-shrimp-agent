@@ -991,19 +991,24 @@ pub async fn doctor(
 
 /// `pipishrimp pricing status`: which price table the cost estimates use.
 pub fn pricing_status<W: Write>(w: &mut W, path: &Path) -> i32 {
-    use pipishrimp_engine::pricing::{bundled_snapshot, PricingTable};
+    use pipishrimp_engine::pricing::{bundled_is_newer, effective_pricing_table, PricingTable};
     let saved = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<PricingTable>(&text).ok())
         .filter(|table| !table.models.is_empty());
-    let (what, from, table) = match saved {
-        Some(t) => ("saved table", path.display().to_string(), t),
-        None => (
+    let (what, from) = match &saved {
+        Some(t) if bundled_is_newer(t) => (
             "bundled snapshot",
-            "built into this version".to_string(),
-            bundled_snapshot(),
+            format!(
+                "built into this version, newer than the saved table of {} at {}",
+                t.meta.updated_at,
+                path.display()
+            ),
         ),
+        Some(_) => ("saved table", path.display().to_string()),
+        None => ("bundled snapshot", "built into this version".to_string()),
     };
+    let table = effective_pricing_table(path);
     let _ = writeln!(w, "price table: {what} ({from})");
     let _ = writeln!(
         w,
@@ -1061,6 +1066,23 @@ mod tests {
     use crate::onboarding::secrets::MemorySecretStore;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn pricing_status_says_when_the_built_in_table_is_newer() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("model_pricing.json");
+        let mut t = pipishrimp_engine::pricing::bundled_snapshot();
+        t.meta.updated_at = "2000-01-01 00:00:00+0000".into();
+        pipishrimp_engine::pricing::save_pricing_table_to(&path, &t).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(pricing_status(&mut out, &path), 0);
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains("newer than the saved table of 2000-01-01"),
+            "{out}"
+        );
+        assert!(out.contains("pricing update"), "{out}");
+    }
 
     fn no_env(_: &str) -> Option<String> {
         None

@@ -29,6 +29,17 @@ pub const IDEATION_PROMPT: &str = r#"We are going to set up an autonomous resear
    Put everything the experiment agents need to know into `notes`; they will not see this conversation.
 4. Finish by telling me to run `pipishrimp research run` (it works in separate git worktrees and never touches my checkout)."#;
 
+/// [`IDEATION_PROMPT`] with the brief's full path: `research run` looks for it at the repository
+/// root, while the chat's tools resolve a relative path in whatever subfolder the chat is in.
+pub fn ideation_prompt(repo: Option<&Path>) -> String {
+    let Some(repo) = repo else {
+        return IDEATION_PROMPT.to_string();
+    };
+    let at = format!("`{}`", brief_path(repo).display());
+    let prompt = IDEATION_PROMPT.replace("`.pipishrimp/research/brief.json`", &at);
+    format!("{prompt}\n\n`evalCmd` runs from the repository root of a fresh git worktree: write its paths relative to that root, not to the current folder.")
+}
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -122,6 +133,12 @@ impl Brief {
         Ok(())
     }
 
+    /// Metrics are comparable only while these stay the same; the other fields are ones people
+    /// tweak to resume a run.
+    fn metric_id(&self) -> String {
+        serde_json::json!([self.eval_cmd, self.metric_prefix, self.direction]).to_string()
+    }
+
     fn better(&self, new: f64, best: f64) -> bool {
         match self.direction {
             Direction::Max => new > best + self.min_delta,
@@ -149,6 +166,11 @@ pub struct Entry {
     pub branch: Option<String>,
     pub summary: String,
     pub secs: u64,
+    /// What the metric means ([`Brief::metric_id`]); missing in older logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
 }
 
 pub fn state_dir(repo: &Path) -> PathBuf {
@@ -207,18 +229,49 @@ pub fn parse_metric(text: &str, prefix: &str) -> Option<f64> {
                 .chars()
                 .next_back()
                 .is_none_or(|c| !c.is_alphanumeric() && c != '_');
-            if !word_start {
+            // `accuracy_top5` is not `accuracy`; a prefix like `accuracy:` ends itself.
+            let is_word = |c: char| c.is_alphanumeric() || c == '_';
+            let longer_word =
+                prefix.ends_with(is_word) && line[from..].chars().next().is_some_and(is_word);
+            if !word_start || longer_word {
                 continue;
             }
             let rest = line[from..].trim_start_matches([' ', '\t', ':', '=']);
-            let tok: String = rest
+            let separated = prefix.ends_with([':', '='])
+                || line[from..line.len() - rest.len()].contains([':', '=']);
+            let ungrouped = ungroup_thousands(rest);
+            let tok: String = ungrouped
+                .as_deref()
+                .unwrap_or(rest)
                 .chars()
                 .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
                 .collect();
-            found = tok.parse::<f64>().ok().filter(|v| v.is_finite());
+            let value = tok.parse::<f64>().ok();
+            // Prose such as `METRIC written to out.json` is not a measurement.
+            if value.is_none() && !separated {
+                continue;
+            }
+            found = value.filter(|v| v.is_finite());
         }
     }
     found
+}
+
+/// `12,345.6 ops` as `12345.6 ops`; `None` unless the text starts with a number grouped in
+/// threes, so other commas (`0.93,120`, `0.93, 0.5`) still end the number.
+fn ungroup_thousands(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let digits = |from: usize| b[from..].iter().take_while(|c| c.is_ascii_digit()).count();
+    let sign = usize::from(matches!(b.first(), Some(b'+' | b'-')));
+    let lead = digits(sign);
+    if !(1..=3).contains(&lead) || b[sign] == b'0' {
+        return None;
+    }
+    let mut end = sign + lead;
+    while b.get(end) == Some(&b',') && digits(end + 1) == 3 {
+        end += 4;
+    }
+    (end > sign + lead).then(|| s[..end].replace(',', "") + &s[end..])
 }
 
 /// Runs one experiment's edit step inside a worktree.
@@ -560,6 +613,25 @@ fn best_of(log: &[Entry]) -> Option<(String, f64, Option<String>)> {
         })
 }
 
+/// Move a log whose numbers mean something else out of the way, with the eval outputs
+/// (`last_eval_tail` reads those). Returns the log's new name.
+fn archive_log(dir: &Path) -> Result<String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    for file in std::fs::read_dir(dir)? {
+        let file = file?;
+        let name = file.file_name().to_string_lossy().into_owned();
+        if name.starts_with("eval-") && name.ends_with(".log") {
+            std::fs::rename(file.path(), dir.join(format!("old-{stamp}-{name}")))?;
+        }
+    }
+    let name = format!("log-{stamp}.jsonl");
+    std::fs::rename(dir.join("log.jsonl"), dir.join(&name))?;
+    Ok(name)
+}
+
 pub fn run_loop(
     repo: &Path,
     brief: &Brief,
@@ -572,6 +644,17 @@ pub fn run_loop(
     let dir = state_dir(repo);
     std::fs::create_dir_all(dir.join("wt"))?;
     let mut log = load_log(repo);
+    let metric_id = brief.metric_id();
+    if log
+        .iter()
+        .rev()
+        .find_map(|e| e.metric_id.as_ref())
+        .is_some_and(|old| *old != metric_id)
+    {
+        let name = archive_log(&dir)?;
+        writeln!(out, "note: evalCmd, metricPrefix or direction changed, so earlier metrics cannot be compared; the old log is now {name}")?;
+        log.clear();
+    }
 
     if git::is_dirty(repo) {
         writeln!(out, "note: uncommitted or untracked files in your checkout are NOT part of the experiments (they branch from the last commit); commit what the eval needs")?;
@@ -607,6 +690,8 @@ pub fn run_loop(
             branch: None,
             summary: "baseline".into(),
             secs: t.elapsed().as_secs(),
+            metric_id: Some(metric_id.clone()),
+            goal: Some(brief.goal.clone()),
         };
         append_log(repo, &e)?;
         writeln!(out, "baseline metric = {metric}")?;
@@ -626,17 +711,28 @@ pub fn run_loop(
         .max()
         .unwrap_or(0)
         .max(git::highest_exp_branch(repo));
+    // Numbers below this run's first experiment belong to branches of earlier runs.
+    let earlier = log
+        .iter()
+        .map(|e| e.n)
+        .filter(|&i| i > 0)
+        .min()
+        .map_or(n, |first| first - 1);
     let mut stale = log
         .iter()
         .rev()
-        .take_while(|e| !matches!(e.outcome, Outcome::Improved | Outcome::Baseline))
+        .take_while(|e| {
+            !matches!(e.outcome, Outcome::Improved | Outcome::Baseline)
+                // A new goal gets its full patience.
+                && e.goal.as_ref().is_none_or(|g| *g == brief.goal)
+        })
         .count() as u32;
 
     let stop = loop {
         if cancel.load(Ordering::SeqCst) {
             break "interrupted".to_string();
         }
-        if n >= brief.max_experiments {
+        if n - earlier >= brief.max_experiments {
             break format!("reached maxExperiments ({})", brief.max_experiments);
         }
         if stale >= brief.patience {
@@ -677,6 +773,8 @@ pub fn run_loop(
             branch: None,
             summary: String::new(),
             secs: 0,
+            metric_id: Some(metric_id.clone()),
+            goal: Some(brief.goal.clone()),
         };
         let mut keep = false;
         match agent.attempt(&wt, &prompt) {
@@ -757,7 +855,7 @@ pub fn run_loop(
         log.push(entry);
     };
     Ok(Summary {
-        experiments: n,
+        experiments: n - earlier,
         baseline,
         best,
         best_branch,

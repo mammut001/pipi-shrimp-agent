@@ -65,6 +65,77 @@ pub enum Block {
     Plan(Vec<(String, String)>),
 }
 
+fn push_message(out: &mut String, who: &str, text: &str) {
+    out.push_str(&format!("\n## {who}\n\n{}\n", text.trim_end()));
+}
+
+fn push_tool(out: &mut String, name: &str, args: &str, failed: Option<bool>) {
+    let mark = match failed {
+        Some(true) => "failed",
+        Some(false) => "ok",
+        None => "no result",
+    };
+    let summary = super::tools::summarize_tool(name, args).replace('`', "'");
+    out.push_str(&format!("\n- `{summary}` ({mark})\n"));
+}
+
+fn push_blocks(out: &mut String, blocks: &[Block]) {
+    for b in blocks {
+        match b {
+            Block::User(t) => push_message(out, "You", t),
+            Block::Assistant(t) => push_message(out, "Agent", t),
+            Block::Reasoning(_) | Block::Usage(_) => {}
+            Block::Tool {
+                name, args, result, ..
+            } => push_tool(out, name, args, result.as_ref().map(|r| r.1)),
+            Block::Notice(t) => out.push_str(&format!("\n> {}\n", t.replace('\n', "\n> "))),
+            Block::Error(t) => {
+                out.push_str(&format!("\n> **error:** {}\n", t.replace('\n', "\n> ")))
+            }
+            Block::Agent { text, .. } => out.push_str(&format!("\n> {text}\n")),
+            Block::Diff(p) => out.push_str(&format!("\n```diff\n{}\n```\n", p.trim_end())),
+            Block::Plan(steps) => {
+                out.push('\n');
+                for (step, status) in steps {
+                    let mark = if status == "completed" { "x" } else { " " };
+                    out.push_str(&format!("- [{mark}] {step}\n"));
+                }
+            }
+        }
+    }
+}
+
+fn push_history(out: &mut String, messages: &[pipishrimp_protocol::HistoryMessage]) {
+    for (i, m) in messages.iter().enumerate() {
+        // Tool results only mark their call.
+        if m.role == "tool" {
+            continue;
+        }
+        if !m.content.trim().is_empty() {
+            let who = if m.role == "user" { "You" } else { "Agent" };
+            push_message(out, who, &m.content);
+        }
+        for call in &m.tool_calls {
+            // Some providers reuse ids from turn to turn: only the results right after count.
+            let failed = messages[i + 1..]
+                .iter()
+                .take_while(|r| r.role == "tool")
+                .find(|r| r.tool_call_id.as_deref() == Some(call.id.as_str()))
+                .map(|r| r.is_error);
+            push_tool(out, &call.name, &call.arguments, failed);
+        }
+    }
+}
+
+/// Where a resumed conversation stood.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Resumed {
+    /// Messages the core had stored.
+    pub stored: usize,
+    /// Leading blocks that only preview them.
+    pub preloaded: usize,
+}
+
 /// The steps of an `update_plan` call.
 pub fn plan_steps(arguments: &str) -> Option<Vec<(String, String)>> {
     let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
@@ -213,6 +284,8 @@ pub struct GoalState {
 #[derive(Default)]
 pub struct ChatState {
     pub blocks: Vec<Block>,
+    /// Set when the session on screen was resumed with earlier messages.
+    pub resumed: Option<Resumed>,
     /// Tool calls shown elsewhere (orchestrator `spawn_agent` has its own `↳ spawned` notice).
     pub hidden_tool_ids: std::collections::HashMap<String, String>,
     pub input: InputBuffer,
@@ -725,6 +798,22 @@ impl ChatState {
 
     /// The conversation shown in the transcript as Markdown (`/export`).
     pub fn transcript_markdown(&self) -> String {
+        let mut out = self.markdown_header();
+        push_blocks(&mut out, &self.blocks);
+        out
+    }
+
+    /// `/export` of a resumed session: the stored messages up to the resume, then what has
+    /// happened on screen since.
+    pub fn markdown_after_resume(&self, stored: &[pipishrimp_protocol::HistoryMessage]) -> String {
+        let mut out = self.markdown_header();
+        push_history(&mut out, stored);
+        let skip = self.resumed.map_or(0, |r| r.preloaded);
+        push_blocks(&mut out, self.blocks.get(skip..).unwrap_or_default());
+        out
+    }
+
+    fn markdown_header(&self) -> String {
         let mut out = String::from("# pipishrimp conversation\n");
         if let Some(sid) = &self.session_id {
             out.push_str(&format!("\nSession `{sid}`"));
@@ -732,37 +821,6 @@ impl ChatState {
                 out.push_str(&format!(", model `{m}`"));
             }
             out.push('\n');
-        }
-        for b in &self.blocks {
-            match b {
-                Block::User(t) => out.push_str(&format!("\n## You\n\n{}\n", t.trim_end())),
-                Block::Assistant(t) => out.push_str(&format!("\n## Agent\n\n{}\n", t.trim_end())),
-                Block::Reasoning(_) | Block::Usage(_) => {}
-                Block::Tool {
-                    name, args, result, ..
-                } => {
-                    let mark = match result {
-                        Some((_, true)) => "failed",
-                        Some((_, false)) => "ok",
-                        None => "no result",
-                    };
-                    let summary = super::tools::summarize_tool(name, args).replace('`', "'");
-                    out.push_str(&format!("\n- `{summary}` ({mark})\n"));
-                }
-                Block::Notice(t) => out.push_str(&format!("\n> {}\n", t.replace('\n', "\n> "))),
-                Block::Error(t) => {
-                    out.push_str(&format!("\n> **error:** {}\n", t.replace('\n', "\n> ")))
-                }
-                Block::Agent { text, .. } => out.push_str(&format!("\n> {text}\n")),
-                Block::Diff(p) => out.push_str(&format!("\n```diff\n{}\n```\n", p.trim_end())),
-                Block::Plan(steps) => {
-                    out.push('\n');
-                    for (step, status) in steps {
-                        let mark = if status == "completed" { "x" } else { " " };
-                        out.push_str(&format!("- [{mark}] {step}\n"));
-                    }
-                }
-            }
         }
         out
     }
@@ -989,6 +1047,7 @@ impl ChatState {
 
     pub fn reset_session(&mut self, id: String) {
         self.blocks.clear();
+        self.resumed = None;
         self.session_id = Some(id);
         self.restore_queued("switched session");
         self.queue_due = false;
