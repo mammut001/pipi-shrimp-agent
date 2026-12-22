@@ -116,6 +116,22 @@ impl Default for RestartPolicy {
     }
 }
 
+/// The limit in [`RestartPolicy::default`], in the words `plugin info` and a mid-call error both use.
+pub const RESTART_POLICY: &str =
+    "at most 3 times in 5 minutes, then it stays failed until a new session";
+
+/// Sentence after a tool call whose server stopped. A crash is restarted on the next call until
+/// the budget is spent; `record_crash` then marks the server failed and the next call does not
+/// start it. `will_restart` is that next-call fact, not a promise that every crash comes back.
+pub fn restart_followup(will_restart: bool) -> String {
+    if will_restart {
+        format!("It will be restarted on the next call, {RESTART_POLICY}.")
+    } else {
+        "It will not be restarted until a new session (it stopped too many times in 5 minutes)."
+            .to_string()
+    }
+}
+
 pub type EnvSource = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 /// Runs before every (re)start; an error marks the server failed (used to re-verify the
 /// package checksum so a tampered plugin never starts).
@@ -924,6 +940,17 @@ mod tests {
         assert_eq!(env["LOG_LEVEL"], "warn");
         assert!(!env.contains_key("ANTHROPIC_API_KEY"));
         assert!(!env.contains_key("NOT_SET") && !env.contains_key("bad name"));
+    }
+
+    #[test]
+    fn restart_text_matches_the_real_policy() {
+        let again = restart_followup(true);
+        assert!(again.contains("restarted on the next call"), "{again}");
+        assert!(again.contains(RESTART_POLICY), "{again}");
+        let done = restart_followup(false);
+        assert!(done.contains("will not be restarted"), "{done}");
+        // The failed case must not promise another start.
+        assert!(!done.contains("will be restarted"), "{done}");
     }
 
     #[test]

@@ -517,6 +517,12 @@ async fn crash_mid_call_then_restart_then_failed_after_the_budget() {
     }
     let last = run(&rig, "crash", serde_json::json!({})).await;
     assert!(last.is_error);
+    // This crash spends the budget, so it must not promise another start.
+    assert!(
+        last.content.contains("will not be restarted"),
+        "{}",
+        last.content
+    );
     let gone = run(&rig, "echo", serde_json::json!({"text": "x"})).await;
     assert!(gone.is_error, "{}", gone.content);
     assert!(
