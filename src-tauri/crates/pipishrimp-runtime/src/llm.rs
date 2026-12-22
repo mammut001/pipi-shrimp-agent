@@ -35,7 +35,7 @@ struct ChannelSink {
     request_id: String,
     /// Latest `claude-usage` for this attempt. Not forwarded until the attempt
     /// fails: a success already sends the `ChatResponse` total once.
-    usage: Mutex<Option<TokenUsage>>,
+    usage: Arc<Mutex<Option<TokenUsage>>>,
 }
 
 fn event_tokens(payload: &serde_json::Value, key: &str) -> u64 {
@@ -131,7 +131,9 @@ impl EventSink for ChannelSink {
 
 struct AbortOnDrop {
     task: tokio::task::JoinHandle<()>,
-    sink: Arc<ChannelSink>,
+    /// The sink's stash alone: the sink also holds the sender, and the stream only ends once
+    /// every sender is gone.
+    stash: Arc<Mutex<Option<TokenUsage>>>,
     /// The caller's [`ABANDONED_USAGE`] slot, when it set one.
     abandoned: Option<Arc<Mutex<Option<TokenUsage>>>>,
     model: String,
@@ -142,7 +144,7 @@ impl Drop for AbortOnDrop {
         self.task.abort();
         // Every finished or failed attempt has emptied the stash: what is left was never sent.
         let Some(slot) = &self.abandoned else { return };
-        let Some(mut usage) = self.sink.usage.lock().unwrap().take() else {
+        let Some(mut usage) = self.stash.lock().unwrap().take() else {
             return;
         };
         if reported(&usage) {
@@ -446,11 +448,11 @@ impl LlmClient for EngineLlmClient {
         let sink = Arc::new(ChannelSink {
             tx: tx.clone(),
             request_id: request_id.clone(),
-            usage: Mutex::new(None),
+            usage: Arc::default(),
         });
         let http = self.http.clone();
         let abandoned = ABANDONED_USAGE.try_with(Arc::clone).ok();
-        let (guard_sink, guard_model) = (sink.clone(), model.clone());
+        let (guard_stash, guard_model) = (sink.usage.clone(), model.clone());
 
         let effort = request.effort.clone();
         let send = EXTRA_TOOLS.scope(extra_tools, async move {
@@ -562,7 +564,7 @@ impl LlmClient for EngineLlmClient {
 
         let guard = AbortOnDrop {
             task: handle,
-            sink: guard_sink,
+            stash: guard_stash,
             abandoned,
             model: guard_model,
         };
