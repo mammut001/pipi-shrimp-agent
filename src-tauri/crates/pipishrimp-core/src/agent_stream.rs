@@ -6,7 +6,7 @@
 //! while the agent is still running: whether the stream is one we understand, whether a tool is
 //! in flight, and the text to keep if the agent stops.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 use serde_json::Value;
 
@@ -21,6 +21,10 @@ const ID_CAP: usize = 200;
 const MODEL_CAP: usize = 200;
 /// Retry notes are not the answer. Keep a bounded tail of them.
 const RETRY_CAP: usize = 8_000;
+/// Most tool ids kept in `seen`. Oldest are dropped past this.
+const SEEN_CAP: usize = 10_000;
+/// Most open tools tracked at once. Oldest are dropped past this.
+const OPEN_CAP: usize = 1_000;
 
 /// First match wins. Shell and edit lines carry many other fields (`description`, `streamContent`,
 /// sandbox policy); those are not the action.
@@ -64,7 +68,15 @@ pub fn parse_line(line: &str) -> Vec<AgentEvent> {
     match classify(line) {
         Parsed::NotObject => Vec::new(),
         Parsed::Unknown => vec![AgentEvent::Other],
-        Parsed::Known(events) => events,
+        Parsed::Known(events) => events
+            .into_iter()
+            .map(|event| match event {
+                StreamEvent::Public(event) => event,
+                StreamEvent::AgyIdlessFinished { .. } => AgentEvent::ToolFinished {
+                    id: String::new(),
+                },
+            })
+            .collect(),
     }
 }
 
@@ -78,10 +90,14 @@ pub struct StreamState {
     /// Ids already counted. A repeated done-without-active line must not count again.
     /// A start with no id is not recorded: there is nothing to tell it from the next one.
     seen: HashSet<String>,
+    /// Insertion order for `seen` so the oldest ids can be evicted past [`SEEN_CAP`].
+    seen_order: VecDeque<String>,
     /// Internal ids handed to starts that carried no id. They must not share `""`.
     idless_seq: u64,
     last_action: Option<String>,
     assistant: String,
+    /// Character count of `assistant` so `add_text` trims only past twice [`TEXT_CAP`].
+    assistant_chars: usize,
     retries: String,
     /// Set by the result event. `ok` is the verdict; the string is the result text.
     result: Option<(bool, String)>,
@@ -102,7 +118,12 @@ impl StreamState {
             // Known, even when this particular line has no event to apply (a user prompt).
             self.saw_events = true;
             for event in events {
-                self.apply(event);
+                match event {
+                    StreamEvent::Public(event) => self.apply(event),
+                    StreamEvent::AgyIdlessFinished { name, detail } => {
+                        self.on_agy_idless_finished(name, detail);
+                    }
+                }
             }
         }
     }
@@ -142,14 +163,15 @@ impl StreamState {
                 return text.clone();
             }
         }
+        let assistant = &self.assistant[tail_start(&self.assistant, TEXT_CAP)..];
         if self.retries.is_empty() {
-            return self.assistant.clone();
+            return assistant.to_string();
         }
-        if self.assistant.is_empty() {
+        if assistant.is_empty() {
             return self.retries.clone();
         }
-        let mut out = String::with_capacity(self.assistant.len() + 1 + self.retries.len());
-        out.push_str(&self.assistant);
+        let mut out = String::with_capacity(assistant.len() + 1 + self.retries.len());
+        out.push_str(assistant);
         out.push('\n');
         out.push_str(&self.retries);
         out
@@ -166,12 +188,25 @@ impl StreamState {
         }
     }
 
+    fn record_seen(&mut self, id: String) -> bool {
+        if !self.seen.insert(id.clone()) {
+            return false;
+        }
+        self.seen_order.push_back(id);
+        while self.seen_order.len() > SEEN_CAP {
+            if let Some(oldest) = self.seen_order.pop_front() {
+                self.seen.remove(&oldest);
+            }
+        }
+        true
+    }
+
     fn on_tool_started(&mut self, id: String, name: String, detail: String) {
         // No id would make every such call the same tool, and `seen` would swallow the next one.
         let idless = id.is_empty();
         // The result already closed the run: a late start must not look still in flight.
         if self.result.is_some() {
-            if idless || self.seen.insert(id) {
+            if idless || self.record_seen(id) {
                 self.tool_calls += 1;
             }
             return;
@@ -186,7 +221,7 @@ impl StreamState {
                 return;
             }
             // Already counted and already finished: a second copy of the same done line.
-            if !self.seen.insert(id.clone()) {
+            if !self.record_seen(id.clone()) {
                 return;
             }
         }
@@ -197,12 +232,36 @@ impl StreamState {
         } else {
             id
         };
+        if self.open.len() >= OPEN_CAP {
+            let drop = self.open.len() - OPEN_CAP + 1;
+            self.open.drain(..drop);
+        }
         self.open.push(OpenTool {
             id,
             idless,
             action: action.clone(),
         });
         self.last_action = Some(action);
+    }
+
+    fn on_agy_idless_finished(&mut self, name: String, detail: String) {
+        if self.result.is_some() {
+            return;
+        }
+        if let Some(pos) = self.open.iter().rposition(|t| t.idless) {
+            let newest = pos + 1 == self.open.len();
+            self.open.remove(pos);
+            if newest {
+                if let Some(next) = self.open.last().map(|current| current.action.clone()) {
+                    self.last_action = Some(next);
+                }
+            }
+            return;
+        }
+        self.tool_calls += 1;
+        if self.open.is_empty() {
+            self.last_action = Some(action_line(&name, &detail));
+        }
     }
 
     fn on_tool_finished(&mut self, id: &str) {
@@ -237,7 +296,12 @@ impl StreamState {
             return;
         }
         self.assistant.push_str(text);
-        trim_tail(&mut self.assistant, TEXT_CAP);
+        self.assistant_chars = self.assistant_chars.saturating_add(text.chars().count());
+        // Trim only past twice the cap so small deltas do not shift the whole buffer each time.
+        if self.assistant_chars > TEXT_CAP.saturating_mul(2) {
+            trim_tail(&mut self.assistant, TEXT_CAP);
+            self.assistant_chars = TEXT_CAP;
+        }
     }
 
     fn add_retry(&mut self, message: &str) {
@@ -260,10 +324,21 @@ impl StreamState {
     }
 }
 
+enum StreamEvent {
+    Public(AgentEvent),
+    /// An agy tool/subagent finish without `step_index`: closes the newest open id-less tool,
+    /// or counts one call and leaves nothing open when none is open.
+    AgyIdlessFinished { name: String, detail: String },
+}
+
 enum Parsed {
     NotObject,
     Unknown,
-    Known(Vec<AgentEvent>),
+    Known(Vec<StreamEvent>),
+}
+
+fn public_events(events: Vec<AgentEvent>) -> Parsed {
+    Parsed::Known(events.into_iter().map(StreamEvent::Public).collect())
 }
 
 fn classify(line: &str) -> Parsed {
@@ -294,20 +369,20 @@ fn classify(line: &str) -> Parsed {
     }
     // Not one of the stream shapes, but the object carries an error of its own.
     if let Some(text) = object_error_message(&value) {
-        return Parsed::Known(vec![AgentEvent::Retry(text)]);
+        return public_events(vec![AgentEvent::Retry(text)]);
     }
     Parsed::Unknown
 }
 
 fn classify_agy(event: &str, value: &Value) -> Option<Parsed> {
     let parsed = match event {
-        "init" => Parsed::Known(vec![AgentEvent::Started {
+        "init" => public_events(vec![AgentEvent::Started {
             model: model_of(value.get("model")).or_else(|| model_of(value.pointer("/init/model"))),
         }]),
         "step_update" => Parsed::Known(step_events(value)),
-        "result" => Parsed::Known(vec![agy_result(value)]),
+        "result" => public_events(vec![agy_result(value)]),
         // Some builds put the delta on the event itself rather than on a step.
-        "agent_response" => Parsed::Known(text_delta(value)),
+        "agent_response" => public_events(text_delta(value)),
         _ => return None,
     };
     Some(parsed)
@@ -317,39 +392,39 @@ fn classify_type(typ: &str, value: &Value) -> Option<Parsed> {
     let parsed = match typ {
         "system" => {
             if value.get("subtype").and_then(Value::as_str) == Some("init") {
-                Parsed::Known(vec![AgentEvent::Started {
+                public_events(vec![AgentEvent::Started {
                     model: model_of(value.get("model")),
                 }])
             } else {
-                Parsed::Known(vec![])
+                public_events(vec![])
             }
         }
-        "user" => Parsed::Known(content_events(value, false)),
-        "assistant" => Parsed::Known(content_events(value, true)),
-        "thinking" => Parsed::Known(vec![]),
-        "error" => Parsed::Known(vec![AgentEvent::Retry(
+        "user" => public_events(content_events(value, false)),
+        "assistant" => public_events(content_events(value, true)),
+        "thinking" => public_events(vec![]),
+        "error" => public_events(vec![AgentEvent::Retry(
             agent_error_text(value).unwrap_or_default(),
         )]),
-        "tool_call" => Parsed::Known(tool_call_events(value)),
-        "retry" => Parsed::Known(vec![AgentEvent::Retry(retry_message(value))]),
+        "tool_call" => public_events(tool_call_events(value)),
+        "retry" => public_events(vec![AgentEvent::Retry(retry_message(value))]),
         "result" => {
             let ok = !is_error(value);
             let text = value.get("result").map(value_text).unwrap_or_default();
-            Parsed::Known(vec![AgentEvent::Finished { ok, text }])
+            public_events(vec![AgentEvent::Finished { ok, text }])
         }
         _ => return None,
     };
     Some(parsed)
 }
 
-fn step_events(value: &Value) -> Vec<AgentEvent> {
+fn step_events(value: &Value) -> Vec<StreamEvent> {
     let Some(step) = value.get("step_update") else {
         return Vec::new();
     };
     let step_type = step.get("step_type").and_then(Value::as_str).unwrap_or("");
     let mut events = Vec::new();
     if step_type == "agent_response" {
-        events.extend(text_delta(step));
+        events.extend(text_delta(step).into_iter().map(StreamEvent::Public));
     }
     // A subagent is work in flight, same as a tool. user_input and the other types are not.
     if step_type == "tool" || step_type == "subagent" {
@@ -358,7 +433,11 @@ fn step_events(value: &Value) -> Vec<AgentEvent> {
     // An error step is the agent (`step_type` "error", state ERROR), not tool output.
     // The message has to be a retry, or the raw JSON is mistaken for what it said.
     if step_type == "error" {
-        events.extend(agent_error_text(step).map(AgentEvent::Retry));
+        events.extend(
+            agent_error_text(step)
+                .map(AgentEvent::Retry)
+                .map(StreamEvent::Public),
+        );
     }
     events
 }
@@ -370,10 +449,25 @@ fn text_delta(value: &Value) -> Vec<AgentEvent> {
     }
 }
 
-/// `ACTIVE` starts a tool. Any other state finishes it. A tool that shows up already `DONE`
-/// (or `ERROR`) never had an `ACTIVE` line: emit a start as well so it still counts once.
-/// [`StreamState`] ignores that start when this id is already open.
-fn agy_tool(step: &Value) -> Vec<AgentEvent> {
+fn is_agy_final_state(state: &str) -> bool {
+    state.eq_ignore_ascii_case("DONE")
+        || state.eq_ignore_ascii_case("ERROR")
+        || state.eq_ignore_ascii_case("FAILED")
+        || state.eq_ignore_ascii_case("CANCELLED")
+        || state.eq_ignore_ascii_case("INTERRUPTED")
+}
+
+/// `ACTIVE` starts a tool. Only known final states finish it; any other or missing state does
+/// nothing. A final line with an id also emits a start so a tool that skipped `ACTIVE` still
+/// counts once; [`StreamState`] collapses it when that id is already open.
+fn agy_tool(step: &Value) -> Vec<StreamEvent> {
+    let Some(state) = step.get("state").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let active = state.eq_ignore_ascii_case("ACTIVE");
+    if !active && !is_agy_final_state(state) {
+        return Vec::new();
+    }
     let id = id_str(step.get("step_index"));
     let name = if step.get("step_type").and_then(Value::as_str) == Some("subagent") {
         "subagent"
@@ -383,20 +477,29 @@ fn agy_tool(step: &Value) -> Vec<AgentEvent> {
             .or_else(|| step.pointer("/tool_info/name").and_then(Value::as_str))
             .unwrap_or("tool")
     };
+    let name = normalize_name(name);
     let detail = step
         .pointer("/tool_info/parameters")
         .map(detail_of)
         .unwrap_or_default();
-    let started = AgentEvent::ToolStarted {
-        id: id.clone(),
-        name: normalize_name(name),
-        detail,
-    };
-    if step.get("state").and_then(Value::as_str) == Some("ACTIVE") {
-        vec![started]
-    } else {
-        vec![started, AgentEvent::ToolFinished { id }]
+    if active {
+        return vec![StreamEvent::Public(AgentEvent::ToolStarted {
+            id,
+            name,
+            detail,
+        })];
     }
+    if id.is_empty() {
+        return vec![StreamEvent::AgyIdlessFinished { name, detail }];
+    }
+    vec![
+        StreamEvent::Public(AgentEvent::ToolStarted {
+            id: id.clone(),
+            name,
+            detail,
+        }),
+        StreamEvent::Public(AgentEvent::ToolFinished { id }),
+    ]
 }
 
 fn agy_result(value: &Value) -> AgentEvent {
@@ -409,11 +512,22 @@ fn agy_result(value: &Value) -> AgentEvent {
     // is not a response, so it must not hide that field.
     let response = body.get("response").map(value_text).unwrap_or_default();
     let text = if response.is_empty() {
-        body.get("error").map(value_text).unwrap_or_default()
+        body.get("error").map(error_text).unwrap_or_default()
     } else {
         response
     };
     AgentEvent::Finished { ok, text }
+}
+
+fn error_text(value: &Value) -> String {
+    if let Some(msg) = value
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return msg.to_string();
+    }
+    value_text(value)
 }
 
 fn content_events(value: &Value, assistant: bool) -> Vec<AgentEvent> {
@@ -699,22 +813,28 @@ fn cut_start(text: &str, max_chars: usize) -> String {
     out
 }
 
-/// Keep the end. Used for assistant text: the latest words are the ones that matter.
-fn trim_tail(text: &mut String, max_chars: usize) {
+/// Byte offset where the last `max_chars` characters begin (`0` when already within limit).
+fn tail_start(text: &str, max_chars: usize) -> usize {
     if text.len() <= max_chars {
-        return;
+        return 0;
     }
     let count = text.chars().count();
     if count <= max_chars {
-        return;
+        return 0;
     }
     let drop = count - max_chars;
-    let byte = text
-        .char_indices()
+    text.char_indices()
         .nth(drop)
         .map(|(i, _)| i)
-        .unwrap_or(text.len());
-    text.drain(..byte);
+        .unwrap_or(text.len())
+}
+
+/// Keep the end. Used for assistant text: the latest words are the ones that matter.
+fn trim_tail(text: &mut String, max_chars: usize) {
+    let byte = tail_start(text, max_chars);
+    if byte > 0 {
+        text.drain(..byte);
+    }
 }
 
 #[cfg(test)]
@@ -1657,6 +1777,196 @@ mod tests {
         assert_eq!(
             parse_line(r#"{"message":"quota exceeded"}"#),
             vec![AgentEvent::Other]
+        );
+    }
+
+    #[test]
+    fn agy_idless_tool_closes_or_counts_once() {
+        let active = r#"{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"ls"}}}}"#;
+        let done = r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"ls"}}}}"#;
+        let error = r#"{"event":"step_update","step_update":{"state":"ERROR","step_type":"tool","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"false"}}}}"#;
+
+        assert_eq!(
+            parse_line(done),
+            vec![AgentEvent::ToolFinished { id: String::new() }]
+        );
+
+        let mut state = StreamState::default();
+        state.push_line(active);
+        assert_eq!(state.tool_calls(), 1);
+        assert!(state.tool_running());
+        state.push_line(done);
+        assert_eq!(state.tool_calls(), 1);
+        assert!(!state.tool_running());
+
+        let mut state = StreamState::default();
+        state.push_line(active);
+        state.push_line(error);
+        assert_eq!(state.tool_calls(), 1);
+        assert!(!state.tool_running());
+
+        // Two open id-less tools finish newest first without adding calls.
+        let mut state = StreamState::default();
+        state.push_line(active);
+        state.push_line(active);
+        state.push_line(done);
+        assert_eq!(state.tool_calls(), 2);
+        assert!(state.tool_running());
+        state.push_line(done);
+        assert_eq!(state.tool_calls(), 2);
+        assert!(!state.tool_running());
+
+        // Finish without an open id-less tool counts one call and leaves nothing open.
+        let mut state = StreamState::default();
+        state.push_line(done);
+        assert_eq!(state.tool_calls(), 1);
+        assert!(!state.tool_running());
+        assert_eq!(state.last_action(), Some("run_command: ls"));
+
+        // With a real-id tool open, an unstarted id-less finish keeps `last_action` on it.
+        let real = r#"{"event":"step_update","step_update":{"step_index":7,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"parameters":{"Path":"a.rs"}}}}"#;
+        let mut state = StreamState::default();
+        state.push_line(real);
+        state.push_line(done);
+        assert_eq!(state.tool_calls(), 2);
+        assert!(state.tool_running());
+        assert_eq!(state.last_action(), Some("read_file: a.rs"));
+    }
+
+    #[test]
+    fn agy_tool_only_known_states_change_state() {
+        for line in [
+            r#"{"event":"step_update","step_update":{"step_index":1,"step_type":"tool","tool_name":"run_command"}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"PENDING","step_type":"tool","tool_name":"run_command"}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"QUEUED","step_type":"tool","tool_name":"run_command"}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"RUNNING","step_type":"tool","tool_name":"run_command"}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"","step_type":"tool","tool_name":"run_command"}}"#,
+        ] {
+            assert_eq!(parse_line(line), Vec::<AgentEvent>::new(), "{line}");
+            let mut state = StreamState::default();
+            state.push_line(line);
+            assert_eq!(state.tool_calls(), 0, "{line}");
+            assert!(!state.tool_running(), "{line}");
+        }
+
+        let active_lower = r#"{"event":"step_update","step_update":{"step_index":1,"state":"active","step_type":"tool","tool_name":"run_command"}}"#;
+        for final_state in ["done", "Error", "FAILED", "cancelled", "Interrupted"] {
+            let finish = format!(
+                r#"{{"event":"step_update","step_update":{{"step_index":1,"state":"{final_state}","step_type":"tool","tool_name":"run_command"}}}}"#
+            );
+            let mut state = StreamState::default();
+            state.push_line(active_lower);
+            assert!(state.tool_running(), "{final_state}");
+            state.push_line(&finish);
+            assert!(!state.tool_running(), "{final_state}");
+            assert_eq!(state.tool_calls(), 1, "{final_state}");
+
+            let mut only_finish = StreamState::default();
+            only_finish.push_line(&finish);
+            assert!(!only_finish.tool_running(), "{final_state}");
+            assert_eq!(only_finish.tool_calls(), 1, "{final_state}");
+        }
+    }
+
+    #[test]
+    fn seen_and_open_tools_are_capped() {
+        let mut state = StreamState::default();
+        for i in 0..=SEEN_CAP {
+            let id = format!("id-{i}");
+            state.on_tool_started(id.clone(), "t".into(), String::new());
+            state.on_tool_finished(&id);
+        }
+        assert_eq!(state.seen.len(), SEEN_CAP);
+        assert_eq!(state.seen_order.len(), SEEN_CAP);
+        assert_eq!(state.tool_calls(), SEEN_CAP + 1);
+        // Oldest id was evicted; newest and second-oldest are still deduplicated.
+        state.on_tool_started("id-1".into(), "t".into(), String::new());
+        state.on_tool_started(format!("id-{SEEN_CAP}"), "t".into(), String::new());
+        assert_eq!(state.tool_calls(), SEEN_CAP + 1);
+        state.on_tool_started("id-0".into(), "t".into(), String::new());
+        assert_eq!(state.tool_calls(), SEEN_CAP + 2);
+
+        let mut state = StreamState::default();
+        for i in 0..=OPEN_CAP {
+            state.on_tool_started(format!("open-{i}"), "t".into(), String::new());
+        }
+        assert_eq!(state.open.len(), OPEN_CAP);
+        // Oldest open tool was already dropped.
+        state.on_tool_finished("open-0");
+        assert_eq!(state.open.len(), OPEN_CAP);
+        for i in 1..=OPEN_CAP {
+            state.on_tool_finished(&format!("open-{i}"));
+        }
+        assert!(!state.tool_running());
+    }
+
+    #[test]
+    fn assistant_text_trims_only_past_twice_cap_and_on_read() {
+        let mut state = StreamState::default();
+        state.add_text(&"a".repeat(TEXT_CAP));
+        state.add_text(&"b".repeat(50));
+        assert_eq!(state.assistant_chars, TEXT_CAP + 50);
+        let read = state.final_text();
+        assert_eq!(read.chars().count(), TEXT_CAP);
+        assert!(read.ends_with(&"b".repeat(50)));
+
+        state.add_text(&"a".repeat(TEXT_CAP - 50));
+        assert_eq!(state.assistant_chars, TEXT_CAP * 2);
+        state.add_text("c");
+        assert_eq!(state.assistant_chars, TEXT_CAP);
+        assert_eq!(state.assistant.chars().count(), TEXT_CAP);
+        assert!(state.assistant.ends_with('c'));
+
+        // Multibyte characters use char count, not byte length, so they do not trim early.
+        let mut wide = StreamState::default();
+        wide.add_text(&"你".repeat(TEXT_CAP));
+        wide.add_text(&"你".repeat(5));
+        assert_eq!(wide.assistant_chars, TEXT_CAP + 5);
+        assert_eq!(wide.final_text().chars().count(), TEXT_CAP);
+    }
+
+    #[test]
+    fn agy_result_uses_object_error_message() {
+        let empty_resp = r#"{"event":"result","result":{"status":"ERROR","response":"","error":{"message":"rate limited"}}}"#;
+        assert_eq!(
+            parse_line(empty_resp),
+            vec![AgentEvent::Finished {
+                ok: false,
+                text: "rate limited".into(),
+            }]
+        );
+        let missing_resp = r#"{"event":"result","result":{"status":"ERROR","error":{"message":"boom","code":500}}}"#;
+        assert_eq!(
+            parse_line(missing_resp),
+            vec![AgentEvent::Finished {
+                ok: false,
+                text: "boom".into(),
+            }]
+        );
+        let no_message = r#"{"event":"result","result":{"status":"ERROR","error":{"code":500}}}"#;
+        assert_eq!(
+            parse_line(no_message),
+            vec![AgentEvent::Finished {
+                ok: false,
+                text: String::new(),
+            }]
+        );
+        let empty_message =
+            r#"{"event":"result","result":{"status":"ERROR","error":{"message":""}}}"#;
+        assert_eq!(
+            parse_line(empty_message),
+            vec![AgentEvent::Finished {
+                ok: false,
+                text: String::new(),
+            }]
+        );
+        let resp_wins = r#"{"event":"result","result":{"status":"SUCCESS","response":"ok","error":{"message":"ignored"}}}"#;
+        assert_eq!(
+            parse_line(resp_wins),
+            vec![AgentEvent::Finished {
+                ok: true,
+                text: "ok".into(),
+            }]
         );
     }
 }
