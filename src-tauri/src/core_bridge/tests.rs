@@ -163,6 +163,103 @@ async fn request_before_start_errors() {
     b.stop().await.unwrap();
 }
 
+#[tokio::test]
+async fn replaced_generation_emits_no_exit() {
+    // Detach gen 1, start gen 2, then let gen 1 die: its supervisor sees a
+    // newer core and must not report a crash for a live one.
+    let (b, rec) = bridge();
+    b.start_with(sh("cat >/dev/null")).await.unwrap();
+    let mut old = b.0.running.lock().await.take().unwrap();
+    let again = format!(
+        r#"{ID}
+read l; echo "{{\"jsonrpc\":\"2.0\",\"id\":$(idof "$l"),\"result\":\"new\"}}"; cat >/dev/null"#
+    );
+    b.start_with(sh(&again)).await.unwrap();
+    let _ = old.kill.take().unwrap().send(());
+    timeout(Duration::from_secs(10), old.done)
+        .await
+        .expect("old supervisor finished")
+        .expect("done signal");
+    // The old core's requests fail at once; the new core is untouched.
+    assert!(old.pending.is_closed());
+    let r = timeout(Duration::from_secs(10), b.request("m", json!({})))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r, json!("new"));
+    assert!(
+        rec.events().iter().all(|e| e.0 != EVENT_EXIT),
+        "replaced core emitted core-exit: {:?}",
+        rec.events()
+    );
+    // The live core still reports its own stop, exactly once.
+    b.stop().await.unwrap();
+    let exits: Vec<Value> = rec
+        .events()
+        .into_iter()
+        .filter(|e| e.0 == EVENT_EXIT)
+        .map(|e| e.1)
+        .collect();
+    assert_eq!(exits.len(), 1, "unexpected exits: {exits:?}");
+    assert_eq!(exits[0]["reason"], "stopped");
+}
+
+#[tokio::test]
+async fn stop_then_start_still_reports_the_stop_as_wanted() {
+    // Gen 1 is stopped and replaced at once; gen 2 then really crashes. Only
+    // gen 2's crash may be reported: gen 1's stop must not look like one, and
+    // gen 1's stop flag must not leak into gen 2.
+    let (b, rec) = bridge();
+    // The grandchild holds both pipes past the supervisor's 500 ms drain
+    // timeouts, so gen 1 decides about 1 s after the kill, well after gen 2
+    // has started.
+    b.start_with(sh("sleep 3 & cat >/dev/null")).await.unwrap();
+    let stopper = tokio::spawn({
+        let b = b.clone();
+        async move { b.stop().await }
+    });
+    // `stop()` empties the slot, then waits while gen 1 drains its pipes.
+    for _ in 0..200 {
+        if b.0.running.lock().await.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    b.start_with(sh("exit 5")).await.unwrap();
+    // `stop()` returns once gen 1's supervisor has decided, so its event (if
+    // any) is already in; gen 2's crash follows at once.
+    stopper.await.unwrap().unwrap();
+    for _ in 0..200 {
+        if rec
+            .events()
+            .iter()
+            .any(|e| e.0 == EVENT_EXIT && e.1["code"] == 5)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let exits: Vec<Value> = rec
+        .events()
+        .into_iter()
+        .filter(|e| e.0 == EVENT_EXIT)
+        .map(|e| e.1)
+        .collect();
+    // Gen 2's crash is reported once, and nothing claims a crash for the core
+    // that was stopped on purpose.
+    assert_eq!(
+        exits.iter().filter(|e| e["code"] == 5).count(),
+        1,
+        "gen 2's crash: {exits:?}"
+    );
+    assert!(
+        exits
+            .iter()
+            .all(|e| e["code"] == 5 || e["reason"] == "stopped"),
+        "wanted stop reported as a crash: {exits:?}"
+    );
+}
+
 async fn wait_for(rec: &Rec, n: usize, event: &str) -> Vec<Value> {
     for _ in 0..200 {
         let got: Vec<Value> = rec
