@@ -249,7 +249,10 @@ fn kill_group(_pid: u32) {}
 static LIVE_GROUPS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(unix)]
-struct LiveGroup(u32);
+struct LiveGroup {
+    pid: u32,
+    armed: bool,
+}
 
 #[cfg(unix)]
 impl LiveGroup {
@@ -257,15 +260,22 @@ impl LiveGroup {
         if let Ok(mut groups) = LIVE_GROUPS.lock() {
             groups.push(pid);
         }
-        Self(pid)
+        Self { pid, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
     }
 }
 
 #[cfg(unix)]
 impl Drop for LiveGroup {
     fn drop(&mut self) {
+        if self.armed {
+            kill_group(self.pid);
+        }
         if let Ok(mut groups) = LIVE_GROUPS.lock() {
-            groups.retain(|p| *p != self.0);
+            groups.retain(|p| *p != self.pid);
         }
     }
 }
@@ -293,6 +303,8 @@ const STDOUT_CAP: usize = 16 * 1024 * 1024;
 const STDOUT_SLACK: usize = STDOUT_CAP;
 /// A line with no newline is handed over here so one binary blob cannot grow the buffer forever.
 const LINE_CAP: usize = 4 * 1024 * 1024;
+/// Fixed per-line accounting overhead in `LineBus` so many empty lines still hit the cap.
+const LINE_OVERHEAD: usize = 64;
 /// A child that prints without pausing (`yes`) must not keep a drain running so long that the
 /// time limit and cancel are never looked at.
 const DRAIN_SLICE: Duration = Duration::from_millis(100);
@@ -381,7 +393,7 @@ pub fn run_limited(
 ) -> std::io::Result<Outcome> {
     let mut child = spawn_grouped(command)?;
     #[cfg(unix)]
-    let group = LiveGroup::new(child.id());
+    let mut group = LiveGroup::new(child.id());
     let out = spawn_collect(child.stdout.take());
     let err = spawn_collect(child.stderr.take());
     let start = Instant::now();
@@ -392,7 +404,10 @@ pub fn run_limited(
         std::thread::sleep(POLL);
     };
     #[cfg(unix)]
-    drop(group);
+    {
+        group.disarm();
+        drop(group);
+    }
     let deadline = flags.at + PIPE_WAIT;
     Ok(flags.outcome(out.take_until(deadline), err.take_until(deadline)))
 }
@@ -419,7 +434,7 @@ pub fn run_watched(
 ) -> std::io::Result<Outcome> {
     let mut child = spawn_grouped(command)?;
     #[cfg(unix)]
-    let group = LiveGroup::new(child.id());
+    let mut group = LiveGroup::new(child.id());
     let err = spawn_collect(child.stderr.take());
     let bus = Arc::new(LineBus::new());
     let reading = Arc::clone(&bus);
@@ -450,7 +465,10 @@ pub fn run_watched(
         watch_loop(&mut watch)?
     };
     #[cfg(unix)]
-    drop(group);
+    {
+        group.disarm();
+        drop(group);
+    }
     take_rest(
         &bus,
         &out_thread,
@@ -518,6 +536,10 @@ impl Collected {
             return false;
         }
         guard.raw.extend_from_slice(bytes);
+        // Past the cap, wait until the slack is used, then cut back to the cap in one move.
+        if guard.raw.len() > STDOUT_CAP.saturating_add(STDOUT_SLACK) {
+            trim_bytes(&mut guard.raw);
+        }
         true
     }
 
@@ -559,11 +581,12 @@ impl Collecting {
         let finished = guard.done;
         // Stop a reader we are about to leave from appending into a buffer nobody reads.
         guard.done = true;
-        let raw = std::mem::take(&mut guard.raw);
+        let mut raw = std::mem::take(&mut guard.raw);
         drop(guard);
         if finished || thread.is_finished() {
             let _ = thread.join();
         }
+        trim_bytes(&mut raw);
         String::from_utf8_lossy(&raw).into_owned()
     }
 }
@@ -885,6 +908,80 @@ fn trim_stdout(buf: &mut String) {
     buf.drain(..at);
 }
 
+/// Keep the last [`STDOUT_CAP`] bytes without splitting a valid UTF-8 character.
+fn trim_bytes(buf: &mut Vec<u8>) {
+    if buf.len() <= STDOUT_CAP {
+        return;
+    }
+    let at = skip_split_utf8(buf, buf.len() - STDOUT_CAP);
+    buf.drain(..at);
+}
+
+fn utf8_width(lead: u8) -> usize {
+    match lead {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => 0,
+    }
+}
+
+/// Advance `at` past a valid UTF-8 character it splits; invalid bytes keep `at`.
+fn skip_split_utf8(bytes: &[u8], at: usize) -> usize {
+    for back in 1..=3 {
+        let Some(start) = at.checked_sub(back) else {
+            break;
+        };
+        let width = utf8_width(bytes[start]);
+        if width <= back {
+            continue;
+        }
+        let end = start + width;
+        if end <= bytes.len() && std::str::from_utf8(&bytes[start..end]).is_ok() {
+            return end;
+        }
+    }
+    at
+}
+
+/// Step back at most 3 bytes from `cap` so a UTF-8 character is not split.
+/// Invalid bytes keep the cut at `cap`.
+fn utf8_cut_before(bytes: &[u8], cap: usize) -> usize {
+    if cap == 0 || cap > bytes.len() {
+        return cap;
+    }
+    // Only a continuation byte after the cut (or the buffer ending right here) can mean
+    // the cut landed inside a UTF-8 character.
+    if cap < bytes.len() && bytes[cap] & 0b1100_0000 != 0b1000_0000 {
+        return cap;
+    }
+    for back in 1..=3 {
+        let Some(start) = cap.checked_sub(back) else {
+            break;
+        };
+        let width = utf8_width(bytes[start]);
+        if width <= back {
+            continue;
+        }
+        let end = start + width;
+        if end <= bytes.len() {
+            if std::str::from_utf8(&bytes[start..end]).is_ok() {
+                return start;
+            }
+        } else if matches!(
+            std::str::from_utf8(&bytes[start..]),
+            Err(e) if e.valid_up_to() == 0 && e.error_len().is_none()
+        ) {
+            return start;
+        }
+    }
+    cap
+}
+
+fn line_cost(len: usize) -> usize {
+    len.saturating_add(LINE_OVERHEAD)
+}
+
 fn line_text(raw: &[u8]) -> String {
     let mut raw = raw;
     if raw.last() == Some(&b'\n') {
@@ -1030,7 +1127,7 @@ impl LineBus {
             return;
         }
         let line = std::mem::take(buf);
-        let line_len = line.len();
+        let line_len = line_cost(line.len());
         guard.tail.clear();
         guard.tail_live = false;
         guard.staged = Some(line);
@@ -1044,7 +1141,7 @@ impl LineBus {
             return;
         }
         if let Some(line) = guard.staged.take() {
-            guard.bytes = guard.bytes.saturating_add(line.len());
+            guard.bytes = guard.bytes.saturating_add(line_cost(line.len()));
             guard.lines.push_back(line);
             self.cv.notify_all();
         }
@@ -1070,9 +1167,10 @@ impl LineBus {
             let line = if let Some(rel) = buf[from..].iter().position(|&b| b == b'\n') {
                 let i = from + rel;
                 if i >= LINE_CAP {
-                    let line = buf.drain(..LINE_CAP).collect::<Vec<_>>();
+                    let cut = utf8_cut_before(buf, LINE_CAP);
+                    let line = buf.drain(..cut).collect::<Vec<_>>();
                     // The newline is still there. Bytes now in front of it have none.
-                    *scanned = i - LINE_CAP;
+                    *scanned = i - cut;
                     line
                 } else {
                     let line = buf.drain(..=i).collect::<Vec<_>>();
@@ -1090,12 +1188,13 @@ impl LineBus {
                     }
                     return true;
                 }
-                let line = buf.drain(..LINE_CAP).collect::<Vec<_>>();
+                let cut = utf8_cut_before(buf, LINE_CAP);
+                let line = buf.drain(..cut).collect::<Vec<_>>();
                 // The remainder was inside the searched span, so it still has no newline.
                 *scanned = buf.len();
                 line
             };
-            let line_len = line.len();
+            let line_len = line_cost(line.len());
             // `bytes == 0` lets one oversized line through. Anything more waits.
             let must_wait = guard.bytes > 0 && guard.bytes.saturating_add(line_len) > STDOUT_CAP;
             let ready = if must_wait {
@@ -1126,7 +1225,7 @@ impl LineBus {
             let Some(line) = ready else {
                 return false;
             };
-            guard.bytes = guard.bytes.saturating_add(line.len());
+            guard.bytes = guard.bytes.saturating_add(line_cost(line.len()));
             guard.lines.push_back(line);
             queued = true;
         }
@@ -1144,7 +1243,7 @@ impl LineBus {
             }
             return false;
         }
-        let line_len = line.len();
+        let line_len = line_cost(line.len());
         guard.staged = Some(line);
         while !guard.done && guard.bytes > 0 && guard.bytes.saturating_add(line_len) > STDOUT_CAP {
             guard = match self.cv.wait(guard) {
@@ -1158,7 +1257,7 @@ impl LineBus {
         let Some(line) = guard.staged.take() else {
             return false;
         };
-        guard.bytes = guard.bytes.saturating_add(line.len());
+        guard.bytes = guard.bytes.saturating_add(line_cost(line.len()));
         guard.lines.push_back(line);
         self.cv.notify_all();
         true
@@ -1207,7 +1306,7 @@ impl LineBus {
         let deadline = wait.map(|w| Instant::now() + w);
         loop {
             if let Some(line) = guard.lines.pop_front() {
-                guard.bytes = guard.bytes.saturating_sub(line.len());
+                guard.bytes = guard.bytes.saturating_sub(line_cost(line.len()));
                 self.cv.notify_all();
                 return Popped::Line(line);
             }
@@ -3599,5 +3698,207 @@ mod tests {
         );
         assert!(!lines.iter().any(|line| line.contains("LATE")), "{lines:?}");
         assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    }
+
+    #[test]
+    fn collected_keeps_newest_bytes_with_slack_and_trims_on_take() {
+        let collected = Collected::new();
+        assert!(collected.append(&vec![b'a'; STDOUT_CAP]));
+        assert!(collected.append(b"hello"));
+        assert_eq!(lock_collect(&collected.lock).raw.len(), STDOUT_CAP + 5);
+
+        let mut extra = vec![b'z'; STDOUT_SLACK];
+        extra.extend_from_slice(b"TAIL");
+        assert!(collected.append(&extra));
+        {
+            let guard = lock_collect(&collected.lock);
+            assert_eq!(guard.raw.len(), STDOUT_CAP);
+            assert_eq!(guard.raw[0], b'z');
+            assert!(guard.raw.ends_with(b"TAIL"));
+        }
+
+        // Still inside the slack: `take_until` trims to the cap without splitting UTF-8.
+        let shared = Arc::new(Collected::new());
+        assert!(shared.append("你".as_bytes()));
+        assert!(shared.append(&vec![b'b'; STDOUT_CAP - 1]));
+        assert_eq!(lock_collect(&shared.lock).raw.len(), STDOUT_CAP + 2);
+        shared.finish();
+        let collecting = Collecting {
+            shared,
+            thread: std::thread::spawn(|| {}),
+        };
+        let out = collecting.take_until(Instant::now() + Duration::from_secs(1));
+        assert_eq!(out.len(), STDOUT_CAP - 1);
+        assert!(out.bytes().all(|b| b == b'b'));
+    }
+
+    #[test]
+    fn line_bus_counts_overhead_per_line_and_allows_one_oversized_line() {
+        let bus = Arc::new(LineBus::new());
+        let fit = STDOUT_CAP / LINE_OVERHEAD;
+        for _ in 0..fit {
+            assert!(bus.push(Vec::new()));
+        }
+        assert_eq!(lock_bus(&bus.lock).bytes, fit * LINE_OVERHEAD);
+
+        let pushing = Arc::clone(&bus);
+        let handle = std::thread::spawn(move || pushing.push(Vec::new()));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !bus.line_is_staged() {
+            assert!(Instant::now() < deadline, "empty-line flood did not block");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        assert!(matches!(bus.pop(None), Popped::Line(l) if l.is_empty()));
+        assert!(handle.join().unwrap());
+        while matches!(bus.pop(None), Popped::Line(_)) {}
+        assert_eq!(lock_bus(&bus.lock).bytes, 0);
+
+        // One single oversized line still passes when the queue is empty.
+        assert!(bus.push(vec![b'x'; STDOUT_CAP + 1]));
+        assert_eq!(lock_bus(&bus.lock).bytes, STDOUT_CAP + 1 + LINE_OVERHEAD);
+        assert!(matches!(bus.pop(None), Popped::Line(l) if l.len() == STDOUT_CAP + 1));
+        assert_eq!(lock_bus(&bus.lock).bytes, 0);
+
+        // `finish_partial` also counts overhead and lets one oversized partial pass.
+        let mut big = vec![b'y'; STDOUT_CAP + 1];
+        bus.finish_partial(&mut big);
+        assert_eq!(lock_bus(&bus.lock).bytes, STDOUT_CAP + 1 + LINE_OVERHEAD);
+        assert!(matches!(bus.pop(None), Popped::Line(l) if l.len() == STDOUT_CAP + 1));
+        assert_eq!(lock_bus(&bus.lock).bytes, 0);
+    }
+
+    #[test]
+    fn line_cap_steps_back_for_utf8_and_cuts_invalid_bytes_at_cap() {
+        for ch in ["é", "你", "👋"] {
+            let bus = LineBus::new();
+            let mut buf = vec![b'a'; LINE_CAP - 1];
+            buf.extend_from_slice(ch.as_bytes());
+            buf.extend_from_slice(b"Z\n");
+            let mut scanned = 0usize;
+            assert!(flush_ready(&mut buf, &bus, &mut scanned));
+            match (bus.pop(None), bus.pop(None)) {
+                (Popped::Line(first), Popped::Line(second)) => {
+                    assert_eq!(first.len(), LINE_CAP - 1);
+                    let mut expected = ch.as_bytes().to_vec();
+                    expected.extend_from_slice(b"Z\n");
+                    assert_eq!(second, expected);
+                    assert!(std::str::from_utf8(&second).is_ok());
+                }
+                _ => panic!("expected split lines for {ch}"),
+            }
+        }
+
+        // Across an 8 KiB chunk boundary in `read_stdout_lines`, `buf.len() == LINE_CAP`.
+        let mut data = vec![b'a'; LINE_CAP - 1];
+        data.extend_from_slice("👋\n".as_bytes());
+        let (bus, handle) = finished_reader_owned(data);
+        match (bus.pop(None), bus.pop(None)) {
+            (Popped::Line(first), Popped::Line(second)) => {
+                assert_eq!(first.len(), LINE_CAP - 1);
+                assert_eq!(second, "👋\n".as_bytes());
+            }
+            _ => panic!("expected whole emoji on second line"),
+        }
+        let _ = handle.join();
+
+        // Invalid bytes are cut straight at LINE_CAP.
+        for bad in [
+            vec![0xFF, 0xFE, 0xFD, 0xFC],
+            vec![0x80, 0x80, 0x80, 0x80],
+            vec![0xF0, 0x9F, b'x', b'y'],
+        ] {
+            let bus = LineBus::new();
+            let mut buf = vec![b'a'; LINE_CAP - 1];
+            buf.extend_from_slice(&bad);
+            buf.push(b'\n');
+            let mut scanned = 0usize;
+            assert!(flush_ready(&mut buf, &bus, &mut scanned));
+            match (bus.pop(None), bus.pop(None)) {
+                (Popped::Line(first), Popped::Line(second)) => {
+                    assert_eq!(first.len(), LINE_CAP);
+                    assert_eq!(&second[..3], &bad[1..]);
+                }
+                _ => panic!("expected raw cut for invalid bytes {bad:?}"),
+            }
+        }
+
+        // Overlong prefix at the very end of the buffer is invalid and cuts at LINE_CAP.
+        let bus = LineBus::new();
+        let mut buf = vec![b'a'; LINE_CAP - 2];
+        buf.extend_from_slice(&[0xF0, 0x80]);
+        let mut scanned = 0usize;
+        assert!(flush_ready(&mut buf, &bus, &mut scanned));
+        match bus.pop(None) {
+            Popped::Line(first) => assert_eq!(first.len(), LINE_CAP),
+            _ => panic!("expected raw cut for overlong prefix"),
+        }
+    }
+
+    fn finished_reader_owned(bytes: Vec<u8>) -> (Arc<LineBus>, std::thread::JoinHandle<()>) {
+        let bus = Arc::new(LineBus::new());
+        let reading = Arc::clone(&bus);
+        let handle = std::thread::spawn(move || {
+            read_stdout_lines(std::io::Cursor::new(bytes), &reading);
+            reading.close();
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !handle.is_finished() {
+            assert!(Instant::now() < deadline, "reader did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (bus, handle)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_group_kills_on_drop_only_when_armed() {
+        let mut child = spawn_grouped(sh("sleep 10")).unwrap();
+        let pid = child.id();
+        let mut group = LiveGroup::new(pid);
+        assert!(LIVE_GROUPS.lock().unwrap().contains(&pid));
+        group.disarm();
+        drop(group);
+        assert!(!LIVE_GROUPS.lock().unwrap().contains(&pid));
+        assert!(child.try_wait().unwrap().is_none());
+
+        let group = LiveGroup::new(pid);
+        drop(group);
+        assert!(!LIVE_GROUPS.lock().unwrap().contains(&pid));
+        let status = child.wait().unwrap();
+        assert!(!status.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn panic_in_on_line_kills_the_child_process_group() {
+        let mut grandchild: Option<i32> = None;
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = run_watched(
+                sh("sleep 10 & echo $!; wait"),
+                Duration::from_secs(10),
+                None,
+                None,
+                &mut |line| {
+                    grandchild = line.trim().parse::<i32>().ok();
+                    panic!("boom");
+                },
+            );
+        }));
+        assert!(res.is_err());
+        let pid = grandchild.expect("child printed grandchild pid");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            // SAFETY: signal 0 only checks whether the process still exists.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            if !alive {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "grandchild {pid} stayed alive after panic"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
