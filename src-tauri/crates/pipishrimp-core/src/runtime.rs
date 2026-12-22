@@ -266,11 +266,13 @@ pub struct SessionRuntime {
 /// Frees the turn slot (and the cross-process turn lock it holds) when dropped.
 struct ActiveGuard(
     Arc<SessionState>,
-    #[allow(dead_code)] Option<crate::session_lock::TurnLock>,
+    Option<crate::session_lock::TurnLock>,
 );
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
+        // The lock goes first: whoever sees the session idle must be able to take it.
+        self.1.take();
         *self.0.active.lock().unwrap() = None;
     }
 }
