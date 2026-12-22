@@ -52,6 +52,11 @@ pub struct StreamContext {
     pub no_tools: bool,
     /// Last provider finish/stop reason observed while parsing the stream.
     pub finish_reason: Option<String>,
+    /// A provider usage object was seen. The input estimate alone is not usage.
+    pub saw_provider_usage: bool,
+    /// `claude-usage` already went out for this attempt. Anthropic sends input on
+    /// `message_start` and output on `message_delta`; those are merged, then emitted once.
+    usage_sent: bool,
 }
 
 impl StreamContext {
@@ -87,6 +92,15 @@ impl StreamContext {
             emitted_tool_calls: 0,
             no_tools,
             finish_reason: None,
+            saw_provider_usage: false,
+            usage_sent: false,
+        }
+    }
+
+    /// Remember that this SSE payload carried a provider usage object.
+    pub fn note_reported_usage(&mut self, data: &str) {
+        if chunk_reports_usage(data) {
+            self.saw_provider_usage = true;
         }
     }
 
@@ -122,14 +136,30 @@ impl StreamContext {
         }
     }
 
-    pub fn emit_usage(&self) {
+    pub fn emit_usage(&mut self) {
+        // One event per attempt. message_start only stores numbers; the first emit
+        // (message_delta, or a failure before it) is that merged total, not a second bill.
+        if self.usage_sent {
+            return;
+        }
+        self.usage_sent = true;
         if let Some(ref window) = self.window {
             let payload = serde_json::json!({
                 "session_id": self.session_id.clone().unwrap_or_default(),
                 "input_tokens": self.usage.input_tokens,
                 "output_tokens": self.usage.output_tokens,
+                "cache_read_tokens": self.usage.cache_read_tokens,
+                "cache_write_tokens": self.usage.cache_write_tokens,
+                "cache_write_1h_tokens": self.usage.cache_write_1h_tokens,
             });
             window.emit("claude-usage", payload);
+        }
+    }
+
+    /// Emit provider usage when the attempt is about to fail and nothing was sent yet.
+    pub fn emit_usage_on_failure(&mut self) {
+        if self.saw_provider_usage {
+            self.emit_usage();
         }
     }
 
@@ -165,6 +195,16 @@ impl StreamContext {
         self.emitted_tool_calls = self.tool_calls.len();
         Ok(events)
     }
+}
+
+/// Top-level `usage` (OpenAI, Anthropic `message_delta`) or `message.usage` (`message_start`).
+fn chunk_reports_usage(data: &str) -> bool {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(data) else {
+        return false;
+    };
+    json.get("usage")
+        .or_else(|| json.pointer("/message/usage"))
+        .is_some_and(serde_json::Value::is_object)
 }
 
 fn finalize_pending_tool_call(tool_call: &mut ToolCall, fallback_index: usize) -> AppResult<()> {

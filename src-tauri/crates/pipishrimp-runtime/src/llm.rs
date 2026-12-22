@@ -16,7 +16,9 @@ use pipishrimp_engine::claude::http::executor::{
     build_streaming_http_client, send_streaming_request,
 };
 use pipishrimp_engine::claude::http::{EXTRA_TOOLS, REQUEST_EFFORT};
-use pipishrimp_engine::claude::message::{ImageAttachment, Message, ToolCall as EngineToolCall};
+use pipishrimp_engine::claude::message::{
+    ChatResponse, ImageAttachment, Message, ToolCall as EngineToolCall,
+};
 use pipishrimp_engine::events::EventSink;
 use pipishrimp_protocol::{TokenUsage, ToolCall};
 use std::collections::HashSet;
@@ -29,11 +31,84 @@ type Item = Result<LlmChunk>;
 struct ChannelSink {
     tx: UnboundedSender<Item>,
     request_id: String,
+    /// Latest `claude-usage` for this attempt. Not forwarded until the attempt
+    /// fails: a success already sends the `ChatResponse` total once.
+    usage: Mutex<Option<TokenUsage>>,
+}
+
+fn event_tokens(payload: &serde_json::Value, key: &str) -> u64 {
+    payload
+        .get(key)
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .max(0) as u64
+}
+
+fn usage_from_event(payload: &serde_json::Value) -> TokenUsage {
+    let model = payload
+        .get("model")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    TokenUsage {
+        input_tokens: event_tokens(payload, "input_tokens"),
+        output_tokens: event_tokens(payload, "output_tokens"),
+        cache_read_tokens: event_tokens(payload, "cache_read_tokens"),
+        cache_write_tokens: event_tokens(payload, "cache_write_tokens"),
+        cache_write_1h_tokens: event_tokens(payload, "cache_write_1h_tokens"),
+        model,
+        context_tokens: 0,
+        context_window: 0,
+    }
+}
+
+fn usage_of(resp: &ChatResponse, model: &str) -> TokenUsage {
+    TokenUsage {
+        input_tokens: resp.usage.input_tokens.max(0) as u64,
+        output_tokens: resp.usage.output_tokens.max(0) as u64,
+        cache_read_tokens: resp.usage.cache_read_tokens.max(0) as u64,
+        cache_write_tokens: resp.usage.cache_write_tokens.max(0) as u64,
+        cache_write_1h_tokens: resp.usage.cache_write_1h_tokens.max(0) as u64,
+        model: Some(if resp.model.is_empty() {
+            model.to_string()
+        } else {
+            resp.model.clone()
+        }),
+        context_tokens: 0,
+        context_window: 0,
+    }
+}
+
+fn reported(usage: &TokenUsage) -> bool {
+    usage.input_tokens > 0
+        || usage.output_tokens > 0
+        || usage.cache_read_tokens > 0
+        || usage.cache_write_tokens > 0
+        || usage.cache_write_1h_tokens > 0
+}
+
+/// One usage chunk for an attempt that will not return a `ChatResponse`.
+fn forward_stashed_usage(sink: &ChannelSink, tx: &UnboundedSender<Item>, model: &str) {
+    let Some(mut usage) = sink.usage.lock().unwrap().take() else {
+        return;
+    };
+    if !reported(&usage) {
+        return;
+    }
+    if usage.model.as_deref().unwrap_or("").is_empty() {
+        usage.model = Some(model.to_string());
+    }
+    let _ = tx.send(Ok(LlmChunk::Usage(usage)));
 }
 
 impl EventSink for ChannelSink {
     fn emit_value(&self, event: &str, payload: serde_json::Value) {
         if payload.get("session_id").and_then(|v| v.as_str()) != Some(self.request_id.as_str()) {
+            return;
+        }
+        if event == "claude-usage" {
+            // Replace, don't add: message_start and message_delta are one merged total.
+            *self.usage.lock().unwrap() = Some(usage_from_event(&payload));
             return;
         }
         let content = payload
@@ -277,9 +352,10 @@ impl LlmClient for EngineLlmClient {
 
         let request_id = format!("cli-llm-{}", uuid::Uuid::new_v4());
         let (tx, rx) = unbounded_channel::<Item>();
-        let sink: Arc<dyn EventSink> = Arc::new(ChannelSink {
+        let sink = Arc::new(ChannelSink {
             tx: tx.clone(),
             request_id: request_id.clone(),
+            usage: Mutex::new(None),
         });
         let http = self.http.clone();
 
@@ -288,6 +364,8 @@ impl LlmClient for EngineLlmClient {
             let mut malformed_retries = 0;
             let mut messages = messages;
             let res = loop {
+                // A retry must not inherit the previous attempt's event.
+                sink.usage.lock().unwrap().take();
                 let attempt = send_streaming_request(
                     &http,
                     &messages,
@@ -315,6 +393,8 @@ impl LlmClient for EngineLlmClient {
                     {
                         malformed_retries += 1;
                         // The dropped attempt's text already streamed: the core discards it.
+                        // Its tokens were still spent.
+                        forward_stashed_usage(&sink, &tx, &model);
                         let _ = tx.send(Ok(LlmChunk::Restart(
                             "the reply had a malformed tool call".into(),
                         )));
@@ -322,6 +402,7 @@ impl LlmClient for EngineLlmClient {
                     // A model we guessed reads images may not: retry once without them.
                     Err(e) if mentions_images(&e.to_string()) && drop_images(&mut messages) => {
                         refuses_images().lock().unwrap().insert(image_key.clone());
+                        forward_stashed_usage(&sink, &tx, &model);
                         let _ = tx.send(Ok(LlmChunk::Restart(
                             "the model does not read images; sent again without them".into(),
                         )));
@@ -332,12 +413,18 @@ impl LlmClient for EngineLlmClient {
             match res {
                 // The stream ended with no finish reason at all: the connection dropped mid-reply.
                 // Handing the fragment on would report half an answer (or half a tool call) as done.
+                // The finalized usage is this attempt's one report (the event is the same total).
                 Ok(resp) if resp.truncated && resp.finish_reason.is_none() => {
+                    sink.usage.lock().unwrap().take();
+                    let _ = tx.send(Ok(LlmChunk::Usage(usage_of(&resp, &model))));
                     let _ = tx.send(Err(anyhow!(
                         "the connection closed before the model finished its answer"
                     )));
                 }
                 Ok(resp) => {
+                    // Success already reports usage here. Drop the mid-stream event so it
+                    // is not counted a second time.
+                    sink.usage.lock().unwrap().take();
                     for c in resp.tool_calls {
                         let _ = tx.send(Ok(LlmChunk::ToolCall(ToolCall {
                             id: c.tool_call_id,
@@ -349,22 +436,10 @@ impl LlmClient for EngineLlmClient {
                             },
                         })));
                     }
-                    let _ = tx.send(Ok(LlmChunk::Usage(TokenUsage {
-                        input_tokens: resp.usage.input_tokens.max(0) as u64,
-                        output_tokens: resp.usage.output_tokens.max(0) as u64,
-                        cache_read_tokens: resp.usage.cache_read_tokens.max(0) as u64,
-                        cache_write_tokens: resp.usage.cache_write_tokens.max(0) as u64,
-                        cache_write_1h_tokens: resp.usage.cache_write_1h_tokens.max(0) as u64,
-                        model: Some(if resp.model.is_empty() {
-                            model
-                        } else {
-                            resp.model
-                        }),
-                        context_tokens: 0,
-                        context_window: 0,
-                    })));
+                    let _ = tx.send(Ok(LlmChunk::Usage(usage_of(&resp, &model))));
                 }
                 Err(e) => {
+                    forward_stashed_usage(&sink, &tx, &model);
                     let _ = tx.send(Err(anyhow!("{e}")));
                 }
             }

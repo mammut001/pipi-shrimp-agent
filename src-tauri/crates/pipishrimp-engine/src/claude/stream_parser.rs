@@ -142,10 +142,13 @@ pub async fn stream_response_with_idle(
         let next = match tokio::time::timeout(wait, stream.next()).await {
             Ok(next) => next,
             Err(_) => {
-                return Err(AppError::ProcessError(format!(
-                    "Stream error: no data from the model for {}s",
-                    wait.as_secs()
-                )));
+                return Err(fail_with_reported_usage(
+                    &mut ctx,
+                    AppError::ProcessError(format!(
+                        "Stream error: no data from the model for {}s",
+                        wait.as_secs()
+                    )),
+                ));
             }
         };
         wait = idle;
@@ -153,7 +156,10 @@ pub async fn stream_response_with_idle(
         let chunk = match chunk_result {
             Ok(c) => c,
             Err(e) => {
-                return Err(AppError::ProcessError(format!("Stream error: {}", e)));
+                return Err(fail_with_reported_usage(
+                    &mut ctx,
+                    AppError::ProcessError(format!("Stream error: {}", e)),
+                ));
             }
         };
 
@@ -177,6 +183,7 @@ pub async fn stream_response_with_idle(
 
             match adapter.parse_stream_chunk(&data_str, &mut ctx) {
                 Ok(events) => {
+                    ctx.note_reported_usage(&data_str);
                     for event in &events {
                         match event {
                             // Soft terminal only: finish_reason may arrive before a
@@ -184,10 +191,10 @@ pub async fn stream_response_with_idle(
                             // Keep consuming until `[DONE]` / EOF so usage is not dropped.
                             StreamEvent::Done => {}
                             StreamEvent::Error(msg) => {
-                                return Err(AppError::ProcessError(format!(
-                                    "Stream error: {}",
-                                    msg
-                                )));
+                                return Err(fail_with_reported_usage(
+                                    &mut ctx,
+                                    AppError::ProcessError(format!("Stream error: {}", msg)),
+                                ));
                             }
                             _ => {}
                         }
@@ -196,7 +203,7 @@ pub async fn stream_response_with_idle(
                 Err(e) => {
                     let is_tool_protocol_error = e.message.contains("malformed_tool_call");
                     if is_tool_protocol_error {
-                        return Err(e);
+                        return Err(fail_with_reported_usage(&mut ctx, e));
                     }
 
                     // Log non-fatal parse errors but continue streaming
@@ -217,16 +224,20 @@ pub async fn stream_response_with_idle(
         } else {
             match adapter.parse_stream_chunk(&remainder, &mut ctx) {
                 Ok(events) => {
+                    ctx.note_reported_usage(&remainder);
                     for event in &events {
                         if let StreamEvent::Error(msg) = event {
-                            return Err(AppError::ProcessError(format!("Stream error: {}", msg)));
+                            return Err(fail_with_reported_usage(
+                                &mut ctx,
+                                AppError::ProcessError(format!("Stream error: {}", msg)),
+                            ));
                         }
                     }
                 }
                 Err(e) => {
                     let is_tool_protocol_error = e.message.contains("malformed_tool_call");
                     if is_tool_protocol_error {
-                        return Err(e);
+                        return Err(fail_with_reported_usage(&mut ctx, e));
                     }
                     eprintln!("⚠️ Failed to parse trailing stream chunk: {}", e);
                 }
@@ -235,7 +246,16 @@ pub async fn stream_response_with_idle(
     }
 
     // Stream ended without explicit Done — finalize anyway (may be truncated).
+    // Provider usage was already emitted on the usage chunk when there was one.
+    // A failing finalize emits it itself before dropping `ctx`.
     adapter.finalize_stream(ctx, config)
+}
+
+/// Keep provider usage when this attempt ends in an error. `message_start` and
+/// `message_delta` are already merged on `ctx`; this sends that total once.
+fn fail_with_reported_usage(ctx: &mut StreamContext, err: AppError) -> AppError {
+    ctx.emit_usage_on_failure();
+    err
 }
 
 /// Extract content from a plain (non-SSE) response

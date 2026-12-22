@@ -8,6 +8,27 @@ use super::{detect_artifacts, ProviderAdapter, StreamContext, StreamEvent};
 /// Most tool calls accepted in one streamed answer (a provider's `index` above this is ignored).
 const MAX_STREAMED_TOOL_CALLS: usize = 256;
 
+fn apply_stream_usage(ctx: &mut StreamContext, usage: &serde_json::Map<String, serde_json::Value>) {
+    ctx.usage.input_tokens = usage
+        .get("prompt_tokens")
+        .and_then(|value| value.as_i64())
+        .unwrap_or(0) as i32;
+    ctx.usage.output_tokens = usage
+        .get("completion_tokens")
+        .and_then(|value| value.as_i64())
+        .unwrap_or(0) as i32;
+    // Cached prompt tokens (part of prompt_tokens): OpenAI-style
+    // `prompt_tokens_details.cached_tokens`, DeepSeek `prompt_cache_hit_tokens`. Without
+    // them every cached token was priced as a fresh one.
+    ctx.usage.cache_read_tokens = usage
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(|v| v.as_i64())
+        .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(|v| v.as_i64()))
+        .unwrap_or(0) as i32;
+    ctx.emit_usage();
+}
+
 pub struct OpenAIAdapter {
     #[allow(dead_code)]
     provider: ProviderId,
@@ -204,6 +225,12 @@ impl ProviderAdapter for OpenAIAdapter {
             }
         }
 
+        // Usage can share the object with an in-stream `error`. Read it first so the
+        // early return below does not drop tokens this attempt already spent.
+        if let Some(usage) = json.get("usage").and_then(|value| value.as_object()) {
+            apply_stream_usage(ctx, usage);
+        }
+
         // An error sent inside the stream (`data: {"error": {...}}`) ends the answer.
         if let Some(e) = json.get("error").filter(|e| !e.is_null()) {
             let message = e
@@ -351,31 +378,6 @@ impl ProviderAdapter for OpenAIAdapter {
             }
         }
 
-        if let Some(usage) = json.get("usage").and_then(|value| value.as_object()) {
-            ctx.usage.input_tokens = usage
-                .get("prompt_tokens")
-                .and_then(|value| value.as_i64())
-                .unwrap_or(0) as i32;
-            ctx.usage.output_tokens = usage
-                .get("completion_tokens")
-                .and_then(|value| value.as_i64())
-                .unwrap_or(0) as i32;
-            // Cached prompt tokens (part of prompt_tokens): OpenAI-style
-            // `prompt_tokens_details.cached_tokens`, DeepSeek `prompt_cache_hit_tokens`. Without
-            // them every cached token was priced as a fresh one.
-            ctx.usage.cache_read_tokens = usage
-                .get("prompt_tokens_details")
-                .and_then(|d| d.get("cached_tokens"))
-                .and_then(|v| v.as_i64())
-                .or_else(|| {
-                    usage
-                        .get("prompt_cache_hit_tokens")
-                        .and_then(|v| v.as_i64())
-                })
-                .unwrap_or(0) as i32;
-            ctx.emit_usage();
-        }
-
         Ok(events)
     }
 
@@ -387,6 +389,8 @@ impl ProviderAdapter for OpenAIAdapter {
         let artifacts = detect_artifacts(&ctx.content);
 
         if ctx.has_unfinalized_tool_calls() {
+            // `ctx` is dropped with this error. Send provider usage first, once.
+            ctx.emit_usage_on_failure();
             return Err(AppError::ProcessError(
                 "malformed_tool_call: Stream ended before tool_calls were finalized by finish_reason.".to_string(),
             ));
