@@ -1359,6 +1359,29 @@ mod completion {
         }
     }
 
+    /// Without a delivery contract the model never lists its files: that is not a stall.
+    #[tokio::test]
+    async fn a_failed_check_after_tool_rounds_is_not_called_no_file_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let steps = vec![
+            MockStep::tool("c1", "echo", "{}"),
+            MockStep::tool("c2", "echo", "{}"),
+            MockStep::text("fixed it"),
+        ];
+        let r = dir_rig(steps, echo_tools(), dir.path()).await;
+        let mut rx = r.rt.subscribe();
+        let mut c = contract("false");
+        c.max_repair_turns = 0;
+        r.rt.send_turn(&r.session, "go", opts(c)).await.unwrap();
+        let ev = collect_turn(&mut rx, &r.session).await;
+        let states = completion_states(&ev);
+        assert!(!states.contains(&CompletionState::Stalled), "{states:?}");
+        match &ev.last().unwrap().event {
+            Event::Error { error, .. } => assert!(!error.contains("no_file_progress"), "{error}"),
+            e => panic!("{e:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn missing_work_dir_blocks_acceptance() {
         let r = rig(vec![MockStep::text("a"), MockStep::text("b")], echo_tools()).await;

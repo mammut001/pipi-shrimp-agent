@@ -314,6 +314,8 @@ orchestrator settings stay as they are. `/cd` is refused while a turn is running
 have passed. `/goal` shows the current goal, `/goal clear` drops it (Ctrl-C and errors drop it too). Headless:
 `pipishrimp run "<task>" --goal "<condition>"` exits 0 only when the goal was met. For unattended runs also
 pass `--accept "<command>"`: a failing acceptance command rejects the run, which a goal alone cannot do.
+When an `--accept` command ends, however it ends, what it left running in the background (`server & ...`) is
+stopped, so the next run of the check starts clean; start and use a server within the same command.
 
 ## Usage and cost
 
@@ -480,7 +482,8 @@ can also type any model id). In the config this is `workerModels.code = "agent:c
 are not limited by the role), which is why it always works in its own worktree.
 
 When the main agent spawns such a worker, pipishrimp starts that tool with your own login, in a new git worktree of
-the working folder, and stops it on cancel or timeout. Its report has two parts kept apart: what the tool said (its
+the working folder, and stops it on cancel or timeout, and when pipishrimp itself is ended by a signal (a closed
+terminal, `kill`). Its report has two parts kept apart: what the tool said (its
 own words, not checked) and what pipishrimp checked afterwards (how it ended, which files it changed, and the branch
 they are committed on, with the `git diff` to review and the `git merge` to keep them); your own checkout is not
 touched, and nothing is left behind when it changed no file. Its cost is not known (it may be your subscription),

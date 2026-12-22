@@ -316,28 +316,68 @@ impl Drop for TmpDir {
 /// this process never reaches.
 static LIVE_AGENTS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
-/// Kill every running agent with everything it started.
+/// How long an agent gets to stop its own commands after SIGTERM, before SIGKILL. They run in
+/// sessions of their own, so only the agent can end them. Below the 3 s the chat waits on quit.
+const AGENT_GRACE: Duration = Duration::from_secs(2);
+
+/// Set once [`kill_live_agents`] has run: nothing new is started, and the run goes no further.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+/// Stop every running agent and eval with everything it started. Call only when about to exit.
 pub fn kill_live_agents() {
+    STOPPING.store(true, Ordering::SeqCst);
     let pids: Vec<u32> = LIVE_AGENTS.lock().map(|g| g.clone()).unwrap_or_default();
+    stop_groups(&pids, AGENT_GRACE);
+}
+
+/// SIGTERM all the process groups, wait once for them to end, then SIGKILL all of them.
+fn stop_groups(pids: &[u32], grace: Duration) {
     #[cfg(unix)]
-    for pid in pids {
-        // SAFETY: plain kill(2) on a process group this module created (pgid == pid).
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
+    {
+        let signal = |pid: u32, sig: i32| {
+            // SAFETY: plain kill(2) on a process group this module created (pgid == pid).
+            unsafe { libc::kill(-(pid as i32), sig) == 0 }
+        };
+        for &pid in pids {
+            signal(pid, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + grace;
+        // Signal 0 only asks whether anything is left in the group.
+        while pids.iter().any(|&pid| signal(pid, 0)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for &pid in pids {
+            signal(pid, libc::SIGKILL);
         }
     }
     #[cfg(not(unix))]
-    let _ = pids;
+    let _ = (pids, grace);
+}
+
+/// Parks the thread running the loop while the process is on its way out, so that an agent ended
+/// by [`kill_live_agents`] is not judged, logged or followed by another.
+fn hold_if_stopping() {
+    while STOPPING.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Registers an agent for [`kill_live_agents`] until dropped.
 struct LiveAgent(u32);
 impl LiveAgent {
-    fn new(pid: u32) -> Self {
-        if let Ok(mut g) = LIVE_AGENTS.lock() {
-            g.push(pid);
+    /// Spawn `cmd` and register it, in one step as far as [`kill_live_agents`] can see.
+    fn spawn(cmd: &mut Command) -> std::io::Result<(std::process::Child, Self)> {
+        loop {
+            hold_if_stopping();
+            let mut live = LIVE_AGENTS.lock().unwrap_or_else(|e| e.into_inner());
+            if STOPPING.load(Ordering::SeqCst) {
+                continue;
+            }
+            let child = cmd.spawn()?;
+            live.push(child.id());
+            let agent = Self(child.id());
+            return Ok((child, agent));
         }
-        Self(pid)
     }
 }
 impl Drop for LiveAgent {
@@ -388,8 +428,8 @@ impl Agent for ExeAgent {
         // ETXTBSY (os error 26): a script that was just written can still be held open for writing
         // by a concurrently forked process. It clears within milliseconds, so retry briefly.
         let mut tries = 0;
-        let mut child = loop {
-            match cmd.spawn() {
+        let (mut child, _live) = loop {
+            match LiveAgent::spawn(&mut cmd) {
                 Err(e) if e.raw_os_error() == Some(26) && tries < 10 => {
                     tries += 1;
                     std::thread::sleep(Duration::from_millis(50));
@@ -397,22 +437,22 @@ impl Agent for ExeAgent {
                 other => break other?,
             }
         };
-        let _live = LiveAgent::new(child.id());
         let deadline = Instant::now() + Duration::from_secs(self.timeout_secs.min(MAX_RUN_SECS));
         let status = loop {
             if let Some(st) = child.try_wait()? {
                 break st;
             }
             if self.cancel.load(Ordering::SeqCst) {
-                kill_group(&mut child);
+                stop_agent(&mut child);
                 bail!("agent cancelled");
             }
             if Instant::now() >= deadline {
-                kill_group(&mut child);
+                stop_agent(&mut child);
                 bail!("agent timed out after {}s", self.timeout_secs);
             }
             std::thread::sleep(Duration::from_millis(100));
         };
+        hold_if_stopping();
         let text = std::fs::read_to_string(&out_path).unwrap_or_default();
         if !status.success() {
             let err = std::fs::read_to_string(&err_path).unwrap_or_default();
@@ -429,6 +469,22 @@ impl Agent for ExeAgent {
         }
         Ok(text)
     }
+}
+
+/// Ask an agent to stop, so that it takes its commands down, and kill what is left of its group.
+fn stop_agent(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // SAFETY: plain kill(2) on the process group of a child not yet reaped (pgid == pid).
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGTERM);
+        }
+        let deadline = Instant::now() + AGENT_GRACE;
+        while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    kill_group(child);
 }
 
 /// Kill the child and everything in its process group, then reap it.
@@ -457,9 +513,8 @@ fn run_eval(wt: &Path, brief: &Brief, log_path: &Path, cancel: &AtomicBool) -> R
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn()?;
     // Registered like an agent: a second Ctrl-C, SIGTERM or SIGHUP takes its process group down too.
-    let _live = LiveAgent::new(child.id());
+    let (mut child, _live) = LiveAgent::spawn(&mut cmd)?;
     let deadline = Instant::now() + Duration::from_secs(brief.eval_timeout_secs.min(MAX_RUN_SECS));
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -475,6 +530,9 @@ fn run_eval(wt: &Path, brief: &Brief, log_path: &Path, cancel: &AtomicBool) -> R
         }
         std::thread::sleep(Duration::from_millis(100));
     };
+    // What it left in the background (a server under test) would be measured by the next eval.
+    kill_group(&mut child);
+    hold_if_stopping();
     // An eval that crashed is not a measurement, even if it printed a METRIC line before it died
     // (a run that aborts half way can print a flattering partial number): killed by a signal, or
     // the shell could not run it (126 not executable, 127 not found, 128+ a fatal signal).
@@ -596,6 +654,12 @@ pub struct Summary {
     pub best: f64,
     pub best_branch: Option<String>,
     pub stop: String,
+}
+
+/// Experiments in this log. Their numbers can skip past those of another metric's branches, so
+/// they are counted, not subtracted.
+fn experiments_in(log: &[Entry]) -> u32 {
+    log.iter().filter(|e| e.n > 0).count() as u32
 }
 
 /// Best known `(commit, metric, branch)`: the log is chronological and every
@@ -773,13 +837,6 @@ pub fn run_loop(
         .max()
         .unwrap_or(0)
         .max(git::highest_exp_branch(repo));
-    // Numbers below this run's first experiment belong to branches of earlier runs.
-    let earlier = log
-        .iter()
-        .map(|e| e.n)
-        .filter(|&i| i > 0)
-        .min()
-        .map_or(n, |first| first - 1);
     let mut stale = log
         .iter()
         .rev()
@@ -794,7 +851,7 @@ pub fn run_loop(
         if cancel.load(Ordering::SeqCst) {
             break "interrupted".to_string();
         }
-        if n - earlier >= brief.max_experiments {
+        if experiments_in(&log) >= brief.max_experiments {
             break format!("reached maxExperiments ({})", brief.max_experiments);
         }
         if stale >= brief.patience {
@@ -917,7 +974,7 @@ pub fn run_loop(
         log.push(entry);
     };
     Ok(Summary {
-        experiments: n - earlier,
+        experiments: experiments_in(&log),
         baseline,
         best,
         best_branch,

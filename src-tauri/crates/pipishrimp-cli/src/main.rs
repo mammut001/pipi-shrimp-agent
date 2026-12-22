@@ -1523,9 +1523,11 @@ fn resume_command(session: Option<&str>, cd: Option<&std::path::Path>) -> String
     cmd + " \"continue\""
 }
 
-/// Kill tool, acceptance and plugin children so none outlive the CLI.
+/// Kill external agent, tool, acceptance and plugin children so none outlive the CLI.
 #[cfg(unix)]
 fn kill_all_children() {
+    // First: the tool kill below can block, and the bounded variant then gives up.
+    pipishrimp_core::external::kill_live_groups();
     pipishrimp_engine::tools::process_manager::kill_all();
     pipishrimp_core::completion::acceptance::kill_running();
     pipishrimp_plugins::supervisor::shutdown_all();
@@ -1793,6 +1795,34 @@ async fn run(
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    /// An `agent:<name>` worker runs through `external`, in a process group of its own.
+    #[cfg(unix)]
+    #[test]
+    fn killing_all_children_takes_external_agents_along() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", "touch ready; exec sleep 30"])
+            .current_dir(dir.path());
+        let agent = std::thread::spawn(move || {
+            pipishrimp_core::external::run_limited(
+                command,
+                std::time::Duration::from_secs(60),
+                None,
+            )
+        });
+        let started = std::time::Instant::now();
+        while !dir.path().join("ready").exists() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        kill_all_children();
+        let outcome = agent.join().unwrap().unwrap();
+        assert_eq!(outcome.exit, None, "the agent was not killed");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
 
     #[test]
     fn load_config_from_reports_corrupt_toml() {

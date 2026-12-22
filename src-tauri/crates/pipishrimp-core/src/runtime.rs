@@ -1871,6 +1871,9 @@ impl TurnCtx {
             let stall = detect_stall(&StallSignalInput {
                 tool_names: self.tool_names.clone(),
                 files_changed,
+                // Without the contract the model never heard of the report. `changed_files`
+                // only sees `write_file` / `edit_file`, so it cannot decide this alone.
+                expects_files: contract.require_delivery_report && !self.changed_files,
                 tool_rounds_used: self.tool_rounds,
                 tool_rounds_max: self
                     .options

@@ -287,6 +287,9 @@ async fn run(
             };
             let code = tokio::select! { _ = term.recv() => 143, _ = hup.recv() => 129 };
             term::restore_terminal();
+            // `agent:<name>` workers have their own process groups. First: the tool kill below
+            // can block.
+            pipishrimp_core::external::kill_live_groups();
             if let Some(pid) = *research.lock().unwrap() {
                 // `research run` takes its own agent down on SIGTERM
                 unsafe { libc::kill(pid as i32, libc::SIGTERM) };

@@ -2102,6 +2102,34 @@ pub fn list_models(found: &Found, limit: Duration) -> Vec<String> {
     }
 }
 
+/// `git diff --stat` cut to a few file lines, so that a large change does not push the agent's
+/// report out of a summary that keeps only its start. git's closing total is always kept.
+fn capped_stat(stat: &str) -> String {
+    const MAX_FILES: usize = 15;
+    const MAX_CHARS: usize = 1000;
+    let mut files: Vec<&str> = stat.trim().lines().collect();
+    let Some(total) = files.pop() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let mut shown = 0;
+    let mut chars = 0;
+    for line in files.iter().take(MAX_FILES) {
+        chars += line.chars().count() + 1;
+        if chars > MAX_CHARS {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+        shown += 1;
+    }
+    if shown < files.len() {
+        out.push_str(&format!("... and {} more files\n", files.len() - shown));
+    }
+    out.push_str(total);
+    out
+}
+
 /// Run `task` with an external agent in a fresh worktree of the git repository at `work_dir`.
 /// Blocking; call it from a blocking thread. The user's checkout is never touched: the changes
 /// are left on a branch (or nothing is left when the agent changed no file).
@@ -2251,14 +2279,14 @@ pub fn run_task(
                 _ => String::new(),
             };
             summary.push_str(&format!(
-                "it changed {} file(s). They are committed on branch {}{moved} (worktree {}), not in your checkout.\n{}\nReview: git diff {}..{}\nKeep:   git merge {}",
+                "it changed {} file(s). They are committed on branch {}{moved} (worktree {}), not in your checkout.\nReview: git diff {}..{}\nKeep:   git merge {}\n{}",
                 files.len(),
                 wt.branch,
                 wt.path.display(),
-                wt.diff_stat().trim(),
                 wt.base,
                 wt.branch,
                 wt.branch,
+                capped_stat(&wt.diff_stat()),
             ));
             if !nested.is_empty() {
                 summary.push_str(&format!(
@@ -2486,6 +2514,26 @@ mod tests {
             "a run that answered but changed nothing is fine: {}",
             r.summary
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_large_change_leaves_room_for_the_report_and_the_commands() {
+        let r = run_fake(
+            "i=0; while [ $i -lt 60 ]; do echo y > a_rather_long_file_name_for_the_diff_stat_$i.txt; i=$((i+1)); done; echo 'OPEN: the parser is untested'",
+        );
+        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
+        // the orchestrator keeps the first 2800 characters
+        let kept: String = r.summary.chars().take(2800).collect();
+        for part in [
+            "Review: git diff",
+            "Keep:   git merge",
+            "more files",
+            "60 files changed",
+            "OPEN: the parser is untested",
+        ] {
+            assert!(kept.contains(part), "{part}: {}", r.summary);
+        }
     }
 
     #[test]

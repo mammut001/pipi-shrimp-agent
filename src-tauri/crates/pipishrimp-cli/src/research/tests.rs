@@ -480,6 +480,71 @@ mod exe_agent {
         );
     }
 
+    /// SIGKILL would leave the agent no chance to stop its commands, which have sessions of
+    /// their own.
+    #[test]
+    fn a_stopped_agent_is_asked_to_stop_before_it_is_killed() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = script(
+            d.path(),
+            "trap 'touch asked; exit 143' TERM\nsleep 30 &\nwait",
+        );
+        let wt = tempfile::tempdir().unwrap();
+        let err = agent(exe, 1, Arc::new(AtomicBool::new(false)))
+            .attempt(wt.path(), "p")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(wt.path().join("asked").exists());
+    }
+
+    #[test]
+    fn an_agent_that_ignores_the_request_is_killed_after_the_grace() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = script(d.path(), "trap '' TERM\nsleep 30");
+        let wt = tempfile::tempdir().unwrap();
+        let t = Instant::now();
+        agent(exe, 1, Arc::new(AtomicBool::new(false)))
+            .attempt(wt.path(), "p")
+            .unwrap_err();
+        assert!(t.elapsed() < Duration::from_secs(10));
+    }
+
+    /// The signal paths stop all agents at once (`stop_groups` is what `kill_live_agents` does
+    /// without ending the whole test process).
+    #[test]
+    fn stopping_all_groups_asks_each_of_them_first() {
+        use std::os::unix::process::CommandExt;
+        let d = tempfile::tempdir().unwrap();
+        let start = |name: &str, on_term: &str| {
+            let child = Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "trap '{on_term}' TERM; touch {name}.ready; sleep 30 & wait; sleep 30"
+                ))
+                .current_dir(d.path())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let ready = d.path().join(format!("{name}.ready"));
+            let t = Instant::now();
+            while !ready.exists() {
+                assert!(t.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            child
+        };
+        let mut polite = start("a", "touch a.asked; exit 0");
+        let mut stubborn = start("b", "touch b.asked");
+        let t = Instant::now();
+        stop_groups(&[polite.id(), stubborn.id()], Duration::from_secs(1));
+        assert!(t.elapsed() < Duration::from_secs(5));
+        polite.wait().unwrap();
+        assert!(!stubborn.wait().unwrap().success());
+        assert!(d.path().join("a.asked").exists());
+        assert!(d.path().join("b.asked").exists());
+    }
+
     #[test]
     fn cancelling_stops_the_agent_promptly() {
         let d = tempfile::tempdir().unwrap();
@@ -637,6 +702,50 @@ fn going_back_to_an_earlier_metric_restores_its_log() {
     assert_eq!(s.best_branch.as_deref(), Some("research/exp-1"));
     assert!(!out.contains("baseline:"), "{out}");
     assert_eq!(load_log(d.path()), before);
+}
+
+#[test]
+fn experiments_of_another_metric_do_not_use_up_max_experiments() {
+    let d = repo();
+    let mut a = brief();
+    a.patience = 1;
+    a.max_experiments = 3;
+    run(d.path(), &a, vec!["9"]);
+
+    let mut other = a.clone();
+    other.direction = Direction::Min;
+    other.patience = 5;
+    let (s, out) = run(d.path(), &other, vec!["same", "same", "8"]);
+    assert_eq!(s.best_branch.as_deref(), Some("research/exp-3"), "{out}");
+
+    a.patience = 10;
+    let (s, out) = run(d.path(), &a, vec!["same", "same"]);
+    assert_eq!(s.experiments, 3, "{out}");
+    assert!(s.stop.contains("maxExperiments"), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_eval_that_exits_takes_its_background_processes_along() {
+    let d = tempfile::tempdir().unwrap();
+    let mut b = brief();
+    b.eval_cmd = "(i=0; while [ $i -lt 100 ]; do echo x >> beat; sleep 0.1; i=$((i+1)); done) \
+                  >/dev/null 2>&1 & sleep 0.3; echo METRIC: 1"
+        .into();
+    let m = run_eval(
+        d.path(),
+        &b,
+        &d.path().join("eval.log"),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(m, Some(1.0));
+    let size = || std::fs::metadata(d.path().join("beat")).map_or(0, |m| m.len());
+    std::thread::sleep(Duration::from_millis(300));
+    let before = size();
+    assert!(before > 0, "the background process never ran");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(before, size(), "the background process is still running");
 }
 
 #[test]

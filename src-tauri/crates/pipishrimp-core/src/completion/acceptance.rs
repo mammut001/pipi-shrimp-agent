@@ -6,6 +6,7 @@
 use super::contract::{AcceptanceCommand, DEFAULT_ACCEPTANCE_TIMEOUT_MS};
 use serde::{Deserialize, Serialize};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -141,38 +142,54 @@ fn blocked(command: &str, detail: String) -> AcceptanceCommandResult {
     }
 }
 
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R) -> String {
-    let half = MAX_CAPTURE_BYTES / 2;
-    let mut head = Vec::new();
-    let mut tail: Vec<u8> = Vec::new();
-    let mut omitted = 0usize;
+/// What one output stream has produced so far, shared with its reader so that it survives the
+/// reader being abandoned.
+#[derive(Default)]
+struct Capture {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    omitted: usize,
+}
+
+impl Capture {
+    fn push(&mut self, mut bytes: &[u8]) {
+        let half = MAX_CAPTURE_BYTES / 2;
+        if self.head.len() < half {
+            let take = bytes.len().min(half - self.head.len());
+            self.head.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+        }
+        // Past the head: keep the last `half` bytes, counting what falls out.
+        self.tail.extend_from_slice(bytes);
+        if self.tail.len() > half {
+            let drop = self.tail.len() - half;
+            self.tail.drain(..drop);
+            self.omitted += drop;
+        }
+    }
+
+    fn text(&self) -> String {
+        let mut out = String::from_utf8_lossy(&self.head).into_owned();
+        if self.omitted > 0 {
+            out.push_str(&format!("\n... [{} bytes omitted] ...\n", self.omitted));
+        }
+        out.push_str(&String::from_utf8_lossy(&self.tail));
+        out
+    }
+}
+
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R, into: Arc<Mutex<Capture>>) {
     let mut chunk = [0u8; 8192];
     loop {
         match r.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                let mut bytes = &chunk[..n];
-                if head.len() < half {
-                    let take = bytes.len().min(half - head.len());
-                    head.extend_from_slice(&bytes[..take]);
-                    bytes = &bytes[take..];
-                }
-                // Past the head: keep the last `half` bytes, counting what falls out.
-                tail.extend_from_slice(bytes);
-                if tail.len() > half {
-                    let drop = tail.len() - half;
-                    tail.drain(..drop);
-                    omitted += drop;
+                if let Ok(mut capture) = into.lock() {
+                    capture.push(&chunk[..n]);
                 }
             }
         }
     }
-    let mut out = String::from_utf8_lossy(&head).into_owned();
-    if omitted > 0 {
-        out.push_str(&format!("\n... [{omitted} bytes omitted] ...\n"));
-    }
-    out.push_str(&String::from_utf8_lossy(&tail));
-    out
 }
 
 /// Process groups of the acceptance commands running now, so a host that is about to exit can
@@ -212,13 +229,28 @@ impl Drop for Running {
     }
 }
 
-async fn drain(mut task: tokio::task::JoinHandle<String>) -> String {
-    match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
-        Ok(r) => r.unwrap_or_default(),
-        Err(_) => {
-            task.abort();
-            String::new()
+/// A reader of one output stream, and what it has read.
+struct Stream {
+    task: tokio::task::JoinHandle<()>,
+    capture: Arc<Mutex<Capture>>,
+}
+
+impl Stream {
+    fn read<R: tokio::io::AsyncRead + Unpin + Send + 'static>(r: R) -> Self {
+        let capture = Arc::new(Mutex::new(Capture::default()));
+        let task = tokio::spawn(read_capped(r, capture.clone()));
+        Self { task, capture }
+    }
+
+    /// Wait briefly for the end of the stream, then take what there is.
+    async fn drain(mut self) -> String {
+        if tokio::time::timeout(Duration::from_secs(2), &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
         }
+        self.capture.lock().map(|c| c.text()).unwrap_or_default()
     }
 }
 
@@ -256,9 +288,11 @@ async fn run_one(
             )
         }
     };
-    let _running = child.id().map(Running::new);
-    let out_task = tokio::spawn(read_capped(child.stdout.take().unwrap()));
-    let err_task = tokio::spawn(read_capped(child.stderr.take().unwrap()));
+    // Taken now: `id()` is `None` once the child has been waited for.
+    let pid = child.id();
+    let _running = pid.map(Running::new);
+    let out = Stream::read(child.stdout.take().unwrap());
+    let err = Stream::read(child.stderr.take().unwrap());
 
     let never = CancellationToken::new();
     let cancel = cancel.unwrap_or(&never);
@@ -272,19 +306,21 @@ async fn run_one(
         _ = tokio::time::sleep(timeout) => End::TimedOut,
         _ = cancel.cancelled() => End::Cancelled,
     };
-    if !matches!(end, End::Exited(_)) {
-        #[cfg(unix)]
-        if let Some(pid) = child.id() {
-            // SAFETY: plain kill(2) on the process group we created above (pgid == pid).
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
+    // However it ended, nothing it started stays behind: a server left running would keep its
+    // port, and the next run of this check would test the old one.
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        // SAFETY: plain kill(2) on the process group we created above (pgid == pid).
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
         }
+    }
+    if !matches!(end, End::Exited(_)) {
         let _ = child.kill().await;
     }
-    // A background process the command left running can still hold the pipes: never wait long.
-    let stdout = drain(out_task).await;
-    let stderr = drain(err_task).await;
+    // A process that left the group (`setsid`) can still hold the pipes: never wait long.
+    let stdout = out.drain().await;
+    let stderr = err.drain().await;
     let duration_ms = started.elapsed().as_millis() as u64;
     let (status, exit_code, detail) = match end {
         End::Exited(Ok(s)) => match s.code() {
@@ -437,6 +473,36 @@ mod tests {
         assert!(r[0].duration_ms < 4500, "took {} ms", r[0].duration_ms);
     }
 
+    /// A server left in the background must not answer the next run of the check.
+    #[tokio::test]
+    async fn a_command_that_exits_takes_its_background_processes_along() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = AcceptanceCommand::new(
+            "(i=0; while [ $i -lt 100 ]; do echo x >> beat; sleep 0.1; i=$((i+1)); done) \
+             >/dev/null 2>&1 & sleep 0.3",
+        );
+        let r = run_acceptance_commands(&[cmd], &deps(dir.path())).await;
+        assert_eq!(r[0].status, AcceptanceRunStatus::Pass);
+        let size = || std::fs::metadata(dir.path().join("beat")).map_or(0, |m| m.len());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = size();
+        assert!(before > 0, "the background process never ran");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(before, size(), "the background process is still running");
+    }
+
+    /// `setsid` leaves the group, so it survives and keeps the pipes open.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn output_is_kept_when_a_detached_process_holds_the_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = AcceptanceCommand::new("setsid sleep 8 & sleep 0.3; echo hi; echo oops >&2");
+        let r = run_acceptance_commands(&[cmd], &deps(dir.path())).await;
+        assert_eq!(r[0].status, AcceptanceRunStatus::Pass);
+        assert_eq!(r[0].stdout.trim(), "hi");
+        assert_eq!(r[0].stderr.trim(), "oops");
+    }
+
     fn result(
         command: &str,
         status: AcceptanceRunStatus,
@@ -539,11 +605,15 @@ mod tests {
         assert!(!note.contains("detail:"), "{note}");
     }
 
+    async fn read_all(bytes: Vec<u8>) -> String {
+        Stream::read(std::io::Cursor::new(bytes)).drain().await
+    }
+
     #[tokio::test]
     async fn a_long_stream_keeps_its_start_and_its_end() {
         let big: String = (0..40_000).map(|i| format!("line {i}\n")).collect();
         assert!(big.len() > 2 * MAX_CAPTURE_BYTES);
-        let got = read_capped(std::io::Cursor::new(big.clone().into_bytes())).await;
+        let got = read_all(big.clone().into_bytes()).await;
         assert!(got.starts_with("line 0\n"), "start");
         assert!(
             got.ends_with("line 39999\n"),
@@ -552,7 +622,7 @@ mod tests {
         assert!(got.contains("bytes omitted"));
         assert!(got.len() <= MAX_CAPTURE_BYTES + 64);
         // A short stream is returned whole.
-        let small = read_capped(std::io::Cursor::new(b"ok\n".to_vec())).await;
+        let small = read_all(b"ok\n".to_vec()).await;
         assert_eq!(small, "ok\n");
     }
 

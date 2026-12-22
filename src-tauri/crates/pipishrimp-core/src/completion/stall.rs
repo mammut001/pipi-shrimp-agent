@@ -2,6 +2,9 @@
 pub struct StallSignalInput {
     pub tool_names: Vec<String>,
     pub files_changed: Vec<String>,
+    /// An empty `files_changed` means no progress: the model was asked for a delivery report
+    /// and no file was written this turn.
+    pub expects_files: bool,
     pub tool_rounds_used: u32,
     pub tool_rounds_max: u32,
 }
@@ -26,7 +29,8 @@ pub fn detect_stall(input: &StallSignalInput) -> StallSignal {
             ));
         }
     }
-    if n > 0 && input.files_changed.is_empty() && input.tool_rounds_used >= 2 {
+    if input.expects_files && n > 0 && input.files_changed.is_empty() && input.tool_rounds_used >= 2
+    {
         reasons.push("no_file_progress: many tool rounds, but files_changed in the delivery block is still empty.".into());
     }
     if input.tool_rounds_max > 0 && input.tool_rounds_used + 1 >= input.tool_rounds_max && n > 0 {
@@ -56,6 +60,7 @@ mod tests {
         StallSignalInput {
             tool_names: tools.iter().map(|s| s.to_string()).collect(),
             files_changed: files.iter().map(|s| s.to_string()).collect(),
+            expects_files: true,
             tool_rounds_used: used,
             tool_rounds_max: max,
         }
@@ -67,6 +72,13 @@ mod tests {
         assert!(s.stalled);
         assert!(s.reasons[0].starts_with("stalled_tools"));
         assert!(!detect_stall(&input(&["a", "b", "b"], &["f"], 1, 50)).stalled);
+    }
+
+    #[test]
+    fn an_empty_file_list_nobody_asked_for_is_not_a_stall() {
+        let mut i = input(&["a", "b"], &[], 3, 50);
+        i.expects_files = false;
+        assert!(!detect_stall(&i).stalled);
     }
 
     #[test]

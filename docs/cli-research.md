@@ -55,7 +55,7 @@ pipishrimp research run --model claude-haiku-5-5   # cheaper experiment agents f
    warnings, errors), not just the number.
 3. Better than the best by more than `minDelta` -> the branch is kept and becomes the new base. Otherwise the
    worktree and branch are deleted and the next experiment starts again from the best version.
-4. Stops at `patience` experiments in a row without improvement (the plateau), at `maxExperiments`, or on Ctrl-C. An interrupted experiment is not logged and does not count toward patience. An agent step or eval that exceeds `agentTimeoutSecs` / `evalTimeoutSecs` is killed (with everything it started) and counts as a failed experiment.
+4. Stops at `patience` experiments in a row without improvement (the plateau), at `maxExperiments`, or on Ctrl-C. `maxExperiments` counts the experiments in the current log, so those run for another metric do not use it up. An interrupted experiment is not logged and does not count toward patience. An agent step or eval that exceeds `agentTimeoutSecs` / `evalTimeoutSecs` is killed (with everything it started) and counts as a failed experiment. A stopped agent first gets SIGTERM and about 2 seconds to end the commands it is running, then SIGKILL. What an eval leaves running in the background (a server under test) is stopped when the eval ends, so it cannot be measured by the next one.
 
 Your checkout is never touched (experiments branch from the last commit; uncommitted changes are not included,
 and you get a note if there are any, untracked files included: commit what the eval needs). State is in `.pipishrimp/research/` (kept out of `git status` through
