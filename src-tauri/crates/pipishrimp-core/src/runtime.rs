@@ -1764,6 +1764,24 @@ impl TurnCtx {
             let Some(contract) = self.options.completion.clone() else {
                 return Outcome::Done;
             };
+            // The check must see what the workers leave behind: wait for them here, and let
+            // the model answer their results first. The turn slot is held, so no automatic
+            // continuation can take them meanwhile.
+            if self.orch {
+                let hub = self.rt.inner.hub.clone();
+                if !hub.wait_idle(&self.state.id, &self.cancel).await {
+                    return Outcome::Cancelled;
+                }
+                if let Some((block, n)) = hub.take_results_message(&self.state.id) {
+                    self.emitter.emit(Event::StatusUpdate {
+                        message: format!("{n} agent result(s) {AGENT_RESULTS_DELIVERED}"),
+                    });
+                    if let Err(e) = self.persist(ChatMessage::user(block)).await {
+                        return Outcome::Failed(e);
+                    }
+                    continue;
+                }
+            }
 
             self.emitter.emit(Event::CompletionUpdate {
                 state: CompletionState::Verifying,
@@ -1891,6 +1909,21 @@ impl TurnCtx {
         *ledger = append_completion_ledger_entry(current, entry);
     }
 
+    /// Count one request's provider-reported usage into the turn's.
+    fn add_usage(&mut self, u: TokenUsage, prompt_raw_len: usize) {
+        if u.input_tokens > 0 {
+            self.last_prompt = Some((u.input_tokens, prompt_raw_len));
+        }
+        self.usage.input_tokens += u.input_tokens;
+        self.usage.output_tokens += u.output_tokens;
+        self.usage.cache_read_tokens += u.cache_read_tokens;
+        self.usage.cache_write_tokens += u.cache_write_tokens;
+        self.usage.cache_write_1h_tokens += u.cache_write_1h_tokens;
+        if u.model.is_some() {
+            self.usage.model = u.model;
+        }
+    }
+
     /// Model call -> tools -> model call ... until the model stops requesting tools.
     async fn model_loop(&mut self) -> LoopEnd {
         let max_rounds = self
@@ -1992,10 +2025,11 @@ impl TurnCtx {
             };
             let prompt_raw_len = self.ctx.raw.len();
             let llm = self.deps().llm.clone();
+            let abandoned = Arc::<Mutex<Option<TokenUsage>>>::default();
             let stream = tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => return LoopEnd::Cancelled,
-                r = llm.stream_chat(request) => match r {
+                r = ABANDONED_USAGE.scope(abandoned.clone(), llm.stream_chat(request)) => match r {
                     Ok(s) => s,
                     Err(e) => return LoopEnd::Failed(format!("model request failed: {e}")),
                 },
@@ -2040,22 +2074,17 @@ impl TurnCtx {
                         }
                         calls.push(c);
                     }
-                    Some(Ok(LlmChunk::Usage(u))) => {
-                        if u.input_tokens > 0 {
-                            self.last_prompt = Some((u.input_tokens, prompt_raw_len));
-                        }
-                        self.usage.input_tokens += u.input_tokens;
-                        self.usage.output_tokens += u.output_tokens;
-                        self.usage.cache_read_tokens += u.cache_read_tokens;
-                        self.usage.cache_write_tokens += u.cache_write_tokens;
-                        self.usage.cache_write_1h_tokens += u.cache_write_1h_tokens;
-                        if u.model.is_some() {
-                            self.usage.model = u.model;
-                        }
-                    }
+                    Some(Ok(LlmChunk::Usage(u))) => self.add_usage(u, prompt_raw_len),
                 }
             }
             drop(stream);
+            // Dropping a stream is what puts a cancelled request's usage in the slot.
+            if cancelled {
+                let unsent = abandoned.lock().unwrap().take();
+                if let Some(u) = unsent {
+                    self.add_usage(u, prompt_raw_len);
+                }
+            }
             if out_of_rounds {
                 // Not run, not announced and not stored: history has no unanswered call.
                 calls.clear();

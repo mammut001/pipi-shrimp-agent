@@ -560,7 +560,9 @@ mod tests {
         .expect_err("error event should fail the stream");
         assert!(err.to_string().contains("overloaded_error"), "{err}");
         let usage = sink.usage_events();
-        assert_eq!(usage.len(), 1, "{usage:?}");
+        // At message_start, and again when the stream fails.
+        assert_eq!(usage.len(), 2, "{usage:?}");
+        assert_eq!(usage[0], usage[1]);
         assert_eq!(usage[0]["input_tokens"], 47);
         assert_eq!(usage[0]["cache_read_tokens"], 30);
         assert_eq!(usage[0]["cache_write_tokens"], 5);

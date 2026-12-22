@@ -151,6 +151,8 @@ impl ProviderAdapter for AnthropicAdapter {
                     ctx.usage.cache_read_tokens = cache_read_tokens(usage);
                     ctx.usage.cache_write_tokens = cache_write_tokens(usage);
                     ctx.usage.cache_write_1h_tokens = cache_write_1h_tokens(usage);
+                    // Reported now too: a cancel during the reply leaves no later chance.
+                    ctx.emit_usage();
                 }
             }
             "content_block_delta" => {
@@ -260,8 +262,7 @@ impl ProviderAdapter for AnthropicAdapter {
         let artifacts = detect_artifacts(&ctx.content);
 
         if ctx.finish_reason.is_none() {
-            // `message_start` does not emit usage on its own; send any provider-reported
-            // total before filling in estimates below.
+            // Send the latest provider-reported total before filling in estimates below.
             ctx.emit_usage_on_failure();
         }
 

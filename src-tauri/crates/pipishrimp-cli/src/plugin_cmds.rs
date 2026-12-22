@@ -59,7 +59,12 @@ pub fn reserved_commands() -> Vec<String> {
 
 /// Registry for this process: honours `PIPISHRIMP_NO_PLUGINS` (set by `--no-plugins`).
 pub fn load_registry() -> PluginRegistry {
-    PluginRegistry::load(LoadOptions::new(CLI_VERSION, reserved_commands()))
+    PluginRegistry::load(load_options())
+}
+
+/// The options [`load_registry`] uses: the current folder is the project.
+pub fn load_options() -> LoadOptions {
+    LoadOptions::new(CLI_VERSION, reserved_commands())
 }
 
 /// Autocomplete entries for the TUI. A command another plugin also defines is only reachable as

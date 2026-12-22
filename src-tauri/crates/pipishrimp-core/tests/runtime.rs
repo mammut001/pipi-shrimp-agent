@@ -3063,3 +3063,69 @@ async fn the_next_turn_may_be_sent_the_moment_a_turn_completes() {
         while !matches!(rx.recv().await.unwrap().event, Event::TurnComplete { .. }) {}
     }
 }
+
+/// A reply that never ends; like the real client it hands the reported usage over when dropped.
+struct AbandonedLlm;
+
+struct LeaveUsage(Arc<std::sync::Mutex<Option<TokenUsage>>>);
+
+impl Drop for LeaveUsage {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = Some(TokenUsage {
+            input_tokens: 500,
+            output_tokens: 3,
+            model: Some("m".into()),
+            ..Default::default()
+        });
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmClient for AbandonedLlm {
+    async fn stream_chat(&self, _: ChatRequest) -> anyhow::Result<LlmStream> {
+        use futures::StreamExt;
+        let guard = LeaveUsage(ABANDONED_USAGE.try_with(Arc::clone)?);
+        Ok(
+            futures::stream::iter([Ok(LlmChunk::Text("partial".into()))])
+                .chain(futures::stream::pending())
+                .map(move |c| {
+                    let _ = &guard;
+                    c
+                })
+                .boxed(),
+        )
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_request_still_counts_its_reported_usage() {
+    let rt = SessionRuntime::new(
+        RuntimeDeps {
+            llm: Arc::new(AbandonedLlm),
+            tools: Arc::new(echo_tools()),
+            store: Arc::new(pipishrimp_core::mock::MemoryStore::new()),
+            permissions: Arc::new(PolicyGate),
+        },
+        RuntimeConfig::default(),
+    );
+    let sid = rt
+        .create_session(pipishrimp_protocol::SessionCreateParams {
+            title: None,
+            project_folder: None,
+            model: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    let mut rx = rt.subscribe();
+    rt.send_turn(&sid, "go", allow_all()).await.unwrap();
+    wait_for(&mut rx, &sid, |e| matches!(e, Event::TextDelta { .. })).await;
+    assert!(rt.cancel_turn(&sid, None));
+    let ev = collect_turn(&mut rx, &sid).await;
+    match &ev.last().unwrap().event {
+        Event::TurnComplete {
+            token_usage: Some(u),
+        } => assert_eq!((u.input_tokens, u.output_tokens), (500, 3)),
+        e => panic!("{e:?}"),
+    }
+}

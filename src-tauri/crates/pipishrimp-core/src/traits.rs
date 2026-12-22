@@ -108,6 +108,12 @@ pub enum LlmChunk {
 
 pub type LlmStream = BoxStream<'static, anyhow::Result<LlmChunk>>;
 
+tokio::task_local! {
+    /// Where a client leaves the provider-reported usage of a request whose stream is dropped
+    /// before its end (a cancel). Set around `LlmClient::stream_chat`.
+    pub static ABANDONED_USAGE: Arc<std::sync::Mutex<Option<TokenUsage>>>;
+}
+
 #[async_trait]
 pub trait LlmClient: Send + Sync {
     /// Start a streaming chat completion. Dropping the stream aborts the request.

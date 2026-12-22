@@ -25,6 +25,8 @@ pub struct ContextLoader {
     /// Enabled plugins (skills, commands). Loaded once at start; independent of
     /// `--no-context-files`, controlled by `--no-plugins` / `PIPISHRIMP_NO_PLUGINS`.
     plugins: pipishrimp_plugins::PluginRegistry,
+    /// How `plugins` was loaded, to load it again for another folder.
+    plugin_options: Option<pipishrimp_plugins::LoadOptions>,
 }
 
 impl ContextLoader {
@@ -37,8 +39,27 @@ impl ContextLoader {
             (false, Some(cwd)) => Self::with_options(DiscoverOptions::from_env(cwd)),
             _ => Self::default(),
         };
-        me.plugins = crate::plugin_cmds::load_registry();
+        me.set_plugin_options(crate::plugin_cmds::load_options());
         me
+    }
+
+    /// Load the plugins with `options`, and keep them for [`move_to`](Self::move_to).
+    pub fn set_plugin_options(&mut self, options: pipishrimp_plugins::LoadOptions) {
+        self.plugins = pipishrimp_plugins::PluginRegistry::load(options.clone());
+        self.plugin_options = Some(options);
+    }
+
+    /// Take context files and project commands from `folder` instead. What is switched off
+    /// (`--no-context-files`, `--no-plugins`) stays off.
+    pub fn move_to(&mut self, folder: &std::path::Path) {
+        if let Some(o) = &mut self.opts {
+            o.cwd = folder.to_path_buf();
+            self.found = discover(o);
+        }
+        if let Some(mut o) = self.plugin_options.take() {
+            o.workdir = Some(folder.to_path_buf());
+            self.set_plugin_options(o);
+        }
     }
 
     /// Plugin skills and slash commands for this client (see `PluginRegistry::expand_command`).
@@ -64,6 +85,7 @@ impl ContextLoader {
             opts: Some(opts),
             found,
             plugins: Default::default(),
+            plugin_options: None,
         }
     }
 

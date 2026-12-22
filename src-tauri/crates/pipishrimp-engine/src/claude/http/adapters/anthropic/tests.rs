@@ -134,7 +134,10 @@ fn finalize_stream_without_finish_reason_emits_message_start_usage_before_estima
         .iter()
         .filter(|(event, _)| event == "claude-usage")
         .collect();
-    assert_eq!(usages.len(), 1, "{emitted:?}");
-    assert_eq!(usages[0].1["input_tokens"], 17);
-    assert_eq!(usages[0].1["output_tokens"], 0);
+    // At message_start, and again when the stream ends early.
+    assert_eq!(usages.len(), 2, "{emitted:?}");
+    for usage in usages {
+        assert_eq!(usage.1["input_tokens"], 17);
+        assert_eq!(usage.1["output_tokens"], 0);
+    }
 }

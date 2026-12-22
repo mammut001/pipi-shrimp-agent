@@ -457,6 +457,30 @@ impl Orchestrator {
         true
     }
 
+    /// Wait until no worker of `sid` is running. `false`: `cancel` fired first.
+    pub(crate) async fn wait_idle(&self, sid: &str, cancel: &CancellationToken) -> bool {
+        let mut rx = self.tick.subscribe();
+        loop {
+            rx.borrow_and_update();
+            if self
+                .list(sid)
+                .iter()
+                .all(|a| a.status != AgentStatus::Running)
+            {
+                return true;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return false,
+                r = rx.changed() => {
+                    if r.is_err() {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
     /// Drain undelivered worker results into one model-facing message.
     pub(crate) fn take_results_message(&self, sid: &str) -> Option<(String, usize)> {
         let mut st = self.state.lock().unwrap();

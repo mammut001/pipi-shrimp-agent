@@ -11,7 +11,7 @@
 use crate::provider::{ProviderConfig, ProviderStyle, SharedProvider};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use pipishrimp_core::{ChatRequest, LlmChunk, LlmClient, LlmStream, Role};
+use pipishrimp_core::{ChatRequest, LlmChunk, LlmClient, LlmStream, Role, ABANDONED_USAGE};
 use pipishrimp_engine::claude::http::executor::{
     build_streaming_http_client, send_streaming_request,
 };
@@ -127,11 +127,26 @@ impl EventSink for ChannelSink {
     }
 }
 
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+struct AbortOnDrop {
+    task: tokio::task::JoinHandle<()>,
+    sink: Arc<ChannelSink>,
+    /// The caller's [`ABANDONED_USAGE`] slot, when it set one.
+    abandoned: Option<Arc<Mutex<Option<TokenUsage>>>>,
+    model: String,
+}
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
+        // Every finished or failed attempt has emptied the stash: what is left was never sent.
+        let Some(slot) = &self.abandoned else { return };
+        let Some(mut usage) = self.sink.usage.lock().unwrap().take() else {
+            return;
+        };
+        if reported(&usage) {
+            usage.model.get_or_insert_with(|| self.model.clone());
+            *slot.lock().unwrap() = Some(usage);
+        }
     }
 }
 
@@ -411,6 +426,8 @@ impl LlmClient for EngineLlmClient {
             usage: Mutex::new(None),
         });
         let http = self.http.clone();
+        let abandoned = ABANDONED_USAGE.try_with(Arc::clone).ok();
+        let (guard_sink, guard_model) = (sink.clone(), model.clone());
 
         let effort = request.effort.clone();
         let send = EXTRA_TOOLS.scope(extra_tools, async move {
@@ -503,7 +520,12 @@ impl LlmClient for EngineLlmClient {
         // The turn's thinking effort (`ChatRequest::effort`) for the engine's request body.
         let handle = tokio::spawn(REQUEST_EFFORT.scope(effort, send));
 
-        let guard = AbortOnDrop(handle);
+        let guard = AbortOnDrop {
+            task: handle,
+            sink: guard_sink,
+            abandoned,
+            model: guard_model,
+        };
         Ok(Box::pin(futures::stream::unfold(
             (rx, guard),
             |(mut rx, guard)| async move { rx.recv().await.map(|item| (item, (rx, guard))) },
@@ -1562,5 +1584,42 @@ mod tests {
         assert_eq!(m[2].tool_call_id.as_deref(), Some("c1"));
         assert_eq!(m[2].content, "__TOOL_RESULT__:c1:out");
         assert_eq!(m[1].tool_calls.as_ref().unwrap()[0].tool_call_id, "c1");
+    }
+
+    #[tokio::test]
+    async fn dropping_an_anthropic_reply_leaves_its_reported_usage() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 8192];
+            let _ = socket.read(&mut request).await;
+            let reply = concat!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+                r#"data: {"type":"message_start","message":{"id":"m","model":"test-model","usage":{"input_tokens":17,"output_tokens":0}}}"#,
+                "\n\n",
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"half"}}"#,
+                "\n\n",
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            // The reply stays open until the test ends.
+            std::future::pending::<()>().await;
+            drop(socket);
+        });
+        let c = client(
+            ProviderStyle::Anthropic,
+            "anthropic",
+            format!("http://{addr}/v1"),
+        );
+        let slot = Arc::new(Mutex::new(None));
+        let mut s = ABANDONED_USAGE
+            .scope(slot.clone(), c.stream_chat(req()))
+            .await
+            .unwrap();
+        assert!(matches!(s.next().await, Some(Ok(LlmChunk::Text(_)))));
+        drop(s);
+        let usage: TokenUsage = slot.lock().unwrap().take().expect("usage left behind");
+        assert_eq!(usage.input_tokens, 17);
     }
 }

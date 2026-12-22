@@ -2821,3 +2821,73 @@ async fn an_agent_chosen_as_a_role_model_runs_that_agent_with_its_model() {
         "broken\n"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acceptance_waits_for_workers_and_checks_after_their_results() {
+    use pipishrimp_core::completion::{AcceptanceCommand, CompletionContract};
+    use pipishrimp_protocol::CompletionState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = rig(script(vec![
+        tools(&[(
+            "s1",
+            "spawn_agent",
+            json!({"role":"code","task":"GATE job"}),
+        )]),
+        text("spawned, ending my turn"),
+    ]))
+    .await;
+    r.session =
+        r.rt.create_session(pipishrimp_protocol::SessionCreateParams {
+            title: Some("accept".into()),
+            project_folder: Some(dir.path().to_string_lossy().into_owned()),
+            model: Some("orch-m".into()),
+        })
+        .await
+        .unwrap()
+        .id;
+    let mut o = opts(cfg());
+    o.completion = Some(CompletionContract {
+        require_non_empty: true,
+        require_delivery_report: false,
+        acceptance_commands: vec![AcceptanceCommand::new("test -f done.txt")],
+        max_repair_turns: 0,
+    });
+    let mut rx = r.send("go", o).await;
+    for _ in 0..500 {
+        if r.orch_requests().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Room for a check that does not wait for the worker.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::fs::write(dir.path().join("done.txt"), "x").unwrap();
+    r.open_gate();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    let states: Vec<_> = ev
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::CompletionUpdate { state, .. } => Some(*state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        states,
+        vec![CompletionState::Verifying, CompletionState::Accepted]
+    );
+    let k = kinds(&ev);
+    let done = ev
+        .iter()
+        .position(|e| matches!(e.event, Event::AgentFinished { .. }))
+        .expect("the worker finished inside the turn");
+    let check = k.iter().position(|k| *k == "completion");
+    assert!(check.is_none_or(|c| done < c), "{k:?}");
+    let requests = r.orch_requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2]
+        .messages
+        .iter()
+        .any(|m| m.content.contains("report: GATE job")));
+}

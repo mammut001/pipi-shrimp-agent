@@ -1548,10 +1548,8 @@ async fn run_json_shutdown(
 
 #[cfg(unix)]
 fn exit_on_signal(
-    json_stop: Option<(
-        pipishrimp_cli::headless::Interrupt,
-        tokio::sync::oneshot::Receiver<()>,
-    )>,
+    interrupt: pipishrimp_cli::headless::Interrupt,
+    done_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
     use tokio::signal::unix::{signal, SignalKind};
     let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
@@ -1582,31 +1580,24 @@ fn exit_on_signal(
             &mut std::io::stderr(),
             format!("\ninterrupted ({name}); resume with: {resume}\n").as_bytes(),
         );
-        if let Some((interrupt, done_rx)) = json_stop {
-            interrupt.trigger(code, name);
-            // Exit within about a second even if stdout is blocked on a single-core runtime.
-            let _ = run_json_shutdown(
-                done_rx,
-                code,
-                std::time::Duration::from_millis(700),
-                kill_all_children,
-                || kill_all_children_within(std::time::Duration::from_millis(500)),
-                exit_now,
-            )
-            .await;
-        } else {
-            kill_all_children();
-            std::process::exit(code);
-        }
+        interrupt.trigger(code, name);
+        // Exit within about a second even if stdout is blocked on a single-core runtime.
+        let _ = run_json_shutdown(
+            done_rx,
+            code,
+            std::time::Duration::from_millis(700),
+            kill_all_children,
+            || kill_all_children_within(std::time::Duration::from_millis(500)),
+            exit_now,
+        )
+        .await;
     });
 }
 
 #[cfg(not(unix))]
 fn exit_on_signal(
-    _json_stop: Option<(
-        pipishrimp_cli::headless::Interrupt,
-        tokio::sync::oneshot::Receiver<()>,
-    )>,
+    _interrupt: pipishrimp_cli::headless::Interrupt,
+    _done_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
 }
 
@@ -1665,21 +1656,15 @@ async fn run(
             return setup_failed(EXIT_USAGE, e.to_string());
         }
     };
-    let (interrupt, done_tx) = if json {
-        let sig = pipishrimp_cli::headless::Interrupt::new();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        exit_on_signal(Some((sig.clone(), rx)));
-        (Some(sig), Some(tx))
-    } else {
-        exit_on_signal(None);
-        (None, None)
-    };
+    // Without `--json` too: the run has to cancel its turn so the spent usage is stored.
+    let interrupt = pipishrimp_cli::headless::Interrupt::new();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    exit_on_signal(interrupt.clone(), done_rx);
     let setup_or_interrupt = |code: i32, msg: String| {
-        if let Some(sig) = interrupt
-            .as_ref()
-            .and_then(pipishrimp_cli::headless::Interrupt::get)
-        {
-            pipishrimp_cli::headless::write_interrupted_record(&mut std::io::stdout(), sig, 0);
+        if let Some(sig) = interrupt.get() {
+            if json {
+                pipishrimp_cli::headless::write_interrupted_record(&mut std::io::stdout(), sig, 0);
+            }
             return sig.code;
         }
         setup_failed(code, msg)
@@ -1700,11 +1685,10 @@ async fn run(
             return code;
         }
     };
-    if let Some(sig) = interrupt
-        .as_ref()
-        .and_then(pipishrimp_cli::headless::Interrupt::get)
-    {
-        pipishrimp_cli::headless::write_interrupted_record(&mut std::io::stdout(), sig, 0);
+    if let Some(sig) = interrupt.get() {
+        if json {
+            pipishrimp_cli::headless::write_interrupted_record(&mut std::io::stdout(), sig, 0);
+        }
         drop(done_tx);
         return sig.code;
     }
@@ -1729,7 +1713,7 @@ async fn run(
         session,
         append_system_prompt,
         images,
-        interrupt: interrupt.clone(),
+        interrupt: Some(interrupt.clone()),
         pipe_check: pipishrimp_cli::headless::default_pipe_check(),
         ..RunOptions::new(prompt, permission_mode)
     };
@@ -1744,7 +1728,7 @@ async fn run(
     // The turn was not cancelled: it may have started another command since the first kill, and
     // returning from here can end the process before the signal task gets to kill again.
     #[cfg(unix)]
-    if interrupt.as_ref().is_some_and(|i| i.get().is_some()) {
+    if interrupt.get().is_some() {
         kill_all_children();
     }
     drop(done_tx);
