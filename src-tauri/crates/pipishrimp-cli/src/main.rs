@@ -1530,7 +1530,10 @@ async fn run(
         (None, None)
     };
     let setup_or_interrupt = |code: i32, msg: String| {
-        if let Some(sig) = interrupt.as_ref().and_then(pipishrimp_cli::headless::Interrupt::get) {
+        if let Some(sig) = interrupt
+            .as_ref()
+            .and_then(pipishrimp_cli::headless::Interrupt::get)
+        {
             pipishrimp_cli::headless::write_interrupted_record(&mut std::io::stdout(), sig, 0);
             return sig.code;
         }
@@ -1552,7 +1555,10 @@ async fn run(
             return code;
         }
     };
-    if let Some(sig) = interrupt.as_ref().and_then(pipishrimp_cli::headless::Interrupt::get) {
+    if let Some(sig) = interrupt
+        .as_ref()
+        .and_then(pipishrimp_cli::headless::Interrupt::get)
+    {
         pipishrimp_cli::headless::write_interrupted_record(&mut std::io::stdout(), sig, 0);
         drop(done_tx);
         return sig.code;

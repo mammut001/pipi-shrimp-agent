@@ -2367,7 +2367,8 @@ async fn worker_finished_during_compact_triggers_auto_continue() {
 
     let rt_compact = rt.clone();
     let sid_compact = sid.clone();
-    let compact_task = tokio::spawn(async move { rt_compact.compact_session(&sid_compact, None).await });
+    let compact_task =
+        tokio::spawn(async move { rt_compact.compact_session(&sid_compact, None).await });
     tokio::time::timeout(Duration::from_secs(2), llm.entered.notified())
         .await
         .expect("compaction never reached the model");
@@ -2389,7 +2390,11 @@ async fn worker_finished_during_compact_triggers_auto_continue() {
     wait_for(&mut rx, &sid, |e| matches!(e, Event::TurnComplete { .. })).await;
     let reqs = router.requests.lock().unwrap();
     let orch_reqs: Vec<_> = reqs.iter().filter(|r| is_orch(r)).collect();
-    assert_eq!(orch_reqs.len(), 3, "continuation turn must run after compaction");
+    assert_eq!(
+        orch_reqs.len(),
+        3,
+        "continuation turn must run after compaction"
+    );
     let last_user = orch_reqs[2]
         .messages
         .iter()
@@ -2445,22 +2450,27 @@ async fn worker_finished_during_undo_triggers_auto_continue() {
     let folder = work.path().to_string_lossy().to_string();
     std::fs::write(work.path().join("a.txt"), "original").unwrap();
     let wdir = folder.clone();
-    let tools = Arc::new(MockTools::new().tool(
-        "write_file",
-        false,
-        RiskLevel::Medium,
-        move |c| {
+    let tools = Arc::new(
+        MockTools::new().tool("write_file", false, RiskLevel::Medium, move |c| {
             let v: Value = serde_json::from_str(&c.arguments).unwrap();
             let p = std::path::Path::new(&wdir).join(v["path"].as_str().unwrap());
             std::fs::write(p, v["content"].as_str().unwrap()).unwrap();
             ToolOutput::ok("written")
-        },
-    ));
+        }),
+    );
     let router = Arc::new(Router {
         orch: script(vec![
             tools(&[
-                ("w1", "write_file", json!({"path":"a.txt","content":"changed"})),
-                ("s1", "spawn_agent", json!({"role":"explore","task":"GATE find x"})),
+                (
+                    "w1",
+                    "write_file",
+                    json!({"path":"a.txt","content":"changed"}),
+                ),
+                (
+                    "s1",
+                    "spawn_agent",
+                    json!({"role":"explore","task":"GATE find x"}),
+                ),
             ]),
             text("spawned"),
             text("synthesis"),
@@ -2638,32 +2648,40 @@ async fn delete_session_refuses_while_external_worker_runs() {
         work_dir: Some(repo.path().to_string_lossy().into_owned()),
         cancel: CancellationToken::new(),
     };
-    let spawned1 = r
-        .rt
-        .deps()
-        .tools
-        .execute(
-            &call("x1", "spawn_agent", r#"{"profile":"helper","task":"first"}"#),
-            &ctx,
-        )
-        .await
-        .unwrap();
+    let spawned1 =
+        r.rt.deps()
+            .tools
+            .execute(
+                &call(
+                    "x1",
+                    "spawn_agent",
+                    r#"{"profile":"helper","task":"first"}"#,
+                ),
+                &ctx,
+            )
+            .await
+            .unwrap();
     assert!(!spawned1.is_error, "{}", spawned1.content);
-    let spawned2 = r
-        .rt
-        .deps()
-        .tools
-        .execute(
-            &call("x2", "spawn_agent", r#"{"profile":"helper","task":"second"}"#),
-            &ctx,
-        )
-        .await
-        .unwrap();
+    let spawned2 =
+        r.rt.deps()
+            .tools
+            .execute(
+                &call(
+                    "x2",
+                    "spawn_agent",
+                    r#"{"profile":"helper","task":"second"}"#,
+                ),
+                &ctx,
+            )
+            .await
+            .unwrap();
     assert!(!spawned2.is_error, "{}", spawned2.content);
 
-    wait_for(&mut rx, &r.session, |e| {
-        matches!(e, Event::AgentActivity { summary, .. } if summary.contains("running agy"))
-    })
+    wait_for(
+        &mut rx,
+        &r.session,
+        |e| matches!(e, Event::AgentActivity { summary, .. } if summary.contains("running agy")),
+    )
     .await;
 
     let err = r.rt.delete_session(&r.session).await.unwrap_err();

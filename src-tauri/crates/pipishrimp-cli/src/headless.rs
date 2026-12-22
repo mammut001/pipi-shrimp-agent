@@ -748,7 +748,8 @@ pub async fn run_headless<O: Write, E: Write>(
             // (session_id, call_id) so ids from different sessions never collide.
             match &env.event {
                 Event::ToolCall { tool } => {
-                    if let Some(p) = written_path(&tool.name, &tool.arguments, work_dir.as_deref()) {
+                    if let Some(p) = written_path(&tool.name, &tool.arguments, work_dir.as_deref())
+                    {
                         write_paths.insert((env.session_id.clone(), tool.id.clone()), p);
                     }
                 }
@@ -1147,15 +1148,15 @@ pub async fn run_headless<O: Write, E: Write>(
     if pipe_closed {
         return EXIT_FAILED;
     }
-    let estimate_cost =
-        |cost: &Option<CostSplit>, usage: &Option<pipishrimp_protocol::TokenUsage>| {
-            cost.as_ref()
-                .map(|c| c.orchestrator_usd + c.workers_usd)
-                .or_else(|| {
-                    let u = usage.as_ref()?;
-                    Some(crate::cost::list_price(u.model.as_deref()?)?.usage_cost_usd(u))
-                })
-        };
+    let estimate_cost = |cost: &Option<CostSplit>,
+                         usage: &Option<pipishrimp_protocol::TokenUsage>| {
+        cost.as_ref()
+            .map(|c| c.orchestrator_usd + c.workers_usd)
+            .or_else(|| {
+                let u = usage.as_ref()?;
+                Some(crate::cost::list_price(u.model.as_deref()?)?.usage_cost_usd(u))
+            })
+    };
     // The answer as a person or a script gets it: without the gate's and the goal's control text.
     let shown = |text: &str| {
         let mut t = text.to_string();
@@ -2695,8 +2696,14 @@ more",
 
     #[test]
     fn normalize_path_cleans_dot_segments_lexically() {
-        assert_eq!(normalize_path(Path::new("/a/./b/../c")), PathBuf::from("/a/c"));
-        assert_eq!(normalize_path(Path::new("/../../etc")), PathBuf::from("/etc"));
+        assert_eq!(
+            normalize_path(Path::new("/a/./b/../c")),
+            PathBuf::from("/a/c")
+        );
+        assert_eq!(
+            normalize_path(Path::new("/../../etc")),
+            PathBuf::from("/etc")
+        );
         assert_eq!(normalize_path(Path::new("a/b/../c")), PathBuf::from("a/c"));
         assert_eq!(normalize_path(Path::new("../a")), PathBuf::from("../a"));
         assert_eq!(normalize_path(Path::new(".")), PathBuf::from("."));
@@ -2705,7 +2712,11 @@ more",
             None
         );
         assert_eq!(
-            written_path("write_file", r#"{"path":"~note.txt"}"#, Some(Path::new("/w"))),
+            written_path(
+                "write_file",
+                r#"{"path":"~note.txt"}"#,
+                Some(Path::new("/w"))
+            ),
             Some("~note.txt".to_string())
         );
     }
@@ -2737,7 +2748,11 @@ more",
                     r#"{"path":"./n.txt","old_text":"2","new_text":"3"}"#,
                 ),
                 result("c3", "ok", false),
-                call("c4", "write_file", r#"{"path":"sub/../n.txt","content":"4"}"#),
+                call(
+                    "c4",
+                    "write_file",
+                    r#"{"path":"sub/../n.txt","content":"4"}"#,
+                ),
                 result("c4", "ok", false),
                 call("c5", "write_file", r#"{"path":"~note.txt","content":"5"}"#),
                 result("c5", "ok", false),
@@ -2749,7 +2764,11 @@ more",
                 result("c6", "ok", false),
                 call("c7", "write_file", r#"{"path":"./b.txt","content":"2"}"#),
                 result("c7", "ok", false),
-                call("c8", "write_file", r#"{"path":"~/home_note.txt","content":"7"}"#),
+                call(
+                    "c8",
+                    "write_file",
+                    r#"{"path":"~/home_note.txt","content":"7"}"#,
+                ),
                 result("c8", "ok", false),
                 usage(1, 1),
             ]
@@ -2875,7 +2894,11 @@ more",
         ] {
             let (t, _) = mock::spawn_sessions(vec![
                 o(started("a1", "w1")),
-                o(call("c1", "write_file", r#"{"path":"main.txt","content":"m"}"#)),
+                o(call(
+                    "c1",
+                    "write_file",
+                    r#"{"path":"main.txt","content":"m"}"#,
+                )),
                 w(call(
                     "c1",
                     "write_file",
@@ -2957,7 +2980,8 @@ more",
                             seq: i as u64 + 1,
                             event: ev,
                         };
-                        let msg = serde_json::json!({"jsonrpc":"2.0","method":"event","params":env});
+                        let msg =
+                            serde_json::json!({"jsonrpc":"2.0","method":"event","params":env});
                         w.write_all(format!("{msg}\n").as_bytes()).await.unwrap();
                     }
                 }
@@ -3190,7 +3214,8 @@ more",
                             seq: i as u64 + 1,
                             event: ev,
                         };
-                        let msg = serde_json::json!({"jsonrpc":"2.0","method":"event","params":env});
+                        let msg =
+                            serde_json::json!({"jsonrpc":"2.0","method":"event","params":env});
                         w.write_all(format!("{msg}\n").as_bytes()).await.unwrap();
                     }
                 }

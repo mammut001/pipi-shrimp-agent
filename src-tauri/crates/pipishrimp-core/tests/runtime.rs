@@ -2850,7 +2850,11 @@ async fn cancel_during_write_file_waits_for_write_and_keeps_checkpoint() {
             ]
         }
 
-        async fn execute(&self, call: &pipishrimp_protocol::ToolCall, ctx: &ToolContext) -> anyhow::Result<ToolOutput> {
+        async fn execute(
+            &self,
+            call: &pipishrimp_protocol::ToolCall,
+            ctx: &ToolContext,
+        ) -> anyhow::Result<ToolOutput> {
             if call.name == "write_file" {
                 self.entered.notify_one();
                 ctx.cancel.cancelled().await;
@@ -2876,7 +2880,11 @@ async fn cancel_during_write_file_waits_for_write_and_keeps_checkpoint() {
         entered: Notify::new(),
     });
     let llm = Arc::new(MockLlm::new(vec![MockStep::Chunks(vec![
-        LlmChunk::ToolCall(call("c1", "write_file", r#"{"path":"a.txt","content":"after"}"#)),
+        LlmChunk::ToolCall(call(
+            "c1",
+            "write_file",
+            r#"{"path":"a.txt","content":"after"}"#,
+        )),
         LlmChunk::ToolCall(call("c2", "echo", "{}")),
     ])]));
     let store = Arc::new(pipishrimp_core::mock::MemoryStore::new());
@@ -2927,7 +2935,10 @@ async fn cancel_during_write_file_waits_for_write_and_keeps_checkpoint() {
         &e.event,
         Event::StatusUpdate { message } if message == pipishrimp_core::runtime::TURN_CANCELLED_MESSAGE
     )));
-    assert!(matches!(ev.last().unwrap().event, Event::TurnComplete { .. }));
+    assert!(matches!(
+        ev.last().unwrap().event,
+        Event::TurnComplete { .. }
+    ));
     let stored = store.load_messages(&sid).await.unwrap();
     assert!(stored
         .iter()
@@ -2958,12 +2969,17 @@ async fn cancel_during_write_file_waits_for_write_and_keeps_checkpoint() {
         Event::ToolResult { id, content, is_error: false, .. }
             if id == "c3" && content == "real write result"
     )));
-    assert!(!ev.iter().any(|e| matches!(e.event, Event::ToolsCancelled { .. })));
+    assert!(!ev
+        .iter()
+        .any(|e| matches!(e.event, Event::ToolsCancelled { .. })));
     assert!(ev.iter().any(|e| matches!(
         &e.event,
         Event::StatusUpdate { message } if message == pipishrimp_core::runtime::TURN_CANCELLED_MESSAGE
     )));
-    assert!(matches!(ev.last().unwrap().event, Event::TurnComplete { .. }));
+    assert!(matches!(
+        ev.last().unwrap().event,
+        Event::TurnComplete { .. }
+    ));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
     wait_idle(&rt, &sid).await;
     let undone = rt.undo_last_turn(&sid).await.unwrap().unwrap();
