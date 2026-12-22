@@ -14,15 +14,15 @@ use crate::scope::{
 };
 use pipishrimp_protocol::{
     error_code, method, negotiate_protocol, AgentCancelParams, AgentCancelResult, AgentListParams,
-    AgentListResult, ConfigGetParams, ConfigGetResult, ConfigSetParams,
-    ConfigSetResult, EventsLaggedParams, EventsReplayParams,
-    EventsReplayResult, InitializeParams, InitializeResult, ModelsListParams, ModelsListResult,
-    Notification, OrchestratorConfig, PermissionRespondParams, PluginInitializeParams,
-    ProviderConfig, Request, RequestId, RunStartParams, SessionCompactParams,
-    SessionCompactResult, SessionCreateParams, SessionCreateResult, SessionDeleteResult,
-    SessionListParams, SessionListResult, SessionRef, SessionRenameParams, SessionResumeResult,
-    SessionSummary, TurnCancelParams, TurnCancelResult, TurnSendParams, TurnSendResult,
-    CONFIG_KEY_ORCHESTRATOR, CONFIG_KEY_PROVIDER, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    AgentListResult, ConfigGetParams, ConfigGetResult, ConfigSetParams, ConfigSetResult,
+    EventsLaggedParams, EventsReplayParams, EventsReplayResult, InitializeParams, InitializeResult,
+    ModelsListParams, ModelsListResult, Notification, OrchestratorConfig, PermissionRespondParams,
+    PluginInitializeParams, ProviderConfig, Request, RequestId, RunStartParams,
+    SessionCompactParams, SessionCompactResult, SessionCreateParams, SessionCreateResult,
+    SessionDeleteResult, SessionListParams, SessionListResult, SessionRef, SessionRenameParams,
+    SessionResumeResult, SessionSummary, TurnCancelParams, TurnCancelResult, TurnSendParams,
+    TurnSendResult, CONFIG_KEY_ORCHESTRATOR, CONFIG_KEY_PROVIDER, MIN_PROTOCOL_VERSION,
+    PROTOCOL_VERSION,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
