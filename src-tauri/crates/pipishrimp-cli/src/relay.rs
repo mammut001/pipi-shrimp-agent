@@ -444,10 +444,9 @@ fn review_notes(dir: &std::path::Path, from: &str) -> Vec<String> {
     out
 }
 
-/// Link `name` (a relative path inside the user's checkout, e.g. `node_modules`) into the worktree,
-/// and keep it out of the relay branch. The agent works on the user's real copy of it.
+/// Check that `name` can be linked into the worktree before making any symlink or exclude entry.
 #[cfg(unix)]
-fn link_into(wt: &Worktree, name: &str) -> Result<(), String> {
+fn check_link(wt: &Worktree, name: &str) -> Result<(), String> {
     let rel = std::path::Path::new(name);
     if name.trim().is_empty()
         || rel.is_absolute()
@@ -467,12 +466,45 @@ fn link_into(wt: &Worktree, name: &str) -> Result<(), String> {
             "is already in the repository's last commit, so there is nothing to link".into(),
         );
     }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_link(_wt: &Worktree, _name: &str) -> Result<(), String> {
+    Err("not supported on this platform".into())
+}
+
+#[cfg(unix)]
+fn is_ignored(dir: &std::path::Path, name: &str) -> bool {
+    let mut c = Command::new("git");
+    c.current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .args(["check-ignore", "-q", "--", name]);
+    run_limited(c, Duration::from_secs(30), None).is_ok_and(|o| o.exit == Some(0))
+}
+
+/// Link `name` (a validated relative path inside the user's checkout, e.g. `node_modules`) into
+/// the worktree, and keep it out of the relay branch. Returns `true` when `/<name>` was added to
+/// the repository's `.git/info/exclude`.
+#[cfg(unix)]
+fn link_into(wt: &Worktree, name: &str) -> Result<bool, String> {
+    let rel = std::path::Path::new(name);
+    let src = wt.repo.join(rel);
+    let dst = wt.path.join(rel);
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     std::os::unix::fs::symlink(&src, &dst).map_err(|e| e.to_string())?;
+    if is_ignored(&wt.path, name) {
+        return Ok(false);
+    }
     let exclude = git(&wt.path, &["rev-parse", "--git-path", "info/exclude"]);
     let exclude = wt.path.join(exclude.trim());
+    let line = format!("/{name}");
+    let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
+    if existing.lines().any(|l| l == line) {
+        return Ok(false);
+    }
     if let Some(parent) = exclude.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -481,12 +513,28 @@ fn link_into(wt: &Worktree, name: &str) -> Result<(), String> {
         .append(true)
         .open(&exclude)
         .map_err(|e| e.to_string())?;
-    writeln!(f, "/{name}").map_err(|e| e.to_string())
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        writeln!(f).map_err(|e| e.to_string())?;
+    }
+    writeln!(f, "{line}").map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 #[cfg(not(unix))]
-fn link_into(_wt: &Worktree, _name: &str) -> Result<(), String> {
+fn link_into(_wt: &Worktree, _name: &str) -> Result<bool, String> {
     Err("not supported on this platform".into())
+}
+
+fn remove_fresh_worktree(wt: &Worktree) {
+    let path = wt.path.to_string_lossy();
+    git(&wt.repo, &["worktree", "unlock", &path]);
+    git(
+        &wt.repo,
+        &["worktree", "remove", "--force", "--force", &path],
+    );
+    let _ = std::fs::remove_dir_all(&wt.path);
+    git(&wt.repo, &["worktree", "prune"]);
+    git(&wt.repo, &["branch", "-D", &wt.branch]);
 }
 
 fn note_log<W: Write>(w: &mut W, log: &Option<RunLog>) {
@@ -578,25 +626,50 @@ pub fn run_with_stop<W: Write>(
             return 2;
         }
     };
-    let wt = match Worktree::create(&opts.repo) {
+    if let Some(code) = stop.exit_code() {
+        let _ = writeln!(w, "\nInterrupted.");
+        return code;
+    }
+    let wt = match Worktree::create_with_cancel(&opts.repo, Some(stop.as_cancel())) {
         Ok(wt) => wt,
         Err(e) => {
+            if let Some(code) = stop.exit_code() {
+                let _ = writeln!(w, "\nInterrupted.");
+                return code;
+            }
             let _ = writeln!(w, "relay: {e}");
             return 2;
         }
     };
+    if let Some(code) = stop.exit_code() {
+        remove_fresh_worktree(&wt);
+        let _ = writeln!(w, "\nInterrupted.");
+        return code;
+    }
     if !git(&wt.repo, &["status", "--porcelain"]).trim().is_empty() {
         let _ = writeln!(w, "note: uncommitted changes in your checkout are not part of the relay (it starts from the last commit)");
     }
     for name in &opts.link {
-        if let Err(e) = link_into(&wt, name) {
+        if let Err(e) = check_link(&wt, name) {
             let _ = writeln!(w, "relay: --link {name}: {e}");
-            git(
-                &wt.repo,
-                &["worktree", "remove", "--force", &wt.path.to_string_lossy()],
-            );
-            git(&wt.repo, &["branch", "-D", &wt.branch]);
+            remove_fresh_worktree(&wt);
             return 2;
+        }
+    }
+    for name in &opts.link {
+        match link_into(&wt, name) {
+            Ok(true) => {
+                let _ = writeln!(
+                    w,
+                    "note: added /{name} to .git/info/exclude of the repository"
+                );
+            }
+            Ok(false) => {}
+            Err(e) => {
+                let _ = writeln!(w, "relay: --link {name}: {e}");
+                remove_fresh_worktree(&wt);
+                return 2;
+            }
         }
     }
     // Started from a subdirectory (a package of a monorepo): the agent and the acceptance command
@@ -634,7 +707,7 @@ pub fn run_with_stop<W: Write>(
         )
     });
 
-    // The bool is "ended without a final answer": exit 0, events seen, no result event.
+    // The bool is "left no usable claim": ended without a final answer, or with an error result.
     let mut previous: Option<(String, Outcome, bool)> = None;
     let mut accepted = false;
     let mut acceptance_output = String::new();
@@ -695,11 +768,14 @@ pub fn run_with_stop<W: Write>(
         stage += 1;
         let prompt = match &previous {
             None => opts.task.clone(),
-            Some((name, outcome, early)) => {
-                // An empty report is still a finish. Ending without a final answer is not.
-                let claim =
-                    (outcome.exit == Some(0) && !outcome.timed_out && !outcome.stalled && !*early)
-                        .then_some(outcome.stdout.as_str());
+            Some((name, outcome, no_claim)) => {
+                // An empty report is still a finish. Ending without a final answer or with an
+                // error result is not.
+                let claim = (outcome.exit == Some(0)
+                    && !outcome.timed_out
+                    && !outcome.stalled
+                    && !*no_claim)
+                    .then_some(outcome.stdout.as_str());
                 let packet = handoff_packet(
                     &opts.task,
                     name,
@@ -780,6 +856,12 @@ pub fn run_with_stop<W: Write>(
         // ask for approval, and the process then ends). Not a clean finish and not a stall.
         let ended_early = state.saw_events()
             && state.finished().is_none()
+            && outcome.exit == Some(0)
+            && !outcome.stalled
+            && !outcome.timed_out;
+        // Result event reported an error (`is_error: true` / `status != "SUCCESS"`), even though
+        // the process exited 0. Counts like a non-zero exit.
+        let result_error = state.finished() == Some(false)
             && outcome.exit == Some(0)
             && !outcome.stalled
             && !outcome.timed_out;
@@ -912,6 +994,8 @@ pub fn run_with_stop<W: Write>(
             "stopped at the time limit".to_string()
         } else if ended_early {
             "ended without a final answer".to_string()
+        } else if result_error {
+            "ended with an error result".to_string()
         } else {
             match outcome.exit {
                 Some(0) => "finished".to_string(),
@@ -933,7 +1017,7 @@ pub fn run_with_stop<W: Write>(
         // above (not tool output) and stderr. Exit 0 still counts when the stream ended without a
         // final answer, so a usage limit stops the retry.
         let spoken = spoken.into_string();
-        let limit = (!accepted && (outcome.exit != Some(0) || ended_early))
+        let limit = (!accepted && (outcome.exit != Some(0) || ended_early || result_error))
             .then(|| {
                 if files == 0 {
                     let text = words_for_limit(&spoken, &outcome.stderr);
@@ -1034,6 +1118,8 @@ pub fn run_with_stop<W: Write>(
             };
             let ended = if ended_early || outcome.stalled || outcome.timed_out {
                 None
+            } else if result_error {
+                Some("an error result".to_string())
             } else {
                 match outcome.exit {
                     Some(0) => None,
@@ -1080,7 +1166,7 @@ pub fn run_with_stop<W: Write>(
             // branch does not describe
             break;
         }
-        previous = Some((name.to_string(), outcome, ended_early));
+        previous = Some((name.to_string(), outcome, ended_early || result_error));
         index += 1;
     }
     // Printed once, on the verdict. The stage line stays "acceptance: PASSED".
@@ -3072,6 +3158,281 @@ exit 0\n",
         assert_eq!(
             git(r.path(), &["show", &format!("{branch}:state.txt")]).trim(),
             "fixed"
+        );
+    }
+
+    #[test]
+    fn an_error_result_with_exit_zero_is_treated_as_a_failed_stage() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let err_result =
+            r#"{"type":"result","is_error":true,"result":"usage limit reached, resets at 5pm"}"#;
+        script(
+            bin.path(),
+            "grok",
+            &format!(
+                "{}\necho 'boom details' >&2\nexit 0",
+                echo_json(err_result),
+            ),
+        );
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "echo \"$2\" > {}/prompt2.txt; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["grok", "cursor-agent"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        let stage1 = text.lines().find(|l| l.starts_with("stage 1")).unwrap();
+        assert!(stage1.contains("ended with an error result"), "{stage1}");
+        assert!(!stage1.contains("finished"), "{stage1}");
+        assert!(
+            stage1.contains("looks like a usage limit") && stage1.contains("usage limit reached"),
+            "{stage1}"
+        );
+        let prompt = std::fs::read_to_string(rec.path().join("prompt2.txt")).unwrap();
+        assert!(prompt.contains("did not finish normally"), "{prompt}");
+        assert!(
+            !prompt.contains("What the previous agent said")
+                && !prompt.contains("usage limit reached"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("The agent's last error output:") && prompt.contains("boom details"),
+            "{prompt}"
+        );
+        let run_rec = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(run_rec["stages"][0]["how"], "ended with an error result");
+        assert_eq!(run_rec["stages"][0]["ended_early"], false);
+        assert!(run_rec["stages"][0]["usage_limit"]
+            .as_str()
+            .unwrap()
+            .contains("usage limit reached"));
+
+        // As the last agent, an error result with exit 0 is not retried.
+        let rec2 = tempfile::tempdir().unwrap();
+        let agy_err = r#"{"event":"result","result":{"status":"ERROR","error":"boom"}}"#;
+        script(
+            bin.path(),
+            "agy",
+            &format!(
+                "echo go >> {}/starts.txt\n{}\nexit 0",
+                rec2.path().display(),
+                echo_json(agy_err),
+            ),
+        );
+        let r = repo();
+        let mut out = Vec::new();
+        let code = run(
+            &mut out,
+            bin.path().as_os_str(),
+            &opts(r.path(), &["agy"], Duration::from_secs(20)),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("ended with an error result"), "{text}");
+        assert!(!text.contains("trying it once more"), "{text}");
+        assert!(!text.contains("stage 2"), "{text}");
+        let starts = std::fs::read_to_string(rec2.path().join("starts.txt")).unwrap();
+        assert_eq!(starts.lines().count(), 1, "{starts}");
+
+        // When acceptance passes despite an error result with exit 0, add the verdict caution.
+        let logs2 = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            &format!("{}\necho fixed > state.txt\nexit 0", echo_json(agy_err)),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.log_root = Some(logs2.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        let stage_line = text
+            .lines()
+            .find(|l| l.contains("acceptance: PASSED"))
+            .unwrap();
+        assert!(
+            stage_line.contains("ended with an error result"),
+            "{stage_line}"
+        );
+        let expected =
+            "the accepted stage ended with an error result: the agent may have been cut off, so the task may be unfinished";
+        assert!(text.contains("Accepted, but check these first:"), "{text}");
+        assert!(text.contains(expected), "{text}");
+        assert!(!text.contains("Accepted. Review:"), "{text}");
+        let run_rec = &crate::relay_log::runs(logs2.path())[0];
+        let cautions = run_rec["cautions"].as_array().unwrap();
+        assert!(
+            cautions.iter().any(|c| c.as_str() == Some(expected)),
+            "{cautions:?}"
+        );
+    }
+
+    #[test]
+    fn link_skips_ignored_avoids_duplicates_and_validates_all_paths_first() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "cat deps/x > state.txt");
+
+        // Already ignored by .gitignore: nothing added to .git/info/exclude, nothing printed.
+        let r = repo();
+        std::fs::write(r.path().join(".gitignore"), "deps\n").unwrap();
+        git(r.path(), &["add", "-A"]);
+        git(r.path(), &["commit", "-q", "-m", "ignore deps"]);
+        std::fs::create_dir_all(r.path().join("deps")).unwrap();
+        std::fs::write(r.path().join("deps/x"), "fixed").unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.link = vec!["deps".into()];
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains(".git/info/exclude"), "{text}");
+        let exclude_path = r.path().join(".git/info/exclude");
+        let exclude_text = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+        assert!(
+            !exclude_text.lines().any(|l| l == "/deps"),
+            "{exclude_text}"
+        );
+
+        // Not ignored: first run adds once and prints the note; second run does not duplicate.
+        let r = repo();
+        std::fs::create_dir_all(r.path().join("deps")).unwrap();
+        std::fs::write(r.path().join("deps/x"), "fixed").unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.link = vec!["deps".into()];
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("note: added /deps to .git/info/exclude of the repository"),
+            "{text}"
+        );
+        let exclude_path = r.path().join(".git/info/exclude");
+        let exclude_text = std::fs::read_to_string(&exclude_path).unwrap();
+        assert_eq!(
+            exclude_text.lines().filter(|&l| l == "/deps").count(),
+            1,
+            "{exclude_text}"
+        );
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains(".git/info/exclude"), "{text}");
+        let exclude_text = std::fs::read_to_string(&exclude_path).unwrap();
+        assert_eq!(
+            exclude_text.lines().filter(|&l| l == "/deps").count(),
+            1,
+            "{exclude_text}"
+        );
+
+        // Existing exclude file without a trailing newline is kept intact.
+        let r = repo();
+        std::fs::create_dir_all(r.path().join("deps")).unwrap();
+        std::fs::write(r.path().join("deps/x"), "fixed").unwrap();
+        let exclude_path = r.path().join(".git/info/exclude");
+        std::fs::create_dir_all(exclude_path.parent().unwrap()).unwrap();
+        std::fs::write(&exclude_path, "/existing").unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.link = vec!["deps".into()];
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 0);
+        let lines: Vec<String> = std::fs::read_to_string(&exclude_path)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines, vec!["/existing", "/deps"]);
+
+        // A bad later --link leaves nothing written for earlier valid ones.
+        let r = repo();
+        std::fs::create_dir_all(r.path().join("deps")).unwrap();
+        std::fs::write(r.path().join("deps/x"), "fixed").unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.link = vec!["deps".into(), "nope".into()];
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 2);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("--link nope"), "{text}");
+        assert!(git(r.path(), &["branch", "--list", "relay/*"])
+            .trim()
+            .is_empty());
+        let exclude_text =
+            std::fs::read_to_string(r.path().join(".git/info/exclude")).unwrap_or_default();
+        assert!(
+            !exclude_text.lines().any(|l| l == "/deps"),
+            "{exclude_text}"
+        );
+    }
+
+    #[test]
+    fn stopping_during_worktree_create_cleans_up_without_linking_or_logging() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        std::fs::create_dir_all(r.path().join("deps")).unwrap();
+        std::fs::write(r.path().join("deps/x"), "fixed").unwrap();
+        let hook_pid_file = rec.path().join("hook.pid");
+        let child_pid_file = rec.path().join("child.pid");
+        let hook = r.path().join(".git/hooks/post-checkout");
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\nsleep 30 &\nchild=$!\necho \"$child\" > {}\necho $$ > {}\nwait \"$child\"\n",
+                child_pid_file.display(),
+                hook_pid_file.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let before = git(r.path(), &["worktree", "list"]).lines().count();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.link = vec!["deps".into()];
+        o.log_root = Some(logs.path().to_path_buf());
+        let stop = StopFlag::new();
+        let mut out = Vec::new();
+        let (code, hook_pid, child_pid) = std::thread::scope(|s| {
+            let stopper = s.spawn(|| {
+                let hook_pid = wait_pid(&hook_pid_file, Duration::from_secs(5));
+                let child_pid = wait_pid(&child_pid_file, Duration::from_secs(5));
+                stop.request(130);
+                (hook_pid, child_pid)
+            });
+            let code = run_with_stop(&mut out, bin.path().as_os_str(), &o, &stop);
+            let (hook_pid, child_pid) = stopper.join().unwrap();
+            (code, hook_pid, child_pid)
+        });
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 130, "{text}");
+        assert!(wait_gone(hook_pid, Duration::from_secs(2)), "hook alive");
+        assert!(wait_gone(child_pid, Duration::from_secs(2)), "child alive");
+        assert_eq!(
+            git(r.path(), &["worktree", "list"]).lines().count(),
+            before
+        );
+        assert!(git(r.path(), &["branch", "--list", "relay/*"])
+            .trim()
+            .is_empty());
+        let exclude_text =
+            std::fs::read_to_string(r.path().join(".git/info/exclude")).unwrap_or_default();
+        assert!(
+            !exclude_text.lines().any(|l| l == "/deps"),
+            "link_into must not run: {exclude_text}"
+        );
+        assert!(
+            crate::relay_log::runs(logs.path()).is_empty(),
+            "RunLog::create must not run"
         );
     }
 }

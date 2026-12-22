@@ -1325,6 +1325,16 @@ pub enum Settled {
 
 impl Worktree {
     pub fn create(dir: &Path) -> Result<Worktree, String> {
+        Self::create_with_cancel(dir, None)
+    }
+
+    pub fn create_with_cancel(
+        dir: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Worktree, String> {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err("could not create a worktree: cancelled".to_string());
+        }
         let top = git(dir, &["rev-parse", "--show-toplevel"]);
         let top = top.trim();
         let base = git(dir, &["rev-parse", "HEAD"]).trim().to_string();
@@ -1359,10 +1369,12 @@ impl Worktree {
         ]);
         // The checkout can fail or be stopped at the limit after the directory exists (a slow
         // LFS smudge, a failing post-checkout hook): then it is half checked out. Clean up.
-        let made = run_limited(add, Duration::from_secs(300), None);
+        let made = run_limited(add, Duration::from_secs(300), cancel);
+        let cancelled = made.as_ref().is_ok_and(|o| o.cancelled)
+            || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
         let ok = made
             .as_ref()
-            .is_ok_and(|o| o.exit == Some(0) && !o.timed_out && !o.stalled);
+            .is_ok_and(|o| o.exit == Some(0) && !o.timed_out && !o.stalled && !cancelled);
         if !ok || !path.exists() {
             // A killed `worktree add` leaves its entry locked ("initializing"): unlock, and force
             // twice (removes locked ones), before the branch can go.
@@ -1380,10 +1392,14 @@ impl Worktree {
             let _ = std::fs::remove_dir_all(&path);
             git(&repo, &["worktree", "prune"]);
             git(&repo, &["branch", "-D", &branch]);
-            let why = match made {
-                Ok(o) if o.timed_out => "the checkout took longer than 5 minutes".to_string(),
-                Ok(o) => o.output().trim().to_string(),
-                Err(e) => e.to_string(),
+            let why = if cancelled {
+                "cancelled".to_string()
+            } else {
+                match made {
+                    Ok(o) if o.timed_out => "the checkout took longer than 5 minutes".to_string(),
+                    Ok(o) => o.output().trim().to_string(),
+                    Err(e) => e.to_string(),
+                }
             };
             return Err(format!("could not create a worktree: {why}"));
         }
@@ -2494,6 +2510,95 @@ mod tests {
             before
         );
         assert!(!git(repo.path(), &["branch", "--list", "relay/*"]).contains("relay/"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_worktree_create_stops_checkout_and_cleans_up() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("a.txt"), "x\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "-A"],
+            &["commit", "-q", "-m", "base"],
+        ] {
+            git(repo.path(), args);
+        }
+        let hook_pid_file = rec.path().join("hook.pid");
+        let child_pid_file = rec.path().join("child.pid");
+        let hook = repo.path().join(".git/hooks/post-checkout");
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\nsleep 30 &\nchild=$!\necho \"$child\" > {}\necho $$ > {}\nwait \"$child\"\n",
+                child_pid_file.display(),
+                hook_pid_file.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let before = git(repo.path(), &["worktree", "list"]).lines().count();
+        let wait_pid = |path: &Path| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(text) = std::fs::read_to_string(path) {
+                    if let Ok(pid) = text.trim().parse::<i32>() {
+                        return pid;
+                    }
+                }
+                assert!(Instant::now() < deadline, "pid file never appeared");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let wait_gone = |pid: i32| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                // SAFETY: signal 0 only checks whether the process exists.
+                let rc = unsafe { libc::kill(pid, 0) };
+                if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let cancel = AtomicBool::new(false);
+        let (res, hook_pid, child_pid) = std::thread::scope(|s| {
+            let stopper = s.spawn(|| {
+                let hook_pid = wait_pid(&hook_pid_file);
+                let child_pid = wait_pid(&child_pid_file);
+                cancel.store(true, Ordering::SeqCst);
+                (hook_pid, child_pid)
+            });
+            let res = Worktree::create_with_cancel(repo.path(), Some(&cancel));
+            let (hook_pid, child_pid) = stopper.join().unwrap();
+            (res, hook_pid, child_pid)
+        });
+        assert!(
+            res.err().is_some_and(|e| e.contains("cancelled")),
+            "expected cancelled error"
+        );
+        assert!(wait_gone(hook_pid), "hook alive");
+        assert!(wait_gone(child_pid), "child alive");
+        assert_eq!(
+            git(repo.path(), &["worktree", "list"]).lines().count(),
+            before
+        );
+        assert!(!git(repo.path(), &["branch", "--list", "relay/*"]).contains("relay/"));
+        // Already-cancelled flag returns immediately without spawning the hook.
+        let started = Instant::now();
+        assert!(Worktree::create_with_cancel(repo.path(), Some(&cancel))
+            .err()
+            .is_some_and(|e| e.contains("cancelled")));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            git(repo.path(), &["worktree", "list"]).lines().count(),
+            before
+        );
     }
 
     #[cfg(unix)]
