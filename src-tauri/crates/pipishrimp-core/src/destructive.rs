@@ -999,7 +999,7 @@ mod tests {
 
     #[test]
     fn everyday_commands_are_not_asked_about() {
-        for c in [
+        let asked: Vec<_> = [
             "git status --short && git diff --stat",
             "git log --oneline -5 | cat",
             "git commit -m \"rm -rf the old cache; sudo is gone\"",
@@ -1030,9 +1030,11 @@ mod tests {
             "kill -0 1234",
             "make clean && make",
             "awk '{ if ($1 > 3) print $2 }' data.txt",
-        ] {
-            assert_eq!(cmd(c), None, "{c}");
-        }
+        ]
+        .into_iter()
+        .filter_map(|c| cmd(c).map(|why| format!("{c} -> {why}")))
+        .collect();
+        assert!(asked.is_empty(), "{asked:#?}");
     }
 
     #[test]
