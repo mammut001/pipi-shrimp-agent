@@ -276,7 +276,7 @@ pub fn draw(f: &mut Frame, s: &OnboardState) {
                 )));
                 if p.regions.len() > 1 && matches!(s.validation, Validation::Failed(_)) {
                     lines.push(Line::from(Span::styled(
-                        "Keys from the China and Global platforms are not interchangeable: Esc twice to change the endpoint.",
+                        "Keys from the China and Global platforms are not interchangeable: Esc three times to change the endpoint.",
                         dim(),
                     )));
                 }
@@ -519,5 +519,23 @@ mod tests {
             bottom.contains("more above") && !bottom.contains("more below"),
             "{bottom}"
         );
+    }
+
+    #[test]
+    fn a_failed_check_says_how_many_times_to_press_esc() {
+        let mut s = OnboardState::new(Box::new(|_| None));
+        assert!(s.start_at_provider("moonshot"));
+        s.step = Step::Validate;
+        s.set_validation(Err("401".into()));
+        let mut t = Terminal::new(TestBackend::new(200, 30)).unwrap();
+        t.draw(|f| draw(f, &s)).unwrap();
+        let out: String = t
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(out.contains("Esc three times"), "{out}");
     }
 }

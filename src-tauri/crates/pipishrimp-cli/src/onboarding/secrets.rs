@@ -62,6 +62,8 @@ impl SecretStore for KeyringStore {
     fn delete(&self, a: &str) -> anyhow::Result<()> {
         match keyring::Entry::new(KEYCHAIN_SERVICE, a)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            #[cfg(target_os = "linux")]
+            Err(e @ keyring::Error::PlatformFailure(_)) => Err(NoKeychain(e.to_string()).into()),
             Err(e) => Err(anyhow::anyhow!("could not delete from OS keychain: {e}")),
         }
     }
@@ -170,7 +172,8 @@ impl SecretStore for FallbackStore {
         match (r1, r2) {
             (Ok(()), Ok(())) => Ok(()),
             // On headless hosts the keychain errors even though the key lived only in fallback.
-            (Err(_), Ok(())) if had_fallback => Ok(()),
+            // With no keychain at all there is nothing in it to leave behind.
+            (Err(e), Ok(())) if had_fallback || is_no_keychain(&e) => Ok(()),
             (Err(e1), _) => Err(e1),
             (Ok(()), Err(e2)) => Err(e2),
         }
@@ -450,6 +453,27 @@ mod tests {
             text.contains("secrets.toml") && !text.contains("HIDDEN"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn without_a_keychain_deleting_a_key_that_was_never_stored_succeeds() {
+        struct NoService;
+        impl SecretStore for NoService {
+            fn get(&self, _: &str) -> anyhow::Result<Option<String>> {
+                Err(NoKeychain("no secret service".into()).into())
+            }
+            fn set(&self, _: &str, _: &str) -> anyhow::Result<()> {
+                Err(NoKeychain("no secret service".into()).into())
+            }
+            fn delete(&self, _: &str) -> anyhow::Result<()> {
+                Err(NoKeychain("no secret service".into()).into())
+            }
+        }
+        let s = FallbackStore {
+            primary: Box::new(NoService),
+            fallback: Box::new(MemorySecretStore::default()),
+        };
+        s.delete("a").unwrap();
     }
 
     #[test]

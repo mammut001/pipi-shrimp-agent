@@ -105,8 +105,10 @@ pnpm run tauri:dev     # or: pnpm run tauri:build
 ```
 
 The app uses the provider and model saved by the CLI. Run `pipishrimp` once first. A development build
-only talks to the installed, signed CLI (`tools/dev-install-cli.sh`, or `PIPISHRIMP_BIN`), so macOS asks
-for keychain access once instead of after every rebuild.
+runs its core from `src-tauri/target/`, so before `tauri:dev` build it with
+`cargo build -p pipishrimp-cli` in `src-tauri` (or set `PIPISHRIMP_BIN`). The saved key is read only through
+the installed, signed CLI (`tools/dev-install-cli.sh`, or `PIPISHRIMP_BIN`), so macOS asks for keychain
+access once instead of after every rebuild.
 
 To work on the UI in a plain browser against a real core, see `tools/dev/README.md`
 (`pnpm dev:core` + `pnpm dev`).

@@ -359,7 +359,7 @@ async fn run(
                                         if let Some(p) = store.file_location(&onboarding::secrets::account_for(out.provider.id)) {
                                             note.push_str(&format!("\nAPI key saved in {} (no OS keychain available)", p.display()));
                                         }
-                                        if let Some(line) = o.env_override_note() {
+                                        if let Some(line) = o.env_key_note().or_else(|| o.env_override_note()) {
                                             note.push('\n');
                                             note.push_str(&line);
                                         }

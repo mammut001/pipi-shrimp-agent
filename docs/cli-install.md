@@ -11,7 +11,7 @@ database (see [Files, data and uninstall](#files-data-and-uninstall)).
 
 1. Download `pipishrimp-<version>-<target>.tar.gz` and its `.sha256` from the
    [releases page](https://github.com/mammut001/pipi-shrimp-agent/releases)
-   (tags starting with `cli-v`; the CLI release is not marked "Latest").
+   (tags starting with `cli-v`; the newest `cli-v*` release is the one marked "Latest").
    Targets: `aarch64-apple-darwin`, `x86_64-apple-darwin`,
    `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`.
 2. Verify, extract and put the binary on your `PATH`. The archive is flat: the
@@ -34,7 +34,10 @@ API key is kept in the OS keychain (secret service). Without a secret-service
 daemon (typical on servers and containers) pipishrimp falls back to a `0600` file
 `secrets.toml` in the config dir. To avoid storing a key at all, set the
 provider's environment variable instead (for example `ANTHROPIC_API_KEY` or
-`OPENAI_API_KEY`; `pipishrimp doctor` names the right one).
+`OPENAI_API_KEY`; `pipishrimp doctor` names the right one). Setup offers a key it
+finds in the variable and does not save it. A desktop app started from Finder or
+the Dock may not see a shell variable and needs a saved key (run
+`pipishrimp login` and type or paste it).
 
 **Which key is used.** For a provider with a built-in endpoint, a set environment
 variable wins over the saved key. The two custom endpoints (`openai-compatible`,
@@ -183,6 +186,9 @@ you are on ("step 3 of 5"):
 4. **Model**: the provider's live model list (built-in suggestions if it cannot be fetched).
 5. **Check**: an optional test request. If it fails on a two-region provider the screen reminds you to try the other
    endpoint.
+
+You can edit `config.toml` by hand. When pipishrimp saves a setting it changes that line and keeps your comments
+and any keys it does not know.
 
 A `config.toml` that cannot be read (a typo from a hand edit) does not open these screens: the chat shows the
 error; fix the file and type `/retry`. `pipishrimp logout` reports it too.

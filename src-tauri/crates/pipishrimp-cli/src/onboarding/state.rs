@@ -155,6 +155,8 @@ pub struct OnboardState {
     configured_model: Option<String>,
     pub base_url: String,
     pub model: String,
+    /// `model` is the prefilled or list-picked value, not edited: a paste replaces it.
+    model_prefilled: bool,
     pub validation: Validation,
     pub error: Option<String>,
     pub saved_note: Option<String>,
@@ -183,6 +185,7 @@ impl OnboardState {
             configured_model: None,
             base_url: String::new(),
             model: String::new(),
+            model_prefilled: false,
             validation: Validation::Idle,
             error: None,
             saved_note: None,
@@ -332,9 +335,21 @@ impl OnboardState {
             },
             api_key: self.api_key.clone(),
             provider,
-            key_unchanged: self.key_from_saved
-                && self.saved_key.as_deref() == Some(self.api_key.as_str()),
+            // A key that only comes from the variable stays there: the user may be using it
+            // so that no key is stored.
+            key_unchanged: self.key_from_env
+                || (self.key_from_saved
+                    && self.saved_key.as_deref() == Some(self.api_key.as_str())),
         })
+    }
+
+    /// For the Done screen: the key came from a variable and was not saved.
+    pub fn env_key_note(&self) -> Option<String> {
+        let p = self.provider.filter(|_| self.key_from_env)?;
+        Some(format!(
+            "The key stays in ${} and was not saved.\nA desktop app started from Finder or the Dock may not see it and needs a saved key.",
+            p.env_var
+        ))
     }
 
     /// For the Done screen: the typed key will lose to an exported variable.
@@ -382,8 +397,19 @@ impl OnboardState {
                 self.replace_prefilled_key();
                 self.api_key.push_str(clean.trim());
             }
-            Step::BaseUrl => self.base_url.push_str(clean.trim()),
-            Step::Model => self.model.push_str(clean.trim()),
+            Step::BaseUrl => {
+                // A whole URL takes the place of what is there; a fragment is added to it.
+                if has_http_scheme(clean.trim()) {
+                    self.base_url.clear();
+                }
+                self.base_url.push_str(clean.trim());
+            }
+            Step::Model if !clean.trim().is_empty() => {
+                if std::mem::take(&mut self.model_prefilled) {
+                    self.model.clear();
+                }
+                self.model.push_str(clean.trim());
+            }
             Step::Provider => {
                 self.filter.push_str(&clean);
                 self.selected = 0;
@@ -450,6 +476,16 @@ impl OnboardState {
                             .configured_base_url
                             .as_deref()
                             .is_some_and(|b| key_glued_to(&u, b));
+                        // A second URL typed or pasted straight after a prefilled one (a
+                        // terminal without bracketed paste). A pass-through proxy path such as
+                        // `https://proxy/https://...` has a slash in between.
+                        let second = self.provider.and_then(|p| {
+                            std::iter::once(p.base_url)
+                                .chain(p.regions.iter().map(|r| r.base_url))
+                                .chain(self.configured_base_url.as_deref())
+                                .filter(|b| !b.is_empty() && !b.ends_with('/'))
+                                .find_map(|b| u.strip_prefix(b).filter(|r| has_http_scheme(r)))
+                        });
                         if looks_like_api_key(&u) || glued {
                             self.base_url = self
                                 .provider
@@ -457,6 +493,12 @@ impl OnboardState {
                                 .unwrap_or_default();
                             self.error = Some(
                                 "that looked like an API key and was removed; the key goes in the next step"
+                                    .into(),
+                            );
+                        } else if let Some(second) = second {
+                            self.base_url = second.to_string();
+                            self.error = Some(
+                                "two URLs were joined; kept the second: press Enter to use it"
                                     .into(),
                             );
                         } else if !has_http_scheme(&u) {
@@ -499,11 +541,16 @@ impl OnboardState {
                             _ => n - 1,
                         };
                         self.model = models[next].clone();
+                        self.model_prefilled = true;
                     }
                     KeyCode::Backspace => {
                         self.model.pop();
+                        self.model_prefilled = false;
                     }
-                    KeyCode::Char(c) if !ctrl => self.model.push(c),
+                    KeyCode::Char(c) if !ctrl => {
+                        self.model.push(c);
+                        self.model_prefilled = false;
+                    }
                     _ => {}
                 }
                 Action::None
@@ -599,6 +646,7 @@ impl OnboardState {
                 (Some(id), Some(model)) if id == p.id && !model.is_empty() => model.clone(),
                 _ => p.models.first().map(|m| m.to_string()).unwrap_or_default(),
             };
+            self.model_prefilled = true;
             self.api_key.clear();
             self.key_from_env = false;
             self.key_from_saved = false;
@@ -1029,6 +1077,68 @@ mod tests {
         let mut t = saved();
         assert!(t.start_at_provider("moonshot"));
         assert_ne!(t.model, "my-model");
+    }
+
+    #[test]
+    fn a_pasted_url_replaces_the_prefilled_endpoint() {
+        let mut s = state();
+        assert!(s.start_at_provider("openai"));
+        s.on_paste("https://gw.example.com/v1\n");
+        assert_eq!(s.base_url, "https://gw.example.com/v1");
+        s.on_paste("/extra");
+        assert_eq!(s.base_url, "https://gw.example.com/v1/extra");
+    }
+
+    #[test]
+    fn a_url_typed_onto_the_prefilled_endpoint_is_refused() {
+        let mut s = state();
+        assert!(s.start_at_provider("openai"));
+        type_str(&mut s, "https://gw.example.com/v1");
+        s.on_key(k(KeyCode::Enter));
+        assert_eq!(s.step, Step::BaseUrl);
+        assert!(s.error.is_some());
+        assert_eq!(s.base_url, "https://gw.example.com/v1");
+        // a pass-through proxy is a valid endpoint
+        s.base_url = "https://proxy.example/https://api.openai.com/v1".into();
+        s.on_key(k(KeyCode::Enter));
+        assert_eq!(s.step, Step::ApiKey);
+    }
+
+    #[test]
+    fn a_pasted_model_replaces_the_prefilled_or_picked_one() {
+        let mut s = state();
+        assert!(s.start_at_provider("anthropic"));
+        s.step = Step::Model;
+        s.on_paste("my-model");
+        assert_eq!(s.model, "my-model");
+        s.on_paste("-v2");
+        assert_eq!(s.model, "my-model-v2");
+        s.on_key(k(KeyCode::Down));
+        s.on_paste("other");
+        assert_eq!(s.model, "other");
+    }
+
+    #[test]
+    fn a_key_from_the_variable_is_not_saved() {
+        let mut s = OnboardState::new(Box::new(|_| Some("sk-env".to_string())));
+        assert!(s.start_at_provider("anthropic"));
+        let o = s.outcome().unwrap();
+        assert!(o.key_unchanged);
+        let note = s.env_key_note().unwrap();
+        assert!(note.contains("$ANTHROPIC_API_KEY"), "{note}");
+        assert!(!note.contains("sk-"), "{note}");
+        let store = crate::onboarding::secrets::MemorySecretStore::default();
+        let dir = tempfile::tempdir().unwrap();
+        crate::onboarding::config::TEST_CONFIG_DIR
+            .with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
+        crate::onboarding::persist(&o, &store).unwrap();
+        crate::onboarding::config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
+        assert_eq!(store.get("provider-api-key:anthropic").unwrap(), None);
+        // a typed key is saved as before
+        s.step = Step::ApiKey;
+        s.on_key(k(KeyCode::Char('n')));
+        assert!(!s.outcome().unwrap().key_unchanged);
+        assert_eq!(s.env_key_note(), None);
     }
 
     #[test]
