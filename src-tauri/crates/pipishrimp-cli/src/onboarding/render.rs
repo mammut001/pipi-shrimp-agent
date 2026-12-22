@@ -408,7 +408,7 @@ mod tests {
     #[test]
     fn saved_key_screen_masks() {
         let mut s = OnboardState::new(Box::new(|_| None))
-            .with_saved_keys(Box::new(|_| Some("sk-ant-SECRETSECRET-wxyz".into())));
+            .with_saved_keys(Box::new(|_| Ok(Some("sk-ant-SECRETSECRET-wxyz".into()))));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // endpoint

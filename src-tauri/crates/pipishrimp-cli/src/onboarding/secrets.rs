@@ -48,6 +48,9 @@ impl SecretStore for KeyringStore {
         match keyring::Entry::new(KEYCHAIN_SERVICE, a)?.get_password() {
             Ok(v) => Ok(Some(v)),
             Err(keyring::Error::NoEntry) => Ok(None),
+            // No secret service at all (headless Linux).
+            #[cfg(target_os = "linux")]
+            Err(e @ keyring::Error::PlatformFailure(_)) => Err(NoKeychain(e.to_string()).into()),
             Err(e) => Err(anyhow::anyhow!("OS keychain unavailable: {e}")),
         }
     }
@@ -62,6 +65,23 @@ impl SecretStore for KeyringStore {
             Err(e) => Err(anyhow::anyhow!("could not delete from OS keychain: {e}")),
         }
     }
+}
+
+/// Marker error: this host has no OS keychain to ask.
+#[derive(Debug)]
+pub struct NoKeychain(pub String);
+
+impl std::fmt::Display for NoKeychain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "OS keychain unavailable: {}", self.0)
+    }
+}
+
+impl std::error::Error for NoKeychain {}
+
+/// True when `e` says there is no OS keychain.
+pub fn is_no_keychain(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<NoKeychain>().is_some()
 }
 
 /// Plain 0600 TOML file; last resort (headless Linux without a secret service).
@@ -104,7 +124,8 @@ impl SecretStore for FileSecretStore {
     }
 }
 
-/// Tries `primary`; falls back to `fallback` when the primary errors.
+/// Tries `primary`, then `fallback`. A primary error is returned when the fallback has no value:
+/// "could not read" is not "nothing stored".
 pub struct FallbackStore {
     pub primary: Box<dyn SecretStore>,
     pub fallback: Box<dyn SecretStore>,
@@ -120,7 +141,11 @@ impl SecretStore for FallbackStore {
     fn get(&self, a: &str) -> anyhow::Result<Option<String>> {
         match self.primary.get(a) {
             Ok(Some(v)) => Ok(Some(v)),
-            _ => self.fallback.get(a),
+            Ok(None) => self.fallback.get(a),
+            Err(e) => match self.fallback.get(a) {
+                Ok(Some(v)) => Ok(Some(v)),
+                _ => Err(e),
+            },
         }
     }
     fn set(&self, a: &str, v: &str) -> anyhow::Result<()> {
@@ -377,6 +402,22 @@ mod tests {
     }
 
     #[test]
+    fn a_keychain_error_is_not_read_as_no_key() {
+        let s = FallbackStore {
+            primary: Box::new(Broken),
+            fallback: Box::new(MemorySecretStore::default()),
+        };
+        assert!(s.get("a").unwrap_err().to_string().contains("no keychain"));
+        let s = FallbackStore {
+            primary: Box::new(MemorySecretStore::default()),
+            fallback: Box::new(MemorySecretStore::default()),
+        };
+        assert_eq!(s.get("a").unwrap(), None);
+        s.fallback.set("a", "v").unwrap();
+        assert_eq!(s.get("a").unwrap().as_deref(), Some("v"));
+    }
+
+    #[test]
     fn fallback_delete_handles_broken_primary_without_losing_keychain_guarantee() {
         let s = FallbackStore {
             primary: Box::new(Broken),
@@ -388,7 +429,7 @@ mod tests {
         // Stored in fallback: deleting it succeeds even when the keychain is unavailable.
         s.set("a", "v").unwrap();
         assert!(s.delete("a").is_ok());
-        assert_eq!(s.get("a").unwrap(), None);
+        assert_eq!(s.fallback.get("a").unwrap(), None);
 
         // If deleting the fallback itself fails, delete must fail.
         struct HasEntryDeleteFails;

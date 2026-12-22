@@ -8,7 +8,8 @@ use std::path::Path;
 
 use crate::onboarding::config::{self, Config};
 use crate::onboarding::providers;
-use crate::onboarding::secrets::{account_for, SecretStore};
+use crate::onboarding::resolve::{find_key, KeySource};
+use crate::onboarding::secrets::{account_for, is_no_keychain, SecretStore};
 use crate::onboarding::validate::{fetch_models, validate_key};
 
 const OK: &str = "\u{2713}";
@@ -88,7 +89,25 @@ pub fn config_show(
             format!(" ({how})")
         }
     );
-    let key = match store.get(&account_for(&id)) {
+    let saved = store.get(&account_for(&id));
+    let env_note = info
+        .and_then(|p| {
+            env(p.env_var).filter(|k| !k.is_empty()).map(|_| {
+                let var = p.env_var;
+                match &saved {
+                    _ if !p.needs_base_url() => format!("; ${var} is set and takes precedence"),
+                    Ok(Some(k)) if !k.is_empty() => {
+                        format!("; ${var} is set, but the saved key is used")
+                    }
+                    Ok(_) => format!("; ${var} is set and is used"),
+                    Err(_) => format!(
+                        "; ${var} is set, but is not used while the saved key cannot be read"
+                    ),
+                }
+            })
+        })
+        .unwrap_or_default();
+    let key = match saved {
         Ok(Some(_)) => match store.file_location(&account_for(&id)) {
             Some(p) => format!("stored in {} (no OS keychain available)", p.display()),
             None => "stored (OS keychain)".to_string(),
@@ -96,13 +115,6 @@ pub fn config_show(
         Ok(None) => "not stored".to_string(),
         Err(e) => format!("unknown ({e})"),
     };
-    let env_note = info
-        .and_then(|p| {
-            env(p.env_var)
-                .filter(|k| !k.is_empty())
-                .map(|_| format!("; ${} is set and takes precedence", p.env_var))
-        })
-        .unwrap_or_default();
     let _ = writeln!(out, "api key:     {key}{env_note}");
     crate::orchestrator::write_block(cfg.orchestrator.as_ref(), out);
     0
@@ -266,18 +278,15 @@ pub fn logout(
     0
 }
 
-/// API key for `info`: env var first, then the secret store. Err = readable reason
+/// API key for `info`, in the order of [`find_key`]. Err = readable reason
 /// (e.g. keychain timeout); Ok(None) = no key anywhere.
 fn lookup_key(
     info: &'static providers::ProviderInfo,
     env: EnvLookup,
     store: &dyn SecretStore,
 ) -> Result<Option<String>, String> {
-    if let Some(k) = env(info.env_var).filter(|k| !k.is_empty()) {
-        return Ok(Some(k));
-    }
-    match store.get(&account_for(info.id)) {
-        Ok(v) => Ok(v.filter(|k| !k.is_empty())),
+    match find_key(info, env, store) {
+        Ok(v) => Ok(v.map(|(k, _)| k)),
         Err(e) => Err(e.to_string().replace("<PROVIDER>_API_KEY", info.env_var)),
     }
 }
@@ -847,42 +856,65 @@ pub async fn doctor(
         }
     }
 
-    // 2+3. api key. An env var wins and the keychain is never read then (a read can
-    // pop a macOS prompt); with no provider there is nothing to look up.
+    // 2+3. api key. Where an env var wins, the keychain is never read (a read can pop a macOS
+    // prompt); with no provider there is nothing to look up.
     let env_key = info.and_then(|p| env(p.env_var)).filter(|k| !k.is_empty());
-    let mut key = env_key.clone();
+    let mut key = None;
     if let Some(p) = info {
-        if env_key.is_some() {
+        let from_env = format!("from ${}", p.env_var);
+        if env_key.is_some() && !p.needs_base_url() {
+            key = env_key;
             c.skip(
                 "keychain access",
                 "not needed, the key comes from the environment",
             );
-            c.pass("api key", &format!("from ${}", p.env_var));
+            c.pass("api key", &from_env);
         } else {
-            match store.get(&account_for(p.id)) {
-                Ok(v) => {
+            let none_fix = format!("run `pipishrimp login` or export {}", p.env_var);
+            match find_key(p, env, store) {
+                Ok(Some((k, KeySource::Env))) => {
+                    key = Some(k);
                     c.pass("keychain access", "readable");
-                    key = v.filter(|k| !k.is_empty());
+                    c.pass("api key", &from_env);
+                }
+                Ok(Some((k, KeySource::Store))) => {
+                    key = Some(k);
+                    match store.file_location(&account_for(p.id)) {
+                        // The keychain may have failed: do not call it readable.
+                        Some(f) => {
+                            c.skip("keychain access", "not used, the key is in secrets.toml");
+                            c.pass(
+                                "api key",
+                                &format!("saved in {} (no OS keychain available)", f.display()),
+                            );
+                        }
+                        None => {
+                            c.pass("keychain access", "readable");
+                            c.pass("api key", "saved in the OS keychain");
+                        }
+                    }
+                }
+                Ok(None) => {
+                    c.pass("keychain access", "readable");
+                    c.fail("api key", "none found", &none_fix);
+                }
+                Err(e) if is_no_keychain(&e) => {
+                    c.skip(
+                        "keychain access",
+                        "no OS keychain; keys are kept in secrets.toml",
+                    );
+                    c.fail("api key", "none found", "run `pipishrimp login`");
                 }
                 Err(e) => {
                     let e = e.to_string().replace("<PROVIDER>_API_KEY", p.env_var);
-                    c.fail("keychain access", &e, "unlock the OS keychain / allow access, or set the provider's API key env var instead");
+                    let fix = if p.needs_base_url() {
+                        "unlock the OS keychain / allow access, or run `pipishrimp login`"
+                    } else {
+                        "unlock the OS keychain / allow access, or set the provider's API key env var instead"
+                    };
+                    c.fail("keychain access", &e, fix);
+                    c.fail("api key", "could not be read", &none_fix);
                 }
-            }
-            if key.is_some() {
-                match store.file_location(&account_for(p.id)) {
-                    Some(f) => c.pass(
-                        "api key",
-                        &format!("saved in {} (no OS keychain available)", f.display()),
-                    ),
-                    None => c.pass("api key", "saved in the OS keychain"),
-                }
-            } else {
-                c.fail(
-                    "api key",
-                    "none found",
-                    &format!("run `pipishrimp login` or export {}", p.env_var),
-                );
             }
         }
     } else {
@@ -1283,6 +1315,73 @@ mod tests {
         let mut out = Vec::new();
         config_show(&p, &no_env, &MemorySecretStore::default(), &mut out);
         assert!(String::from_utf8(out).unwrap().contains("not stored"));
+    }
+
+    #[tokio::test]
+    async fn a_custom_endpoint_is_sent_the_saved_key_not_the_env_key() {
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer sk-proxy",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"data":[{"id":"m1"}]})),
+            )
+            .mount(&s)
+            .await;
+        let (d, p) = setup("openai-compatible", Some(&format!("{}/v1", s.uri())));
+        let store = MemorySecretStore::default();
+        store
+            .set(&account_for("openai-compatible"), "sk-proxy")
+            .unwrap();
+        let env = |k: &str| (k == "OPENAI_API_KEY").then(|| "sk-official".to_string());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        models(&p, &env, &store, None, &mut out, &mut err).await;
+        assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+        let mut out = Vec::new();
+        let code = doctor(&p, &env, &store, &d.path().join("data"), &mut out).await;
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&out));
+        let mut out = Vec::new();
+        config_show(&p, &env, &store, &mut out);
+        let t = String::from_utf8(out).unwrap();
+        assert!(t.contains("the saved key is used"), "{t}");
+        assert!(!t.contains("takes precedence"), "{t}");
+    }
+
+    #[tokio::test]
+    async fn doctor_does_not_call_a_failing_keychain_readable() {
+        use crate::onboarding::secrets::{FallbackStore, FileSecretStore};
+        struct Denied;
+        impl SecretStore for Denied {
+            fn get(&self, _: &str) -> anyhow::Result<Option<String>> {
+                anyhow::bail!("OS keychain unavailable: denied")
+            }
+            fn set(&self, _: &str, _: &str) -> anyhow::Result<()> {
+                anyhow::bail!("denied")
+            }
+            fn delete(&self, _: &str) -> anyhow::Result<()> {
+                anyhow::bail!("denied")
+            }
+        }
+        let (d, p) = setup("openai", Some("http://127.0.0.1:1/v1"));
+        let store = FallbackStore {
+            primary: Box::new(Denied),
+            fallback: Box::new(FileSecretStore {
+                path: d.path().join("secrets.toml"),
+            }),
+        };
+        let mut out = Vec::new();
+        doctor(&p, &no_env, &store, &d.path().join("data"), &mut out).await;
+        let t = String::from_utf8(out).unwrap();
+        assert!(t.contains("denied") && !t.contains("readable"), "{t}");
+        store.set(&account_for("openai"), "sk-HIDDEN").unwrap();
+        let mut out = Vec::new();
+        doctor(&p, &no_env, &store, &d.path().join("data"), &mut out).await;
+        let t = String::from_utf8(out).unwrap();
+        assert!(t.contains("the key is in secrets.toml"), "{t}");
+        assert!(!t.contains("readable") && !t.contains("HIDDEN"), "{t}");
     }
 
     #[test]

@@ -111,11 +111,6 @@ pub async fn fetch_models(
     api_key: &str,
 ) -> Result<Vec<String>, String> {
     let base = models_url(style, base_url);
-    let limit = if matches!(style, Style::Anthropic) {
-        1000
-    } else {
-        200
-    };
     // No redirects: the key header would follow a redirect to another host.
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -125,17 +120,20 @@ pub async fn fetch_models(
     let mut all: Vec<serde_json::Value> = Vec::new();
     let mut after: Option<String> = None;
     for _ in 0..MAX_PAGES {
-        let mut query: Vec<(&str, String)> = vec![("limit", limit.to_string())];
-        if let Some(a) = &after {
-            query.push(("after_id", a.clone())); // percent-encoded by reqwest
-        }
         let req = match style {
-            Style::Anthropic => client
-                .get(&base)
-                .query(&query)
-                .header("x-api-key", api_key)
-                .header("anthropic-version", "2023-06-01"),
-            Style::OpenAi => client.get(&base).query(&query).bearer_auth(api_key),
+            Style::Anthropic => {
+                let mut query: Vec<(&str, String)> = vec![("limit", "1000".into())];
+                if let Some(a) = &after {
+                    query.push(("after_id", a.clone())); // percent-encoded by reqwest
+                }
+                client
+                    .get(&base)
+                    .query(&query)
+                    .header("x-api-key", api_key)
+                    .header("anthropic-version", "2023-06-01")
+            }
+            // Not paginated, and Google's endpoint answers 400 to unknown parameters.
+            Style::OpenAi => client.get(&base).bearer_auth(api_key),
         };
         let r = req
             .send()
@@ -178,6 +176,14 @@ pub async fn fetch_models(
     }
     let mut ids = parse_models(&serde_json::json!({ "data": all }));
     if matches!(style, Style::OpenAi) {
+        // Google lists ids as `models/<id>`; requests and the config use the bare id.
+        ids = ids
+            .into_iter()
+            .map(|id| match id.strip_prefix("models/") {
+                Some(bare) if !bare.is_empty() => bare.to_string(),
+                _ => id,
+            })
+            .collect();
         ids = chat_models_only(ids);
     }
     if ids.is_empty() {
@@ -261,6 +267,22 @@ mod tests {
             Err(CatalogError::Failed(m)) => assert!(m.contains("404") && !m.contains("sk-dummy")),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn an_openai_style_list_is_asked_without_a_query_and_ids_are_bare() {
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"data":[{"id":"models/gemini-x"},{"id":"plain"}]}),
+            ))
+            .mount(&s)
+            .await;
+        let r = fetch_models(Style::OpenAi, &format!("{}/v1", s.uri()), "sk-dummy").await;
+        assert_eq!(r.unwrap(), ["gemini-x", "plain"]);
+        let sent = s.received_requests().await.unwrap();
+        assert_eq!(sent[0].url.query(), None);
     }
 
     #[tokio::test]

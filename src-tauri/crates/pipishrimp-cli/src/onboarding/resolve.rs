@@ -48,6 +48,65 @@ pub fn env_key_hint(env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeySource {
+    Env,
+    Store,
+}
+
+/// Which API key `provider` gets; every lookup goes through this order.
+///
+/// A provider with a built-in endpoint: its env variable first, then the saved key. A custom
+/// endpoint (`*-compatible`) shares that variable with the official provider, so the saved key
+/// comes first and the variable is used only when the store says there is none. A store error is
+/// returned, never replaced by the variable: the official key must not reach another host.
+pub fn pick_key<E>(
+    provider: &ProviderInfo,
+    env_key: Option<String>,
+    saved: impl FnOnce() -> Result<Option<String>, E>,
+) -> Result<Option<(String, KeySource)>, E> {
+    let env_key = env_key
+        .filter(|k| !k.is_empty())
+        .map(|k| (k, KeySource::Env));
+    if !provider.needs_base_url() && env_key.is_some() {
+        return Ok(env_key);
+    }
+    Ok(match saved()?.filter(|k| !k.is_empty()) {
+        Some(k) => Some((k, KeySource::Store)),
+        None => env_key,
+    })
+}
+
+/// [`pick_key`] over the process environment and the secret store.
+pub fn find_key(
+    provider: &ProviderInfo,
+    env: &dyn Fn(&str) -> Option<String>,
+    store: &dyn SecretStore,
+) -> anyhow::Result<Option<(String, KeySource)>> {
+    pick_key(provider, env(provider.env_var), || {
+        store.get(&account_for(provider.id))
+    })
+}
+
+/// Why the saved key could not be read, and what to do about it.
+fn store_error(provider: &ProviderInfo, e: anyhow::Error) -> String {
+    if super::secrets::is_keychain_timeout(&e) {
+        return e
+            .to_string()
+            .replace("<PROVIDER>_API_KEY", provider.env_var);
+    }
+    let var = provider.env_var;
+    let fix = if provider.needs_base_url() {
+        format!("allow access / unlock the keychain, or run `pipishrimp login` (${var} is not sent to a custom endpoint while the saved key cannot be read)")
+    } else {
+        format!("allow access / unlock the keychain, or set {var}, or run `pipishrimp login`")
+    };
+    format!(
+        "cannot read the saved API key for '{}': {e}\n{fix}",
+        provider.id
+    )
+}
+
 #[derive(Debug, PartialEq)]
 pub enum ResolveError {
     /// Nothing configured: point the user at `pipishrimp login`.
@@ -107,27 +166,15 @@ pub fn resolve(
         .or_else(|| saved.and_then(|c| c.model.clone()))
         .or_else(|| provider.models.first().map(|m| m.to_string()))
         .ok_or_else(|| ResolveError::Invalid("no model configured; pass --model".into()))?;
-    let env_key = env(provider.env_var).filter(|k| !k.is_empty());
-    let stored = if env_key.is_some() {
-        None
-    } else {
-        match store.get(&account_for(provider.id)) {
-            Ok(v) => v,
-            Err(e) if super::secrets::is_keychain_timeout(&e) => {
-                return Err(ResolveError::Invalid(
-                    e.to_string()
-                        .replace("<PROVIDER>_API_KEY", provider.env_var),
-                ));
-            }
-            Err(_) => None,
-        }
-    };
-    let api_key = env_key.or(stored).ok_or_else(|| {
-        ResolveError::NotConfigured(format!(
-            "no API key for '{}': set {} or {hint}",
-            provider.id, provider.env_var
-        ))
-    })?;
+    let api_key = find_key(provider, env, store)
+        .map_err(|e| ResolveError::Invalid(store_error(provider, e)))?
+        .map(|(k, _)| k)
+        .ok_or_else(|| {
+            ResolveError::NotConfigured(format!(
+                "no API key for '{}': set {} or {hint}",
+                provider.id, provider.env_var
+            ))
+        })?;
     Ok(Resolved {
         provider,
         base_url,
@@ -228,6 +275,65 @@ mod tests {
         // env var bypasses the store entirely
         let env = |k: &str| (k == "ANTHROPIC_API_KEY").then(|| "sk".to_string());
         assert!(resolve(&ov, None, &env, &Hung).is_ok());
+    }
+
+    /// A keychain whose dialog was denied.
+    struct Denied;
+    impl SecretStore for Denied {
+        fn get(&self, _: &str) -> anyhow::Result<Option<String>> {
+            anyhow::bail!("OS keychain unavailable: denied")
+        }
+        fn set(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn delete(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn custom(id: &str) -> Overrides {
+        Overrides {
+            provider: Some(id.into()),
+            base_url: Some("https://proxy.test/v1".into()),
+            model: Some("m".into()),
+        }
+    }
+
+    #[test]
+    fn a_custom_endpoint_gets_its_saved_key_not_the_shared_env_key() {
+        for id in ["openai-compatible", "anthropic-compatible"] {
+            let env = |_: &str| Some("sk-official".to_string());
+            let store = MemorySecretStore::default();
+            store.set(&account_for(id), "sk-proxy").unwrap();
+            let r = resolve(&custom(id), None, &env, &store).unwrap();
+            assert_eq!(r.api_key, "sk-proxy");
+            // nothing saved: the variable is the way to give the key
+            let r = resolve(&custom(id), None, &env, &MemorySecretStore::default()).unwrap();
+            assert_eq!(r.api_key, "sk-official");
+            match resolve(&custom(id), None, &env, &Denied) {
+                Err(ResolveError::Invalid(m)) => {
+                    assert!(m.contains("denied") && !m.contains("sk-official"), "{m}")
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_denied_keychain_is_not_reported_as_a_missing_key() {
+        let ov = Overrides {
+            provider: Some("anthropic".into()),
+            ..Default::default()
+        };
+        match resolve(&ov, None, &no_env, &Denied) {
+            Err(ResolveError::Invalid(m)) => assert!(
+                m.contains("denied")
+                    && m.contains("ANTHROPIC_API_KEY")
+                    && m.contains("pipishrimp login"),
+                "{m}"
+            ),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

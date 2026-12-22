@@ -36,6 +36,15 @@ daemon (typical on servers and containers) pipishrimp falls back to a `0600` fil
 provider's environment variable instead (for example `ANTHROPIC_API_KEY` or
 `OPENAI_API_KEY`; `pipishrimp doctor` names the right one).
 
+**Which key is used.** For a provider with a built-in endpoint, a set environment
+variable wins over the saved key. The two custom endpoints (`openai-compatible`,
+`anthropic-compatible`) share `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` with the
+official providers, so there the saved key wins and the variable is used only
+when no key is saved. If the keychain cannot be read (access denied, locked, SSH
+session, no secret service) and `secrets.toml` has no key either, the error says
+so. A custom endpoint then does not use the variable: run `pipishrimp login` to
+save its key.
+
 **Windows:** the release workflow does not build Windows binaries. Build from
 source.
 
@@ -166,7 +175,7 @@ you are on ("step 3 of 5"):
    `dashscope-intl.aliyuncs.com`) and SiliconFlow (`api.siliconflow.cn` / `api.siliconflow.com`) offer **Up/Down** to pick the region; any URL can also be typed. Choosing the
    provider you already use keeps the endpoint saved in `config.toml`.
 3. **API key**: the endpoint is shown right above the key field.
-4. **Model**: the provider's live model list.
+4. **Model**: the provider's live model list (built-in suggestions if it cannot be fetched).
 5. **Check**: an optional test request. If it fails on a two-region provider the screen reminds you to try the other
    endpoint.
 

@@ -6,6 +6,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::config::Config;
 use super::providers::{self, ProviderInfo};
+use super::resolve::{pick_key, KeySource};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -58,7 +59,8 @@ pub enum Action {
 
 pub type EnvFn = Box<dyn Fn(&str) -> Option<String> + Send>;
 /// Looks up an already-saved API key by provider id (OS keychain in production).
-pub type SavedKeyFn = Box<dyn Fn(&str) -> Option<String> + Send>;
+/// `Err` = the store could not be read (not the same as "no key").
+pub type SavedKeyFn = Box<dyn Fn(&str) -> Result<Option<String>, String> + Send>;
 
 pub struct Outcome {
     pub config: Config,
@@ -189,7 +191,7 @@ impl OnboardState {
             live_models: None,
             fetch_sig: None,
             env,
-            saved: Box::new(|_| None),
+            saved: Box::new(|_| Ok(None)),
         }
     }
 
@@ -232,9 +234,8 @@ impl OnboardState {
             .with_saved_keys(Box::new(|id| {
                 super::secrets::default_store()
                     .get(&super::secrets::account_for(id))
-                    .ok()
-                    .flatten()
-                    .filter(|k| !k.is_empty())
+                    .map(|k| k.filter(|k| !k.is_empty()))
+                    .map_err(|e| e.to_string())
             }))
             .with_configured(saved.as_ref().and_then(|c| c.provider.clone()))
             .with_configured_base_url(saved.as_ref().and_then(|c| c.base_url.clone()))
@@ -331,6 +332,18 @@ impl OnboardState {
             provider,
             key_unchanged: self.key_from_saved
                 && self.saved_key.as_deref() == Some(self.api_key.as_str()),
+        })
+    }
+
+    /// For the Done screen: the typed key will lose to an exported variable.
+    pub fn env_override_note(&self) -> Option<String> {
+        let p = self.provider.filter(|p| !p.needs_base_url())?;
+        let env = (self.env)(p.env_var).filter(|k| !k.is_empty())?;
+        (env != self.api_key).then(|| {
+            format!(
+                "${} is set: it is used instead of this key while it is set",
+                p.env_var
+            )
         })
     }
 
@@ -590,13 +603,20 @@ impl OnboardState {
             self.live_models = None;
             self.fetch_sig = None;
             self.models_loading = false;
-            self.saved_key = (self.saved)(p.id);
-            if let Some(k) = (self.env)(p.env_var).filter(|k| !k.is_empty()) {
-                self.api_key = k;
-                self.key_from_env = true;
-            } else if let Some(k) = self.saved_key.clone() {
-                self.api_key = k;
-                self.key_from_saved = true;
+            let saved = (self.saved)(p.id);
+            self.saved_key = saved.clone().ok().flatten();
+            match pick_key(p, (self.env)(p.env_var), || saved) {
+                Ok(Some((k, source))) => {
+                    self.api_key = k;
+                    self.key_from_env = source == KeySource::Env;
+                    self.key_from_saved = source == KeySource::Store;
+                }
+                Ok(None) => {}
+                // Short: the footer does not wrap.
+                Err(_) => {
+                    self.error =
+                        Some("could not read the saved key; allow access or type a key".into())
+                }
             }
         }
         self.step = Step::BaseUrl;
@@ -782,7 +802,7 @@ mod tests {
 
     fn with_saved(provider: &'static str, key: &'static str) -> OnboardState {
         OnboardState::new(Box::new(|_| None)).with_saved_keys(Box::new(move |id| {
-            (id == provider).then(|| key.to_string())
+            Ok((id == provider).then(|| key.to_string()))
         }))
     }
 
@@ -842,11 +862,40 @@ mod tests {
         let mut s = OnboardState::new(Box::new(|k| {
             (k == "ANTHROPIC_API_KEY").then(|| "env".to_string())
         }))
-        .with_saved_keys(Box::new(|_| Some("saved".into())));
+        .with_saved_keys(Box::new(|_| Ok(Some("saved".into()))));
         s.on_key(k(KeyCode::Enter));
         s.on_key(k(KeyCode::Enter));
         assert!(s.key_from_env && !s.key_from_saved);
         assert_eq!(s.api_key, "env");
+    }
+
+    #[test]
+    fn a_custom_endpoint_is_not_prefilled_with_the_shared_env_key() {
+        let env = || -> EnvFn { Box::new(|_| Some("sk-official".to_string())) };
+        let mut s =
+            OnboardState::new(env()).with_saved_keys(Box::new(|_| Ok(Some("sk-proxy".into()))));
+        assert!(s.start_at_provider("openai-compatible"));
+        assert_eq!(s.api_key, "sk-proxy");
+        assert!(s.key_from_saved && !s.key_from_env);
+        let mut s =
+            OnboardState::new(env()).with_saved_keys(Box::new(|_| Err("denied".to_string())));
+        assert!(s.start_at_provider("anthropic-compatible"));
+        assert!(s.api_key.is_empty() && !s.key_from_env);
+        assert!(s.error.is_some());
+    }
+
+    #[test]
+    fn a_typed_key_that_loses_to_the_env_variable_is_noted() {
+        let mut s = OnboardState::new(Box::new(|_| Some("sk-env".to_string())));
+        assert!(s.start_at_provider("anthropic"));
+        assert_eq!(s.env_override_note(), None);
+        s.api_key = "sk-typed".into();
+        let note = s.env_override_note().unwrap();
+        assert!(note.contains("$ANTHROPIC_API_KEY"), "{note}");
+        assert!(!note.contains("sk-"), "{note}");
+        assert!(s.start_at_provider("openai-compatible"));
+        s.api_key = "sk-typed".into();
+        assert_eq!(s.env_override_note(), None);
     }
 
     #[test]
