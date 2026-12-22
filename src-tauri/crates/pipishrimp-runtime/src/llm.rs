@@ -728,7 +728,10 @@ mod tests {
             .collect();
         assert_eq!(usages.len(), 1, "{items:?}");
         assert!(usages[0].0 < err_pos, "{items:?}");
-        assert_eq!((usages[0].1.input_tokens, usages[0].1.output_tokens), (0, 3));
+        assert_eq!(
+            (usages[0].1.input_tokens, usages[0].1.output_tokens),
+            (0, 3)
+        );
     }
 
     #[tokio::test]

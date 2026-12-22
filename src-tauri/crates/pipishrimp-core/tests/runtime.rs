@@ -2539,17 +2539,14 @@ async fn delete_and_undo_hold_the_session_slot_against_send_turn() {
     let folder = work.path().to_string_lossy().to_string();
     std::fs::write(work.path().join("a.txt"), "original").unwrap();
     let wdir = folder.clone();
-    let tools = Arc::new(MockTools::new().tool(
-        "write_file",
-        false,
-        RiskLevel::Medium,
-        move |c| {
+    let tools = Arc::new(
+        MockTools::new().tool("write_file", false, RiskLevel::Medium, move |c| {
             let v: serde_json::Value = serde_json::from_str(&c.arguments).unwrap();
             let p = std::path::Path::new(&wdir).join(v["path"].as_str().unwrap());
             std::fs::write(p, v["content"].as_str().unwrap()).unwrap();
             ToolOutput::ok("written")
-        },
-    ));
+        }),
+    );
     let llm = Arc::new(MockLlm::new(vec![
         MockStep::tool(
             "c1",
@@ -2613,11 +2610,9 @@ async fn delete_and_undo_hold_the_session_slot_against_send_turn() {
         std::fs::read_to_string(work.path().join("a.txt")).unwrap(),
         "original"
     );
-    assert!(
-        pipishrimp_core::session_lock::try_lock(locks.path(), &s1)
-            .unwrap()
-            .is_some()
-    );
+    assert!(pipishrimp_core::session_lock::try_lock(locks.path(), &s1)
+        .unwrap()
+        .is_some());
 
     // 2. delete_session paused in list_sessions: send_turn gets SessionBusy, not SessionInUse.
     store.pause_list.store(true, Ordering::SeqCst);
@@ -2638,11 +2633,9 @@ async fn delete_and_undo_hold_the_session_slot_against_send_turn() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(
-        pipishrimp_core::session_lock::try_lock(locks.path(), &s1)
-            .unwrap()
-            .is_some()
-    );
+    assert!(pipishrimp_core::session_lock::try_lock(locks.path(), &s1)
+        .unwrap()
+        .is_some());
 
     // 3. delete_session with a loaded worker paused in delete_session(worker):
     //    both parent and worker reject send_turn with SessionBusy.

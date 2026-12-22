@@ -264,10 +264,7 @@ pub struct SessionRuntime {
 
 /// Clears the session's active-turn slot when the turn task ends (even on panic).
 /// Frees the turn slot (and the cross-process turn lock it holds) when dropped.
-struct ActiveGuard(
-    Arc<SessionState>,
-    Option<crate::session_lock::TurnLock>,
-);
+struct ActiveGuard(Arc<SessionState>, Option<crate::session_lock::TurnLock>);
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
