@@ -8,9 +8,10 @@
 //! is applied to the user's own checkout.
 
 use crate::relay_log::{self, RunLog};
+use pipishrimp_core::agent_stream::StreamState;
 use pipishrimp_core::external::{
-    clean_command, git, run_limited, scan, tail, unattended_argv_with_model, Found, Outcome,
-    Settled, Worktree,
+    clean_command, git, run_limited, run_watched, scan, tail, unattended_argv_with_model, Found,
+    Outcome, Settled, Worktree,
 };
 use serde_json::json;
 use std::ffi::OsStr;
@@ -25,6 +26,9 @@ pub struct RelayOptions {
     pub chain: Vec<String>,
     pub accept: String,
     pub stage_timeout: Duration,
+    /// Stop a streaming agent that has printed no event for this long and is not waiting on a
+    /// command it started. `None` turns the limit off.
+    pub idle_timeout: Option<Duration>,
     pub repo: PathBuf,
     /// Where the record of this run goes (`None`: no record). See [`crate::relay_log`].
     pub log_root: Option<PathBuf>,
@@ -313,6 +317,9 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
     let mut previous: Option<(String, Outcome)> = None;
     let mut accepted = false;
     let mut acceptance_output = String::new();
+    let mut preflight_passes = false;
+    // Set when the stage we accepted was killed while it was still working.
+    let mut accepted_stop: Option<&'static str> = None;
     let never = AtomicBool::new(false);
     // The acceptance command on the untouched checkout: if it already passes it cannot tell whether
     // the task was done, and if it cannot even run (exit 126/127) no agent can satisfy it.
@@ -325,6 +332,7 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
                     w,
                     "note: the acceptance command already passes before any agent ran, so a pass will not show the task was done"
                 );
+                preflight_passes = true;
                 if let Some(l) = log.as_mut() {
                     l.set("preflight", json!("passes"));
                 }
@@ -343,12 +351,16 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
             _ => {}
         }
     }
-    for (i, (f, model)) in chain.iter().enumerate() {
-        let stage = i + 1;
+    let mut index = 0usize;
+    let mut stage = 0usize;
+    let mut retried = false;
+    while index < chain.len() {
+        let (f, model) = &chain[index];
+        stage += 1;
         let prompt = match &previous {
             None => opts.task.clone(),
             Some((name, outcome)) => {
-                let claim = (outcome.exit == Some(0) && !outcome.timed_out)
+                let claim = (outcome.exit == Some(0) && !outcome.timed_out && !outcome.stalled)
                     .then_some(outcome.stdout.as_str());
                 handoff_packet(
                     &opts.task,
@@ -368,11 +380,37 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
                 &prompt,
                 model.as_deref(),
             ));
+        if let Some(extra) = f.agent.stream_args {
+            command.args(extra);
+        }
+        // Events make silence meaningful. Without them a quiet agent and a long command look the
+        // same, so the idle limit stays off. stderr is not activity either way.
+        let idle = f.agent.stream_args.and(opts.idle_timeout);
         let before = wt.branch_names();
         let ignored_before = ignored_entries(&wt.path);
         let tip_before = git(&wt.path, &["rev-parse", &wt.branch]).trim().to_string();
         let started = Instant::now();
-        let outcome = match run_limited(command, opts.stage_timeout, Some(&never)) {
+        let mut state = StreamState::default();
+        // `live` must not outlive this block: the stage record below borrows `log` again.
+        let watched = {
+            let mut live = log
+                .as_mut()
+                .map(|l| l.start_stage(stage, f.agent.binary, model.as_deref()));
+            run_watched(
+                command,
+                opts.stage_timeout,
+                idle,
+                Some(&never),
+                &mut |line| {
+                    state.push_line(line);
+                    if let Some(live) = live.as_mut() {
+                        live.line(line, state.last_action(), state.tool_calls());
+                    }
+                    state.tool_running()
+                },
+            )
+        };
+        let mut outcome = match watched {
             Ok(o) => o,
             Err(e) => {
                 let _ = writeln!(w, "note: {} could not be started: {e}", f.agent.binary);
@@ -382,9 +420,16 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
                     stderr: String::new(),
                     timed_out: false,
                     cancelled: false,
+                    stalled: false,
                 }
             }
         };
+        let last_action = state.last_action().map(str::to_string);
+        let tool_calls = state.tool_calls();
+        // The hand-off, the stage log and the usage-limit check want words, not the event stream.
+        if state.saw_events() {
+            outcome.stdout = state.final_text();
+        }
         // Whatever the agent did with branches (made its own, committed itself, went detached),
         // make the relay branch hold its work: that is the branch the user is told to merge.
         // An agent that deleted its worktree (or the .git inside it) leaves nothing to take.
@@ -411,12 +456,27 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
         // Passing on files that are not on the relay branch is not a result the user can keep.
         accepted = matches!(&verdict, Ok(o) if o.exit == Some(0)) && taken;
         acceptance_output = verdict.map(|o| o.output()).unwrap_or_default();
-        let how = match (outcome.timed_out, outcome.exit) {
-            (true, _) => "stopped at the time limit".to_string(),
-            (false, Some(0)) => "finished".to_string(),
-            (false, Some(c)) => format!("exit {c}"),
-            (false, None) => "did not run".to_string(),
+        let idle_secs = match idle {
+            Some(d) => d.as_secs(),
+            None => started.elapsed().as_secs(),
         };
+        let mut how = if outcome.stalled {
+            format!("stopped: no activity for {idle_secs}s")
+        } else if outcome.timed_out {
+            "stopped at the time limit".to_string()
+        } else {
+            match outcome.exit {
+                Some(0) => "finished".to_string(),
+                Some(c) => format!("exit {c}"),
+                None => "did not run".to_string(),
+            }
+        };
+        if let Some(action) = last_action
+            .as_deref()
+            .filter(|_| outcome.stalled || outcome.timed_out)
+        {
+            how = format!("{how} (last: {action})");
+        }
         let secs = started.elapsed().as_secs();
         // A fast failure that changed nothing may be an agent that ran out of usage; relay never
         // sees why an agent stopped, so look at what it printed.
@@ -490,6 +550,9 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
                     "how": how,
                     "exit": outcome.exit,
                     "timed_out": outcome.timed_out,
+                    "stalled": outcome.stalled,
+                    "tool_calls": tool_calls,
+                    "last_action": last_action,
                     "secs": secs,
                     "files": files,
                     "accepted": accepted,
@@ -499,32 +562,83 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
                 }),
             );
         }
+        if accepted {
+            accepted_stop = if outcome.stalled {
+                Some("stalled")
+            } else if outcome.timed_out {
+                Some("stopped at the time limit")
+            } else {
+                None
+            };
+        }
+        // A stall on the last agent is one silent run, not a result. Try that agent once more.
+        // A time limit or an ordinary failure is not a stall, and one retry is the cap.
+        let retry = index + 1 == chain.len() && outcome.stalled && !accepted && taken && !retried;
+        if retry {
+            let _ = writeln!(
+                w,
+                "note: {} went silent; trying it once more",
+                f.agent.binary
+            );
+            retried = true;
+            previous = Some((f.agent.binary.to_string(), outcome));
+            continue;
+        }
         if accepted || !taken {
             // nothing usable to hand to the next agent: it would start from a worktree the relay
             // branch does not describe
             break;
         }
         previous = Some((f.agent.binary.to_string(), outcome));
+        index += 1;
     }
-    if accepted && wt.changed_files().is_empty() {
-        let _ = writeln!(
-            w,
-            "note: the acceptance command passed but no file differs from {}: the agent changed nothing, so `--accept` may not test this task",
-            wt.base
-        );
-        if let Some(log) = log.as_mut() {
-            log.set("vacuous", json!(true));
+    // Printed once, on the verdict. The stage line stays "acceptance: PASSED".
+    let mut cautions: Vec<String> = Vec::new();
+    if accepted {
+        if preflight_passes {
+            cautions.push(
+                "the acceptance command already passes before any agent ran, so a pass will not show the task was done"
+                    .to_string(),
+            );
+        }
+        if let Some(why) = accepted_stop {
+            cautions.push(format!(
+                "the accepted stage was {why}: the agent was still working, so the task may be unfinished"
+            ));
+        }
+        if wt.changed_files().is_empty() {
+            cautions.push(format!(
+                "the acceptance command passed but no file differs from {}: the agent changed nothing, so `--accept` may not test this task",
+                wt.base
+            ));
+            if let Some(log) = log.as_mut() {
+                log.set("vacuous", json!(true));
+            }
         }
     }
     if let Some(log) = log.as_mut() {
+        if !cautions.is_empty() {
+            log.set("cautions", json!(cautions.clone()));
+        }
         log.finish(accepted);
     }
     let (base, branch, work) = (&wt.base, &wt.branch, wt.path.display());
     if accepted {
-        let _ = writeln!(
-            w,
-            "\nAccepted. Review:  git diff {base}..{branch}\nKeep it:  git merge {branch}   (worktree: {work})"
-        );
+        if cautions.is_empty() {
+            let _ = writeln!(
+                w,
+                "\nAccepted. Review:  git diff {base}..{branch}\nKeep it:  git merge {branch}   (worktree: {work})"
+            );
+        } else {
+            let _ = writeln!(w, "\nAccepted, but check these first:");
+            for caution in &cautions {
+                let _ = writeln!(w, "  - {caution}");
+            }
+            let _ = writeln!(
+                w,
+                "Review:  git diff {base}..{branch}\nKeep it:  git merge {branch}   (worktree: {work})"
+            );
+        }
         note_log(w, &log);
         0
     } else {
@@ -572,6 +686,7 @@ mod tests {
             chain: chain.iter().map(|s| s.to_string()).collect(),
             accept: "grep -q fixed state.txt".into(),
             stage_timeout: timeout,
+            idle_timeout: None,
             repo: repo.to_path_buf(),
             log_root: None,
             link: Vec::new(),
@@ -616,6 +731,10 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(r.path().join("state.txt")).unwrap(),
             "broken\n"
+        );
+        assert!(
+            text.contains("\nAccepted. Review:  git diff") && !text.contains("check these first"),
+            "{text}"
         );
     }
 
@@ -1123,5 +1242,278 @@ mod tests {
         let p = handoff_packet("T", "agy", 2, " a.py | 2 +-", &long, Some("claim"));
         assert!(p.starts_with("T\n"));
         assert!(p.contains("a.py | 2 +-") && p.contains("END") && p.len() < 4500);
+    }
+
+    /// One JSON line the real agents print. `/bin/echo` flushes before it exits, so a later `sleep`
+    /// is not hidden behind a full stdio buffer.
+    fn echo_json(line: &str) -> String {
+        format!("/bin/echo '{line}'")
+    }
+
+    #[test]
+    fn json_events_become_readable_text_in_the_log_and_the_hand_off() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let readable = "relay-readable-verdict-9f3a";
+        let raw = "not-the-answer-9f3a";
+        let lines = [
+            format!(
+                r#"{{"type":"system","subtype":"init","model":"test-model","session_id":"{raw}"}}"#
+            ),
+            format!(
+                r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"{readable}"}}]}}}}"#
+            ),
+            format!(
+                r#"{{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{{"shellToolCall":{{"args":{{"command":"cargo test"}}}}}}}}"#
+            ),
+            format!(
+                r#"{{"type":"tool_call","subtype":"completed","call_id":"c1","tool_call":{{"shellToolCall":{{"args":{{"command":"cargo test"}}}}}}}}"#
+            ),
+            format!(
+                r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"Bash","input":{{"command":"cargo test"}}}}]}}}}"#
+            ),
+            format!(
+                r#"{{"type":"result","subtype":"success","is_error":false,"result":"{readable}","session_id":"{raw}"}}"#
+            ),
+            format!(
+                r#"{{"event":"init","conversation_id":"{raw}","init":{{"model":"test-model"}}}}"#
+            ),
+            format!(
+                r#"{{"event":"step_update","step_update":{{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"{readable}"}}}}"#
+            ),
+            format!(
+                r#"{{"event":"step_update","step_update":{{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{{"name":"run_command","parameters":{{"CommandLine":"cargo test"}}}}}}}}"#
+            ),
+            format!(
+                r#"{{"event":"result","result":{{"status":"SUCCESS","response":"{readable}","conversation_id":"{raw}"}}}}"#
+            ),
+        ];
+        let body = lines
+            .iter()
+            .map(|l| echo_json(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        script(bin.path(), "agy", &body);
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "echo \"$2\" > {}/prompt2.txt; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        let prompt = std::fs::read_to_string(rec.path().join("prompt2.txt")).unwrap();
+        assert!(
+            prompt.contains(readable) && !prompt.contains(raw),
+            "hand-off should carry the words, not the event stream: {prompt}"
+        );
+        let run = &crate::relay_log::runs(logs.path())[0];
+        let dir = logs.path().join(run["id"].as_str().unwrap());
+        let agent_log = std::fs::read_to_string(dir.join("stage1.agent.log")).unwrap();
+        assert!(
+            agent_log.contains(readable) && !agent_log.contains(raw),
+            "stage log: {agent_log}"
+        );
+        assert!(run["stages"][0]["tool_calls"].is_number());
+        assert!(run["stages"][0]["stalled"].is_boolean());
+        assert!(run["stages"][0].get("last_action").is_some());
+    }
+
+    #[test]
+    fn a_silent_agent_is_stopped_by_the_idle_limit_and_handed_on() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "sleep 30");
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "echo \"$2\" > {}/p.txt; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(
+            r.path(),
+            &["agy", "cursor-agent"],
+            Duration::from_secs(8),
+        );
+        o.idle_timeout = Some(Duration::from_secs(1));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("stopped: no activity for 1s"), "{text}");
+        assert!(!text.contains("trying it once more"), "{text}");
+        assert!(text.contains("stage 2") && text.contains("acceptance: PASSED"), "{text}");
+        let prompt = std::fs::read_to_string(rec.path().join("p.txt")).unwrap();
+        assert!(prompt.contains("did not finish normally"), "{prompt}");
+        let run = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(run["stages"][0]["stalled"], true);
+        assert_eq!(run["stages"][0]["tool_calls"], 0);
+        assert!(run["stages"][0]["last_action"].is_null());
+    }
+
+    #[test]
+    fn a_silent_last_agent_is_retried_once_and_only_once() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let saw = rec.path().join("saw");
+        script(
+            bin.path(),
+            "agy",
+            &format!(
+                "if [ -f {saw} ]; then echo \"$2\" > {rec}/second.txt; else touch {saw}; fi; echo go >> {rec}/starts.txt; sleep 30",
+                saw = saw.display(),
+                rec = rec.path().display(),
+            ),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(8));
+        o.idle_timeout = Some(Duration::from_secs(1));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        let starts = std::fs::read_to_string(rec.path().join("starts.txt")).unwrap();
+        assert_eq!(starts.lines().count(), 2, "{text}\n{starts}");
+        assert_eq!(text.matches("trying it once more").count(), 1, "{text}");
+        assert!(text.contains("note: agy went silent; trying it once more"), "{text}");
+        assert!(text.contains("stage 1") && text.contains("stage 2"), "{text}");
+        assert!(!text.contains("stage 3"), "{text}");
+        let second = std::fs::read_to_string(rec.path().join("second.txt")).unwrap();
+        assert!(
+            second.contains("did not finish normally") && second.contains("stage 2"),
+            "{second}"
+        );
+    }
+
+    #[test]
+    fn an_agent_waiting_on_its_own_tool_is_not_stopped_by_the_idle_limit() {
+        let bin = tempfile::tempdir().unwrap();
+        let starts = [
+            r#"{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"cargo test"}}}}"#,
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo test"}}]}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"cargo test"}}}}"#,
+        ];
+        let body = starts
+            .iter()
+            .map(|l| echo_json(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        script(
+            bin.path(),
+            "agy",
+            &format!("{body}\nsleep 2\necho fixed > state.txt"),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(8));
+        o.idle_timeout = Some(Duration::from_secs(1));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("finished") && text.contains("acceptance: PASSED"), "{text}");
+        assert!(!text.contains("no activity"), "{text}");
+        assert!(!text.contains("time limit"), "{text}");
+    }
+
+    #[test]
+    fn a_timed_out_stage_that_already_passed_prints_and_stores_the_caution() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt; sleep 30");
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_millis(1500));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("acceptance: PASSED"), "{text}");
+        assert!(text.contains("stopped at the time limit"), "{text}");
+        assert!(!text.contains("trying it once more"), "{text}");
+        assert!(text.contains("Accepted, but check these first:"), "{text}");
+        assert!(
+            text.contains("the agent was still working, so the task may be unfinished"),
+            "{text}"
+        );
+        assert!(!text.contains("Accepted. Review:"), "{text}");
+        let run = &crate::relay_log::runs(logs.path())[0];
+        let cautions = run["cautions"].as_array().unwrap();
+        assert!(
+            cautions.iter().any(|c| c.as_str().unwrap().contains("may be unfinished")),
+            "{cautions:?}"
+        );
+        assert_eq!(run["stages"][0]["timed_out"], true);
+        assert_eq!(run["stages"][0]["stalled"], false);
+    }
+
+    #[test]
+    fn an_acceptance_that_already_passes_is_a_caution_on_the_verdict() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(10));
+        o.accept = "true".into();
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Accepted, but check these first:"), "{text}");
+        assert!(
+            text.contains(
+                "  - the acceptance command already passes before any agent ran, so a pass will not show the task was done"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("acceptance: PASSED"), "{text}");
+        assert!(!text.contains("the agent changed nothing"), "{text}");
+        let run = &crate::relay_log::runs(logs.path())[0];
+        assert!(run["cautions"][0]
+            .as_str()
+            .unwrap()
+            .contains("already passes before any agent ran"));
+    }
+
+    #[test]
+    fn a_time_limit_or_an_ordinary_failure_is_not_retried() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "sleep 30");
+        let r = repo();
+        let mut out = Vec::new();
+        let code = run(
+            &mut out,
+            bin.path().as_os_str(),
+            &opts(r.path(), &["agy"], Duration::from_millis(1200)),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("stopped at the time limit"), "{text}");
+        assert!(!text.contains("trying it once more"), "{text}");
+        assert!(!text.contains("stage 2"), "{text}");
+
+        script(bin.path(), "agy", "exit 1");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(5));
+        o.idle_timeout = Some(Duration::from_secs(1));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("exit 1"), "{text}");
+        assert!(!text.contains("trying it once more"), "{text}");
+        assert!(!text.contains("stage 2"), "{text}");
     }
 }
