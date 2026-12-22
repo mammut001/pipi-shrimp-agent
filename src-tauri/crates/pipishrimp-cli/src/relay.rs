@@ -943,7 +943,7 @@ mod tests {
 
     #[test]
     fn small_input_is_unchanged() {
-        let mut fresh = TailText::default();
+        let fresh = TailText::default();
         assert_eq!(fresh.into_string(), "");
 
         let mut t = TailText::default();
@@ -1014,7 +1014,7 @@ mod tests {
     fn the_cut_falls_on_a_char_boundary() {
         let mut big = String::new();
         while big.len() < TAIL_LIMIT + 64 {
-            big.push_str("你");
+            big.push('你');
         }
         // A byte cut of the last `TAIL_LIMIT - LINE_OVERHEAD` bytes lands inside `你`.
         let max_keep = TAIL_LIMIT - LINE_OVERHEAD;
