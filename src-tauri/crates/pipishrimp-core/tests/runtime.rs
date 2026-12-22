@@ -2464,6 +2464,247 @@ async fn a_compaction_holds_the_session_lock_and_turns_do_not_self_lock() {
     );
 }
 
+#[tokio::test]
+async fn delete_and_undo_hold_the_session_slot_against_send_turn() {
+    use async_trait::async_trait;
+    use pipishrimp_core::mock::MemoryStore;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    struct PauseStore {
+        inner: MemoryStore,
+        pause_list: AtomicBool,
+        pause_append: AtomicBool,
+        pause_delete: AtomicBool,
+        entered: Notify,
+        release: Notify,
+    }
+
+    impl PauseStore {
+        fn new() -> Self {
+            Self {
+                inner: MemoryStore::new(),
+                pause_list: AtomicBool::new(false),
+                pause_append: AtomicBool::new(false),
+                pause_delete: AtomicBool::new(false),
+                entered: Notify::new(),
+                release: Notify::new(),
+            }
+        }
+
+        async fn pause(&self) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+    }
+
+    #[async_trait]
+    impl SessionStore for PauseStore {
+        async fn create_session(&self, meta: SessionMeta) -> anyhow::Result<()> {
+            self.inner.create_session(meta).await
+        }
+        async fn get_session(&self, id: &str) -> anyhow::Result<Option<SessionMeta>> {
+            self.inner.get_session(id).await
+        }
+        async fn list_sessions(&self) -> anyhow::Result<Vec<SessionMeta>> {
+            if self.pause_list.swap(false, Ordering::SeqCst) {
+                self.pause().await;
+            }
+            self.inner.list_sessions().await
+        }
+        async fn append_messages(&self, id: &str, messages: &[ChatMessage]) -> anyhow::Result<()> {
+            if self.pause_append.swap(false, Ordering::SeqCst) {
+                self.pause().await;
+            }
+            self.inner.append_messages(id, messages).await
+        }
+        async fn load_messages(&self, id: &str) -> anyhow::Result<Vec<ChatMessage>> {
+            self.inner.load_messages(id).await
+        }
+        async fn rename_session(&self, id: &str, title: &str) -> anyhow::Result<()> {
+            self.inner.rename_session(id, title).await
+        }
+        async fn delete_session(&self, id: &str) -> anyhow::Result<bool> {
+            if self.pause_delete.swap(false, Ordering::SeqCst) {
+                self.pause().await;
+            }
+            self.inner.delete_session(id).await
+        }
+    }
+
+    let locks = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let cps = tempfile::tempdir().unwrap();
+    let folder = work.path().to_string_lossy().to_string();
+    std::fs::write(work.path().join("a.txt"), "original").unwrap();
+    let wdir = folder.clone();
+    let tools = Arc::new(MockTools::new().tool(
+        "write_file",
+        false,
+        RiskLevel::Medium,
+        move |c| {
+            let v: serde_json::Value = serde_json::from_str(&c.arguments).unwrap();
+            let p = std::path::Path::new(&wdir).join(v["path"].as_str().unwrap());
+            std::fs::write(p, v["content"].as_str().unwrap()).unwrap();
+            ToolOutput::ok("written")
+        },
+    ));
+    let llm = Arc::new(MockLlm::new(vec![
+        MockStep::tool(
+            "c1",
+            "write_file",
+            r#"{"path":"a.txt","content":"changed"}"#,
+        ),
+        MockStep::text("done"),
+    ]));
+    let store = Arc::new(PauseStore::new());
+    let cfg = RuntimeConfig {
+        checkpoint_dir: Some(cps.path().to_path_buf()),
+        lock_dir: Some(locks.path().to_path_buf()),
+        ..Default::default()
+    };
+    let rt = SessionRuntime::new(
+        RuntimeDeps {
+            llm,
+            tools,
+            store: store.clone(),
+            permissions: Arc::new(PolicyGate),
+        },
+        cfg,
+    );
+    let s1 = rt
+        .create_session(pipishrimp_protocol::SessionCreateParams {
+            title: Some("t".into()),
+            project_folder: Some(folder),
+            model: None,
+        })
+        .await
+        .unwrap()
+        .id;
+
+    let mut rx = rt.subscribe();
+    rt.send_turn(&s1, "edit", allow_all()).await.unwrap();
+    collect_turn(&mut rx, &s1).await;
+    wait_idle(&rt, &s1).await;
+
+    // 1. undo_last_turn paused in append_messages: send_turn gets SessionBusy, not SessionInUse.
+    store.pause_append.store(true, Ordering::SeqCst);
+    let rt_task = rt.clone();
+    let s1_task = s1.clone();
+    let undo_task = tokio::spawn(async move { rt_task.undo_last_turn(&s1_task).await });
+    tokio::time::timeout(Duration::from_secs(2), store.entered.notified())
+        .await
+        .unwrap();
+    let err = rt.send_turn(&s1, "hi", allow_all()).await.unwrap_err();
+    store.release.notify_one();
+    assert!(
+        matches!(&err, RuntimeError::SessionBusy(id) if id == s1.as_str()),
+        "{err}"
+    );
+    let undone = tokio::time::timeout(Duration::from_secs(2), undo_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(undone.is_some());
+    assert!(!rt.is_busy(&s1));
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("a.txt")).unwrap(),
+        "original"
+    );
+    assert!(
+        pipishrimp_core::session_lock::try_lock(locks.path(), &s1)
+            .unwrap()
+            .is_some()
+    );
+
+    // 2. delete_session paused in list_sessions: send_turn gets SessionBusy, not SessionInUse.
+    store.pause_list.store(true, Ordering::SeqCst);
+    let rt_task = rt.clone();
+    let s1_task = s1.clone();
+    let del_task = tokio::spawn(async move { rt_task.delete_session(&s1_task).await });
+    tokio::time::timeout(Duration::from_secs(2), store.entered.notified())
+        .await
+        .unwrap();
+    let err = rt.send_turn(&s1, "hi", allow_all()).await.unwrap_err();
+    store.release.notify_one();
+    assert!(
+        matches!(&err, RuntimeError::SessionBusy(id) if id == s1.as_str()),
+        "{err}"
+    );
+    tokio::time::timeout(Duration::from_secs(2), del_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        pipishrimp_core::session_lock::try_lock(locks.path(), &s1)
+            .unwrap()
+            .is_some()
+    );
+
+    // 3. delete_session with a loaded worker paused in delete_session(worker):
+    //    both parent and worker reject send_turn with SessionBusy.
+    let parent = rt
+        .create_session(pipishrimp_protocol::SessionCreateParams {
+            title: Some("p".into()),
+            project_folder: None,
+            model: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    let worker = "worker-during-delete";
+    store
+        .create_session(SessionMeta {
+            id: worker.to_string(),
+            title: Some("w".into()),
+            project_folder: None,
+            model: None,
+            created_at: 0,
+            updated_at: 0,
+            parent_session_id: Some(parent.clone()),
+        })
+        .await
+        .unwrap();
+    rt.resume_session(worker).await.unwrap();
+    store.pause_delete.store(true, Ordering::SeqCst);
+    let rt_task = rt.clone();
+    let parent_task = parent.clone();
+    let del_task = tokio::spawn(async move { rt_task.delete_session(&parent_task).await });
+    tokio::time::timeout(Duration::from_secs(2), store.entered.notified())
+        .await
+        .unwrap();
+    let err_parent = rt.send_turn(&parent, "hi", allow_all()).await.unwrap_err();
+    let err_worker = rt.send_turn(worker, "hi", allow_all()).await.unwrap_err();
+    store.release.notify_one();
+    assert!(
+        matches!(&err_parent, RuntimeError::SessionBusy(id) if id == parent.as_str()),
+        "{err_parent}"
+    );
+    assert!(
+        matches!(&err_worker, RuntimeError::SessionBusy(id) if id == worker),
+        "{err_worker}"
+    );
+    tokio::time::timeout(Duration::from_secs(2), del_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(rt.list_sessions().await.unwrap().is_empty());
+    assert!(
+        pipishrimp_core::session_lock::try_lock(locks.path(), &parent)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        pipishrimp_core::session_lock::try_lock(locks.path(), worker)
+            .unwrap()
+            .is_some()
+    );
+}
+
 /// Runs a one-text-step turn under `mode` with the runtime's real tool names and risks;
 /// returns the first request sent to the provider.
 async fn first_request_under(mode: PermissionMode) -> ChatRequest {
