@@ -325,42 +325,58 @@ started), and `--json` prints the list for scripts. This does not start any of t
 ### Handing a task to those tools: `pipishrimp relay`
 
 ```bash
-pipishrimp relay "fix the failing test in calc.py" --chain agy,cursor-agent --accept "python3 check.py"
+pipishrimp relay "fix the failing test in calc.py" --chain agy,grok:grok-4.7 --accept "python3 check.py"
 ```
 
 The first agent works in a new git worktree on a branch `relay/...` (started from your last commit; your own
-checkout is never touched). When it stops, pipishrimp itself runs the `--accept` command; what the agent says
-about its own work is not the result. If it passes, the relay ends. If not, the next agent in the chain gets the
-task plus a handoff made of facts: the files the previous agent changed (from git), the real acceptance output,
-and the previous agent's last words labelled as an unverified claim (left out when it crashed or hit
-`--stage-timeout`). At the end you get the branch to review (`git diff`) and keep (`git merge`).
+checkout is never touched). From 0.1.13, `agy`, `cursor-agent` and `grok` print one JSON event per line while they
+work. `claude` does not yet, so the idle limit below does not apply to it. When the agent stops, pipishrimp itself
+runs the `--accept` command; what the agent says about its own work is not the result. If it passes, the relay
+ends. If not, the next agent in the chain gets the task plus a handoff made of facts: the files the previous agent
+changed (from git), the real acceptance output, and the previous agent's last words labelled as an unverified claim
+(left out when it crashed or hit `--stage-timeout`). At the end you get the branch to review (`git diff`) and keep
+(`git merge`). A doubtful pass is printed as `Accepted, but check these first:` (the check already passed before any
+agent, the agent was cut off while still working, or no file changed).
 
-Only agents it has been run with unattended are accepted (`claude`, `agy`, `cursor-agent`); the others are refused
-rather than started with guessed flags. The agents run with your own logins, and without the credential variables of
-the session you start the relay from. Be aware they can edit files and run commands in that worktree without
-asking. On small bug fixes a relay saves neither time nor tokens (we measured it); it is for when one agent
-fails, runs out of time or hits a limit and another should pick up with the work checked.
+Only agents it has been run with unattended are accepted (`claude`, `agy`, `cursor-agent`, `grok`); the others are
+refused rather than started with guessed flags. `grok` is the SuperGrok / xAI login and is started with
+`--permission-mode auto --sandbox workspace`. The agents run with your own logins, and without the credential
+variables of the session you start the relay from. Be aware they can edit files and run commands in that worktree
+without asking. On small bug fixes a relay saves neither time nor tokens (we measured it); it is for when one agent
+fails, goes quiet, runs out of time or hits a limit and another should pick up with the work checked.
+
+**Silence and status.** `--idle-timeout <seconds>` defaults to 600; `0` turns it off. If no event arrives for that
+long while no command of the agent is running, that agent is stopped. A long build it started pauses the clock.
+Stderr does not count as activity. On that stop, the next agent takes over, and the last agent in the chain is
+tried once more. `--stage-timeout` (default 900 s) is still the hard limit. `pipishrimp relay-status` (optional id;
+`--json`) shows which relays are running, what each agent is doing, how long it has been quiet, and files changed
+so far. On 30 real runs, 29 chains named
+one agent and 8 acceptance commands already passed before any work: put a second agent in `--chain` when one is
+installed, and make `--accept` require something only the finished task makes true (a new name with `grep`, a new
+test) beside the build. The median task took 16 minutes, so `--stage-timeout 2400` suits a medium feature.
 
 **Run records.** Every relay is recorded in `relay-runs/<id>/` under the data directory (`PIPI_SHRIMP_DATA_DIR`, else
-the user data directory): `run.json` (task, chain, acceptance command, base commit, branch, and per stage the agent,
-how it ended, seconds, files changed, acceptance result), plus `stageN.agent.log` (everything the agent printed) and
+the user data directory): `run.json` (task, chain, acceptance command, base commit, branch, a top-level `cautions`
+array, and per stage the agent, how it ended, seconds, files changed, acceptance result), `live.json` and
+`stageN.events.jsonl` (each stdout line as it arrives), plus `stageN.agent.log` (everything the agent printed) and
 `stageN.accept.log`. A stage that failed, changed nothing and printed a usage-limit message is marked
-`(looks like a usage limit: "...")` in the output and in `run.json`. `pipishrimp relay-log` lists recent runs,
-`pipishrimp relay-log last` (or an id, or the start of one) shows a run's stages and the end of each failed log, and
-`--json` prints the raw record. The files are readable only by you, each log keeps its last 1 MiB, and the newest 30
-runs are kept. The logs contain your task text and whatever the agents printed, so they stay on this machine.
+`(looks like a usage limit: "...")` in the output and in `run.json`. `pipishrimp relay-log` lists recent runs as
+running, interrupted, or accepted (`!` when that run has cautions). `pipishrimp relay-log last` (or an id, or the
+start of one) shows a run's stages and the end of each failed log, and `--json` prints the raw record. The files
+are readable only by you, each log keeps its last 1 MiB, and the newest 30 runs are kept. The logs contain your
+task text and whatever the agents printed, so they stay on this machine.
 
 **Options and checks.**
-- `--chain agy:gemini-helium-high,claude:claude-sonnet-5-5`: a chain entry may name the model for that agent (passed to
-  its own `--model`). Needed for `claude` when your global setting names a model only a router understands, because the
-  child is started without `ANTHROPIC_*` variables.
+- `--chain agy:gemini-helium-high,claude:claude-sonnet-5-5,grok:grok-4.7`: a chain entry may name the model for that
+  agent (passed to its own `--model`). Needed for `claude` when your global setting names a model only a router
+  understands, because the child is started without `ANTHROPIC_*` variables.
 - `--link node_modules,.venv`: links those untracked paths of your checkout into the worktree and keeps them out of the
   relay branch. The agent works on your real copy of them.
 - Started from a subdirectory, the agent and `--accept` run in the same subdirectory of the worktree.
 - Before any agent starts, `--accept` is run once on the untouched checkout; a note says if it already passes (it then
   cannot show the task was done) or cannot run (exit 126/127).
 - Notes after a stage: files the agent made that `.gitignore` hides are not on the relay branch; an agent that made its
-  own branch has its commits moved onto the relay branch; a pass with no file changed means `--accept` may not test the task.
+  own branch has its commits moved onto the relay branch; a pass with no file changed is one of the cautions above.
 - When no stage passes, the end of the acceptance output is printed.
 - `pipishrimp relay-clean [--days 3] [--yes]` previews (or with `--yes` does) removing old relay worktrees and the
   branches that hold nothing the user lacks (no commit of their own, or already merged). A branch with unmerged work
