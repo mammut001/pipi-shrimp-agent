@@ -431,6 +431,15 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// What `relay` runs are doing right now
+    #[command(name = "relay-status")]
+    RelayStatus {
+        /// A run id (or the start of one, or `last`); with none, every relay that is still running
+        id: Option<String>,
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove the worktrees and empty branches that old `relay` runs left (a preview unless `--yes`)
     #[command(name = "relay-clean")]
     RelayClean {
@@ -823,6 +832,18 @@ async fn real_main(cli: Cli) -> i32 {
                 std::process::exit(2);
             };
             std::process::exit(pipishrimp_cli::relay_log::show(
+                &mut std::io::stdout(),
+                &root,
+                id.as_deref(),
+                json,
+            ));
+        }
+        Some(Command::RelayStatus { id, json }) => {
+            let Some(root) = pipishrimp_cli::relay_log::default_root() else {
+                eprintln!("relay-status: no data directory available (set PIPI_SHRIMP_DATA_DIR)");
+                std::process::exit(2);
+            };
+            std::process::exit(pipishrimp_cli::relay_status::show(
                 &mut std::io::stdout(),
                 &root,
                 id.as_deref(),
