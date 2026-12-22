@@ -274,6 +274,8 @@ export interface EventsReplayResult {
 export interface SessionCompactParams {
   sessionId: string;
   instructions?: string;
+  /** Model that writes the summary; default: the one the session was created with. */
+  model?: string;
 }
 export interface SessionCompactResult {
   compacted: boolean;
@@ -290,7 +292,7 @@ export interface MethodMap {
   'session.list': [Record<string, never> | undefined, SessionListResult];
   'session.messages': [{ sessionId: string }, { messages: HistoryMessage[] }];
   'session.rename': [{ sessionId: string; title: string }, Record<string, never>];
-  'session.delete': [{ sessionId: string }, { deleted: boolean }];
+  'session.delete': [{ sessionId: string; onlyIfEmpty?: boolean }, { deleted: boolean }];
   'turn.send': [TurnSendParams, TurnSendResult];
   'session.compact': [SessionCompactParams, SessionCompactResult];
   'turn.cancel': [TurnCancelParams, TurnCancelResult];

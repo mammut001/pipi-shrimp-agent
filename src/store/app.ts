@@ -812,8 +812,9 @@ export async function runCommand(name: string, arg: string, typed: string): Prom
         await ensureProvider();
         // A message or goal step sent during the compaction was refused and held back.
         const id = session.sessionId;
+        const { model, provider } = get();
         const r = await getClient()
-          .compact(id, arg || undefined)
+          .compact(id, arg || undefined, model ?? provider?.model ?? undefined)
           .finally(() => setTimeout(() => void (sending.has(id) || afterTurn(id)), 0));
         return say(
           r.compacted

@@ -256,8 +256,12 @@ export class CoreClient {
   async deleteSession(sessionId: string): Promise<void> {
     await this.request('session.delete', { sessionId });
   }
-  compact(sessionId: string, instructions?: string): Promise<SessionCompactResult> {
-    return this.request('session.compact', instructions ? { sessionId, instructions } : { sessionId });
+  compact(sessionId: string, instructions?: string, model?: string): Promise<SessionCompactResult> {
+    return this.request('session.compact', {
+      sessionId,
+      ...(instructions ? { instructions } : {}),
+      ...(model ? { model } : {}),
+    });
   }
   replay(sessionId: string, afterSeq = 0): Promise<EventsReplayResult> {
     return this.request('events.replay', { sessionId, afterSeq });
