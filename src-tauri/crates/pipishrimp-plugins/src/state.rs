@@ -210,7 +210,7 @@ fn lock_file_path(paths: &Paths) -> PathBuf {
 
 fn wait_label(wait: Duration) -> String {
     let ms = wait.as_millis();
-    if ms >= 1000 && ms % 1000 == 0 {
+    if ms >= 1000 && ms.is_multiple_of(1000) {
         format!("{}s", ms / 1000)
     } else {
         format!("{ms}ms")
@@ -509,7 +509,7 @@ mod tests {
         drop(_held);
         assert!(path.is_file(), "the lock file is never deleted");
         // The same thread can take it again once the holder is gone (under 3s, not the 30s cap).
-        lock_state_for(&p, Duration::from_millis(200)).unwrap();
+        let _again = lock_state_for(&p, Duration::from_millis(200)).unwrap();
         assert!(path.is_file());
     }
 

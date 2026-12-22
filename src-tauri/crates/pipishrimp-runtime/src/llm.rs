@@ -425,6 +425,7 @@ impl LlmClient for EngineLlmClient {
                     // Success already reports usage here. Drop the mid-stream event so it
                     // is not counted a second time.
                     sink.usage.lock().unwrap().take();
+                    let usage = usage_of(&resp, &model);
                     for c in resp.tool_calls {
                         let _ = tx.send(Ok(LlmChunk::ToolCall(ToolCall {
                             id: c.tool_call_id,
@@ -436,7 +437,7 @@ impl LlmClient for EngineLlmClient {
                             },
                         })));
                     }
-                    let _ = tx.send(Ok(LlmChunk::Usage(usage_of(&resp, &model))));
+                    let _ = tx.send(Ok(LlmChunk::Usage(usage)));
                 }
                 Err(e) => {
                     forward_stashed_usage(&sink, &tx, &model);
