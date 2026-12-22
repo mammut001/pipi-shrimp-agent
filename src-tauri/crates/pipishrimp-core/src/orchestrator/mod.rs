@@ -639,7 +639,7 @@ impl Orchestrator {
             options,
             orch_model,
             base_system,
-            sem,
+            pool,
             locks,
             model_str,
             role,
