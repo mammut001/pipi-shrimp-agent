@@ -95,7 +95,10 @@ fn detached_commits_unreferenced(wt: &Path) -> Option<bool> {
     if name.trim() != "HEAD" {
         return Some(false);
     }
-    let stray = git_ok(wt, &["rev-list", "--max-count=1", "HEAD", "--not", "--branches"])?;
+    let stray = git_ok(
+        wt,
+        &["rev-list", "--max-count=1", "HEAD", "--not", "--branches"],
+    )?;
     Some(!stray.trim().is_empty())
 }
 
@@ -781,12 +784,7 @@ mod tests {
         std::fs::remove_dir_all(&wa).unwrap();
         let all = runs(root.path());
         let mut out = Vec::new();
-        carry_out(
-            &mut out,
-            all[0]["repo"].as_str().unwrap(),
-            &plans[0],
-            true,
-        );
+        carry_out(&mut out, all[0]["repo"].as_str().unwrap(), &plans[0], true);
         let text = String::from_utf8(out).unwrap();
         assert!(
             !text.contains("could not read") && !text.contains("kept"),

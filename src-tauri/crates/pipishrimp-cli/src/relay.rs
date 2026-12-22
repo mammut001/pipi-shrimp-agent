@@ -593,11 +593,9 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
             None => opts.task.clone(),
             Some((name, outcome, early)) => {
                 // An empty report is still a finish. Ending without a final answer is not.
-                let claim = (outcome.exit == Some(0)
-                    && !outcome.timed_out
-                    && !outcome.stalled
-                    && !*early)
-                    .then_some(outcome.stdout.as_str());
+                let claim =
+                    (outcome.exit == Some(0) && !outcome.timed_out && !outcome.stalled && !*early)
+                        .then_some(outcome.stdout.as_str());
                 let packet = handoff_packet(
                     &opts.task,
                     name,
@@ -1031,7 +1029,10 @@ mod tests {
         }
         assert!(t.accounted() <= TAIL_LIMIT);
         let got = t.into_string();
-        assert!(got.len() < full.len(), "the cap should drop the oldest lines");
+        assert!(
+            got.len() < full.len(),
+            "the cap should drop the oldest lines"
+        );
         assert!(got.len() <= TAIL_LIMIT);
         assert!(
             full.ends_with(&got),
@@ -1086,7 +1087,9 @@ mod tests {
         );
         assert!(out.len() <= TAIL_LIMIT);
         assert!(out.ends_with("\nEND"));
-        assert!(out.bytes().all(|b| matches!(b, b'y' | b'\n' | b'E' | b'N' | b'D')));
+        assert!(out
+            .bytes()
+            .all(|b| matches!(b, b'y' | b'\n' | b'E' | b'N' | b'D')));
         let lines = out.bytes().filter(|&b| b == b'\n').count() + 1;
         // Without a per-line charge, `y\n` would fill the cap with about half a million lines.
         assert!(lines <= TAIL_LIMIT / LINE_OVERHEAD, "lines {lines}");
@@ -1711,7 +1714,10 @@ mod tests {
         assert!(blank.contains("finished and left no report"), "{blank}");
 
         let missing = handoff_packet("T", "agy", 2, " a.py | 2 +-", &long, None);
-        let stderr = format!("ignore-this-earlier-error\npermission {}\n", "y".repeat(400));
+        let stderr = format!(
+            "ignore-this-earlier-error\npermission {}\n",
+            "y".repeat(400)
+        );
         let with_err = attach_last_error(missing, &stderr);
         assert!(with_err.contains("did not finish normally"), "{with_err}");
         assert!(
@@ -1722,9 +1728,16 @@ mod tests {
             with_err.contains("Nobody can approve commands in this run: avoid the refused command and work with simple commands and your edit tools."),
             "{with_err}"
         );
-        assert!(!with_err.contains("ignore-this-earlier-error"), "{with_err}");
+        assert!(
+            !with_err.contains("ignore-this-earlier-error"),
+            "{with_err}"
+        );
         assert!(!with_err.contains(&"y".repeat(400)), "{with_err}");
-        assert!(with_err.contains("END") && with_err.len() < 4500, "{}", with_err.len());
+        assert!(
+            with_err.contains("END") && with_err.len() < 4500,
+            "{}",
+            with_err.len()
+        );
         let err_at = with_err.find("last error output").unwrap();
         let cont_at = with_err.find("Continue from the current state").unwrap();
         assert!(err_at < cont_at, "{with_err}");
@@ -1870,11 +1883,7 @@ mod tests {
         );
         let r = repo();
         let logs = tempfile::tempdir().unwrap();
-        let mut o = opts(
-            r.path(),
-            &["agy", "cursor-agent"],
-            Duration::from_secs(8),
-        );
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(8));
         o.idle_timeout = Some(Duration::from_secs(1));
         o.log_root = Some(logs.path().to_path_buf());
         let mut out = Vec::new();
@@ -1883,7 +1892,10 @@ mod tests {
         assert_eq!(code, 0, "{text}");
         assert!(text.contains("stopped: no activity for 1s"), "{text}");
         assert!(!text.contains("trying it once more"), "{text}");
-        assert!(text.contains("stage 2") && text.contains("acceptance: PASSED"), "{text}");
+        assert!(
+            text.contains("stage 2") && text.contains("acceptance: PASSED"),
+            "{text}"
+        );
         let prompt = std::fs::read_to_string(rec.path().join("p.txt")).unwrap();
         assert!(prompt.contains("did not finish normally"), "{prompt}");
         let run = &crate::relay_log::runs(logs.path())[0];
@@ -1916,8 +1928,14 @@ mod tests {
         let starts = std::fs::read_to_string(rec.path().join("starts.txt")).unwrap();
         assert_eq!(starts.lines().count(), 2, "{text}\n{starts}");
         assert_eq!(text.matches("trying it once more").count(), 1, "{text}");
-        assert!(text.contains("note: agy went silent; trying it once more"), "{text}");
-        assert!(text.contains("stage 1") && text.contains("stage 2"), "{text}");
+        assert!(
+            text.contains("note: agy went silent; trying it once more"),
+            "{text}"
+        );
+        assert!(
+            text.contains("stage 1") && text.contains("stage 2"),
+            "{text}"
+        );
         assert!(!text.contains("stage 3"), "{text}");
         let second = std::fs::read_to_string(rec.path().join("second.txt")).unwrap();
         assert!(
@@ -1951,7 +1969,10 @@ mod tests {
         let code = run(&mut out, bin.path().as_os_str(), &o);
         let text = String::from_utf8(out).unwrap();
         assert_eq!(code, 0, "{text}");
-        assert!(text.contains("finished") && text.contains("acceptance: PASSED"), "{text}");
+        assert!(
+            text.contains("finished") && text.contains("acceptance: PASSED"),
+            "{text}"
+        );
         assert!(!text.contains("no activity"), "{text}");
         assert!(!text.contains("time limit"), "{text}");
     }
@@ -1981,7 +2002,9 @@ mod tests {
         let run = &crate::relay_log::runs(logs.path())[0];
         let cautions = run["cautions"].as_array().unwrap();
         assert!(
-            cautions.iter().any(|c| c.as_str().unwrap().contains("may be unfinished")),
+            cautions
+                .iter()
+                .any(|c| c.as_str().unwrap().contains("may be unfinished")),
             "{cautions:?}"
         );
         assert_eq!(run["stages"][0]["timed_out"], true);
@@ -2220,10 +2243,7 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert_eq!(code, 0, "{text}");
         let prompt = std::fs::read_to_string(rec.path().join("prompt2.txt")).unwrap();
-        assert!(
-            prompt.contains("finished and left no report"),
-            "{prompt}"
-        );
+        assert!(prompt.contains("finished and left no report"), "{prompt}");
         assert!(!prompt.contains("did not finish normally"), "{prompt}");
         assert!(
             !prompt.contains("last error output") && !prompt.contains("Nobody can approve"),
@@ -2305,7 +2325,10 @@ mod tests {
         let prompt = std::fs::read_to_string(rec.path().join("prompt2.txt")).unwrap();
         assert!(prompt.contains("did not finish normally"), "{prompt}");
         assert!(!prompt.contains("finished and left no report"), "{prompt}");
-        assert!(prompt.contains("The agent's last error output:"), "{prompt}");
+        assert!(
+            prompt.contains("The agent's last error output:"),
+            "{prompt}"
+        );
         assert!(!prompt.contains("ignore-this-earlier-error"), "{prompt}");
         assert!(
             prompt.contains("Nobody can approve commands in this run: avoid the refused command and work with simple commands and your edit tools."),
@@ -2368,7 +2391,10 @@ exit 0\n",
             text.contains("note: grok ended without a final answer; trying it once more"),
             "{text}"
         );
-        assert!(text.contains("stage 1") && text.contains("stage 2"), "{text}");
+        assert!(
+            text.contains("stage 1") && text.contains("stage 2"),
+            "{text}"
+        );
         assert!(!text.contains("stage 3"), "{text}");
         let starts = std::fs::read_to_string(rec.path().join("starts.txt")).unwrap();
         assert_eq!(starts.lines().count(), 2, "{text}\n{starts}");
@@ -2466,12 +2492,18 @@ exit 0\n",
         assert!(run_rec["stages"][0]["usage_limit"].is_null());
         let cautions = run_rec["cautions"].as_array().unwrap();
         assert!(
-            cautions.iter().any(|c| c.as_str() == Some(expected.as_str())),
+            cautions
+                .iter()
+                .any(|c| c.as_str() == Some(expected.as_str())),
             "{cautions:?}"
         );
 
         // Non-zero exit without any usage limit still adds the caution without the limit suffix.
-        script(bin.path(), "grok", "echo fixed > state.txt; echo boom >&2; exit 2");
+        script(
+            bin.path(),
+            "grok",
+            "echo fixed > state.txt; echo boom >&2; exit 2",
+        );
         let r = repo();
         let mut out = Vec::new();
         let code = run(
@@ -2555,11 +2587,7 @@ exit 0\n",
     fn an_accepted_stage_killed_by_a_signal_is_a_caution() {
         let bin = tempfile::tempdir().unwrap();
         let logs = tempfile::tempdir().unwrap();
-        script(
-            bin.path(),
-            "grok",
-            "echo fixed > state.txt\nkill -TERM $$",
-        );
+        script(bin.path(), "grok", "echo fixed > state.txt\nkill -TERM $$");
         let r = repo();
         let mut o = opts(r.path(), &["grok"], Duration::from_secs(20));
         o.log_root = Some(logs.path().to_path_buf());

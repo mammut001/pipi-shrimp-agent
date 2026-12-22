@@ -202,10 +202,7 @@ fn view(root: &Path, run: &Value) -> View {
     // How long the current action has been the current action. Null before the first one.
     let action_secs = action_since.map(|t| clock.saturating_sub(t));
     // Only a process we know is alive, before any stage, is "starting". A past run is not.
-    let starting = live.is_none()
-        && checking_note.is_none()
-        && state == "running"
-        && stage == 0;
+    let starting = live.is_none() && checking_note.is_none() && state == "running" && stage == 0;
     View {
         json: json!({
             "id": run["id"].as_str().unwrap_or(""),
@@ -723,8 +720,8 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(show(&mut out, root.path(), Some("relay-2-4-0"), false), 0);
         let text = String::from_utf8(out).unwrap();
-        let thinking = (20..=40)
-            .any(|n| text.contains(&format!("doing    thinking (started {n}s ago)")));
+        let thinking =
+            (20..=40).any(|n| text.contains(&format!("doing    thinking (started {n}s ago)")));
         assert!(thinking, "{text}");
         let mut out = Vec::new();
         assert_eq!(show(&mut out, root.path(), Some("relay-2-4-0"), true), 0);
@@ -1023,7 +1020,9 @@ mod tests {
 
     fn age_file(path: &Path, secs: u64) {
         use std::time::{Duration, SystemTime};
-        let t = SystemTime::now().checked_sub(Duration::from_secs(secs)).unwrap();
+        let t = SystemTime::now()
+            .checked_sub(Duration::from_secs(secs))
+            .unwrap();
         let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
         f.set_modified(t).unwrap();
     }
@@ -1046,7 +1045,10 @@ mod tests {
             stage.line("{}", Some("shell: cargo test"), 4);
         }
         let path = dead.dir().join("checking.json");
-        assert!(path.is_file(), "drop writes checking.json before removing live.json");
+        assert!(
+            path.is_file(),
+            "drop writes checking.json before removing live.json"
+        );
         assert!(!dead.dir().join("live.json").exists());
         let mut body: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();

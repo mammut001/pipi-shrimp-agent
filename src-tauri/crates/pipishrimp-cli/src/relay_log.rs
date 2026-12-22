@@ -1135,7 +1135,10 @@ mod tests {
         );
         log.finish(false);
         let stored = read_json(&log.dir().join("run.json"));
-        assert!(stored["stages"][0]["agent"].as_str().unwrap().contains('\u{7}'));
+        assert!(stored["stages"][0]["agent"]
+            .as_str()
+            .unwrap()
+            .contains('\u{7}'));
         let mut out = Vec::new();
         assert_eq!(show(&mut out, root.path(), None, false), 0);
         let list = String::from_utf8(out).unwrap();
@@ -1212,7 +1215,10 @@ mod tests {
             !live_path.exists(),
             "drop removes live.json so status says the result is being checked"
         );
-        assert!(events.is_file(), "events stay; only live.json is the stage handle");
+        assert!(
+            events.is_file(),
+            "events stay; only live.json is the stage handle"
+        );
         let checking = read_json(&log.dir().join("checking.json"));
         assert!(checking["last_event"].as_u64().is_some());
         assert_eq!(checking["last_action"], "shell: cargo test");
@@ -1282,7 +1288,11 @@ mod tests {
         if logs_pruned {
             v["logs_pruned"] = json!(true);
         }
-        std::fs::write(dir.join("run.json"), serde_json::to_string_pretty(&v).unwrap()).unwrap();
+        std::fs::write(
+            dir.join("run.json"),
+            serde_json::to_string_pretty(&v).unwrap(),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1369,10 +1379,7 @@ mod tests {
         )
         .unwrap();
         // This one's run.json really is old.
-        age_file(
-            &root.path().join("old-unknown/run.json"),
-            3 * 86_400,
-        );
+        age_file(&root.path().join("old-unknown/run.json"), 3 * 86_400);
         for i in 0..KEEP_RUNS {
             write_run(
                 root.path(),
@@ -1394,7 +1401,10 @@ mod tests {
         let old = root.path().join("old-unknown");
         assert!(!old.join("stage1.agent.log").exists());
         assert_eq!(read_json(&old.join("run.json"))["logs_pruned"], true);
-        assert!(old.is_dir(), "the worktree is still there, so the record stays");
+        assert!(
+            old.is_dir(),
+            "the worktree is still there, so the record stays"
+        );
         let fresh = root.path().join("old-start-fresh");
         assert_eq!(
             std::fs::read_to_string(fresh.join("stage1.agent.log")).unwrap(),
@@ -1405,7 +1415,9 @@ mod tests {
     }
 
     fn age_file(path: &Path, secs: u64) {
-        let t = SystemTime::now().checked_sub(Duration::from_secs(secs)).unwrap();
+        let t = SystemTime::now()
+            .checked_sub(Duration::from_secs(secs))
+            .unwrap();
         let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
         f.set_modified(t).unwrap();
     }
@@ -1489,7 +1501,10 @@ mod tests {
 
         prune(root.path(), KEEP_RUNS);
 
-        assert!(!root.path().join("ancient").exists(), "past 500, the oldest goes");
+        assert!(
+            !root.path().join("ancient").exists(),
+            "past 500, the oldest goes"
+        );
         assert!(
             !root.path().join("stale-unknown").exists(),
             "past the cap, an unknown run whose run.json is old goes with its worktree"

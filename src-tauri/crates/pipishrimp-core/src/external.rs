@@ -770,11 +770,7 @@ fn abandon(
     }
 }
 
-fn deliver_taken(
-    taken: Taken,
-    stdout: &mut String,
-    on_line: &mut dyn FnMut(&str) -> bool,
-) {
+fn deliver_taken(taken: Taken, stdout: &mut String, on_line: &mut dyn FnMut(&str) -> bool) {
     for line in taken.lines {
         let _ = hand_over(stdout, &line, on_line);
     }
@@ -991,10 +987,7 @@ impl LineBus {
         guard.tail.clear();
         guard.tail_live = false;
         guard.staged = Some(line);
-        while !guard.done
-            && guard.bytes > 0
-            && guard.bytes.saturating_add(line_len) > STDOUT_CAP
-        {
+        while !guard.done && guard.bytes > 0 && guard.bytes.saturating_add(line_len) > STDOUT_CAP {
             guard = match self.cv.wait(guard) {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
@@ -1106,10 +1099,7 @@ impl LineBus {
         }
         let line_len = line.len();
         guard.staged = Some(line);
-        while !guard.done
-            && guard.bytes > 0
-            && guard.bytes.saturating_add(line_len) > STDOUT_CAP
-        {
+        while !guard.done && guard.bytes > 0 && guard.bytes.saturating_add(line_len) > STDOUT_CAP {
             guard = match self.cv.wait(guard) {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
@@ -1144,7 +1134,11 @@ impl LineBus {
         let staged = guard.staged.take();
         let tail = take_tail(&mut guard);
         self.cv.notify_all();
-        Taken { lines, staged, tail }
+        Taken {
+            lines,
+            staged,
+            tail,
+        }
     }
 
     /// Bytes published after [`Self::close_and_take`], once the reader has noticed `done`.
@@ -1154,7 +1148,11 @@ impl LineBus {
         guard.bytes = 0;
         let staged = guard.staged.take();
         let tail = take_tail(&mut guard);
-        Taken { lines, staged, tail }
+        Taken {
+            lines,
+            staged,
+            tail,
+        }
     }
 
     fn pop(&self, wait: Option<Duration>) -> Popped {
@@ -2920,7 +2918,11 @@ mod tests {
         );
         assert!(!outcome.timed_out && !outcome.stalled);
         assert_eq!(outcome.stdout.len(), STDOUT_CAP);
-        assert!(outcome.stdout.ends_with("TAIL\n"), "{}", outcome.stdout.len());
+        assert!(
+            outcome.stdout.ends_with("TAIL\n"),
+            "{}",
+            outcome.stdout.len()
+        );
         assert!(!outcome.stdout.contains("HEAD"));
     }
 
@@ -3361,16 +3363,10 @@ mod tests {
         };
         let started = Instant::now();
         let mut lines = Vec::new();
-        let outcome = run_watched(
-            command,
-            Duration::from_secs(30),
-            None,
-            None,
-            &mut |line| {
-                lines.push(line.to_string());
-                false
-            },
-        )
+        let outcome = run_watched(command, Duration::from_secs(30), None, None, &mut |line| {
+            lines.push(line.to_string());
+            false
+        })
         .unwrap();
         assert_eq!(outcome.exit, Some(0), "stalled={}", outcome.stalled);
         assert!(!outcome.timed_out && !outcome.stalled && !outcome.cancelled);
@@ -3388,7 +3384,11 @@ mod tests {
         };
         let started = Instant::now();
         let limited = run_limited(command, Duration::from_secs(10), None).unwrap();
-        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
         assert_eq!(limited.exit, Some(0));
         assert!(limited.stdout.contains("OUT"), "{}", limited.stdout);
         assert!(limited.stdout.contains("LATE"), "{}", limited.stdout);
@@ -3399,18 +3399,16 @@ mod tests {
         };
         let started = Instant::now();
         let mut lines = Vec::new();
-        let watched = run_watched(
-            command,
-            Duration::from_secs(10),
-            None,
-            None,
-            &mut |line| {
-                lines.push(line.to_string());
-                false
-            },
-        )
+        let watched = run_watched(command, Duration::from_secs(10), None, None, &mut |line| {
+            lines.push(line.to_string());
+            false
+        })
         .unwrap();
-        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
         assert_eq!(watched.exit, Some(0));
         assert!(watched.stdout.contains("LATE"), "{}", watched.stdout);
         assert!(lines.iter().any(|line| line == "LATE"), "{lines:?}");

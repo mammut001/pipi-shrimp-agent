@@ -1574,7 +1574,8 @@ mod tests {
 
     #[test]
     fn agy_empty_response_uses_the_error_field() {
-        let failed = r#"{"event":"result","result":{"status":"ERROR","response":"","error":"boom"}}"#;
+        let failed =
+            r#"{"event":"result","result":{"status":"ERROR","response":"","error":"boom"}}"#;
         assert_eq!(
             parse_line(failed),
             vec![AgentEvent::Finished {
@@ -1600,7 +1601,8 @@ mod tests {
         assert_eq!(state.final_text(), "nope");
 
         // A real response wins over `error`.
-        let both = r#"{"event":"result","result":{"status":"SUCCESS","response":"done","error":"boom"}}"#;
+        let both =
+            r#"{"event":"result","result":{"status":"SUCCESS","response":"done","error":"boom"}}"#;
         assert_eq!(
             parse_line(both),
             vec![AgentEvent::Finished {
