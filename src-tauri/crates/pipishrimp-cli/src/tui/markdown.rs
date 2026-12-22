@@ -753,8 +753,6 @@ mod tests {
         }
     }
 
-    /// Random markdown-ish soup (unbalanced emphasis, fences, wide and zero-width characters, lone
-    /// backslashes): rendering never panics and, at realistic widths, never exceeds the width.
     #[test]
     fn a_list_marker_fits_a_narrow_pane() {
         assert_eq!(
@@ -764,6 +762,8 @@ mod tests {
         assert_eq!(plain(&render("123456. ab", 8)), vec!["123456.", "ab"]);
     }
 
+    /// Random markdown-ish soup (unbalanced emphasis, fences, wide and zero-width characters, lone
+    /// backslashes): rendering never panics and, at realistic widths, never exceeds the width.
     #[test]
     fn random_markdown_soup_never_panics_or_overflows() {
         const TOKENS: &[&str] = &[
