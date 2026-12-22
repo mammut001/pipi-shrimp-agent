@@ -60,6 +60,54 @@ describe('reduceEvent', () => {
     ]);
   });
 
+  it('keeps the tail of a long text block so later deltas still show', () => {
+    const head = 'HEAD-start.';
+    const mid = 'm'.repeat(30_000);
+    const end = 'TAIL-END';
+    let d = run([
+      started(1),
+      e('w1', { type: 'text_delta', content: head }),
+      e('w1', { type: 'text_delta', content: mid }),
+      e('w1', { type: 'text_delta', content: end }),
+    ]);
+    const textOf = () => {
+      const item = worker(d, 'a1').transcript[0];
+      if (item.kind !== 'text') throw new Error('expected a text block');
+      return item.text;
+    };
+    const text = textOf();
+    expect(text.startsWith(head)).toBe(true);
+    expect(text).toContain('earlier text cut');
+    expect(text.endsWith(end)).toBe(true);
+    expect(text.length).toBeLessThanOrEqual(20_000 + 4_000);
+    expect(text.length).toBeLessThan(head.length + mid.length + end.length);
+    for (let i = 0; i < 30; i++) d = reduceEvent(d, e('w1', { type: 'text_delta', content: `+${i}` }), 1000);
+    expect(textOf().endsWith('+29')).toBe(true);
+  });
+
+  it('does not split an emoji when cutting a long text block', () => {
+    const emoji = '🙂';
+    const big = `x${emoji.repeat(15_000)}END`;
+    const item = worker(run([started(1), e('w1', { type: 'text_delta', content: big })]), 'a1').transcript[0];
+    expect(item.kind).toBe('text');
+    if (item.kind !== 'text') return;
+    expect(item.text.startsWith('x')).toBe(true);
+    expect(item.text.endsWith('END')).toBe(true);
+    expect(item.text).toContain('earlier text cut');
+    expect(item.text.length).toBeLessThan(big.length);
+    for (let i = 0; i < item.text.length; i++) {
+      const c = item.text.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff) {
+        const next = item.text.charCodeAt(i + 1);
+        expect(next).toBeGreaterThanOrEqual(0xdc00);
+        expect(next).toBeLessThanOrEqual(0xdfff);
+        i += 1;
+      } else if (c >= 0xdc00 && c <= 0xdfff) {
+        throw new Error('lone low surrogate');
+      }
+    }
+  });
+
   it('returns the same reference for unknown sessions and workers', () => {
     const d = run([started(1)]);
     expect(reduceEvent(d, e('nope', { type: 'text_delta', content: 'x' }), 1)).toBe(d);

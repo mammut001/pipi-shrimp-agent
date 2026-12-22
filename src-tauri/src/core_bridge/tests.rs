@@ -96,6 +96,21 @@ cat >/dev/null"#;
 }
 
 #[tokio::test]
+async fn non_utf8_line_does_not_stop_the_reader() {
+    // `lines()` used to return Err on the first bad byte and never read again.
+    let script = r#"
+printf '\377\n{"jsonrpc":"2.0","method":"event","params":{"sessionId":"s1","turnId":"t1","seq":1,"type":"text_delta","content":"after-bad"}}\n\377{"jsonrpc":"2.0","method":"event","params":{"type":"skip"}}\n{"jsonrpc":"2.0","method":"event","params":{"sessionId":"s1","turnId":"t1","seq":2,"type":"text_delta","content":"tail"}}\n'
+cat >/dev/null
+"#;
+    let (b, rec) = bridge();
+    b.start_with(sh(script)).await.unwrap();
+    let ev = wait_for(&rec, 2, EVENT_CORE).await;
+    let contents: Vec<_> = ev.iter().filter_map(|v| v["content"].as_str()).collect();
+    assert_eq!(contents, vec!["after-bad", "tail"]);
+    b.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn child_exit_fails_pending_emits_exit_and_allows_restart() {
     let (b, rec) = bridge();
     b.start_with(sh("read l; exit 3")).await.unwrap();
