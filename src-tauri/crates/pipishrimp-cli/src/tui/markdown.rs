@@ -492,7 +492,7 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
         if !is_block_start(raw) {
             let table = split_row(raw).and_then(|header| {
                 let aligns = separator(source.peek()?)?;
-                (aligns.len() == header.len()).then_some((header, aligns))
+                (!header.is_empty() && aligns.len() == header.len()).then_some((header, aligns))
             });
             if let Some((header, aligns)) = table {
                 source.next();
@@ -711,6 +711,7 @@ mod tests {
             "a | b\n---",
             "a | b\n|---|",
             "```\n|a|\n|-|\n```",
+            "|\n|",
         ] {
             let p = plain(&render(src, 60)).join("\n");
             assert!(p.contains('|') && !p.contains('│'), "{p}");
