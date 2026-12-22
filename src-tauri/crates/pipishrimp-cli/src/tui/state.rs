@@ -979,7 +979,12 @@ impl ChatState {
         if quit_expired {
             self.quit_armed = None;
         }
-        self.busy || self.agents.running_count() > 0 || quit_expired
+        // The model list of an agent arrives from a thread that only fills a shared cache.
+        let loading = self
+            .orch_panel
+            .as_ref()
+            .is_some_and(|p| p.agent_menu.is_some());
+        self.busy || self.agents.running_count() > 0 || quit_expired || loading
     }
 
     pub fn reset_session(&mut self, id: String) {
@@ -4000,6 +4005,11 @@ mod tests {
     #[test]
     fn needs_tick_redraw_tracks_animations_and_quit_window_expiry() {
         let mut s = ChatState::default();
+        s.orch_panel = Some(super::super::orch_panel::OrchPanel::new(Default::default()));
+        assert!(!s.needs_tick_redraw());
+        s.orch_panel.as_mut().unwrap().agent_menu = Some("agy");
+        assert!(s.needs_tick_redraw(), "its models may arrive at any time");
+        s.orch_panel = None;
         assert!(!s.needs_tick_redraw());
         s.busy = true;
         assert!(s.needs_tick_redraw());

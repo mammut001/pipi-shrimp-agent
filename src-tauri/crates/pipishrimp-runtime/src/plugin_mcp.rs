@@ -1429,6 +1429,11 @@ impl Drop for Shared {
             return;
         };
         let Some(rt) = rt.0.as_ref() else { return };
+        // The reaper let go last, on this runtime's only thread: waiting here would block the
+        // very task waited for. The supervisors kill their groups when they are dropped.
+        if tokio::runtime::Handle::try_current().is_ok_and(|h| h.id() == rt.handle().id()) {
+            return;
+        }
         let sups: Vec<Arc<Supervisor>> = state
             .slots
             .iter()
@@ -1454,9 +1459,17 @@ async fn run_reaper(weak: Weak<Shared>) {
             return;
         };
         let (evicted, next_wait) = shared.evict_idle_now();
-        if !evicted.is_empty() {
+        let shared = if evicted.is_empty() {
+            shared
+        } else {
+            // Not held while waiting: the executor may be dropped meanwhile.
+            drop(shared);
             futures::future::join_all(evicted.into_iter().map(|e| e.stop())).await;
-        }
+            match weak.upgrade() {
+                Some(s) => s,
+                None => return,
+            }
+        };
         let sleep_for = match next_wait {
             Some(d) => d,
             None => {

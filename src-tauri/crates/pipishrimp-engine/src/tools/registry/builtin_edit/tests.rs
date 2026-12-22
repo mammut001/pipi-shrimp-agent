@@ -397,3 +397,25 @@ fn preserves_private_mode_on_edit() {
     assert!(temp_entries(&d).is_empty());
     let _ = fs::remove_dir_all(&d);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_file_is_not_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // SAFETY: geteuid has no preconditions. Root may write anything.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let d = tmp("read-only");
+    let path = d.join("locked.txt");
+    fs::write(&path, "a = old\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let err = run(&d, "locked.txt", &[e("old", "new")]).unwrap_err();
+
+    assert!(format!("{err:?}").to_lowercase().contains("permission denied"), "{err:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "a = old\n");
+    assert!(temp_entries(&d).is_empty());
+    let _ = fs::remove_dir_all(&d);
+}

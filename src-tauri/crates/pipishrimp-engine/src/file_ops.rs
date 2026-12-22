@@ -510,6 +510,8 @@ pub(crate) fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<
                 return fs::write(path, content);
             }
         }
+        // A rename would replace a read-only file; writing to one has to fail.
+        fs::OpenOptions::new().write(true).open(path)?;
     }
 
     let dir = match path.parent() {
@@ -617,13 +619,6 @@ pub fn write_file_for_tool(
         }
     }
 
-    // A rename would replace a read-only file; writing to one has to fail.
-    if expanded_path.is_file() {
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&expanded_path)
-            .map_err(|e| build_local_file_tool_error(path, "write file", e.to_string()))?;
-    }
     write_file_atomic(&expanded_path, content.as_bytes())
         .map_err(|e| build_local_file_tool_error(path, "write file", e.to_string()))?;
 
