@@ -541,7 +541,12 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
             let st = Style::default().fg(Color::Gray);
             let q = q.strip_prefix(' ').unwrap_or(q);
             push_block(&mut lines, "▎ ", "▎ ", dim, inline(q, st), width);
-        } else if let Some((marker, body)) = list_item(raw) {
+        } else if let Some((marker, body)) = list_item(raw).and_then(|(m, body)| {
+            // In a narrow pane the indentation gives way, so the text keeps a wide character's room.
+            let indent = m.len() - m.trim_start().len();
+            let over = (columns(&m) + 2).saturating_sub(width);
+            (over <= indent).then(|| (m[over..].to_string(), body))
+        }) {
             let cont = " ".repeat(marker.chars().count());
             push_block(
                 &mut lines,
@@ -750,6 +755,15 @@ mod tests {
 
     /// Random markdown-ish soup (unbalanced emphasis, fences, wide and zero-width characters, lone
     /// backslashes): rendering never panics and, at realistic widths, never exceeds the width.
+    #[test]
+    fn a_list_marker_fits_a_narrow_pane() {
+        assert_eq!(
+            plain(&render("\t10. 你好", 8)),
+            vec!["  10. 你", "      好"]
+        );
+        assert_eq!(plain(&render("123456. ab", 8)), vec!["123456.", "ab"]);
+    }
+
     #[test]
     fn random_markdown_soup_never_panics_or_overflows() {
         const TOKENS: &[&str] = &[
