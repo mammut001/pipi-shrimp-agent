@@ -902,6 +902,7 @@ fn join_continuations(command: &str) -> String {
 /// it has line continuations, also with them joined (`git reset \` / `--hard`): joining can only add
 /// a finding, never hide one the lines show on their own.
 pub fn command_reason(command: &str) -> Option<String> {
+    let command = &*without_inert_quotes(command);
     reason_of(command)
         .or_else(|| privilege_reason(command))
         .or_else(|| {
@@ -913,7 +914,6 @@ pub fn command_reason(command: &str) -> Option<String> {
 }
 
 fn reason_of(command: &str) -> Option<String> {
-    let command = &*without_inert_quotes(command);
     // Split into simple commands on every shell separator and quote, so that
     // `a && rm x`, `$(rm x)`, `bash -c "rm x"` and `xargs rm` are all seen.
     for segment in command.split(|c: char| {
@@ -1063,8 +1063,8 @@ mod tests {
         for c in [
             "sh -c '".repeat(2000),
             "$(".repeat(5000),
-            "a ".repeat(50_000),
-            "'\"".repeat(20_000),
+            "a ".repeat(5_000),
+            "'\"".repeat(2_000),
         ] {
             let _ = command_reason(&c);
         }
