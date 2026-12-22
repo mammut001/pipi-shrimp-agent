@@ -367,6 +367,99 @@ async fn termination_signals_take_running_commands_down_with_the_cli() {
     }
 }
 
+/// With `--json`, SIGINT/SIGTERM/SIGHUP kill running tool processes first, print the resume hint
+/// on stderr, and end stdout with a single `interrupted` result record.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn termination_signals_emit_interrupted_json_record() {
+    for (sig, expect, name) in [
+        (libc::SIGTERM, 143, "SIGTERM"),
+        (libc::SIGINT, 130, "SIGINT"),
+        (libc::SIGHUP, 129, "SIGHUP"),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(&[
+                r#"data: {"id":"1","model":"fake","choices":[{"index":0,"delta":{"role":"assistant","content":"Waiting."}}]}"#,
+                r#"data: {"id":"1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"execute_command","arguments":"{\"command\":\"echo $$ > pid.txt; exec sleep 600\"}"}}]}}]}"#,
+                r#"data: {"id":"1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+                "data: [DONE]",
+            ]))
+            .mount(&server)
+            .await;
+        let cfg = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        std::fs::write(
+            cfg.path().join("config.toml"),
+            format!(
+                "provider = \"openai\"\nbase_url = \"{}/v1\"\nmodel = \"fake-model\"\n",
+                server.uri()
+            ),
+        )
+        .unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+            .args(["run", "wait", "--json", "--no-plugins"])
+            .current_dir(work.path())
+            .env("HOME", data.path())
+            .env("PIPISHRIMP_CONFIG_DIR", cfg.path())
+            .env("PIPI_SHRIMP_DATA_DIR", data.path())
+            .env("OPENAI_API_KEY", "sk-fake")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let child_pid = child.id().unwrap() as i32;
+        let pid_file = work.path().join("pid.txt");
+        let mut tool_pid = None;
+        for _ in 0..200 {
+            if let Some(p) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|t| t.trim().parse::<i32>().ok())
+            {
+                tool_pid = Some(p);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let tool_pid = tool_pid.expect("the command never started");
+        unsafe { libc::kill(child_pid, sig) };
+        let output =
+            tokio::time::timeout(std::time::Duration::from_secs(10), child.wait_with_output())
+                .await
+                .expect("the CLI ignored the signal")
+                .unwrap();
+        assert_eq!(output.status.code(), Some(expect), "signal {name}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lines: Vec<serde_json::Value> = stdout
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid JSON line"))
+            .collect();
+        let results: Vec<_> = lines.iter().filter(|v| v["type"] == "result").collect();
+        assert_eq!(results.len(), 1, "stdout={stdout}");
+        let last = lines.last().expect("result line");
+        assert_eq!(last["type"], "result");
+        assert_eq!(last["status"], "interrupted");
+        assert_eq!(last["exitCode"], expect);
+        assert_eq!(last["isError"], true);
+        assert_eq!(last["error"], format!("interrupted ({name})"));
+        assert!(last["sessionId"].is_string(), "{last}");
+        assert!(
+            stderr.contains("resume with:") && stderr.contains(name),
+            "stderr={stderr}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_ne!(
+            unsafe { libc::kill(tool_pid, 0) },
+            0,
+            "the command outlived the CLI (signal {name})"
+        );
+    }
+}
+
 /// `run -` reads the task from stdin (the usual convention) instead of sending a literal "-".
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn run_dash_reads_the_prompt_from_stdin() {

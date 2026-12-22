@@ -1405,22 +1405,31 @@ fn resume_command(session: Option<&str>, cd: Option<&std::path::Path>) -> String
     cmd + " \"continue\""
 }
 
-fn exit_on_signal() {
-    #[cfg(unix)]
-    tokio::spawn(async {
-        use tokio::signal::unix::{signal, SignalKind};
-        let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
-            signal(SignalKind::interrupt()),
-            signal(SignalKind::terminate()),
-            signal(SignalKind::hangup()),
-        ) else {
-            return;
-        };
+#[cfg(unix)]
+fn exit_on_signal(
+    json_stop: Option<(
+        pipishrimp_cli::headless::Interrupt,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+) {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+        signal(SignalKind::hangup()),
+    ) else {
+        return;
+    };
+    tokio::spawn(async move {
         let (code, name) = tokio::select! {
             _ = int.recv() => (130, "SIGINT"),
             _ = term.recv() => (143, "SIGTERM"),
             _ = hup.recv() => (129, "SIGHUP"),
         };
+        // Kill tool/acceptance/plugin children first so none outlive the CLI.
+        pipishrimp_engine::tools::process_manager::kill_all();
+        pipishrimp_core::completion::acceptance::kill_running();
+        pipishrimp_plugins::supervisor::shutdown_all();
         let cd = CD_USED
             .load(std::sync::atomic::Ordering::Relaxed)
             .then(|| std::env::current_dir().ok())
@@ -1434,11 +1443,26 @@ fn exit_on_signal() {
             &mut std::io::stderr(),
             format!("\ninterrupted ({name}); resume with: {resume}\n").as_bytes(),
         );
-        pipishrimp_engine::tools::process_manager::kill_all();
-        pipishrimp_core::completion::acceptance::kill_running();
-        pipishrimp_plugins::supervisor::shutdown_all();
+        if let Some((interrupt, done_rx)) = json_stop {
+            interrupt.trigger(code, name);
+            // Exit within ~1 s even if stdout is blocked on a single-core runtime.
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                std::process::exit(code);
+            });
+            let _ = done_rx.await;
+        }
         std::process::exit(code);
     });
+}
+
+#[cfg(not(unix))]
+fn exit_on_signal(
+    _json_stop: Option<(
+        pipishrimp_cli::headless::Interrupt,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+) {
 }
 
 async fn report(f: impl std::future::Future<Output = anyhow::Result<()>>) -> i32 {
@@ -1496,15 +1520,43 @@ async fn run(
             return setup_failed(EXIT_USAGE, e.to_string());
         }
     };
-    exit_on_signal();
+    let (interrupt, done_tx) = if json {
+        let sig = pipishrimp_cli::headless::Interrupt::new();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        exit_on_signal(Some((sig.clone(), rx)));
+        (Some(sig), Some(tx))
+    } else {
+        exit_on_signal(None);
+        (None, None)
+    };
+    let setup_or_interrupt = |code: i32, msg: String| {
+        if let Some(sig) = interrupt.as_ref().and_then(pipishrimp_cli::headless::Interrupt::get) {
+            pipishrimp_cli::headless::write_interrupted_record(&mut std::io::stdout(), sig, 0);
+            return sig.code;
+        }
+        setup_failed(code, msg)
+    };
     let launcher = match default_launcher() {
         Ok(l) => l,
-        Err(e) => return setup_failed(EXIT_FAILED, e.to_string()),
+        Err(e) => {
+            let code = setup_or_interrupt(EXIT_FAILED, e.to_string());
+            drop(done_tx);
+            return code;
+        }
     };
     let transport = match launcher.launch() {
         Ok(t) => t,
-        Err(e) => return setup_failed(EXIT_FAILED, format!("could not start core: {e}")),
+        Err(e) => {
+            let code = setup_or_interrupt(EXIT_FAILED, format!("could not start core: {e}"));
+            drop(done_tx);
+            return code;
+        }
     };
+    if let Some(sig) = interrupt.as_ref().and_then(pipishrimp_cli::headless::Interrupt::get) {
+        pipishrimp_cli::headless::write_interrupted_record(&mut std::io::stdout(), sig, 0);
+        drop(done_tx);
+        return sig.code;
+    }
     let (client, events) = Client::connect(transport);
     let opts = RunOptions {
         json,
@@ -1526,16 +1578,20 @@ async fn run(
         session,
         append_system_prompt,
         images,
+        interrupt,
+        pipe_check: pipishrimp_cli::headless::default_pipe_check(),
         ..RunOptions::new(prompt, permission_mode)
     };
-    run_headless(
+    let code = run_headless(
         client,
         events,
         opts,
         &mut std::io::stdout(),
         &mut std::io::stderr(),
     )
-    .await
+    .await;
+    drop(done_tx);
+    code
 }
 
 #[cfg(test)]

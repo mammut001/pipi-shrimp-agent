@@ -121,13 +121,17 @@ the options of each command; this document may lag behind it.
    "usage":{"inputTokens":1234,"outputTokens":56,...},"costUsd":0.0042,"durationMs":8100}
   ```
 
-  `status` is `complete`, `accepted`, `rejected`, `goal met`, `goal blocked: ...`, `failed`, ...;
-  `result` is the text after the last tool call; `filesChanged` lists paths written with
-  `write_file` / `edit_file` (changes made by shell commands are not tracked); `costUsd` is an
-  estimate from the price table (`null` when the model is not in it).
+  `status` is `complete`, `accepted`, `rejected`, `goal met`, `goal blocked: ...`, `interrupted`,
+  `failed`, ...; `result` is the text after the last tool call; `filesChanged` lists deduplicated
+  paths written with `write_file` / `edit_file` (including orchestrator workers; relative to the
+  run's working folder when inside it, absolute otherwise; changes made by shell commands are not
+  tracked); `costUsd` is an estimate from the price table (`null` when the model is not in it).
   `pipishrimp run "..." --json | tail -1 | jq -r .result` gets the answer alone. A run that cannot
   start (no provider, no core) still prints the record, with `status` `failed` and the reason in
-  `error`.
+  `error`. On `SIGINT` / `SIGTERM` / `SIGHUP`, the final record has `status` `interrupted`,
+  `exitCode` `130` / `143` / `129`, `isError` `true`, `error` `interrupted (<SIGNAL>)`, and the
+  usage, cost, `filesChanged` and `toolCalls` known so far (`sessionId` is `null` if interrupted
+  before a session existed).
 - **`-c` / `--continue`** continues this folder's most recent session, **`--session <id>`** a given one (the id is
   in the `--json` record and in `/sessions`): `pipishrimp run "add a parser"` then `pipishrimp run -c "now add
   tests for it"`.
