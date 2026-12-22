@@ -54,9 +54,6 @@ pub struct StreamContext {
     pub finish_reason: Option<String>,
     /// A provider usage object was seen. The input estimate alone is not usage.
     pub saw_provider_usage: bool,
-    /// `claude-usage` already went out for this attempt. Anthropic sends input on
-    /// `message_start` and output on `message_delta`; those are merged, then emitted once.
-    usage_sent: bool,
 }
 
 impl StreamContext {
@@ -93,12 +90,14 @@ impl StreamContext {
             no_tools,
             finish_reason: None,
             saw_provider_usage: false,
-            usage_sent: false,
         }
     }
 
     /// Remember that this SSE payload carried a provider usage object.
     pub fn note_reported_usage(&mut self, data: &str) {
+        if self.saw_provider_usage || !data.contains("\"usage\"") {
+            return;
+        }
         if chunk_reports_usage(data) {
             self.saw_provider_usage = true;
         }
@@ -137,12 +136,7 @@ impl StreamContext {
     }
 
     pub fn emit_usage(&mut self) {
-        // One event per attempt. message_start only stores numbers; the first emit
-        // (message_delta, or a failure before it) is that merged total, not a second bill.
-        if self.usage_sent {
-            return;
-        }
-        self.usage_sent = true;
+        // Emit the current total on every usage chunk so the listener keeps the latest one.
         if let Some(ref window) = self.window {
             let payload = serde_json::json!({
                 "session_id": self.session_id.clone().unwrap_or_default(),
@@ -156,7 +150,7 @@ impl StreamContext {
         }
     }
 
-    /// Emit provider usage when the attempt is about to fail and nothing was sent yet.
+    /// Emit the latest provider usage when the attempt is about to fail.
     pub fn emit_usage_on_failure(&mut self) {
         if self.saw_provider_usage {
             self.emit_usage();
@@ -399,5 +393,26 @@ mod tests {
             get_adapter(ProviderId::OpenAI).provider_id(),
             ProviderId::OpenAI
         );
+    }
+
+    #[test]
+    fn note_reported_usage_skips_non_usage_chunks_and_sticks_once_true() {
+        let mut ctx = StreamContext::new(0, None, None);
+        ctx.note_reported_usage(r#"{"choices":[{"delta":{"content":"hi"}}]}"#);
+        ctx.note_reported_usage(r#"{"usage":null}"#);
+        assert!(!ctx.saw_provider_usage);
+
+        ctx.note_reported_usage(r#"{"usage":{"prompt_tokens":5}}"#);
+        assert!(ctx.saw_provider_usage);
+
+        // Already true: malformed payload is skipped and keeps the flag set.
+        ctx.note_reported_usage("not json");
+        assert!(ctx.saw_provider_usage);
+
+        let mut ctx2 = StreamContext::new(0, None, None);
+        ctx2.note_reported_usage(
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":3}}}"#,
+        );
+        assert!(ctx2.saw_provider_usage);
     }
 }

@@ -85,120 +85,19 @@ export interface OrchestratorData {
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
 
-// Parts of one text block. A delta pushes a string instead of copying the whole
-// block; `.text` joins them. The front-clip used to drop later deltas, so a long
-// worker looked frozen. Over the cap we keep a short head, a cut marker, and the tail.
-const workerTextParts = new WeakMap<object, string[]>();
-
-function partsLength(parts: readonly string[]): number {
-  let n = 0;
-  for (const p of parts) n += p.length;
-  return n;
-}
-
-function isHighSurrogate(c: number): boolean {
-  return c >= 0xd800 && c <= 0xdbff;
-}
-function isLowSurrogate(c: number): boolean {
-  return c >= 0xdc00 && c <= 0xdfff;
-}
-
-/** First `n` code units, not ending on half of a surrogate pair. */
-function cutHead(s: string, n: number): string {
-  if (n <= 0 || s.length === 0) return '';
-  if (s.length <= n) return s;
-  let i = n;
-  if (isHighSurrogate(s.charCodeAt(i - 1))) i -= 1;
-  return i <= 0 ? '' : s.slice(0, i);
-}
-
-/** Last `n` code units, not starting on half of a surrogate pair. */
-function cutTail(s: string, n: number): string {
-  if (n <= 0 || s.length === 0) return '';
-  if (s.length <= n) return s;
-  let i = s.length - n;
-  if (isLowSurrogate(s.charCodeAt(i))) i += 1;
-  return s.slice(i);
-}
-
-function dropChars(parts: readonly string[], n: number): string[] {
-  if (n <= 0) return parts.slice();
-  const out: string[] = [];
-  let skip = n;
-  for (const p of parts) {
-    if (skip <= 0) out.push(p);
-    else if (p.length <= skip) skip -= p.length;
-    else {
-      out.push(cutTail(p, p.length - skip));
-      skip = 0;
-    }
-  }
-  return out;
-}
-
-function takeHead(parts: readonly string[], n: number): { head: string[]; used: number } {
-  const head: string[] = [];
-  let left = n;
-  let used = 0;
-  for (const p of parts) {
-    if (left <= 0) break;
-    if (p.length <= left) {
-      head.push(p);
-      left -= p.length;
-      used += p.length;
-    } else {
-      const h = cutHead(p, left);
-      if (h) head.push(h);
-      used += h.length;
-      break;
-    }
-  }
-  return { head, used };
-}
-
-function tailWithin(parts: readonly string[], budget: number): string[] {
-  if (budget <= 0) return [];
-  const total = partsLength(parts);
-  const tail = total <= budget ? parts.slice() : dropChars(parts, total - budget);
-  // One string per rebuild, so later deltas are pushes, not copies of the whole block.
-  return tail.length ? [tail.join('')] : [];
-}
-
-function compactParts(parts: readonly string[]): string[] {
-  const markerAt = parts.indexOf(TEXT_CUT_MARKER);
-  let head: string[];
-  let rest: readonly string[];
-  if (markerAt >= 0) {
-    head = parts.slice(0, markerAt);
-    rest = parts.slice(markerAt + 1);
-  } else {
-    const taken = takeHead(parts, TEXT_HEAD_CHARS);
-    head = taken.head;
-    rest = dropChars(parts, taken.used);
-  }
-  const budget = Math.max(0, MAX_TEXT_CHARS - partsLength(head) - TEXT_CUT_MARKER.length);
-  return [...head, TEXT_CUT_MARKER, ...tailWithin(rest, budget)];
-}
-
-function makeWorkerText(parts: string[]): Extract<TranscriptItem, { kind: 'text' }> {
-  let cached: string | null = null;
-  const item = {
-    kind: 'text' as const,
-    get text() {
-      if (cached === null) cached = parts.join('');
-      return cached;
-    },
-  };
-  workerTextParts.set(item, parts);
-  return item;
-}
-
-function appendWorkerText(prev: Extract<TranscriptItem, { kind: 'text' }> | null, delta: string) {
-  const base = prev ? (workerTextParts.get(prev) ?? [prev.text]) : [];
-  const parts = base.length ? base.slice() : [];
-  parts.push(delta);
-  if (partsLength(parts) <= MAX_TEXT_CHARS + TEXT_CLIP_SLACK) return makeWorkerText(parts);
-  return makeWorkerText(compactParts(parts));
+function appendWorkerText(prev: string, delta: string): string {
+  const next = prev + delta;
+  if (next.length <= MAX_TEXT_CHARS + TEXT_CLIP_SLACK) return next;
+  const markerAt = next.indexOf(TEXT_CUT_MARKER);
+  let headEnd = markerAt >= 0 && markerAt <= TEXT_HEAD_CHARS ? markerAt : TEXT_HEAD_CHARS;
+  const cHead = next.charCodeAt(headEnd - 1);
+  if (cHead >= 0xd800 && cHead <= 0xdbff) headEnd -= 1;
+  const head = next.slice(0, headEnd);
+  const budget = Math.max(0, MAX_TEXT_CHARS - head.length - TEXT_CUT_MARKER.length);
+  let tailStart = Math.max(headEnd, next.length - budget);
+  const cTail = next.charCodeAt(tailStart);
+  if (cTail >= 0xdc00 && cTail <= 0xdfff) tailStart += 1;
+  return head + TEXT_CUT_MARKER + next.slice(tailStart);
 }
 
 export const isRunning = (w: Pick<OrchWorker, 'status'>) => w.status === 'running';
@@ -310,11 +209,14 @@ export function reduceEvent(data: OrchestratorData, e: CoreEvent, nowMs: number)
         if (e.type === 'text_delta') {
           const last = t[t.length - 1];
           if (last && last.kind === 'text') {
-            return { ...w, transcript: [...t.slice(0, -1), appendWorkerText(last, e.content)] };
+            return {
+              ...w,
+              transcript: [...t.slice(0, -1), { kind: 'text' as const, text: appendWorkerText(last.text, e.content) }],
+            };
           }
           return {
             ...w,
-            transcript: [...t, appendWorkerText(null, e.content)].slice(-MAX_TRANSCRIPT),
+            transcript: [...t, { kind: 'text' as const, text: appendWorkerText('', e.content) }].slice(-MAX_TRANSCRIPT),
           };
         }
         if (e.type === 'tool_call') {

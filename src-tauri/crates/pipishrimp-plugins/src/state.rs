@@ -218,10 +218,18 @@ fn wait_label(wait: Duration) -> String {
 }
 
 fn wait_exclusive(file: &fs::File, path: &Path, wait: Duration) -> Result<()> {
+    wait_exclusive_with(|| file.try_lock(), path, wait)
+}
+
+fn wait_exclusive_with(
+    mut try_lock: impl FnMut() -> std::result::Result<(), std::fs::TryLockError>,
+    path: &Path,
+    wait: Duration,
+) -> Result<()> {
     let start = std::time::Instant::now();
     let mut waiting: Option<WaitFlag> = None;
     loop {
-        match file.try_lock() {
+        match try_lock() {
             Ok(()) => return Ok(()),
             Err(std::fs::TryLockError::WouldBlock) => {
                 if waiting.is_none() {
@@ -235,6 +243,10 @@ fn wait_exclusive(file: &fs::File, path: &Path, wait: Duration) -> Result<()> {
                     );
                 }
                 std::thread::sleep(Duration::from_millis(10));
+            }
+            // Some network file systems do not support file locks; keep working unlocked.
+            Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+                return Ok(());
             }
             Err(std::fs::TryLockError::Error(e)) => {
                 bail!("cannot lock the plugin state lock {}: {e}", path.display());
@@ -537,5 +549,33 @@ mod tests {
         assert!(restored.plugins.contains_key("keep"), "{restored:?}");
         assert!(restored.plugins.contains_key("extra"), "{restored:?}");
         assert!(p.config_dir.join(".plugins.lock").is_file());
+    }
+
+    #[test]
+    fn unsupported_lock_continues_unlocked_while_other_errors_fail() {
+        let p = Path::new("plugins.lock");
+        wait_exclusive_with(
+            || {
+                Err(std::fs::TryLockError::Error(std::io::Error::from(
+                    std::io::ErrorKind::Unsupported,
+                )))
+            },
+            p,
+            Duration::from_millis(50),
+        )
+        .expect("unsupported file locks should proceed unlocked");
+
+        let err = wait_exclusive_with(
+            || {
+                Err(std::fs::TryLockError::Error(std::io::Error::from(
+                    std::io::ErrorKind::PermissionDenied,
+                )))
+            },
+            p,
+            Duration::from_millis(50),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("cannot lock") && err.contains("plugins.lock"), "{err}");
     }
 }

@@ -133,4 +133,21 @@ describe('sidebar rename', () => {
     await blurInput(again);
     expect(renames()).toEqual([{ sessionId: 's1', title: 'Saved' }]);
   });
+
+  it('Enter and Escape during IME composition do not commit or cancel', async () => {
+    const el = render();
+    const input = openRename(el);
+    typeTitle(input, '中文');
+    act(() => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 229, bubbles: true }));
+    });
+    expect(renames()).toEqual([]);
+    expect(el.querySelector('input[aria-label="Session title"]')).toBe(input);
+    expect(input.value).toBe('中文');
+    await keyThenBlur(input, 'Enter');
+    expect(renames()).toEqual([{ sessionId: 's1', title: '中文' }]);
+  });
 });

@@ -863,9 +863,102 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&calls[0].arguments).unwrap()["path"],
             "a.txt"
         );
-        assert!(chunks
+        let usages: Vec<_> = chunks
             .iter()
-            .any(|c| matches!(c, LlmChunk::Usage(u) if u.output_tokens > 0)));
+            .filter_map(|c| match c {
+                LlmChunk::Usage(u) => Some(u),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usages.len(), 1, "{chunks:?}");
+        assert!(usages[0].output_tokens > 0);
+    }
+
+    #[tokio::test]
+    async fn openai_error_reports_latest_usage_once_before_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(&[
+                r#"data: {"id":"1","model":"test-model","choices":[{"index":0,"delta":{"content":"a"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#,
+                r#"data: {"id":"1","choices":[{"index":0,"delta":{"content":"b"}}],"usage":{"prompt_tokens":10,"completion_tokens":7}}"#,
+                r#"data: {"id":"1","choices":[{"index":0,"delta":{"content":"c"}}],"usage":{"prompt_tokens":10,"completion_tokens":15}}"#,
+                r#"data: {"error":{"message":"boom"}}"#,
+            ]))
+            .mount(&server)
+            .await;
+        let c = client(
+            ProviderStyle::OpenAi,
+            "openai",
+            format!("{}/v1", server.uri()),
+        );
+        let mut s = c.stream_chat(req()).await.unwrap();
+        let mut items = Vec::new();
+        while let Some(item) = s.next().await {
+            items.push(item);
+        }
+        let err_pos = items.iter().position(Result::is_err).expect("expected error");
+        let usages: Vec<_> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| match item {
+                Ok(LlmChunk::Usage(u)) => Some((i, u)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usages.len(), 1, "{items:?}");
+        assert!(usages[0].0 < err_pos, "{items:?}");
+        assert_eq!((usages[0].1.input_tokens, usages[0].1.output_tokens), (10, 15));
+    }
+
+    #[tokio::test]
+    async fn malformed_tool_call_reports_usage_once_before_restart() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse(&[
+                r#"data: {"type":"message_start","message":{"id":"m","model":"test-model","usage":{"input_tokens":17,"output_tokens":0}}}"#,
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"read_file","input":{}}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{not json"}}"#,
+                r#"data: {"type":"content_block_stop","index":0}"#,
+            ]))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse(&[
+                r#"data: {"type":"message_start","message":{"id":"m2","model":"test-model","usage":{"input_tokens":20,"output_tokens":0}}}"#,
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}"#,
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}"#,
+                r#"data: {"type":"message_stop"}"#,
+            ]))
+            .mount(&server)
+            .await;
+        let c = client(
+            ProviderStyle::Anthropic,
+            "anthropic",
+            format!("{}/v1", server.uri()),
+        );
+        let chunks = collect(&c).await;
+        let restart_pos = chunks
+            .iter()
+            .position(|c| matches!(c, LlmChunk::Restart(_)))
+            .expect("expected restart");
+        let usages: Vec<_> = chunks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| match c {
+                LlmChunk::Usage(u) => Some((i, u)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usages.len(), 2, "{chunks:?}");
+        assert!(usages[0].0 < restart_pos, "{chunks:?}");
+        assert_eq!((usages[0].1.input_tokens, usages[0].1.output_tokens), (17, 0));
+        assert!(usages[1].0 > restart_pos, "{chunks:?}");
+        assert_eq!((usages[1].1.input_tokens, usages[1].1.output_tokens), (20, 5));
     }
 
     #[tokio::test]

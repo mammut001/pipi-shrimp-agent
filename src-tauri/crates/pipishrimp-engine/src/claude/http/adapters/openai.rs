@@ -389,7 +389,7 @@ impl ProviderAdapter for OpenAIAdapter {
         let artifacts = detect_artifacts(&ctx.content);
 
         if ctx.has_unfinalized_tool_calls() {
-            // `ctx` is dropped with this error. Send provider usage first, once.
+            // `ctx` is dropped with this error. Send the latest provider usage first.
             ctx.emit_usage_on_failure();
             return Err(AppError::ProcessError(
                 "malformed_tool_call: Stream ended before tool_calls were finalized by finish_reason.".to_string(),
