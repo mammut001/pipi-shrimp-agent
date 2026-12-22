@@ -445,6 +445,29 @@ pub fn run_config(
     Some(c)
 }
 
+/// [`run_config`] from the saved config, for a run on `provider_id`. With another provider than
+/// the saved one, the models that belong to the saved one are left out; with `--model`
+/// (`model_given`) the saved main-agent model is, so the flag takes effect. Nothing is saved.
+pub fn run_config_for(
+    cfg: Option<&crate::onboarding::config::Config>,
+    provider_id: &str,
+    model_given: bool,
+    flag: bool,
+    worker_model: Option<&str>,
+) -> Option<pipishrimp_protocol::OrchestratorConfig> {
+    let switched = cfg.and_then(|c| c.provider.as_deref()) != Some(provider_id);
+    let mut saved = cfg.and_then(|c| c.orchestrator.clone());
+    if switched {
+        saved = for_new_provider(saved);
+    }
+    if switched || model_given {
+        if let Some(s) = saved.as_mut() {
+            s.orchestrator_model = None;
+        }
+    }
+    run_config(saved.as_ref(), flag, worker_model)
+}
+
 /// The `orchestrator:` block of `config show`.
 pub fn write_block(s: Option<&OrchestratorSettings>, out: &mut dyn Write) {
     let on = s.is_some_and(|s| s.enabled);
@@ -618,6 +641,38 @@ mod tests {
         );
         let c = run_config(Some(&saved), true, Some("flag")).unwrap();
         assert_eq!(c.default_worker_model.as_deref(), Some("flag"));
+    }
+
+    #[test]
+    fn a_run_on_another_provider_or_model_drops_what_does_not_apply() {
+        let mut cfg = crate::onboarding::config::Config {
+            provider: Some("anthropic".into()),
+            orchestrator: Some(OrchestratorSettings {
+                enabled: true,
+                orchestrator_model: Some("main-m".into()),
+                default_worker_model: Some("haiku-s".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let run = |cfg: &crate::onboarding::config::Config, provider, model_given, worker| {
+            run_config_for(Some(cfg), provider, model_given, false, worker).unwrap()
+        };
+        let same = run(&cfg, "anthropic", false, None);
+        assert_eq!(same.orchestrator_model.as_deref(), Some("main-m"));
+        assert_eq!(same.default_worker_model.as_deref(), Some("haiku-s"));
+        let model = run(&cfg, "anthropic", true, None);
+        assert_eq!(model.orchestrator_model, None);
+        assert_eq!(model.default_worker_model.as_deref(), Some("haiku-s"));
+        let other = run(&cfg, "deepseek", false, None);
+        assert_eq!(other.orchestrator_model, None);
+        assert_eq!(other.default_worker_model, None);
+        let flag = run(&cfg, "deepseek", false, Some("w"));
+        assert_eq!(flag.default_worker_model.as_deref(), Some("w"));
+        // A worker model the user chose stays.
+        cfg.orchestrator.as_mut().unwrap().worker_model_chosen = true;
+        let chosen = run(&cfg, "deepseek", false, None);
+        assert_eq!(chosen.default_worker_model.as_deref(), Some("haiku-s"));
     }
 
     #[test]

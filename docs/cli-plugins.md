@@ -116,7 +116,8 @@ sends the text unchanged. `/plugins` in the chat lists the installed plugins and
 State: `<config dir>/plugins.toml` (enabled flag, pinned version) and `plugins.lock` (name, version, sha256 of
 the packaged files, source path). Directories honour `PIPISHRIMP_CONFIG_DIR` and `PIPI_SHRIMP_DATA_DIR`.
 At every start the installed files are checked against `plugins.lock`; a plugin that was modified after
-install is skipped with a warning (`pipishrimp doctor` shows it). Changes apply the next time `pipishrimp`
+install is skipped with a warning (the chat shows it when it opens, as do `run` and `pipishrimp doctor`; the
+same goes for command files that are skipped). Changes apply the next time `pipishrimp`
 starts.
 
 ## Package layout

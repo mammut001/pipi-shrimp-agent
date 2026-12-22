@@ -92,6 +92,8 @@ pipishrimp serve           # serve the core protocol over stdio for other front 
 pipishrimp --help          # authoritative list of commands and flags
 ```
 
+`serve` stops the commands it is running when its input ends or it gets `SIGINT` / `SIGTERM` / `SIGHUP`.
+
 Other commands: `login`, `logout`, `config` (`show`, `export`, `set`), `models`,
 `context`, `plugin`, `completions`.
 
@@ -146,7 +148,8 @@ the options of each command; this document may lag behind it.
   tests for it"`.
 - **`-C <dir>`** runs in another folder (its AGENTS.md, tools and session), like `git -C`;
   **`--append-system-prompt "<text>"`** adds instructions for this run (the main agent's, not orchestrator workers').
-- **`--model <id>`** picks the model for this run; **`--effort low|medium|high|xhigh|max`** its thinking
+- **`--model <id>`** picks the model for this run (also over a main-agent model saved with `/orchestrate`, without
+  changing what is saved); **`--effort low|medium|high|xhigh|max`** its thinking
   effort (Claude models with adaptive thinking; others ignore it). Without it: `PIPISHRIMP_EFFORT`, then
   `effort = "..."` in `config.toml`, then pipishrimp's default for the model (`medium` for Sonnet 5.5, which costs about
   half of `high` for the same results). In the chat, `/effort` shows it, `/effort <level>` sets and saves it,
@@ -178,6 +181,9 @@ you are on ("step 3 of 5"):
 4. **Model**: the provider's live model list (built-in suggestions if it cannot be fetched).
 5. **Check**: an optional test request. If it fails on a two-region provider the screen reminds you to try the other
    endpoint.
+
+A `config.toml` that cannot be read (a typo from a hand edit) does not open these screens: the chat shows the
+error; fix the file and type `/retry`. `pipishrimp logout` reports it too.
 
 ## Permission modes
 
@@ -453,6 +459,11 @@ the default for all sub-agents, `explore`, `code`, `review`, `general`, then you
 choose its model from the list your key can use, **Enter** applies and saves at once, **Delete** goes back to
 inherit, typing filters the list, **Esc** closes. The choices are saved in the `[orchestrator]` config table
 and shared with `run --orchestrate` and the desktop app.
+
+A saved `main` model wins over the chat's `/model`, which says so; `/orchestrate main none` (or **Delete** on
+`main` in the panel) makes the main agent follow `/model` again. `run --model` overrides it for that run.
+`run --provider <other than the saved one>` leaves out the saved main model and a worker model that was only
+suggested; worker and profile models you chose stay.
 
 Sub-agents can be named: `/orchestrate profile add tester review [model]` creates a profile (a name, one of
 the four roles, an optional model and an optional prompt: `/orchestrate profile prompt tester <text>`); the

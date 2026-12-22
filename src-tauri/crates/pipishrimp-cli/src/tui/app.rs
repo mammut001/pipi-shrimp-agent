@@ -133,13 +133,60 @@ async fn next_event(rx: &mut Option<EventRx>) -> Option<pipishrimp_protocol::Eve
 fn try_resolve(
     store: &dyn SecretStore,
 ) -> Result<crate::onboarding::resolve::Resolved, ResolveError> {
-    let cfg = config::load().ok().flatten();
+    // A file that cannot be read is not "nothing configured": say why.
+    let cfg = config::load().map_err(|e| {
+        let path = config::config_path().unwrap_or_default();
+        ResolveError::Invalid(format!("cannot read {}: {e}", path.display()))
+    })?;
     resolve(
         &Overrides::default(),
         cfg.as_ref(),
         &|k| std::env::var(k).ok(),
         store,
     )
+}
+
+/// What to show about the loaded context: the context files, and plugins or command files that
+/// were skipped (they would otherwise just be missing).
+fn context_notices(context: &session::ContextLoader) -> Vec<String> {
+    let mut lines = context.notices();
+    let warnings = context.plugins().warnings();
+    lines.extend(warnings.iter().map(|w| format!("plugin: {w}")));
+    lines
+}
+
+/// Settings `run` reads once at startup, read again after the config file was repaired.
+fn reload_saved_settings(chat: &mut ChatState) {
+    reload_orchestrator(chat);
+    chat.effort = config::saved_effort(config::load().ok().flatten().as_ref());
+    let mouse = config::load_mouse();
+    if mouse != chat.mouse {
+        chat.mouse = mouse;
+        term::set_mouse_capture(mouse);
+    }
+}
+
+fn reload_orchestrator(chat: &mut ChatState) {
+    chat.agents.cfg = config::load_orchestrator();
+    chat.agents.clamp_selection();
+}
+
+/// Onboarding saved a provider: connect with it.
+async fn finish_onboarding(
+    launcher: &dyn CoreLauncher,
+    chat: &mut ChatState,
+    client: &mut Option<Client>,
+    events: &mut Option<EventRx>,
+    store: &dyn SecretStore,
+) {
+    match try_resolve(store) {
+        Ok(r) => {
+            // Saving may have changed it (another provider drops the suggested worker model).
+            reload_orchestrator(chat);
+            connect(launcher, chat, client, events, Some(&r)).await;
+        }
+        Err(e) => chat.notice(format!("{e}")),
+    }
 }
 
 async fn run(
@@ -161,7 +208,7 @@ async fn run(
     if !login_only {
         chat.context = session::ContextLoader::from_process();
         // Repo-supplied context is untrusted: show what was loaded.
-        chat.startup_notices = chat.context.notices();
+        chat.startup_notices = context_notices(&chat.context);
         chat.cwd = std::env::current_dir().ok();
         chat.startup_notices
             .extend(STARTUP_NOTICE.lock().unwrap().take());
@@ -320,12 +367,7 @@ async fn run(
                                 OAction::Finished => {
                                     if login_only { break; }
                                     mode = Mode::Chat;
-                                    match try_resolve(store.as_ref()) {
-                                        Ok(r) => {
-                                            connect(launcher, &mut chat, &mut client, &mut events, Some(&r)).await;
-                                        }
-                                        Err(e) => chat.notice(format!("{e}")),
-                                    }
+                                    finish_onboarding(launcher, &mut chat, &mut client, &mut events, store.as_ref()).await;
                                 }
                             }
                         }
@@ -994,7 +1036,7 @@ async fn change_folder(req: super::cwd::CdRequest, chat: &mut ChatState, client:
             } else {
                 format!("now working in {shown}: new session here")
             });
-            for line in chat.context.notices() {
+            for line in context_notices(&chat.context) {
                 chat.notice(line);
             }
             flush_discards(&c, chat).await;
@@ -1139,7 +1181,7 @@ fn follow_session_folder(chat: &mut ChatState, folder: &str) {
     chat.catalog.reset_plugin_entries(entries);
     chat.cwd = Some(dir);
     chat.notice(format!("now working in {shown}: this session's folder"));
-    for line in chat.context.notices() {
+    for line in context_notices(&chat.context) {
         chat.notice(line);
     }
 }
@@ -1442,7 +1484,10 @@ async fn handle_action(
                     chat.notice("already connected");
                 } else {
                     match try_resolve(store) {
-                        Ok(r) => connect(launcher, chat, client, events, Some(&r)).await,
+                        Ok(r) => {
+                            reload_saved_settings(chat);
+                            connect(launcher, chat, client, events, Some(&r)).await
+                        }
                         Err(e) => chat.notice(format!("still not ready: {e}\n  fix it, then type /retry (or /provider to reconfigure)")),
                     }
                 }
@@ -1455,17 +1500,22 @@ async fn handle_action(
             // Enter on the picker's "current" entry: nothing to switch, and the provider's own
             // default is not pinned into the config.
             Command::Model(Some(id)) if chat.model.as_deref() == Some(id.as_str()) => {
-                chat.notice(format!("already using {id}"))
+                chat.notice(format!("already using {id}{}", pinned_model_note(chat)))
             }
             // The running turn keeps its model: switching now would price it at the new one.
             Command::Model(Some(_)) if chat.busy => {
                 chat.notice("a turn is running: /model when it is done")
             }
             Command::Model(Some(id)) => {
-                chat.set_price(price_of(&id), cache_price_of(&id));
+                // With a main-agent model saved in /orchestrate, requests (and so the price) do
+                // not follow.
+                if pinned_main_model(chat).is_none() {
+                    chat.set_price(price_of(&id), cache_price_of(&id));
+                    // Drop the previous model's resolved id so status/usage/export update
+                    // immediately.
+                    chat.usage.model = None;
+                }
                 chat.model = Some(id.clone());
-                // Drop the previous model's resolved id so status/usage/export update immediately.
-                chat.usage.model = None;
                 // Non-secret setting only; the API key is never touched here.
                 let saved = match onboarding::config::load() {
                     Ok(Some(mut cfg)) => {
@@ -1474,11 +1524,12 @@ async fn handle_action(
                     }
                     _ => false,
                 };
-                chat.notice(if saved {
+                let what = if saved {
                     format!("model set to {id} (saved as your default)")
                 } else {
                     format!("model set to {id} for this session")
-                });
+                };
+                chat.notice(format!("{what}{}", pinned_model_note(chat)));
             }
             Command::Effort(None) => {
                 // What is actually sent: the chosen level, else PIPISHRIMP_EFFORT, else
@@ -1908,14 +1959,39 @@ async fn push_orchestrator(
     config::save_orchestrator(settings.clone())
 }
 
+/// The main-agent model saved with `/orchestrate`: while the mode is on, the core uses it
+/// instead of the session's model.
+fn pinned_main_model(chat: &ChatState) -> Option<String> {
+    let cfg = &chat.agents.cfg;
+    cfg.orchestrator_model.clone().filter(|_| cfg.enabled)
+}
+
+/// What `/model` adds when the main agent will not follow it.
+fn pinned_model_note(chat: &ChatState) -> String {
+    pinned_main_model(chat).map_or_else(String::new, |m| {
+        format!(
+            "\nthe main agent still uses {m} while orchestrator mode is on; \
+             `/orchestrate main none` (or Delete in the panel) makes it follow /model"
+        )
+    })
+}
+
 /// Updates the in-memory config and tells the core (no file write).
 async fn sync_orchestrator(
     chat: &mut ChatState,
     client: Option<&Client>,
     settings: &config::OrchestratorSettings,
 ) {
+    let was_pinned = pinned_main_model(chat).is_some();
     chat.agents.cfg = settings.to_protocol();
     chat.agents.clamp_selection();
+    // The main agent follows the session model again: price it as that one.
+    if was_pinned && pinned_main_model(chat).is_none() {
+        if let Some(m) = chat.model.clone() {
+            chat.set_price(price_of(&m), cache_price_of(&m));
+            chat.usage.model = None;
+        }
+    }
     if let Some(c) = client {
         match c.config_set_orchestrator(&chat.agents.cfg).await {
             Ok(()) => {}
@@ -2917,5 +2993,160 @@ mod session_and_compact_tests {
         continue_latest(&client, &mut chat).await;
         let resume = request(&seen, "session.resume").unwrap();
         assert_eq!(resume["params"]["sessionId"], "used");
+    }
+}
+
+#[cfg(test)]
+mod saved_settings_tests {
+    use super::*;
+    use crate::onboarding::secrets::{account_for, MemorySecretStore};
+
+    fn temp_config() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
+        dir
+    }
+
+    fn openai_config(orchestrator: config::OrchestratorSettings) -> config::Config {
+        config::Config {
+            provider: Some("openai".into()),
+            model: Some("m".into()),
+            orchestrator: Some(orchestrator),
+            ..Default::default()
+        }
+    }
+
+    fn openai_store() -> MemorySecretStore {
+        let store = MemorySecretStore::default();
+        store.set(&account_for("openai"), "sk-test").unwrap();
+        store
+    }
+
+    fn stale_chat() -> ChatState {
+        let mut chat = ChatState::default();
+        chat.agents.cfg.enabled = true;
+        chat.agents.cfg.default_worker_model = Some("old-provider-worker".into());
+        chat
+    }
+
+    fn services() -> Services {
+        Services {
+            installer: Arc::new(NoInstaller),
+            offer_tx: mpsc::unbounded_channel().0,
+            int_tx: mpsc::unbounded_channel().0,
+            research: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    async fn command(chat: &mut ChatState, store: &dyn SecretStore, cmd: Command) {
+        let (mut client, mut events) = (None, None);
+        let mut mode = Mode::Chat;
+        let launcher = crate::demo::DemoLauncher { speed: 0.0 };
+        handle_action(
+            Action::Command(cmd),
+            chat,
+            &mut client,
+            &mut events,
+            &mut mode,
+            &launcher,
+            store,
+            &services(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_new_provider_replaces_the_worker_model_in_memory_too() {
+        let _dir = temp_config();
+        config::save(&openai_config(config::OrchestratorSettings {
+            enabled: true,
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut chat = stale_chat();
+        let (mut client, mut events) = (None, None);
+        let launcher = crate::demo::DemoLauncher { speed: 0.0 };
+        let store = openai_store();
+        finish_onboarding(&launcher, &mut chat, &mut client, &mut events, &store).await;
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
+        assert!(chat.agents.enabled());
+        assert_eq!(chat.agents.cfg.default_worker_model, None);
+    }
+
+    #[tokio::test]
+    async fn a_broken_config_is_named_and_retry_reads_the_repaired_one() {
+        let dir = temp_config();
+        std::fs::write(dir.path().join("config.toml"), "provider = [broken\n").unwrap();
+        let store = openai_store();
+        assert!(matches!(
+            try_resolve(&store),
+            Err(ResolveError::Invalid(m)) if m.contains("cannot read") && m.contains("config.toml")
+        ));
+        config::save(&openai_config(config::OrchestratorSettings {
+            enabled: true,
+            default_worker_model: Some("repaired-worker".into()),
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut chat = ChatState::default();
+        command(&mut chat, &store, Command::Retry).await;
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
+        assert_eq!(
+            chat.agents.cfg.default_worker_model.as_deref(),
+            Some("repaired-worker")
+        );
+    }
+
+    #[tokio::test]
+    async fn model_says_when_the_main_agent_does_not_follow() {
+        let _dir = temp_config();
+        let mut chat = ChatState {
+            session_id: Some("s1".into()),
+            model: Some("old-model".into()),
+            price: Some((1.0, 2.0)),
+            ..Default::default()
+        };
+        chat.agents.cfg.enabled = true;
+        chat.agents.cfg.orchestrator_model = Some("pinned-main".into());
+        let store = MemorySecretStore::default();
+        command(&mut chat, &store, Command::Model(Some("new-model".into()))).await;
+        assert_eq!(chat.model.as_deref(), Some("new-model"));
+        assert_eq!(chat.price, Some((1.0, 2.0)));
+        let said = format!("{:?}", chat.blocks);
+        assert!(
+            said.contains("still uses pinned-main") && said.contains("/orchestrate main none"),
+            "{said}"
+        );
+        // Unpinned, the session model is what runs, and what is priced.
+        let unpinned = config::OrchestratorSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        sync_orchestrator(&mut chat, None, &unpinned).await;
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
+        assert_eq!(chat.price, price_of("new-model"));
+    }
+
+    #[test]
+    fn skipped_command_files_are_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = dir.path().join("cfg/commands");
+        std::fs::create_dir_all(&commands).unwrap();
+        std::fs::write(commands.join("Review.md"), "review").unwrap();
+        let mut options = pipishrimp_plugins::LoadOptions::new("0.0.6", vec![]);
+        options.paths = Some(pipishrimp_plugins::Paths {
+            config_dir: dir.path().join("cfg"),
+            data_dir: dir.path().join("data"),
+        });
+        options.workdir = Some(dir.path().to_path_buf());
+        let mut context = session::ContextLoader::default();
+        context.set_plugin_options(options);
+        let lines = context_notices(&context);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("plugin: ") && l.contains("Review.md")),
+            "{lines:?}"
+        );
     }
 }

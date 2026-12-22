@@ -214,7 +214,12 @@ pub fn logout(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> i32 {
-    let (cfg, _) = load_cfg(cfg_path);
+    let (cfg, load_error) = load_cfg(cfg_path);
+    let load_error = load_error.map(|e| format!("cannot read {}: {e}", cfg_path.display()));
+    if let (None, Some(e)) = (provider, &load_error) {
+        let _ = writeln!(out, "error: {e}");
+        return 1;
+    }
     let Some(id) = provider
         .map(String::from)
         .or_else(|| cfg.as_ref().and_then(|c| c.provider.clone()))
@@ -248,6 +253,9 @@ pub fn logout(
         return 1;
     }
     let _ = writeln!(out, "{OK} removed the saved API key for {}", info.name);
+    if let Some(e) = &load_error {
+        let _ = writeln!(out, "the config entry could not be checked: {e}");
+    }
     if cfg.as_ref().and_then(|c| c.provider.as_deref()) == Some(info.id) {
         match config::save_to(
             cfg_path,
@@ -536,7 +544,7 @@ fn doctor_tools(c: &mut Check<'_>) {
 
 fn doctor_plugins(c: &mut Check<'_>, paths: &pipishrimp_plugins::Paths) {
     use crate::plugin_cmds::{reserved_commands, CLI_VERSION};
-    use pipishrimp_plugins::{inspect_all, LoadOptions, PluginRegistry, ProblemKind};
+    use pipishrimp_plugins::{inspect_all, LoadOptions, PluginRegistry};
     let list = match inspect_all(paths, CLI_VERSION) {
         Ok(l) => l,
         Err(e) => {
@@ -550,29 +558,10 @@ fn doctor_plugins(c: &mut Check<'_>, paths: &pipishrimp_plugins::Paths) {
     };
     if list.is_empty() {
         c.skip("plugins", "none installed");
-        return;
+    } else {
+        doctor_installed_plugins(c, &list);
     }
-    let enabled = list.iter().filter(|s| s.enabled).count();
-    c.pass(
-        "plugins",
-        &format!("{} installed, {enabled} enabled", list.len()),
-    );
-    for s in &list {
-        let Some(p) = &s.problem else { continue };
-        let (label, fix) = match p.kind {
-            ProblemKind::Invalid => ("manifest invalid", "fix plugin.toml and reinstall with --force, or `pipishrimp plugin remove`"),
-            ProblemKind::Checksum => ("checksum mismatch", "files changed after install: reinstall with --force, or `pipishrimp plugin remove`"),
-            ProblemKind::Compat => ("not compatible", "upgrade pipishrimp or install a compatible plugin version"),
-            ProblemKind::Missing => ("package missing", "reinstall the plugin or `pipishrimp plugin remove`"),
-        };
-        c.fail(
-            label,
-            &format!("{} {}: {}", s.name, s.version, p.message),
-            fix,
-        );
-    }
-    doctor_mcp(c, &list);
-    doctor_providers(c, &list);
+    // Command files are loaded (and can be skipped) without any installed plugin.
     let mut o = LoadOptions::new(CLI_VERSION, reserved_commands());
     o.paths = Some(paths.clone());
     let reg = PluginRegistry::load(o);
@@ -586,13 +575,51 @@ fn doctor_plugins(c: &mut Check<'_>, paths: &pipishrimp_plugins::Paths) {
             ),
         );
     }
-    for w in reg.warnings().iter().filter(|w| w.contains("shadow")) {
+    // Plugins with a problem were reported above.
+    let reported: Vec<String> = list
+        .iter()
+        .filter(|s| s.problem.is_some())
+        .map(|s| format!("plugin {} {} skipped:", s.name, s.version))
+        .collect();
+    for w in reg.warnings() {
+        if reported.iter().any(|r| w.starts_with(r)) {
+            continue;
+        }
+        if w.contains("shadow") {
+            c.fail(
+                "reserved command",
+                w,
+                "the command was skipped; rename it (or ask the plugin's author to)",
+            );
+        } else {
+            c.warn("plugin warning", w, "fix or remove what it names");
+        }
+    }
+}
+
+fn doctor_installed_plugins(c: &mut Check<'_>, list: &[pipishrimp_plugins::PluginStatus]) {
+    use pipishrimp_plugins::ProblemKind;
+    let enabled = list.iter().filter(|s| s.enabled).count();
+    c.pass(
+        "plugins",
+        &format!("{} installed, {enabled} enabled", list.len()),
+    );
+    for s in list {
+        let Some(p) = &s.problem else { continue };
+        let (label, fix) = match p.kind {
+            ProblemKind::Invalid => ("manifest invalid", "fix plugin.toml and reinstall with --force, or `pipishrimp plugin remove`"),
+            ProblemKind::Checksum => ("checksum mismatch", "files changed after install: reinstall with --force, or `pipishrimp plugin remove`"),
+            ProblemKind::Compat => ("not compatible", "upgrade pipishrimp or install a compatible plugin version"),
+            ProblemKind::Missing => ("package missing", "reinstall the plugin or `pipishrimp plugin remove`"),
+        };
         c.fail(
-            "reserved command",
-            w,
-            "the plugin's command was skipped; ask the author to rename it",
+            label,
+            &format!("{} {}: {}", s.name, s.version, p.message),
+            fix,
         );
     }
+    doctor_mcp(c, list);
+    doctor_providers(c, list);
 }
 
 /// Signature policy, trusted keys and installed registry plugins without a verified signature.
@@ -1591,6 +1618,58 @@ mod tests {
                 &mut out
             ),
             2
+        );
+    }
+
+    #[test]
+    fn logout_with_an_unreadable_config_says_so() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        std::fs::write(&p, "provider = [broken\n").unwrap();
+        let store = MemorySecretStore::default();
+        store.set(&account_for("openai"), "sk-x").unwrap();
+        let mut out = Vec::new();
+        let code = logout(&store, &p, None, true, &mut std::io::empty(), &mut out);
+        let s = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1);
+        assert!(s.contains("cannot read"), "{s}");
+        assert!(store.get(&account_for("openai")).unwrap().is_some());
+
+        let mut out = Vec::new();
+        let code = logout(
+            &store,
+            &p,
+            Some("openai"),
+            true,
+            &mut std::io::empty(),
+            &mut out,
+        );
+        let s = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0);
+        assert!(s.contains("could not be checked"), "{s}");
+        assert_eq!(store.get(&account_for("openai")).unwrap(), None);
+    }
+
+    #[test]
+    fn doctor_lists_skipped_command_files_without_any_plugin() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = pipishrimp_plugins::Paths {
+            config_dir: t.path().join("cfg"),
+            data_dir: t.path().join("data"),
+        };
+        std::fs::create_dir_all(paths.config_dir.join("commands")).unwrap();
+        std::fs::write(paths.config_dir.join("commands/Review.md"), "x").unwrap();
+        let mut out = Vec::new();
+        let mut c = Check {
+            out: &mut out,
+            failed: false,
+        };
+        doctor_plugins(&mut c, &paths);
+        assert!(!c.failed);
+        let s = String::from_utf8(out).unwrap();
+        assert!(
+            s.contains("none installed") && s.contains("Review.md"),
+            "{s}"
         );
     }
 

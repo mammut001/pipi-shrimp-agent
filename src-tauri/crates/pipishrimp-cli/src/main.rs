@@ -1036,8 +1036,10 @@ async fn real_main(cli: Cli) -> i32 {
             EXIT_OK
         }
         Some(Command::Serve) => {
+            #[cfg(unix)]
+            exit_serve_on_signal();
             // stdout carries the protocol; diagnostics go to stderr.
-            report(async {
+            let code = report(async {
                 // The desktop's Agents panel settings live in config.toml, shared with the CLI.
                 let config =
                     std::sync::Arc::new(pipishrimp_cli::serve_config::SavedConfigStore::load());
@@ -1049,7 +1051,11 @@ async fn real_main(cli: Cli) -> i32 {
                 .await
                 .map_err(Into::into)
             })
-            .await
+            .await;
+            // Cancelled turns may not have dropped their commands yet.
+            #[cfg(unix)]
+            kill_all_children();
+            code
         }
         Some(Command::DemoOrchestrator) => report(pipishrimp_cli::demo::run_demo()).await,
         Some(Command::Run {
@@ -1537,6 +1543,28 @@ fn kill_all_children_within(limit: std::time::Duration) {
     let _ = rx.recv_timeout(limit);
 }
 
+/// `serve` ended by a signal: take the running commands (in their own process groups) along.
+#[cfg(unix)]
+fn exit_serve_on_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+        signal(SignalKind::hangup()),
+    ) else {
+        return;
+    };
+    tokio::spawn(async move {
+        let code = tokio::select! {
+            _ = int.recv() => 130,
+            _ = term.recv() => 143,
+            _ = hup.recv() => 129,
+        };
+        kill_all_children_within(std::time::Duration::from_millis(500));
+        exit_now(code);
+    });
+}
+
 #[cfg(unix)]
 fn exit_now(code: i32) {
     std::process::exit(code);
@@ -1679,6 +1707,13 @@ async fn run(
             return setup_failed(EXIT_USAGE, e.to_string());
         }
     };
+    let orchestrator = pipishrimp_cli::orchestrator::run_config_for(
+        cfg.as_ref(),
+        resolved.provider.id,
+        ov.model.is_some(),
+        orchestrate,
+        worker_model.as_deref(),
+    );
     // Without `--json` too: the run has to cancel its turn so the spent usage is stored.
     let interrupt = pipishrimp_cli::headless::Interrupt::new();
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
@@ -1724,11 +1759,7 @@ async fn run(
         quiet,
         verbose,
         context: pipishrimp_cli::session::ContextLoader::from_process(),
-        orchestrator: pipishrimp_cli::orchestrator::run_config(
-            cfg.as_ref().and_then(|c| c.orchestrator.as_ref()),
-            orchestrate,
-            worker_model.as_deref(),
-        ),
+        orchestrator,
         max_tool_rounds: max_rounds,
         goal,
         // `--effort`, else PIPISHRIMP_EFFORT (read by the engine), else the saved `effort`.
