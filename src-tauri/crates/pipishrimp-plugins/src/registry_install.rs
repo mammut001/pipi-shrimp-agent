@@ -5,7 +5,7 @@
 use anyhow::{anyhow, bail, Result};
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::client::{LoadedIndex, ResolvedEntry};
 use crate::extract::extract_tar_gz;
@@ -18,7 +18,7 @@ use crate::install::{
 use crate::manifest::{Manifest, Permissions};
 use crate::registry::inspect_all;
 use crate::signature::{SignatureConfig, SignaturePolicy, SignatureReport};
-use crate::state::{atomic_write, load_lock, load_state, save_lock, Paths};
+use crate::state::{load_lock, load_state, lock_for_update, save_lock, Paths};
 
 /// Everything the registry operations need besides the entry.
 pub struct Ctx<'a> {
@@ -415,21 +415,6 @@ pub enum UpdateOutcome {
     SignatureRefused(String),
 }
 
-fn read_opt(p: &Path) -> Option<String> {
-    fs::read_to_string(p).ok()
-}
-
-fn restore(p: &Path, content: &Option<String>) {
-    match content {
-        Some(c) => {
-            let _ = atomic_write(p, c);
-        }
-        None => {
-            let _ = fs::remove_file(p);
-        }
-    }
-}
-
 /// Update one plugin to `entry`. The old version directory stays until the new version is
 /// installed, active and verified; any failure restores state and lock and removes the new
 /// directory. Identical permissions proceed after a one-line notice; changed permissions show a
@@ -568,16 +553,14 @@ pub async fn apply_update(
         let _ = writeln!(out, "  {}", p.signature.line());
     }
 
-    // Activate, with a snapshot to roll back to.
-    let (state_before, lock_before) = (
-        read_opt(&ctx.paths.state_file()),
-        read_opt(&ctx.paths.lock_file()),
-    );
+    // Snapshot only after the lock. A copy taken while the package was downloading is stale:
+    // restoring it would wipe a plugin another command installed in that time. install() and
+    // set_enabled() lock again on this thread; that must not wait on the lock held here.
+    let (_state_lock, snap) = lock_for_update(ctx.paths)?;
     let new_dir = ctx.paths.version_dir(name, &to);
     let new_dir_existed = fs::symlink_metadata(&new_dir).is_ok();
     let rollback = |why: String| -> anyhow::Error {
-        restore(&ctx.paths.state_file(), &state_before);
-        restore(&ctx.paths.lock_file(), &lock_before);
+        snap.restore(ctx.paths);
         if !new_dir_existed {
             let _ = remove_version_dir(&new_dir);
         }

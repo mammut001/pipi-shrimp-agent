@@ -584,8 +584,8 @@ async fn handshake(proc: &mut PluginProcess) -> Result<Vec<RawTool>, WireError> 
 enum CallError {
     Unavailable(String),
     Cancelled,
-    TimedOut(u64),
-    Crashed(String),
+    TimedOut { secs: u64, will_restart: bool },
+    Crashed { message: String, will_restart: bool },
 }
 
 struct Listing {
@@ -758,6 +758,14 @@ impl ServerHandle {
         CallError::Unavailable(message)
     }
 
+    /// After `guard.fail`: the supervisor has already decided whether the next call starts again.
+    fn will_restart(&self) -> bool {
+        match &self.sup {
+            Ok(s) => s.status().state != ProcessState::Failed,
+            Err(_) => false,
+        }
+    }
+
     /// The live process (started and handshaken when needed).
     async fn acquire_ready(
         &self,
@@ -849,12 +857,19 @@ impl ServerHandle {
                 let msg = format!("the server stopped accepting requests: {e}");
                 guard.fail(&msg);
                 self.report(&msg);
-                return Err(CallError::Crashed(msg));
+                return Err(CallError::Crashed {
+                    message: msg,
+                    will_restart: self.will_restart(),
+                });
             }
             Err(_) => {
-                guard.fail("the server did not accept the request in time");
-                self.report("the server did not accept the request in time");
-                return Err(CallError::TimedOut(timeout.as_secs()));
+                let msg = "the server did not accept the request in time";
+                guard.fail(msg);
+                self.report(msg);
+                return Err(CallError::TimedOut {
+                    secs: timeout.as_secs(),
+                    will_restart: self.will_restart(),
+                });
             }
         };
         enum Waited {
@@ -881,7 +896,10 @@ impl ServerHandle {
                 let msg = format!("tool call timed out after {}s", timeout.as_secs());
                 guard.fail(&msg);
                 self.report(&msg);
-                Err(CallError::TimedOut(timeout.as_secs()))
+                Err(CallError::TimedOut {
+                    secs: timeout.as_secs(),
+                    will_restart: self.will_restart(),
+                })
             }
             Waited::Done(Ok(Ok(v))) => Ok(v),
             Waited::Done(Ok(Err(WireError::Rpc { code, message }))) => Ok(json!({
@@ -891,7 +909,10 @@ impl ServerHandle {
             Waited::Done(Ok(Err(WireError::Transport(m)))) => {
                 guard.fail(&m);
                 self.report(&m);
-                Err(CallError::Crashed(m))
+                Err(CallError::Crashed {
+                    message: m,
+                    will_restart: self.will_restart(),
+                })
             }
         }
     }
@@ -1284,11 +1305,16 @@ fn unavailable_text(tool: &str, err: &CallError) -> String {
             "Plugin tool '{tool}' is unavailable: {m}. Tell the user the plugin's MCP server is not working (details with `pipishrimp plugin info`); do not retry this tool."
         ),
         CallError::Cancelled => "cancelled".into(),
-        CallError::TimedOut(s) => format!(
-            "Plugin tool '{tool}' timed out after {s}s; the server was stopped and will be restarted on the next call."
+        CallError::TimedOut { secs, will_restart } => format!(
+            "Plugin tool '{tool}' timed out after {secs}s; the server was stopped. {}",
+            pipishrimp_plugins::supervisor::restart_followup(*will_restart)
         ),
-        CallError::Crashed(m) => format!(
-            "Plugin tool '{tool}' failed because its MCP server stopped: {m}. It will be restarted on the next call."
+        CallError::Crashed {
+            message,
+            will_restart,
+        } => format!(
+            "Plugin tool '{tool}' failed because its MCP server stopped: {message}. {}",
+            pipishrimp_plugins::supervisor::restart_followup(*will_restart)
         ),
     }
 }
@@ -1717,5 +1743,37 @@ mod tests {
         assert!(o
             .content
             .contains("[image omitted: only 2 images are kept per result]"));
+    }
+
+    #[test]
+    fn a_spent_restart_budget_is_not_described_as_a_restart() {
+        let again = unavailable_text(
+            "p__s__t",
+            &CallError::Crashed {
+                message: "eof".into(),
+                will_restart: true,
+            },
+        );
+        assert!(again.contains("restarted on the next call"), "{again}");
+        assert!(again.contains("at most 3 times in 5 minutes"), "{again}");
+        let done = unavailable_text(
+            "p__s__t",
+            &CallError::Crashed {
+                message: "eof".into(),
+                will_restart: false,
+            },
+        );
+        assert!(done.contains("will not be restarted"), "{done}");
+        // "will not be restarted" must not still promise "will be restarted".
+        assert!(!done.contains("will be restarted"), "{done}");
+        let timed = unavailable_text(
+            "p__s__t",
+            &CallError::TimedOut {
+                secs: 1,
+                will_restart: false,
+            },
+        );
+        assert!(timed.contains("timed out after 1s"), "{timed}");
+        assert!(timed.contains("will not be restarted"), "{timed}");
     }
 }
