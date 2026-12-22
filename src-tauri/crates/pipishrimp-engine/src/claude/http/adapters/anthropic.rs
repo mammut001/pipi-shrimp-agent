@@ -212,7 +212,9 @@ impl ProviderAdapter for AnthropicAdapter {
                     !c.arguments.trim().is_empty()
                         && serde_json::from_str::<serde_json::Value>(&c.arguments).is_err()
                 });
-                if !garbled {
+                if garbled {
+                    ctx.garbled_call = true;
+                } else {
                     ctx.blank_call |= pending.iter().any(|c| c.arguments.trim().is_empty());
                     default_empty_tool_arguments(ctx);
                     events.extend(ctx.emit_pending_tool_calls()?);
@@ -283,7 +285,8 @@ impl ProviderAdapter for AnthropicAdapter {
         }
         default_empty_tool_arguments(&mut ctx);
         let emitted = ctx.emit_pending_tool_calls();
-        if ctx.finish_reason.is_some() {
+        // A finished block with broken JSON is asked for again, also when the stream then ends early.
+        if ctx.finish_reason.is_some() || ctx.garbled_call {
             emitted?;
         }
         let artifacts = detect_artifacts(&ctx.content);

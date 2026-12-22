@@ -54,6 +54,8 @@ pub struct StreamContext {
     pub finish_reason: Option<String>,
     /// The last content block was a tool call that got no arguments (Anthropic).
     pub blank_call: bool,
+    /// A finished tool call block held broken JSON.
+    pub garbled_call: bool,
     /// A provider usage object was seen. The input estimate alone is not usage.
     pub saw_provider_usage: bool,
 }
@@ -92,6 +94,7 @@ impl StreamContext {
             no_tools,
             finish_reason: None,
             blank_call: false,
+            garbled_call: false,
             saw_provider_usage: false,
         }
     }

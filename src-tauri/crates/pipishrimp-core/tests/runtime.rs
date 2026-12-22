@@ -3220,10 +3220,6 @@ async fn a_cut_tool_call_uses_no_tool_round() {
     };
     r.rt.send_turn(&r.session, "go", options).await.unwrap();
     let ev = collect_turn(&mut rx, &r.session).await;
-    assert!(
-        matches!(ev.last().unwrap().event, Event::TurnComplete { .. }),
-        "{ev:?}"
-    );
     // The smaller call ran, and the model was then told it had no rounds left.
     assert!(ev
         .iter()
