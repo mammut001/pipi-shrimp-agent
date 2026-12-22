@@ -1959,10 +1959,7 @@ async fn a_message_injected_during_a_tool_round_reaches_the_model_with_its_resul
     assert!(history
         .iter()
         .any(|m| m.role == Role::User && m.content == "use tabs, not spaces"));
-    let stored_tool = history
-        .iter()
-        .find(|m| m.tool_call_id.is_some())
-        .unwrap();
+    let stored_tool = history.iter().find(|m| m.tool_call_id.is_some()).unwrap();
     assert_eq!(stored_tool.content, "slow done");
     let recent = r.rt.recent_messages(&r.session, 10, 200).await.unwrap();
     assert!(recent
@@ -2345,14 +2342,13 @@ async fn delete_compact_and_undo_refuse_a_session_locked_by_another_process() {
         matches!(&err, RuntimeError::SessionInUse(id) if id == worker_id),
         "{err}"
     );
-    let ids: Vec<_> = r
-        .rt
-        .list_sessions()
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|s| s.id)
-        .collect();
+    let ids: Vec<_> =
+        r.rt.list_sessions()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
     assert!(ids.contains(&r.session) && ids.contains(&worker_id.to_string()));
     drop(worker_lock);
 
@@ -2415,9 +2411,8 @@ async fn a_compaction_holds_the_session_lock_and_turns_do_not_self_lock() {
     wait_idle(&r.rt, &r.session).await;
 
     // A manual compaction holds the cross-process lock until it finishes.
-    let s2 = r
-        .rt
-        .create_session(pipishrimp_protocol::SessionCreateParams {
+    let s2 =
+        r.rt.create_session(pipishrimp_protocol::SessionCreateParams {
             title: Some("t2".into()),
             project_folder: None,
             model: None,
