@@ -7,19 +7,24 @@
 //!
 //! The logs hold the user's task text and whatever the agents printed, so they stay on this machine
 //! (owner-only permissions), each log keeps at most its last 1 MiB, and only the newest
-//! [`KEEP_RUNS`] runs are kept. Nothing here ever makes a relay fail: a log that cannot be written is
-//! skipped.
+//! [`KEEP_RUNS`] runs are kept. While a stage is running, `stageN.events.jsonl` collects that
+//! agent's stdout as it arrives (at most 8 MiB) and `live.json` says what it is doing; `live.json`
+//! goes away when the stage is recorded or the run finishes. Nothing here ever makes a relay fail:
+//! a log that cannot be written is skipped.
 
 use pipishrimp_core::external::tail;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How many runs are kept; older ones are deleted when a new run starts.
 pub const KEEP_RUNS: usize = 30;
 /// The most one log file keeps (its end).
 const MAX_LOG_CHARS: usize = 1 << 20;
+/// `stageN.events.jsonl` stops growing once it has reached this. One line that crosses the cap is
+/// kept whole; nothing after it is appended.
+const MAX_EVENT_BYTES: u64 = 8 << 20;
 
 /// Where run records live: `$PIPI_SHRIMP_DATA_DIR/relay-runs`, else the user's data directory.
 pub fn default_root() -> Option<PathBuf> {
@@ -33,7 +38,7 @@ pub fn default_root() -> Option<PathBuf> {
     }
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -114,10 +119,14 @@ impl RunLog {
             "accepted": Value::Null,
             "stages": [],
         });
-        if let (Some(obj), Some(extra)) = (run.as_object_mut(), meta.as_object()) {
-            for (k, v) in extra {
-                obj.insert(k.clone(), v.clone());
+        if let Some(obj) = run.as_object_mut() {
+            if let Some(extra) = meta.as_object() {
+                for (k, v) in extra {
+                    obj.insert(k.clone(), v.clone());
+                }
             }
+            // Who is running this relay, so a later look can tell a live run from an abandoned one.
+            obj.insert("pid".to_string(), json!(std::process::id()));
         }
         let log = RunLog { dir, run };
         log.save();
@@ -148,6 +157,8 @@ impl RunLog {
         accept_output: &str,
         info: Value,
     ) {
+        // The agent has stopped; `live.json` would still say it is working.
+        self.clear_live();
         let agent_log = if stderr.is_empty() {
             capped(stdout)
         } else {
@@ -178,11 +189,111 @@ impl RunLog {
     }
 
     pub fn finish(&mut self, accepted: bool) {
+        self.clear_live();
         self.run["finished"] = Value::Bool(true);
         self.run["accepted"] = Value::Bool(accepted);
         self.run["ended"] = json!(now());
         self.save();
     }
+
+    fn clear_live(&self) {
+        let _ = std::fs::remove_file(self.dir.join("live.json"));
+    }
+
+    /// Call before stage `n` starts. Makes `live.json` and `stage<n>.events.jsonl` in the run's
+    /// directory. The returned [`LiveStage`] owns its paths; it does not borrow this log.
+    pub fn start_stage(&mut self, n: usize, agent: &str, model: Option<&str>) -> LiveStage {
+        let started = now();
+        let mut stage = LiveStage {
+            events_path: self.dir.join(format!("stage{n}.events.jsonl")),
+            live_path: self.dir.join("live.json"),
+            stage: n,
+            agent: agent.to_string(),
+            model: model.map(str::to_string),
+            started,
+            last_event: started,
+            last_action: None,
+            tool_calls: 0,
+            event_bytes: 0,
+            last_write: Instant::now(),
+        };
+        let _ = write_private(&stage.events_path, "");
+        stage.write_live();
+        stage
+    }
+}
+
+/// Stdout of the stage that is running now, plus `live.json` for `relay-status`.
+pub struct LiveStage {
+    events_path: PathBuf,
+    live_path: PathBuf,
+    stage: usize,
+    agent: String,
+    model: Option<String>,
+    started: u64,
+    last_event: u64,
+    last_action: Option<String>,
+    tool_calls: usize,
+    event_bytes: u64,
+    last_write: Instant,
+}
+
+impl LiveStage {
+    /// One raw stdout line of the agent, plus what it is doing now.
+    ///
+    /// `live.json` is rewritten at once when `last_action` changes, and otherwise at most once a
+    /// second, so a busy agent does not rewrite the file on every token.
+    pub fn line(&mut self, raw: &str, last_action: Option<&str>, tool_calls: usize) {
+        self.append_event(raw);
+        let action = last_action.map(str::to_string);
+        let changed = action != self.last_action;
+        self.last_action = action;
+        self.tool_calls = tool_calls;
+        self.last_event = now();
+        if changed || self.last_write.elapsed() >= Duration::from_secs(1) {
+            self.write_live();
+        }
+    }
+
+    fn append_event(&mut self, raw: &str) {
+        if self.event_bytes >= MAX_EVENT_BYTES {
+            return;
+        }
+        let newline = if raw.ends_with('\n') { "" } else { "\n" };
+        let bytes = raw.len() as u64 + newline.len() as u64;
+        if append_private(&self.events_path, raw.as_bytes(), newline.as_bytes()).is_ok() {
+            self.event_bytes = self.event_bytes.saturating_add(bytes);
+        }
+    }
+
+    fn write_live(&mut self) {
+        let body = json!({
+            "stage": self.stage,
+            "agent": self.agent,
+            "model": self.model,
+            "started": self.started,
+            "last_event": self.last_event,
+            "last_action": self.last_action,
+            "tool_calls": self.tool_calls,
+        });
+        let Ok(text) = serde_json::to_string_pretty(&body) else {
+            return;
+        };
+        let tmp = self.live_path.with_file_name("live.json.tmp");
+        if write_private(&tmp, &text).is_ok() && std::fs::rename(&tmp, &self.live_path).is_ok() {
+            self.last_write = Instant::now();
+        }
+    }
+}
+
+fn append_private(path: &Path, a: &[u8], b: &[u8]) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.append(true).create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut file = opts.open(path)?;
+    file.write_all(a)?;
+    file.write_all(b)
 }
 
 /// The recorded runs, newest first, as their `run.json` contents.
@@ -200,8 +311,12 @@ pub fn runs(root: &Path) -> Vec<Value> {
 }
 
 /// Delete all but the newest `keep` runs. Only directories that hold a `run.json` are touched.
+/// A run that is still going (its process is alive) is never deleted.
 fn prune(root: &Path, keep: usize) {
     for old in runs(root).iter().skip(keep) {
+        if old["finished"].as_bool() != Some(true) && alive(old) == Some(true) {
+            continue;
+        }
         if let Some(id) = old["id"]
             .as_str()
             .filter(|i| !i.is_empty() && !i.contains('/'))
@@ -214,17 +329,49 @@ fn prune(root: &Path, keep: usize) {
     }
 }
 
-fn ago(secs: u64) -> String {
-    let d = now().saturating_sub(secs);
-    match d {
-        0..=89 => format!("{d}s ago"),
-        90..=5399 => format!("{}m ago", d / 60),
-        5400..=129_599 => format!("{}h ago", d / 3600),
-        _ => format!("{}d ago", d / 86_400),
+/// `Some(true)` when `run`'s pid is a live process, `Some(false)` when it is not, `None` when
+/// there is no pid or this is not Unix. `EPERM` counts as alive: the process exists, we may
+/// just not be allowed to signal it.
+pub(crate) fn alive(run: &Value) -> Option<bool> {
+    let pid = run["pid"].as_u64()?;
+    #[cfg(unix)]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return Some(false);
+        };
+        // `kill(0, 0)` checks this process group, not a process whose id is 0.
+        if pid <= 0 {
+            return Some(false);
+        }
+        // SAFETY: signal 0 does not deliver a signal; it only reports whether the pid exists.
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc == 0 {
+            return Some(true);
+        }
+        Some(std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
     }
 }
 
-fn one_line(s: &str, max: usize) -> String {
+/// A short age: `40s`, `12m`, `3h`, `2d`. Same steps as [`ago`].
+pub(crate) fn compact_duration(secs: u64) -> String {
+    match secs {
+        0..=89 => format!("{secs}s"),
+        90..=5399 => format!("{}m", secs / 60),
+        5400..=129_599 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86_400),
+    }
+}
+
+pub(crate) fn ago(secs: u64) -> String {
+    format!("{} ago", compact_duration(now().saturating_sub(secs)))
+}
+
+pub(crate) fn one_line(s: &str, max: usize) -> String {
     let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if one.chars().count() > max {
         format!(
@@ -238,9 +385,47 @@ fn one_line(s: &str, max: usize) -> String {
 
 fn result_word(r: &Value) -> &'static str {
     match (r["finished"].as_bool(), r["accepted"].as_bool()) {
+        (Some(true), Some(true)) if r["cautions"].as_array().is_some_and(|c| !c.is_empty()) => {
+            "accepted (!)"
+        }
         (Some(true), Some(true)) => "accepted",
         (Some(true), _) => "not accepted",
-        _ => "unfinished",
+        _ => match alive(r) {
+            Some(true) => "running",
+            Some(false) => "interrupted",
+            None => "unfinished",
+        },
+    }
+}
+
+/// One run by exact id, a unique prefix of an id, or `last` (the newest). An exact id wins when
+/// it is also a prefix of another.
+pub(crate) enum RunPick<'a> {
+    One(&'a Value),
+    None,
+    Many,
+}
+
+pub(crate) fn pick_run<'a>(all: &'a [Value], which: &str) -> RunPick<'a> {
+    let picked: Vec<&Value> = if which == "last" {
+        all.iter().take(1).collect()
+    } else {
+        all.iter()
+            .filter(|r| r["id"].as_str() == Some(which))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .chain(all.iter().filter(|r| {
+                r["id"]
+                    .as_str()
+                    .is_some_and(|i| i.starts_with(which) && i != which)
+            }))
+            .collect()
+    };
+    match picked.as_slice() {
+        [one] => RunPick::One(*one),
+        [first, ..] if first["id"].as_str() == Some(which) => RunPick::One(*first),
+        [] => RunPick::None,
+        _ => RunPick::Many,
     }
 }
 
@@ -279,28 +464,13 @@ pub fn show<W: Write>(w: &mut W, root: &Path, which: Option<&str>, json_out: boo
         }
         return 0;
     };
-    let picked: Vec<&Value> = if which == "last" {
-        all.iter().take(1).collect()
-    } else {
-        all.iter()
-            .filter(|r| r["id"].as_str() == Some(which))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .chain(all.iter().filter(|r| {
-                r["id"]
-                    .as_str()
-                    .is_some_and(|i| i.starts_with(which) && i != which)
-            }))
-            .collect()
-    };
-    let r = match picked.as_slice() {
-        [one] => *one,
-        [first, ..] if first["id"].as_str() == Some(which) => *first,
-        [] => {
+    let r = match pick_run(&all, which) {
+        RunPick::One(r) => r,
+        RunPick::None => {
             let _ = writeln!(w, "relay-log: no run matches `{which}`");
             return 1;
         }
-        _ => {
+        RunPick::Many => {
             let _ = writeln!(w, "relay-log: `{which}` matches more than one run");
             return 1;
         }
@@ -329,6 +499,13 @@ pub fn show<W: Write>(w: &mut W, root: &Path, which: Option<&str>, json_out: boo
         r["base"].as_str().unwrap_or("?")
     );
     let _ = writeln!(w, "worktree {}", r["worktree"].as_str().unwrap_or("?"));
+    if let Some(list) = r["cautions"].as_array() {
+        for c in list {
+            if let Some(text) = c.as_str() {
+                let _ = writeln!(w, "check    {text}");
+            }
+        }
+    }
     for s in r["stages"].as_array().into_iter().flatten() {
         let _ = writeln!(
             w,
@@ -432,8 +609,10 @@ mod tests {
         for i in 0..KEEP_RUNS + 5 {
             let id = format!("relay/{i}-1-0");
             let mut log = RunLog::create(root.path(), &id, meta("t")).unwrap();
-            // distinct, increasing start times without sleeping
+            // distinct, increasing start times without sleeping. A dead pid, so the
+            // "still running" exception does not keep every one of these.
             log.run["started"] = json!(1_000 + i as u64);
+            log.run["pid"] = json!(0x7fff_fff0_u32);
             log.save();
         }
         let ids: Vec<String> = runs(root.path())
@@ -501,5 +680,204 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(show(&mut out, root.path(), Some("last"), true), 0);
         assert!(serde_json::from_slice::<Value>(&out).is_ok());
+    }
+
+    fn read_json(path: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn create_records_this_process_and_a_missing_pid_stays_unfinished() {
+        let root = tempfile::tempdir().unwrap();
+        let log = RunLog::create(root.path(), "relay/1-1-1", meta("t")).unwrap();
+        let run = read_json(&log.dir().join("run.json"));
+        assert_eq!(run["pid"].as_u64(), Some(u64::from(std::process::id())));
+        assert_eq!(result_word(&json!({"finished": false})), "unfinished");
+        assert_eq!(
+            result_word(&json!({"finished": true, "accepted": true, "cautions": []})),
+            "accepted"
+        );
+        assert_eq!(
+            result_word(&json!({
+                "finished": true,
+                "accepted": true,
+                "cautions": ["the diff is empty"]
+            })),
+            "accepted (!)"
+        );
+        assert_eq!(
+            result_word(&json!({
+                "finished": true,
+                "accepted": false,
+                "cautions": ["the diff is empty"]
+            })),
+            "not accepted"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn alive_is_this_process_and_not_an_impossible_pid() {
+        let root = tempfile::tempdir().unwrap();
+        let log = RunLog::create(root.path(), "relay/1-1-2", meta("t")).unwrap();
+        let run = read_json(&log.dir().join("run.json"));
+        assert_eq!(alive(&run), Some(true));
+        assert_eq!(result_word(&run), "running");
+        let dead = json!({"finished": false, "pid": 0x7fff_fff0_u32});
+        assert_eq!(alive(&dead), Some(false));
+        assert_eq!(result_word(&dead), "interrupted");
+        assert_eq!(alive(&json!({"finished": false})), None);
+    }
+
+    #[test]
+    fn cautions_are_printed_on_the_run_and_mark_an_accepted_result() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(root.path(), "relay/4-4-0", meta("t")).unwrap();
+        log.set(
+            "cautions",
+            json!(["the diff is empty", "acceptance was already green"]),
+        );
+        log.finish(true);
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, root.path(), None, false), 0);
+        let list = String::from_utf8(out).unwrap();
+        assert!(list.contains("accepted (!)"), "{list}");
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, root.path(), Some("last"), false), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("check    the diff is empty")
+                && text.contains("check    acceptance was already green")
+                && text.contains("accepted (!)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_stage_streams_events_and_live_json_then_both_ends_clear_it() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(root.path(), "relay/2-2-0", meta("t")).unwrap();
+        let mut live = log.start_stage(1, "cursor-agent", Some("gpt"));
+        let live_path = log.dir().join("live.json");
+        let events = log.dir().join("stage1.events.jsonl");
+        let v = read_json(&live_path);
+        assert_eq!(v["stage"], 1);
+        assert_eq!(v["agent"], "cursor-agent");
+        assert_eq!(v["model"], "gpt");
+        assert_eq!(v["tool_calls"], 0);
+        assert!(v["last_action"].is_null());
+        assert_eq!(v["started"], v["last_event"]);
+        let keys: std::collections::BTreeSet<_> = v.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(
+            keys,
+            [
+                "agent",
+                "last_action",
+                "last_event",
+                "model",
+                "stage",
+                "started",
+                "tool_calls"
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+        );
+        live.line("{\"type\":\"tool\"}", Some("shell: cargo test"), 1);
+        live.line("more", Some("shell: cargo test"), 2);
+        let v = read_json(&live_path);
+        // same action inside the same second: the second line is kept, the snapshot is not
+        assert_eq!(v["tool_calls"].as_u64(), Some(1));
+        assert_eq!(v["last_action"], "shell: cargo test");
+        live.line("edit", Some("edit: src/a.rs"), 3);
+        let v = read_json(&live_path);
+        assert_eq!(v["tool_calls"].as_u64(), Some(3));
+        assert_eq!(v["last_action"], "edit: src/a.rs");
+        let text = std::fs::read_to_string(&events).unwrap();
+        assert_eq!(text, "{\"type\":\"tool\"}\nmore\nedit\n");
+        assert!(!live_path.with_file_name("live.json.tmp").exists());
+        log.stage(1, "done", "", "ok", json!({"agent": "cursor-agent"}));
+        assert!(!live_path.exists());
+        assert!(events.is_file());
+        let mut again = log.start_stage(2, "agy", None);
+        again.line("hi\n", None, 0);
+        assert_eq!(
+            std::fs::read_to_string(log.dir().join("stage2.events.jsonl")).unwrap(),
+            "hi\n"
+        );
+        let v = read_json(&live_path);
+        assert!(v["model"].is_null());
+        log.finish(false);
+        assert!(!live_path.exists());
+    }
+
+    #[test]
+    fn live_json_is_rewritten_at_most_once_a_second_until_the_action_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(root.path(), "relay/2-2-1", meta("t")).unwrap();
+        let mut live = log.start_stage(1, "agy", None);
+        live.line("one", Some("shell: cargo test"), 1);
+        let first = read_json(&log.dir().join("live.json"))["last_event"]
+            .as_u64()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        live.line("two", Some("shell: cargo test"), 4);
+        let v = read_json(&log.dir().join("live.json"));
+        assert_eq!(v["tool_calls"].as_u64(), Some(4));
+        assert!(v["last_event"].as_u64().unwrap() >= first + 1);
+    }
+
+    #[test]
+    fn events_stop_after_eight_mibibytes_but_live_json_still_updates() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(root.path(), "relay/8-8-8", meta("t")).unwrap();
+        let mut live = log.start_stage(2, "agy", None);
+        let chunk = "y".repeat(1024 * 1024);
+        for i in 0..8 {
+            live.line(&chunk, Some("shell: x"), i);
+        }
+        live.line("SENTINEL", Some("edit: src/a.rs"), 99);
+        let path = log.dir().join("stage2.events.jsonl");
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert!(len > 6 << 20, "{len}");
+        assert!(len < (8 << 20) + chunk.len() as u64 + 8, "{len}");
+        let tail = {
+            let file = std::fs::read(&path).unwrap();
+            let start = file.len().saturating_sub(64);
+            String::from_utf8_lossy(&file[start..]).into_owned()
+        };
+        assert!(!tail.contains("SENTINEL"), "{tail}");
+        let v = read_json(&log.dir().join("live.json"));
+        assert_eq!(v["last_action"], "edit: src/a.rs");
+        assert_eq!(v["tool_calls"].as_u64(), Some(99));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_files_are_private_and_an_alive_run_is_not_pruned() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let mut old = RunLog::create(root.path(), "relay/0-0-1", meta("still going")).unwrap();
+        old.run["started"] = json!(1);
+        old.save();
+        let mut live = old.start_stage(1, "agy", None);
+        live.line("x", Some("shell: true"), 1);
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&old.dir().join("live.json")), 0o600);
+        assert_eq!(mode(&old.dir().join("stage1.events.jsonl")), 0o600);
+        for i in 0..KEEP_RUNS + 3 {
+            let mut log =
+                RunLog::create(root.path(), &format!("relay/{i}-9-9"), meta("t")).unwrap();
+            log.run["started"] = json!(100 + i as u64);
+            log.run["pid"] = json!(0x7fff_fff0_u32);
+            log.save();
+        }
+        let ids: Vec<String> = runs(root.path())
+            .iter()
+            .filter_map(|r| r["id"].as_str().map(str::to_string))
+            .collect();
+        assert!(ids.contains(&"relay-0-0-1".to_string()), "{ids:?}");
+        assert!(ids.len() > KEEP_RUNS, "{ids:?}");
+        assert!(!ids.contains(&"relay-0-9-9".to_string()), "{ids:?}");
     }
 }
