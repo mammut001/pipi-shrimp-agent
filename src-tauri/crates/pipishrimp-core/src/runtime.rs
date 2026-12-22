@@ -277,6 +277,23 @@ impl Drop for ActiveGuard {
     }
 }
 
+/// Claim the session's turn slot for a non-turn operation (delete, undo) so a
+/// same-process `send_turn` fails with `SessionBusy` instead of hitting the cross-process lock.
+fn claim_slot(state: &Arc<SessionState>, session_id: &str) -> Result<ActiveGuard, RuntimeError> {
+    let mut active = state.active.lock().unwrap();
+    if active.is_some() {
+        return Err(RuntimeError::SessionBusy(session_id.to_string()));
+    }
+    *active = Some(ActiveTurn {
+        turn_id: String::new(),
+        cancel: CancellationToken::new(),
+        // Not a turn: nothing to inject into.
+        closed: true,
+    });
+    drop(active);
+    Ok(ActiveGuard(state.clone(), None))
+}
+
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -672,9 +689,7 @@ impl SessionRuntime {
     /// `SessionInUse` when another process holds the session lock.
     pub async fn delete_session(&self, id: &str) -> Result<(), RuntimeError> {
         let state = self.ensure_state(id).await?;
-        if state.active.lock().unwrap().is_some() {
-            return Err(RuntimeError::SessionBusy(id.to_string()));
-        }
+        let _guard = claim_slot(&state, id)?;
         // Hold the lock until deletion finishes so another process cannot write to gone rows.
         // The `.lock` file itself is kept (see session_lock::try_lock).
         let _lock = self.try_session_lock(id)?;
@@ -686,10 +701,12 @@ impl SessionRuntime {
             .filter(|s| s.parent_session_id.as_deref() == Some(id) && s.id != id)
             .map(|s| s.id)
             .collect();
+        let mut worker_guards = Vec::with_capacity(workers.len());
         let mut worker_locks = Vec::with_capacity(workers.len());
         for w in &workers {
-            if self.is_busy(w) {
-                return Err(RuntimeError::SessionBusy(w.clone()));
+            let ws = self.inner.sessions.lock().unwrap().get(w).cloned();
+            if let Some(ws) = ws {
+                worker_guards.push(claim_slot(&ws, w)?);
             }
             worker_locks.push(self.try_session_lock(w)?);
         }
@@ -714,9 +731,7 @@ impl SessionRuntime {
         session_id: &str,
     ) -> Result<Option<crate::checkpoint::Undone>, RuntimeError> {
         let state = self.ensure_state(session_id).await?;
-        if state.active.lock().unwrap().is_some() {
-            return Err(RuntimeError::SessionBusy(session_id.to_string()));
-        }
+        let _guard = claim_slot(&state, session_id)?;
         // A worker counts until its own turn has ended: one marked cancelled or timed out may
         // still be writing for a moment.
         let workers_busy = self.inner.hub.list(session_id).iter().any(|a| {
