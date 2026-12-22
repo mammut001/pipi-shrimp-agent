@@ -14,10 +14,10 @@ pub struct LocalFileToolError {
     pub cause: String,
 }
 
-/// Expand a leading `~` to the home directory.
+/// Expand a leading `~` (alone, or before `/` or `\`) to the home directory.
 pub fn expand_home(path: &str) -> PathBuf {
     let path = crate::tools::shell_profile::normalize_windows_native_path(path);
-    if path.starts_with('~') {
+    if path == "~" || path.starts_with("~/") || path.starts_with("~\\") {
         if let Some(home) = dirs::home_dir() {
             return PathBuf::from(path.replacen('~', &home.to_string_lossy(), 1));
         }
@@ -470,6 +470,116 @@ mod text_form_tests {
     }
 }
 
+/// Write `content` to `path` atomically when safe to rename (regular, single-linked target).
+/// Preserves symlinks (replacing the target), existing file permissions from creation time,
+/// and falls back to writing in place for dangling symlinks, non-regular files, multi-linked
+/// files, or when rename is denied on a writable target.
+pub(crate) fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    // Follow symlinks so the link stays intact and its target is replaced.
+    // Dangling symlinks cannot be canonicalized, so write as today (no rename).
+    let target = match fs::symlink_metadata(path) {
+        Ok(lmeta) if lmeta.file_type().is_symlink() => match fs::canonicalize(path) {
+            Ok(real) => real,
+            Err(_) => return fs::write(path, content),
+        },
+        Ok(_) => path.to_path_buf(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(e) => return Err(e),
+    };
+    let path = target.as_path();
+
+    let existing_meta = match fs::metadata(path) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+
+    if let Some(meta) = &existing_meta {
+        if !meta.is_file() {
+            return fs::write(path, content);
+        }
+        // Keep shared hard links pointing to the same inode so other names see the update.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                return fs::write(path, content);
+            }
+        }
+    }
+
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    // Short unique name avoids ENAMETOOLONG on long basenames and concurrent collisions.
+    let tmp = dir.join(format!(".pipi-tmp-{}", uuid::Uuid::new_v4().simple()));
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(meta) = &existing_meta {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // Set mode at creation time so private content is never briefly world-readable.
+        opts.mode(meta.permissions().mode() & 0o7777);
+    }
+
+    struct TempGuard<'a> {
+        path: &'a Path,
+        active: bool,
+    }
+    impl Drop for TempGuard<'_> {
+        fn drop(&mut self) {
+            if self.active {
+                let _ = fs::remove_file(self.path);
+            }
+        }
+    }
+
+    // Declare guard before file so the handle closes before TempGuard removes tmp on error.
+    let mut guard = TempGuard {
+        path: &tmp,
+        active: false,
+    };
+    let mut file = match opts.open(&tmp) {
+        Ok(f) => f,
+        Err(e) if existing_meta.is_some() && e.kind() == std::io::ErrorKind::PermissionDenied => {
+            // Directory may not be writable while the file is; fall back to in-place write.
+            return fs::write(path, content);
+        }
+        Err(e) => return Err(e),
+    };
+    guard.active = true;
+
+    #[cfg(unix)]
+    if let Some(meta) = &existing_meta {
+        file.set_permissions(meta.permissions())?;
+    }
+    file.write_all(content)?;
+    file.sync_all()?;
+    drop(file);
+
+    #[cfg(not(unix))]
+    if let Some(meta) = &existing_meta {
+        fs::set_permissions(&tmp, meta.permissions())?;
+    }
+
+    match fs::rename(&tmp, path) {
+        Ok(()) => {
+            guard.active = false;
+            Ok(())
+        }
+        Err(e) if existing_meta.is_some() && e.kind() == std::io::ErrorKind::PermissionDenied => {
+            // Remove temp file before falling back (e.g. sticky directory).
+            drop(guard);
+            fs::write(path, content)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub fn write_file_for_tool(
     path: &str,
     content: &str,
@@ -505,7 +615,7 @@ pub fn write_file_for_tool(
         }
     }
 
-    fs::write(&expanded_path, content)
+    write_file_atomic(&expanded_path, content.as_bytes())
         .map_err(|e| build_local_file_tool_error(path, "write file", e.to_string()))?;
 
     Ok(format!(
