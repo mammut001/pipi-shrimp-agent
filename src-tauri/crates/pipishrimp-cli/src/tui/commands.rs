@@ -4,8 +4,6 @@
 //! autocomplete popup and `parse_command`'s name/alias resolution all read them.
 //! Plugin commands join later through [`CommandCatalog::extend`].
 
-use unicode_width::UnicodeWidthChar;
-
 /// Where a command comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
@@ -701,25 +699,13 @@ pub fn common_prefix(items: &[&str]) -> String {
 
 /// Truncate to `max` display columns (CJK aware), with an ellipsis.
 pub fn clip(s: &str, max: usize) -> String {
-    let total: usize = s.chars().map(|c| c.width().unwrap_or(0)).sum();
-    if total <= max {
+    if super::width::width(s) <= max {
         return s.to_string();
     }
     if max == 0 {
         return String::new();
     }
-    let mut w = 0;
-    let mut out = String::new();
-    for c in s.chars() {
-        let cw = c.width().unwrap_or(0);
-        if w + cw > max - 1 {
-            break;
-        }
-        out.push(c);
-        w += cw;
-    }
-    out.push('…');
-    out
+    format!("{}…", super::width::prefix(s, max - 1).0)
 }
 
 #[cfg(test)]

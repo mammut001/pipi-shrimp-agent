@@ -2330,32 +2330,124 @@ async fn an_external_profile_runs_the_agent_in_a_worktree_and_reports_where_the_
     assert_eq!(agents[0].profile.as_deref(), Some("helper"));
 }
 
+struct CompactGateLlm {
+    inner: Arc<Router>,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl LlmClient for CompactGateLlm {
+    async fn stream_chat(&self, request: ChatRequest) -> anyhow::Result<LlmStream> {
+        let is_compact = request
+            .messages
+            .first()
+            .is_some_and(|m| m.content.starts_with("Summarise the conversation below"));
+        if is_compact {
+            self.entered.notify_one();
+            self.release.notified().await;
+            return Ok(stream::iter(vec![Ok(LlmChunk::Text("SUMMARY".into()))]).boxed());
+        }
+        self.inner.stream_chat(request).await
+    }
+}
+
+/// An orchestrator session whose turn has ended, with one worker still running and a
+/// compaction waiting on the model. `conn`: the session belongs to that plugin connection.
+#[allow(clippy::type_complexity)]
+async fn compacting_beside_a_worker(
+    conn: Option<u64>,
+) -> (
+    SessionRuntime,
+    Arc<CompactGateLlm>,
+    String,
+    broadcast::Receiver<pipishrimp_protocol::EventEnvelope>,
+    tokio::task::JoinHandle<()>,
+) {
+    let router = Arc::new(Router {
+        orch: script(vec![
+            tools(&[(
+                "s1",
+                "spawn_agent",
+                json!({"role":"explore","task":"GATE find x"}),
+            )]),
+            text("spawned"),
+        ]),
+        worker: Box::new(default_worker),
+        requests: Mutex::new(vec![]),
+        gate: Arc::new(Semaphore::new(0)),
+        active: Arc::new(AtomicUsize::new(0)),
+        max_active: Arc::new(AtomicUsize::new(0)),
+    });
+    let llm = Arc::new(CompactGateLlm {
+        inner: router,
+        entered: Default::default(),
+        release: Default::default(),
+    });
+    let rt = SessionRuntime::new(
+        RuntimeDeps {
+            llm: llm.clone(),
+            tools: Arc::new(mock_tools()),
+            store: Arc::new(MemoryStore::new()),
+            permissions: Arc::new(PolicyGate),
+        },
+        RuntimeConfig::default(),
+    );
+    let params = pipishrimp_protocol::SessionCreateParams {
+        title: Some("orch".into()),
+        project_folder: None,
+        model: Some("orch-m".into()),
+    };
+    let meta = match conn {
+        Some(c) => rt.create_session_for_plugin(params, "p", c, 10).await,
+        None => rt.create_session(params).await,
+    };
+    let sid = meta.unwrap().id;
+    let mut rx = rt.subscribe();
+    rt.send_turn(&sid, &"x".repeat(4000), opts(cfg()))
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &sid).await;
+    wait_idle(&rt, &sid).await;
+    let (rt2, sid2) = (rt.clone(), sid.clone());
+    let task = tokio::spawn(async move {
+        let _ = rt2.compact_session(&sid2, None).await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), llm.entered.notified())
+        .await
+        .expect("compaction never reached the model");
+    (rt, llm, sid, rx, task)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_a_compaction_leaves_the_workers_running() {
+    for turn_id in [None, Some("")] {
+        let (rt, llm, sid, mut rx, task) = compacting_beside_a_worker(None).await;
+        assert!(rt.cancel_turn(&sid, turn_id));
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("compaction not stopped")
+            .unwrap();
+        // A compaction's cancel that arrives after it ended matches nothing.
+        assert!(!rt.cancel_turn(&sid, Some("")));
+        llm.inner.gate.add_permits(1000);
+        assert_eq!(finished(&mut rx, &sid, 1).await[0].1, AgentStatus::Done);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disconnect_during_a_compaction_cancels_the_workers() {
+    let (rt, _llm, sid, mut rx, task) = compacting_beside_a_worker(Some(7)).await;
+    rt.detach_connection(7);
+    assert_eq!(
+        finished(&mut rx, &sid, 1).await[0].1,
+        AgentStatus::Cancelled
+    );
+    task.await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn worker_finished_during_compact_triggers_auto_continue() {
-    use tokio::sync::Notify;
-
-    struct CompactGateLlm {
-        inner: Arc<Router>,
-        entered: Notify,
-        release: Notify,
-    }
-
-    #[async_trait::async_trait]
-    impl LlmClient for CompactGateLlm {
-        async fn stream_chat(&self, request: ChatRequest) -> anyhow::Result<LlmStream> {
-            let is_compact = request
-                .messages
-                .first()
-                .is_some_and(|m| m.content.starts_with("Summarise the conversation below"));
-            if is_compact {
-                self.entered.notify_one();
-                self.release.notified().await;
-                return Ok(stream::iter(vec![Ok(LlmChunk::Text("SUMMARY".into()))]).boxed());
-            }
-            self.inner.stream_chat(request).await
-        }
-    }
-
     let router = Arc::new(Router {
         orch: script(vec![
             tools(&[(
@@ -2374,8 +2466,8 @@ async fn worker_finished_during_compact_triggers_auto_continue() {
     });
     let llm = Arc::new(CompactGateLlm {
         inner: router.clone(),
-        entered: Notify::new(),
-        release: Notify::new(),
+        entered: Default::default(),
+        release: Default::default(),
     });
     let store = Arc::new(MemoryStore::new());
     let rt = SessionRuntime::new(
@@ -2528,8 +2620,8 @@ async fn worker_finished_during_undo_triggers_auto_continue() {
     let store = Arc::new(PauseAppendStore {
         inner: MemoryStore::new(),
         pause_append: AtomicBool::new(false),
-        entered: Notify::new(),
-        release: Notify::new(),
+        entered: Default::default(),
+        release: Default::default(),
     });
     let rt = SessionRuntime::new(
         RuntimeDeps {

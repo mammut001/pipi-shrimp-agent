@@ -9,7 +9,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
-use unicode_width::UnicodeWidthStr;
 
 use pipishrimp_protocol::AgentRole;
 
@@ -702,7 +701,7 @@ impl ChatState {
 }
 
 fn cw(s: &str) -> usize {
-    UnicodeWidthStr::width(s)
+    super::width::width(s)
 }
 
 fn pad(s: &str, w: usize) -> String {

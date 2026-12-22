@@ -6,7 +6,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as UiBlock, Borders, Paragraph};
 use ratatui::Frame;
-use unicode_width::UnicodeWidthChar;
 
 use super::agents::{cost_label, fmt_usd};
 use super::input::layout_input;
@@ -16,6 +15,7 @@ use super::state::{Block, ChatState, UsageReport};
 use super::tools::{
     plugin_reply, prompt_summary, relative_to_cwd, result_preview_in, summarize_tool, truncate,
 };
+use super::width::each_cluster;
 
 const TOOL_BODY_MAX_LINES: usize = 200;
 const INPUT_MAX_ROWS: usize = 6;
@@ -31,15 +31,15 @@ pub fn wrap_text(s: &str, width: usize) -> Vec<String> {
     for raw in s.replace('\t', "    ").split('\n') {
         let mut cur = String::new();
         let mut w = 0;
-        for ch in raw.chars() {
-            let cw = ch.width().unwrap_or(0);
-            if w + cw > width {
+        each_cluster(raw, |g, gw| {
+            if w + gw > width {
                 out.push(std::mem::take(&mut cur));
                 w = 0;
             }
-            cur.push(ch);
-            w += cw;
-        }
+            cur.push_str(g);
+            w += gw;
+            true
+        });
         out.push(cur);
     }
     out
@@ -64,17 +64,22 @@ fn wrap_text_limited(s: &str, width: usize, max_lines: usize) -> (Vec<String>, u
         }
         let mut cur = String::new();
         let mut w = 0;
-        for ch in raw.replace('\t', "    ").chars() {
-            let cw = ch.width().unwrap_or(0);
-            if w + cw > width {
+        let mut full = false;
+        each_cluster(&raw.replace('\t', "    "), |g, gw| {
+            if w + gw > width {
                 out.push(std::mem::take(&mut cur));
                 if out.len() == max_lines {
-                    return (out, 1 + raw_iter.count(), true);
+                    full = true;
+                    return false;
                 }
                 w = 0;
             }
-            cur.push(ch);
-            w += cw;
+            cur.push_str(g);
+            w += gw;
+            true
+        });
+        if full {
+            return (out, 1 + raw_iter.count(), true);
         }
         out.push(cur);
     }
@@ -819,7 +824,7 @@ fn draw_screen(f: &mut Frame, s: &ChatState) {
         s.input.is_empty(),
     ) {
         if crow + 1 == rows.len() && crow >= top && crow - top < shown_rows.len() {
-            let used = unicode_width::UnicodeWidthStr::width(rows[crow].as_str());
+            let used = super::cwd::width(&rows[crow]);
             if let Some(sp) = super::menu::ghost_span(g, used, inner_w) {
                 shown_rows[crow - top].spans.push(sp);
             }
@@ -1876,5 +1881,14 @@ mod tests {
                 .sum();
             assert!(w <= 40, "{w}");
         }
+    }
+
+    #[test]
+    fn wrap_text_keeps_emoji_clusters_within_the_width() {
+        assert_eq!(wrap_text("ab⚠️c", 3), vec!["ab", "⚠️c"]);
+        assert_eq!(
+            wrap_text_limited("ab⚠️c", 3, 1),
+            (vec!["ab".to_string()], 1, true)
+        );
     }
 }

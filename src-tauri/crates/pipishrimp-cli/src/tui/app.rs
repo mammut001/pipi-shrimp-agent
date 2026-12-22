@@ -889,7 +889,12 @@ async fn try_send_user_turn(
         params,
         chat.agents.enabled().then(|| chat.agents.cfg.clone()),
     );
-    if let Err(e) = c.turn_send_after_turn(params).await {
+    let sent = c.turn_send_after_turn(params).await;
+    // Esc before the turn's first event must name this turn.
+    if let Ok(r) = &sent {
+        chat.turn_id = Some(r.turn_id.clone());
+    }
+    if let Err(e) = sent {
         // The `!command` outputs go with the next attempt instead.
         chat.shell_context = saved_shell;
         chat.busy = false;
@@ -1316,6 +1321,34 @@ fn research_command(arg: &str, chat: &mut ChatState, svc: &Services) {
     }
 }
 
+/// Where `/export [file]` writes: in the working folder unless the name says otherwise.
+fn export_path(
+    arg: Option<String>,
+    session: Option<&str>,
+    dir: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, String> {
+    let name = arg.unwrap_or_else(|| {
+        let sid: String = session.unwrap_or("chat").chars().take(8).collect();
+        format!("pipishrimp-{sid}.md")
+    });
+    super::cwd::join(&name, dir, home)
+}
+
+/// The `/diff` argument as git gets it: git does not expand `~`.
+fn diff_target(
+    arg: Option<String>,
+    dir: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> Result<Option<String>, String> {
+    match arg {
+        Some(a) if a == "~" || a.starts_with("~/") => {
+            super::cwd::join(&a, dir, home).map(|p| Some(p.to_string_lossy().into_owned()))
+        }
+        other => Ok(other),
+    }
+}
+
 /// Returns true to quit.
 #[allow(clippy::too_many_arguments)]
 async fn handle_action(
@@ -1336,8 +1369,13 @@ async fn handle_action(
                 chat.notice("goal dropped (cancelled)");
             }
             if let (Some(c), Some(sid)) = (client.clone(), chat.session_id.clone()) {
-                // A compaction has no turn id (and `turn_id` still names the last turn).
-                let tid = chat.turn_id.clone().filter(|_| !chat.compacting);
+                // A compaction's id is empty: a cancel that arrives after it ended then matches
+                // nothing, so it cannot stop the workers or a turn started since.
+                let tid = if chat.compacting {
+                    Some(String::new())
+                } else {
+                    chat.turn_id.clone()
+                };
                 tokio::spawn(async move {
                     let _ = c.turn_cancel(&sid, tid).await;
                 });
@@ -1664,17 +1702,15 @@ async fn handle_action(
                     .clone()
                     .or_else(|| std::env::current_dir().ok())
                     .unwrap_or_default();
-                let name = arg.unwrap_or_else(|| {
-                    let sid: String = chat
-                        .session_id
-                        .as_deref()
-                        .unwrap_or("chat")
-                        .chars()
-                        .take(8)
-                        .collect();
-                    format!("pipishrimp-{sid}.md")
-                });
-                let path = dir.join(name);
+                let home = super::cwd::home_dir();
+                let sid = chat.session_id.as_deref();
+                let path = match export_path(arg, sid, &dir, home.as_deref()) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        chat.notice(format!("could not export: {e}"));
+                        return false;
+                    }
+                };
                 let (text, partial) = export_text(chat, client.as_ref()).await;
                 match std::fs::write(&path, text) {
                     Ok(()) => chat.notice(format!(
@@ -1693,6 +1729,14 @@ async fn handle_action(
                     .clone()
                     .or_else(|| std::env::current_dir().ok())
                     .unwrap_or_default();
+                let home = super::cwd::home_dir();
+                let arg = match diff_target(arg, &dir, home.as_deref()) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        chat.notice(format!("/diff: {e}"));
+                        return false;
+                    }
+                };
                 match super::diffview::view(&dir, arg.as_deref()) {
                     super::diffview::DiffView::Text(t) => chat.notice(t),
                     super::diffview::DiffView::Patch(p) => {
@@ -2937,7 +2981,7 @@ mod session_and_compact_tests {
         assert!(!chat.busy && !chat.compacting);
         assert_eq!(chat.input.text(), "typed meanwhile");
         let cancel = request(&seen, "turn.cancel").unwrap();
-        assert!(cancel["params"]["turnId"].is_null(), "{cancel}");
+        assert_eq!(cancel["params"]["turnId"], "", "{cancel}");
         let sent = request(&seen, "session.compact").unwrap();
         assert_eq!(sent["params"]["model"], "model-in-use");
         assert!(request(&seen, "turn.inject").is_none());
@@ -2962,6 +3006,52 @@ mod session_and_compact_tests {
         let send = request(&seen, "turn.send").expect("queued message sent");
         assert_eq!(send["params"]["text"], "typed meanwhile");
         assert!(chat.queued.is_empty() && chat.busy && !chat.compacting);
+    }
+
+    #[tokio::test]
+    async fn esc_before_the_first_event_names_the_new_turn() {
+        let (client, _events, seen) = fake_core(|req| match req["method"].as_str() {
+            Some("turn.send") => vec![(req["id"].clone(), json!({"turnId": "t2"}))],
+            _ => vec![(req["id"].clone(), json!({"cancelled": true}))],
+        });
+        let mut client = Some(client);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut chat = chat();
+        let send = Action::Submit("second message".into());
+        act(send, &mut chat, &mut client, &tx).await;
+        let esc = chat.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(esc, Action::Cancel);
+        act(esc, &mut chat, &mut client, &tx).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while request(&seen, "turn.cancel").is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("no turn.cancel");
+        let cancel = request(&seen, "turn.cancel").unwrap();
+        assert_eq!(cancel["params"]["turnId"], "t2", "{cancel}");
+    }
+
+    #[test]
+    fn export_and_diff_expand_the_home_folder() {
+        use std::path::Path;
+        let (dir, home) = (Path::new("/work"), Path::new("/home/u"));
+        let at = |a: &str| export_path(Some(a.into()), None, dir, Some(home)).unwrap();
+        assert_eq!(at("~/Desktop/chat.md"), home.join("Desktop/chat.md"));
+        assert_eq!(at("My notes.md"), dir.join("My notes.md"));
+        assert_eq!(
+            export_path(None, Some("4fa83d2a-0000"), dir, None).unwrap(),
+            dir.join("pipishrimp-4fa83d2a.md")
+        );
+        assert_eq!(
+            diff_target(Some("~/a b".into()), dir, Some(home)).unwrap(),
+            Some(home.join("a b").to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            diff_target(Some("all".into()), dir, Some(home)).unwrap(),
+            Some("all".into())
+        );
     }
 
     #[tokio::test]

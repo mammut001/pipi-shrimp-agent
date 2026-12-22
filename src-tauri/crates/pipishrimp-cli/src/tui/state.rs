@@ -522,6 +522,9 @@ pub fn parse_command(text: &str) -> Option<Command> {
     let rest = t.strip_prefix('/')?;
     let mut it = rest.split_whitespace();
     let word = it.next()?;
+    // Everything after the command word, spaces included.
+    let tail = rest.trim_start().strip_prefix(word).unwrap_or("").trim();
+    let path = || Some(super::cwd::unquote(tail).to_string()).filter(|p| !p.is_empty());
     // `/Users/me/notes.md explain this` is a message about a path, not a command.
     if word.contains('/') {
         return None;
@@ -571,11 +574,11 @@ pub fn parse_command(text: &str) -> Option<Command> {
             Command::Compact((!focus.is_empty()).then(|| focus.to_string()))
         }
         ("goal", None) => Command::Goal(None),
-        ("goal", Some("clear" | "off" | "stop" | "cancel")) => Command::GoalClear,
-        ("goal", Some(_)) => {
-            let cond = rest.trim_start().strip_prefix(word).unwrap_or("").trim();
-            Command::Goal(Some(cond.to_string()))
+        // Only the word on its own: `/goal stop the flaky test` is a goal.
+        ("goal", Some(_)) if matches!(tail, "clear" | "off" | "stop" | "cancel") => {
+            Command::GoalClear
         }
+        ("goal", Some(_)) => Command::Goal(Some(tail.to_string())),
         ("usage", _) => Command::Usage,
         ("cd", Some(_)) => {
             let args = rest.trim_start().strip_prefix(word).unwrap_or("");
@@ -585,8 +588,8 @@ pub fn parse_command(text: &str) -> Option<Command> {
             }
         }
         ("mode", arg) => Command::Mode(arg.map(str::to_string)),
-        ("diff", arg) => Command::Diff(arg.map(str::to_string)),
-        ("export", arg) => Command::Export(arg.map(str::to_string)),
+        ("diff", _) => Command::Diff(path()),
+        ("export", _) => Command::Export(path()),
         ("undo", _) => Command::Undo,
         ("init", _) => Command::Init,
         ("mouse", None) => Command::Mouse(None),
@@ -892,8 +895,31 @@ impl ChatState {
 
     /// The next queued prompt becomes the one showing (its grace period starts now).
     fn next_prompt(&mut self) {
+        // A key held for the prompt that goes away answers nothing.
+        self.held = None;
         self.pending = self.pending_more.pop_front();
         self.pending_since = self.pending.as_ref().map(|_| Instant::now());
+    }
+
+    /// The main agent's prompts end with its turn; a worker's waits for an answer.
+    fn drop_main_prompts(&mut self) {
+        self.pending_more.retain(|p| p.worker.is_some());
+        if self.pending.as_ref().is_some_and(|p| p.worker.is_none()) {
+            self.next_prompt();
+        }
+    }
+
+    /// A worker that ended (cancelled, timed out) no longer waits for an answer.
+    fn drop_worker_prompts(&mut self, agent_id: &str) {
+        self.pending_more
+            .retain(|p| p.worker.as_deref() != Some(agent_id));
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.worker.as_deref() == Some(agent_id))
+        {
+            self.next_prompt();
+        }
     }
 
     /// Show a permission prompt now, or after the one already showing.
@@ -981,6 +1007,8 @@ impl ChatState {
         self.empty_new_session = None;
         self.blocks.push(Block::User(text.to_string()));
         self.busy = true;
+        // Not the last turn's: until this one is named, a cancel means "the running turn".
+        self.turn_id = None;
         self.cancel_requested = false;
         self.completion = None;
         self.status = None;
@@ -1303,10 +1331,7 @@ impl ChatState {
                 self.queue_due = true;
                 self.turn_started = None;
                 self.cancel_requested = false;
-                // The main agent's prompt ends with its turn; a worker's waits for an answer.
-                if self.pending.as_ref().is_some_and(|p| p.worker.is_none()) {
-                    self.next_prompt();
-                }
+                self.drop_main_prompts();
                 if let Some(u) = token_usage {
                     self.add_usage(u);
                 }
@@ -1328,6 +1353,7 @@ impl ChatState {
                     self.notice("goal stopped by the error (/goal <condition> to resume)");
                 }
                 self.restore_queued("the turn failed");
+                self.drop_main_prompts();
                 self.busy = false;
                 self.turn_started = None;
                 self.cancel_requested = false;
@@ -1343,6 +1369,7 @@ impl ChatState {
             }
             Event::AgentActivity { agent_id, kind, summary } => self.agents.activity(&agent_id, kind, &summary),
             Event::AgentFinished { agent_id, status, summary, usage, cost_usd, elapsed_ms } => {
+                self.drop_worker_prompts(&agent_id);
                 let text = self.agents.finished(&agent_id, status, &summary, usage, cost_usd, elapsed_ms);
                 self.blocks.push(Block::Agent { status: Some(status), text });
             }
@@ -1381,7 +1408,9 @@ impl ChatState {
             && self.agents.view.is_none()
             && !self.agents.focused
         {
-            self.history.stop_browsing();
+            if self.history.browsing() && !text.is_empty() {
+                self.history.keep_draft();
+            }
             // Expand tabs and drop control chars so layout_input matches rendered cell widths.
             let mut clean = String::with_capacity(text.len());
             let mut chars = text.chars().peekable();
@@ -1657,7 +1686,17 @@ impl ChatState {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
+        // An edit of a recalled entry ends history browsing; moving around in it does not.
+        let recalled = self
+            .history
+            .browsing()
+            .then(|| self.input.text().to_string());
         let a = self.on_key_inner(key);
+        if !matches!(key.code, KeyCode::Up | KeyCode::Down)
+            && recalled.is_some_and(|t| t != self.input.text())
+        {
+            self.history.keep_draft();
+        }
         self.sync_menu();
         a
     }
@@ -1798,10 +1837,6 @@ impl ChatState {
         }
         if let Some(a) = self.menu_key(key) {
             return a;
-        }
-        // Any edit leaves history browsing (Up/Down re-enter it).
-        if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
-            self.history.stop_browsing();
         }
         match key.code {
             KeyCode::Char('d') if ctrl && self.input.is_empty() => Action::Quit,
@@ -4160,5 +4195,133 @@ mod tests {
             .blocks
             .iter()
             .any(|b| matches!(b, Block::Error(_) | Block::User(_))));
+    }
+
+    #[test]
+    fn a_new_turn_forgets_the_last_turns_id() {
+        let mut s = st();
+        s.turn_id = Some("t1".into());
+        s.begin_turn("again");
+        assert_eq!(s.turn_id, None);
+    }
+
+    fn ask_from(s: &mut ChatState, session: &str, id: &str) {
+        s.apply_event(EventEnvelope {
+            session_id: session.into(),
+            ..env(Event::PermissionRequest {
+                request_id: id.into(),
+                tool: ToolCall {
+                    id: id.into(),
+                    name: "write_file".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                },
+                risk: RiskLevel::Medium,
+                suggested_scope: None,
+            })
+        });
+    }
+
+    fn end_of(agent: &str) -> EventEnvelope {
+        env(Event::AgentFinished {
+            agent_id: agent.into(),
+            status: AgentStatus::Cancelled,
+            summary: String::new(),
+            usage: None,
+            cost_usd: None,
+            elapsed_ms: 1,
+        })
+    }
+
+    #[test]
+    fn a_finished_workers_prompts_go_away() {
+        let mut s = two_workers();
+        ask_from(&mut s, "w1", "p1");
+        ask_from(&mut s, "w2", "p2");
+        ask_from(&mut s, "w1", "p3");
+        s.apply_event(end_of("a1"));
+        assert_eq!(s.pending.as_ref().unwrap().request_id, "p2");
+        assert!(s.pending_more.is_empty());
+        s.apply_event(end_of("a2"));
+        assert!(s.pending.is_none());
+    }
+
+    #[test]
+    fn a_turn_end_drops_queued_main_prompts_and_keeps_the_workers() {
+        for end in [
+            Event::TurnComplete { token_usage: None },
+            Event::Error {
+                error: "boom".into(),
+                token_usage: None,
+            },
+        ] {
+            let mut s = two_workers();
+            ask_from(&mut s, "w1", "p1");
+            ask_from(&mut s, "s1", "main");
+            ask_from(&mut s, "w2", "p2");
+            s.apply_event(env(end));
+            assert_eq!(s.pending.as_ref().unwrap().request_id, "p1");
+            let queued: Vec<_> = s.pending_more.iter().map(|p| &p.request_id).collect();
+            assert_eq!(queued, ["p2"]);
+        }
+    }
+
+    #[test]
+    fn moving_around_a_recalled_entry_keeps_the_draft() {
+        for k in [
+            key(KeyCode::Left),
+            key(KeyCode::End),
+            key(KeyCode::PageUp),
+            ctrl('t'),
+        ] {
+            let mut s = st();
+            s.history.push("old");
+            type_str(&mut s, "long draft");
+            s.on_key(key(KeyCode::Up));
+            s.on_key(k);
+            s.on_key(key(KeyCode::Down));
+            assert_eq!(s.input.text(), "long draft", "{k:?}");
+        }
+    }
+
+    #[test]
+    fn editing_a_recalled_entry_keeps_the_draft_in_history() {
+        for k in [
+            key(KeyCode::Char('!')),
+            key(KeyCode::Backspace),
+            key(KeyCode::Esc),
+            ctrl('c'),
+            key(KeyCode::Enter),
+        ] {
+            let mut s = st();
+            s.history.push("old");
+            type_str(&mut s, "long draft");
+            s.on_key(key(KeyCode::Up));
+            s.on_key(k);
+            assert!(!s.history.browsing(), "{k:?}");
+            assert_eq!(s.history.entries().last().unwrap(), "long draft", "{k:?}");
+        }
+    }
+
+    #[test]
+    fn goal_export_and_diff_take_the_whole_argument() {
+        assert_eq!(
+            parse_command("/goal stop the flaky test"),
+            Some(Command::Goal(Some("stop the flaky test".into())))
+        );
+        assert_eq!(parse_command("/goal stop"), Some(Command::GoalClear));
+        assert_eq!(
+            parse_command("/export My notes.md"),
+            Some(Command::Export(Some("My notes.md".into())))
+        );
+        assert_eq!(
+            parse_command("/export \"a b.md\""),
+            Some(Command::Export(Some("a b.md".into())))
+        );
+        assert_eq!(
+            parse_command("/diff src/my file.rs"),
+            Some(Command::Diff(Some("src/my file.rs".into())))
+        );
+        assert_eq!(parse_command("/diff"), Some(Command::Diff(None)));
     }
 }

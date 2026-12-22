@@ -185,6 +185,8 @@ struct ActiveTurn {
     cancel: CancellationToken,
     /// The turn is ending: `turn.inject` no longer accepts messages for it.
     closed: bool,
+    /// A manual compaction holds the slot: cancelling it leaves the workers alone.
+    compaction: bool,
 }
 
 struct SessionState {
@@ -295,6 +297,7 @@ fn claim_slot(state: &Arc<SessionState>, session_id: &str) -> Result<ActiveGuard
         cancel: CancellationToken::new(),
         // Not a turn: nothing to inject into.
         closed: true,
+        compaction: false,
     });
     drop(active);
     Ok(ActiveGuard(state.clone(), None))
@@ -588,6 +591,8 @@ impl SessionRuntime {
     pub fn detach_connection(&self, conn: u64) {
         for sid in self.inner.owners.detach_conn(conn) {
             self.cancel_turn(&sid, None);
+            // Also when what was cancelled is a compaction, which spares the workers.
+            self.inner.hub.cancel_session(&sid, true);
         }
     }
 
@@ -962,6 +967,7 @@ impl SessionRuntime {
                 turn_id: turn_id.clone(),
                 cancel: cancel.clone(),
                 closed: false,
+                compaction: false,
             });
         }
         // One process at a time per session.
@@ -1053,6 +1059,7 @@ impl SessionRuntime {
                 cancel: cancel.clone(),
                 // A compaction is not a turn: nothing to inject into.
                 closed: true,
+                compaction: true,
             });
         }
         let lock = match self.try_session_lock(session_id) {
@@ -1183,16 +1190,20 @@ impl SessionRuntime {
         let Some(state) = self.inner.sessions.lock().unwrap().get(session_id).cloned() else {
             return false;
         };
-        let signalled = {
+        let (signalled, compaction) = {
             let active = state.active.lock().unwrap();
             match active.as_ref() {
                 Some(t) if turn_id.is_none_or(|id| id == t.turn_id) => {
                     t.cancel.cancel();
-                    true
+                    (true, t.compaction)
                 }
-                _ => false,
+                _ => (false, false),
             }
         };
+        // A compaction is stopped on its own: workers and automatic continuation go on.
+        if compaction {
+            return true;
+        }
         // Cancelling an orchestrator (its turn, or the idle session when no turn id is
         // given) cancels all of its workers and stops automatic continuation.
         let workers = if signalled || turn_id.is_none() {

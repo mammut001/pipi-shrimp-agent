@@ -4,11 +4,13 @@
 //! input. An unterminated fence renders as an open code block, an unterminated
 //! `**` styles to the end of its line, other unterminated markers stay literal.
 
+use super::width::{clusters, prefix, width as columns};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthChar;
 
 type Cell = (char, Style);
+/// One grapheme cluster, in the style of its first character.
+type Cluster = (String, Style);
 
 const CODE_BG: Color = Color::Indexed(236);
 
@@ -108,28 +110,44 @@ fn inline_chars(chars: &[char], base: Style, out: &mut Vec<Cell>) {
     }
 }
 
-fn cells_width(cells: &[Cell]) -> usize {
-    cells.iter().map(|(c, _)| c.width().unwrap_or(0)).sum()
+/// Group styled chars into the clusters the screen draws.
+fn group(cells: Vec<Cell>) -> Vec<Cluster> {
+    let text: String = cells.iter().map(|(c, _)| *c).collect();
+    let mut styles = cells.iter().map(|(_, s)| *s);
+    clusters(&text)
+        .into_iter()
+        .map(|(g, _)| {
+            let style = styles.next().unwrap_or_default();
+            for _ in g.chars().skip(1) {
+                styles.next();
+            }
+            (g.to_string(), style)
+        })
+        .collect()
+}
+
+fn cells_width(cells: &[Cluster]) -> usize {
+    cells.iter().map(|(g, _)| columns(g)).sum()
 }
 
 /// Greedy wrap preferring spaces; falls back to a hard break (CJK, long words).
-fn wrap_cells(cells: Vec<Cell>, width: usize) -> Vec<Vec<Cell>> {
+fn wrap_cells(cells: Vec<Cell>, width: usize) -> Vec<Vec<Cluster>> {
     let width = width.max(1);
-    let mut lines: Vec<Vec<Cell>> = Vec::new();
-    let mut cur: Vec<Cell> = Vec::new();
+    let mut lines: Vec<Vec<Cluster>> = Vec::new();
+    let mut cur: Vec<Cluster> = Vec::new();
     let mut w = 0;
-    for cell in cells {
-        let cw = cell.0.width().unwrap_or(0);
+    for cell in group(cells) {
+        let cw = columns(&cell.0);
         if w + cw > width && !cur.is_empty() {
-            let brk = if cell.0 == ' ' {
+            let brk = if cell.0 == " " {
                 None
             } else {
-                cur.iter().rposition(|(c, _)| *c == ' ').filter(|&p| p > 0)
+                cur.iter().rposition(|(c, _)| c == " ").filter(|&p| p > 0)
             };
             match brk {
                 Some(p) => {
                     let rest = cur.split_off(p + 1);
-                    while cur.last().is_some_and(|(c, _)| *c == ' ') {
+                    while cur.last().is_some_and(|(c, _)| c == " ") {
                         cur.pop();
                     }
                     lines.push(std::mem::replace(&mut cur, rest));
@@ -137,7 +155,7 @@ fn wrap_cells(cells: Vec<Cell>, width: usize) -> Vec<Vec<Cell>> {
                 None => lines.push(std::mem::take(&mut cur)),
             }
             w = cells_width(&cur);
-            if cell.0 == ' ' && cur.is_empty() {
+            if cell.0 == " " && cur.is_empty() {
                 continue;
             }
         }
@@ -148,7 +166,7 @@ fn wrap_cells(cells: Vec<Cell>, width: usize) -> Vec<Vec<Cell>> {
     lines
 }
 
-fn to_line(prefix: &str, prefix_style: Style, cells: &[Cell]) -> Line<'static> {
+fn to_line(prefix: &str, prefix_style: Style, cells: &[Cluster]) -> Line<'static> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     if !prefix.is_empty() {
         spans.push(Span::styled(prefix.to_string(), prefix_style));
@@ -162,7 +180,7 @@ fn to_line(prefix: &str, prefix_style: Style, cells: &[Cell]) -> Line<'static> {
             }
             cur = Some(*st);
         }
-        buf.push(*c);
+        buf.push_str(c);
     }
     if let Some(s) = cur {
         spans.push(Span::styled(buf, s));
@@ -178,7 +196,7 @@ fn push_block(
     cells: Vec<Cell>,
     width: usize,
 ) {
-    let pw: usize = first.chars().map(|c| c.width().unwrap_or(0)).sum();
+    let pw = columns(first);
     for (i, l) in wrap_cells(cells, width.saturating_sub(pw).max(1))
         .iter()
         .enumerate()
@@ -222,26 +240,15 @@ fn is_rule(t: &str) -> bool {
             .any(|m| t.chars().all(|c| m.starts_with(c)))
 }
 
-/// Render `text` as styled lines no wider than `width` columns.
 /// `s` cut to at most `max` display columns, ending in `…` when something was dropped.
 fn fit_columns(s: &str, max: usize) -> String {
-    if s.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>() <= max {
+    if columns(s) <= max {
         return s.to_string();
     }
-    let mut out = String::new();
-    let mut cols = 0;
-    for c in s.chars() {
-        let w = c.width().unwrap_or(0);
-        if cols + w + 1 > max {
-            break;
-        }
-        out.push(c);
-        cols += w;
-    }
-    out.push('…');
-    out
+    format!("{}…", prefix(s, max.saturating_sub(1)).0)
 }
 
+/// Render `text` as styled lines no wider than `width` columns.
 pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
     let width = width.max(4);
     let dim = Style::default().add_modifier(Modifier::DIM);
@@ -250,6 +257,9 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
     // closes it (a ``` inside a ````md block is content).
     let mut fence: Option<(char, usize)> = None;
     for raw in text.split('\n') {
+        // A tab has no width here but takes a cell on screen, where it is drawn as U+FFFD.
+        let raw = raw.replace('\t', "    ");
+        let raw = raw.as_str();
         if let Some((fc, flen)) = fence {
             if fence_marker(raw).is_some_and(|m| {
                 let m = m.trim_end();
@@ -259,8 +269,7 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
                 continue;
             }
             let code = Style::default().bg(CODE_BG);
-            let body = raw.replace('\t', "    ");
-            for part in wrap_cells(body.chars().map(|c| (c, code)).collect(), width - 2) {
+            for part in wrap_cells(raw.chars().map(|c| (c, code)).collect(), width - 2) {
                 let pad = (width - 2).saturating_sub(cells_width(&part));
                 let mut l = to_line("  ", code, &part);
                 l.spans.push(Span::styled(" ".repeat(pad), code));
@@ -432,12 +441,7 @@ mod tests {
             acc.push(ch);
             for w in [8usize, 9, 13, 40] {
                 for l in render(&acc, w) {
-                    let n: usize = l
-                        .spans
-                        .iter()
-                        .flat_map(|s| s.content.chars())
-                        .map(|c| c.width().unwrap_or(0))
-                        .sum();
+                    let n: usize = l.spans.iter().map(|s| columns(&s.content)).sum();
                     assert!(n <= w.max(4), "line too wide ({n} > {w}) for {acc:?}");
                 }
             }
@@ -472,12 +476,7 @@ mod tests {
             }
             for w in [8usize, 9, 20, 80] {
                 for l in render(&src, w) {
-                    let cols: usize = l
-                        .spans
-                        .iter()
-                        .flat_map(|s| s.content.chars())
-                        .map(|c| c.width().unwrap_or(0))
-                        .sum();
+                    let cols: usize = l.spans.iter().map(|s| columns(&s.content)).sum();
                     assert!(cols <= w, "line too wide ({cols} > {w}) for {src:?}");
                 }
             }
@@ -501,5 +500,22 @@ mod tests {
         assert_eq!(p, vec!["你好世界", "你好"]);
         let p = plain(&render("- 你好世界你好", 8));
         assert_eq!(p, vec!["• 你好世", "  界你好"]);
+    }
+
+    #[test]
+    fn emoji_with_a_variation_selector_takes_two_columns() {
+        // One column short of the old count, which kept 世 on the first row.
+        let p = plain(&render("⚠️你好世界", 7));
+        assert_eq!(p, vec!["⚠️你好", "世界"]);
+        for l in render("⚠️ ℹ️ ✔️ ❤️ 1️⃣ abcdefgh", 9) {
+            let cols: usize = l.spans.iter().map(|s| columns(&s.content)).sum();
+            assert!(cols <= 9, "{cols}");
+        }
+    }
+
+    #[test]
+    fn tabs_outside_fences_become_spaces() {
+        let p = plain(&render("name\tsize\n`a\tb`\n\t- nested", 40));
+        assert_eq!(p, vec!["name    size", "a    b", "    • nested"]);
     }
 }

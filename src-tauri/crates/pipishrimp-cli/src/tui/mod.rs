@@ -18,5 +18,6 @@ pub mod slots;
 pub mod state;
 pub mod term;
 pub mod tools;
+pub mod width;
 
 pub use app::{run_login, run_tui, run_tui_with_commands};

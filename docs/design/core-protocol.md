@@ -145,6 +145,8 @@ Params `{sessionId, turnId?}`. With `turnId`, cancels only if it is the active t
 {"id":6,"result":{"cancelled":true}}
 ```
 A cancelled turn emits `status_update "turn cancelled"` then `turn_complete`.
+While a manual compaction runs, `turn.cancel` stops only the compaction: workers and automatic continuation go on.
+`turnId: ""` names the compaction, so a cancel that arrives after it ended does nothing.
 
 ### session.compact
 
@@ -159,7 +161,7 @@ session's latest file-changing turn wrote with write_file / edit_file (the core 
 first write to it, when the host gave it a checkpoint folder). Refused while a turn runs. Shell commands are not
 tracked.
 Params `{sessionId, instructions?, model?}`. `model` writes the summary (and sets the context window); send
-the model in use. Without it: the one the session was created with. `turn.cancel` without a `turnId` stops it.
+the model in use. Without it: the one the session was created with. `turn.cancel` with `turnId: ""` (or none) stops it.
 Manual context compaction (see section 7): the older part of the
 session's model context is summarised with one model call; stored history is untouched. `-32001` while
 a turn is running. Emits a `compaction` event and a `status_update`.
@@ -538,6 +540,7 @@ rest waits for the next user message. Never after a cancel.
 * `agent.cancel {agentId}` -> `{cancelled}`: the worker's turn ends, status `cancelled`.
 * `turn.cancel` on an orchestrator (also when it is idle and no `turnId` is given), session end and
   connection loss cancel ALL of its workers and suppress auto-continuation until the next user turn.
+  A `turn.cancel` that stops a manual compaction is the exception: it leaves them running.
 
 ### Cost
 `agent_finished.costUsd` and `cost_update` use the host's `PricingProvider` (the CLI wires the engine

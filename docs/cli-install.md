@@ -285,8 +285,9 @@ field) can still restrict a run:
   (`/diff` shows them). Checkpoints live in the data folder under
   `checkpoints/` and are deleted after 14 days or with the session.
 - `/diff` lists the files changed since the last commit with their line counts; `/diff <path>` or `/diff all`
-  shows the diff.
+  shows the diff. The path may contain spaces or start with `~/`.
 - `/export [file]` saves the conversation as Markdown (default `pipishrimp-<session>.md` in the working folder).
+  The name may contain spaces or start with `~/`.
 - When a turn that took 15 seconds or more ends, or a permission prompt appears, the terminal bell rings
   (`PIPISHRIMP_BELL=0` turns it off).
 - Enter while the agent is working hands the message to it at its next step (after the current tool round, or
@@ -294,6 +295,8 @@ field) can still restrict a run:
   message is queued and sent next; Up takes a queued message back.
 - Ctrl-C cancels a running turn; when idle it clears the input, and twice on an empty input quits. Esc on an
   empty input also cancels.
+- Up/Down recall earlier messages and keep what you had typed: Down brings it back. If you edit a recalled
+  message instead, your draft becomes the newest entry (slash commands and secret-looking text are not kept).
 
 ## Sessions
 
@@ -312,6 +315,7 @@ in another terminal has used meanwhile.
 
 `/compact` summarises the older conversation with the model in use. You can keep typing while it runs (the
 message is sent when it is done); Esc or Ctrl-C stops it and puts such a message back in the input.
+Orchestrator workers that are still running are not affected.
 
 ## Working folder
 
@@ -329,7 +333,8 @@ orchestrator settings stay as they are. `/cd` is refused while a turn is running
 `/goal <condition>` keeps the agent working until a condition holds. The agent checks the condition itself
 (it can run the tests or read a file) and ends every turn with `GOAL MET`, `GOAL NOT MET: <what remains>` or
 `GOAL BLOCKED: <what it needs from you>`; the CLI sends the next turn until it is met, blocked or 20 turns
-have passed. `/goal` shows the current goal, `/goal clear` drops it (Ctrl-C and errors drop it too). Headless:
+have passed. `/goal` shows the current goal, `/goal clear` drops it (Ctrl-C and errors drop it too; `clear`,
+`off`, `stop` and `cancel` mean this only on their own, so `/goal stop the flaky test` is a goal). Headless:
 `pipishrimp run "<task>" --goal "<condition>"` exits 0 only when the goal was met. For unattended runs also
 pass `--accept "<command>"`: a failing acceptance command rejects the run, which a goal alone cannot do.
 When an `--accept` command ends, however it ends, what it left running in the background (`server & ...`) is
