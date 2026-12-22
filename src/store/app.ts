@@ -199,7 +199,7 @@ async function loadProvider(): Promise<void> {
 }
 
 /** The core keeps the provider in memory: hand it over again after a (re)start. */
-async function ensureProvider(): Promise<void> {
+export async function ensureProvider(): Promise<void> {
   const c = getClient();
   await c.start();
   if (providerWithKey && providerGeneration !== c.generation) {
@@ -310,19 +310,26 @@ export async function pickFolderAndStart(): Promise<void> {
   }
 }
 
+/** Incremented per sessionId on deletion so an in-flight openSession cannot re-add it. */
+const deletedVersions = new Map<string, number>();
+
 export async function openSession(sessionId: string): Promise<void> {
   set({ currentId: sessionId, draft: null });
   store(LAST_SESSION_KEY, sessionId);
   if (host) void loadPluginCommands(get().sessions.find((x) => x.sessionId === sessionId)?.projectFolder ?? undefined);
   if (get().chats[sessionId]) return;
+  const delVer = deletedVersions.get(sessionId) ?? 0;
   const c = getClient();
   try {
     await c.resumeSession(sessionId);
     const { messages } = await c.sessionMessages(sessionId);
+    if ((deletedVersions.get(sessionId) ?? 0) !== delVer || get().chats[sessionId]) return;
     set({ chats: { ...get().chats, [sessionId]: newChat(sessionId, blocksFromHistory(messages)) } });
     const { agents } = await c.listAgents(sessionId).catch(() => ({ agents: [] }));
+    if ((deletedVersions.get(sessionId) ?? 0) !== delVer) return;
     if (agents.length) useOrchestratorStore.getState().hydrate(sessionId, agents);
   } catch (err) {
+    if ((deletedVersions.get(sessionId) ?? 0) !== delVer || get().chats[sessionId]) return;
     set({ chats: { ...get().chats, [sessionId]: notice(newChat(sessionId), `could not open the session: ${errorText(err)}`) } });
   }
 }
@@ -342,6 +349,7 @@ export async function deleteSession(sessionId: string): Promise<boolean> {
     say(`could not delete ${s?.title || sessionId}: ${errorText(err)}`);
     return false;
   }
+  deletedVersions.set(sessionId, (deletedVersions.get(sessionId) ?? 0) + 1);
   const chats = { ...get().chats };
   delete chats[sessionId];
   set({ chats });
@@ -381,7 +389,23 @@ async function contextPrompt(folder: string | null): Promise<string | undefined>
 }
 
 async function sendTurn(display: string, prompt: string): Promise<void> {
-  const sessionId = await ensureSession();
+  const openId = get().currentId;
+  if (openId && !get().chats[openId]) return;
+  let sessionId: string;
+  try {
+    sessionId = await ensureSession();
+  } catch (err) {
+    updateChat(openId ?? DRAFT_ID, (ch) => ({
+      ...ch,
+      busy: false,
+      blocks: [
+        ...ch.blocks,
+        { kind: 'user', text: display },
+        { kind: 'error', text: `could not create the session: ${errorText(err)}` },
+      ],
+    }));
+    return;
+  }
   const chat = get().chats[sessionId];
   if (chat?.busy) {
     say('a turn is in progress (Stop to cancel)');
@@ -401,8 +425,9 @@ async function sendTurn(display: string, prompt: string): Promise<void> {
       ...(model ? { model } : {}),
       ...(systemPrompt ? { systemPrompt } : {}),
     });
-    for await (const _ of stream) {
-      // events reach the transcript through onCoreEvent; this only waits for the end
+    for await (const ev of stream) {
+      // Synthetic errors from CoreClient.failCollector are not broadcast to listeners.
+      if (ev.type === 'error' && ev.seq === -1) onCoreEvent(ev);
     }
   } catch (err) {
     updateChat(sessionId, (ch) => ({ ...ch, busy: false, blocks: [...ch.blocks, { kind: 'error', text: errorText(err) }] }));
@@ -444,11 +469,22 @@ export async function cancel(): Promise<void> {
 
 export async function respondPermission(decision: PermissionDecision): Promise<void> {
   const sessionId = get().currentId;
-  const pending = sessionId ? get().chats[sessionId]?.pending : null;
-  if (!sessionId || !pending) return;
-  updateChat(sessionId, (c) => ({ ...c, pending: null }));
+  if (!sessionId) return;
+  const chatPending = get().chats[sessionId]?.pending ?? null;
+  if (chatPending) {
+    updateChat(sessionId, (c) => ({ ...c, pending: null }));
+    try {
+      await getClient().respondPermission(chatPending.requestId, decision);
+    } catch (err) {
+      say(`could not answer the permission request: ${errorText(err)}`);
+    }
+    return;
+  }
+  const workerPending = useOrchestratorStore.getState().sessions[sessionId]?.pendingPermissions?.[0] ?? null;
+  if (!workerPending) return;
+  useOrchestratorStore.getState().dismissPermission(sessionId, workerPending.requestId);
   try {
-    await getClient().respondPermission(pending.requestId, decision);
+    await getClient().respondPermission(workerPending.requestId, decision);
   } catch (err) {
     say(`could not answer the permission request: ${errorText(err)}`);
   }
@@ -490,12 +526,35 @@ export async function chooseModel(id: string): Promise<boolean> {
   return !!r?.ok;
 }
 
+/** The core redacts secret-looking keys (e.g. a profile named "token-x") on config.get; writing that back would break the config. */
+export function hasRedaction(v: unknown): boolean {
+  if (v === '[redacted]') return true;
+  if (v && typeof v === 'object') return Object.values(v).some(hasRedaction);
+  return false;
+}
+
+let orchestratorSaveChain: Promise<unknown> = Promise.resolve();
+
+/** Serialized read-modify-write for `config.set('orchestrator', ...)`; refuses redacted values. */
+export function updateOrchestratorConfig(fn: (current: OrchestratorConfig | null) => OrchestratorConfig): Promise<void> {
+  // Serialized: the read happens inside the chain so two quick saves never merge onto a stale read.
+  const run = orchestratorSaveChain.then(async () => {
+    const c = getClient();
+    const v = (await c.getConfig('orchestrator')).value;
+    if (hasRedaction(v)) {
+      throw new Error('The orchestrator config contains a redacted value (a worker profile name that looks like a secret, e.g. one containing "token" or "key"). Rename that profile in the CLI, then retry.');
+    }
+    const current = v && typeof v === 'object' ? (v as OrchestratorConfig) : null;
+    const next = fn(current);
+    await c.setConfig('orchestrator', next);
+    useOrchestratorStore.getState().setOrchestratorConfig(next);
+  });
+  orchestratorSaveChain = run.catch(() => undefined);
+  return run;
+}
+
 export async function setOrchestrator(enabled: boolean): Promise<void> {
-  const c = getClient();
-  const v = (await c.getConfig('orchestrator')).value;
-  const next: OrchestratorConfig = { ...((v && typeof v === 'object' ? v : {}) as OrchestratorConfig), enabled };
-  await c.setConfig('orchestrator', next);
-  useOrchestratorStore.getState().setOrchestratorConfig(next);
+  return updateOrchestratorConfig((current) => ({ ...(current ?? { enabled: false }), enabled }));
 }
 
 export function usageText(chat: Chat, prices: PriceTable, fallbackModel: string | null): string {
@@ -567,12 +626,14 @@ export async function runCommand(name: string, arg: string, typed: string): Prom
           return say('goal cleared');
         }
         if (chat?.busy) return say('a turn is in progress (Stop to cancel)');
+        if (s.currentId && !s.chats[s.currentId]) return;
         const sessionId = await ensureSession();
         updateChat(sessionId, (c) => ({ ...c, goal: { condition: arg, turns: 1 } }));
         return sendTurn(typed, firstPrompt(arg));
       }
       case 'compact': {
         if (!session) return say('nothing to compact yet');
+        await ensureProvider();
         const r = await getClient().compact(session.sessionId, arg || undefined);
         return say(
           r.compacted
