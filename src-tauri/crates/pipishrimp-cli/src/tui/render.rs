@@ -1174,10 +1174,8 @@ mod tests {
     fn resizing_while_scrolled_up_does_not_add_wrapped_lines_to_scroll() {
         let mut s = ChatState::default();
         for i in 0..30 {
-            s.blocks.push(Block::Notice(format!(
-                "line{i} {}",
-                "word ".repeat(12)
-            )));
+            s.blocks
+                .push(Block::Notice(format!("line{i} {}", "word ".repeat(12))));
         }
         dump(&s, 80, 12);
         let wide_total = s.last_total.get();

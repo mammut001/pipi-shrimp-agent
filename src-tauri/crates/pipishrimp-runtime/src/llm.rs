@@ -1436,7 +1436,9 @@ mod tests {
         assert!(refuses_image_input(&val(
             "This model does not support image input."
         )));
-        assert!(refuses_image_input(&val("model does not support multimodal")));
+        assert!(refuses_image_input(&val(
+            "model does not support multimodal"
+        )));
         assert!(refuses_image_input(&val("vision is not supported")));
         assert!(refuses_image_input(&val(
             "unknown variant `image_url`, expected `text`"

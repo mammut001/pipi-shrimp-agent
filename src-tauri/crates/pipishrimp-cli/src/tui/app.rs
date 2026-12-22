@@ -2322,7 +2322,8 @@ mod model_and_queue_tests {
             queue_due: true,
             ..Default::default()
         };
-        chat.blocks.push(Block::Assistant("GOAL NOT MET: red".into()));
+        chat.blocks
+            .push(Block::Assistant("GOAL NOT MET: red".into()));
         send_after_turn(&mut chat, &None).await;
         assert_eq!(chat.input.text(), "follow up");
         assert!(chat.queued.is_empty());
@@ -2339,7 +2340,8 @@ mod model_and_queue_tests {
             queue_due: true,
             ..Default::default()
         };
-        chat.blocks.push(Block::Assistant("GOAL NOT MET: red".into()));
+        chat.blocks
+            .push(Block::Assistant("GOAL NOT MET: red".into()));
         send_after_turn(&mut chat, &None).await;
         assert!(!chat.auto_turn);
 

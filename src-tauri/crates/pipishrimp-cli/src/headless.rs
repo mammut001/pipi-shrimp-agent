@@ -1081,7 +1081,8 @@ impl RunRecord<'_> {
         if let Some(e) = self.error.as_deref() {
             v["error"] = e.into();
         }
-        if matches!(writeln!(out, "{v}"), Err(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe) {
+        if matches!(writeln!(out, "{v}"), Err(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe)
+        {
             return false;
         }
         !matches!(out.flush(), Err(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe)

@@ -226,9 +226,9 @@ pub fn looks_like_bash_only_command(command: &str) -> bool {
 
     // `./script.ps1` and `./tool.exe` are valid PowerShell. Only flag segments
     // that invoke `bash`, `source`, `export`, or a `*.sh` script.
-    segment_command_tokens(trimmed).into_iter().any(|cmd| {
-        cmd == "bash" || cmd == "source" || cmd == "export" || cmd.ends_with(".sh")
-    })
+    segment_command_tokens(trimmed)
+        .into_iter()
+        .any(|cmd| cmd == "bash" || cmd == "source" || cmd == "export" || cmd.ends_with(".sh"))
 }
 
 pub fn is_windows_tauri_build_command(command: &str) -> bool {

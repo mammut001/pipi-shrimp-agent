@@ -182,10 +182,7 @@ fn base_name(w: &str) -> &str {
     let w = w
         .trim_matches(|c| matches!(c, '\'' | '"'))
         .trim_start_matches('\\');
-    w.rsplit('/')
-        .next()
-        .unwrap_or(w)
-        .trim_start_matches('\\')
+    w.rsplit('/').next().unwrap_or(w).trim_start_matches('\\')
 }
 
 /// True when `words` starts with `command -v ...` / `command -V ...`, which only looks up a name
@@ -696,7 +693,10 @@ fn analyze(words: &[&str]) -> Option<String> {
                 opts.iter().any(|w| {
                     w.starts_with('-')
                         && !w.starts_with("--")
-                        && w[1..].chars().take_while(|x| *x != value_flag).any(|x| x == c)
+                        && w[1..]
+                            .chars()
+                            .take_while(|x| *x != value_flag)
+                            .any(|x| x == c)
                 })
             };
             let force = short_has('f')

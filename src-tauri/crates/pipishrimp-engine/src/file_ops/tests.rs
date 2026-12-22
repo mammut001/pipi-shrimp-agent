@@ -202,7 +202,10 @@ fn expand_home_only_expands_bare_tilde_or_slash_prefix() {
     assert_eq!(expand_home("~foo.txt"), PathBuf::from("~foo.txt"));
     assert_eq!(expand_home("~backup"), PathBuf::from("~backup"));
     assert_eq!(expand_home("~1"), PathBuf::from("~1"));
-    assert_eq!(expand_home("~user/file.txt"), PathBuf::from("~user/file.txt"));
+    assert_eq!(
+        expand_home("~user/file.txt"),
+        PathBuf::from("~user/file.txt")
+    );
 
     if let Some(home) = dirs::home_dir() {
         assert_eq!(expand_home("~"), home);
@@ -223,7 +226,10 @@ fn expand_home_only_expands_bare_tilde_or_slash_prefix() {
     let read = read_file_for_tool("~foo.txt", Some(root_str.as_str()))
         .expect("relative ~foo.txt should be readable");
     assert_eq!(read.content, "literal");
-    assert_eq!(fs::read_to_string(root.join("~foo.txt")).unwrap(), "literal");
+    assert_eq!(
+        fs::read_to_string(root.join("~foo.txt")).unwrap(),
+        "literal"
+    );
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -243,7 +249,11 @@ fn write_file_replaces_atomically_preserves_mode_and_keeps_new_file_umask() {
 
     let new_meta = fs::metadata(&target).unwrap();
     assert_eq!(fs::read_to_string(&target).unwrap(), "new");
-    assert_ne!(new_meta.ino(), old_ino, "overwrite should replace via rename");
+    assert_ne!(
+        new_meta.ino(),
+        old_ino,
+        "overwrite should replace via rename"
+    );
     assert_eq!(new_meta.permissions().mode() & 0o777, 0o600);
     assert!(temp_entries(&root).is_empty());
 
@@ -290,7 +300,10 @@ fn write_file_atomic_handles_symlinks_dangling_hardlinks_fifo_and_readonly_dir()
     symlink(&real, &link).unwrap();
     let old_real_ino = fs::metadata(&real).unwrap().ino();
     write_file_atomic(&link, b"after").unwrap();
-    assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
     assert_eq!(fs::read_to_string(&real).unwrap(), "after");
     assert_ne!(fs::metadata(&real).unwrap().ino(), old_real_ino);
 

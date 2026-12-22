@@ -362,14 +362,14 @@ pub fn spawn_shell_process(
     requested_execution_id: Option<&str>,
     extra_env: Option<&[(String, String)]>,
 ) -> AppResult<ManagedProcessHandle> {
-    spawn_managed_command(program, args, cwd, requested_execution_id, extra_env).map_err(|e| {
-        match e {
+    spawn_managed_command(program, args, cwd, requested_execution_id, extra_env).map_err(
+        |e| match e {
             SpawnError::Cancelled => {
                 AppError::ProcessError("Execution was cancelled before spawn.".to_string())
             }
             SpawnError::Io(err) => AppError::ProcessError(err.to_string()),
-        }
-    })
+        },
+    )
 }
 
 pub fn wait_for_managed_process(
@@ -522,7 +522,11 @@ fn wait_for_managed_process_with_machine(
         }
 
         // Most commands and searches end within milliseconds: do not make them wait.
-        let pause = if started.elapsed() < Duration::from_millis(100) { 3 } else { 25 };
+        let pause = if started.elapsed() < Duration::from_millis(100) {
+            3
+        } else {
+            25
+        };
         std::thread::sleep(Duration::from_millis(pause));
     }
 }
