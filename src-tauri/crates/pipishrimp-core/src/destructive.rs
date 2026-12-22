@@ -479,7 +479,9 @@ fn reads_input_as_data(stage: &str) -> bool {
 fn without_inert_quotes(command: &str) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
     if !command.contains(['"', '\''])
-        || command.contains(['`', '\\'])
+        || command.contains('`')
+        // `$'it\'s'`: a backslash escapes the quote there.
+        || command.contains("$'")
         || command.contains("$(")
         || command.contains("<(")
         || command.contains("<<")
@@ -494,6 +496,15 @@ fn without_inert_quotes(command: &str) -> std::borrow::Cow<'_, str> {
     let mut chars = command.chars();
     while let Some(c) = chars.next() {
         if !matches!(c, '"' | '\'') {
+            // Outside quotes a backslash may escape a quote, and a comment may hold a lone one.
+            let comment = c == '#'
+                && out
+                    .chars()
+                    .next_back()
+                    .is_none_or(|p| p.is_whitespace() || matches!(p, ';' | '&' | '|' | '('));
+            if c == '\\' || comment {
+                return Cow::Borrowed(command);
+            }
             out.push(c);
             if matches!(c, ';' | '&' | '|' | '(' | '\n' | '{') {
                 start = out.len();
@@ -502,12 +513,16 @@ fn without_inert_quotes(command: &str) -> std::borrow::Cow<'_, str> {
         }
         let mut text = String::new();
         let mut closed = false;
-        for q in chars.by_ref() {
+        while let Some(q) = chars.next() {
             if q == c {
                 closed = true;
                 break;
             }
             text.push(q);
+            // Literal in single quotes; in double quotes it takes the next character along.
+            if q == '\\' && c == '"' {
+                text.extend(chars.next());
+            }
         }
         if !closed {
             return Cow::Borrowed(command);
@@ -623,17 +638,29 @@ fn privilege_reason(command: &str) -> Option<String> {
                 }
                 _ => {}
             }
+            if ends_wrapped_scan(&words, start, quoted_code) {
+                break;
+            }
         }
     }
     // Writing to a startup file by redirection or by an editing command.
     if let Some(f) = startup_file(command) {
         let writes = writes_via_redirect(command)
-            || command.split_whitespace().any(|w| {
-                matches!(
-                    base_name(w),
-                    "tee" | "mv" | "cp" | "ln" | "install" | "truncate" | "chmod" | "chown" | "rm"
-                )
-            })
+            || (!only_reads_startup_files(command)
+                && command.split_whitespace().any(|w| {
+                    matches!(
+                        base_name(w),
+                        "tee"
+                            | "mv"
+                            | "cp"
+                            | "ln"
+                            | "install"
+                            | "truncate"
+                            | "chmod"
+                            | "chown"
+                            | "rm"
+                    )
+                }))
             || command.contains("sed -i")
             || command.contains("sed --in-place")
             || command.contains("perl -i")
@@ -645,6 +672,88 @@ fn privilege_reason(command: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// True when every mention of a startup file is plainly a read (`source ~/.zshrc && npm install`),
+/// so a writer word elsewhere in the line is not about it. Anything that could hand the name on (an
+/// assignment, a loop, a substitution, a pipe, `$_`, a shell) does not count as a plain read.
+fn only_reads_startup_files(command: &str) -> bool {
+    const READERS: &[&str] = &[
+        "source", ".", "cat", "grep", "egrep", "fgrep", "head", "tail", "wc", "ls", "test", "[",
+        "[[",
+    ];
+    const KEYWORDS: &[&str] = &["if", "then", "elif", "else", "while", "until", "do", "!"];
+    if command.contains(['\\', '`', '(']) || command.contains("$_") || command.contains("${_") {
+        return false;
+    }
+    let reads = |segment: &str, piped: bool| {
+        startup_file(segment).is_none()
+            || (!piped
+                && segment
+                    .split_whitespace()
+                    .find(|w| !KEYWORDS.contains(w))
+                    .is_some_and(|w| READERS.contains(&base_name(w))))
+    };
+    let mut quote = None;
+    let mut start = 0;
+    let mut prev = ' ';
+    let mut has_pipe = false;
+    let mut chars = command.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let separator = matches!(c, ';' | '&' | '|' | '\n');
+        if let Some(q) = quote {
+            // A separator in quotes would cut a command in the wrong place.
+            if separator {
+                return false;
+            }
+            if c == q {
+                quote = None;
+            }
+        } else if matches!(c, '"' | '\'') {
+            quote = Some(c);
+        } else if separator {
+            let piped = c == '|' && prev != '|' && chars.peek().is_none_or(|&(_, n)| n != '|');
+            has_pipe |= piped;
+            if !reads(&command[start..at], piped) {
+                return false;
+            }
+            start = at + 1;
+        }
+        prev = c;
+    }
+    // The output of a whole group or loop can be piped on.
+    let compound = command.split_whitespace().any(|w| {
+        matches!(
+            w,
+            "{" | "if" | "for" | "while" | "until" | "case" | "select"
+        )
+    });
+    quote.is_none() && reads(&command[start..], false) && !(has_pipe && compound)
+}
+
+/// Programs that do not run their arguments: after a wrapper, the words behind one are its data.
+const NOT_RUNNERS: &[&str] = &[
+    "grep", "egrep", "fgrep", "rg", "ag", "wc", "cat", "head", "tail", "ls", "echo", "printf",
+    "cargo", "npm", "pytest",
+];
+
+/// Whether the search for the program behind a wrapper ends at `words[at]`.
+fn ends_wrapped_scan(words: &[&str], at: usize, starts_shell: bool) -> bool {
+    let name = base_name(words[at]);
+    let later = &words[at + 1..];
+    let may_run = match name {
+        "npm" => later.iter().any(|w| matches!(*w, "exec" | "x")),
+        "rg" => later.iter().any(|w| w.starts_with("--pre")),
+        // `xargs -n1 echo rm | sh`
+        "echo" | "printf" => starts_shell,
+        _ => false,
+    };
+    // `xargs -I cat rm cat`: the word may be the value of an option, not the program.
+    let option_value = at.checked_sub(1).is_some_and(|i| {
+        let p = words[i];
+        p.starts_with('-') && !WRAPPERS.contains(&p) && p.ends_with(|c: char| c.is_alphabetic())
+    });
+    NOT_RUNNERS.contains(&name) && !may_run && !option_value
 }
 
 const WRAPPERS: &[&str] = &[
@@ -822,7 +931,22 @@ fn analyze(words: &[&str]) -> Option<String> {
                 "checkout" | "switch" if force || has("--discard-changes") => {
                     return Some(format!("`git {sub} -f` discards working-tree changes"))
                 }
-                "checkout" if has(".") || has("--") => {
+                "checkout"
+                    if has(".")
+                        || has("--")
+                        || short_has('p')
+                        || opts.iter().any(|w| {
+                            matches!(*w, "--patch" | "--ours" | "--theirs")
+                                || w.starts_with("--pathspec-from-file")
+                        })
+                        || !(short_has('b')
+                            || short_has('B')
+                            || short_has('t')
+                            || opts
+                                .iter()
+                                .any(|w| *w == "--orphan" || w.starts_with("--track")))
+                            && checks_out_paths(opts) =>
+                {
                     return Some("`git checkout` discards working-tree changes".into())
                 }
                 // `git restore --staged` / `-S` only unstages; anything else overwrites files.
@@ -858,6 +982,41 @@ fn analyze(words: &[&str]) -> Option<String> {
         _ => {}
     }
     None
+}
+
+/// Whether the operands of `git checkout` name files rather than a branch. There is no repository
+/// to ask, so this goes by the text: two operands (`HEAD file`), or one that looks like a path (a
+/// trailing or leading `/`-form, a glob, a dot file, an extension starting with a letter, so
+/// `v1.2` and `release/1.2` stay branches).
+fn checks_out_paths(args: &[&str]) -> bool {
+    let mut operands = Vec::new();
+    let mut words = args.iter();
+    while let Some(&w) = words.next() {
+        if w.starts_with('#') {
+            break;
+        }
+        if w.contains(['>', '<']) {
+            // A bare `>` or `2>` takes the next word as its target.
+            if w.ends_with(['>', '<']) {
+                words.next();
+            }
+        } else if w == "-" || !w.starts_with('-') {
+            operands.push(w);
+        }
+    }
+    let [only] = operands[..] else {
+        return operands.len() > 1;
+    };
+    let name = only.rsplit('/').next().unwrap_or(only);
+    only.ends_with('/')
+        || only.starts_with("./")
+        || only.starts_with("../")
+        || only.starts_with(":/")
+        || only.contains(['*', '?', '['])
+        || name.starts_with('.')
+        || name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.starts_with(|c: char| c.is_ascii_alphabetic()))
 }
 
 /// The reason with its first backtick-quoted span (the program name) replaced by the simple
@@ -937,47 +1096,65 @@ pub fn command_reason(command: &str) -> Option<String> {
         })
 }
 
+/// Why one simple command is destructive, looking past assignments and wrappers.
+fn segment_reason(segment: &str, starts_shell: bool) -> Option<String> {
+    let words: Vec<&str> = segment.split_whitespace().collect();
+    let mut i = 0;
+    let mut wrapped = false;
+    // Skip env assignments and wrappers.
+    while i < words.len() {
+        let w = words[i];
+        let base = base_name(w);
+        if base == "command" && is_command_lookup(&words[i..]) {
+            return None;
+        }
+        if is_assignment(w) || WRAPPERS.contains(&base) {
+            if !is_assignment(w) {
+                wrapped = true;
+            }
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if i >= words.len() {
+        return None;
+    }
+    // After a wrapper with arguments (`sudo -u root git clean`, `timeout 5 rm x`,
+    // `xargs -I{} rm {}`) the real command can start at any later word.
+    let last = if wrapped { words.len() } else { i + 1 };
+    for start in i..last {
+        if let Some(r) = analyze(&words[start..]) {
+            return Some(name_segment(&r, segment));
+        }
+        if ends_wrapped_scan(&words, start, starts_shell) {
+            break;
+        }
+    }
+    None
+}
+
 fn reason_of(command: &str) -> Option<String> {
+    let shell = starts_a_shell(command);
     // Split into simple commands on every shell separator and quote, so that
     // `a && rm x`, `$(rm x)`, `bash -c "rm x"` and `xargs rm` are all seen.
-    for segment in command.split(|c: char| {
+    let mut pieces = command.split(|c: char| {
         matches!(
             c,
             ';' | '&' | '|' | '(' | ')' | '`' | '"' | '\'' | '\n' | '{' | '}'
         )
-    }) {
-        let words: Vec<&str> = segment.split_whitespace().collect();
-        let mut i = 0;
-        let mut wrapped = false;
-        // Skip env assignments and wrappers.
-        while i < words.len() {
-            let w = words[i];
-            let base = base_name(w);
-            if base == "command" && is_command_lookup(&words[i..]) {
-                i = words.len();
-                break;
-            }
-            if is_assignment(w) || WRAPPERS.contains(&base) {
-                if !is_assignment(w) {
-                    wrapped = true;
-                }
-                i += 1;
-            } else {
-                break;
-            }
-        }
-        if i >= words.len() {
-            continue;
-        }
-        // After a wrapper with arguments (`sudo -u root git clean`, `timeout 5 rm x`,
-        // `xargs -I{} rm {}`) the real command can start at any later word.
-        let last = if wrapped { words.len() } else { i + 1 };
-        for start in i..last {
-            if let Some(r) = analyze(&words[start..]) {
-                return Some(name_segment(&r, segment));
-            }
-        }
-        // Quotes split `find . -name '*.o' -delete`; the check below handles that.
+    });
+    if let Some(r) = pieces.find_map(|segment| segment_reason(segment, shell)) {
+        return Some(r);
+    }
+    // That split loses a quoted path (`git checkout "a.rs"`) and cuts `HEAD@{1} a.rs`.
+    let bare = command.replace(['"', '\''], "");
+    if let Some(r) = bare
+        .split([';', '&', '|', '(', ')', '`', '\n'])
+        .filter_map(|segment| segment_reason(segment, shell))
+        .find(|r| r.ends_with("discards working-tree changes"))
+    {
+        return Some(r);
     }
     // Quotes split `find . -name '*.o' -delete` into pieces; look at the whole line.
     let toks: Vec<&str> = command.split_whitespace().collect();
@@ -1537,6 +1714,124 @@ mod tests {
             "bash -c $'rm -rf build'",
         ] {
             assert!(cmd(c).is_some(), "{c:?} should be destructive");
+        }
+    }
+
+    #[test]
+    fn reading_a_startup_file_next_to_a_writer_word_is_not_a_change() {
+        for c in [
+            "source ~/.zshrc && npm install",
+            "source ~/.bashrc && pip install -r requirements.txt",
+            ". ~/.profile && make install",
+            "cat ~/.zshrc; cp a.txt b.txt",
+            "source ~/.zshrc 2>/dev/null; npm install 2>&1 | tail -5",
+            "[ -f ~/.zshrc ] && source ~/.zshrc && npm install",
+        ] {
+            assert!(cmd(c).is_none(), "should be allowed: {c} -> {:?}", cmd(c));
+        }
+        for c in [
+            "echo x >> ~/.zshrc",
+            "cp a ~/.zshrc",
+            "sed -i s/a/b/ ~/.bashrc",
+            "source ~/.zshrc && rm -rf build",
+            "source ~/.zshrc && cp a ~/.zshrc",
+            "sh -c 'cp x ~/.zshrc'",
+            "cp x ${HOME}/.zshrc",
+            "f=~/.zshrc; cp new $f",
+            "for f in ~/.zshrc; do cp new $f; done",
+            "ls ~/.zshrc && cp new $_",
+            "echo ~/.zshrc | xargs cp new",
+            "ls ~/.zshrc | xargs cp new",
+            "{ ls ~/.zshrc; } | xargs cp new",
+            "cp new $(ls ~/.zshrc)",
+            "cp \"a;ls\" ~/.zshrc",
+            "find ~ -name .zshrc -exec cp new {} +",
+        ] {
+            assert!(cmd(c).is_some(), "should be flagged: {c}");
+        }
+    }
+
+    #[test]
+    fn arguments_behind_a_wrapper_are_not_programs() {
+        for c in [
+            "find . -name '*.rs' | xargs grep -n truncate",
+            "timeout 120 cargo test truncate",
+            "for f in a b; do grep -c rm $f; done",
+            "ls | xargs grep -rn sudo",
+            "if grep -q su notes; then echo crontab; fi",
+            "xargs -I {} grep rm {}",
+        ] {
+            assert!(cmd(c).is_none(), "should be allowed: {c} -> {:?}", cmd(c));
+        }
+        for c in [
+            "ls | xargs rm",
+            "find . | xargs -n 1 rm",
+            "timeout 5 rm -rf x",
+            "do timeout 5 rm x",
+            "then eval rm x",
+            "xargs -I cat rm cat",
+            "env -u ls rm x",
+            "timeout 5 npm exec rm x",
+            "ls | xargs -n1 echo rm | sh",
+            "sudo -u root cat /etc/shadow",
+        ] {
+            assert!(cmd(c).is_some(), "should be flagged: {c}");
+        }
+    }
+
+    #[test]
+    fn a_backslash_in_a_quoted_pattern_is_still_a_search() {
+        for c in [
+            r#"grep -n "insert\|truncate" src/db.rs"#,
+            r#"grep -rn "unlink\|rmdir" src"#,
+            r#"grep -rn "doas\|sudo" docs"#,
+            r"grep -rn 'a\|rm' src",
+        ] {
+            assert!(cmd(c).is_none(), "should be allowed: {c} -> {:?}", cmd(c));
+        }
+        for c in [
+            r#"grep "a\|b" f | xargs rm"#,
+            r#"grep "a\|b" f; rm -rf x"#,
+            r#"sh -c "a\|rm x""#,
+            r#"grep a\" f; rm -rf x; echo \""#,
+            r"grep $'it\'s' f; rm -rf x; echo 'y'",
+            "grep x f # '\nrm -rf x\n# '",
+        ] {
+            assert!(cmd(c).is_some(), "should be flagged: {c}");
+        }
+    }
+
+    #[test]
+    fn git_checkout_of_paths_is_asked_about() {
+        for c in [
+            "git checkout src/main.rs",
+            "git checkout src/",
+            "git checkout HEAD src/main.rs",
+            "git checkout HEAD@{1} src/main.rs",
+            "git checkout \"src/main.rs\"",
+            "git checkout '*.rs'",
+            "git checkout ./Makefile",
+            "git checkout .env",
+            "git -C sub checkout a.txt 2>&1",
+            "git checkout --theirs Makefile",
+            "git checkout -p",
+            "git checkout --pathspec-from-file=list",
+        ] {
+            assert!(cmd(c).is_some(), "should be flagged: {c}");
+        }
+        for c in [
+            "git checkout main",
+            "git checkout -b x",
+            "git checkout -b fix/a.rs origin/main",
+            "git checkout -t origin/x",
+            "git checkout v1.2",
+            "git checkout release/1.2",
+            "git checkout main 2>&1 | tail -1",
+            "git checkout main > log.txt",
+            "git checkout main # back again",
+            "git checkout -",
+        ] {
+            assert!(cmd(c).is_none(), "should be allowed: {c} -> {:?}", cmd(c));
         }
     }
 
