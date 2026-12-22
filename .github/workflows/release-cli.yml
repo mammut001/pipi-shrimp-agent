@@ -162,7 +162,7 @@ jobs:
         run: |
           tag="${GITHUB_REF_NAME}"
           if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --title "pipishrimp CLI ${tag#cli-v}" --latest=false \
+            gh release create "$tag" --title "pipishrimp CLI ${tag#cli-v}" --latest \
               --notes "Download the tarball for your platform and verify it with the .sha256 file. See docs/cli-install.md."
           fi
           gh release upload "$tag" tarballs/*.tar.gz tarballs/*.sha256 out/pipishrimp.rb --clobber
