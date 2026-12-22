@@ -537,6 +537,14 @@ impl Orchestrator {
 
     // ------------------------------------------------------- continuation
 
+    /// Orchestrator mode was switched off: running workers carry on, but their results wait for
+    /// the next message. The next turn with the mode on restores the setting.
+    pub(crate) fn stop_auto_continue(&self) {
+        for s in self.state.lock().unwrap().sessions.values_mut() {
+            s.config.auto_continue = false;
+        }
+    }
+
     /// After an orchestrator turn: start a continuation turn when results are
     /// waiting, the loop guard allows it and the session was not cancelled.
     pub(crate) async fn maybe_continue(&self, sid: &str) {

@@ -77,7 +77,7 @@ fn safe(id: &str) -> String {
 }
 
 /// Length plus an FNV-1a hash of the content; `None` for a missing or unreadable file.
-fn fingerprint(path: &Path) -> Option<String> {
+pub(crate) fn fingerprint(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     let mut h: u64 = 0xcbf29ce484222325;
     for b in &bytes {
@@ -210,7 +210,11 @@ impl Checkpoints {
     /// or one whose content still equals the saved copy (a failed `edit_file`). Otherwise a turn
     /// that changed nothing would be the newest checkpoint, and `/undo` would undo it instead of
     /// the turn that did change the file.
-    pub fn written(&self, session: &str, turn: &str, file: &Path) {
+    ///
+    /// `before` is the [`fingerprint`] taken just before this write: when the write changed
+    /// nothing, what the turn left stays as noted, so someone else's edit in between is not
+    /// taken for the turn's.
+    pub fn written(&self, session: &str, turn: &str, file: &Path, before: Option<&str>) {
         let Some(dir) = self.existing_turn_dir(session, turn) else {
             return;
         };
@@ -232,8 +236,10 @@ impl Checkpoints {
             }
         }
         m.entries = kept;
-        for e in m.entries.iter_mut().filter(|e| e.path == file) {
-            e.after = now.clone();
+        if now.as_deref() != before {
+            for e in m.entries.iter_mut().filter(|e| e.path == file) {
+                e.after = now.clone();
+            }
         }
         if m.entries.is_empty() {
             let _ = std::fs::remove_dir_all(&dir);
@@ -572,11 +578,12 @@ mod tests {
 
     fn write(cp: &Checkpoints, s: &str, t: &str, f: &Path, text: &str) {
         cp.record(s, t, f).unwrap();
+        let before = fingerprint(f);
         if let Some(p) = f.parent() {
             std::fs::create_dir_all(p).unwrap();
         }
         std::fs::write(f, text).unwrap();
-        cp.written(s, t, f);
+        cp.written(s, t, f, before.as_deref());
     }
 
     #[test]
@@ -633,7 +640,7 @@ mod tests {
         // a write that failed: the file it would have created does not exist
         let ghost = work.path().join("ghost.txt");
         cp.record("s", "t", &ghost).unwrap();
-        cp.written("s", "t", &ghost);
+        cp.written("s", "t", &ghost, None);
         // the user edits the file afterwards
         std::fs::write(&f, "user work").unwrap();
         let u = cp.undo_last("s").unwrap();
@@ -682,7 +689,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         // turn 2: edit_file fails (old text not found), the file stays as it is
         cp.record("s", "t2", &f).unwrap();
-        cp.written("s", "t2", &f);
+        cp.written("s", "t2", &f, fingerprint(&f).as_deref());
         // /undo reverts turn 1, the one that changed the file
         let u = cp.undo_last("s").unwrap();
         assert_eq!(u.turn_id, "t1");
@@ -690,11 +697,34 @@ mod tests {
         assert!(cp.undo_last("s").is_none());
         // A turn that changed the file and changed it back also leaves nothing to undo.
         cp.record("s", "t3", &f).unwrap();
+        let before = fingerprint(&f);
         std::fs::write(&f, "tmp").unwrap();
-        cp.written("s", "t3", &f);
+        cp.written("s", "t3", &f, before.as_deref());
+        let before = fingerprint(&f);
         std::fs::write(&f, "v1").unwrap();
-        cp.written("s", "t3", &f);
+        cp.written("s", "t3", &f, before.as_deref());
         assert!(cp.undo_last("s").is_none());
+    }
+
+    #[test]
+    fn a_failed_edit_after_the_user_changed_the_file_keeps_their_edit() {
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let f = work.path().join("a.rs");
+        std::fs::write(&f, "v0").unwrap();
+        let cp = Checkpoints::open(root.path().to_path_buf());
+        write(&cp, "s", "t", &f, "v1");
+        std::fs::write(&f, "v1 and the user's work").unwrap();
+        // the agent's next edit_file fails: its old text is gone
+        cp.record("s", "t", &f).unwrap();
+        cp.written("s", "t", &f, fingerprint(&f).as_deref());
+        let u = cp.undo_last("s").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            "v1 and the user's work"
+        );
+        assert_eq!(u.changed_since, std::slice::from_ref(&f));
+        assert!(u.restored.is_empty());
     }
 
     #[test]
@@ -733,7 +763,7 @@ mod tests {
         write(&cp, "s", "t1", &small, "v2");
         std::thread::sleep(std::time::Duration::from_millis(5));
         cp.record("s", "t2", &big).unwrap();
-        cp.written("s", "t2", &big);
+        cp.written("s", "t2", &big, fingerprint(&big).as_deref());
         assert_eq!(cp.undo_last("s").unwrap().turn_id, "t1");
         assert_eq!(std::fs::read_to_string(&small).unwrap(), "v1");
     }
@@ -798,17 +828,17 @@ mod tests {
         // Turn 2: write under a regular file (ENOTDIR), never succeeds.
         let under_file = f.join("b.rs");
         cp.record("s", "t2", &under_file).unwrap();
-        cp.written("s", "t2", &under_file);
+        cp.written("s", "t2", &under_file, fingerprint(&under_file).as_deref());
         // Turn 3: write on a folder.
         cp.record("s", "t3", &dir).unwrap();
-        cp.written("s", "t3", &dir);
+        cp.written("s", "t3", &dir, fingerprint(&dir).as_deref());
         // Turn 4 (unix): dangling symlink recorded but never written.
         #[cfg(unix)]
         {
             let link = work.path().join("dangling.txt");
             std::os::unix::fs::symlink(work.path().join("missing.txt"), &link).unwrap();
             cp.record("s", "t4", &link).unwrap();
-            cp.written("s", "t4", &link);
+            cp.written("s", "t4", &link, fingerprint(&link).as_deref());
         }
 
         let u = cp.undo_last("s").unwrap();
@@ -828,8 +858,9 @@ mod tests {
         let cp = Checkpoints::open(root.path().to_path_buf());
         write(&cp, "s", "t1", &small, "v2");
         cp.record("s", "t2", &big).unwrap();
+        let before = fingerprint(&big);
         std::fs::remove_file(&big).unwrap();
-        cp.written("s", "t2", &big);
+        cp.written("s", "t2", &big, before.as_deref());
 
         let u = cp.undo_last("s").unwrap();
         assert_eq!(u.turn_id, "t2");

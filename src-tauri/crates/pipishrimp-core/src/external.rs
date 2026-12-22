@@ -1512,6 +1512,19 @@ impl Worktree {
         })
     }
 
+    /// Where in this worktree a command started from `dir` belongs: the same subdirectory of the
+    /// repository. Also returns that subdirectory ("" at the top) and whether it is missing here
+    /// (not committed yet), in which case the directory is the top of the worktree.
+    pub fn work_dir_for(&self, dir: &Path) -> (PathBuf, String, bool) {
+        let prefix = git(dir, &["rev-parse", "--show-prefix"]).trim().to_string();
+        if !prefix.is_empty() && self.path.join(&prefix).is_dir() {
+            (self.path.join(&prefix), prefix, false)
+        } else {
+            let missing = !prefix.is_empty();
+            (self.path.clone(), prefix, missing)
+        }
+    }
+
     /// Commit whatever the agent left where it is, so each stage's changes are one commit. Hooks
     /// and signing are the user's settings for their own commits, not for this bookkeeping one.
     pub fn checkpoint(&self, label: &str) {
@@ -1984,9 +1997,19 @@ pub fn run_task(
         Err(e) => return fail(e),
     };
     let branches_before = wt.branch_names();
+    let (dir, prefix, missing_prefix) = wt.work_dir_for(work_dir);
+    let noted;
+    let task = if missing_prefix {
+        noted = format!(
+            "{task}\n\nNote: the folder {prefix} is not in the last commit, so you are at the top of the repository instead. Paths above may be relative to {prefix}."
+        );
+        noted.as_str()
+    } else {
+        task
+    };
     let mut command = clean_command(&found.path);
     command
-        .current_dir(&wt.path)
+        .current_dir(&dir)
         .args(unattended_argv_with_model(found.agent, task, model));
     let outcome = match run_limited(command, limit, Some(cancel)) {
         Ok(o) => o,
@@ -2103,6 +2126,11 @@ pub fn run_task(
                 ));
             }
         }
+    }
+    if missing_prefix {
+        summary.push_str(&format!(
+            "\nNote: {prefix} is not in your last commit, so it ran at the top of the repository instead."
+        ));
     }
     if wt.user_uncommitted > 0 {
         summary.push_str(&format!(
@@ -2358,6 +2386,57 @@ mod tests {
             &stop,
         );
         (r, repo)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_started_in_a_subfolder_works_in_it() {
+        let repo = tempfile::tempdir().unwrap();
+        let api = repo.path().join("packages/api");
+        std::fs::create_dir_all(&api).unwrap();
+        std::fs::write(api.join("index.ts"), "x\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "-A"],
+            &["commit", "-q", "-m", "base"],
+        ] {
+            git(repo.path(), args);
+        }
+        let draft = repo.path().join("packages/new");
+        std::fs::create_dir_all(&draft).unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let path = bin.path().join("agy");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&path, "#!/bin/sh\necho \"$*\"; echo y > index.ts\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let found = Found {
+            agent: known("agy").unwrap(),
+            path,
+            version: None,
+        };
+        let run = |dir: &Path| {
+            let stop = AtomicBool::new(false);
+            run_task(&found, "do it", None, dir, Duration::from_secs(20), &stop)
+        };
+        let r = run(&api);
+        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
+        assert!(
+            r.summary.contains("packages/api/index.ts") && r.summary.contains("1 file(s)"),
+            "{}",
+            r.summary
+        );
+        // a folder that is not committed yet: at the top, and both sides are told
+        let r = run(&draft);
+        assert!(
+            r.summary.contains("so it ran at the top of the repository"),
+            "{}",
+            r.summary
+        );
+        assert!(
+            r.summary.contains("you are at the top of the repository"),
+            "{}",
+            r.summary
+        );
     }
 
     #[cfg(unix)]

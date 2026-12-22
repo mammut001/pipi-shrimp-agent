@@ -1827,11 +1827,21 @@ async fn orchestrate(
             hint.map(|h| format!("\n{h}")).unwrap_or_default()
         )
     } else {
-        format!(
-            "orchestrator mode off{}",
-            if saved { "" } else { " (this session only)" }
-        )
+        orchestrator_off_notice(chat.agents.running_count(), saved)
     });
+}
+
+fn orchestrator_off_notice(running: usize, saved: bool) -> String {
+    let mut notice = format!(
+        "orchestrator mode off{}",
+        if saved { "" } else { " (this session only)" }
+    );
+    if running > 0 {
+        notice.push_str(&format!(
+            "; {running} running worker(s) continue, and their results come with your next message"
+        ));
+    }
+    notice
 }
 
 /// Updates the in-memory config, tells the core and saves `settings` (never the API key).
@@ -2070,6 +2080,13 @@ mod session_tests {
         config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
     }
     use crate::client::SessionSummary;
+
+    #[test]
+    fn switching_the_orchestrator_off_says_what_happens_to_running_workers() {
+        assert_eq!(orchestrator_off_notice(0, true), "orchestrator mode off");
+        let n = orchestrator_off_notice(2, true);
+        assert!(n.contains("2 running worker(s) continue") && n.contains("next message"));
+    }
 
     fn s(id: &str, title: Option<&str>, updated: i64, folder: Option<&str>) -> SessionSummary {
         SessionSummary {

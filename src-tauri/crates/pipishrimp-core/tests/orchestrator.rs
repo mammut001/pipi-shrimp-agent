@@ -872,6 +872,46 @@ async fn orchestrator_tools_only_exist_when_the_turn_enables_them() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn results_of_workers_outlive_switching_the_mode_off() {
+    let r = rig(script(vec![
+        tools(&[(
+            "s1",
+            "spawn_agent",
+            json!({"role":"explore","task":"GATE find x"}),
+        )]),
+        text("spawned"),
+    ]))
+    .await;
+    let mut c = cfg();
+    c.auto_continue = true;
+    let mut rx = r.send("go", opts(c)).await;
+    collect_turn(&mut rx, &r.session).await;
+    wait_idle(&r.rt, &r.session).await;
+    // `/orchestrate off`, then the worker finishes: no turn starts by itself.
+    r.rt.stop_auto_continue();
+    r.open_gate();
+    finished(&mut rx, &r.session, 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(r.orch_requests().len(), 2);
+    let mut rx = r.send("next", TurnOptions::default()).await;
+    collect_turn(&mut rx, &r.session).await;
+    wait_idle(&r.rt, &r.session).await;
+    let requests = r.llm.requests.lock().unwrap();
+    let last = requests
+        .iter()
+        .rev()
+        .flat_map(|q| q.messages.iter().rev())
+        .find(|m| m.role == Role::User)
+        .unwrap();
+    assert!(
+        last.content.contains("<agent-result id=\"a1\""),
+        "{}",
+        last.content
+    );
+    assert!(last.content.ends_with("next"), "{}", last.content);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wait_agents_all_some_timeout_and_cancel() {
     let spawns = vec![
         spawn("s1", "explore", "quick"),

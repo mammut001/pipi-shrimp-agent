@@ -1186,6 +1186,9 @@ async fn dispatch(
                     .config
                     .set(&s.key, to_json(&oc)?)
                     .map_err(internal)?;
+                if !oc.enabled {
+                    runtime.stop_auto_continue();
+                }
             } else {
                 options.config.set(&s.key, s.value).map_err(internal)?;
             }

@@ -690,14 +690,7 @@ pub fn run_with_stop<W: Write>(
     }
     // Started from a subdirectory (a package of a monorepo): the agent and the acceptance command
     // work in the same subdirectory of the worktree, as they would in the user's checkout.
-    let prefix = git(&opts.repo, &["rev-parse", "--show-prefix"])
-        .trim()
-        .to_string();
-    let (work_dir, missing_prefix) = if !prefix.is_empty() && wt.path.join(&prefix).is_dir() {
-        (wt.path.join(&prefix), false)
-    } else {
-        (wt.path.clone(), !prefix.is_empty())
-    };
+    let (work_dir, prefix, missing_prefix) = wt.work_dir_for(&opts.repo);
     let _ = writeln!(w, "relay on branch {} in {}", wt.branch, wt.path.display());
     if work_dir != wt.path {
         let _ = writeln!(w, "working in {prefix} (where you started it)");

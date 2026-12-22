@@ -345,6 +345,11 @@ impl SessionRuntime {
         self.inner.hub.list(session_id)
     }
 
+    /// Orchestrator mode was switched off: no more automatic turns for worker results.
+    pub fn stop_auto_continue(&self) {
+        self.inner.hub.stop_auto_continue();
+    }
+
     /// Cancel one worker (`agent.cancel`). False when unknown or already finished.
     pub fn cancel_agent(&self, agent_id: &str) -> bool {
         self.inner.hub.cancel_agent(agent_id, None)
@@ -1659,9 +1664,7 @@ impl TurnCtx {
                 break;
             }
             let m = &self.ctx.raw[i];
-            if m.role == Role::Tool
-                && (m.content.len() > compaction::TOOL_PLACEHOLDER.len() || !m.images.is_empty())
-            {
+            if compaction::is_maskable(&self.ctx.raw, i) {
                 let t = compaction::estimate_message_tokens(m);
                 if t > placeholder {
                     est = est.saturating_sub(t - placeholder);
@@ -1695,21 +1698,21 @@ impl TurnCtx {
         self.turn_on(used);
         // Turn boundary: deliver finished worker results (delimited, marked as data).
         let mut text = text;
-        if self.orch {
-            match self.rt.inner.hub.take_results_message(&self.state.id) {
-                Some((block, n)) => {
-                    self.emitter.emit(Event::StatusUpdate {
-                        message: format!("{n} agent result(s) {AGENT_RESULTS_DELIVERED}"),
-                    });
-                    text = if text.trim().is_empty() {
-                        block
-                    } else {
-                        format!("{block}\n\n{text}")
-                    };
-                }
-                None if self.continuation => return Outcome::Done,
-                None => {}
+        // Also with orchestrator mode off: workers started before the switch still report.
+        // (Nothing is ever pending for a worker session.)
+        match self.rt.inner.hub.take_results_message(&self.state.id) {
+            Some((block, n)) => {
+                self.emitter.emit(Event::StatusUpdate {
+                    message: format!("{n} agent result(s) {AGENT_RESULTS_DELIVERED}"),
+                });
+                text = if text.trim().is_empty() {
+                    block
+                } else {
+                    format!("{block}\n\n{text}")
+                };
             }
+            None if self.continuation => return Outcome::Done,
+            None => {}
         }
         let images = std::mem::take(&mut self.options.images);
         // The user's message is stored first: a cancel during the baseline keeps it.
@@ -2278,7 +2281,8 @@ impl TurnCtx {
                                 .unwrap_or_else(|| tctx.session_id.clone());
                             // Best effort: a failed snapshot never blocks the write.
                             let _ = cp.record(&owner, &tctx.turn_id, &f);
-                            Some((cp.clone(), owner, f))
+                            let before = crate::checkpoint::fingerprint(&f);
+                            Some((cp.clone(), owner, f, before))
                         });
                         let tools = self.deps().tools.clone();
                         let mut exec = tools.execute(&exec_call, &tctx);
@@ -2299,8 +2303,8 @@ impl TurnCtx {
                             r = &mut exec => Some(r),
                         };
                         drop(exec);
-                        if let (Some(_), Some((cp, owner, f))) = (&out, &checkpoint) {
-                            cp.written(owner, &tctx.turn_id, f);
+                        if let (Some(_), Some((cp, owner, f, before))) = (&out, &checkpoint) {
+                            cp.written(owner, &tctx.turn_id, f, before.as_deref());
                         }
                         self.flush_notices();
                         match out {
