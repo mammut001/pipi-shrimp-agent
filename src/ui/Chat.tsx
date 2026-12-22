@@ -2,14 +2,20 @@ import { sessionGrantLabel, shortToolName, toolSummary, formatTokens, formatUsd,
 import { estimateCost, priceOf } from '@/lib/pricing';
 import type { Chat as ChatState, PendingPermission } from '@/lib/transcript';
 import { cancel, currentChat, currentSession, respondPermission, submit, useApp } from '@/store/app';
+import { useOrchestratorStore } from '@/store/orchestrator';
 import { Composer } from './Composer';
 import { Transcript } from './Transcript';
 
-function PermissionCard({ p }: { p: PendingPermission }) {
+function PermissionCard({ p }: { p: PendingPermission & { worker?: string } }) {
   const btn = 'rounded-md px-3 py-1 text-sm ring-1';
   return (
     <div className="mx-auto mb-2 w-full max-w-3xl px-6" data-testid="permission-card">
       <div className={`rounded-xl border px-3 py-2 ${p.destructive ? 'border-red-300 bg-red-50' : 'border-amber-300 bg-amber-50'}`}>
+        {p.worker && (
+          <p className="mb-0.5 text-xs font-medium text-stone-600" data-testid="permission-worker">
+            Worker: {p.worker}
+          </p>
+        )}
         <p className="text-sm font-medium text-stone-900">
           {p.destructive ? `⚠ destructive: ${p.destructive}` : `Allow ${shortToolName(p.tool.name)}? (risk: ${p.risk})`}
         </p>
@@ -71,9 +77,15 @@ function Empty({ folder }: { folder: string | null }) {
 
 export function Chat() {
   const chat = useApp((s) => currentChat(s));
+  const currentId = useApp((s) => s.currentId);
   const session = useApp((s) => currentSession(s));
   const draftFolder = useApp((s) => s.draft?.folder ?? null);
   const agentsOpen = useApp((s) => s.agentsOpen);
+  const workerPending = useOrchestratorStore((s) =>
+    currentId ? (s.sessions[currentId]?.pendingPermissions?.[0] ?? null) : null,
+  );
+  const pending = chat?.pending ?? workerPending;
+  const loading = currentId !== null && !chat;
   const folder = session?.projectFolder ?? draftFolder;
   return (
     <main className="flex min-w-0 flex-1 flex-col bg-white">
@@ -92,8 +104,8 @@ export function Chat() {
         </button>
       </header>
       <Transcript blocks={chat?.blocks ?? []} empty={<Empty folder={folder} />} />
-      {chat?.pending && <PermissionCard p={chat.pending} />}
-      <Composer busy={!!chat?.busy} onSubmit={(t) => void submit(t)} onStop={() => void cancel()} />
+      {pending && <PermissionCard p={pending} />}
+      <Composer busy={!!chat?.busy} disabled={loading} onSubmit={(t) => void submit(t)} onStop={() => void cancel()} />
       {chat && <StatusLine chat={chat} />}
     </main>
   );

@@ -105,6 +105,7 @@ export class CoreClient {
   private reconnecting: Promise<void> | null = null;
   private stopping = false;
   private readonly lastSeq = new Map<string, number>();
+  private readonly activeWorkers = new Map<string, { agentSessionId: string; parentSessionId: string }>();
   private readonly collectors = new Set<Collector>();
   private readonly listeners = new Set<(e: CoreEvent) => void>();
   private readonly unsubs: Array<() => void> = [];
@@ -154,6 +155,7 @@ export class CoreClient {
     this.stopping = true;
     this.ready = null;
     for (const c of [...this.collectors]) this.failCollector(c, 'core client stopped');
+    this.activeWorkers.clear();
     await this.transport.stop();
   }
 
@@ -334,6 +336,14 @@ export class CoreClient {
     const last = this.lastSeq.get(e.sessionId) ?? 0;
     if (typeof e.seq === 'number' && e.seq <= last) return; // duplicate (live vs replay)
     this.lastSeq.set(e.sessionId, e.seq);
+    if (e.type === 'agent_started') {
+      this.activeWorkers.set(e.agentId, {
+        agentSessionId: e.agentSessionId,
+        parentSessionId: e.parentSessionId || e.sessionId,
+      });
+    } else if (e.type === 'agent_finished') {
+      this.activeWorkers.delete(e.agentId);
+    }
     for (const cb of this.listeners) cb(e);
     for (const c of [...this.collectors]) {
       if (c.sessionId !== e.sessionId) continue;
@@ -343,11 +353,19 @@ export class CoreClient {
   }
 
   private activeSessionIds(): string[] {
-    return [...new Set([...this.collectors].map((c) => c.sessionId))];
+    const ids = new Set<string>();
+    for (const c of this.collectors) ids.add(c.sessionId);
+    for (const w of this.activeWorkers.values()) ids.add(w.agentSessionId);
+    return [...ids];
   }
 
   private async replayActiveSessions(): Promise<void> {
-    for (const sessionId of this.activeSessionIds()) {
+    const seen = new Set<string>();
+    const pending = this.activeSessionIds();
+    while (pending.length > 0) {
+      const sessionId = pending.shift()!;
+      if (seen.has(sessionId)) continue;
+      seen.add(sessionId);
       try {
         const res = await this.rawRequest('events.replay', {
           sessionId,
@@ -358,6 +376,10 @@ export class CoreClient {
           continue;
         }
         for (const ev of res.events) this.dispatch(ev);
+        // Replay any workers discovered when the parent replay contained agent_started.
+        for (const id of this.activeSessionIds()) {
+          if (!seen.has(id)) pending.push(id);
+        }
       } catch {
         // best effort; live events keep flowing
       }
@@ -367,6 +389,11 @@ export class CoreClient {
   private failSession(sessionId: string, message: string): void {
     for (const c of [...this.collectors]) {
       if (c.sessionId === sessionId) this.failCollector(c, message);
+    }
+    for (const [agentId, w] of [...this.activeWorkers]) {
+      if (w.agentSessionId === sessionId || w.parentSessionId === sessionId) {
+        this.activeWorkers.delete(agentId);
+      }
     }
   }
 
@@ -395,6 +422,7 @@ export class CoreClient {
       }
     }
     for (const c of [...this.collectors]) this.failCollector(c, `${reason}; reconnect failed`);
+    this.activeWorkers.clear();
     this.lastSeq.clear();
   }
 

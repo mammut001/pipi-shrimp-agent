@@ -121,6 +121,9 @@ impl Default for RuntimeConfig {
 
 /// Default time a client gets to answer one `tool.gate` request.
 pub const DEFAULT_TOOL_GATE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a cancelled `write_file` / `edit_file` gets to finish its blocking write
+/// before the turn gives up on it (leaving its checkpoint entry intact).
+const WRITE_CANCEL_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Default)]
 pub struct TurnOptions {
@@ -264,15 +267,31 @@ pub struct SessionRuntime {
 
 /// Clears the session's active-turn slot when the turn task ends (even on panic).
 /// Frees the turn slot (and the cross-process turn lock it holds) when dropped.
-struct ActiveGuard(
-    Arc<SessionState>,
-    #[allow(dead_code)] Option<crate::session_lock::TurnLock>,
-);
+struct ActiveGuard(Arc<SessionState>, Option<crate::session_lock::TurnLock>);
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
+        // The lock goes first: whoever sees the session idle must be able to take it.
+        self.1.take();
         *self.0.active.lock().unwrap() = None;
     }
+}
+
+/// Claim the session's turn slot for a non-turn operation (delete, undo) so a
+/// same-process `send_turn` fails with `SessionBusy` instead of hitting the cross-process lock.
+fn claim_slot(state: &Arc<SessionState>, session_id: &str) -> Result<ActiveGuard, RuntimeError> {
+    let mut active = state.active.lock().unwrap();
+    if active.is_some() {
+        return Err(RuntimeError::SessionBusy(session_id.to_string()));
+    }
+    *active = Some(ActiveTurn {
+        turn_id: String::new(),
+        cancel: CancellationToken::new(),
+        // Not a turn: nothing to inject into.
+        closed: true,
+    });
+    drop(active);
+    Ok(ActiveGuard(state.clone(), None))
 }
 
 fn now_ms() -> i64 {
@@ -649,30 +668,71 @@ impl SessionRuntime {
         Ok(())
     }
 
+    /// Take the cross-process session lock without waiting. Fails with `SessionInUse` when
+    /// another process holds it; lock-folder errors are ignored (same as `send_turn`).
+    fn try_session_lock(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::session_lock::TurnLock>, RuntimeError> {
+        let Some(dir) = &self.inner.config.lock_dir else {
+            return Ok(None);
+        };
+        match crate::session_lock::try_lock(dir, session_id) {
+            Ok(Some(lock)) => Ok(Some(lock)),
+            Ok(None) => Err(RuntimeError::SessionInUse(session_id.to_string())),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// Delete a session, its messages and its orchestrator worker sessions for good.
-    /// `SessionBusy` while a turn of the session (or one of its workers) is running.
+    /// `SessionBusy` while a turn of the session (or one of its workers) is running;
+    /// `WorkersRunning` while an orchestrator worker is running or queued;
+    /// `SessionInUse` when another process holds the session lock.
     pub async fn delete_session(&self, id: &str) -> Result<(), RuntimeError> {
         let state = self.ensure_state(id).await?;
-        if state.active.lock().unwrap().is_some() {
-            return Err(RuntimeError::SessionBusy(id.to_string()));
+        let _guard = claim_slot(&state, id)?;
+        // External-agent and queued workers never hold a turn slot on their child session.
+        if self
+            .inner
+            .hub
+            .list(id)
+            .iter()
+            .any(|a| a.status == pipishrimp_protocol::AgentStatus::Running)
+        {
+            return Err(RuntimeError::WorkersRunning(id.to_string()));
         }
+        // Hold the lock until deletion finishes so another process cannot write to gone rows.
+        // The `.lock` file itself is kept (see session_lock::try_lock).
+        let _lock = self.try_session_lock(id)?;
         let store = &self.inner.deps.store;
         let workers: Vec<String> = store
             .list_sessions()
             .await?
             .into_iter()
-            .filter(|s| s.parent_session_id.as_deref() == Some(id))
+            .filter(|s| s.parent_session_id.as_deref() == Some(id) && s.id != id)
             .map(|s| s.id)
             .collect();
-        if let Some(busy) = workers.iter().find(|w| self.is_busy(w)) {
-            return Err(RuntimeError::SessionBusy(busy.clone()));
+        let mut worker_guards = Vec::with_capacity(workers.len());
+        let mut worker_locks = Vec::with_capacity(workers.len());
+        for w in &workers {
+            let ws = match self.ensure_state(w).await {
+                Ok(s) => Some(s),
+                Err(RuntimeError::SessionNotFound(_)) => None,
+                Err(e) => return Err(e),
+            };
+            if let Some(ws) = ws {
+                worker_guards.push(claim_slot(&ws, w)?);
+            }
+            worker_locks.push(self.try_session_lock(w)?);
         }
         for w in &workers {
             store.delete_session(w).await?;
             self.inner.sessions.lock().unwrap().remove(w);
+            self.inner.owners.forget(w);
         }
         store.delete_session(id).await?;
         self.inner.sessions.lock().unwrap().remove(id);
+        self.inner.owners.forget(id);
         if let Some(cp) = &self.inner.checkpoints {
             cp.forget(id);
         }
@@ -688,9 +748,20 @@ impl SessionRuntime {
         session_id: &str,
     ) -> Result<Option<crate::checkpoint::Undone>, RuntimeError> {
         let state = self.ensure_state(session_id).await?;
-        if state.active.lock().unwrap().is_some() {
-            return Err(RuntimeError::SessionBusy(session_id.to_string()));
+        let guard = claim_slot(&state, session_id)?;
+        let res = self.undo_last_turn_inner(session_id).await;
+        // Free the slot before resuming any worker continuation that waited on it.
+        drop(guard);
+        if !matches!(res, Err(RuntimeError::SessionInUse(_))) {
+            self.inner.hub.maybe_continue(session_id).await;
         }
+        res
+    }
+
+    async fn undo_last_turn_inner(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::checkpoint::Undone>, RuntimeError> {
         // A worker counts until its own turn has ended: one marked cancelled or timed out may
         // still be writing for a moment.
         let workers_busy = self.inner.hub.list(session_id).iter().any(|a| {
@@ -706,6 +777,7 @@ impl SessionRuntime {
         if workers_busy {
             return Err(RuntimeError::WorkersRunning(session_id.to_string()));
         }
+        let _lock = self.try_session_lock(session_id)?;
         let Some(u) = self
             .inner
             .checkpoints
@@ -827,7 +899,29 @@ impl SessionRuntime {
         let state = self.ensure_state(session_id).await?;
         let turn_id = uuid::Uuid::new_v4().to_string();
         let cancel = CancellationToken::new();
+        // A client that sends the next message the moment it sees `turn_complete` comes before
+        // the ended turn has let go of the slot: wait for that instead of refusing.
+        for _ in 0..200 {
+            let ending = {
+                let active = state.active.lock().unwrap();
+                active
+                    .as_ref()
+                    .is_some_and(|t| t.closed && !t.turn_id.is_empty())
+            };
+            if !ending {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         {
+            // Deleted while we waited: the state in hand belongs to no session any more.
+            let sessions = self.inner.sessions.lock().unwrap();
+            if !sessions
+                .get(session_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &state))
+            {
+                return Err(RuntimeError::SessionNotFound(session_id.to_string()));
+            }
             let mut active = state.active.lock().unwrap();
             if active.is_some() {
                 return Err(RuntimeError::SessionBusy(session_id.to_string()));
@@ -906,7 +1000,30 @@ impl SessionRuntime {
                 closed: true,
             });
         }
-        let _guard = ActiveGuard(state.clone(), None);
+        let lock = match self.try_session_lock(session_id) {
+            Ok(l) => l,
+            Err(e) => {
+                *state.active.lock().unwrap() = None;
+                return Err(e);
+            }
+        };
+        let guard = ActiveGuard(state.clone(), lock);
+        let res = self
+            .compact_session_inner(session_id, state, cancel, instructions)
+            .await;
+        // Free the slot before resuming any worker continuation that waited on it.
+        drop(guard);
+        self.inner.hub.maybe_continue(session_id).await;
+        res
+    }
+
+    async fn compact_session_inner(
+        &self,
+        session_id: &str,
+        state: Arc<SessionState>,
+        cancel: CancellationToken,
+        instructions: Option<String>,
+    ) -> Result<CompactOutcome, RuntimeError> {
         let emitter = Emitter {
             state: state.clone(),
             tx: self.inner.tx.clone(),
@@ -938,6 +1055,7 @@ impl SessionRuntime {
                 window,
                 config: &self.inner.config.compaction,
                 overhead_tokens: overhead,
+                trunc_upto: 0,
                 keep_cap_ratio: Some(0.5),
                 instructions,
                 cancel,
@@ -1418,10 +1536,6 @@ impl TurnCtx {
         model: &Option<String>,
         system: Option<&str>,
     ) -> Result<(), LoopEnd> {
-        let cfg = self.rt.inner.config.compaction.clone();
-        if !cfg.enabled {
-            return Ok(());
-        }
         let provider_model = self.options.provider.as_ref().and_then(|p| p.model.clone());
         let window = self.rt.window_for(
             self.options.context_window,
@@ -1429,12 +1543,19 @@ impl TurnCtx {
             model.as_deref(),
         );
         self.window = window;
+        let cfg = self.rt.inner.config.compaction.clone();
+        if !cfg.enabled {
+            return Ok(());
+        }
         let threshold = cfg.threshold(window);
         let overhead = compaction::estimate_overhead_tokens(system, &self.offered_specs());
         let est_now = self.estimate_request(overhead);
         if est_now <= threshold {
             return Ok(());
         }
+        // Measured before masking so `scale` below compares counts of the same request.
+        let heuristic_before =
+            overhead + compaction::estimate_messages_tokens(&self.ctx.view(self.trunc_upto));
         // First drop old tool outputs (free, and studies of coding agents find it about as good as
         // summarising): well below the threshold, in one go, so the cached prefix changes once
         // rather than every round. Only when that is not enough is the older part summarised.
@@ -1454,9 +1575,7 @@ impl TurnCtx {
         // base64, minified code) by 2-3x: the tail then really holds far more than its budget and
         // the next compaction follows within a few rounds. Shrink the budget by how far off the
         // estimate is, as measured by the provider's own count.
-        let heuristic =
-            overhead + compaction::estimate_messages_tokens(&self.ctx.view(self.trunc_upto));
-        let scale = (est_now as f64 / heuristic.max(1) as f64).clamp(1.0, 4.0);
+        let scale = (est_now as f64 / heuristic_before.max(1) as f64).clamp(1.0, 4.0);
         let mut cfg = cfg;
         cfg.keep_recent_ratio /= scale;
 
@@ -1472,6 +1591,7 @@ impl TurnCtx {
                     window,
                     config: &cfg,
                     overhead_tokens: overhead,
+                    trunc_upto: self.trunc_upto,
                     keep_cap_ratio: None,
                     instructions: None,
                     cancel: self.cancel.clone(),
@@ -1490,6 +1610,11 @@ impl TurnCtx {
                 });
             }
             Ok(None) => {}
+            // A summary that is no smaller than what it replaces is dropped: history stays. Not
+            // tried again this turn, or every round would pay for another useless one.
+            Ok(Some(marker)) if marker.after_tokens >= marker.before_tokens => {
+                self.summary_failed = true;
+            }
             Ok(Some(marker)) => {
                 let summarized = marker.summarized_messages - self.ctx.live_start();
                 self.deps()
@@ -1534,14 +1659,16 @@ impl TurnCtx {
                 break;
             }
             let m = &self.ctx.raw[i];
-            if m.role == Role::Tool {
+            if m.role == Role::Tool
+                && (m.content.len() > compaction::TOOL_PLACEHOLDER.len() || !m.images.is_empty())
+            {
                 let t = compaction::estimate_message_tokens(m);
                 if t > placeholder {
                     est = est.saturating_sub(t - placeholder);
                 }
+                changed = true;
             }
             self.trunc_upto = i + 1;
-            changed = true;
         }
         if changed {
             // The provider-reported size no longer describes this request.
@@ -2092,6 +2219,7 @@ impl TurnCtx {
                             Ok(()) => Ok(exec_call),
                         },
                     };
+                let mut cancelled_during_write = false;
                 let (content, is_error, images) = match authorized {
                     Err(msg) => (msg, true, vec![]),
                     Ok(exec_call) => {
@@ -2124,12 +2252,25 @@ impl TurnCtx {
                             Some((cp.clone(), owner, f))
                         });
                         let tools = self.deps().tools.clone();
+                        let mut exec = tools.execute(&exec_call, &tctx);
                         let out = tokio::select! {
                             biased;
-                            _ = self.cancel.cancelled() => None,
-                            r = tools.execute(&exec_call, &tctx) => Some(r),
+                            _ = self.cancel.cancelled() => {
+                                if checkpoint.is_some() {
+                                    // write_file/edit_file run in spawn_blocking and can still land
+                                    // after drop; wait briefly so the checkpoint and history match.
+                                    cancelled_during_write = true;
+                                    tokio::time::timeout(WRITE_CANCEL_GRACE, &mut exec)
+                                        .await
+                                        .ok()
+                                } else {
+                                    None
+                                }
+                            }
+                            r = &mut exec => Some(r),
                         };
-                        if let Some((cp, owner, f)) = &checkpoint {
+                        drop(exec);
+                        if let (Some(_), Some((cp, owner, f))) = (&out, &checkpoint) {
                             cp.written(owner, &tctx.turn_id, f);
                         }
                         self.flush_notices();
@@ -2170,25 +2311,12 @@ impl TurnCtx {
                     // earlier failures may pass now.
                     failed_calls.clear();
                 }
-                let mut for_model = content.clone();
-                if i + 1 == calls.len() {
-                    // Messages the user sent during this round go with its last result.
-                    let inbox = std::mem::take(&mut *self.state.inbox.lock().unwrap());
-                    if !inbox.is_empty() {
-                        self.emitter.emit(Event::StatusUpdate {
-                            message: INJECTED_STATUS.into(),
-                        });
-                        for_model.push_str(compaction::INJECTED_MARKER);
-                        for_model.push_str(&inbox.join("\n\n"));
-                    }
-                }
                 self.emitter.emit(Event::ToolResult {
                     id: call.id.clone(),
-                    content,
+                    content: content.clone(),
                     is_error,
                     images: images.clone(),
                 });
-                let content = for_model;
                 if let Err(e) = self
                     .persist(ChatMessage {
                         images,
@@ -2196,6 +2324,24 @@ impl TurnCtx {
                     })
                     .await
                 {
+                    return LoopEnd::Failed(e);
+                }
+                if cancelled_during_write {
+                    return if i + 1 < calls.len() {
+                        self.cancel_remaining(&calls[i + 1..]).await
+                    } else {
+                        LoopEnd::Cancelled
+                    };
+                }
+            }
+            // Messages the user sent during this round follow as a real user message so
+            // reload/history keep them visible and tools cannot spoof them.
+            let inbox = std::mem::take(&mut *self.state.inbox.lock().unwrap());
+            if !inbox.is_empty() {
+                self.emitter.emit(Event::StatusUpdate {
+                    message: INJECTED_STATUS.into(),
+                });
+                if let Err(e) = self.persist(ChatMessage::user(inbox.join("\n\n"))).await {
                     return LoopEnd::Failed(e);
                 }
             }

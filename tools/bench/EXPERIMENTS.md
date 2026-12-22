@@ -590,3 +590,49 @@ cost -0.0120 [-0.0323, +0.0006]. Pooled over both days (2 runs per arm per task)
 还是两边都全对，没改过测试，只改了出错的那个源文件。Sonnet 平均少用约 6 次工具调用（Haiku 在两个突变里用了 19–21 次）、快约四分之一；费用差约 7.6 倍。耗时主要是等测试集跑完，不是模型思考。
 
 **实验里顺带发现的**：`pipishrimp run --accept` 默认给验收命令 120 秒，我的 2.5 分钟脚本在运行内的检查和启动前检查里都超时，所以 6×2 次的 `run` 退出码全是 1，尽管最后都改对了；输出里有 `hint: give the command longer with --accept-timeout <secs>`，说明提示是够用的，但启动前检查每次白等 120 秒。慢验收命令要加 `--accept-timeout`。
+
+## 2026-12-22 · Process note: 30 relay runs, two exhausted quotas, 59 reported bugs
+
+**30 earlier relay runs, read from their records.** 9.4 agent hours, median 16 minutes a run. 5 stopped at the time limit, 2 wrote no output at all, 3 were cut off half way and still reported "Accepted". At least 8 used an acceptance command that passed before the agent started, so passing said nothing. 29 of 30 had one agent in the chain: there was nobody to hand over to. This is what the live progress, the early stop of a silent agent and the plainer verdicts of `relay` were built for.
+
+**One night of delegating.** Six read-only bug hunts reported 59 findings over the loop, tools, permissions, TUI, `run` and the desktop client. About 56 went to writers, 2 were left on purpose, one job at a time per set of files.
+
+- Both subscriptions ran dry in the middle of the work (Grok first, agy 40 minutes later, five agy jobs cut off at once). What the agents had written was on their relay branches, so the work went on by reviewing those halves instead of starting over. A quota has no warning: keep jobs small and start the important ones first.
+- agy needed 2 to 5 minutes a job, cursor-agent more than 20 for a similar one.
+- Reading every diff paid off most in the safety check: the first fix for quoted commands opened new holes (`git clean -fd -enode_modules`, `git push -- origin +main`) that its own tests did not cover. Of the 7 compile errors and 2 wrong tests in the merged halves, all came from jobs that were cut off.
+- Two of the supervisor's own mistakes. An acceptance command that looked for uncommitted changes failed every job, because relay commits first. And a "1757 passed" was read from a check of the old commit: always print the commit next to the result.
+
+**A drill with a scripted model.** The API key on the bench machine had stopped working (401), so a 40-line fake server that plays fixed tool calls stood in for the model. It drives the real binary, costs nothing and gives the same run every time. One trap: it edits so fast that Python kept its old bytecode (same size, same second), and the acceptance test failed on correct code.
+
+**Reviewing the fixes.** Two cursor-agent reviews of the whole diff (7,900 lines) hit the 45 minute limit with nothing written; two smaller ones ran 25 minutes and left only a heading (its log shows a lost connection). Told to write each finding down at once, three of four agy reviews brought 8 defects, among them a panel that no longer redrew, broken by that night's own fix. The fourth never finished; cut down to two files it took under 4 minutes and brought 3 more, one of them in the fix described below. The laptop also slept for nearly three hours in between: a job on a laptop needs the lid open and power, or a server.
+
+**A flaky test was a real bug.** "Session busy" failed once in 1,815 tests. The turn's end was announced before its slot was free, so a client that answered at once was refused. A loop of 400 turns showed it every time.
+
+**Limits.** One night, one repository, one supervisor. Whether a finding was real was decided by the supervisor and by tests, not by a second person. The times are wall clock on a shared machine.
+
+## 2026-12-22 · The same branch with a real model again: 13 defects, 5 more in their fixes
+
+**Set-up.** The key was replaced, so the drills ran with Haiku 5.5: fix a bug with an acceptance command, edit a CRLF file with a non-ASCII name, three workers, resume, SIGKILL and signals during a command, a closed reader. A task cost 0.03 to 0.4 cents.
+
+**What the real model showed that 1,820 tests and a scripted model had not.** Every task succeeded, but the JSON record was wrong. `filesChanged` was empty after three workers had each edited a file, and listed one file three times when the model wrote it as `n.txt`, `/abs/n.txt` and `./n.txt`. After Ctrl-C there was no record at all.
+
+**Review of the three files left over from the night** (`orchestrator/mod.rs`, `checkpoint.rs`, `server.rs`; four reviewers, each finding challenged by a second reader): 11 different defects, none refuted. One came from this branch (a failed write left an empty checkpoint, so `/undo` picked the wrong turn), ten were older. Together with the two above 13 were fixed, in three relay jobs side by side on separate files (agy, 199 to 339 seconds).
+
+**Reviewing the fixes was worth it again.** 1,848 tests passed, and five things were still wrong, all confirmed:
+
+- The fix for "a cancelled write cannot be undone" did nothing in the real program. The test's mock tool waited for the write; the real one returned "cancelled" at once. A mock that behaves better than the real thing hides the bug.
+- The check for a closed reader never fires on macOS: `poll()` with an empty event mask reports nothing there. It was measured on a Mac with a small script; the Linux tests could not show it.
+- A command started within the second after a signal survived the program. Reproduced with a full pipe that nobody reads: 1 command left before, 0 after. The writer's first repair skipped exactly this case and was corrected by hand.
+- An undo gave the file another group, and `serve` hid a read error.
+
+**Numbers after the fixes.**
+
+| | before | after |
+|---|---|---|
+| `run ... \| head -1` during a silent `sleep 60` | 61 s | 2 s |
+| Ctrl-C or SIGTERM with `--json` | no record | record, exit after 0.1 s |
+| files listed after three workers | 0 | 3 |
+
+**Process notes.** The acceptance commands of all three jobs were wrong once more (`git status` is empty because relay commits first), the mistake written down the night before. Running the suites six times turned up one flaky test that two full runs had not: it looked at a worker's request before the worker had made one.
+
+**Limits.** One run per drill, one model. The macOS fix is based on the measurement above; the program itself was not built or run on macOS.

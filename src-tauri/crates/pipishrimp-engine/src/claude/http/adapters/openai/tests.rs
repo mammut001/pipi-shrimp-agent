@@ -506,3 +506,38 @@ fn an_error_in_the_stream_is_an_error_and_cached_tokens_are_read() {
         .unwrap();
     assert_eq!(ctx.usage.cache_read_tokens, 900);
 }
+
+#[derive(Debug, Default)]
+struct RecordingSink(std::sync::Mutex<Vec<(String, serde_json::Value)>>);
+
+impl crate::events::EventSink for RecordingSink {
+    fn emit_value(&self, event: &str, payload: serde_json::Value) {
+        self.0.lock().unwrap().push((event.to_string(), payload));
+    }
+}
+
+#[test]
+fn chunk_with_error_and_usage_emits_usage_and_returns_error() {
+    let adapter = OpenAIAdapter::openai();
+    let sink = std::sync::Arc::new(RecordingSink::default());
+    let mut ctx = StreamContext::new(
+        0,
+        Some(sink.clone() as crate::events::SharedEventSink),
+        Some("s1".to_string()),
+    );
+    let events = adapter
+        .parse_stream_chunk(
+            r#"{"error":{"message":"rate limited"},"usage":{"prompt_tokens":21,"completion_tokens":4}}"#,
+            &mut ctx,
+        )
+        .unwrap();
+    assert!(
+        matches!(&events[..], [StreamEvent::Error(m)] if m == "rate limited"),
+        "{events:?}"
+    );
+    let emitted = sink.0.lock().unwrap();
+    assert_eq!(emitted.len(), 1);
+    assert_eq!(emitted[0].0, "claude-usage");
+    assert_eq!(emitted[0].1["input_tokens"], 21);
+    assert_eq!(emitted[0].1["output_tokens"], 4);
+}

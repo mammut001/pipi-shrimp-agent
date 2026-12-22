@@ -60,6 +60,54 @@ describe('reduceEvent', () => {
     ]);
   });
 
+  it('keeps the tail of a long text block so later deltas still show', () => {
+    const head = 'HEAD-start.';
+    const mid = 'm'.repeat(30_000);
+    const end = 'TAIL-END';
+    let d = run([
+      started(1),
+      e('w1', { type: 'text_delta', content: head }),
+      e('w1', { type: 'text_delta', content: mid }),
+      e('w1', { type: 'text_delta', content: end }),
+    ]);
+    const textOf = () => {
+      const item = worker(d, 'a1').transcript[0];
+      if (item.kind !== 'text') throw new Error('expected a text block');
+      return item.text;
+    };
+    const text = textOf();
+    expect(text.startsWith(head)).toBe(true);
+    expect(text).toContain('earlier text cut');
+    expect(text.endsWith(end)).toBe(true);
+    expect(text.length).toBeLessThanOrEqual(20_000 + 4_000);
+    expect(text.length).toBeLessThan(head.length + mid.length + end.length);
+    for (let i = 0; i < 30; i++) d = reduceEvent(d, e('w1', { type: 'text_delta', content: `+${i}` }), 1000);
+    expect(textOf().endsWith('+29')).toBe(true);
+  });
+
+  it('does not split an emoji when cutting a long text block', () => {
+    const emoji = '🙂';
+    const big = `x${emoji.repeat(15_000)}END`;
+    const item = worker(run([started(1), e('w1', { type: 'text_delta', content: big })]), 'a1').transcript[0];
+    expect(item.kind).toBe('text');
+    if (item.kind !== 'text') return;
+    expect(item.text.startsWith('x')).toBe(true);
+    expect(item.text.endsWith('END')).toBe(true);
+    expect(item.text).toContain('earlier text cut');
+    expect(item.text.length).toBeLessThan(big.length);
+    for (let i = 0; i < item.text.length; i++) {
+      const c = item.text.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff) {
+        const next = item.text.charCodeAt(i + 1);
+        expect(next).toBeGreaterThanOrEqual(0xdc00);
+        expect(next).toBeLessThanOrEqual(0xdfff);
+        i += 1;
+      } else if (c >= 0xdc00 && c <= 0xdfff) {
+        throw new Error('lone low surrogate');
+      }
+    }
+  });
+
   it('returns the same reference for unknown sessions and workers', () => {
     const d = run([started(1)]);
     expect(reduceEvent(d, e('nope', { type: 'text_delta', content: 'x' }), 1)).toBe(d);
@@ -82,6 +130,82 @@ describe('reduceEvent', () => {
   it('records cost_update', () => {
     const d = run([e(P, { type: 'cost_update', orchestratorUsd: 1, workersUsd: 2, savedEstimateUsd: null })]);
     expect(d.sessions[P].cost).toEqual({ orchestratorUsd: 1, workersUsd: 2, savedEstimateUsd: null });
+  });
+
+  describe('worker permission requests', () => {
+    const perm = (workerSession: string, requestId: string) =>
+      e(workerSession, {
+        type: 'permission_request',
+        requestId,
+        tool: { id: `c-${requestId}`, name: 'bash', arguments: '{"command":"rm -rf build"}' },
+        risk: 'high',
+        suggestedScope: 'bash',
+      });
+    const queued = (d: OrchestratorData) => d.sessions[P].pendingPermissions?.map((p) => p.requestId);
+
+    it('queues it with the worker name and the destructive warning before it', () => {
+      const d = run([
+        started(1),
+        e('w1', { type: 'status_update', message: '⚠ destructive: rm -rf build' }),
+        perm('w1', 'p1'),
+      ]);
+      expect(d.sessions[P].pendingPermissions).toEqual([
+        {
+          requestId: 'p1',
+          tool: { id: 'c-p1', name: 'bash', arguments: '{"command":"rm -rf build"}' },
+          risk: 'high',
+          destructive: 'rm -rf build',
+          scope: 'bash',
+          agentId: 'a1',
+          worker: 'explore',
+        },
+      ]);
+      expect(worker(d, 'a1').destructive).toBeNull(); // used up by the question
+    });
+
+    it('names a profiled worker by its profile', () => {
+      const d = run([
+        e(P, {
+          type: 'agent_started',
+          agentId: 'a1',
+          parentSessionId: P,
+          agentSessionId: 'w1',
+          role: 'review',
+          profile: 'tester',
+          model: 'm',
+          task: 't',
+        }),
+        perm('w1', 'p1'),
+      ]);
+      expect(d.sessions[P].pendingPermissions?.[0]).toMatchObject({ worker: 'tester', destructive: null });
+    });
+
+    it('keeps them in arrival order, one per id', () => {
+      const d = run([started(1), started(2), perm('w2', 'p2'), perm('w1', 'p1')]);
+      expect(queued(d)).toEqual(['p2', 'p1']);
+      expect(reduceEvent(d, perm('w1', 'p1'), 1000)).toBe(d); // the same request twice
+    });
+
+    it("agent_finished drops that worker's question, not another worker's", () => {
+      const d = run([
+        started(1),
+        started(2),
+        perm('w1', 'p1'),
+        perm('w2', 'p2'),
+        e(P, { type: 'agent_finished', agentId: 'a1', status: 'done', summary: '', usage: null, costUsd: null, elapsedMs: 1 }),
+      ]);
+      expect(queued(d)).toEqual(['p2']);
+    });
+
+    it("the parent's turn_complete does not drop them: workers outlive the turn", () => {
+      const d = run([started(1), perm('w1', 'p1'), e(P, { type: 'turn_complete' })]);
+      expect(queued(d)).toEqual(['p1']);
+    });
+
+    it('a synthetic core-lost error (seq -1) clears them: nobody is left to answer', () => {
+      const d = run([started(1), perm('w1', 'p1'), e(P, { type: 'error', error: 'core exited', seq: -1 })]);
+      expect(d.sessions[P].pendingPermissions).toEqual([]);
+    });
   });
 });
 

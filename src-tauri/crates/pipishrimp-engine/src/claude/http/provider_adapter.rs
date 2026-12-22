@@ -20,6 +20,7 @@ fn parse_provider_hint(hint: Option<&str>) -> Option<ProviderId> {
         Some("minimax") => Some(ProviderId::MiniMax),
         Some("deepseek") => Some(ProviderId::DeepSeek),
         Some("gemini") => Some(ProviderId::Gemini),
+        Some("custom") => Some(ProviderId::Custom),
         _ => None,
     }
 }
@@ -98,5 +99,22 @@ mod tests {
         );
         assert_eq!(config.provider_id, ProviderId::DeepSeek);
         assert_eq!(config.api_format, ApiFormat::OpenAI);
+    }
+
+    #[test]
+    fn custom_hint_prevents_key_and_url_detection() {
+        let config = resolve_provider_config(
+            "sk-ant-proxy-key",
+            "deepseek-r1",
+            Some("https://my-deepseek-proxy.example/v1"),
+            Some("custom"),
+            Some("openai"),
+            None,
+        );
+        assert_eq!(config.provider_id, ProviderId::Custom);
+        assert_eq!(config.api_format, ApiFormat::OpenAI);
+        assert!(config.capabilities.supports_tool_calls);
+        assert!(config.capabilities.supports_tool_openai);
+        assert_eq!(config.capabilities.max_output_tokens, None);
     }
 }

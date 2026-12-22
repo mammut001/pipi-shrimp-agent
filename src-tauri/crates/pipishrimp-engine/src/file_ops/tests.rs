@@ -187,3 +187,204 @@ fn a_dangling_link_out_of_the_folder_cannot_be_written_through() {
     assert!(!slice_for_read(&line, None, Some(1), 100).contains("only the first"));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+fn temp_entries(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .expect("dir should be readable")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".pipi-tmp-"))
+        .collect()
+}
+
+#[test]
+fn expand_home_only_expands_bare_tilde_or_slash_prefix() {
+    assert_eq!(expand_home("~foo.txt"), PathBuf::from("~foo.txt"));
+    assert_eq!(expand_home("~backup"), PathBuf::from("~backup"));
+    assert_eq!(expand_home("~1"), PathBuf::from("~1"));
+    assert_eq!(
+        expand_home("~user/file.txt"),
+        PathBuf::from("~user/file.txt")
+    );
+
+    if let Some(home) = dirs::home_dir() {
+        assert_eq!(expand_home("~"), home);
+        assert_eq!(
+            expand_home("~/sub/file.txt"),
+            PathBuf::from(format!("{}/sub/file.txt", home.to_string_lossy()))
+        );
+        assert_eq!(
+            expand_home("~\\sub"),
+            PathBuf::from(format!("{}\\sub", home.to_string_lossy()))
+        );
+    }
+
+    let root = create_temp_root("tilde-relative");
+    let root_str = root.to_string_lossy().to_string();
+    write_file_for_tool("~foo.txt", "literal", Some(root_str.as_str()))
+        .expect("relative ~foo.txt should stay inside work_dir");
+    let read = read_file_for_tool("~foo.txt", Some(root_str.as_str()))
+        .expect("relative ~foo.txt should be readable");
+    assert_eq!(read.content, "literal");
+    assert_eq!(
+        fs::read_to_string(root.join("~foo.txt")).unwrap(),
+        "literal"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn write_file_replaces_atomically_preserves_mode_and_keeps_new_file_umask() {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = create_temp_root("atomic-overwrite");
+    let root_str = root.to_string_lossy().to_string();
+    let target = root.join("secret.txt");
+    fs::write(&target, "old").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    let old_ino = fs::metadata(&target).unwrap().ino();
+
+    write_file_for_tool("secret.txt", "new", Some(root_str.as_str())).unwrap();
+
+    let new_meta = fs::metadata(&target).unwrap();
+    assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+    assert_ne!(
+        new_meta.ino(),
+        old_ino,
+        "overwrite should replace via rename"
+    );
+    assert_eq!(new_meta.permissions().mode() & 0o777, 0o600);
+    assert!(temp_entries(&root).is_empty());
+
+    let ref_file = root.join("ref.txt");
+    fs::write(&ref_file, "ref").unwrap();
+    write_file_for_tool("fresh.txt", "fresh", Some(root_str.as_str())).unwrap();
+    let ref_mode = fs::metadata(&ref_file).unwrap().permissions().mode() & 0o777;
+    let fresh_mode = fs::metadata(root.join("fresh.txt"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(fresh_mode, ref_mode);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn write_file_atomic_handles_symlinks_dangling_hardlinks_fifo_and_readonly_dir() {
+    use std::io::Read;
+    use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, OpenOptionsExt};
+
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let ro = self.0.join("ro");
+            if let Ok(meta) = fs::metadata(&ro) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = fs::set_permissions(&ro, perms);
+            }
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir = CleanupDir(create_temp_root("atomic-special"));
+    let root = &dir.0;
+
+    // Symlink to regular file: keep the link and atomically replace its target.
+    let real = root.join("real.txt");
+    let link = root.join("link.txt");
+    fs::write(&real, "before").unwrap();
+    symlink(&real, &link).unwrap();
+    let old_real_ino = fs::metadata(&real).unwrap().ino();
+    write_file_atomic(&link, b"after").unwrap();
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read_to_string(&real).unwrap(), "after");
+    assert_ne!(fs::metadata(&real).unwrap().ino(), old_real_ino);
+
+    // Dangling symlink: write through it without replacing the link.
+    let missing = root.join("missing.txt");
+    let dangling = root.join("dangling.txt");
+    symlink(&missing, &dangling).unwrap();
+    write_file_atomic(&dangling, b"created").unwrap();
+    assert!(fs::symlink_metadata(&dangling)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read_to_string(&missing).unwrap(), "created");
+
+    // Multiple hard links: write in place so sibling names keep seeing updates.
+    let hl1 = root.join("hl1.txt");
+    let hl2 = root.join("hl2.txt");
+    fs::write(&hl1, "v1").unwrap();
+    fs::hard_link(&hl1, &hl2).unwrap();
+    let hl_ino = fs::metadata(&hl1).unwrap().ino();
+    write_file_atomic(&hl1, b"v2").unwrap();
+    assert_eq!(fs::read_to_string(&hl1).unwrap(), "v2");
+    assert_eq!(fs::read_to_string(&hl2).unwrap(), "v2");
+    assert_eq!(fs::metadata(&hl1).unwrap().ino(), hl_ino);
+    assert_eq!(fs::metadata(&hl2).unwrap().ino(), hl_ino);
+
+    // FIFO (non-regular file): write in place without replacing the FIFO.
+    let fifo = root.join("pipe");
+    let c_fifo = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    let mut reader = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo)
+        .unwrap();
+    write_file_atomic(&fifo, b"via-fifo").unwrap();
+    assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+    let mut buf = Vec::new();
+    reader.read_to_end(&mut buf).unwrap();
+    assert_eq!(buf, b"via-fifo");
+
+    // Read-only directory with writable file: fall back to writing in place.
+    let ro = root.join("ro");
+    fs::create_dir_all(&ro).unwrap();
+    let ro_file = ro.join("writable.txt");
+    fs::write(&ro_file, "old").unwrap();
+    fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o644)).unwrap();
+    let ro_ino = fs::metadata(&ro_file).unwrap().ino();
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+    write_file_atomic(&ro_file, b"in-place").unwrap();
+    assert_eq!(fs::read_to_string(&ro_file).unwrap(), "in-place");
+    assert_eq!(fs::metadata(&ro_file).unwrap().ino(), ro_ino);
+    assert!(temp_entries(&ro).is_empty());
+
+    assert!(temp_entries(root).is_empty());
+}
+
+#[test]
+fn write_file_atomic_leaves_no_temp_file_on_error() {
+    let root = create_temp_root("atomic-error");
+    let missing_parent = root.join("no-such-dir").join("file.txt");
+    assert!(write_file_atomic(&missing_parent, b"x").is_err());
+
+    let subdir = root.join("subdir");
+    fs::create_dir_all(&subdir).unwrap();
+    assert!(write_file_atomic(&subdir, b"x").is_err());
+
+    assert!(temp_entries(&root).is_empty());
+    assert!(temp_entries(&subdir).is_empty());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn write_file_does_not_replace_a_read_only_file() {
+    let root = create_temp_root("read-only");
+    let root_str = root.to_string_lossy().to_string();
+    let target = root.join("locked.txt");
+    fs::write(&target, "keep").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(write_file_for_tool("locked.txt", "new", Some(root_str.as_str())).is_err());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    let _ = fs::remove_dir_all(&root);
+}

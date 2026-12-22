@@ -25,8 +25,28 @@ struct ManagedProcess {
 type SharedManagedProcess = Arc<Mutex<ManagedProcess>>;
 
 #[derive(Default)]
+struct ManagerState {
+    processes: HashMap<String, SharedManagedProcess>,
+    /// Pre-cancelled IDs so a cancel arriving before `spawn_managed_command` registers the child
+    /// stops it from spawning (or kills it right after registration).
+    cancelled: HashMap<String, Instant>,
+}
+
+#[derive(Default)]
 struct ProcessManager {
-    processes: Mutex<HashMap<String, SharedManagedProcess>>,
+    state: Mutex<ManagerState>,
+}
+
+#[derive(Debug)]
+pub(crate) enum SpawnError {
+    Cancelled,
+    Io(std::io::Error),
+}
+
+const PRE_CANCEL_TTL: Duration = Duration::from_secs(60);
+
+fn prune_expired_cancellations(cancelled: &mut HashMap<String, Instant>) {
+    cancelled.retain(|_, at| at.elapsed() < PRE_CANCEL_TTL);
 }
 
 pub struct ManagedProcessHandle {
@@ -88,7 +108,15 @@ fn kill_process_group(pid: u32) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn kill_process_group(pid: u32) {
+    // `/T` terminates the whole process tree so children do not outlive the shell wrapper.
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .output();
+}
+
+#[cfg(not(any(unix, windows)))]
 fn kill_process_group(_pid: u32) {}
 
 fn kill_managed_process(process: &mut ManagedProcess) {
@@ -216,6 +244,12 @@ fn collect_output(process: &mut ManagedProcess) -> AppResult<Output> {
 }
 
 impl ProcessManager {
+    fn is_cancelled(&self, execution_id: &str) -> bool {
+        let mut state = self.state.lock().expect("process manager poisoned");
+        prune_expired_cancellations(&mut state.cancelled);
+        state.cancelled.contains_key(execution_id)
+    }
+
     fn insert(&self, execution_id: String, mut child: Child) -> ManagedProcessHandle {
         let stdout = child.stdout.take().map(drain);
         let stderr = child.stderr.take().map(drain);
@@ -228,10 +262,23 @@ impl ProcessManager {
             memory_stopped: None,
         }));
 
-        self.processes
-            .lock()
-            .expect("process manager poisoned")
-            .insert(execution_id.clone(), process.clone());
+        // Register and check pre-cancellation under one lock so no cancel can slip between them.
+        let pre_cancelled = {
+            let mut state = self.state.lock().expect("process manager poisoned");
+            prune_expired_cancellations(&mut state.cancelled);
+            state
+                .processes
+                .insert(execution_id.clone(), process.clone());
+            state.cancelled.contains_key(&execution_id)
+        };
+
+        if pre_cancelled {
+            let mut guard = process.lock().expect("process lock poisoned");
+            if !guard.cancel_requested {
+                guard.cancel_requested = true;
+                kill_managed_process(&mut guard);
+            }
+        }
 
         ManagedProcessHandle {
             execution_id,
@@ -240,18 +287,11 @@ impl ProcessManager {
     }
 
     fn remove(&self, execution_id: &str) {
-        self.processes
+        self.state
             .lock()
             .expect("process manager poisoned")
+            .processes
             .remove(execution_id);
-    }
-
-    fn get(&self, execution_id: &str) -> Option<SharedManagedProcess> {
-        self.processes
-            .lock()
-            .expect("process manager poisoned")
-            .get(execution_id)
-            .cloned()
     }
 }
 
@@ -269,13 +309,20 @@ pub fn spawn_bash_process(
     )
 }
 
-pub fn spawn_shell_process(
+pub(crate) fn spawn_managed_command(
     program: &str,
     args: &[String],
     cwd: Option<&str>,
     requested_execution_id: Option<&str>,
     extra_env: Option<&[(String, String)]>,
-) -> AppResult<ManagedProcessHandle> {
+) -> Result<ManagedProcessHandle, SpawnError> {
+    let execution_id = requested_execution_id
+        .map(str::to_string)
+        .unwrap_or_else(next_execution_id);
+    if requested_execution_id.is_some() && PROCESS_MANAGER.is_cancelled(&execution_id) {
+        return Err(SpawnError::Cancelled);
+    }
+
     let mut child_command = Command::new(program);
     child_command.args(args);
     if let Some(dir) = cwd {
@@ -303,16 +350,26 @@ pub fn spawn_shell_process(
         .stderr(Stdio::piped());
     prepare_command(&mut child_command);
 
-    let child = child_command
-        .spawn()
-        .map_err(|e| AppError::ProcessError(e.to_string()))?;
+    let child = child_command.spawn().map_err(SpawnError::Io)?;
 
-    Ok(PROCESS_MANAGER.insert(
-        requested_execution_id
-            .map(str::to_string)
-            .unwrap_or_else(next_execution_id),
-        child,
-    ))
+    Ok(PROCESS_MANAGER.insert(execution_id, child))
+}
+
+pub fn spawn_shell_process(
+    program: &str,
+    args: &[String],
+    cwd: Option<&str>,
+    requested_execution_id: Option<&str>,
+    extra_env: Option<&[(String, String)]>,
+) -> AppResult<ManagedProcessHandle> {
+    spawn_managed_command(program, args, cwd, requested_execution_id, extra_env).map_err(
+        |e| match e {
+            SpawnError::Cancelled => {
+                AppError::ProcessError("Execution was cancelled before spawn.".to_string())
+            }
+            SpawnError::Io(err) => AppError::ProcessError(err.to_string()),
+        },
+    )
 }
 
 pub fn wait_for_managed_process(
@@ -464,7 +521,13 @@ fn wait_for_managed_process_with_machine(
             next_sample = Instant::now() + MEMORY_SAMPLE_INTERVAL;
         }
 
-        std::thread::sleep(Duration::from_millis(25));
+        // Most commands and searches end within milliseconds: do not make them wait.
+        let pause = if started.elapsed() < Duration::from_millis(100) {
+            3
+        } else {
+            25
+        };
+        std::thread::sleep(Duration::from_millis(pause));
     }
 }
 
@@ -472,9 +535,10 @@ fn wait_for_managed_process_with_machine(
 /// about to exit: those groups are separate from the host's, so nothing else stops them.
 pub fn kill_all() {
     let all: Vec<SharedManagedProcess> = PROCESS_MANAGER
-        .processes
+        .state
         .lock()
         .expect("process manager poisoned")
+        .processes
         .values()
         .cloned()
         .collect();
@@ -486,13 +550,27 @@ pub fn kill_all() {
 }
 
 pub fn cancel_execution(execution_id: &str) -> AppResult<CancelToolExecutionResponse> {
-    let Some(process_ref) = PROCESS_MANAGER.get(execution_id) else {
-        return Ok(CancelToolExecutionResponse {
-            execution_id: execution_id.to_string(),
-            cancelled: false,
-            status: "not_found".to_string(),
-            message: "Execution was not found or has already been cleaned up.".to_string(),
-        });
+    let process_ref = {
+        let mut state = PROCESS_MANAGER
+            .state
+            .lock()
+            .expect("process manager poisoned");
+        prune_expired_cancellations(&mut state.cancelled);
+        match state.processes.get(execution_id).cloned() {
+            Some(process) => process,
+            None => {
+                // Record the cancellation so a spawn already in flight will not run.
+                state
+                    .cancelled
+                    .insert(execution_id.to_string(), Instant::now());
+                return Ok(CancelToolExecutionResponse {
+                    execution_id: execution_id.to_string(),
+                    cancelled: false,
+                    status: "not_found".to_string(),
+                    message: "Execution was not found or has already been cleaned up.".to_string(),
+                });
+            }
+        }
     };
 
     let mut process = process_ref.lock().expect("process lock poisoned");
@@ -609,6 +687,52 @@ mod tests {
 
         let output = wait_for_managed_process(handle, 1).expect("wait should finish");
         assert_eq!(output.status, ToolExecutionStatus::Cancelled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_before_spawn_does_not_start_process() {
+        let id = format!("pre-cancel-{}", uuid::Uuid::new_v4());
+        let marker_path = unique_temp_file("pre-cancel-marker");
+        let cancel = cancel_execution(&id).expect("cancel should record tombstone");
+        assert!(!cancel.cancelled);
+        assert_eq!(cancel.status, "not_found");
+
+        let res = spawn_bash_process(
+            &format!("echo ran > \"{}\"", marker_path),
+            "/tmp",
+            Some(&id),
+        );
+        assert!(res.is_err(), "pre-cancelled execution must not spawn");
+        assert!(
+            fs::metadata(&marker_path).is_err(),
+            "marker file must not be created"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_recorded_before_insert_kills_process_immediately() {
+        let id = format!("race-cancel-{}", uuid::Uuid::new_v4());
+        let _ = cancel_execution(&id).expect("cancel should record tombstone");
+
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        prepare_command(&mut cmd);
+        let child = cmd.spawn().expect("spawn sleep");
+
+        let handle = PROCESS_MANAGER.insert(id, child);
+        let started = Instant::now();
+        let output = wait_for_managed_process(handle, 5).expect("wait should finish");
+        assert_eq!(output.status, ToolExecutionStatus::Cancelled);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "expected immediate cancel, took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

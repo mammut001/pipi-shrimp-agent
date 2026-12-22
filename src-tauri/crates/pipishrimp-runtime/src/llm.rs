@@ -15,8 +15,10 @@ use pipishrimp_core::{ChatRequest, LlmChunk, LlmClient, LlmStream, Role};
 use pipishrimp_engine::claude::http::executor::{
     build_streaming_http_client, send_streaming_request,
 };
-use pipishrimp_engine::claude::http::{EXTRA_TOOLS, REQUEST_EFFORT};
-use pipishrimp_engine::claude::message::{ImageAttachment, Message, ToolCall as EngineToolCall};
+use pipishrimp_engine::claude::http::{ClaudeHttpError, EXTRA_TOOLS, REQUEST_EFFORT};
+use pipishrimp_engine::claude::message::{
+    ChatResponse, ImageAttachment, Message, ToolCall as EngineToolCall,
+};
 use pipishrimp_engine::events::EventSink;
 use pipishrimp_protocol::{TokenUsage, ToolCall};
 use std::collections::HashSet;
@@ -29,11 +31,84 @@ type Item = Result<LlmChunk>;
 struct ChannelSink {
     tx: UnboundedSender<Item>,
     request_id: String,
+    /// Latest `claude-usage` for this attempt. Not forwarded until the attempt
+    /// fails: a success already sends the `ChatResponse` total once.
+    usage: Mutex<Option<TokenUsage>>,
+}
+
+fn event_tokens(payload: &serde_json::Value, key: &str) -> u64 {
+    payload
+        .get(key)
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .max(0) as u64
+}
+
+fn usage_from_event(payload: &serde_json::Value) -> TokenUsage {
+    let model = payload
+        .get("model")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    TokenUsage {
+        input_tokens: event_tokens(payload, "input_tokens"),
+        output_tokens: event_tokens(payload, "output_tokens"),
+        cache_read_tokens: event_tokens(payload, "cache_read_tokens"),
+        cache_write_tokens: event_tokens(payload, "cache_write_tokens"),
+        cache_write_1h_tokens: event_tokens(payload, "cache_write_1h_tokens"),
+        model,
+        context_tokens: 0,
+        context_window: 0,
+    }
+}
+
+fn usage_of(resp: &ChatResponse, model: &str) -> TokenUsage {
+    TokenUsage {
+        input_tokens: resp.usage.input_tokens.max(0) as u64,
+        output_tokens: resp.usage.output_tokens.max(0) as u64,
+        cache_read_tokens: resp.usage.cache_read_tokens.max(0) as u64,
+        cache_write_tokens: resp.usage.cache_write_tokens.max(0) as u64,
+        cache_write_1h_tokens: resp.usage.cache_write_1h_tokens.max(0) as u64,
+        model: Some(if resp.model.is_empty() {
+            model.to_string()
+        } else {
+            resp.model.clone()
+        }),
+        context_tokens: 0,
+        context_window: 0,
+    }
+}
+
+fn reported(usage: &TokenUsage) -> bool {
+    usage.input_tokens > 0
+        || usage.output_tokens > 0
+        || usage.cache_read_tokens > 0
+        || usage.cache_write_tokens > 0
+        || usage.cache_write_1h_tokens > 0
+}
+
+/// One usage chunk for an attempt that will not return a `ChatResponse`.
+fn forward_stashed_usage(sink: &ChannelSink, tx: &UnboundedSender<Item>, model: &str) {
+    let Some(mut usage) = sink.usage.lock().unwrap().take() else {
+        return;
+    };
+    if !reported(&usage) {
+        return;
+    }
+    if usage.model.as_deref().unwrap_or("").is_empty() {
+        usage.model = Some(model.to_string());
+    }
+    let _ = tx.send(Ok(LlmChunk::Usage(usage)));
 }
 
 impl EventSink for ChannelSink {
     fn emit_value(&self, event: &str, payload: serde_json::Value) {
         if payload.get("session_id").and_then(|v| v.as_str()) != Some(self.request_id.as_str()) {
+            return;
+        }
+        if event == "claude-usage" {
+            // Replace, don't add: message_start and message_delta are one merged total.
+            *self.usage.lock().unwrap() = Some(usage_from_event(&payload));
             return;
         }
         let content = payload
@@ -187,13 +262,66 @@ fn mentions_images(error: &str) -> bool {
         .any(|k| e.contains(k))
 }
 
-/// Known provider ids the engine can use as a hint; others are inferred.
-fn provider_hint(id: &str) -> Option<&str> {
-    matches!(
-        id,
-        "anthropic" | "openai" | "minimax" | "deepseek" | "gemini"
-    )
-    .then_some(id)
+/// True only when a 400/422 response says this model does not accept image input at all
+/// (not rate limits, server errors, or a single oversized/corrupt image).
+fn refuses_image_input(error: &ClaudeHttpError) -> bool {
+    let ClaudeHttpError::Validation { message, .. } = error else {
+        return false;
+    };
+    let e = message.to_lowercase();
+    if !mentions_images(&e) {
+        return false;
+    }
+    const PER_IMAGE_OR_TRANSIENT: &[&str] = &[
+        "size",
+        "large",
+        "exceed",
+        "too big",
+        "dimension",
+        "pixel",
+        "resolution",
+        "corrupt",
+        "decode",
+        "invalid base64",
+        "could not process image",
+        "could not load",
+        "image format",
+        "mime",
+    ];
+    if PER_IMAGE_OR_TRANSIENT.iter().any(|k| e.contains(k)) {
+        return false;
+    }
+    const UNSUPPORTED: &[&str] = &[
+        "not support",
+        "does not support",
+        "doesn't support",
+        "unsupported",
+        "only supported by",
+        "cannot read",
+        "not a vision",
+        "no vision",
+        "without vision",
+        "text-only",
+        "text only",
+        "not multimodal",
+        "invalid content type",
+        "unknown variant `image",
+        "unknown variant \"image",
+        "unknown type `image",
+        "unknown type \"image",
+    ];
+    UNSUPPORTED.iter().any(|k| e.contains(k))
+}
+
+/// Known provider ids the engine can use as a hint. Any other OpenAI-style provider stays
+/// `custom`: guessed from the key (`sk-ant-`) or the URL it could lose its tools. An
+/// Anthropic-style one is still guessed, which is what turns thinking on.
+fn provider_hint(cfg: &ProviderConfig) -> Option<&str> {
+    match (cfg.id.as_str(), cfg.style) {
+        (id @ ("anthropic" | "openai" | "minimax" | "deepseek" | "gemini"), _) => Some(id),
+        (_, ProviderStyle::OpenAi) => Some("custom"),
+        _ => None,
+    }
 }
 
 /// Effective provider for one request: the per-turn override (missing fields
@@ -277,9 +405,10 @@ impl LlmClient for EngineLlmClient {
 
         let request_id = format!("cli-llm-{}", uuid::Uuid::new_v4());
         let (tx, rx) = unbounded_channel::<Item>();
-        let sink: Arc<dyn EventSink> = Arc::new(ChannelSink {
+        let sink = Arc::new(ChannelSink {
             tx: tx.clone(),
             request_id: request_id.clone(),
+            usage: Mutex::new(None),
         });
         let http = self.http.clone();
 
@@ -288,6 +417,8 @@ impl LlmClient for EngineLlmClient {
             let mut malformed_retries = 0;
             let mut messages = messages;
             let res = loop {
+                // A retry must not inherit the previous attempt's event.
+                sink.usage.lock().unwrap().take();
                 let attempt = send_streaming_request(
                     &http,
                     &messages,
@@ -298,7 +429,7 @@ impl LlmClient for EngineLlmClient {
                     no_tools,
                     sink.clone(),
                     &request_id,
-                    provider_hint(&cfg.id),
+                    provider_hint(&cfg),
                     Some(cfg.style.as_str()),
                     None,
                     None,
@@ -315,13 +446,19 @@ impl LlmClient for EngineLlmClient {
                     {
                         malformed_retries += 1;
                         // The dropped attempt's text already streamed: the core discards it.
+                        // Its tokens were still spent.
+                        forward_stashed_usage(&sink, &tx, &model);
                         let _ = tx.send(Ok(LlmChunk::Restart(
                             "the reply had a malformed tool call".into(),
                         )));
                     }
                     // A model we guessed reads images may not: retry once without them.
+                    // Only remember the endpoint as non-vision when a 400/422 says so.
                     Err(e) if mentions_images(&e.to_string()) && drop_images(&mut messages) => {
-                        refuses_images().lock().unwrap().insert(image_key.clone());
+                        if refuses_image_input(e) {
+                            refuses_images().lock().unwrap().insert(image_key.clone());
+                        }
+                        forward_stashed_usage(&sink, &tx, &model);
                         let _ = tx.send(Ok(LlmChunk::Restart(
                             "the model does not read images; sent again without them".into(),
                         )));
@@ -332,12 +469,18 @@ impl LlmClient for EngineLlmClient {
             match res {
                 // The stream ended with no finish reason at all: the connection dropped mid-reply.
                 // Handing the fragment on would report half an answer (or half a tool call) as done.
+                // Emit only provider-reported usage, never estimates filled in by finalize_stream.
                 Ok(resp) if resp.truncated && resp.finish_reason.is_none() => {
+                    forward_stashed_usage(&sink, &tx, &model);
                     let _ = tx.send(Err(anyhow!(
                         "the connection closed before the model finished its answer"
                     )));
                 }
                 Ok(resp) => {
+                    // Success already reports usage here. Drop the mid-stream event so it
+                    // is not counted a second time.
+                    sink.usage.lock().unwrap().take();
+                    let usage = usage_of(&resp, &model);
                     for c in resp.tool_calls {
                         let _ = tx.send(Ok(LlmChunk::ToolCall(ToolCall {
                             id: c.tool_call_id,
@@ -349,22 +492,10 @@ impl LlmClient for EngineLlmClient {
                             },
                         })));
                     }
-                    let _ = tx.send(Ok(LlmChunk::Usage(TokenUsage {
-                        input_tokens: resp.usage.input_tokens.max(0) as u64,
-                        output_tokens: resp.usage.output_tokens.max(0) as u64,
-                        cache_read_tokens: resp.usage.cache_read_tokens.max(0) as u64,
-                        cache_write_tokens: resp.usage.cache_write_tokens.max(0) as u64,
-                        cache_write_1h_tokens: resp.usage.cache_write_1h_tokens.max(0) as u64,
-                        model: Some(if resp.model.is_empty() {
-                            model
-                        } else {
-                            resp.model
-                        }),
-                        context_tokens: 0,
-                        context_window: 0,
-                    })));
+                    let _ = tx.send(Ok(LlmChunk::Usage(usage)));
                 }
                 Err(e) => {
+                    forward_stashed_usage(&sink, &tx, &model);
                     let _ = tx.send(Err(anyhow!("{e}")));
                 }
             }
@@ -587,6 +718,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn truncated_openai_stream_without_usage_emits_no_usage() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(&[
+                r#"data: {"id":"1","model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","content":"half an answer"}}]}"#,
+            ]))
+            .mount(&server)
+            .await;
+        let c = client(
+            ProviderStyle::OpenAi,
+            "openai",
+            format!("{}/v1", server.uri()),
+        );
+        let mut s = c.stream_chat(req()).await.unwrap();
+        let mut items = Vec::new();
+        while let Some(item) = s.next().await {
+            items.push(item);
+        }
+        let err = items
+            .iter()
+            .find_map(|item| item.as_ref().err())
+            .expect("expected error");
+        assert!(err.to_string().contains("connection closed"), "{err}");
+        assert!(
+            items
+                .iter()
+                .all(|item| !matches!(item, Ok(LlmChunk::Usage(_)))),
+            "estimated usage must not be emitted: {items:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn truncated_openai_stream_reports_provider_usage_without_estimates() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(&[
+                r#"data: {"id":"1","model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","content":"half an answer"}}],"usage":{"prompt_tokens":0,"completion_tokens":3}}"#,
+            ]))
+            .mount(&server)
+            .await;
+        let c = client(
+            ProviderStyle::OpenAi,
+            "openai",
+            format!("{}/v1", server.uri()),
+        );
+        let mut s = c.stream_chat(req()).await.unwrap();
+        let mut items = Vec::new();
+        while let Some(item) = s.next().await {
+            items.push(item);
+        }
+        let err_pos = items
+            .iter()
+            .position(Result::is_err)
+            .expect("expected error");
+        let usages: Vec<_> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| match item {
+                Ok(LlmChunk::Usage(u)) => Some((i, u)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usages.len(), 1, "{items:?}");
+        assert!(usages[0].0 < err_pos, "{items:?}");
+        assert_eq!(
+            (usages[0].1.input_tokens, usages[0].1.output_tokens),
+            (0, 3)
+        );
+    }
+
+    #[tokio::test]
+    async fn truncated_anthropic_stream_reports_message_start_usage_without_estimates() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse(&[
+                r#"data: {"type":"message_start","message":{"id":"m","model":"test-model","usage":{"input_tokens":17,"output_tokens":0}}}"#,
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"half an answer"}}"#,
+            ]))
+            .mount(&server)
+            .await;
+        let c = client(
+            ProviderStyle::Anthropic,
+            "anthropic",
+            format!("{}/v1", server.uri()),
+        );
+        let mut s = c.stream_chat(req()).await.unwrap();
+        let mut items = Vec::new();
+        while let Some(item) = s.next().await {
+            items.push(item);
+        }
+        let err_pos = items
+            .iter()
+            .position(Result::is_err)
+            .expect("expected error");
+        let usages: Vec<_> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| match item {
+                Ok(LlmChunk::Usage(u)) => Some((i, u)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usages.len(), 1, "{items:?}");
+        assert!(usages[0].0 < err_pos, "{items:?}");
+        assert_eq!(
+            (usages[0].1.input_tokens, usages[0].1.output_tokens),
+            (17, 0)
+        );
+    }
+
+    #[tokio::test]
     async fn anthropic_request_includes_core_defined_tools() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -788,9 +1034,114 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&calls[0].arguments).unwrap()["path"],
             "a.txt"
         );
-        assert!(chunks
+        let usages: Vec<_> = chunks
             .iter()
-            .any(|c| matches!(c, LlmChunk::Usage(u) if u.output_tokens > 0)));
+            .filter_map(|c| match c {
+                LlmChunk::Usage(u) => Some(u),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usages.len(), 1, "{chunks:?}");
+        assert!(usages[0].output_tokens > 0);
+    }
+
+    #[tokio::test]
+    async fn openai_error_reports_latest_usage_once_before_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(&[
+                r#"data: {"id":"1","model":"test-model","choices":[{"index":0,"delta":{"content":"a"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#,
+                r#"data: {"id":"1","choices":[{"index":0,"delta":{"content":"b"}}],"usage":{"prompt_tokens":10,"completion_tokens":7}}"#,
+                r#"data: {"id":"1","choices":[{"index":0,"delta":{"content":"c"}}],"usage":{"prompt_tokens":10,"completion_tokens":15}}"#,
+                r#"data: {"error":{"message":"boom"}}"#,
+            ]))
+            .mount(&server)
+            .await;
+        let c = client(
+            ProviderStyle::OpenAi,
+            "openai",
+            format!("{}/v1", server.uri()),
+        );
+        let mut s = c.stream_chat(req()).await.unwrap();
+        let mut items = Vec::new();
+        while let Some(item) = s.next().await {
+            items.push(item);
+        }
+        let err_pos = items
+            .iter()
+            .position(Result::is_err)
+            .expect("expected error");
+        let usages: Vec<_> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| match item {
+                Ok(LlmChunk::Usage(u)) => Some((i, u)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usages.len(), 1, "{items:?}");
+        assert!(usages[0].0 < err_pos, "{items:?}");
+        assert_eq!(
+            (usages[0].1.input_tokens, usages[0].1.output_tokens),
+            (10, 15)
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_tool_call_reports_usage_once_before_restart() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse(&[
+                r#"data: {"type":"message_start","message":{"id":"m","model":"test-model","usage":{"input_tokens":17,"output_tokens":0}}}"#,
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"read_file","input":{}}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{not json"}}"#,
+                r#"data: {"type":"content_block_stop","index":0}"#,
+            ]))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse(&[
+                r#"data: {"type":"message_start","message":{"id":"m2","model":"test-model","usage":{"input_tokens":20,"output_tokens":0}}}"#,
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}"#,
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}"#,
+                r#"data: {"type":"message_stop"}"#,
+            ]))
+            .mount(&server)
+            .await;
+        let c = client(
+            ProviderStyle::Anthropic,
+            "anthropic",
+            format!("{}/v1", server.uri()),
+        );
+        let chunks = collect(&c).await;
+        let restart_pos = chunks
+            .iter()
+            .position(|c| matches!(c, LlmChunk::Restart(_)))
+            .expect("expected restart");
+        let usages: Vec<_> = chunks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| match c {
+                LlmChunk::Usage(u) => Some((i, u)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usages.len(), 2, "{chunks:?}");
+        assert!(usages[0].0 < restart_pos, "{chunks:?}");
+        assert_eq!(
+            (usages[0].1.input_tokens, usages[0].1.output_tokens),
+            (17, 0)
+        );
+        assert!(usages[1].0 > restart_pos, "{chunks:?}");
+        assert_eq!(
+            (usages[1].1.input_tokens, usages[1].1.output_tokens),
+            (20, 5)
+        );
     }
 
     #[tokio::test]
@@ -1033,6 +1384,155 @@ mod tests {
         assert!(bodies[0].contains("image_url"));
         assert!(!bodies[1].contains("image_url") && bodies[1].contains("image not shown"));
         assert!(!bodies[2].contains("image_url"));
+    }
+
+    #[tokio::test]
+    async fn compatible_provider_with_anthropic_key_and_deepseek_url_keeps_tools_and_limits() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/deepseek/v1/chat/completions"))
+            .respond_with(sse(&[
+                r#"data: {"id":"1","model":"deepseek-reasoner","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+                "data: [DONE]",
+            ]))
+            .mount(&server)
+            .await;
+        let p = new_shared();
+        *p.write().unwrap() = Some(ProviderConfig {
+            id: "openai-compatible".into(),
+            style: ProviderStyle::OpenAi,
+            base_url: format!("{}/deepseek/v1", server.uri()),
+            model: "deepseek-reasoner".into(),
+            api_key: "sk-ant-proxy-key".into(),
+        });
+        let c = EngineLlmClient::new(p);
+        let mut s = c.stream_chat(core_defined_request()).await.unwrap();
+        while s.next().await.is_some() {}
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        let names: Vec<&str> = body["tools"]
+            .as_array()
+            .expect("tools must not be stripped")
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(
+            names.contains(&"read_file") && names.contains(&"spawn_agent"),
+            "{names:?}"
+        );
+        assert_eq!(body["max_tokens"], 32_768, "{body}");
+    }
+
+    #[test]
+    fn refuses_image_input_requires_unsupported_client_error() {
+        let val = |m: &str| ClaudeHttpError::Validation {
+            field: "request".into(),
+            message: m.into(),
+        };
+        assert!(refuses_image_input(&val(
+            "Invalid content type. image_url is only supported by certain models."
+        )));
+        assert!(refuses_image_input(&val(
+            "This model does not support image input."
+        )));
+        assert!(refuses_image_input(&val(
+            "model does not support multimodal"
+        )));
+        assert!(refuses_image_input(&val("vision is not supported")));
+        assert!(refuses_image_input(&val(
+            "unknown variant `image_url`, expected `text`"
+        )));
+
+        assert!(!refuses_image_input(&val("image exceeds 5 MB")));
+        assert!(!refuses_image_input(&val("could not decode image data")));
+        assert!(!refuses_image_input(&val("image too large")));
+        assert!(!refuses_image_input(&val(
+            "unsupported image format: image/bmp"
+        )));
+        assert!(!refuses_image_input(&ClaudeHttpError::RateLimit {
+            retry_after: Some(1)
+        }));
+        assert!(!refuses_image_input(&ClaudeHttpError::Network {
+            retryable: true,
+            detail: Some("HTTP 500: vision backend down".into()),
+        }));
+        assert!(!refuses_image_input(&ClaudeHttpError::Provider {
+            provider: "http".into(),
+            message: "HTTP 413: image too large".into(),
+        }));
+    }
+
+    #[tokio::test]
+    async fn transient_image_error_retries_without_disabling_future_images() {
+        use wiremock::matchers::body_string_contains;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains("image_url"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_string(r#"{"error":{"message":"image exceeds 5 MB maximum size"}}"#),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(&[
+                r#"data: {"id":"1","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+                "data: [DONE]",
+            ]))
+            .mount(&server)
+            .await;
+        let p = new_shared();
+        *p.write().unwrap() = Some(ProviderConfig {
+            id: "custom".into(),
+            style: ProviderStyle::OpenAi,
+            base_url: format!("{}/v1", server.uri()),
+            model: "some/claude-transient-test".into(),
+            api_key: "k".into(),
+        });
+        let c = EngineLlmClient::new(p);
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "shot".into(),
+            arguments: "{}".into(),
+        };
+        let mut r = req();
+        r.messages = vec![
+            ChatMessage::user("look"),
+            ChatMessage::assistant("", vec![call]),
+            ChatMessage {
+                images: vec![pipishrimp_core::ToolImage {
+                    mime_type: "image/png".into(),
+                    data: "iVBORw0KGgo=".into(),
+                }],
+                ..ChatMessage::tool_result("c1", "[image attached]", false)
+            },
+        ];
+        for _ in 0..2 {
+            let mut s = c.stream_chat(r.clone()).await.unwrap();
+            let mut text = String::new();
+            while let Some(item) = s.next().await {
+                if let LlmChunk::Text(t) = item.expect("retry without images should succeed") {
+                    text.push_str(&t);
+                }
+            }
+            assert_eq!(text, "ok");
+        }
+        let bodies: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect();
+        // Both turns still try the image first (endpoint was NOT added to refuses_images).
+        assert_eq!(bodies.len(), 4);
+        assert!(bodies[0].contains("image_url"));
+        assert!(!bodies[1].contains("image_url"));
+        assert!(bodies[2].contains("image_url"));
+        assert!(!bodies[3].contains("image_url"));
     }
 
     #[test]

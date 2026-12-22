@@ -562,16 +562,95 @@ mod task_tip_tests {
     }
 }
 
+/// Clap rejects the argv before `run` starts. A `run --json` script still gets one result
+/// record for a bad flag combination or an invalid value. `--help` (exit 0) and plain `run`
+/// print nothing extra on stdout.
+fn finish_parse_error(e: &clap::Error) -> i32 {
+    let args: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    finish_parse_error_with(&args, e, &mut std::io::stdout())
+}
+
+fn finish_parse_error_with(args: &[String], e: &clap::Error, out: &mut impl Write) -> i32 {
+    let _ = e.print();
+    if let Some(tip) = task_tip(e) {
+        eprintln!("\n{tip}");
+    }
+    let code = e.exit_code();
+    write_run_json_usage(args, code, &clap_usage_text(e), out);
+    code
+}
+
+/// First paragraph of clap's message, without the `error:` prefix the other usage records omit.
+fn clap_usage_text(e: &clap::Error) -> String {
+    let rendered = e.to_string();
+    let mut lines = Vec::new();
+    for line in rendered.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            if !lines.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if t.starts_with("Usage:") || t.starts_with("For more information") {
+            break;
+        }
+        lines.push(t.strip_prefix("error: ").unwrap_or(t).to_string());
+    }
+    if lines.is_empty() {
+        "invalid arguments".into()
+    } else {
+        lines.join(" ")
+    }
+}
+
+/// `pipishrimp run ... --json`, including when clap rejected the rest. Global flags may precede
+/// `run`. Stops at `--`. `--json=false` does not count.
+fn is_run_json(args: &[String]) -> bool {
+    let mut saw_run = false;
+    let mut json = false;
+    for arg in args.iter().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        if !saw_run {
+            if arg == "run" {
+                saw_run = true;
+                continue;
+            }
+            if !arg.starts_with('-') {
+                return false;
+            }
+        }
+        if arg_enables_json(arg) {
+            json = true;
+        }
+    }
+    saw_run && json
+}
+
+fn arg_enables_json(arg: &str) -> bool {
+    if arg == "--json" {
+        return true;
+    }
+    let Some(v) = arg.strip_prefix("--json=") else {
+        return false;
+    };
+    !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "no")
+}
+
+fn write_run_json_usage(args: &[String], code: i32, message: &str, out: &mut impl Write) {
+    if code == EXIT_USAGE && is_run_json(args) {
+        pipishrimp_cli::headless::write_failure_record(out, code, message);
+    }
+}
+
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(e) => {
-            let _ = e.print();
-            if let Some(tip) = task_tip(&e) {
-                eprintln!("\n{tip}");
-            }
-            return ExitCode::from(e.exit_code() as u8);
-        }
+        Err(e) => return ExitCode::from(finish_parse_error(&e) as u8),
     };
     // Engine startup chatter (database paths, migrations) would corrupt the TUI
     // and pollute `run` output. Set this before the runtime spawns any threads.
@@ -661,7 +740,13 @@ async fn real_main(cli: Cli) -> i32 {
             action: Some(ConfigCmd::Export),
         }) => {
             let store = secrets::default_store();
-            let cfg = config::load().ok().flatten();
+            let cfg = match load_config_from(config::config_path().as_deref()) {
+                Ok(c) => c,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return EXIT_FAILED;
+                }
+            };
             match pipishrimp_cli::onboarding::resolve::resolve(
                 &Overrides::default(),
                 cfg.as_ref(),
@@ -1393,22 +1478,81 @@ fn resume_command(session: Option<&str>, cd: Option<&std::path::Path>) -> String
     cmd + " \"continue\""
 }
 
-fn exit_on_signal() {
-    #[cfg(unix)]
-    tokio::spawn(async {
-        use tokio::signal::unix::{signal, SignalKind};
-        let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
-            signal(SignalKind::interrupt()),
-            signal(SignalKind::terminate()),
-            signal(SignalKind::hangup()),
-        ) else {
-            return;
-        };
+/// Kill tool, acceptance and plugin children so none outlive the CLI.
+#[cfg(unix)]
+fn kill_all_children() {
+    pipishrimp_engine::tools::process_manager::kill_all();
+    pipishrimp_core::completion::acceptance::kill_running();
+    pipishrimp_plugins::supervisor::shutdown_all();
+}
+
+/// [`kill_all_children`] for the signal watchdog: the tool kill waits for a per-process lock and
+/// 100 ms between SIGTERM and SIGKILL, and the exit must come even when that hangs.
+#[cfg(unix)]
+fn kill_all_children_within(limit: std::time::Duration) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        kill_all_children();
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(limit);
+}
+
+#[cfg(unix)]
+fn exit_now(code: i32) {
+    std::process::exit(code);
+}
+
+#[cfg(unix)]
+async fn run_json_shutdown(
+    done_rx: tokio::sync::oneshot::Receiver<()>,
+    code: i32,
+    watchdog_delay: std::time::Duration,
+    kill_all: impl FnOnce(),
+    kill_bounded: impl FnOnce() + Send + 'static,
+    exit: impl Fn(i32) + Clone + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let watchdog_exit = exit.clone();
+    let watchdog = std::thread::spawn(move || {
+        if matches!(
+            stop_rx.recv_timeout(watchdog_delay),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ) {
+            kill_bounded();
+            watchdog_exit(code);
+        }
+    });
+    let _ = done_rx.await;
+    kill_all();
+    exit(code);
+    let _ = stop_tx.send(());
+    watchdog
+}
+
+#[cfg(unix)]
+fn exit_on_signal(
+    json_stop: Option<(
+        pipishrimp_cli::headless::Interrupt,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+) {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+        signal(SignalKind::hangup()),
+    ) else {
+        return;
+    };
+    tokio::spawn(async move {
         let (code, name) = tokio::select! {
             _ = int.recv() => (130, "SIGINT"),
             _ = term.recv() => (143, "SIGTERM"),
             _ = hup.recv() => (129, "SIGHUP"),
         };
+        // Kill tool/acceptance/plugin children first so none outlive the CLI.
+        kill_all_children();
         let cd = CD_USED
             .load(std::sync::atomic::Ordering::Relaxed)
             .then(|| std::env::current_dir().ok())
@@ -1422,11 +1566,32 @@ fn exit_on_signal() {
             &mut std::io::stderr(),
             format!("\ninterrupted ({name}); resume with: {resume}\n").as_bytes(),
         );
-        pipishrimp_engine::tools::process_manager::kill_all();
-        pipishrimp_core::completion::acceptance::kill_running();
-        pipishrimp_plugins::supervisor::shutdown_all();
-        std::process::exit(code);
+        if let Some((interrupt, done_rx)) = json_stop {
+            interrupt.trigger(code, name);
+            // Exit within about a second even if stdout is blocked on a single-core runtime.
+            let _ = run_json_shutdown(
+                done_rx,
+                code,
+                std::time::Duration::from_millis(700),
+                kill_all_children,
+                || kill_all_children_within(std::time::Duration::from_millis(500)),
+                exit_now,
+            )
+            .await;
+        } else {
+            kill_all_children();
+            std::process::exit(code);
+        }
     });
+}
+
+#[cfg(not(unix))]
+fn exit_on_signal(
+    _json_stop: Option<(
+        pipishrimp_cli::headless::Interrupt,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+) {
 }
 
 async fn report(f: impl std::future::Future<Output = anyhow::Result<()>>) -> i32 {
@@ -1437,6 +1602,13 @@ async fn report(f: impl std::future::Future<Output = anyhow::Result<()>>) -> i32
             EXIT_FAILED
         }
     }
+}
+
+fn load_config_from(path: Option<&std::path::Path>) -> Result<Option<config::Config>, String> {
+    let Some(p) = path else {
+        return Ok(None);
+    };
+    config::load_from(p).map_err(|e| format!("cannot read {}: {e}", p.display()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1455,13 +1627,16 @@ async fn run(
     session: pipishrimp_cli::session::SessionPick,
 ) -> i32 {
     let store = secrets::default_store();
-    let cfg = config::load().ok().flatten();
     let setup_failed = |code: i32, msg: String| {
         eprintln!("error: {msg}");
         if json {
             pipishrimp_cli::headless::write_failure_record(&mut std::io::stdout(), code, &msg);
         }
         code
+    };
+    let cfg = match load_config_from(config::config_path().as_deref()) {
+        Ok(c) => c,
+        Err(msg) => return setup_failed(EXIT_FAILED, msg),
     };
     let resolved = match resolve(
         &ov,
@@ -1474,15 +1649,49 @@ async fn run(
             return setup_failed(EXIT_USAGE, e.to_string());
         }
     };
-    exit_on_signal();
+    let (interrupt, done_tx) = if json {
+        let sig = pipishrimp_cli::headless::Interrupt::new();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        exit_on_signal(Some((sig.clone(), rx)));
+        (Some(sig), Some(tx))
+    } else {
+        exit_on_signal(None);
+        (None, None)
+    };
+    let setup_or_interrupt = |code: i32, msg: String| {
+        if let Some(sig) = interrupt
+            .as_ref()
+            .and_then(pipishrimp_cli::headless::Interrupt::get)
+        {
+            pipishrimp_cli::headless::write_interrupted_record(&mut std::io::stdout(), sig, 0);
+            return sig.code;
+        }
+        setup_failed(code, msg)
+    };
     let launcher = match default_launcher() {
         Ok(l) => l,
-        Err(e) => return setup_failed(EXIT_FAILED, e.to_string()),
+        Err(e) => {
+            let code = setup_or_interrupt(EXIT_FAILED, e.to_string());
+            drop(done_tx);
+            return code;
+        }
     };
     let transport = match launcher.launch() {
         Ok(t) => t,
-        Err(e) => return setup_failed(EXIT_FAILED, format!("could not start core: {e}")),
+        Err(e) => {
+            let code = setup_or_interrupt(EXIT_FAILED, format!("could not start core: {e}"));
+            drop(done_tx);
+            return code;
+        }
     };
+    if let Some(sig) = interrupt
+        .as_ref()
+        .and_then(pipishrimp_cli::headless::Interrupt::get)
+    {
+        pipishrimp_cli::headless::write_interrupted_record(&mut std::io::stdout(), sig, 0);
+        drop(done_tx);
+        return sig.code;
+    }
     let (client, events) = Client::connect(transport);
     let opts = RunOptions {
         json,
@@ -1504,22 +1713,43 @@ async fn run(
         session,
         append_system_prompt,
         images,
+        interrupt: interrupt.clone(),
+        pipe_check: pipishrimp_cli::headless::default_pipe_check(),
         ..RunOptions::new(prompt, permission_mode)
     };
-    run_headless(
+    let code = run_headless(
         client,
         events,
         opts,
         &mut std::io::stdout(),
         &mut std::io::stderr(),
     )
-    .await
+    .await;
+    // The turn was not cancelled: it may have started another command since the first kill, and
+    // returning from here can end the process before the signal task gets to kill again.
+    #[cfg(unix)]
+    if interrupt.as_ref().is_some_and(|i| i.get().is_some()) {
+        kill_all_children();
+    }
+    drop(done_tx);
+    code
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn load_config_from_reports_corrupt_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        assert_eq!(load_config_from(None), Ok(None));
+        assert_eq!(load_config_from(Some(&p)), Ok(None));
+        std::fs::write(&p, "provider = [broken\n").unwrap();
+        let err = load_config_from(Some(&p)).unwrap_err();
+        assert!(err.contains("cannot read"), "{err}");
+    }
 
     #[test]
     fn the_resume_command_names_the_session_and_the_cd_folder() {
@@ -1599,5 +1829,129 @@ mod tests {
                 assert!(text.contains(sub), "{shell}: {sub}");
             }
         }
+    }
+
+    /// A bad `run --json` flag combination is exit 2 and still one result record. Plain `run`
+    /// and `--help` leave stdout alone.
+    #[test]
+    fn run_json_usage_errors_print_one_result_record() {
+        let parse_out = |args: &[&str]| {
+            let err = Cli::try_parse_from(args).err().unwrap();
+            let owned: Vec<String> = args.iter().copied().map(str::to_owned).collect();
+            let mut buf = Vec::new();
+            let code = finish_parse_error_with(&owned, &err, &mut buf);
+            (code, String::from_utf8(buf).unwrap(), clap_usage_text(&err))
+        };
+        let record = |out: &str| -> serde_json::Value {
+            assert_eq!(out.trim().lines().count(), 1, "{out}");
+            serde_json::from_str(out.trim()).unwrap()
+        };
+        let (code, out, msg) = parse_out(&[
+            "pipishrimp",
+            "run",
+            "task",
+            "--json",
+            "--quiet",
+            "--verbose",
+        ]);
+        assert_eq!(code, EXIT_USAGE);
+        let v = record(&out);
+        assert_eq!(v["type"], "result");
+        assert_eq!(v["exitCode"], EXIT_USAGE);
+        assert_eq!(v["isError"], true);
+        assert_eq!(v["status"], "failed");
+        assert_eq!(v["result"], "");
+        assert!(v["sessionId"].is_null());
+        assert_eq!(v["toolCalls"].as_i64(), Some(0));
+        assert_eq!(v["error"], msg.as_str());
+        assert!(msg.contains("cannot be used with"), "conflict text: {msg}");
+
+        let (code, out, _) = parse_out(&["pipishrimp", "run", "task", "--quiet", "--verbose"]);
+        assert_eq!(code, EXIT_USAGE);
+        assert_eq!(out, "");
+
+        let (code, out, _) = parse_out(&[
+            "pipishrimp",
+            "run",
+            "task",
+            "--json=false",
+            "--quiet",
+            "--verbose",
+        ]);
+        assert_eq!(code, EXIT_USAGE);
+        assert_eq!(out, "", "--json=false is not json mode");
+
+        let (code, out, msg) =
+            parse_out(&["pipishrimp", "run", "task", "--json", "--worker-model", "x"]);
+        assert_eq!(code, EXIT_USAGE);
+        let v = record(&out);
+        assert_eq!(v["exitCode"], EXIT_USAGE);
+        assert!(
+            msg.contains("orchestrate") && v["error"] == msg.as_str(),
+            "{msg}"
+        );
+
+        let (code, out, _) = parse_out(&["pipishrimp", "run", "--json", "--help"]);
+        assert_eq!(code, 0);
+        assert_eq!(out, "");
+
+        let (code, out, _) = parse_out(&["pipishrimp", "doctor", "--json"]);
+        assert_eq!(code, EXIT_USAGE);
+        assert_eq!(out, "", "a non-run command writes no result record");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn json_shutdown_kills_children_before_exit() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        done_tx.send(()).unwrap();
+        let log_all = log.clone();
+        let log_bounded = log.clone();
+        let log_exit = log.clone();
+        let watchdog = run_json_shutdown(
+            done_rx,
+            130,
+            std::time::Duration::from_secs(5),
+            move || log_all.lock().unwrap().push("kill_all"),
+            move || log_bounded.lock().unwrap().push("kill_bounded"),
+            move |_| log_exit.lock().unwrap().push("exit"),
+        )
+        .await;
+        watchdog.join().unwrap();
+        assert_eq!(*log.lock().unwrap(), vec!["kill_all", "exit"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn json_shutdown_watchdog_kills_children_before_exit() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let (fired_tx, fired_rx) = tokio::sync::oneshot::channel();
+        let fired = Arc::new(std::sync::Mutex::new(Some(fired_tx)));
+        let log_all = log.clone();
+        let log_bounded = log.clone();
+        let log_exit = log.clone();
+        let task = tokio::spawn(run_json_shutdown(
+            done_rx,
+            143,
+            std::time::Duration::from_millis(20),
+            move || log_all.lock().unwrap().push("kill_all"),
+            move || log_bounded.lock().unwrap().push("kill_bounded"),
+            move |_| {
+                log_exit.lock().unwrap().push("exit");
+                if let Some(tx) = fired.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            },
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), fired_rx)
+            .await
+            .expect("watchdog should fire")
+            .unwrap();
+        assert_eq!(*log.lock().unwrap(), vec!["kill_bounded", "exit"]);
+        drop(done_tx);
+        let watchdog = task.await.unwrap();
+        watchdog.join().unwrap();
     }
 }

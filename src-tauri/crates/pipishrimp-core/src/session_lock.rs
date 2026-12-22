@@ -9,6 +9,17 @@ use std::path::Path;
 /// Held while a turn runs; dropping it releases the lock.
 pub struct TurnLock(#[allow(dead_code)] File);
 
+#[cfg(unix)]
+impl Drop for TurnLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        // Closing is not enough: a child process being started on another thread holds a copy of
+        // the descriptor until it execs, and the lock with it.
+        // SAFETY: a valid fd owned by `self.0`.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 fn safe(id: &str) -> String {
     id.chars()
         .map(|c| {
@@ -63,5 +74,16 @@ mod tests {
         );
         drop(first);
         assert!(try_lock(d.path(), "s1").unwrap().is_some(), "released");
+    }
+
+    #[test]
+    fn a_copied_descriptor_does_not_keep_the_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let lock = try_lock(d.path(), "s1").unwrap().unwrap();
+        // What a forked child has until it execs.
+        let copy = lock.0.try_clone().unwrap();
+        drop(lock);
+        assert!(try_lock(d.path(), "s1").unwrap().is_some(), "released");
+        drop(copy);
     }
 }

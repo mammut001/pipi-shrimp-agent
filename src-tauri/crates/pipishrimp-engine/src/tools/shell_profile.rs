@@ -162,20 +162,73 @@ pub fn normalize_windows_native_path(path: &str) -> String {
     path.to_string()
 }
 
+/// Splits `command` on unquoted `;`, `&`, `|`, `\n`, `\r` and returns the
+/// lowercased first token of each non-empty segment.
+fn segment_command_tokens(command: &str) -> Vec<String> {
+    let mut commands = Vec::new();
+    let mut chars = command.chars();
+    let mut quote: Option<char> = None;
+    let mut at_segment_start = true;
+    let mut token = String::new();
+
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if q == '"' && ch == '\\' {
+                if let Some(next) = chars.next() {
+                    if at_segment_start {
+                        token.push(next);
+                    }
+                    continue;
+                }
+            }
+            if ch == q {
+                quote = None;
+            } else if at_segment_start {
+                token.push(ch);
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            ';' | '\n' | '\r' | '|' | '&' => {
+                if at_segment_start && !token.is_empty() {
+                    commands.push(token.to_ascii_lowercase());
+                    token.clear();
+                }
+                at_segment_start = true;
+            }
+            c if c.is_ascii_whitespace() => {
+                if at_segment_start && !token.is_empty() {
+                    commands.push(token.to_ascii_lowercase());
+                    token.clear();
+                    at_segment_start = false;
+                }
+            }
+            c => {
+                if at_segment_start {
+                    token.push(c);
+                }
+            }
+        }
+    }
+    if at_segment_start && !token.is_empty() {
+        commands.push(token.to_ascii_lowercase());
+    }
+    commands
+}
+
 pub fn looks_like_bash_only_command(command: &str) -> bool {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return false;
     }
 
-    let lowered = trimmed.to_ascii_lowercase();
-    lowered.starts_with("bash ")
-        || lowered.starts_with("source ")
-        || lowered.contains(".sh")
-        || lowered.contains("./")
-        || lowered.contains(" export ")
-        || lowered.starts_with("export ")
-        || lowered.contains(" && export ")
+    // `./script.ps1` and `./tool.exe` are valid PowerShell. Only flag segments
+    // that invoke `bash`, `source`, `export`, or a `*.sh` script.
+    segment_command_tokens(trimmed)
+        .into_iter()
+        .any(|cmd| cmd == "bash" || cmd == "source" || cmd == "export" || cmd.ends_with(".sh"))
 }
 
 pub fn is_windows_tauri_build_command(command: &str) -> bool {
@@ -603,6 +656,75 @@ mod tests {
             .as_deref()
             .unwrap_or_default()
             .contains("bash-only"));
+    }
+
+    #[test]
+    fn powershell_allows_dot_slash_scripts_and_executables() {
+        for command in ["./script.ps1", "./tool.exe"] {
+            let plan = resolve_command_shell_for_platform(
+                true,
+                WindowsShellProfile::Powershell,
+                Some(r"C:\Users\Payton\project"),
+                command,
+                true,
+            )
+            .expect("plan");
+            assert!(
+                plan.blocking_message.is_none(),
+                "{command} is valid PowerShell, blocked: {:?}",
+                plan.blocking_message
+            );
+        }
+
+        // `.sh` is still bash-only even when the path also uses `./`.
+        let sh = resolve_command_shell_for_platform(
+            true,
+            WindowsShellProfile::Powershell,
+            Some(r"C:\Users\Payton\project"),
+            "./tools/smoke.sh",
+            true,
+        )
+        .expect("plan");
+        assert!(sh
+            .blocking_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("bash-only"));
+    }
+
+    #[test]
+    fn powershell_allows_arguments_and_quotes_mentioning_sh_or_export() {
+        for command in [
+            r#"git commit -m "fix deploy.sh""#,
+            r#"git grep "export default""#,
+            "ls .shared",
+            "cat deploy.sh",
+            "Export-Csv out.csv",
+            r#"echo "a && export FOO=1""#,
+        ] {
+            assert!(
+                !looks_like_bash_only_command(command),
+                "should allow: {command}"
+            );
+        }
+
+        for command in [
+            "bash tools/smoke.sh",
+            "source .env",
+            "export FOO=bar",
+            "cd app && export FOO=bar",
+            "cd app; source .env",
+            "echo ok || export FOO=bar",
+            "cat list | export FOO=bar",
+            r".\tools\smoke.sh",
+            r#""./tools/smoke.sh" arg"#,
+            r#"echo "a\"" && export FOO=1"#,
+        ] {
+            assert!(
+                looks_like_bash_only_command(command),
+                "should block: {command}"
+            );
+        }
     }
 
     #[test]

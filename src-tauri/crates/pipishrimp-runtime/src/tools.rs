@@ -296,14 +296,22 @@ impl ToolExecutor for EngineToolExecutor {
                 )))
             }
         };
-        // Lets us kill a running command when the turn is cancelled.
-        let execution_id = (call.name == "execute_command").then(|| {
+        // Lets us kill a running command or search when the turn is cancelled.
+        let execution_id = matches!(
+            call.name.as_str(),
+            "execute_command" | "search_files" | "grep_files"
+        )
+        .then(|| {
             let id = format!("cli-{}", uuid::Uuid::new_v4());
             if let Some(o) = args.as_object_mut() {
                 o.insert("executionId".into(), Value::String(id.clone()));
             }
             id
         });
+
+        if ctx.cancel.is_cancelled() {
+            return Ok(ToolOutput::error("cancelled"));
+        }
 
         let work_dir = ctx
             .work_dir
@@ -344,10 +352,14 @@ impl ToolExecutor for EngineToolExecutor {
             _ => {}
         }
 
+        if ctx.cancel.is_cancelled() {
+            return Ok(ToolOutput::error("cancelled"));
+        }
+
         // The caller may drop this future outright when the turn is cancelled, in which case the
-        // `cancelled()` branch below never runs: the guard still kills the command then. A
-        // command that already finished is simply not found.
-        let _kill_on_drop = KillOnDrop(execution_id.clone());
+        // `cancelled()` branch below never runs: the guard still kills the command then. Disarmed
+        // once the task finishes or `cancel_now` has already run so we never cancel twice.
+        let mut kill_on_drop = KillOnDrop(execution_id);
         let registry = self.registry.clone();
         let session_id = ctx.session_id.clone();
         let handle = tokio::runtime::Handle::current();
@@ -355,34 +367,50 @@ impl ToolExecutor for EngineToolExecutor {
             handle.block_on(registry.execute_with_context(&req, Some(&session_id)))
         });
 
-        tokio::select! {
-            joined = &mut task => match joined {
-                Ok(Ok(r)) => Ok(if r.is_error {
-                    ToolOutput::error(r.content)
-                } else {
-                    ToolOutput::ok(r.content)
-                }),
-                Ok(Err(e)) => Ok(ToolOutput::error(e.to_string())),
-                Err(e) => Ok(ToolOutput::error(format!("tool task failed: {e}"))),
-            },
-            _ = ctx.cancel.cancelled() => {
-                if let Some(id) = execution_id {
-                    let _ = cancel_execution(&id);
+        let joined = if matches!(call.name.as_str(), "write_file" | "edit_file") {
+            // Blocking writes cannot be aborted; wait so the core learns the real result
+            // (the core bounds this wait with WRITE_CANCEL_GRACE).
+            task.await
+        } else {
+            tokio::select! {
+                joined = &mut task => joined,
+                _ = ctx.cancel.cancelled() => {
+                    kill_on_drop.cancel_now();
+                    return Ok(ToolOutput::error("cancelled"));
                 }
-                Ok(ToolOutput::error("cancelled"))
             }
+        };
+        kill_on_drop.disarm();
+        match joined {
+            Ok(Ok(r)) => Ok(if r.is_error {
+                ToolOutput::error(r.content)
+            } else {
+                ToolOutput::ok(r.content)
+            }),
+            Ok(Err(e)) => Ok(ToolOutput::error(e.to_string())),
+            Err(e) => Ok(ToolOutput::error(format!("tool task failed: {e}"))),
         }
     }
 }
 
-/// Stops a running command (with everything it started) when dropped.
+/// Stops a running command or search (with everything it started) when dropped.
 struct KillOnDrop(Option<String>);
 
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
+impl KillOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    fn cancel_now(&mut self) {
         if let Some(id) = self.0.take() {
             let _ = cancel_execution(&id);
         }
+    }
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        self.cancel_now();
     }
 }
 
@@ -720,6 +748,108 @@ mod tests {
             .unwrap();
         assert!(o.is_error);
         assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_before_execute_never_starts_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let ex = EngineToolExecutor::new();
+        let c = ctx(dir.path());
+        c.cancel.cancel();
+        let o = ex
+            .execute(
+                &call(
+                    "execute_command",
+                    serde_json::json!({"command": format!("echo ran > {}", marker.display())}),
+                ),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(o.is_error);
+        assert_eq!(o.content, "cancelled");
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(!marker.exists(), "cancelled command must never start");
+    }
+
+    #[tokio::test]
+    async fn cancelling_search_files_before_execute_returns_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "needle\n").unwrap();
+        let ex = EngineToolExecutor::new();
+        let c = ctx(dir.path());
+        c.cancel.cancel();
+        let o = ex
+            .execute(
+                &call("search_files", serde_json::json!({"pattern": "needle"})),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(o.is_error);
+        assert_eq!(o.content, "cancelled");
+    }
+
+    #[test]
+    fn cancelling_during_queued_write_file_waits_for_real_result() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        rt.block_on(async {
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            });
+            // Wait until the sole blocking thread is held so the write stays queued.
+            entered_rx.await.unwrap();
+
+            let ex = EngineToolExecutor::new();
+            let c = ctx(dir.path());
+            let token = c.cancel.clone();
+            let write_call = call(
+                "write_file",
+                serde_json::json!({"path": "a.txt", "content": "new content"}),
+            );
+            let mut fut = ex.execute(&write_call, &c);
+
+            // Poll once so execute runs past the pre-spawn cancel checks and queues the write.
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(20), &mut fut)
+                    .await
+                    .is_err(),
+                "write should still be queued behind the blocking task"
+            );
+
+            token.cancel();
+
+            // Must keep waiting for the queued blocking write rather than returning "cancelled".
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut fut)
+                    .await
+                    .is_err(),
+                "execute must wait for the queued write instead of returning cancelled"
+            );
+
+            let _ = release_tx.send(());
+            blocker.await.unwrap();
+
+            let out = tokio::time::timeout(std::time::Duration::from_secs(5), fut)
+                .await
+                .expect("write should finish once the blocking thread is released")
+                .unwrap();
+            assert!(!out.is_error, "{}", out.content);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "new content");
+        });
     }
 }
 

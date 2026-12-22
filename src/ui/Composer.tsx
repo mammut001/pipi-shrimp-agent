@@ -9,10 +9,12 @@ import { useApp } from '@/store/app';
  */
 export function Composer({
   busy,
+  disabled = false,
   onSubmit,
   onStop,
 }: {
   busy: boolean;
+  disabled?: boolean;
   onSubmit: (text: string) => void;
   onStop: () => void;
 }) {
@@ -28,7 +30,7 @@ export function Composer({
     if (c) setText(`/${c.name}${c.hint ? ' ' : ''}`);
   };
   const send = () => {
-    if (!text.trim()) return;
+    if (disabled || !text.trim()) return;
     onSubmit(text);
     setText('');
   };
@@ -61,8 +63,9 @@ export function Composer({
         <textarea
           value={text}
           rows={Math.min(8, text.split('\n').length)}
-          placeholder="Message, or / for commands"
+          placeholder={disabled ? 'Loading session…' : 'Message, or / for commands'}
           aria-label="Message"
+          aria-busy={disabled || undefined}
           className="max-h-48 flex-1 resize-none bg-transparent text-sm outline-none"
           onChange={(e) => {
             setText(e.target.value);
@@ -70,6 +73,7 @@ export function Composer({
             setDismissed(false);
           }}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (items.length > 0) {
               if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                 e.preventDefault();
@@ -83,6 +87,7 @@ export function Composer({
                 return;
               }
               if (e.key === 'Escape') {
+                e.preventDefault();
                 setDismissed(true);
                 return;
               }
@@ -92,7 +97,7 @@ export function Composer({
                 return;
               }
             }
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+            if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault();
               send();
             }
@@ -106,7 +111,7 @@ export function Composer({
           <button
             type="button"
             onClick={send}
-            disabled={!text.trim()}
+            disabled={disabled || !text.trim()}
             className="rounded-lg bg-stone-900 px-3 py-1 text-sm text-white disabled:opacity-30"
           >
             Send

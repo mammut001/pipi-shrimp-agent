@@ -146,10 +146,10 @@ enum ReadOutcome {
     Skip(String),
 }
 
-/// Read one candidate. `root` is the outermost directory of this walk: a
+/// Read one candidate. `root`, when set, is the outermost directory of this walk: a
 /// symlink whose target escapes it is refused so a repo cannot pull in
 /// e.g. `~/.ssh/id_rsa` by naming it `AGENTS.md`.
-fn read_one(path: &Path, root: &Path, per_file: usize) -> Option<ReadOutcome> {
+fn read_one(path: &Path, root: Option<&Path>, per_file: usize) -> Option<ReadOutcome> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(_) => return None,
@@ -158,8 +158,10 @@ fn read_one(path: &Path, root: &Path, per_file: usize) -> Option<ReadOutcome> {
         let Ok(target) = fs::canonicalize(path) else {
             return Some(ReadOutcome::Skip("unresolvable symlink".into()));
         };
-        if !target.starts_with(root) {
-            return Some(ReadOutcome::Skip("symlink leaves the project".into()));
+        if let Some(root) = root {
+            if !target.starts_with(root) {
+                return Some(ReadOutcome::Skip("symlink leaves the project".into()));
+            }
         }
     }
     let meta = fs::metadata(path).ok()?;
@@ -241,7 +243,7 @@ pub fn discover(opts: &DiscoverOptions) -> Discovery {
         let root = repo_root.as_ref().unwrap_or(dir);
         for name in CONTEXT_FILE_NAMES {
             let p = dir.join(name);
-            match read_one(&p, root, opts.limits.per_file) {
+            match read_one(&p, Some(root), opts.limits.per_file) {
                 None => {}
                 Some(ReadOutcome::Skip(why)) => d.skipped.push((p, why)),
                 Some(ReadOutcome::Ok(content, bytes, truncated, mtime)) => {
@@ -266,9 +268,7 @@ pub fn discover(opts: &DiscoverOptions) -> Discovery {
     }
     if let Some(g) = &opts.global_file {
         // The global file is the user's own: it may be a symlink anywhere.
-        let groot = g.parent().unwrap_or(Path::new("/"));
-        let groot = fs::canonicalize(groot).unwrap_or_else(|_| groot.to_path_buf());
-        match read_one(g, &groot, opts.limits.per_file) {
+        match read_one(g, None, opts.limits.per_file) {
             None => {}
             Some(ReadOutcome::Skip(why)) => d.skipped.push((g.clone(), why)),
             Some(ReadOutcome::Ok(content, bytes, truncated, mtime))
@@ -637,6 +637,30 @@ mod tests {
         symlink(repo.join("docs/agents.md"), repo.join("sub/AGENTS.md")).unwrap();
         let d = discover(&opts(&e, &repo.join("sub")));
         assert!(contents(&d).contains(&"repo rules"), "{d:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn global_file_symlink_outside_config_dir_is_followed_and_dangling_skipped() {
+        use std::os::unix::fs::symlink;
+        let e = env();
+        let proj = e.home.join("p");
+        fs::create_dir_all(&proj).unwrap();
+        let dotfiles = e.home.join("dotfiles/AGENTS.md");
+        w(&dotfiles, "standing rules");
+        fs::create_dir_all(e.global.parent().unwrap()).unwrap();
+        symlink(&dotfiles, &e.global).unwrap();
+        let d = discover(&opts(&e, &proj));
+        assert_eq!(contents(&d), ["standing rules"]);
+        assert!(d.files[0].global);
+        assert!(d.skipped.is_empty(), "{d:?}");
+
+        // A dangling global symlink is still skipped cleanly.
+        fs::remove_file(&dotfiles).unwrap();
+        let d = discover(&opts(&e, &proj));
+        assert!(d.files.is_empty());
+        assert_eq!(d.skipped.len(), 1);
+        assert_eq!(d.skipped[0].1, "unresolvable symlink");
     }
 
     #[cfg(unix)]

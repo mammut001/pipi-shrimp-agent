@@ -5,11 +5,10 @@
 //! batch is applied atomically (nothing is written unless every edit is valid).
 
 use std::fs;
-use std::path::Path;
 use std::sync::Arc;
 
 use super::{ToolHandlerOutput, ToolMetadata, ToolRegistry};
-use crate::file_ops::resolve_path as resolve_tool_path;
+use crate::file_ops::{resolve_path as resolve_tool_path, write_file_atomic};
 
 pub const MAX_EDIT_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const DIFF_CONTEXT: usize = 3;
@@ -491,7 +490,7 @@ pub fn edit_file_for_tool(
 
     let updated =
         apply_edits(&original, edits).map_err(|e| fail(format!("{e} No changes were made.")))?;
-    write_atomic(&resolved, &updated, &meta).map_err(|e| fail(e.to_string()))?;
+    write_file_atomic(&resolved, updated.as_bytes()).map_err(|e| fail(e.to_string()))?;
 
     let diff = render_diff(&original, edits, path);
     Ok(format!(
@@ -500,24 +499,6 @@ pub fn edit_file_for_tool(
         if edits.len() == 1 { "" } else { "s" },
         resolved.display()
     ))
-}
-
-fn write_atomic(path: &Path, content: &str, meta: &fs::Metadata) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.pipi-edit-{}.tmp", std::process::id()));
-    let res = (|| {
-        fs::write(&tmp, content)?;
-        let _ = fs::set_permissions(&tmp, meta.permissions());
-        fs::rename(&tmp, path)
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    res
 }
 
 pub(super) fn register_edit_tool(registry: &mut ToolRegistry) {

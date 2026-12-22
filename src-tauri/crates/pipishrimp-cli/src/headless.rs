@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pipishrimp_protocol::{
@@ -49,6 +51,15 @@ pub struct RunOptions {
     pub append_system_prompt: Option<String>,
     /// `--image`: sent with the first message.
     pub images: Vec<pipishrimp_protocol::ToolImage>,
+    /// Optional signal slot (SIGINT/SIGTERM/SIGHUP); `None` ignores signals (tests).
+    pub interrupt: Option<Interrupt>,
+    /// Optional stdout close check, polled while waiting for events.
+    pub pipe_check: Option<PipeCheck>,
+    /// How often `pipe_check` runs (default: 1 s).
+    pub pipe_check_interval: Duration,
+    /// Working folder for cleaning and relativizing `filesChanged` (defaults to the session's
+    /// project folder, then the current directory).
+    pub work_dir: Option<PathBuf>,
 }
 
 impl RunOptions {
@@ -71,7 +82,141 @@ impl RunOptions {
             session: Default::default(),
             append_system_prompt: None,
             images: vec![],
+            interrupt: None,
+            pipe_check: None,
+            pipe_check_interval: Duration::from_secs(1),
+            work_dir: None,
         }
+    }
+}
+
+/// Signal received by a headless run (SIGINT/SIGTERM/SIGHUP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignalInfo {
+    pub code: i32,
+    pub name: &'static str,
+}
+
+/// Shared signal slot a headless run selects on; tests create one per test.
+#[derive(Clone)]
+pub struct Interrupt {
+    tx: tokio::sync::watch::Sender<Option<SignalInfo>>,
+    rx: tokio::sync::watch::Receiver<Option<SignalInfo>>,
+}
+
+impl Default for Interrupt {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Interrupt {
+    pub fn new() -> Self {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        Self { tx, rx }
+    }
+
+    /// Record the first signal and wake every waiter.
+    pub fn trigger(&self, code: i32, name: &'static str) {
+        self.tx.send_if_modified(|slot| {
+            if slot.is_some() {
+                false
+            } else {
+                *slot = Some(SignalInfo { code, name });
+                true
+            }
+        });
+    }
+
+    /// The signal received so far, if any.
+    pub fn get(&self) -> Option<SignalInfo> {
+        *self.rx.borrow()
+    }
+
+    /// Wait until a signal arrives (returns immediately if one already did).
+    pub async fn wait(&self) -> SignalInfo {
+        let mut rx = self.rx.clone();
+        loop {
+            if let Some(sig) = *rx.borrow_and_update() {
+                return sig;
+            }
+            if rx.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
+    }
+}
+
+/// Checks whether stdout's reader has gone away (injected in tests).
+pub type PipeCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// True when stdout (fd 1) is a pipe or socket — the only kinds whose reader can hang up.
+#[cfg(unix)]
+pub fn stdout_is_pipe_or_socket() -> bool {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `st` is valid for writes by `fstat` on fd 1.
+    if unsafe { libc::fstat(libc::STDOUT_FILENO, st.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: `fstat` returned 0, so `st` is initialized.
+    let mode = unsafe { st.assume_init().st_mode } & libc::S_IFMT;
+    mode == libc::S_IFIFO || mode == libc::S_IFSOCK
+}
+
+#[cfg(not(unix))]
+pub fn stdout_is_pipe_or_socket() -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn pipe_closed(fd: libc::c_int) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        // macOS never reports a closed reader when `events` is 0; POLLOUT makes it set POLLHUP.
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `pfd` points to a valid single-element array for `poll` with timeout 0.
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    rc > 0 && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+}
+
+/// Non-blocking check whether stdout's read end has closed (pipe/socket only).
+#[cfg(unix)]
+pub fn stdout_pipe_closed() -> bool {
+    pipe_closed(libc::STDOUT_FILENO)
+}
+
+#[cfg(not(unix))]
+pub fn stdout_pipe_closed() -> bool {
+    false
+}
+
+/// Pipe/socket close check for this process's stdout (`None` for files, terminals and non-Unix).
+pub fn default_pipe_check() -> Option<PipeCheck> {
+    stdout_is_pipe_or_socket().then(|| Arc::new(stdout_pipe_closed) as PipeCheck)
+}
+
+async fn wait_interrupt(interrupt: Option<&Interrupt>) -> SignalInfo {
+    match interrupt {
+        Some(sig) => sig.wait().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn next_pipe_tick(tick: Option<&mut tokio::time::Interval>) {
+    match tick {
+        Some(t) => {
+            t.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_grace(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -222,12 +367,19 @@ fn add_usage(
     }
 }
 
-fn settle(orch: bool, running: usize, spawned: usize, grace: &mut bool) -> bool {
+fn settle(
+    orch: bool,
+    running: usize,
+    spawned: usize,
+    grace_deadline: &mut Option<tokio::time::Instant>,
+    grace_dur: Duration,
+) -> bool {
     if !orch || spawned == 0 {
         return true;
     }
     if running == 0 {
-        *grace = true; // the core may start a continuation turn for the finished workers
+        // the core may start a continuation turn for the finished workers
+        grace_deadline.get_or_insert_with(|| tokio::time::Instant::now() + grace_dur);
     }
     false
 }
@@ -251,20 +403,34 @@ struct Reporter<'a, O: Write, E: Write> {
     notes: bool,
     /// Text written to stdout that has not been terminated by a newline yet.
     open_line: bool,
+    /// Stdout returned `BrokenPipe`; stop writing and cancel the active turn.
+    pipe_closed: bool,
 }
 
 impl<O: Write, E: Write> Reporter<'_, O, E> {
+    /// Write to stdout and note when nobody reads it any more; other errors are ignored.
+    fn put(&mut self, text: &str) {
+        if self.pipe_closed {
+            return;
+        }
+        let r = self
+            .out
+            .write_all(text.as_bytes())
+            .and_then(|_| self.out.flush());
+        if r.is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) {
+            self.pipe_closed = true;
+        }
+    }
     fn text(&mut self, s: &str) {
         if s.is_empty() {
             return;
         }
-        let _ = write!(self.out, "{s}");
-        let _ = self.out.flush();
+        self.put(s);
         self.open_line = !s.ends_with('\n');
     }
     fn close_line(&mut self) {
         if self.open_line {
-            let _ = writeln!(self.out);
+            self.put("\n");
             self.open_line = false;
         }
     }
@@ -310,6 +476,7 @@ pub async fn run_headless<O: Write, E: Write>(
         err,
         notes: human && !opts.quiet,
         open_line: false,
+        pipe_closed: false,
     };
     // A mistyped plugin command would otherwise cost a turn as plain text. Only a prompt that is
     // nothing but the word is stopped: `/preview returns a 500` is a message, and gets a hint.
@@ -334,41 +501,86 @@ pub async fn run_headless<O: Write, E: Write>(
         }
         return EXIT_USAGE;
     }
-    let sid = match session::start_with(
-        &client,
-        ClientKind::Headless,
-        vec![],
-        opts.resolved.as_ref(),
-        &opts.session,
-    )
-    .await
-    {
-        Ok((s, note)) => {
-            if let Some(n) = note.filter(|_| !opts.quiet && !opts.json) {
-                rep.error(&n);
-            }
-            s
-        }
-        Err(e) => {
-            rep.error(&format!("error: {e}"));
+    let sid = tokio::select! {
+        biased;
+        sig = wait_interrupt(opts.interrupt.as_ref()) => {
             if opts.json {
-                write_failure_record(rep.out, EXIT_FAILED, &e.to_string());
+                write_interrupted_record(rep.out, sig, started.elapsed().as_millis() as u64);
             }
-            return EXIT_FAILED;
+            return sig.code;
+        }
+        res = session::start_with(
+            &client,
+            ClientKind::Headless,
+            vec![],
+            opts.resolved.as_ref(),
+            &opts.session,
+        ) => match res {
+            Ok((s, note)) => {
+                if let Some(n) = note.filter(|_| !opts.quiet && !opts.json) {
+                    rep.error(&n);
+                }
+                s
+            }
+            Err(e) => {
+                rep.error(&format!("error: {e}"));
+                if opts.json {
+                    write_failure_record(rep.out, EXIT_FAILED, &e.to_string());
+                }
+                return EXIT_FAILED;
+            }
         }
     };
     if let Ok(mut s) = SESSION.lock() {
         *s = Some(sid.clone());
     }
+    let mut session_folder: Option<PathBuf> = None;
     if opts.session != session::SessionPick::New {
-        if let Some(msg) = session::missing_folder(&client, &sid).await {
-            rep.error(&format!("error: {msg}"));
-            if opts.json {
-                write_failure_record(rep.out, EXIT_USAGE, &msg);
+        let sessions = tokio::select! {
+            biased;
+            sig = wait_interrupt(opts.interrupt.as_ref()) => {
+                if opts.json {
+                    let _ = RunRecord {
+                        session_id: Some(&sid),
+                        exit_code: sig.code,
+                        status: "interrupted".to_string(),
+                        error: Some(format!("interrupted ({})", sig.name)),
+                        result: "",
+                        files_changed: &[],
+                        tool_calls: 0,
+                        usage: None,
+                        cost_usd: None,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    }
+                    .write(rep.out);
+                }
+                return sig.code;
             }
-            return EXIT_USAGE;
+            res = client.session_list() => res.ok(),
+        };
+        if let Some(folder) = sessions
+            .and_then(|list| list.into_iter().find(|s| s.session_id == sid))
+            .and_then(|s| s.project_folder)
+            .filter(|f| !f.is_empty())
+        {
+            if !Path::new(&folder).is_dir() {
+                let msg = format!(
+                    "session {sid} works in {folder}, which no longer exists; restore that folder or start a new session"
+                );
+                rep.error(&format!("error: {msg}"));
+                if opts.json {
+                    write_failure_record(rep.out, EXIT_USAGE, &msg);
+                }
+                return EXIT_USAGE;
+            }
+            session_folder = Some(PathBuf::from(folder));
         }
     }
+    let work_dir = opts
+        .work_dir
+        .clone()
+        .or(session_folder)
+        .or_else(|| std::env::current_dir().ok());
     // Repo-supplied context is untrusted: say which files are being used.
     if !opts.quiet {
         for line in opts.context.notices() {
@@ -440,7 +652,29 @@ pub async fn run_headless<O: Write, E: Write>(
     };
     let mut first = build_params(&prompt);
     first.images = opts.images.clone();
-    if let Err(e) = client.turn_send(first).await {
+    let send_res = tokio::select! {
+        biased;
+        sig = wait_interrupt(opts.interrupt.as_ref()) => {
+            if opts.json {
+                let _ = RunRecord {
+                    session_id: Some(&sid),
+                    exit_code: sig.code,
+                    status: "interrupted".to_string(),
+                    error: Some(format!("interrupted ({})", sig.name)),
+                    result: "",
+                    files_changed: &[],
+                    tool_calls: 0,
+                    usage: None,
+                    cost_usd: None,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                }
+                .write(rep.out);
+            }
+            return sig.code;
+        }
+        res = client.turn_send(first) => res,
+    };
+    if let Err(e) = send_res {
         rep.error(&format!("error: {e}"));
         if opts.json {
             write_failure_record(rep.out, EXIT_FAILED, &e.to_string());
@@ -455,7 +689,7 @@ pub async fn run_headless<O: Write, E: Write>(
     let mut pending: HashMap<String, (String, String)> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     let (mut spawned, mut running) = (0usize, 0usize);
-    let mut grace = false;
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
     let mut cost: Option<CostSplit> = None;
     // `--goal`: the text of the turn in progress, the turns taken, and why the loop ended.
     let mut reply = String::new();
@@ -466,28 +700,83 @@ pub async fn run_headless<O: Write, E: Write>(
     // The last non-empty text block, for -q when the answer is followed by one more tool call
     // (a plan update, say) and the closing message has no text.
     let mut last_block = String::new();
-    let mut write_paths: HashMap<String, String> = HashMap::new();
+    let mut write_paths: HashMap<(String, String), String> = HashMap::new();
     let mut files_changed: Vec<String> = Vec::new();
     let mut tool_calls = 0usize;
     // The repair round of `--accept` asks for a [[DELIVERY]] block: it is for the gate, not the reader.
     let mut delivery = pipishrimp_core::completion::DeliveryFilter::default();
-    // Why the gate rejected the run, for the --json record.
-    let mut rejection: Option<String> = None;
+    // Why the run failed (rejection, core error, or early EOF), for the --json record.
+    let mut failure_reason: Option<String> = None;
+    let mut pipe_closed = false;
+    let mut interrupted: Option<SignalInfo> = None;
+    let mut pipe_tick = opts.pipe_check.as_ref().map(|_| {
+        let interval = opts.pipe_check_interval.max(Duration::from_millis(1));
+        let mut t = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        t
+    });
     'turns: loop {
         loop {
-            let next = if grace {
-                match tokio::time::timeout(opts.orchestrate_grace, events.recv()).await {
-                    Ok(e) => e,
-                    Err(_) => break, // no continuation turn came
+            let env = tokio::select! {
+                biased;
+                sig = wait_interrupt(opts.interrupt.as_ref()) => {
+                    interrupted = Some(sig);
+                    break 'turns;
                 }
-            } else {
-                events.recv().await
+                _ = next_pipe_tick(pipe_tick.as_mut()) => {
+                    if opts.pipe_check.as_ref().is_some_and(|check| check()) {
+                        rep.pipe_closed = true;
+                        let _ = client.turn_cancel(&sid, None).await;
+                        pipe_closed = true;
+                        break 'turns;
+                    }
+                    continue;
+                }
+                next = events.recv() => match next {
+                    Some(env) => env,
+                    None => break,
+                },
+                // After the events: one that is already here beats a deadline that just passed.
+                _ = wait_grace(grace_deadline) => {
+                    break; // no continuation turn came
+                }
             };
-            let Some(env) = next else { break };
             if opts.json {
                 if let Ok(line) = json_event_line(&env) {
-                    let _ = writeln!(rep.out, "{line}");
+                    rep.put(&format!("{line}\n"));
+                    if rep.pipe_closed {
+                        let _ = client.turn_cancel(&sid, None).await;
+                        pipe_closed = true;
+                        break 'turns;
+                    }
                 }
+            }
+            // Track written files across all sessions (including orchestrator workers), keyed by
+            // (session_id, call_id) so ids from different sessions never collide.
+            match &env.event {
+                Event::ToolCall { tool } => {
+                    if let Some(p) = written_path(&tool.name, &tool.arguments, work_dir.as_deref())
+                    {
+                        write_paths.insert((env.session_id.clone(), tool.id.clone()), p);
+                    }
+                }
+                Event::ToolResult {
+                    id,
+                    content,
+                    is_error,
+                    ..
+                } => {
+                    let (call_failed, _) = tool_outcome(content, *is_error);
+                    if let Some(p) = write_paths
+                        .remove(&(env.session_id.clone(), id.clone()))
+                        .filter(|_| !call_failed)
+                    {
+                        if !files_changed.contains(&p) {
+                            files_changed.push(p);
+                        }
+                    }
+                }
+                _ => {}
             }
             // A worker's own events flow under its own session id: not part of this run's output.
             if env.session_id != sid {
@@ -508,7 +797,7 @@ pub async fn run_headless<O: Write, E: Write>(
                     last_text.clear();
                     last_block.clear();
                 }
-                grace = false;
+                grace_deadline = None;
                 finished = false;
             }
             match env.event {
@@ -534,7 +823,9 @@ pub async fn run_headless<O: Write, E: Write>(
                         &agent_id, status, elapsed_ms, cost_usd,
                     ));
                     if running == 0 && finished && orch {
-                        grace = true;
+                        grace_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + opts.orchestrate_grace
+                        });
                     }
                 }
                 Event::CostUpdate {
@@ -576,9 +867,6 @@ pub async fn run_headless<O: Write, E: Write>(
                     last_text.clear();
                     tool_calls += 1;
                     calls_seen.store(tool_calls, std::sync::atomic::Ordering::Relaxed);
-                    if let Some(p) = written_path(&tool.name, &tool.arguments) {
-                        write_paths.insert(tool.id.clone(), p);
-                    }
                     order.push(tool.id.clone());
                     let name = crate::tui::tools::short_tool_name(&tool.name).to_string();
                     if name == "execute_command" {
@@ -601,11 +889,6 @@ pub async fn run_headless<O: Write, E: Write>(
                         .unwrap_or_else(|| ("tool".into(), String::new()));
                     order.retain(|x| x != &id);
                     let (failed, msg) = tool_outcome(&content, is_error);
-                    if let Some(p) = write_paths.remove(&id).filter(|_| !failed) {
-                        if !files_changed.contains(&p) {
-                            files_changed.push(p);
-                        }
-                    }
                     let mark = if failed { "\u{2717}" } else { "\u{2713}" };
                     let mut line = format!("  {mark} {name}");
                     if !summary.is_empty() {
@@ -682,8 +965,18 @@ pub async fn run_headless<O: Write, E: Write>(
                             tool.name, opts.permission_mode
                         ));
                     }
-                    if let Err(e) = client.permission_respond(&request_id, d).await {
-                        rep.error(&format!("error: {e}"));
+                    let perm_res = tokio::select! {
+                        biased;
+                        sig = wait_interrupt(opts.interrupt.as_ref()) => {
+                            interrupted = Some(sig);
+                            break 'turns;
+                        }
+                        res = client.permission_respond(&request_id, d) => res,
+                    };
+                    if let Err(e) = perm_res {
+                        let msg = e.to_string();
+                        rep.error(&format!("error: {msg}"));
+                        failure_reason = Some(msg);
                         failed = true;
                         break;
                     }
@@ -715,7 +1008,7 @@ pub async fn run_headless<O: Write, E: Write>(
                                 if d.contains("timed out (") {
                                     rep.error("hint: give the command longer with --accept-timeout <secs>");
                                 }
-                                rejection = Some(d.to_string());
+                                failure_reason = Some(d.to_string());
                             }
                         }
                         _ => {}
@@ -729,6 +1022,9 @@ pub async fn run_headless<O: Write, E: Write>(
                     // `--accept` still failing after the repair turns ends the turn with an
                     // error; the run is a rejection and is reported as one.
                     if matches!(state, Some(CompletionState::Rejected)) {
+                        if failure_reason.is_none() {
+                            failure_reason = Some(error);
+                        }
                         finished = true;
                         break;
                     }
@@ -746,6 +1042,7 @@ pub async fn run_headless<O: Write, E: Write>(
                             rep.error("hint: raise the limit with --max-rounds N; a run that loops for no reason is better narrowed down.");
                         }
                     }
+                    failure_reason = Some(error);
                     failed = true;
                     finished = true;
                     break;
@@ -762,24 +1059,55 @@ pub async fn run_headless<O: Write, E: Write>(
                             state,
                             Some(CompletionState::Accepted | CompletionState::Rejected)
                         ))
-                        && settle(orch, running, spawned, &mut grace)
+                        && settle(
+                            orch,
+                            running,
+                            spawned,
+                            &mut grace_deadline,
+                            opts.orchestrate_grace,
+                        )
                     {
                         break;
                     }
                 }
                 _ => {}
             }
+            if rep.pipe_closed {
+                let _ = client.turn_cancel(&sid, None).await;
+                pipe_closed = true;
+                break 'turns;
+            }
             if matches!(
                 state,
                 Some(CompletionState::Accepted | CompletionState::Rejected)
             ) && finished
-                && settle(orch, running, spawned, &mut grace)
+                && settle(
+                    orch,
+                    running,
+                    spawned,
+                    &mut grace_deadline,
+                    opts.orchestrate_grace,
+                )
             {
                 break;
             }
         }
+        if let Some(sig) = opts.interrupt.as_ref().and_then(Interrupt::get) {
+            interrupted = Some(sig);
+            break 'turns;
+        }
         // `--goal`: a finished turn that does not report the goal as met is followed by another.
-        let Some(goal) = opts.goal.as_deref().filter(|_| finished && !failed) else {
+        // Wait for `--accept` to settle so an unconfirmed acceptance can never report "goal met".
+        let accept_settled = opts.accept.is_empty()
+            || matches!(
+                state,
+                Some(CompletionState::Accepted | CompletionState::Rejected)
+            );
+        let Some(goal) = opts
+            .goal
+            .as_deref()
+            .filter(|_| finished && !failed && accept_settled)
+        else {
             break 'turns;
         };
         let rejected = matches!(state, Some(CompletionState::Rejected));
@@ -801,12 +1129,19 @@ pub async fn run_headless<O: Write, E: Write>(
                 last_block.clear();
                 state = None;
                 finished = false;
-                grace = false;
-                if let Err(e) = client
-                    .turn_send_after_turn(build_params(&next_prompt))
-                    .await
-                {
-                    rep.error(&format!("error: {e}"));
+                grace_deadline = None;
+                let send_res = tokio::select! {
+                    biased;
+                    sig = wait_interrupt(opts.interrupt.as_ref()) => {
+                        interrupted = Some(sig);
+                        break 'turns;
+                    }
+                    res = client.turn_send_after_turn(build_params(&next_prompt)) => res,
+                };
+                if let Err(e) = send_res {
+                    let msg = e.to_string();
+                    rep.error(&format!("error: {msg}"));
+                    failure_reason = Some(msg);
                     failed = true;
                     break 'turns;
                 }
@@ -817,10 +1152,18 @@ pub async fn run_headless<O: Write, E: Write>(
             }
         }
     }
-    if human {
-        rep.text(&delivery.finish());
-        rep.close_line();
+    if pipe_closed {
+        return EXIT_FAILED;
     }
+    let estimate_cost = |cost: &Option<CostSplit>,
+                         usage: &Option<pipishrimp_protocol::TokenUsage>| {
+        cost.as_ref()
+            .map(|c| c.orchestrator_usd + c.workers_usd)
+            .or_else(|| {
+                let u = usage.as_ref()?;
+                Some(crate::cost::list_price(u.model.as_deref()?)?.usage_cost_usd(u))
+            })
+    };
     // The answer as a person or a script gets it: without the gate's and the goal's control text.
     let shown = |text: &str| {
         let mut t = text.to_string();
@@ -832,6 +1175,32 @@ pub async fn run_headless<O: Write, E: Write>(
         }
         t
     };
+    if let Some(sig) = interrupted.or_else(|| opts.interrupt.as_ref().and_then(Interrupt::get)) {
+        if opts.json {
+            let answer = shown(&last_text);
+            let _ = RunRecord {
+                session_id: Some(&sid),
+                exit_code: sig.code,
+                status: "interrupted".to_string(),
+                error: Some(format!("interrupted ({})", sig.name)),
+                result: &answer,
+                files_changed: &files_changed,
+                tool_calls,
+                usage: usage.as_ref(),
+                cost_usd: estimate_cost(&cost, &usage),
+                duration_ms: started.elapsed().as_millis() as u64,
+            }
+            .write(rep.out);
+        }
+        return sig.code;
+    }
+    if human {
+        rep.text(&delivery.finish());
+        rep.close_line();
+        if rep.pipe_closed {
+            return EXIT_FAILED;
+        }
+    }
     // Quiet mode: stdout carries only the final answer.
     if opts.quiet && human {
         let mut answer = shown(last_text.trim());
@@ -840,7 +1209,10 @@ pub async fn run_headless<O: Write, E: Write>(
         }
         let answer = answer.trim();
         if !answer.is_empty() {
-            let _ = writeln!(rep.out, "{answer}");
+            rep.put(&format!("{answer}\n"));
+            if rep.pipe_closed {
+                return EXIT_FAILED;
+            }
         }
     }
     // Calls that never reported a result (e.g. cancelled).
@@ -856,30 +1228,28 @@ pub async fn run_headless<O: Write, E: Write>(
     if answer.trim().is_empty() && !failed {
         answer = shown(&last_block);
     }
-    let record = |code: i32, status: &str| RunRecord {
-        session_id: &sid,
+    let record = |code: i32, status: &str, error: Option<String>| RunRecord {
+        session_id: Some(&sid),
         exit_code: code,
         status: status.to_string(),
-        error: rejection.as_deref().filter(|_| code != EXIT_OK),
+        error: error.filter(|_| code != EXIT_OK),
         result: &answer,
         files_changed: &files_changed,
         tool_calls,
         usage: usage.as_ref(),
-        cost_usd: cost
-            .as_ref()
-            .map(|c| c.orchestrator_usd + c.workers_usd)
-            .or_else(|| {
-                let u = usage.as_ref()?;
-                Some(crate::cost::list_price(u.model.as_deref()?)?.usage_cost_usd(u))
-            }),
+        cost_usd: estimate_cost(&cost, &usage),
         duration_ms: started.elapsed().as_millis() as u64,
     };
     if failed || !finished {
         if !finished && !failed {
-            rep.error("error: core closed before the turn completed");
+            let msg = "core closed before the turn completed";
+            rep.error(&format!("error: {msg}"));
+            if failure_reason.is_none() {
+                failure_reason = Some(msg.to_string());
+            }
         }
         if opts.json {
-            record(EXIT_FAILED, "failed").write(rep.out);
+            let _ = record(EXIT_FAILED, "failed", failure_reason.clone()).write(rep.out);
         }
         return EXIT_FAILED;
     }
@@ -899,9 +1269,10 @@ pub async fn run_headless<O: Write, E: Write>(
         Some(CompletionState::Rejected) => (EXIT_FAILED, "rejected".to_string()),
         Some(CompletionState::Accepted) => (EXIT_OK, "accepted".to_string()),
         _ if !opts.accept.is_empty() => {
-            rep.error("error: acceptance was not confirmed");
+            let msg = "acceptance was not confirmed";
+            rep.error(&format!("error: {msg}"));
             if opts.json {
-                record(EXIT_FAILED, "unconfirmed").write(rep.out);
+                let _ = record(EXIT_FAILED, "unconfirmed", Some(msg.into())).write(rep.out);
             }
             return EXIT_FAILED;
         }
@@ -950,8 +1321,8 @@ pub async fn run_headless<O: Write, E: Write>(
         rep.error(&label);
     }
     rep.note(&summary);
-    if opts.json {
-        record(code, &label).write(rep.out);
+    if opts.json && !record(code, &label, failure_reason.clone()).write(rep.out) {
+        return EXIT_FAILED;
     }
     code
 }
@@ -977,25 +1348,72 @@ pub fn write_failure_record(out: &mut impl Write, exit_code: i32, error: &str) {
     let _ = out.flush();
 }
 
-/// Path a `write_file` / `edit_file` call writes (as the model gave it).
-fn written_path(tool: &str, arguments: &str) -> Option<String> {
-    let short = crate::tui::tools::short_tool_name(tool);
-    if !matches!(short, "write_file" | "edit_file") {
-        return None;
+/// The `--json` result record when a signal arrived before the run had a session.
+pub fn write_interrupted_record(out: &mut impl Write, sig: SignalInfo, duration_ms: u64) {
+    let _ = RunRecord {
+        session_id: None,
+        exit_code: sig.code,
+        status: "interrupted".to_string(),
+        error: Some(format!("interrupted ({})", sig.name)),
+        result: "",
+        files_changed: &[],
+        tool_calls: 0,
+        usage: None,
+        cost_usd: None,
+        duration_ms,
     }
-    let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
-    ["path", "file_path", "filePath"]
-        .iter()
-        .find_map(|k| v.get(*k)?.as_str())
-        .map(str::to_string)
+    .write(out);
+}
+
+/// Resolve `.` and `..` lexically without touching the filesystem.
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(c.as_os_str());
+                }
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                out.push(c.as_os_str());
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+/// Path a `write_file` / `edit_file` call writes, resolved against `work_dir`, cleaned lexically,
+/// and made relative to `work_dir` when it lies inside it.
+fn written_path(tool: &str, arguments: &str, work_dir: Option<&Path>) -> Option<String> {
+    let short = crate::tui::tools::short_tool_name(tool);
+    let base_str = work_dir.and_then(Path::to_str);
+    let resolved = pipishrimp_core::checkpoint::written_file(short, arguments, base_str)?;
+    let clean = normalize_path(&resolved);
+    if let Some(base) = work_dir.map(normalize_path) {
+        if let Ok(rel) = clean.strip_prefix(&base) {
+            if !rel.as_os_str().is_empty() {
+                return Some(rel.to_string_lossy().into_owned());
+            }
+            return None;
+        }
+    }
+    Some(clean.to_string_lossy().into_owned())
 }
 
 /// The last line of `run --json`: one object a script can read without replaying the events.
 struct RunRecord<'a> {
-    session_id: &'a str,
+    session_id: Option<&'a str>,
     exit_code: i32,
     status: String,
-    error: Option<&'a str>,
+    error: Option<String>,
     result: &'a str,
     files_changed: &'a [String],
     tool_calls: usize,
@@ -1005,7 +1423,8 @@ struct RunRecord<'a> {
 }
 
 impl RunRecord<'_> {
-    fn write(&self, out: &mut impl Write) {
+    /// Returns `false` when stdout returned `BrokenPipe`.
+    fn write(&self, out: &mut impl Write) -> bool {
         let mut v = serde_json::json!({
             "type": "result",
             "sessionId": self.session_id,
@@ -1019,11 +1438,14 @@ impl RunRecord<'_> {
             "costUsd": self.cost_usd,
             "durationMs": self.duration_ms,
         });
-        if let Some(e) = self.error {
+        if let Some(e) = self.error.as_deref() {
             v["error"] = e.into();
         }
-        let _ = writeln!(out, "{v}");
-        let _ = out.flush();
+        if matches!(writeln!(out, "{v}"), Err(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe)
+        {
+            return false;
+        }
+        !matches!(out.flush(), Err(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe)
     }
 }
 
@@ -1356,6 +1778,132 @@ mod tests {
             (Some("result"), Some(1))
         );
         assert_eq!(last["isError"], true);
+        assert_eq!(last["error"], "model request failed: 401");
+    }
+
+    #[tokio::test]
+    async fn early_eof_includes_error_in_json_result_record() {
+        let (t, _rec) = mock::spawn_closing(vec![text("half")]);
+        let (c, ev) = Client::connect(Box::new(t));
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let opts = RunOptions {
+            json: true,
+            ..RunOptions::new("go", PermissionMode::AllowAll)
+        };
+        assert_eq!(run_headless(c, ev, opts, &mut o, &mut e).await, EXIT_FAILED);
+        let out = String::from_utf8(o).unwrap();
+        let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(last["status"], "failed");
+        assert_eq!(last["isError"], true);
+        assert_eq!(last["error"], "core closed before the turn completed");
+    }
+
+    #[tokio::test]
+    async fn goal_with_accept_fails_when_acceptance_never_confirms() {
+        for script in [
+            vec![
+                text("done\nGOAL MET"),
+                Event::TurnComplete { token_usage: None },
+            ],
+            vec![
+                text("done\nGOAL MET"),
+                Event::TurnComplete { token_usage: None },
+                Event::CompletionUpdate {
+                    state: CompletionState::Verifying,
+                    detail: None,
+                },
+            ],
+        ] {
+            let (t, _rec) = mock::spawn_closing(script);
+            let (c, ev) = Client::connect(Box::new(t));
+            let (mut o, mut e) = (Vec::new(), Vec::new());
+            let opts = RunOptions {
+                json: true,
+                accept: vec!["cargo test".into()],
+                goal: Some("tests pass".into()),
+                ..RunOptions::new("go", PermissionMode::AllowAll)
+            };
+            assert_eq!(run_headless(c, ev, opts, &mut o, &mut e).await, EXIT_FAILED);
+            let err = String::from_utf8(e).unwrap();
+            assert!(err.contains("acceptance was not confirmed"), "{err}");
+            let out = String::from_utf8(o).unwrap();
+            let last: serde_json::Value =
+                serde_json::from_str(out.lines().last().unwrap()).unwrap();
+            assert_eq!(last["status"], "unconfirmed", "{last}");
+            assert_eq!(last["isError"], true);
+            assert_eq!(last["error"], "acceptance was not confirmed");
+        }
+    }
+
+    struct BrokenPipeWriter;
+    impl Write for BrokenPipeWriter {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_stdout_cancels_turn_and_exits_nonzero_for_text_and_json() {
+        for json in [false, true] {
+            let (t, rec) = mock::spawn(vec![
+                text("first"),
+                Event::PermissionRequest {
+                    request_id: "p1".into(),
+                    tool: ToolCall {
+                        id: "c1".into(),
+                        name: "bash".into(),
+                        arguments: "{}".into(),
+                    },
+                    risk: RiskLevel::Low,
+                    suggested_scope: None,
+                },
+                Event::TurnComplete { token_usage: None },
+            ]);
+            let (c, ev) = Client::connect(Box::new(t));
+            let (mut o, mut e) = (BrokenPipeWriter, Vec::new());
+            let opts = RunOptions {
+                json,
+                ..RunOptions::new("go", PermissionMode::AllowAll)
+            };
+            let code = run_headless(c, ev, opts, &mut o, &mut e).await;
+            assert_ne!(code, EXIT_OK, "json={json}");
+            let methods: Vec<String> = rec.lock().unwrap().iter().map(|(m, _)| m.clone()).collect();
+            assert!(
+                methods.contains(&"turn.cancel".to_string()),
+                "json={json}, methods={methods:?}"
+            );
+            assert!(
+                !methods.contains(&"permission.respond".to_string()),
+                "must stop before answering later events: json={json}, methods={methods:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_stderr_does_not_stop_the_run() {
+        let (t, rec) = mock::spawn(vec![
+            call("t1", "read_file", r#"{"path":"a"}"#),
+            result("t1", "ok", false),
+            text("done"),
+            Event::TurnComplete { token_usage: None },
+        ]);
+        let (c, ev) = Client::connect(Box::new(t));
+        let (mut o, mut e) = (Vec::new(), BrokenPipeWriter);
+        let code = run_headless(
+            c,
+            ev,
+            RunOptions::new("go", PermissionMode::AllowAll),
+            &mut o,
+            &mut e,
+        )
+        .await;
+        assert_eq!(code, EXIT_OK);
+        assert_eq!(String::from_utf8(o).unwrap(), "done\n");
+        let methods: Vec<String> = rec.lock().unwrap().iter().map(|(m, _)| m.clone()).collect();
+        assert!(!methods.contains(&"turn.cancel".to_string()), "{methods:?}");
     }
 
     #[tokio::test]
@@ -1406,6 +1954,7 @@ mod tests {
         assert_eq!(code, EXIT_FAILED);
         let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
         assert_eq!(last["status"], "failed");
+        assert_eq!(last["error"], "exceeded max tool rounds (50)");
         assert_eq!(last["usage"]["inputTokens"], 120_000, "{last}");
         assert!(last["costUsd"].as_f64().is_some_and(|c| c > 0.0), "{last}");
     }
@@ -2126,6 +2675,716 @@ more",
         )
         .await;
         assert!(!err.contains('\u{2248}'), "{err}");
+    }
+
+    struct NotifyWriter {
+        buf: Arc<std::sync::Mutex<Vec<u8>>>,
+        needle: &'static str,
+        notify: Arc<tokio::sync::Notify>,
+        fired: bool,
+    }
+
+    impl Write for NotifyWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if let Ok(mut b) = self.buf.lock() {
+                b.extend_from_slice(data);
+                if !self.fired && String::from_utf8_lossy(&b).contains(self.needle) {
+                    self.fired = true;
+                    self.notify.notify_one();
+                }
+            }
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn normalize_path_cleans_dot_segments_lexically() {
+        assert_eq!(
+            normalize_path(Path::new("/a/./b/../c")),
+            PathBuf::from("/a/c")
+        );
+        assert_eq!(
+            normalize_path(Path::new("/../../etc")),
+            PathBuf::from("/etc")
+        );
+        assert_eq!(normalize_path(Path::new("a/b/../c")), PathBuf::from("a/c"));
+        assert_eq!(normalize_path(Path::new("../a")), PathBuf::from("../a"));
+        assert_eq!(normalize_path(Path::new(".")), PathBuf::from("."));
+        assert_eq!(
+            written_path("write_file", r#"{"path":""}"#, Some(Path::new("/w"))),
+            None
+        );
+        assert_eq!(
+            written_path(
+                "write_file",
+                r#"{"path":"~note.txt"}"#,
+                Some(Path::new("/w"))
+            ),
+            Some("~note.txt".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn files_changed_deduplicates_spellings_and_cleans_paths() {
+        let work = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let abs_n = work.path().join("n.txt").to_string_lossy().into_owned();
+        let outside = outside_dir.path().join("ext.txt");
+        let outside_str = outside.to_string_lossy().into_owned();
+        let expected_outside = normalize_path(&outside).to_string_lossy().into_owned();
+
+        let script = move || {
+            vec![
+                call("c0", "write_file", r#"{"path":"b.txt","content":"1"}"#),
+                result("c0", "ok", false),
+                call("c1", "write_file", r#"{"path":"n.txt","content":"1"}"#),
+                result("c1", "ok", false),
+                call(
+                    "c2",
+                    "write_file",
+                    &serde_json::json!({ "path": abs_n, "content": "2" }).to_string(),
+                ),
+                result("c2", "ok", false),
+                call(
+                    "c3",
+                    "edit_file",
+                    r#"{"path":"./n.txt","old_text":"2","new_text":"3"}"#,
+                ),
+                result("c3", "ok", false),
+                call(
+                    "c4",
+                    "write_file",
+                    r#"{"path":"sub/../n.txt","content":"4"}"#,
+                ),
+                result("c4", "ok", false),
+                call("c5", "write_file", r#"{"path":"~note.txt","content":"5"}"#),
+                result("c5", "ok", false),
+                call(
+                    "c6",
+                    "write_file",
+                    &serde_json::json!({ "path": outside_str, "content": "6" }).to_string(),
+                ),
+                result("c6", "ok", false),
+                call("c7", "write_file", r#"{"path":"./b.txt","content":"2"}"#),
+                result("c7", "ok", false),
+                call(
+                    "c8",
+                    "write_file",
+                    r#"{"path":"~/home_note.txt","content":"7"}"#,
+                ),
+                result("c8", "ok", false),
+                usage(1, 1),
+            ]
+        };
+        let mut expected = vec![
+            "b.txt".to_string(),
+            "n.txt".to_string(),
+            "~note.txt".to_string(),
+            expected_outside,
+        ];
+        if let Some(h) = written_path(
+            "write_file",
+            r#"{"path":"~/home_note.txt"}"#,
+            Some(work.path()),
+        ) {
+            expected.push(h);
+        }
+
+        for json in [true, false] {
+            let (t, _) = mock::spawn(script());
+            let (c, ev) = Client::connect(Box::new(t));
+            let (mut o, mut e) = (Vec::new(), Vec::new());
+            let opts = RunOptions {
+                json,
+                work_dir: Some(work.path().to_path_buf()),
+                ..RunOptions::new("go", PermissionMode::AllowAll)
+            };
+            assert_eq!(run_headless(c, ev, opts, &mut o, &mut e).await, EXIT_OK);
+            if json {
+                let out = String::from_utf8(o).unwrap();
+                let last: serde_json::Value =
+                    serde_json::from_str(out.lines().last().unwrap()).unwrap();
+                assert_eq!(last["filesChanged"], serde_json::json!(expected));
+            } else {
+                let err = String::from_utf8(e).unwrap();
+                assert!(
+                    err.contains(&format!("  files changed: {}", expected.join(", "))),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_writes_are_listed_without_leaking_other_worker_events() {
+        let work = tempfile::tempdir().unwrap();
+        let o = |e| (None, e);
+        let w = |e| (Some("w1".to_string()), e);
+        let script = || {
+            vec![
+                o(started("a1", "w1")),
+                w(call(
+                    "wt1",
+                    "write_file",
+                    r#"{"path":"./from_worker.rs","content":"x"}"#,
+                )),
+                w(result("wt1", "ok", false)),
+                w(call(
+                    "wt2",
+                    "write_file",
+                    r#"{"path":"worker_failed.rs","content":"x"}"#,
+                )),
+                w(result("wt2", "denied", true)),
+                w(text("WORKER SECRET TEXT")),
+                w(usage(999, 888)),
+                o(finished("a1", AgentStatus::Done)),
+                o(text("main answer")),
+                o(usage(10, 5)),
+            ]
+        };
+
+        let (t, _) = mock::spawn_sessions(script());
+        let (c, ev) = Client::connect(Box::new(t));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let opts = RunOptions {
+            json: true,
+            orchestrator: Some(OrchestratorConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            orchestrate_grace: Duration::from_millis(50),
+            work_dir: Some(work.path().to_path_buf()),
+            ..RunOptions::new("go", PermissionMode::AllowAll)
+        };
+        assert_eq!(run_headless(c, ev, opts, &mut out, &mut err).await, EXIT_OK);
+        let out = String::from_utf8(out).unwrap();
+        let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(last["filesChanged"], serde_json::json!(["from_worker.rs"]));
+        assert_eq!(last["toolCalls"], 0);
+        assert_eq!(last["usage"]["inputTokens"], 10);
+        assert_eq!(last["usage"]["outputTokens"], 5);
+        assert_eq!(last["result"], "main answer");
+
+        let (t, _) = mock::spawn_sessions(script());
+        let (c, ev) = Client::connect(Box::new(t));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let opts = RunOptions {
+            orchestrator: Some(OrchestratorConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            orchestrate_grace: Duration::from_millis(50),
+            work_dir: Some(work.path().to_path_buf()),
+            ..RunOptions::new("go", PermissionMode::AllowAll)
+        };
+        assert_eq!(run_headless(c, ev, opts, &mut out, &mut err).await, EXIT_OK);
+        let out = String::from_utf8(out).unwrap();
+        let err = String::from_utf8(err).unwrap();
+        assert!(!out.contains("WORKER SECRET TEXT"), "{out}");
+        assert!(!err.contains("write_file from_worker"), "{err}");
+        assert!(err.contains("  files changed: from_worker.rs"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn same_tool_call_id_in_different_sessions_do_not_collide() {
+        let work = tempfile::tempdir().unwrap();
+        let o = |e| (None, e);
+        let w = |e| (Some("w1".to_string()), e);
+
+        for (main_err, worker_err, expected) in [
+            (false, true, vec!["main.txt"]),
+            (true, false, vec!["worker.txt"]),
+        ] {
+            let (t, _) = mock::spawn_sessions(vec![
+                o(started("a1", "w1")),
+                o(call(
+                    "c1",
+                    "write_file",
+                    r#"{"path":"main.txt","content":"m"}"#,
+                )),
+                w(call(
+                    "c1",
+                    "write_file",
+                    r#"{"path":"worker.txt","content":"w"}"#,
+                )),
+                w(result("c1", "w", worker_err)),
+                o(result("c1", "m", main_err)),
+                o(finished("a1", AgentStatus::Done)),
+                o(usage(1, 1)),
+            ]);
+            let (c, ev) = Client::connect(Box::new(t));
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let opts = RunOptions {
+                json: true,
+                orchestrator: Some(OrchestratorConfig {
+                    enabled: true,
+                    ..Default::default()
+                }),
+                orchestrate_grace: Duration::from_millis(50),
+                work_dir: Some(work.path().to_path_buf()),
+                ..RunOptions::new("go", PermissionMode::AllowAll)
+            };
+            assert_eq!(run_headless(c, ev, opts, &mut out, &mut err).await, EXIT_OK);
+            let out = String::from_utf8(out).unwrap();
+            let last: serde_json::Value =
+                serde_json::from_str(out.lines().last().unwrap()).unwrap();
+            assert_eq!(last["filesChanged"], serde_json::json!(expected));
+            assert_eq!(last["toolCalls"], 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn continued_session_uses_session_project_folder_for_files_changed() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let work = tempfile::tempdir().unwrap();
+        let folder = work.path().to_string_lossy().into_owned();
+        let abs_rel = work.path().join("rel.txt").to_string_lossy().into_owned();
+        let (client_end, server_end) = crate::client::DuplexTransport::pair();
+        tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(server_end);
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].clone();
+                let m = req["method"].as_str().unwrap_or("");
+                let answer = match m {
+                    "initialize" => {
+                        serde_json::json!({"protocolVersion":1,"coreVersion":"mock","tools":[]})
+                    }
+                    "session.resume" => serde_json::json!({
+                        "sessionId": "s1",
+                        "messageCount": 1,
+                        "session": {"sessionId": "s1", "projectFolder": folder}
+                    }),
+                    "session.list" => serde_json::json!({
+                        "sessions": [{"sessionId": "s1", "projectFolder": folder}]
+                    }),
+                    "turn.send" => serde_json::json!({"turnId": "t1"}),
+                    _ => serde_json::json!({}),
+                };
+                let reply = serde_json::json!({"jsonrpc":"2.0","id":id,"result":answer});
+                w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                if m == "turn.send" {
+                    let events = vec![
+                        call(
+                            "c1",
+                            "write_file",
+                            &serde_json::json!({"path": abs_rel, "content": "a"}).to_string(),
+                        ),
+                        result("c1", "ok", false),
+                        call("c2", "write_file", r#"{"path":"./rel.txt","content":"b"}"#),
+                        result("c2", "ok", false),
+                        usage(2, 1),
+                    ];
+                    for (i, ev) in events.into_iter().enumerate() {
+                        let env = pipishrimp_protocol::EventEnvelope {
+                            session_id: "s1".into(),
+                            turn_id: Some("t1".into()),
+                            seq: i as u64 + 1,
+                            event: ev,
+                        };
+                        let msg =
+                            serde_json::json!({"jsonrpc":"2.0","method":"event","params":env});
+                        w.write_all(format!("{msg}\n").as_bytes()).await.unwrap();
+                    }
+                }
+            }
+        });
+        let (c, ev) = Client::connect(Box::new(client_end));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let opts = RunOptions {
+            json: true,
+            session: session::SessionPick::Id("s1".into()),
+            ..RunOptions::new("go", PermissionMode::AllowAll)
+        };
+        assert_eq!(run_headless(c, ev, opts, &mut out, &mut err).await, EXIT_OK);
+        let out = String::from_utf8(out).unwrap();
+        let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(last["filesChanged"], serde_json::json!(["rel.txt"]));
+    }
+
+    #[tokio::test]
+    async fn interrupt_while_waiting_writes_record_with_progress_and_nothing_after() {
+        let work = tempfile::tempdir().unwrap();
+        let (t, _) = mock::spawn(vec![
+            call("t1", "write_file", r#"{"path":"a.txt","content":"1"}"#),
+            result("t1", "ok", false),
+            Event::CostUpdate {
+                orchestrator_usd: 0.12,
+                workers_usd: 0.03,
+                saved_estimate_usd: None,
+            },
+        ]);
+        let (c, ev) = Client::connect(Box::new(t));
+        let interrupt = Interrupt::new();
+        let sig = interrupt.clone();
+        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::new(tokio::sync::Notify::new());
+        let mut out = NotifyWriter {
+            buf: buf.clone(),
+            needle: "cost_update",
+            notify: seen.clone(),
+            fired: false,
+        };
+        let opts = RunOptions {
+            json: true,
+            interrupt: Some(interrupt),
+            work_dir: Some(work.path().to_path_buf()),
+            ..RunOptions::new("go", PermissionMode::AllowAll)
+        };
+        let task = tokio::spawn(async move {
+            let mut err = Vec::new();
+            run_headless(c, ev, opts, &mut out, &mut err).await
+        });
+        tokio::time::timeout(Duration::from_secs(2), seen.notified())
+            .await
+            .expect("did not see cost_update");
+        sig.trigger(130, "SIGINT");
+        let code = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("did not exit on interrupt")
+            .unwrap();
+        assert_eq!(code, 130);
+        let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let results: Vec<_> = lines.iter().filter(|v| v["type"] == "result").collect();
+        assert_eq!(results.len(), 1, "{text}");
+        let last = lines.last().unwrap();
+        assert_eq!(last["type"], "result");
+        assert_eq!(last["sessionId"], "s1");
+        assert_eq!(last["exitCode"], 130);
+        assert_eq!(last["isError"], true);
+        assert_eq!(last["status"], "interrupted");
+        assert_eq!(last["error"], "interrupted (SIGINT)");
+        assert_eq!(last["filesChanged"], serde_json::json!(["a.txt"]));
+        assert_eq!(last["toolCalls"], 1);
+        assert!((last["costUsd"].as_f64().unwrap() - 0.15).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn interrupt_during_orchestrate_grace_exits_promptly() {
+        let o = |e| (None, e);
+        let (t, _) = mock::spawn_sessions(vec![
+            o(started("a1", "w1")),
+            o(finished("a1", AgentStatus::Done)),
+            o(usage(42, 7)),
+        ]);
+        let (c, ev) = Client::connect(Box::new(t));
+        let interrupt = Interrupt::new();
+        let sig = interrupt.clone();
+        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::new(tokio::sync::Notify::new());
+        let mut out = NotifyWriter {
+            buf: buf.clone(),
+            needle: "turn_complete",
+            notify: seen.clone(),
+            fired: false,
+        };
+        let opts = RunOptions {
+            json: true,
+            interrupt: Some(interrupt),
+            orchestrator: Some(OrchestratorConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            orchestrate_grace: Duration::from_secs(60),
+            ..RunOptions::new("go", PermissionMode::AllowAll)
+        };
+        let task = tokio::spawn(async move {
+            let mut err = Vec::new();
+            run_headless(c, ev, opts, &mut out, &mut err).await
+        });
+        tokio::time::timeout(Duration::from_secs(2), seen.notified())
+            .await
+            .expect("did not see turn_complete");
+        sig.trigger(143, "SIGTERM");
+        let code = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("did not exit during orchestrate grace")
+            .unwrap();
+        assert_eq!(code, 143);
+        let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let last: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(last["status"], "interrupted");
+        assert_eq!(last["exitCode"], 143);
+        assert_eq!(last["isError"], true);
+        assert_eq!(last["error"], "interrupted (SIGTERM)");
+        assert_eq!(last["usage"]["inputTokens"], 42);
+        assert_eq!(last["usage"]["outputTokens"], 7);
+    }
+
+    #[tokio::test]
+    async fn interrupt_before_session_writes_null_session_id() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client_end, server_end) = crate::client::DuplexTransport::pair();
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let reached_tx = reached.clone();
+        tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(server_end);
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].clone();
+                if req["method"] == "initialize" {
+                    let reply = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"protocolVersion":1,"coreVersion":"mock","tools":[]}
+                    });
+                    w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                } else if req["method"] == "session.create" {
+                    reached_tx.notify_one();
+                    std::future::pending::<()>().await;
+                }
+            }
+        });
+        let (c, ev) = Client::connect(Box::new(client_end));
+        let interrupt = Interrupt::new();
+        let sig = interrupt.clone();
+        let opts = RunOptions {
+            json: true,
+            interrupt: Some(interrupt),
+            ..RunOptions::new("go", PermissionMode::AllowAll)
+        };
+        let task = tokio::spawn(async move {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run_headless(c, ev, opts, &mut out, &mut err).await;
+            (code, String::from_utf8(out).unwrap())
+        });
+        tokio::time::timeout(Duration::from_secs(2), reached.notified())
+            .await
+            .expect("did not reach session.create");
+        sig.trigger(129, "SIGHUP");
+        let (code, out) = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("did not exit before session")
+            .unwrap();
+        assert_eq!(code, 129);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 1, "{out}");
+        let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(v["type"], "result");
+        assert!(v["sessionId"].is_null(), "{v}");
+        assert_eq!(v["exitCode"], 129);
+        assert_eq!(v["isError"], true);
+        assert_eq!(v["status"], "interrupted");
+        assert_eq!(v["error"], "interrupted (SIGHUP)");
+        assert_eq!(v["filesChanged"], serde_json::json!([]));
+        assert_eq!(v["toolCalls"], 0);
+        assert!(v["usage"].is_null());
+        assert!(v["costUsd"].is_null());
+    }
+
+    #[tokio::test]
+    async fn interrupt_during_goal_turn_send_exits_promptly() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client_end, server_end) = crate::client::DuplexTransport::pair();
+        let second_turn = Arc::new(tokio::sync::Notify::new());
+        let second_tx = second_turn.clone();
+        tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(server_end);
+            let mut lines = BufReader::new(r).lines();
+            let mut turns = 0usize;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].clone();
+                let m = req["method"].as_str().unwrap_or("");
+                let result = match m {
+                    "initialize" => {
+                        serde_json::json!({"protocolVersion":1,"coreVersion":"mock","tools":[]})
+                    }
+                    "session.create" => serde_json::json!({"sessionId":"s1"}),
+                    "turn.send" => {
+                        turns += 1;
+                        if turns == 2 {
+                            second_tx.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                        serde_json::json!({"turnId":"t1"})
+                    }
+                    _ => serde_json::json!({}),
+                };
+                let reply = serde_json::json!({"jsonrpc":"2.0","id":id,"result":result});
+                w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                if m == "turn.send" {
+                    for (i, ev) in [text("not yet"), usage(5, 2)].into_iter().enumerate() {
+                        let env = pipishrimp_protocol::EventEnvelope {
+                            session_id: "s1".into(),
+                            turn_id: Some("t1".into()),
+                            seq: i as u64 + 1,
+                            event: ev,
+                        };
+                        let msg =
+                            serde_json::json!({"jsonrpc":"2.0","method":"event","params":env});
+                        w.write_all(format!("{msg}\n").as_bytes()).await.unwrap();
+                    }
+                }
+            }
+        });
+        let (c, ev) = Client::connect(Box::new(client_end));
+        let interrupt = Interrupt::new();
+        let sig = interrupt.clone();
+        let opts = RunOptions {
+            json: true,
+            goal: Some("done".into()),
+            interrupt: Some(interrupt),
+            ..RunOptions::new("go", PermissionMode::AllowAll)
+        };
+        let task = tokio::spawn(async move {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run_headless(c, ev, opts, &mut out, &mut err).await;
+            (code, String::from_utf8(out).unwrap())
+        });
+        tokio::time::timeout(Duration::from_secs(2), second_turn.notified())
+            .await
+            .expect("did not reach second turn.send");
+        sig.trigger(130, "SIGINT");
+        let (code, out) = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("did not exit during goal turn.send")
+            .unwrap();
+        assert_eq!(code, 130);
+        let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(last["status"], "interrupted");
+        assert_eq!(last["exitCode"], 130);
+        assert_eq!(last["isError"], true);
+        assert_eq!(last["error"], "interrupted (SIGINT)");
+        assert_eq!(last["usage"]["inputTokens"], 5);
+        assert_eq!(last["usage"]["outputTokens"], 2);
+    }
+
+    #[tokio::test]
+    async fn injected_closed_pipe_stops_silent_run_and_cancels_turn() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (t, rec) = mock::spawn(vec![]);
+        let (c, ev) = Client::connect(Box::new(t));
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_check = closed.clone();
+        let polled = Arc::new(tokio::sync::Notify::new());
+        let polled_check = polled.clone();
+        let opts = RunOptions {
+            json: true,
+            pipe_check: Some(Arc::new(move || {
+                let is_closed = closed_check.load(Ordering::SeqCst);
+                if !is_closed {
+                    polled_check.notify_one();
+                }
+                is_closed
+            })),
+            pipe_check_interval: Duration::from_millis(10),
+            ..RunOptions::new("go", PermissionMode::AllowAll)
+        };
+        let task = tokio::spawn(async move {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run_headless(c, ev, opts, &mut out, &mut err).await;
+            (code, String::from_utf8(out).unwrap())
+        });
+        tokio::time::timeout(Duration::from_secs(2), polled.notified())
+            .await
+            .expect("pipe check was never polled");
+        closed.store(true, Ordering::SeqCst);
+        let (code, out) = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("silent run did not stop on closed pipe")
+            .unwrap();
+        assert_eq!(code, EXIT_FAILED);
+        assert!(out.is_empty(), "expected no result record: {out}");
+        let methods: Vec<String> = rec.lock().unwrap().iter().map(|(m, _)| m.clone()).collect();
+        assert!(methods.contains(&"turn.cancel".to_string()), "{methods:?}");
+    }
+
+    #[tokio::test]
+    async fn pipe_ticks_do_not_restart_orchestrate_grace_deadline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let o = |e| (None, e);
+        let (t, _) = mock::spawn_sessions(vec![
+            o(started("a1", "w1")),
+            o(finished("a1", AgentStatus::Done)),
+            o(Event::TurnComplete { token_usage: None }),
+        ]);
+        let (c, ev) = Client::connect(Box::new(t));
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_check = ticks.clone();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let opts = RunOptions {
+            orchestrator: Some(OrchestratorConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            orchestrate_grace: Duration::from_millis(120),
+            pipe_check: Some(Arc::new(move || {
+                ticks_check.fetch_add(1, Ordering::SeqCst);
+                false
+            })),
+            pipe_check_interval: Duration::from_millis(20),
+            ..RunOptions::new("go", PermissionMode::AllowAll)
+        };
+        let code = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_headless(c, ev, opts, &mut out, &mut err),
+        )
+        .await
+        .expect("pipe ticks restarted orchestrate grace");
+        assert_eq!(code, EXIT_OK);
+        assert!(
+            ticks.load(Ordering::SeqCst) >= 2,
+            "expected multiple pipe ticks during grace"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pipe_closed_detects_closed_reader_and_ignores_full_open_pipe() {
+        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+        let mut fds: [libc::c_int; 2] = [0; 2];
+        // SAFETY: `fds` is a valid two-element array for `pipe`.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: `pipe` succeeded and returned two newly owned descriptors.
+        let reader = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let writer = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        assert!(!pipe_closed(writer.as_raw_fd()));
+
+        // Switch writer to non-blocking and fill the pipe buffer completely.
+        // SAFETY: `fcntl` queries and updates flags on a valid fd we own.
+        let flags = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        // SAFETY: `fcntl` sets O_NONBLOCK on the same owned fd.
+        assert_eq!(
+            unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        let chunk = [b'x'; 4096];
+        loop {
+            // SAFETY: `chunk` is valid for reads of `chunk.len()` bytes.
+            let n = unsafe {
+                libc::write(
+                    writer.as_raw_fd(),
+                    chunk.as_ptr().cast::<libc::c_void>(),
+                    chunk.len(),
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}");
+                break;
+            }
+        }
+        assert!(!pipe_closed(writer.as_raw_fd()));
+
+        drop(reader);
+        assert!(pipe_closed(writer.as_raw_fd()));
     }
 }
 

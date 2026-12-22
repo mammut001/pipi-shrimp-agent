@@ -28,9 +28,21 @@ const PAGE: usize = 7;
 const PROFILE_HINT: &str = "name your own workers: /orchestrate profile add <name> <role>";
 const FOOTER: &str = "←→ agent · ↑↓ model · Enter apply · Del inherit · Esc close";
 
+/// The list `row_ids` was taken from. A model id is followed only while the tab, agent menu
+/// and filter stay the same; any of those changing is a new list, so `sel` stays an index.
+struct RowList {
+    tab: usize,
+    agent: Option<&'static str>,
+    filter: String,
+}
+
 pub struct OrchPanel {
     pub tab: usize,
     pub sel: usize,
+    /// Ids of the rows `sel` was chosen against (`None` is inherit, or the "asking…" placeholder).
+    /// The model list loads in the background; the same id stays highlighted when rows shift.
+    row_ids: Vec<Option<String>>,
+    rows_for: RowList,
     pub filter: String,
     /// Last action (or the model-list fallback note), shown above the footer.
     pub status: Option<String>,
@@ -72,6 +84,12 @@ impl OrchPanel {
         OrchPanel {
             tab: 0,
             sel: 0,
+            row_ids: Vec::new(),
+            rows_for: RowList {
+                tab: 0,
+                agent: None,
+                filter: String::new(),
+            },
             filter: String::new(),
             status: None,
             settings,
@@ -380,6 +398,58 @@ impl OrchPanel {
         self.select_current(data, session);
     }
 
+    fn same_rows(&self) -> bool {
+        self.rows_for.tab == self.tab
+            && self.rows_for.agent == self.agent_menu
+            && self.rows_for.filter == self.filter
+    }
+
+    /// Index to highlight. When this is still the list `sel` was moved on and that list has
+    /// since loaded new rows, stay on the same id instead of the old index.
+    fn resolved_sel(&self, entries: &[Entry]) -> usize {
+        let n = entries.len();
+        if n == 0 {
+            return 0;
+        }
+        let unchanged =
+            self.row_ids.len() == n && self.row_ids.iter().zip(entries).all(|(id, e)| id == &e.id);
+        if self.row_ids.is_empty() || !self.same_rows() || unchanged {
+            return self.sel.min(n - 1);
+        }
+        let kept = self.row_ids.get(self.sel).cloned().flatten();
+        entries
+            .iter()
+            .position(|e| e.id == kept)
+            .unwrap_or(self.sel.min(n - 1))
+    }
+
+    fn remember_rows(&mut self, entries: Vec<Entry>) {
+        let n = entries.len();
+        if n > 0 {
+            self.sel = self.sel.min(n - 1);
+        }
+        self.row_ids = entries.into_iter().map(|e| e.id).collect();
+        self.rows_for = RowList {
+            tab: self.tab,
+            agent: self.agent_menu,
+            filter: self.filter.clone(),
+        };
+    }
+
+    /// Point `sel` at the same model after a list load, then remember these rows.
+    fn follow_selection(&mut self, data: &ArgData, session: Option<&str>) {
+        let entries = self.entries(data, session);
+        self.sel = self.resolved_sel(&entries);
+        self.remember_rows(entries);
+    }
+
+    /// Remember the rows `sel` indexes now, without moving it. Used after a key that
+    /// deliberately changed the list (a filter, a tab, an agent menu).
+    fn remember_selection(&mut self, data: &ArgData, session: Option<&str>) {
+        let entries = self.entries(data, session);
+        self.remember_rows(entries);
+    }
+
     /// Give the selected tab `id` (`None` = inherit) and save it. The new settings.
     fn apply(&mut self, id: Option<&str>) -> OrchestratorSettings {
         let name = self.name(self.tab).to_string();
@@ -496,7 +566,9 @@ impl ChatState {
         }
         p.tab = tab.min(p.count() - 1);
         let data = self.arg_data();
-        p.select_current(&data, self.model.as_deref());
+        let session = self.model.clone();
+        p.select_current(&data, session.as_deref());
+        p.remember_selection(&data, session.as_deref());
         self.orch_panel = Some(p);
     }
 
@@ -510,7 +582,9 @@ impl ChatState {
         let session = session.as_deref();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let n = p.entries(&data, session).len();
+        // A model list may have loaded since the last key: stay on the same id before moving.
+        p.follow_selection(&data, session);
+        let n = p.row_ids.len();
         let mut action = Action::None;
         let mut keep = true;
         match key.code {
@@ -564,6 +638,7 @@ impl ChatState {
                             })
                             .unwrap_or(0);
                     }
+                    p.remember_selection(&data, session);
                     self.orch_panel = Some(p);
                     return Action::None;
                 }
@@ -616,6 +691,7 @@ impl ChatState {
             _ => {}
         }
         if keep {
+            p.remember_selection(&data, session);
             self.orch_panel = Some(p);
         }
         if matches!(action, Action::OrchSync(_)) {
@@ -728,10 +804,11 @@ pub fn panel_lines(
     let rows = h - 4 - usize::from(with_status) - usize::from(with_hint);
     let entries = p.entries(data, session);
     let n = entries.len();
-    let top = p.sel.saturating_sub(rows / 2).min(n.saturating_sub(rows));
+    let cursor = p.resolved_sel(&entries);
+    let top = cursor.saturating_sub(rows / 2).min(n.saturating_sub(rows));
     let mut out = vec![tabs, vals, header];
     for (i, e) in entries.iter().enumerate().skip(top).take(rows) {
-        let selected = i == p.sel;
+        let selected = i == cursor;
         let mut text = format!("{} {}", if selected { "›" } else { " " }, e.text);
         text = pad(&clip(&text, w), w);
         let more_above = i == top && top > 0;
@@ -1648,5 +1725,86 @@ mod tests {
             !ids.iter().any(|i| i.contains('/') || i.contains("gpt")),
             "{ids:?}"
         );
+    }
+
+    /// The live list can arrive (or be reordered) while a row is highlighted. Enter must apply
+    /// that model, not whatever now sits at the old index.
+    #[test]
+    fn selection_stays_on_the_same_model_when_the_list_reloads() {
+        let _d = temp_cfg();
+        let mut s = ChatState {
+            model: Some("sess".into()),
+            ..Default::default()
+        };
+        s.arg_data.models = vec!["model-b".into(), "model-a".into()];
+        s.orch_open();
+        s.orch_panel.as_mut().unwrap().agents.clear();
+        // inherit, model-b, model-a
+        s.on_key(key(KeyCode::Down));
+        s.on_key(key(KeyCode::Down));
+        let entries = panel(&s).entries(&s.arg_data(), Some("sess"));
+        assert_eq!(entries[panel(&s).sel].id.as_deref(), Some("model-a"));
+        s.set_models(Ok(vec![
+            "model-a".into(),
+            "model-b".into(),
+            "model-c".into(),
+        ]));
+        // Index 2 is now model-b. The highlight still names model-a.
+        assert_eq!(panel(&s).sel, 2);
+        let (text, _) = dump(&s, 80, 24);
+        let hi = text.lines().find(|l| l.contains('›')).unwrap_or("");
+        assert!(
+            hi.contains("model-a"),
+            "highlight moved with the old index\nline: {hi:?}\n{text}"
+        );
+        let a = s.on_key(key(KeyCode::Enter));
+        let Action::OrchSync(st) = a else {
+            panic!("{a:?}")
+        };
+        assert_eq!(st.orchestrator_model.as_deref(), Some("model-a"));
+    }
+
+    /// An agent's own list fills in the same way: the highlighted model id is what Enter saves.
+    #[test]
+    fn agent_menu_selection_stays_on_the_same_model_when_its_list_reloads() {
+        let _d = temp_cfg();
+        let mut s = chat(0);
+        {
+            let p = s.orch_panel.as_mut().unwrap();
+            p.agents = vec![("agy", "Antigravity")];
+            p.tab = 1;
+            p.sel = 1; // inherit, agent:agy
+            p.agent_models
+                .lock()
+                .unwrap()
+                .insert("agy", Some(vec!["m2".into(), "m1".into()]));
+        }
+        assert_eq!(s.on_key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(panel(&s).agent_menu, Some("agy"));
+        // default, m2, m1
+        s.on_key(key(KeyCode::Down));
+        s.on_key(key(KeyCode::Down));
+        let entries = panel(&s).entries(&s.arg_data(), Some("sess"));
+        assert_eq!(entries[panel(&s).sel].id.as_deref(), Some("agent:agy:m1"));
+        s.orch_panel
+            .as_ref()
+            .unwrap()
+            .agent_models
+            .lock()
+            .unwrap()
+            .insert("agy", Some(vec!["m1".into(), "m2".into(), "m3".into()]));
+        // Index 2 is now m2.
+        assert_eq!(panel(&s).sel, 2);
+        let (text, _) = dump(&s, 100, 24);
+        let hi = text.lines().find(|l| l.contains('›')).unwrap_or("");
+        assert!(
+            hi.contains("m1"),
+            "highlight moved with the old index\nline: {hi:?}\n{text}"
+        );
+        let a = s.on_key(key(KeyCode::Enter));
+        let Action::OrchSync(st) = a else {
+            panic!("{a:?}")
+        };
+        assert_eq!(st.default_worker_model.as_deref(), Some("agent:agy:m1"));
     }
 }

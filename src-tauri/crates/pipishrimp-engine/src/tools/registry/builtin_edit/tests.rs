@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn tmp(label: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("pipi-edit-{label}-{}", uuid::Uuid::new_v4()));
@@ -316,4 +316,111 @@ fn a_miss_points_at_the_text_the_model_meant() {
     )
     .unwrap_err();
     assert!(!e.contains("closest"), "{e}");
+}
+
+fn temp_entries(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".pipi-tmp-"))
+        .collect()
+}
+
+#[test]
+fn long_filename_near_limit_edits_cleanly() {
+    let d = tmp("longname");
+    let name = format!("{}.txt", "a".repeat(246));
+    let path = d.join(&name);
+    fs::write(&path, "old\n").unwrap();
+    run(&d, &name, &[e("old", "new")]).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "new\n");
+    assert!(temp_entries(&d).is_empty());
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn concurrent_atomic_writes_do_not_collide_or_leak_temp_files() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let d = tmp("concurrent");
+    let path = Arc::new(d.join("shared.txt"));
+    fs::write(&*path, "initial\n").unwrap();
+
+    let threads = 8;
+    let barrier = Arc::new(Barrier::new(threads));
+    let expected: Vec<String> = (0..threads)
+        .map(|i| format!("thread-{i:02}\n").repeat(64))
+        .collect();
+
+    let handles: Vec<_> = (0..threads)
+        .map(|i| {
+            let path = Arc::clone(&path);
+            let barrier = Arc::clone(&barrier);
+            let payload = expected[i].clone();
+            thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..5 {
+                    write_file_atomic(&path, payload.as_bytes()).unwrap();
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let final_content = fs::read_to_string(&*path).unwrap();
+    assert!(expected.contains(&final_content), "torn write detected");
+    assert!(temp_entries(&d).is_empty());
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[cfg(unix)]
+#[test]
+fn preserves_private_mode_on_edit() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let d = tmp("perms");
+    let path = d.join("secret.txt");
+    fs::write(&path, "token=old\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let old_ino = fs::metadata(&path).unwrap().ino();
+
+    run(&d, "secret.txt", &[e("old", "new")]).unwrap();
+
+    let meta = fs::metadata(&path).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "token=new\n");
+    assert_ne!(meta.ino(), old_ino);
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert!(temp_entries(&d).is_empty());
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_file_is_not_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // SAFETY: geteuid has no preconditions. Root may write anything.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let d = tmp("read-only");
+    let path = d.join("locked.txt");
+    fs::write(&path, "a = old\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let err = run(&d, "locked.txt", &[e("old", "new")]).unwrap_err();
+
+    assert!(
+        format!("{err:?}")
+            .to_lowercase()
+            .contains("permission denied"),
+        "{err:?}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "a = old\n");
+    assert!(temp_entries(&d).is_empty());
+    let _ = fs::remove_dir_all(&d);
 }

@@ -142,10 +142,13 @@ pub async fn stream_response_with_idle(
         let next = match tokio::time::timeout(wait, stream.next()).await {
             Ok(next) => next,
             Err(_) => {
-                return Err(AppError::ProcessError(format!(
-                    "Stream error: no data from the model for {}s",
-                    wait.as_secs()
-                )));
+                return Err(fail_with_reported_usage(
+                    &mut ctx,
+                    AppError::ProcessError(format!(
+                        "Stream error: no data from the model for {}s",
+                        wait.as_secs()
+                    )),
+                ));
             }
         };
         wait = idle;
@@ -153,7 +156,10 @@ pub async fn stream_response_with_idle(
         let chunk = match chunk_result {
             Ok(c) => c,
             Err(e) => {
-                return Err(AppError::ProcessError(format!("Stream error: {}", e)));
+                return Err(fail_with_reported_usage(
+                    &mut ctx,
+                    AppError::ProcessError(format!("Stream error: {}", e)),
+                ));
             }
         };
 
@@ -177,6 +183,7 @@ pub async fn stream_response_with_idle(
 
             match adapter.parse_stream_chunk(&data_str, &mut ctx) {
                 Ok(events) => {
+                    ctx.note_reported_usage(&data_str);
                     for event in &events {
                         match event {
                             // Soft terminal only: finish_reason may arrive before a
@@ -184,10 +191,10 @@ pub async fn stream_response_with_idle(
                             // Keep consuming until `[DONE]` / EOF so usage is not dropped.
                             StreamEvent::Done => {}
                             StreamEvent::Error(msg) => {
-                                return Err(AppError::ProcessError(format!(
-                                    "Stream error: {}",
-                                    msg
-                                )));
+                                return Err(fail_with_reported_usage(
+                                    &mut ctx,
+                                    AppError::ProcessError(format!("Stream error: {}", msg)),
+                                ));
                             }
                             _ => {}
                         }
@@ -196,7 +203,7 @@ pub async fn stream_response_with_idle(
                 Err(e) => {
                     let is_tool_protocol_error = e.message.contains("malformed_tool_call");
                     if is_tool_protocol_error {
-                        return Err(e);
+                        return Err(fail_with_reported_usage(&mut ctx, e));
                     }
 
                     // Log non-fatal parse errors but continue streaming
@@ -217,16 +224,20 @@ pub async fn stream_response_with_idle(
         } else {
             match adapter.parse_stream_chunk(&remainder, &mut ctx) {
                 Ok(events) => {
+                    ctx.note_reported_usage(&remainder);
                     for event in &events {
                         if let StreamEvent::Error(msg) = event {
-                            return Err(AppError::ProcessError(format!("Stream error: {}", msg)));
+                            return Err(fail_with_reported_usage(
+                                &mut ctx,
+                                AppError::ProcessError(format!("Stream error: {}", msg)),
+                            ));
                         }
                     }
                 }
                 Err(e) => {
                     let is_tool_protocol_error = e.message.contains("malformed_tool_call");
                     if is_tool_protocol_error {
-                        return Err(e);
+                        return Err(fail_with_reported_usage(&mut ctx, e));
                     }
                     eprintln!("⚠️ Failed to parse trailing stream chunk: {}", e);
                 }
@@ -235,7 +246,16 @@ pub async fn stream_response_with_idle(
     }
 
     // Stream ended without explicit Done — finalize anyway (may be truncated).
+    // Provider usage was already emitted on the usage chunk when there was one.
+    // A failing finalize emits it itself before dropping `ctx`.
     adapter.finalize_stream(ctx, config)
+}
+
+/// Keep provider usage when this attempt ends in an error. `message_start` and
+/// `message_delta` are already merged on `ctx`; this sends the latest total.
+fn fail_with_reported_usage(ctx: &mut StreamContext, err: AppError) -> AppError {
+    ctx.emit_usage_on_failure();
+    err
 }
 
 /// Extract content from a plain (non-SSE) response
@@ -465,6 +485,122 @@ mod tests {
         let error = result.expect_err("a stalled stream must fail");
         assert!(error.to_string().contains("no data"), "{error}");
         assert!(took < Duration::from_secs(10), "took {took:?}");
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingSink(std::sync::Mutex<Vec<(String, serde_json::Value)>>);
+
+    impl crate::events::EventSink for RecordingSink {
+        fn emit_value(&self, event: &str, payload: serde_json::Value) {
+            self.0.lock().unwrap().push((event.to_string(), payload));
+        }
+    }
+
+    impl RecordingSink {
+        fn usage_events(&self) -> Vec<serde_json::Value> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(e, _)| e == "claude-usage")
+                .map(|(_, v)| v.clone())
+                .collect()
+        }
+    }
+
+    async fn serve_body(body: String) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 8192];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
+            let head =
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(body.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn anthropic_message_start_usage_is_reported_when_stream_errors() {
+        let sse = |t: &str, d: &str| format!("event: {t}\ndata: {d}\n\n");
+        let body = format!(
+            "{}{}",
+            sse(
+                "message_start",
+                r#"{"type":"message_start","message":{"id":"m","model":"x","usage":{"input_tokens":12,"cache_read_input_tokens":30,"cache_creation_input_tokens":5,"output_tokens":0}}}"#,
+            ),
+            sse(
+                "error",
+                r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+            ),
+        );
+        let url = serve_body(body).await;
+        let response = reqwest::Client::new().post(url).send().await.unwrap();
+        let config = ResolvedProviderConfig::resolve(
+            "claude-sonnet-5-5",
+            "token",
+            None,
+            Some(super::super::provider::ProviderId::Anthropic),
+        );
+        let sink = std::sync::Arc::new(RecordingSink::default());
+        let err = stream_response_with_idle(
+            response,
+            &config,
+            Some(sink.clone() as SharedEventSink),
+            0,
+            None,
+            true,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("error event should fail the stream");
+        assert!(err.to_string().contains("overloaded_error"), "{err}");
+        let usage = sink.usage_events();
+        assert_eq!(usage.len(), 1, "{usage:?}");
+        assert_eq!(usage[0]["input_tokens"], 47);
+        assert_eq!(usage[0]["cache_read_tokens"], 30);
+        assert_eq!(usage[0]["cache_write_tokens"], 5);
+        assert_eq!(usage[0]["output_tokens"], 0);
+    }
+
+    #[tokio::test]
+    async fn openai_growing_usage_reports_the_last_numbers_when_stream_errors() {
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"b\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":7}}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"c\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":15}}\n\n",
+            "data: {\"error\":{\"message\":\"boom\"}}\n\n",
+        )
+        .to_string();
+        let url = serve_body(body).await;
+        let response = reqwest::Client::new().post(url).send().await.unwrap();
+        let config = ResolvedProviderConfig::resolve(
+            "gpt-4o",
+            "token",
+            None,
+            Some(super::super::provider::ProviderId::OpenAI),
+        );
+        let sink = std::sync::Arc::new(RecordingSink::default());
+        let err = stream_response_with_idle(
+            response,
+            &config,
+            Some(sink.clone() as SharedEventSink),
+            0,
+            None,
+            true,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("error event should fail the stream");
+        assert!(err.to_string().contains("boom"), "{err}");
+        let usage = sink.usage_events();
+        let last = usage.last().expect("expected usage events");
+        assert_eq!(last["input_tokens"], 10, "{usage:?}");
+        assert_eq!(last["output_tokens"], 15, "{usage:?}");
     }
     use super::*;
 

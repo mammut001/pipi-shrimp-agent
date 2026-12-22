@@ -134,20 +134,52 @@ impl SecretStore for FallbackStore {
         }
     }
     fn delete(&self, a: &str) -> anyhow::Result<()> {
+        let had_fallback = matches!(self.fallback.get(a), Ok(Some(_)));
         let r1 = self.primary.delete(a);
         let r2 = self.fallback.delete(a);
-        r1.and(r2)
+        match (r1, r2) {
+            (Ok(()), Ok(())) => Ok(()),
+            // On headless hosts the keychain errors even though the key lived only in fallback.
+            (Err(_), Ok(())) if had_fallback => Ok(()),
+            (Err(e1), _) => Err(e1),
+            (Ok(()), Err(e2)) => Err(e2),
+        }
+    }
+}
+
+/// Used as the fallback store when no config directory exists so secrets are
+/// never written into the current working directory.
+struct NoConfigDirStore;
+
+impl SecretStore for NoConfigDirStore {
+    // Nothing was ever stored here: a key from the keychain or the environment still works.
+    fn get(&self, _: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+    fn set(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        Err(anyhow::anyhow!(
+            "no config directory available (set PIPISHRIMP_CONFIG_DIR)"
+        ))
+    }
+    fn delete(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+fn fallback_store_for(config_dir: Option<PathBuf>) -> Box<dyn SecretStore> {
+    match config_dir {
+        Some(d) => Box::new(FileSecretStore {
+            path: d.join("secrets.toml"),
+        }),
+        None => Box::new(NoConfigDirStore),
     }
 }
 
 pub fn default_store() -> Box<dyn SecretStore> {
-    let path = super::config::config_dir()
-        .map(|d| d.join("secrets.toml"))
-        .unwrap_or_else(|| PathBuf::from("pipishrimp-secrets.toml"));
     Box::new(TimeoutStore::new(
         Arc::new(FallbackStore {
             primary: Box::new(KeyringStore),
-            fallback: Box::new(FileSecretStore { path }),
+            fallback: fallback_store_for(super::config::config_dir()),
         }),
         KEYCHAIN_TIMEOUT,
     ))
@@ -342,5 +374,53 @@ mod tests {
         };
         s.set("a", "v").unwrap();
         assert_eq!(s.get("a").unwrap().as_deref(), Some("v"));
+    }
+
+    #[test]
+    fn fallback_delete_handles_broken_primary_without_losing_keychain_guarantee() {
+        let s = FallbackStore {
+            primary: Box::new(Broken),
+            fallback: Box::new(MemorySecretStore::default()),
+        };
+        // No fallback entry: a key may still exist in the keychain, so delete must fail.
+        assert!(s.delete("a").is_err());
+
+        // Stored in fallback: deleting it succeeds even when the keychain is unavailable.
+        s.set("a", "v").unwrap();
+        assert!(s.delete("a").is_ok());
+        assert_eq!(s.get("a").unwrap(), None);
+
+        // If deleting the fallback itself fails, delete must fail.
+        struct HasEntryDeleteFails;
+        impl SecretStore for HasEntryDeleteFails {
+            fn get(&self, _: &str) -> anyhow::Result<Option<String>> {
+                Ok(Some("v".into()))
+            }
+            fn set(&self, _: &str, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn delete(&self, _: &str) -> anyhow::Result<()> {
+                anyhow::bail!("read-only secrets.toml")
+            }
+        }
+        let s = FallbackStore {
+            primary: Box::new(Broken),
+            fallback: Box::new(HasEntryDeleteFails),
+        };
+        assert!(s.delete("a").is_err());
+        let s = FallbackStore {
+            primary: Box::new(MemorySecretStore::default()),
+            fallback: Box::new(HasEntryDeleteFails),
+        };
+        assert!(s.delete("a").is_err());
+    }
+
+    #[test]
+    fn fallback_store_without_config_dir_fails_instead_of_writing_to_cwd() {
+        let s = fallback_store_for(None);
+        let err = s.set("a", "secret").unwrap_err().to_string();
+        assert!(err.contains("PIPISHRIMP_CONFIG_DIR"), "{err}");
+        assert_eq!(s.get("a").unwrap(), None);
+        s.delete("a").unwrap();
     }
 }

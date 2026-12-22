@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
 
 pub const EVENTS_REPLAY: &str = method::EVENTS_REPLAY;
 pub const EVENTS_LAGGED: &str = method::EVENTS_LAGGED;
@@ -118,6 +119,8 @@ struct Conn {
     provider: Mutex<Option<ProviderHandle>>,
     /// Compactions a plugin may run at once (its turn limit; they are model requests too).
     compactions: Option<Arc<tokio::sync::Semaphore>>,
+    /// Cancelled at EOF before `cancel_all` so spawned tasks do not start or outlive cleanup.
+    closed: CancellationToken,
 }
 
 impl Conn {
@@ -149,6 +152,7 @@ impl Conn {
             }),
             scope,
             provider: Mutex::new(None),
+            closed: CancellationToken::new(),
         })
     }
 }
@@ -347,22 +351,24 @@ where
             Ok(Line::TooLong(head, tail)) => {
                 // An answer to one of our calls (`capability.invoke`) that is too large: fail that
                 // call now, or it waits for its full timeout for an answer that never comes.
-                if let Some(id) = answer_id(&head, &tail) {
+                let handled = answer_id(&head, &tail).is_some_and(|id| {
                     link.handle_response(&json!({
                         "id": id,
                         "error": {
                             "code": error_code::LIMIT_EXCEEDED,
                             "message": format!("the answer was larger than {max_line} bytes and was discarded"),
                         }
-                    }));
-                }
-                let r = err_response(
-                    None,
-                    error_code::LIMIT_EXCEEDED,
-                    format!("request larger than {max_line} bytes was discarded"),
-                );
-                if out_tx.send(r.to_string()).is_err() {
-                    break;
+                    }))
+                });
+                if !handled {
+                    let r = err_response(
+                        None,
+                        error_code::LIMIT_EXCEEDED,
+                        format!("request larger than {max_line} bytes was discarded"),
+                    );
+                    if out_tx.send(r.to_string()).is_err() {
+                        break;
+                    }
                 }
                 continue;
             }
@@ -405,6 +411,9 @@ where
         }
     }
 
+    // Stop spawned tasks (run.start, session.compact) before cancel_all so none can
+    // start a turn after cleanup has already run.
+    conn.closed.cancel();
     // Fail in-flight capability calls first so turns unblock with a clear error.
     link.close();
     if conn.scope.is_some() {
@@ -552,9 +561,11 @@ async fn handle_line(
         let runtime = runtime.clone();
         let out = out_tx.clone();
         let id = req.id.clone();
+        let closed = conn.closed.clone();
         tokio::spawn(async move {
-            let reply = match crate::run::run_start(&runtime, rp).await {
-                Ok(r) => ok_response(&id, serde_json::to_value(r).unwrap()),
+            let reply = match crate::run::run_start_until(&runtime, rp, &closed).await {
+                Ok(None) => return,
+                Ok(Some(r)) => ok_response(&id, serde_json::to_value(r).unwrap()),
                 Err(e) => {
                     let RpcFail(code, msg) = e.into();
                     err_response(Some(&id), code, msg)
@@ -603,23 +614,29 @@ async fn handle_line(
         let runtime = runtime.clone();
         let out = out_tx.clone();
         let id = req.id.clone();
+        let closed = conn.closed.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let reply = match runtime.compact_session(&c.session_id, c.instructions).await {
-                Ok(o) => ok_response(
-                    &id,
-                    serde_json::to_value(SessionCompactResult {
-                        compacted: o.compacted,
-                        before_tokens: o.before_tokens,
-                        after_tokens: o.after_tokens,
-                        summarized_messages: o.summarized_messages as u64,
-                        reason: o.reason,
-                    })
-                    .unwrap(),
-                ),
-                Err(e) => {
-                    let RpcFail(code, msg) = e.into();
-                    err_response(Some(&id), code, msg)
+            let reply = tokio::select! {
+                biased;
+                // Dropping the compaction ends its request and frees the slot.
+                _ = closed.cancelled() => return,
+                res = runtime.compact_session(&c.session_id, c.instructions) => match res {
+                    Ok(o) => ok_response(
+                        &id,
+                        serde_json::to_value(SessionCompactResult {
+                            compacted: o.compacted,
+                            before_tokens: o.before_tokens,
+                            after_tokens: o.after_tokens,
+                            summarized_messages: o.summarized_messages as u64,
+                            reason: o.reason,
+                        })
+                        .unwrap(),
+                    ),
+                    Err(e) => {
+                        let RpcFail(code, msg) = e.into();
+                        err_response(Some(&id), code, msg)
+                    }
                 }
             };
             let _ = out.send(reply.to_string());

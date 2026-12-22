@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 
 import type { PermissionMode } from '@/core/protocol';
-import { chooseModel, getClient, retry, setPermissionMode, useApp } from '@/store/app';
+import { chooseModel, ensureProvider, getClient, retry, setPermissionMode, useApp } from '@/store/app';
 
 const MODES: Array<[PermissionMode, string]> = [
   ['allow-all', 'Turbo (default): every tool runs; destructive calls are still confirmed'],
@@ -26,10 +26,18 @@ function ModelSection() {
   const [value, setValue] = useState(current);
   const [saved, setSaved] = useState<string | null>(null);
   useEffect(() => {
-    getClient()
-      .listModels()
-      .then((r) => setModels(r.models))
-      .catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)));
+    let alive = true;
+    ensureProvider()
+      .then(() => getClient().listModels())
+      .then((r) => {
+        if (alive) setModels(r.models);
+      })
+      .catch((err: unknown) => {
+        if (alive) setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      alive = false;
+    };
   }, []);
   const save = async () => {
     const id = value.trim();
@@ -72,7 +80,13 @@ export function Settings() {
         aria-label="Settings"
         className="max-h-[85vh] w-[520px] space-y-5 overflow-y-auto rounded-xl bg-white p-5 shadow-xl"
         onClick={(e) => e.stopPropagation()}
-        onKeyDown={(e) => e.key === 'Escape' && close()}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            close();
+          }
+        }}
       >
         <div className="flex items-center">
           <h2 className="text-base font-semibold text-stone-900">Settings</h2>

@@ -560,6 +560,28 @@ async fn session_create_permission_and_limits() {
 }
 
 #[tokio::test]
+async fn deleting_a_plugin_session_frees_its_max_sessions_slot() {
+    let rig = rig(vec![]);
+    let mut primary = rig.primary().await;
+    let mut s = scope("recycle");
+    s.max_sessions = 2;
+    let mut p = rig.plugin(s).await;
+    let s1 = p.create().await;
+    let s2 = p.create().await;
+    let (code, _) = p.err("session.create", json!({})).await;
+    assert_eq!(code, error_code::LIMIT_EXCEEDED as i64);
+
+    // Deleting a plugin session frees its slot and drops its owner entry.
+    primary.ok("session.delete", json!({"sessionId": s1})).await;
+    assert!(rig.rt.owners().plugin_of(&s1).is_none());
+    assert_eq!(rig.rt.owners().plugin_of(&s2).as_deref(), Some("recycle"));
+    let s3 = p.create().await;
+    assert_eq!(rig.rt.owners().plugin_of(&s3).as_deref(), Some("recycle"));
+    let (code, _) = p.err("session.create", json!({})).await;
+    assert_eq!(code, error_code::LIMIT_EXCEEDED as i64);
+}
+
+#[tokio::test]
 async fn rate_limit_token_bucket() {
     let rig = rig(vec![]);
     let mut s = scope("rate");
@@ -811,6 +833,15 @@ async fn an_answer_too_large_fails_its_call_at_once() {
         "{r}"
     );
     primary.event("turn_complete", &sid).await;
+    // No unsolicited `id: null` error reply was sent for the oversized response.
+    p.ok("session.list", json!({})).await;
+    assert!(
+        !p.stash
+            .iter()
+            .any(|m| m.get("id") == Some(&Value::Null) && m.get("error").is_some()),
+        "unexpected null-id error in {:?}",
+        p.stash
+    );
 }
 
 impl Peer {

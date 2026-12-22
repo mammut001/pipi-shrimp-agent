@@ -176,7 +176,30 @@ fn program_refused(words: &[String], ctx: &Ctx, cd: bool) -> bool {
 }
 
 /// grep options whose value is the next word.
-const GREP_VALUE_FLAGS: &[&str] = &["-e", "-f", "-m", "-A", "-B", "-C", "-d", "-D"];
+const GREP_VALUE_FLAGS: &[&str] = &[
+    "-e",
+    "-f",
+    "-m",
+    "-A",
+    "-B",
+    "-C",
+    "-d",
+    "-D",
+    "--regexp",
+    "--file",
+    "--max-count",
+    "--after-context",
+    "--before-context",
+    "--context",
+    "--devices",
+    "--directories",
+    "--include",
+    "--exclude",
+    "--exclude-from",
+    "--exclude-dir",
+    "--label",
+    "--binary-files",
+];
 /// rg options whose value is the next word.
 const RG_VALUE_FLAGS: &[&str] = &[
     "-e",
@@ -191,15 +214,37 @@ const RG_VALUE_FLAGS: &[&str] = &[
     "-j",
     "-M",
     "-E",
+    "-r",
     "--glob",
     "--type",
     "--type-not",
+    "--type-add",
+    "--type-clear",
     "--max-count",
     "--regexp",
     "--file",
     "--iglob",
+    "--ignore-file",
     "--max-depth",
+    "--max-columns",
+    "--max-filesize",
     "--context",
+    "--after-context",
+    "--before-context",
+    "--encoding",
+    "--threads",
+    "--replace",
+    "--pre",
+    "--pre-glob",
+    "--sort",
+    "--sortr",
+    "--color",
+    "--colors",
+    "--engine",
+    "--field-context-separator",
+    "--field-match-separator",
+    "--context-separator",
+    "--path-separator",
 ];
 
 /// The path operands of a grep/rg command: positional words other than option values and the
@@ -208,14 +253,21 @@ fn search_paths<'a>(args: &'a [String], value_flags: &[&str]) -> Vec<&'a str> {
     let mut positional = Vec::new();
     let mut pattern_given = false;
     let mut skip = false;
+    let mut opts_ended = false;
     for w in args {
         if skip {
             skip = false;
             continue;
         }
-        if is_flag(w) {
+        if !opts_ended && w == "--" {
+            opts_ended = true;
+            continue;
+        }
+        if !opts_ended && is_flag(w) {
             // `rg --files` lists files: it takes no pattern, every positional is a path.
-            if matches!(w.as_str(), "-e" | "-f" | "--regexp" | "--file" | "--files")
+            if matches!(w.as_str(), "--regexp" | "--file" | "--files")
+                || w.starts_with("-e")
+                || w.starts_with("-f")
                 || w.starts_with("--regexp=")
                 || w.starts_with("--file=")
             {
@@ -276,13 +328,14 @@ fn wide(path: &str, ctx: &Ctx, cd: bool) -> bool {
         let Some(work) = ctx.work_dir else {
             return true;
         };
-        let mut at = ctx.cwd.unwrap_or(work).to_path_buf();
+        let work = lexical(work);
+        let mut at = ctx.cwd.map(lexical).unwrap_or_else(|| work.clone());
         for _ in trimmed.split('/') {
             if !at.pop() {
                 break;
             }
         }
-        return !at.starts_with(work);
+        return !at.starts_with(&work);
     }
     // `~/x`, `$HOME/x`: compare the expanded path.
     let expanded = ctx.home.and_then(|home| {
@@ -543,13 +596,32 @@ mod tests {
             "grep -rn / src",
             "grep -r -e .. src",
             "grep -rn -A 3 .. src",
+            "grep -rn --exclude-dir target '..' src",
+            "grep -rn --include '*.rs' '..' src",
+            "grep -rn --include '*.py' '/' src",
+            "grep -rn --context 2 '..' src",
+            "rg --after-context 2 '..' src",
+            "rg -tperl '..' src",
             "rg -g '..' pattern src",
             "rg / src",
             "rg -n '~' .",
+            "grep -rn -- -foo src",
         ] {
             assert!(!refused(c, &[]), "{c} should be allowed");
         }
-        for c in ["grep -rn -e foo /", "rg -e foo ~", "grep -r foo /"] {
+        for c in [
+            "grep -rn -e foo /",
+            "rg -e foo ~",
+            "grep -r foo /",
+            "grep -rn -efoo /",
+            "rg -efoo ~",
+            "grep -rn -fpatterns.txt /",
+            "grep -rn -- -foo /",
+            "rg -- -foo ~",
+            "grep -rn --exclude-dir target foo /",
+            "grep -rn --include '*.rs' foo /",
+            "rg --after-context 2 foo /",
+        ] {
             assert!(refused(c, &[]), "{c} should be refused");
         }
     }
@@ -571,6 +643,27 @@ mod tests {
         assert!(!refused("cd src && grep -rn foo ..", &[]));
         // A path inside the folder, under home, is never wide.
         assert!(!refused("grep -rn foo ~/proj", &[]));
+        // Unnormalized cwd (`.`, `src/.`, `src/..`) must not fool the `..` pop loop.
+        for (cwd, command, expected) in [
+            ("/Users/me/proj/.", "find .. -name x", true),
+            ("/Users/me/proj/.", "rg foo ..", true),
+            ("/Users/me/proj/.", "grep -rn foo ..", true),
+            ("/Users/me/proj/src/.", "find ../.. -name x", true),
+            ("/Users/me/proj/src/..", "find .. -name x", true),
+            ("/Users/me/proj/src/.", "find .. -name x", false),
+        ] {
+            let ctx = Ctx {
+                work_dir: Some(Path::new(WORK)),
+                home: Some(Path::new(HOME)),
+                project_names: &names,
+                cwd: Some(Path::new(cwd)),
+            };
+            assert_eq!(
+                refusal(command, &ctx).is_some(),
+                expected,
+                "cwd={cwd} command={command}"
+            );
+        }
     }
 
     #[test]

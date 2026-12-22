@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Paths {
@@ -155,38 +156,178 @@ thread_local! {
     static LOCK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// How long `lock_state` waits for another process before giving up.
+const LOCK_WAIT: Duration = Duration::from_secs(30);
+
+#[cfg(test)]
+static LOCK_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    // Only the test that sets this (on its own thread) is counted. Other tests block on their
+    // own lock files at the same time; a process-wide counter would let them wake each other.
+    static COUNT_THIS_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Counts a thread blocked in `wait_exclusive` so a test can write the state file only after
+/// the other thread is waiting, not before it has read anything.
+#[cfg(test)]
+struct WaitFlag {
+    counted: bool,
+}
+#[cfg(not(test))]
+struct WaitFlag;
+
+impl WaitFlag {
+    fn arm() -> Self {
+        #[cfg(test)]
+        {
+            let counted = COUNT_THIS_WAIT.with(|c| c.get());
+            if counted {
+                LOCK_WAITERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Self { counted }
+        }
+        #[cfg(not(test))]
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for WaitFlag {
+    fn drop(&mut self) {
+        if self.counted {
+            LOCK_WAITERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+fn lock_file_path(paths: &Paths) -> PathBuf {
+    // Kept forever. Deleting it would not release a lock another process still holds
+    // (the kernel drops that when the process exits) and the next command would recreate it.
+    paths.config_dir.join(".plugins.lock")
+}
+
+fn wait_label(wait: Duration) -> String {
+    let ms = wait.as_millis();
+    if ms >= 1000 && ms.is_multiple_of(1000) {
+        format!("{}s", ms / 1000)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
+fn wait_exclusive(file: &fs::File, path: &Path, wait: Duration) -> Result<()> {
+    wait_exclusive_with(|| file.try_lock(), path, wait)
+}
+
+fn wait_exclusive_with(
+    mut try_lock: impl FnMut() -> std::result::Result<(), std::fs::TryLockError>,
+    path: &Path,
+    wait: Duration,
+) -> Result<()> {
+    let start = std::time::Instant::now();
+    let mut waiting: Option<WaitFlag> = None;
+    loop {
+        match try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if waiting.is_none() {
+                    waiting = Some(WaitFlag::arm());
+                }
+                if start.elapsed() >= wait {
+                    bail!(
+                        "timed out after {} waiting for the plugin state lock {} (another pipishrimp command is changing plugins)",
+                        wait_label(wait),
+                        path.display()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Some network file systems do not support file locks; keep working unlocked.
+            Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+                return Ok(());
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                bail!("cannot lock the plugin state lock {}: {e}", path.display());
+            }
+        }
+    }
+}
+
 /// Held while a command reads the plugin state/lock files, changes them and writes them back:
 /// two `pipishrimp plugin ...` processes (or a TUI offer and a terminal) at the same time would
 /// otherwise each write back a copy that lacks the other's change. An advisory lock on
-/// `<config dir>/.plugins.lock`; released on drop. Taking it again on the same thread is free.
+/// `<config dir>/.plugins.lock`; released on drop. Taking it again on the same thread is free
+/// (a second `flock` on a new descriptor in this thread would wait on the one we already hold).
 #[must_use = "the lock is released when this is dropped"]
 pub struct StateLock {
     file: Option<fs::File>,
 }
 
 pub fn lock_state(paths: &Paths) -> Result<StateLock> {
+    lock_state_for(paths, LOCK_WAIT)
+}
+
+fn lock_state_for(paths: &Paths, wait: Duration) -> Result<StateLock> {
     let nested = LOCK_DEPTH.with(|d| d.get()) > 0;
     let file = if nested {
         None
     } else {
-        let dir = paths
-            .state_file()
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
-        fs::create_dir_all(&dir)?;
-        let f = fs::OpenOptions::new()
+        let path = lock_file_path(paths);
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(dir.join(".plugins.lock"))
-            .map_err(|e| anyhow!("cannot open the plugin state lock: {e}"))?;
-        // Where the platform has no file locks the commands still run, unlocked as before.
-        let _ = f.lock();
-        Some(f)
+            .open(&path)
+            .map_err(|e| anyhow!("cannot open the plugin state lock {}: {e}", path.display()))?;
+        wait_exclusive(&file, &path, wait)?;
+        Some(file)
     };
     LOCK_DEPTH.with(|d| d.set(d.get() + 1));
     Ok(StateLock { file })
+}
+
+/// Bytes of `plugins.toml` and `plugins.lock` at one moment.
+pub(crate) struct StateSnapshot {
+    state: Option<String>,
+    lock: Option<String>,
+}
+
+impl StateSnapshot {
+    fn capture(paths: &Paths) -> Self {
+        Self {
+            state: fs::read_to_string(paths.state_file()).ok(),
+            lock: fs::read_to_string(paths.lock_file()).ok(),
+        }
+    }
+
+    pub(crate) fn restore(&self, paths: &Paths) {
+        restore_bytes(&paths.state_file(), &self.state);
+        restore_bytes(&paths.lock_file(), &self.lock);
+    }
+}
+
+fn restore_bytes(path: &Path, content: &Option<String>) {
+    match content {
+        Some(c) => {
+            let _ = atomic_write(path, c);
+        }
+        None => {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Lock, then copy the state files. The copy is taken after the lock so a rollback puts back
+/// what was current when this command became the only writer, not a stale snapshot from before
+/// it waited (that would delete a plugin another process installed in between).
+pub(crate) fn lock_for_update(paths: &Paths) -> Result<(StateLock, StateSnapshot)> {
+    let guard = lock_state(paths)?;
+    Ok((guard, StateSnapshot::capture(paths)))
 }
 
 impl Drop for StateLock {
@@ -329,5 +470,109 @@ mod tests {
         assert!(e.contains("corrupted") && e.contains("plugins.toml"), "{e}");
         fs::write(p.lock_file(), "\u{0}\u{1} garbage = ").unwrap();
         assert!(load_lock(&p).unwrap_err().to_string().contains("corrupted"));
+    }
+
+    fn put(p: &Paths, names: &[&str]) {
+        let mut s = StateFile::default();
+        for n in names {
+            s.plugins.insert(
+                (*n).into(),
+                PluginState {
+                    enabled: true,
+                    version: "1.0.0".into(),
+                    env: Default::default(),
+                },
+            );
+        }
+        save_state(p, &s).unwrap();
+    }
+
+    #[test]
+    fn waiting_for_the_lock_gives_up_and_names_the_file() {
+        assert_eq!(LOCK_WAIT, Duration::from_secs(30));
+        let d = tempfile::tempdir().unwrap();
+        let p = paths(d.path());
+        let path = p.config_dir.join(".plugins.lock");
+        let _held = lock_state(&p).unwrap();
+        let p2 = p.clone();
+        let err =
+            std::thread::spawn(move || lock_state_for(&p2, Duration::from_millis(80)).map(|_| ()))
+                .join()
+                .unwrap()
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            err.contains(&path.display().to_string()),
+            "{err} (lock file {path:?})"
+        );
+        drop(_held);
+        assert!(path.is_file(), "the lock file is never deleted");
+        // The same thread can take it again once the holder is gone (under 3s, not the 30s cap).
+        let _again = lock_state_for(&p, Duration::from_millis(200)).unwrap();
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn rollback_snapshot_includes_a_write_that_landed_before_the_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let p = paths(d.path());
+        put(&p, &["keep"]);
+        let hold = lock_state(&p).unwrap();
+        let p2 = p.clone();
+        let worker = std::thread::spawn(move || {
+            COUNT_THIS_WAIT.with(|c| c.set(true));
+            let (guard, snap) = lock_for_update(&p2).unwrap();
+            // A failed update puts these bytes back. If the snapshot was taken before the
+            // lock, it misses `extra` and the restore deletes it.
+            fs::write(p2.state_file(), "garbage").unwrap();
+            snap.restore(&p2);
+            drop(guard);
+            load_state(&p2).unwrap()
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while LOCK_WAITERS.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            if std::time::Instant::now() > deadline {
+                panic!("updater never waited on the lock");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        put(&p, &["keep", "extra"]);
+        drop(hold);
+        let restored = worker.join().unwrap();
+        assert!(restored.plugins.contains_key("keep"), "{restored:?}");
+        assert!(restored.plugins.contains_key("extra"), "{restored:?}");
+        assert!(p.config_dir.join(".plugins.lock").is_file());
+    }
+
+    #[test]
+    fn unsupported_lock_continues_unlocked_while_other_errors_fail() {
+        let p = Path::new("plugins.lock");
+        wait_exclusive_with(
+            || {
+                Err(std::fs::TryLockError::Error(std::io::Error::from(
+                    std::io::ErrorKind::Unsupported,
+                )))
+            },
+            p,
+            Duration::from_millis(50),
+        )
+        .expect("unsupported file locks should proceed unlocked");
+
+        let err = wait_exclusive_with(
+            || {
+                Err(std::fs::TryLockError::Error(std::io::Error::from(
+                    std::io::ErrorKind::PermissionDenied,
+                )))
+            },
+            p,
+            Duration::from_millis(50),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("cannot lock") && err.contains("plugins.lock"),
+            "{err}"
+        );
     }
 }

@@ -188,7 +188,18 @@ impl Checkpoints {
                 ..entry(true, None)
             },
             Ok(_) => entry(true, None),
-            Err(_) => entry(false, None),
+            // Only a path that truly does not exist (not a dangling symlink or permission error)
+            // may be removed on undo.
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && matches!(
+                        std::fs::symlink_metadata(file),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                    ) =>
+            {
+                entry(false, None)
+            }
+            Err(_) => entry(true, None),
         };
         m.entries.push(e);
         Self::write_manifest(&dir, &m)
@@ -207,7 +218,9 @@ impl Checkpoints {
         let now = fingerprint(file);
         let unchanged = |e: &Entry| match &e.blob {
             Some(blob) => e.existed && now.is_some() && fingerprint(&dir.join(blob)) == now,
-            None if e.existed => e.before.is_some() && e.before == now,
+            // Covers both oversized files (`before = Some`) and unreadable/non-regular paths
+            // (`before = None`): unchanged when both sides match (or are both unreadable).
+            None if e.existed => e.before == now,
             None => now.is_none(),
         };
         let (gone, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut m.entries)
@@ -233,6 +246,13 @@ impl Checkpoints {
     /// the checkpoint (except entries that failed, kept for another try). A file changed again
     /// since is left alone. `None` when there is nothing to undo.
     pub fn undo_last(&self, session: &str) -> Option<Undone> {
+        self.undo_last_with(session, restore_file)
+    }
+
+    fn undo_last_with<F>(&self, session: &str, mut restore: F) -> Option<Undone>
+    where
+        F: FnMut(&Path, &Path, &mut bool) -> std::io::Result<()>,
+    {
         let dirs = self.turn_dirs(session);
         let ready = |d: &&PathBuf| {
             let m = Self::read_manifest(d);
@@ -276,16 +296,25 @@ impl Checkpoints {
                 ));
                 continue;
             };
+            let mut in_place = false;
             let res = e
                 .path
                 .parent()
                 .map_or(Ok(()), std::fs::create_dir_all)
-                .and_then(|_| std::fs::copy(dir.join(blob), &e.path).map(|_| ()));
+                .and_then(|_| restore(&dir.join(blob), &e.path, &mut in_place));
             match res {
                 Ok(()) => out.restored.push(e.path.clone()),
                 Err(err) => {
                     out.failed.push((e.path.clone(), err.to_string()));
-                    retry.push(e.clone());
+                    let mut entry = e.clone();
+                    // An in-place copy may have truncated the target; record its current
+                    // fingerprint so a later /undo can finish restoring it.
+                    if in_place {
+                        if let Some(now) = fingerprint(&e.path) {
+                            entry.after = Some(now);
+                        }
+                    }
+                    retry.push(entry);
                 }
             }
         }
@@ -336,6 +365,177 @@ impl Checkpoints {
                 let _ = std::fs::remove_dir_all(s.path());
             }
         }
+    }
+}
+
+fn copy_in_place(
+    src: &Path,
+    dst: &Path,
+    create_perms: Option<&std::fs::Permissions>,
+) -> std::io::Result<()> {
+    let mut reader = std::fs::File::open(src)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).truncate(true);
+    if let Some(perms) = create_perms {
+        opts.create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            // Never create the file more readable than its final mode.
+            opts.mode(perms.mode() & 0o7777);
+        }
+    }
+    let mut writer = opts.open(dst)?;
+    #[cfg(unix)]
+    if let Some(perms) = create_perms {
+        writer.set_permissions(perms.clone())?;
+    }
+    std::io::copy(&mut reader, &mut writer)?;
+    drop(writer);
+    #[cfg(not(unix))]
+    if let Some(perms) = create_perms {
+        std::fs::set_permissions(dst, perms.clone())?;
+    }
+    Ok(())
+}
+
+/// Restore `src` to `path` via a temp file in the target's folder and rename, following symlinks.
+/// Preserves the target's current permissions when it exists (using `src`'s only to recreate it).
+/// Falls back to an in-place copy for dangling symlinks, non-regular files, multi-linked files,
+/// files owned by another user, or when creating/renaming the temp file is denied; sets
+/// `in_place` when that fallback runs.
+fn restore_file(src: &Path, path: &Path, in_place: &mut bool) -> std::io::Result<()> {
+    // Follow symlinks so the link stays intact and its target is replaced.
+    // Dangling symlinks cannot be canonicalized, so copy in place as today.
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(lmeta) if lmeta.file_type().is_symlink() => match std::fs::canonicalize(path) {
+            Ok(real) => real,
+            Err(_) => {
+                let src_perms = std::fs::metadata(src)?.permissions();
+                *in_place = true;
+                return copy_in_place(src, path, Some(&src_perms));
+            }
+        },
+        Ok(_) => path.to_path_buf(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(e) => return Err(e),
+    };
+    let path = target.as_path();
+
+    let existing_meta = match std::fs::metadata(path) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+
+    if let Some(meta) = &existing_meta {
+        if !meta.is_file() {
+            *in_place = true;
+            return copy_in_place(src, path, None);
+        }
+        // Keep shared hard links pointing to the same inode so other names see the update.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // A file of another user would become ours with a rename.
+            // SAFETY: geteuid has no preconditions.
+            if meta.nlink() > 1 || meta.uid() != unsafe { libc::geteuid() } {
+                *in_place = true;
+                return copy_in_place(src, path, None);
+            }
+        }
+        // A rename would replace a read-only file; restoring one has to fail.
+        std::fs::OpenOptions::new().write(true).open(path)?;
+    }
+
+    // Keep the target's current permissions when it exists; use the saved copy's only to recreate.
+    let perms = match &existing_meta {
+        Some(meta) => meta.permissions(),
+        None => std::fs::metadata(src)?.permissions(),
+    };
+
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    // Short unique name avoids ENAMETOOLONG on long basenames and concurrent collisions.
+    let tmp = dir.join(format!(".pipi-tmp-{}", uuid::Uuid::new_v4().simple()));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // Set mode at creation time so the temp file is never more readable than the final file.
+        opts.mode(perms.mode() & 0o7777);
+    }
+
+    struct TempGuard<'a> {
+        path: &'a Path,
+        active: bool,
+    }
+    impl Drop for TempGuard<'_> {
+        fn drop(&mut self) {
+            if self.active {
+                let _ = std::fs::remove_file(self.path);
+            }
+        }
+    }
+
+    // Declare guard before file so the handle closes before TempGuard removes tmp on error.
+    let mut guard = TempGuard {
+        path: &tmp,
+        active: false,
+    };
+    let mut file = match opts.open(&tmp) {
+        Ok(f) => f,
+        Err(e) if existing_meta.is_some() && e.kind() == std::io::ErrorKind::PermissionDenied => {
+            // Directory may not be writable while the file is; fall back to in-place copy.
+            *in_place = true;
+            return copy_in_place(src, path, None);
+        }
+        Err(e) => return Err(e),
+    };
+    guard.active = true;
+
+    #[cfg(unix)]
+    if let Some(meta) = &existing_meta {
+        use std::os::unix::fs::MetadataExt;
+        // Preserve the target's group before writing content or widening the mode;
+        // if fchown is denied, remove the temp file and copy in place instead.
+        let target_gid = meta.gid();
+        if file.metadata()?.gid() != target_gid
+            && std::os::unix::fs::fchown(&file, None, Some(target_gid)).is_err()
+        {
+            drop(file);
+            drop(guard);
+            *in_place = true;
+            return copy_in_place(src, path, None);
+        }
+    }
+
+    #[cfg(unix)]
+    file.set_permissions(perms)?;
+    let mut reader = std::fs::File::open(src)?;
+    std::io::copy(&mut reader, &mut file)?;
+    file.sync_all()?;
+    drop(file);
+
+    #[cfg(not(unix))]
+    std::fs::set_permissions(&tmp, perms)?;
+
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => {
+            guard.active = false;
+            Ok(())
+        }
+        Err(e) if existing_meta.is_some() && e.kind() == std::io::ErrorKind::PermissionDenied => {
+            // Remove temp file before falling back (e.g. sticky directory).
+            drop(guard);
+            *in_place = true;
+            copy_in_place(src, path, None)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -556,6 +756,328 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_leaves_a_dangling_symlink_alone_and_reports_it() {
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let target = work.path().join("missing.txt");
+        let link = work.path().join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let cp = Checkpoints::open(root.path().to_path_buf());
+        write(&cp, "s", "t", &link, "created through link");
+        let u = cp.undo_last("s").unwrap();
+        assert!(u.removed.is_empty());
+        assert!(u.restored.is_empty());
+        assert_eq!(u.failed.len(), 1);
+        assert_eq!(u.failed[0].0, link);
+        assert!(
+            u.failed[0].1.contains("could not be saved"),
+            "{:?}",
+            u.failed
+        );
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[test]
+    fn failed_writes_to_unreadable_paths_leave_no_phantom_checkpoint() {
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let f = work.path().join("a.rs");
+        let dir = work.path().join("folder");
+        std::fs::write(&f, "v1").unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        let cp = Checkpoints::open(root.path().to_path_buf());
+        write(&cp, "s", "t1", &f, "v2");
+
+        // Turn 2: write under a regular file (ENOTDIR), never succeeds.
+        let under_file = f.join("b.rs");
+        cp.record("s", "t2", &under_file).unwrap();
+        cp.written("s", "t2", &under_file);
+        // Turn 3: write on a folder.
+        cp.record("s", "t3", &dir).unwrap();
+        cp.written("s", "t3", &dir);
+        // Turn 4 (unix): dangling symlink recorded but never written.
+        #[cfg(unix)]
+        {
+            let link = work.path().join("dangling.txt");
+            std::os::unix::fs::symlink(work.path().join("missing.txt"), &link).unwrap();
+            cp.record("s", "t4", &link).unwrap();
+            cp.written("s", "t4", &link);
+        }
+
+        let u = cp.undo_last("s").unwrap();
+        assert_eq!(u.turn_id, "t1");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "v1");
+        assert!(cp.undo_last("s").is_none());
+    }
+
+    #[test]
+    fn a_deleted_file_too_large_to_save_stays_as_changed() {
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let small = work.path().join("a.rs");
+        std::fs::write(&small, "v1").unwrap();
+        let big = work.path().join("big.log");
+        std::fs::write(&big, vec![b'x'; (MAX_FILE_BYTES + 1) as usize]).unwrap();
+        let cp = Checkpoints::open(root.path().to_path_buf());
+        write(&cp, "s", "t1", &small, "v2");
+        cp.record("s", "t2", &big).unwrap();
+        std::fs::remove_file(&big).unwrap();
+        cp.written("s", "t2", &big);
+
+        let u = cp.undo_last("s").unwrap();
+        assert_eq!(u.turn_id, "t2");
+        assert_eq!(u.changed_since, std::slice::from_ref(&big));
+        assert_eq!(cp.undo_last("s").unwrap().turn_id, "t1");
+        assert_eq!(std::fs::read_to_string(&small).unwrap(), "v1");
+    }
+
+    #[test]
+    fn failed_atomic_restore_leaves_target_intact_and_cleans_temp_file() {
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let f = work.path().join("f.txt");
+        std::fs::write(&f, "before").unwrap();
+        let cp = Checkpoints::open(root.path().to_path_buf());
+        write(&cp, "s", "t1", &f, "after");
+
+        let blob = cp.existing_turn_dir("s", "t1").unwrap().join("0.bin");
+        let saved = std::fs::read(&blob).unwrap();
+        std::fs::remove_file(&blob).unwrap();
+
+        let u = cp.undo_last("s").unwrap();
+        assert_eq!(u.failed.len(), 1);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "after");
+        let has_tmp = std::fs::read_dir(work.path())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".pipi-tmp-"));
+        assert!(!has_tmp);
+
+        std::fs::write(&blob, saved).unwrap();
+        let u = cp.undo_last("s").unwrap();
+        assert_eq!(u.restored, std::slice::from_ref(&f));
+        assert!(u.failed.is_empty());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "before");
+        assert!(cp.undo_last("s").is_none());
+    }
+
+    #[test]
+    fn failed_in_place_restore_updates_after_so_retry_succeeds() {
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let f = work.path().join("f.txt");
+        std::fs::write(&f, "before").unwrap();
+        let cp = Checkpoints::open(root.path().to_path_buf());
+        write(&cp, "s", "t1", &f, "after");
+
+        let u = cp
+            .undo_last_with("s", |_src, path, in_place| {
+                *in_place = true;
+                std::fs::write(path, "half")?;
+                Err(std::io::Error::other("disk full"))
+            })
+            .unwrap();
+        assert_eq!(u.failed.len(), 1);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "half");
+
+        let u = cp.undo_last("s").unwrap();
+        assert_eq!(u.restored, std::slice::from_ref(&f));
+        assert!(u.failed.is_empty());
+        assert!(u.changed_since.is_empty());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "before");
+        assert!(cp.undo_last("s").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_replaces_symlink_target_and_falls_back_in_place_for_hardlinks_and_readonly_dir() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let cp = Checkpoints::open(root.path().to_path_buf());
+        let no_tmp = |dir: &Path| {
+            !std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with(".pipi-tmp-"))
+        };
+
+        // Symlink: replace the real target atomically (new inode) and keep the link.
+        let real = work.path().join("real.txt");
+        let link = work.path().join("link.txt");
+        std::fs::write(&real, "before").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write(&cp, "s1", "t1", &link, "after");
+        let old_real_ino = std::fs::metadata(&real).unwrap().ino();
+        let u = cp.undo_last("s1").unwrap();
+        assert_eq!(u.restored, std::slice::from_ref(&link));
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "before");
+        assert_ne!(std::fs::metadata(&real).unwrap().ino(), old_real_ino);
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(no_tmp(work.path()));
+
+        // Hard link (nlink > 1): copy in place so the inode and sibling stay in sync.
+        let hl1 = work.path().join("hl1.txt");
+        let hl2 = work.path().join("hl2.txt");
+        std::fs::write(&hl1, "v1").unwrap();
+        std::fs::hard_link(&hl1, &hl2).unwrap();
+        let hl_ino = std::fs::metadata(&hl1).unwrap().ino();
+        write(&cp, "s2", "t1", &hl1, "v2");
+        let u = cp.undo_last("s2").unwrap();
+        assert_eq!(u.restored, std::slice::from_ref(&hl1));
+        assert_eq!(std::fs::read_to_string(&hl1).unwrap(), "v1");
+        assert_eq!(std::fs::read_to_string(&hl2).unwrap(), "v1");
+        assert_eq!(std::fs::metadata(&hl1).unwrap().ino(), hl_ino);
+        assert_eq!(std::fs::metadata(&hl2).unwrap().ino(), hl_ino);
+        assert!(no_tmp(work.path()));
+
+        // Read-only dir with writable file: fall back to in-place copy.
+        let ro = work.path().join("ro");
+        std::fs::create_dir(&ro).unwrap();
+        let ro_file = ro.join("f.txt");
+        std::fs::write(&ro_file, "old").unwrap();
+        std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let ro_ino = std::fs::metadata(&ro_file).unwrap().ino();
+        write(&cp, "s3", "t1", &ro_file, "new");
+        let _ro_guard = RestoreMode(ro.clone());
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let u = cp.undo_last("s3").unwrap();
+        assert_eq!(u.restored, std::slice::from_ref(&ro_file));
+        assert_eq!(std::fs::read_to_string(&ro_file).unwrap(), "old");
+        assert_eq!(std::fs::metadata(&ro_file).unwrap().ino(), ro_ino);
+        assert!(no_tmp(&ro));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_keeps_existing_permissions_and_recreates_with_saved_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let cp = Checkpoints::open(root.path().to_path_buf());
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+
+        // Existing target set to 0600 after the turn keeps 0600 (atomic path).
+        let f = work.path().join("secret.txt");
+        std::fs::write(&f, "v1").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write(&cp, "s1", "t1", &f, "v2");
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        cp.undo_last("s1").unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "v1");
+        assert_eq!(mode(&f), 0o600);
+
+        // Existing target set to 0600 after the turn keeps 0600 (in-place hardlink path).
+        let hl1 = work.path().join("hl1.txt");
+        let hl2 = work.path().join("hl2.txt");
+        std::fs::write(&hl1, "v1").unwrap();
+        std::fs::set_permissions(&hl1, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::hard_link(&hl1, &hl2).unwrap();
+        write(&cp, "s2", "t1", &hl1, "v2");
+        std::fs::set_permissions(&hl1, std::fs::Permissions::from_mode(0o600)).unwrap();
+        cp.undo_last("s2").unwrap();
+        assert_eq!(std::fs::read_to_string(&hl1).unwrap(), "v1");
+        assert_eq!(mode(&hl1), 0o600);
+
+        // Existing target set to 0600 after the turn keeps 0600 (in-place read-only dir path).
+        let ro = work.path().join("ro");
+        std::fs::create_dir(&ro).unwrap();
+        let ro_file = ro.join("f.txt");
+        std::fs::write(&ro_file, "v1").unwrap();
+        std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write(&cp, "s3", "t1", &ro_file, "v2");
+        std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _ro_guard = RestoreMode(ro.clone());
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        cp.undo_last("s3").unwrap();
+        assert_eq!(std::fs::read_to_string(&ro_file).unwrap(), "v1");
+        assert_eq!(mode(&ro_file), 0o600);
+
+        // Missing target is recreated with the saved copy's permissions.
+        let blob = work.path().join("blob.bin");
+        std::fs::write(&blob, "saved").unwrap();
+        std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let target = work.path().join("absent.txt");
+        let mut in_place = false;
+        restore_file(&blob, &target, &mut in_place).unwrap();
+        assert!(!in_place);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "saved");
+        assert_eq!(mode(&target), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_preserves_target_group_when_chgrp_to_supplementary_group() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let cp = Checkpoints::open(root.path().to_path_buf());
+        let f = work.path().join("group.txt");
+        std::fs::write(&f, "v1").unwrap();
+        let initial_gid = std::fs::metadata(&f).unwrap().gid();
+
+        // SAFETY: query supplementary group count with null pointer, then fill a sized buffer.
+        let n = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        let groups = if n > 0 {
+            let mut buf = vec![0 as libc::gid_t; n as usize];
+            // SAFETY: `buf` has space for `n` entries.
+            let m = unsafe { libc::getgroups(n, buf.as_mut_ptr()) };
+            if m > 0 {
+                buf.truncate(m as usize);
+                buf
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let Some(other_gid) = groups.into_iter().find(|&g| g != initial_gid) else {
+            eprintln!("skipping: no supplementary group different from {initial_gid}");
+            return;
+        };
+
+        write(&cp, "s1", "t1", &f, "v2");
+        if let Err(e) = std::os::unix::fs::chown(&f, None, Some(other_gid)) {
+            eprintln!("skipping: chown to supplementary group {other_gid} failed: {e}");
+            return;
+        }
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let old_ino = std::fs::metadata(&f).unwrap().ino();
+
+        let u = cp.undo_last("s1").unwrap();
+        assert_eq!(u.restored, std::slice::from_ref(&f));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "v1");
+        let meta = std::fs::metadata(&f).unwrap();
+        assert_eq!(meta.gid(), other_gid);
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o640);
+        assert_ne!(meta.ino(), old_ino);
     }
 
     #[test]

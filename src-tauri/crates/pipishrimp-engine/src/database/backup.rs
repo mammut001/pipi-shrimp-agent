@@ -214,22 +214,65 @@ fn copy_database_file(source_path: &Path, destination_path: &Path) -> SqliteResu
     Ok(destination_path.to_path_buf())
 }
 
+/// Snapshot via `VACUUM INTO` so live exports stay consistent with the WAL.
+/// rusqlite is built without the `backup` feature, so the online backup API
+/// is not linked; `VACUUM INTO` is the same snapshot and is in the bundled
+/// SQLite.
+fn vacuum_snapshot(db_path: &Path, destination_path: &Path) -> SqliteResult<PathBuf> {
+    if let Some(parent) = destination_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                storage_error(format!(
+                    "Failed to prepare export directory {}: {}",
+                    parent.display(),
+                    e
+                ))
+            })?;
+        }
+    }
+    let partial = path_with_suffix(destination_path, ".partial");
+    let _ = fs::remove_file(&partial);
+    if let Err(e) = vacuum_into(db_path, &partial) {
+        let _ = fs::remove_file(&partial);
+        return Err(e);
+    }
+    #[cfg(windows)]
+    if destination_path.exists() {
+        if let Err(e) = fs::remove_file(destination_path) {
+            let _ = fs::remove_file(&partial);
+            return Err(storage_error(format!(
+                "Failed to replace export {}: {}",
+                destination_path.display(),
+                e
+            )));
+        }
+    }
+    fs::rename(&partial, destination_path).map_err(|e| {
+        let _ = fs::remove_file(&partial);
+        storage_error(format!(
+            "Failed to finish export at {}: {}",
+            destination_path.display(),
+            e
+        ))
+    })?;
+    Ok(destination_path.to_path_buf())
+}
+
 pub fn export_database_backup_file(
     destination_path: &Path,
     backup_source_path: Option<&Path>,
 ) -> SqliteResult<PathBuf> {
-    let source_path = if let Some(backup_source_path) = backup_source_path {
-        validate_backup_path(backup_source_path)?
-    } else {
-        let db_path = get_db_path();
-        let guard = get_db()?;
-        if let Some(conn) = guard.as_ref() {
-            checkpoint_database(conn)?;
-        }
-        db_path
-    };
+    if let Some(backup_source_path) = backup_source_path {
+        let source_path = validate_backup_path(backup_source_path)?;
+        return copy_database_file(&source_path, destination_path);
+    }
 
-    copy_database_file(&source_path, destination_path)
+    let db_path = get_db_path();
+    // Hold DATABASE so an in-process restore cannot replace db_path mid-export.
+    // Always snapshot via VACUUM INTO because another process may write or
+    // auto-checkpoint the WAL concurrently.
+    let _guard = get_db()?;
+    vacuum_snapshot(&db_path, destination_path)
 }
 
 pub fn restore_database_from_backup(backup_path: &Path) -> SqliteResult<()> {

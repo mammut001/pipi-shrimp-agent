@@ -359,11 +359,7 @@ pub fn list_cmd(paths: &Paths, out: &mut dyn Write, err: &mut dyn Write) -> i32 
     let rows: Vec<[String; 5]> = list
         .iter()
         .map(|s| {
-            let source = if s.linked {
-                format!("{} (linked)", s.source)
-            } else {
-                source_label(&s.source)
-            };
+            let source = source_of(s);
             [
                 s.name.clone(),
                 s.version.clone(),
@@ -426,16 +422,7 @@ pub fn info_cmd(paths: &Paths, name: &str, out: &mut dyn Write, err: &mut dyn Wr
         if s.enabled { "" } else { " (disabled)" }
     );
     let _ = writeln!(out, "  location: {}", s.dir.display());
-    let _ = writeln!(
-        out,
-        "  source:   {}{}",
-        if s.linked {
-            s.source.clone()
-        } else {
-            source_label(&s.source)
-        },
-        if s.linked { " (linked)" } else { "" }
-    );
+    let _ = writeln!(out, "  source:   {}", source_of(s));
     let _ = writeln!(out, "  signature: {}", signature_status(paths, s));
     match &s.problem {
         Some(p) => {
@@ -496,13 +483,42 @@ pub fn info_cmd(paths: &Paths, name: &str, out: &mut dyn Write, err: &mut dyn Wr
     0
 }
 
+/// Start of the description `mcp add` writes into `plugin.toml`. The temp folder is deleted, so
+/// this is how an already-installed record is recognised when its stored path lacks the marker.
+const MCP_ADD_DESCRIPTION: &str = "MCP server added with `pipishrimp mcp add`";
+
+/// Shown instead of a deleted `mcp add` temp folder.
+const MCP_ADD_SOURCE: &str = "added with `mcp add`";
+
+fn mcp_add_record(source: &str, description: Option<&str>) -> bool {
+    // The temp directory name (`pipishrimp-mcp-…`) is in the lock `source` of current installs.
+    source.contains("pipishrimp-mcp-")
+        || description.is_some_and(|d| d.starts_with(MCP_ADD_DESCRIPTION))
+}
+
 /// `mcp add` installs from a private temp folder that is deleted right after: naming that folder as
 /// the source points at nothing, so say what made the plugin.
 pub fn source_label(source: &str) -> String {
-    if source.contains("pipishrimp-mcp-") {
-        "pipishrimp mcp add".to_string()
+    shown_source(source, None)
+}
+
+fn shown_source(source: &str, description: Option<&str>) -> String {
+    if mcp_add_record(source, description) {
+        MCP_ADD_SOURCE.to_string()
     } else {
         source.to_string()
+    }
+}
+
+fn source_of(s: &PluginStatus) -> String {
+    let label = shown_source(
+        &s.source,
+        s.manifest.as_ref().map(|m| m.plugin.description.as_str()),
+    );
+    if s.linked {
+        format!("{label} (linked)")
+    } else {
+        label
     }
 }
 
@@ -713,15 +729,73 @@ mod tests {
 
 #[cfg(test)]
 mod source_label_tests {
-    use super::source_label;
+    use super::*;
 
     #[test]
     fn an_mcp_add_temp_folder_is_not_shown_as_the_source() {
         assert_eq!(
             source_label("/var/folders/hv/T/pipishrimp-mcp-AbC123/fs"),
-            "pipishrimp mcp add"
+            "added with `mcp add`"
         );
         assert_eq!(source_label("/home/me/plugins/fs"), "/home/me/plugins/fs");
         assert_eq!(source_label("registry:fs"), "registry:fs");
+    }
+
+    #[test]
+    fn list_and_info_name_an_mcp_add_plugin_even_when_the_temp_path_has_no_marker() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: t.path().join("cfg"),
+            data_dir: t.path().join("data"),
+        };
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pipishrimp-plugins/tests/fixtures/docs-skills");
+        install(
+            &paths,
+            &fixture,
+            InstallOptions {
+                link: false,
+                force: false,
+                cli_version: CLI_VERSION.into(),
+                reserved_commands: reserved_commands(),
+                consent: Consent::Yes,
+                extra: Default::default(),
+            },
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let dir = paths.version_dir("docs-skills", "1.0.0");
+        let toml_path = dir.join("plugin.toml");
+        let text = std::fs::read_to_string(&toml_path).unwrap().replace(
+            "Documentation writing skill and a /review prompt",
+            "MCP server added with `pipishrimp mcp add`: npx example",
+        );
+        std::fs::write(&toml_path, text).unwrap();
+        let mut lock = pipishrimp_plugins::state::load_lock(&paths).unwrap();
+        let sha = pipishrimp_plugins::package::sha256_tree(&dir).unwrap();
+        let entry = lock
+            .plugins
+            .iter_mut()
+            .find(|e| e.name == "docs-skills")
+            .unwrap();
+        // No `pipishrimp-mcp-` in the path: only the description (kept in the installed package)
+        // says this record came from `mcp add`. The folder itself is already gone.
+        entry.source = "/tmp/gone-mcp-src/docs-skills".into();
+        entry.sha256 = sha;
+        pipishrimp_plugins::state::save_lock(&paths, &lock).unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(list_cmd(&paths, &mut out, &mut err), 0);
+        let listed = String::from_utf8(out).unwrap();
+        assert!(listed.contains("added with `mcp add`"), "{listed}");
+        assert!(!listed.contains("gone-mcp-src"), "{listed}");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(info_cmd(&paths, "docs-skills", &mut out, &mut err), 0);
+        let info = String::from_utf8(out).unwrap();
+        assert!(info.contains("source:   added with `mcp add`"), "{info}");
+        assert!(!info.contains("gone-mcp-src"), "{info}");
     }
 }

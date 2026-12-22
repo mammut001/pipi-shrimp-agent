@@ -2,6 +2,81 @@ use std::sync::Arc;
 
 use super::{ToolHandlerOutput, ToolMetadata, ToolRegistry};
 use crate::file_ops::resolve_path as resolve_tool_path;
+use crate::models::ToolExecutionStatus;
+use crate::tools::process_manager::{spawn_managed_command, wait_for_managed_process, SpawnError};
+use crate::tools::ToolTerminalStatus;
+
+const SEARCH_TIMEOUT_SECS: u64 = 30;
+
+enum SearchOutcome {
+    Finished(std::process::Output),
+    TimedOut(std::process::Output),
+    Cancelled,
+}
+
+enum SearchRunError {
+    NotFound,
+    Failed(String),
+}
+
+fn cancelled_output() -> ToolHandlerOutput {
+    ToolHandlerOutput::terminal(
+        "cancelled",
+        ToolTerminalStatus::Cancelled,
+        Some("cancelled".to_string()),
+    )
+}
+
+fn timed_out_output(content: String) -> ToolHandlerOutput {
+    ToolHandlerOutput::terminal(
+        content,
+        ToolTerminalStatus::TimedOut,
+        Some("timed_out".to_string()),
+    )
+}
+
+fn format_timed_out_search(
+    stdout: &str,
+    work_dir: Option<&std::path::Path>,
+    timeout_secs: u64,
+    per_file_cap: Option<usize>,
+) -> String {
+    let msg = format!(
+        "[search timed out after {timeout_secs}s and was stopped; results may be incomplete. Narrow the path or pattern.]"
+    );
+    if stdout.is_empty() {
+        msg
+    } else {
+        format!(
+            "{}\n{msg}",
+            cap_matches(stdout, work_dir, MAX_MATCH_LINES, per_file_cap)
+        )
+    }
+}
+
+fn run_search_command(
+    program: &str,
+    args: &[String],
+    execution_id: Option<&str>,
+    timeout_secs: u64,
+) -> Result<SearchOutcome, SearchRunError> {
+    let handle = match spawn_managed_command(program, args, None, execution_id, None) {
+        Ok(h) => h,
+        Err(SpawnError::Cancelled) => return Ok(SearchOutcome::Cancelled),
+        Err(SpawnError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(SearchRunError::NotFound);
+        }
+        Err(SpawnError::Io(e)) => return Err(SearchRunError::Failed(e.to_string())),
+    };
+    match wait_for_managed_process(handle, timeout_secs) {
+        Ok(managed) => match managed.status {
+            ToolExecutionStatus::Cancelled => Ok(SearchOutcome::Cancelled),
+            ToolExecutionStatus::TimedOut => Ok(SearchOutcome::TimedOut(managed.output)),
+            _ => Ok(SearchOutcome::Finished(managed.output)),
+        },
+        Err(e) => Err(SearchRunError::Failed(e.to_string())),
+    }
+}
 
 pub(super) fn register_search_files(registry: &mut ToolRegistry) {
     // --- search_files (ripgrep) ---
@@ -44,59 +119,117 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
             }
 
             let glob = args.get("glob").and_then(|v| v.as_str()).filter(|g| !g.trim().is_empty());
+            let execution_id = args
+                .get("executionId")
+                .and_then(|v| v.as_str())
+                .or_else(|| args.get("execution_id").and_then(|v| v.as_str()));
 
             // ripgrep's default engine is the linear-time Rust regex engine (there is no
             // `--engine rust`: that value made every search fail). Without ripgrep the same
             // search runs through grep.
-            let run_rg = |fixed: bool, multiline: bool| {
-                let mut cmd = std::process::Command::new("rg");
+            let build_rg_args = |fixed: bool, multiline: bool| -> Vec<String> {
+                let mut cmd_args = Vec::new();
                 if multiline {
-                    cmd.arg("--multiline");
+                    cmd_args.push("--multiline".to_string());
                 }
-                cmd.arg("--line-number")
-                    .arg("--no-heading")
-                    .arg("--color=never")
-                    .arg("--max-count")
-                    .arg(RG_MAX_COUNT.to_string());
+                cmd_args.push("--line-number".to_string());
+                cmd_args.push("--no-heading".to_string());
+                cmd_args.push("--color=never".to_string());
+                cmd_args.push("--max-count".to_string());
+                cmd_args.push(RG_MAX_COUNT.to_string());
                 if fixed {
-                    cmd.arg("--fixed-strings");
+                    cmd_args.push("--fixed-strings".to_string());
                 }
                 if let Some(g) = glob {
-                    cmd.arg("--glob").arg(g);
+                    cmd_args.push("--glob".to_string());
+                    cmd_args.push(g.to_string());
                 }
-                cmd.arg("--").arg(pattern).args(&roots).output()
+                cmd_args.push("--".to_string());
+                cmd_args.push(pattern.to_string());
+                for root in &roots {
+                    cmd_args.push(root.to_string_lossy().into_owned());
+                }
+                cmd_args
             };
             // A pattern with `\n` in it is meant to match across lines.
-            let rg = |fixed: bool| match run_rg(fixed, false) {
-                Ok(o) if o.status.code() == Some(2)
-                    && String::from_utf8_lossy(&o.stderr).contains("--multiline") =>
-                {
-                    run_rg(fixed, true)
+            let rg = |fixed: bool| {
+                match run_search_command(
+                    "rg",
+                    &build_rg_args(fixed, false),
+                    execution_id,
+                    SEARCH_TIMEOUT_SECS,
+                ) {
+                    Ok(SearchOutcome::Finished(o))
+                        if o.status.code() == Some(2)
+                            && String::from_utf8_lossy(&o.stderr).contains("--multiline") =>
+                    {
+                        run_search_command(
+                            "rg",
+                            &build_rg_args(fixed, true),
+                            execution_id,
+                            SEARCH_TIMEOUT_SECS,
+                        )
+                    }
+                    other => other,
                 }
-                other => other,
             };
             let mut plain = false;
-            let output = match rg(false) {
+            let outcome = match rg(false) {
                 // `foo(` or `{` meant as text: search for it as written instead of failing.
-                Ok(o) if o.status.code() == Some(2)
-                    && String::from_utf8_lossy(&o.stderr).contains("regex parse error") =>
+                Ok(SearchOutcome::Finished(o))
+                    if o.status.code() == Some(2)
+                        && String::from_utf8_lossy(&o.stderr).contains("regex parse error") =>
                 {
                     plain = true;
-                    rg(true).map_err(|e| anyhow::anyhow!("Cannot run ripgrep: {e}"))?
+                    match rg(true) {
+                        Ok(res) => res,
+                        Err(SearchRunError::NotFound) => {
+                            return Err(anyhow::anyhow!("Cannot run ripgrep: not found"));
+                        }
+                        Err(SearchRunError::Failed(e)) => {
+                            return Err(anyhow::anyhow!("Cannot run ripgrep: {e}"));
+                        }
+                    }
                 }
-                Ok(o) => o,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return grep_search(pattern, path, &roots, work_dir, glob).map(|t| {
-                        ToolHandlerOutput::success(match grep_note_once(work_dir) {
-                            Some(n) => format!("{t}\n{n}"),
-                            None => t,
-                        })
+                Ok(res) => res,
+                Err(SearchRunError::NotFound) => {
+                    return grep_search_managed(
+                        pattern,
+                        path,
+                        &roots,
+                        work_dir,
+                        glob,
+                        execution_id,
+                        SEARCH_TIMEOUT_SECS,
+                    )
+                    .map(|mut out| {
+                        if out.status == ToolTerminalStatus::Success {
+                            if let Some(n) = grep_note_once(work_dir) {
+                                out.content = format!("{}\n{n}", out.content);
+                            }
+                        }
+                        out
                     });
                 }
-                Err(e) => return Err(anyhow::anyhow!("Cannot run ripgrep: {e}")),
+                Err(SearchRunError::Failed(e)) => {
+                    return Err(anyhow::anyhow!("Cannot run ripgrep: {e}"));
+                }
             };
 
             let note = |t: String| if plain { format!("{t}\n{PLAIN_NOTE}") } else { t };
+            let output = match outcome {
+                SearchOutcome::Cancelled => return Ok(cancelled_output()),
+                SearchOutcome::TimedOut(output) => {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    return Ok(timed_out_output(note(format_timed_out_search(
+                        &stdout,
+                        work_dir.map(std::path::Path::new),
+                        SEARCH_TIMEOUT_SECS,
+                        Some(RG_MAX_COUNT),
+                    ))));
+                }
+                SearchOutcome::Finished(output) => output,
+            };
             if output.status.success() {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 if stdout.is_empty() {
@@ -148,7 +281,9 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
                     "glob": {
                         "type": "string",
                         "description": "Only files matching this glob, e.g. `*.rs` or `src/**/*.ts`"
-                    }
+                    },
+                    // Set by the runtime so a running search can be cancelled; the model never needs it.
+                    "executionId": { "type": "string" }
                 },
                 "required": ["pattern"],
                 "additionalProperties": false,
@@ -192,6 +327,11 @@ fn glob_files(
     } else {
         pattern.to_string()
     };
+    // Canonicalize once so glob results with `..` or symlinks stay inside `work_dir`.
+    let scope_root = work_dir.map(|w| {
+        let expanded = crate::file_ops::expand_home(w);
+        expanded.canonicalize().unwrap_or(expanded)
+    });
     // The folder is literal: `src/app/[slug]` must not become a character class.
     let full_pattern = format!("{}/{}", escape_glob_folder(expanded_path), effective);
     let mut files = Vec::new();
@@ -202,8 +342,16 @@ fn glob_files(
         .flatten()
     {
         // Skipped dirs (target, node_modules, ...) do not count: they are left out on purpose.
-        saw_dir |= path.is_dir() && !in_skipped_dir(&path, expanded_path, pattern);
-        if path.is_file() && !in_skipped_dir(&path, expanded_path, pattern) {
+        if in_skipped_dir(&path, expanded_path, pattern) {
+            continue;
+        }
+        if let Some(root) = scope_root.as_deref() {
+            if !crate::path_security::is_within_dir(&path, root) {
+                continue;
+            }
+        }
+        saw_dir |= path.is_dir();
+        if path.is_file() {
             total += 1;
             if files.len() < MAX_GLOB_PATHS {
                 files.push(relative_to(&path, work_dir.map(std::path::Path::new)));
@@ -278,12 +426,24 @@ pub(super) fn register_glob_and_grep(registry: &mut ToolRegistry) {
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("Missing required parameter: path"))?;
             let work_dir = args.get("work_dir").and_then(|v| v.as_str());
+            let execution_id = args
+                .get("executionId")
+                .and_then(|v| v.as_str())
+                .or_else(|| args.get("execution_id").and_then(|v| v.as_str()));
             let expanded_path =
                 resolve_tool_path(path, work_dir).map_err(|e| anyhow::anyhow!(e.to_string()))?;
             if !expanded_path.exists() {
                 return Err(missing_path(path, &expanded_path));
             }
-            grep_search(pattern, path, &[expanded_path], work_dir, None).map(ToolHandlerOutput::success)
+            grep_search_managed(
+                pattern,
+                path,
+                &[expanded_path],
+                work_dir,
+                None,
+                execution_id,
+                SEARCH_TIMEOUT_SECS,
+            )
         }),
         ToolMetadata {
             name: "grep_files".to_string(),
@@ -294,7 +454,9 @@ pub(super) fn register_glob_and_grep(registry: &mut ToolRegistry) {
                 "type": "object",
                 "properties": {
                     "pattern": { "type": "string" },
-                    "path": { "type": "string" }
+                    "path": { "type": "string" },
+                    // Set by the runtime so a running search can be cancelled; the model never needs it.
+                    "executionId": { "type": "string" }
                 },
                 "required": ["pattern", "path"],
                 "additionalProperties": false
@@ -396,6 +558,7 @@ fn posix_classes(pattern: &str) -> String {
 /// ripgrep's syntax as grep gets (basic regex read `a|b` as text and `\(` as a group). Dependency
 /// and VCS dirs are excluded, except the one being searched (grep would otherwise skip the
 /// starting dir itself).
+#[cfg(test)]
 fn grep_search(
     pattern: &str,
     path: &str,
@@ -403,49 +566,96 @@ fn grep_search(
     work_dir: Option<&str>,
     glob: Option<&str>,
 ) -> anyhow::Result<String> {
+    grep_search_managed(
+        pattern,
+        path,
+        targets,
+        work_dir,
+        glob,
+        None,
+        SEARCH_TIMEOUT_SECS,
+    )
+    .map(|out| out.content)
+}
+
+fn grep_search_managed(
+    pattern: &str,
+    path: &str,
+    targets: &[std::path::PathBuf],
+    work_dir: Option<&str>,
+    glob: Option<&str>,
+    execution_id: Option<&str>,
+    timeout_secs: u64,
+) -> anyhow::Result<ToolHandlerOutput> {
     // A skipped folder (node_modules, ...) the search was pointed at is searched.
     let own: Vec<&str> = targets
         .iter()
         .filter_map(|t| t.file_name().and_then(|n| n.to_str()))
         .collect();
     let grep = |fixed: bool| {
-        let mut cmd = std::process::Command::new("grep");
-        cmd.arg("-n")
-            .arg("--binary-files=without-match")
-            .arg("-r")
-            .arg(if fixed { "-F" } else { "-E" })
-            .args(
-                SKIPPED_DIRS
-                    .iter()
-                    .filter(|d| !own.contains(d))
-                    .map(|d| format!("--exclude-dir={d}")),
-            );
+        let mut cmd_args = vec![
+            "-n".to_string(),
+            "--binary-files=without-match".to_string(),
+            "-r".to_string(),
+            if fixed { "-F" } else { "-E" }.to_string(),
+        ];
+        for dir in SKIPPED_DIRS.iter().filter(|d| !own.contains(d)) {
+            cmd_args.push(format!("--exclude-dir={dir}"));
+        }
         if let Some(g) = glob {
             // grep matches --include against the file name only.
             let name = g.rsplit('/').next().unwrap_or(g);
-            cmd.arg(format!("--include={name}"));
+            cmd_args.push(format!("--include={name}"));
         }
         let pat = if fixed {
             pattern.to_string()
         } else {
             posix_classes(pattern)
         };
-        cmd.arg("-e")
-            .arg(pat)
-            .arg("--")
-            .args(targets)
-            .output()
-            .map_err(|e| anyhow::anyhow!("Cannot run grep: {}", e))
+        cmd_args.push("-e".to_string());
+        cmd_args.push(pat);
+        cmd_args.push("--".to_string());
+        for target in targets {
+            cmd_args.push(target.to_string_lossy().into_owned());
+        }
+        run_search_command("grep", &cmd_args, execution_id, timeout_secs).map_err(|e| match e {
+            SearchRunError::NotFound => anyhow::anyhow!("Cannot run grep: not found"),
+            SearchRunError::Failed(msg) => anyhow::anyhow!("Cannot run grep: {msg}"),
+        })
     };
-    let mut output = grep(false)?;
     let mut plain = false;
+    let mut output = match grep(false)? {
+        SearchOutcome::Cancelled => return Ok(cancelled_output()),
+        SearchOutcome::TimedOut(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            return Ok(timed_out_output(format_timed_out_search(
+                &stdout,
+                work_dir.map(std::path::Path::new),
+                timeout_secs,
+                None,
+            )));
+        }
+        SearchOutcome::Finished(out) => out,
+    };
     // Exit 2 with nothing found: most likely the pattern (`foo(`, `{`), so search it as text.
     // A missing path fails the same way again and is reported below.
     if output.status.code() == Some(2) && output.stdout.is_empty() {
-        let fixed = grep(true)?;
-        if fixed.status.code() != Some(2) {
-            output = fixed;
-            plain = true;
+        match grep(true)? {
+            SearchOutcome::Cancelled => return Ok(cancelled_output()),
+            SearchOutcome::TimedOut(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                return Ok(timed_out_output(format_timed_out_search(
+                    &stdout,
+                    work_dir.map(std::path::Path::new),
+                    timeout_secs,
+                    None,
+                )));
+            }
+            SearchOutcome::Finished(fixed) if fixed.status.code() != Some(2) => {
+                output = fixed;
+                plain = true;
+            }
+            SearchOutcome::Finished(_) => {}
         }
     }
     let note = |t: String| {
@@ -457,14 +667,14 @@ fn grep_search(
     };
     // Exit 2 with matches: some file could not be read; the matches are still good.
     if output.status.success() || !output.stdout.is_empty() {
-        Ok(note(cap_matches(
+        Ok(ToolHandlerOutput::success(note(cap_matches(
             &String::from_utf8_lossy(&output.stdout),
             work_dir.map(std::path::Path::new),
             MAX_MATCH_LINES,
             None,
-        )))
+        ))))
     } else if output.status.code() == Some(1) {
-        Ok(note(no_matches(pattern, path)))
+        Ok(ToolHandlerOutput::success(note(no_matches(pattern, path))))
     } else {
         Err(anyhow::anyhow!(
             "grep error: {}",
@@ -961,5 +1171,125 @@ mod missing_path_tests {
         let e = missing_path("src/zzz", &d.join("src/zzz")).to_string();
         assert_eq!(e, "No such file or folder: src/zzz");
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod search_control_tests {
+    use super::*;
+
+    #[test]
+    fn glob_search_stays_within_work_dir() {
+        let base = std::env::temp_dir().join(format!("pipi-glob-scope-{}", uuid::Uuid::new_v4()));
+        let work = base.join("work");
+        let sub = work.join("sub");
+        let sibling = base.join("work2");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(work.join("in.txt"), "inside").unwrap();
+        std::fs::write(base.join("parent.txt"), "parent").unwrap();
+        std::fs::write(sibling.join("sib.txt"), "sibling").unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("secret.txt"), work.join("link.txt")).unwrap();
+            std::os::unix::fs::symlink(&outside, work.join("link_dir")).unwrap();
+        }
+
+        let w = work.to_str();
+        assert!(glob_files("../*", &work, w).unwrap().starts_with("[]"));
+        assert!(glob_files("../work2/*", &work, w)
+            .unwrap()
+            .starts_with("[]"));
+
+        let stayed_inside = glob_files("../*.txt", &sub, w).unwrap();
+        assert!(stayed_inside.contains("in.txt"), "{stayed_inside}");
+        assert!(!stayed_inside.contains("parent.txt"), "{stayed_inside}");
+
+        let all = glob_files("**/*", &work, w).unwrap();
+        assert!(all.contains("in.txt"), "{all}");
+        assert!(!all.contains("link.txt"), "{all}");
+        assert!(!all.contains("link_dir"), "{all}");
+        assert!(!all.contains("secret.txt"), "{all}");
+
+        // Without a bound work directory, `..` keeps working as before.
+        let unbound = glob_files("../*", &work, None).unwrap();
+        assert!(unbound.contains("parent.txt"), "{unbound}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_search_command_enforces_timeout_and_preserves_partial_output() {
+        let id = format!("search-timeout-{}", uuid::Uuid::new_v4());
+        let args = vec!["-c".to_string(), "echo partial; sleep 30".to_string()];
+        let started = std::time::Instant::now();
+        let outcome = run_search_command("sh", &args, Some(&id), 1)
+            .ok()
+            .expect("spawn sh");
+        match outcome {
+            SearchOutcome::TimedOut(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(stdout.contains("partial"), "{stdout}");
+                let text = format_timed_out_search(&stdout, None, 1, None);
+                assert!(
+                    text.contains("partial") && text.contains("timed out after 1s"),
+                    "{text}"
+                );
+            }
+            _ => panic!("expected timeout"),
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_search_command_stops_on_cancel() {
+        let id = format!("search-cancel-{}", uuid::Uuid::new_v4());
+        let id_for_thread = id.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let _ = crate::tools::process_manager::cancel_execution(&id_for_thread);
+        });
+        let args = vec!["-c".to_string(), "sleep 30".to_string()];
+        let started = std::time::Instant::now();
+        let outcome = run_search_command("sh", &args, Some(&id), 10)
+            .ok()
+            .expect("spawn sh");
+        assert!(matches!(outcome, SearchOutcome::Cancelled));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn grep_search_managed_skips_spawn_when_pre_cancelled() {
+        let dir = std::env::temp_dir().join(format!("pipi-grep-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "needle\n").unwrap();
+        let id = format!("grep-precancel-{}", uuid::Uuid::new_v4());
+        let _ = crate::tools::process_manager::cancel_execution(&id);
+        let out = grep_search_managed(
+            "needle",
+            ".",
+            std::slice::from_ref(&dir),
+            dir.to_str(),
+            None,
+            Some(&id),
+            10,
+        )
+        .unwrap();
+        assert_eq!(out.status, ToolTerminalStatus::Cancelled);
+        assert_eq!(out.content, "cancelled");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -446,8 +446,21 @@ async fn oversized_result_is_capped_and_kept_to_read_on() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timeout_kills_the_call_and_the_next_call_restarts() {
-    let rig = rig_with(1, RestartPolicy::default(), |_| {});
-    list(&rig.exec).await;
+    // Under load, the 1s test timeout can cut off the first start during listing.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let rig = loop {
+        let rig = rig_with(1, RestartPolicy::default(), |_| {});
+        let tools = list(&rig.exec).await;
+        if tools.iter().any(|t| t.name == "echo-mcp__tools__sleep") {
+            break rig;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "echo-mcp__tools__sleep never appeared in {:?}",
+            tools.iter().map(|t| &t.name).collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     let t0 = Instant::now();
     let r = run(&rig, "sleep", serde_json::json!({"seconds": 20})).await;
     assert!(
@@ -517,6 +530,12 @@ async fn crash_mid_call_then_restart_then_failed_after_the_budget() {
     }
     let last = run(&rig, "crash", serde_json::json!({})).await;
     assert!(last.is_error);
+    // This crash spends the budget, so it must not promise another start.
+    assert!(
+        last.content.contains("will not be restarted"),
+        "{}",
+        last.content
+    );
     let gone = run(&rig, "echo", serde_json::json!({"text": "x"})).await;
     assert!(gone.is_error, "{}", gone.content);
     assert!(
@@ -975,5 +994,221 @@ async fn the_first_start_of_a_server_is_announced() {
         !second.status.iter().any(|m| m.starts_with("starting ")),
         "{:?}",
         second.status
+    );
+}
+
+fn build_limited(
+    paths: &Paths,
+    work: &Path,
+    max_instances: usize,
+    idle_timeout: Duration,
+) -> Arc<PluginMcpToolExecutor> {
+    let mut o = LoadOptions::new("0.0.6", vec![]);
+    o.paths = Some(paths.clone());
+    Arc::new(
+        PluginMcpToolExecutor::new(inner_tools())
+            .with_plugin_options(o)
+            .with_default_work_dir(Some(work.to_string_lossy().into_owned()))
+            .with_supervisor_options(SupervisorOptions {
+                policy: RestartPolicy {
+                    stop_grace: Duration::from_millis(100),
+                    ..Default::default()
+                },
+                env_source: Some({
+                    let home = home_of(paths);
+                    Arc::new(move |k: &str| parent_env(&home, k))
+                }),
+                pre_spawn: None,
+            })
+            .with_eviction_limits(max_instances, idle_timeout),
+    )
+}
+
+fn ctx_in(dir: &Path) -> ToolContext {
+    ToolContext {
+        session_id: "s".into(),
+        turn_id: "t".into(),
+        work_dir: Some(dir.to_string_lossy().into_owned()),
+        cancel: CancellationToken::new(),
+    }
+}
+
+async fn run_in(
+    exec: &Arc<PluginMcpToolExecutor>,
+    dir: &Path,
+    name: &str,
+    args: serde_json::Value,
+) -> ToolOutput {
+    exec.execute(&tc(&format!("echo-mcp__tools__{name}"), args), &ctx_in(dir))
+        .await
+        .unwrap()
+}
+
+async fn spawn_pid(exec: &Arc<PluginMcpToolExecutor>, dir: &Path) -> i32 {
+    run_in(exec, dir, "spawn", serde_json::json!({}))
+        .await
+        .content
+        .lines()
+        .find_map(|l| l.trim().parse().ok())
+        .expect("child pid in the output")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_server_is_evicted_with_its_children_and_restarts_on_next_call() {
+    let rig = rig();
+    let exec = build_limited(&rig.paths, &rig.work, 8, Duration::from_millis(250));
+    list(&exec).await;
+    let pid = spawn_pid(&exec, &rig.work).await;
+    assert!(alive(pid));
+    assert_eq!(starts_in_log(&rig), 1);
+
+    assert!(
+        wait_dead(pid).await,
+        "idle server and its child should be stopped without another call"
+    );
+    // Listing keeps the cached tool specs without restarting the evicted server.
+    let tools = list(&exec).await;
+    assert!(tools.iter().any(|t| t.name == "echo-mcp__tools__echo"));
+    assert_eq!(starts_in_log(&rig), 1);
+
+    let r = run_in(
+        &exec,
+        &rig.work,
+        "echo",
+        serde_json::json!({"text": "back"}),
+    )
+    .await;
+    assert!(!r.is_error && r.content.contains("back"), "{}", r.content);
+    assert_eq!(starts_in_log(&rig), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_limit_never_evicts_a_server_with_a_call_in_flight() {
+    let rig = rig();
+    let exec = build_limited(&rig.paths, &rig.work, 8, Duration::from_millis(150));
+    list(&exec).await;
+    let pid = spawn_pid(&exec, &rig.work).await;
+    assert!(alive(pid));
+
+    let r = run_in(
+        &exec,
+        &rig.work,
+        "sleep",
+        serde_json::json!({"seconds": 0.45}),
+    )
+    .await;
+    assert!(!r.is_error && r.content.contains("slept"), "{}", r.content);
+    assert!(alive(pid), "in-flight server must not be evicted");
+    assert_eq!(starts_in_log(&rig), 1);
+
+    assert!(
+        wait_dead(pid).await,
+        "server should be evicted once idle after the call finishes"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_instances_per_server_are_capped_lru_and_evicted_one_restarts() {
+    let rig = rig();
+    let d1 = rig.work.join("d1");
+    let d2 = rig.work.join("d2");
+    let d3 = rig.work.join("d3");
+    for d in [&d1, &d2, &d3] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let exec = build_limited(&rig.paths, &d1, 2, Duration::from_secs(60));
+    list(&exec).await;
+    let pid1 = spawn_pid(&exec, &d1).await;
+    let pid2 = spawn_pid(&exec, &d2).await;
+    assert!(alive(pid1) && alive(pid2));
+
+    // Touch d1 so d2 becomes the least recently used idle instance.
+    let touch = run_in(&exec, &d1, "echo", serde_json::json!({"text": "keep"})).await;
+    assert!(!touch.is_error, "{}", touch.content);
+
+    let pid3 = spawn_pid(&exec, &d3).await;
+    assert!(
+        wait_dead(pid2).await,
+        "LRU idle server d2 should be evicted when d3 starts"
+    );
+    assert!(alive(pid1) && alive(pid3));
+
+    // Calling d2 again restarts it and evicts d1 (now older than d3).
+    let pid2b = spawn_pid(&exec, &d2).await;
+    assert!(
+        wait_dead(pid1).await,
+        "LRU idle server d1 should be evicted when d2 restarts"
+    );
+    assert!(alive(pid2b) && alive(pid3));
+    assert_eq!(starts_in_log(&rig), 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cap_never_evicts_instances_with_calls_in_flight() {
+    let rig = rig();
+    let d1 = rig.work.join("d1");
+    let d2 = rig.work.join("d2");
+    let d3 = rig.work.join("d3");
+    for d in [&d1, &d2, &d3] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let exec = build_limited(&rig.paths, &d1, 2, Duration::from_secs(60));
+    list(&exec).await;
+    let pid1 = spawn_pid(&exec, &d1).await;
+    let pid2 = spawn_pid(&exec, &d2).await;
+    assert!(alive(pid1) && alive(pid2));
+
+    let t1 = {
+        let exec = exec.clone();
+        let d1 = d1.clone();
+        tokio::spawn(async move {
+            run_in(&exec, &d1, "sleep", serde_json::json!({"seconds": 0.4})).await
+        })
+    };
+    let t2 = {
+        let exec = exec.clone();
+        let d2 = d2.clone();
+        tokio::spawn(async move {
+            run_in(&exec, &d2, "sleep", serde_json::json!({"seconds": 0.4})).await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let r3 = run_in(&exec, &d3, "echo", serde_json::json!({"text": "third"})).await;
+    assert!(
+        !r3.is_error && r3.content.contains("third"),
+        "{}",
+        r3.content
+    );
+    assert!(alive(pid1) && alive(pid2), "in-flight servers must survive");
+
+    let r1 = t1.await.unwrap();
+    let r2 = t2.await.unwrap();
+    assert!(
+        !r1.is_error && r1.content.contains("slept"),
+        "{}",
+        r1.content
+    );
+    assert!(
+        !r2.is_error && r2.content.contains("slept"),
+        "{}",
+        r2.content
+    );
+    assert_eq!(starts_in_log(&rig), 3);
+
+    // Once idle, a further call trims back down to the cap.
+    let after = run_in(&exec, &d3, "echo", serde_json::json!({"text": "trim"})).await;
+    assert!(!after.is_error, "{}", after.content);
+    let mut trimmed = false;
+    for _ in 0..80 {
+        if !alive(pid1) || !alive(pid2) {
+            trimmed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        trimmed,
+        "one idle instance should be evicted once calls finish"
     );
 }

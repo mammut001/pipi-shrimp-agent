@@ -32,7 +32,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 pub use tools::OrchestratorToolExecutor;
 
@@ -108,6 +108,148 @@ impl Worker {
     }
 }
 
+struct SlotPoolState {
+    limit: usize,
+    running: usize,
+    queue: VecDeque<u64>,
+    next_ticket: u64,
+}
+
+/// Dynamic FIFO concurrency limiter. Raising the limit wakes queued waiters at
+/// once; lowering it lets running holders finish and blocks queued waiters until
+/// `running < limit`.
+struct SlotPool {
+    state: Mutex<SlotPoolState>,
+    tick: watch::Sender<u64>,
+}
+
+struct SlotPermit {
+    pool: Arc<SlotPool>,
+}
+
+impl Drop for SlotPermit {
+    fn drop(&mut self) {
+        let wake = {
+            let mut s = self.pool.state.lock().unwrap();
+            s.running = s.running.saturating_sub(1);
+            s.running < s.limit && !s.queue.is_empty()
+        };
+        if wake {
+            self.pool.notify();
+        }
+    }
+}
+
+struct SlotTicket {
+    pool: Arc<SlotPool>,
+    ticket: u64,
+    armed: bool,
+}
+
+impl Drop for SlotTicket {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let wake = {
+            let mut s = self.pool.state.lock().unwrap();
+            let was_front = s.queue.front() == Some(&self.ticket);
+            s.queue.retain(|&t| t != self.ticket);
+            was_front && s.running < s.limit && !s.queue.is_empty()
+        };
+        if wake {
+            self.pool.notify();
+        }
+    }
+}
+
+enum SlotGrant {
+    Permit(SlotPermit),
+    Ticket(SlotTicket),
+}
+
+impl SlotPool {
+    fn new(limit: usize) -> Arc<Self> {
+        let (tick, _) = watch::channel(0);
+        Arc::new(Self {
+            state: Mutex::new(SlotPoolState {
+                limit,
+                running: 0,
+                queue: VecDeque::new(),
+                next_ticket: 0,
+            }),
+            tick,
+        })
+    }
+
+    fn notify(&self) {
+        self.tick.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    fn set_limit(&self, limit: usize) {
+        let wake = {
+            let mut s = self.state.lock().unwrap();
+            s.limit = limit;
+            s.running < s.limit && !s.queue.is_empty()
+        };
+        if wake {
+            self.notify();
+        }
+    }
+
+    fn reserve(self: &Arc<Self>) -> SlotGrant {
+        let mut s = self.state.lock().unwrap();
+        if s.running < s.limit && s.queue.is_empty() {
+            s.running += 1;
+            SlotGrant::Permit(SlotPermit { pool: self.clone() })
+        } else {
+            let ticket = s.next_ticket;
+            s.next_ticket = s.next_ticket.wrapping_add(1);
+            s.queue.push_back(ticket);
+            SlotGrant::Ticket(SlotTicket {
+                pool: self.clone(),
+                ticket,
+                armed: true,
+            })
+        }
+    }
+
+    async fn wait(mut ticket: SlotTicket, cancel: &CancellationToken) -> Option<SlotPermit> {
+        let pool = ticket.pool.clone();
+        let mut rx = pool.tick.subscribe();
+        loop {
+            // Mark the current tick before checking state so no update is missed.
+            rx.borrow_and_update();
+            let acquired = {
+                let mut s = pool.state.lock().unwrap();
+                if s.running < s.limit && s.queue.front() == Some(&ticket.ticket) {
+                    s.queue.pop_front();
+                    s.running += 1;
+                    ticket.armed = false;
+                    Some(s.running < s.limit && !s.queue.is_empty())
+                } else {
+                    None
+                }
+            };
+            if let Some(wake) = acquired {
+                if wake {
+                    pool.notify();
+                }
+                return Some(SlotPermit { pool });
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                r = rx.changed() => {
+                    if r.is_err() {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct OrchSession {
     enabled: bool,
     config: OrchestratorConfig,
@@ -115,7 +257,7 @@ struct OrchSession {
     options: TurnOptions,
     orch_model: Option<String>,
     base_system: Option<String>,
-    semaphore: Arc<Semaphore>,
+    pool: Arc<SlotPool>,
     locks: Arc<LockRegistry>,
     agents: Vec<String>,
     pending: VecDeque<PendingResult>,
@@ -280,7 +422,7 @@ impl Orchestrator {
                 options: options.clone(),
                 orch_model: None,
                 base_system: None,
-                semaphore: Arc::new(Semaphore::new(cfg.max_concurrent as usize)),
+                pool: SlotPool::new(cfg.max_concurrent as usize),
                 locks: LockRegistry::new(),
                 agents: vec![],
                 pending: VecDeque::new(),
@@ -296,7 +438,8 @@ impl Orchestrator {
             });
         s.enabled = true;
         if s.config.max_concurrent != cfg.max_concurrent {
-            s.semaphore = Arc::new(Semaphore::new(cfg.max_concurrent as usize));
+            // Update the shared pool in place so running and queued workers follow the new limit.
+            s.pool.set_limit(cfg.max_concurrent as usize);
         }
         s.config = cfg;
         s.orch_model = orch_model;
@@ -304,6 +447,7 @@ impl Orchestrator {
         if !options.continuation {
             let mut o = options.clone();
             o.completion = None;
+            o.images.clear();
             s.options = o;
             s.spawned_this_user_turn = 0;
             s.continuations = 0;
@@ -401,13 +545,15 @@ impl Orchestrator {
             let mut o = s.options.clone();
             o.continuation = true;
             o.completion = None;
+            o.images.clear();
             s.continuations += 1;
             o
         };
         match rt.send_turn(sid, "", opts).await {
             Ok(_) => {}
             Err(_) => {
-                // Busy (a turn started meanwhile, which will drain the queue) or gone: undo the count.
+                // Busy (a turn, compaction or undo holds the slot and will call
+                // maybe_continue when done) or failed/gone: undo the count.
                 let mut st = self.state.lock().unwrap();
                 if let Some(s) = st.sessions.get_mut(sid) {
                     s.continuations = s.continuations.saturating_sub(1);
@@ -496,7 +642,7 @@ impl Orchestrator {
             options,
             orch_model,
             base_system,
-            sem,
+            pool,
             locks,
             model_str,
             role,
@@ -609,7 +755,7 @@ impl Orchestrator {
             let options = s.options.clone();
             let orch_model = s.orch_model.clone();
             let base_system = s.base_system.clone();
-            let sem = s.semaphore.clone();
+            let pool = s.pool.clone();
             let locks = s.locks.clone();
             st.next_id += 1;
             let id = format!("a{}", st.next_id);
@@ -619,7 +765,7 @@ impl Orchestrator {
                 options,
                 orch_model,
                 base_system,
-                sem,
+                pool,
                 locks,
                 model,
                 role,
@@ -691,13 +837,12 @@ impl Orchestrator {
                 profile: args.profile.clone(),
             },
         );
-        // Take a slot now when one is free, so slots go out in spawn order; otherwise the
-        // worker queues (FIFO) inside its task.
-        let permit = sem.clone().try_acquire_owned().ok();
-        let queued_hint = permit.is_none();
+        // Reserve a slot or FIFO queue ticket now so slots go out in spawn order.
+        let slot = pool.reserve();
+        let queued_hint = matches!(slot, SlotGrant::Ticket(_));
         let hub = self.clone();
         let job = WorkerJob {
-            permit,
+            slot,
             worker,
             cfg,
             options,
@@ -705,7 +850,6 @@ impl Orchestrator {
             model: model_str,
             profile_prompt,
             context: args.context,
-            sem,
             locks,
             external: profile_agent,
             work_dir,
@@ -731,7 +875,7 @@ impl Orchestrator {
 
     async fn run_worker(&self, rt: SessionRuntime, job: WorkerJob) -> (AgentStatus, String) {
         let WorkerJob {
-            permit,
+            slot,
             worker,
             cfg,
             options,
@@ -739,24 +883,19 @@ impl Orchestrator {
             model,
             profile_prompt,
             context,
-            sem,
             locks,
             external,
             work_dir,
         } = job;
         let w = worker.clone();
         let mut throttle = Throttle::new(&rt, &w);
-        let _permit = match permit {
-            Some(p) => p,
-            None => {
+        let _permit = match slot {
+            SlotGrant::Permit(p) => p,
+            SlotGrant::Ticket(ticket) => {
                 throttle.force(AgentActivityKind::Status, "queued");
-                tokio::select! {
-                    biased;
-                    _ = w.cancel.cancelled() => return (AgentStatus::Cancelled, "cancelled before it started".into()),
-                    p = sem.acquire_owned() => match p {
-                        Ok(p) => p,
-                        Err(_) => return (AgentStatus::Failed, "worker queue closed".into()),
-                    },
+                match SlotPool::wait(ticket, &w.cancel).await {
+                    Some(p) => p,
+                    None => return (AgentStatus::Cancelled, "cancelled before it started".into()),
                 }
             }
         };
@@ -968,28 +1107,28 @@ impl Orchestrator {
     /// cost ledger + `cost_update`, waiter wake-up, auto-continuation.
     fn finish(self: &Arc<Self>, w: &Arc<Worker>, status: AgentStatus, summary: String) {
         let summary = cap_summary(&summary);
-        let (usage, cost, elapsed_ms) = {
-            let mut s = w.state.lock().unwrap();
-            if s.finished {
-                return;
-            }
-            s.finished = true;
-            s.status = status;
-            s.summary = Some(summary.clone());
-            s.elapsed_ms = s
-                .started_at
-                .map(|t| t.elapsed().as_millis() as u64)
-                .unwrap_or(0);
-            (s.usage.clone(), s.cost_usd, s.elapsed_ms)
-        };
         let parent = w.parent.clone();
-        {
+        // Take the hub lock before the worker lock (the order `list`, `cancel_session`
+        // and `wait` use) so observers never see `finished` without the pending result.
+        let (usage, cost, elapsed_ms) = {
             let mut st = self.state.lock().unwrap();
             let orch_price = st
                 .sessions
                 .get(&parent)
                 .and_then(|s| s.orch_model.clone())
                 .and_then(|m| self.price(Some(&m)));
+            let mut ws = w.state.lock().unwrap();
+            if ws.finished {
+                return;
+            }
+            ws.finished = true;
+            ws.status = status;
+            ws.summary = Some(summary.clone());
+            ws.elapsed_ms = ws
+                .started_at
+                .map(|t| t.elapsed().as_millis() as u64)
+                .unwrap_or(0);
+            let out = (ws.usage.clone(), ws.cost_usd, ws.elapsed_ms);
             if let Some(s) = st.sessions.get_mut(&parent) {
                 s.pending.push_back(PendingResult {
                     id: w.id.clone(),
@@ -997,8 +1136,8 @@ impl Orchestrator {
                     status,
                     summary: summary.clone(),
                 });
-                if let Some(u) = &usage {
-                    match (cost, orch_price) {
+                if let Some(u) = &out.0 {
+                    match (out.1, orch_price) {
                         (Some(c), Some(op)) => {
                             s.workers_usd += c;
                             s.saved_usd += op.usage_cost_usd(u) - c;
@@ -1011,7 +1150,8 @@ impl Orchestrator {
                     }
                 }
             }
-        }
+            out
+        };
         if let Some(rt) = self.rt() {
             rt.emit_to(
                 &parent,
@@ -1085,27 +1225,30 @@ impl Orchestrator {
                 r = rx.changed() => { if r.is_err() { break; } }
             }
         }
-        let mut finished = vec![];
-        let mut still = vec![];
-        for w in &targets {
-            if w.is_finished() {
-                let s = w.state.lock().unwrap();
-                finished.push((
-                    w.id.clone(),
-                    w.role,
-                    s.status,
-                    s.summary.clone().unwrap_or_default(),
-                ));
-            } else {
-                still.push(w.id.clone());
-            }
-        }
-        if !finished.is_empty() {
+        let (finished, still) = {
             let mut st = self.state.lock().unwrap();
-            if let Some(s) = st.sessions.get_mut(sid) {
-                s.pending.retain(|p| !finished.iter().any(|f| f.0 == p.id));
+            let mut finished = vec![];
+            let mut still = vec![];
+            for w in &targets {
+                let s = w.state.lock().unwrap();
+                if s.finished {
+                    finished.push((
+                        w.id.clone(),
+                        w.role,
+                        s.status,
+                        s.summary.clone().unwrap_or_default(),
+                    ));
+                } else {
+                    still.push(w.id.clone());
+                }
             }
-        }
+            if !finished.is_empty() {
+                if let Some(s) = st.sessions.get_mut(sid) {
+                    s.pending.retain(|p| !finished.iter().any(|f| f.0 == p.id));
+                }
+            }
+            (finished, still)
+        };
         Ok(WaitOutcome {
             finished,
             still_running: still,
@@ -1116,7 +1259,7 @@ impl Orchestrator {
 }
 
 struct WorkerJob {
-    permit: Option<OwnedSemaphorePermit>,
+    slot: SlotGrant,
     worker: Arc<Worker>,
     cfg: OrchestratorConfig,
     options: TurnOptions,
@@ -1124,7 +1267,6 @@ struct WorkerJob {
     model: Option<String>,
     profile_prompt: Option<String>,
     context: Vec<String>,
-    sem: Arc<Semaphore>,
     locks: Arc<LockRegistry>,
     /// Set when the worker is another coding agent instead of a model (and the model it runs with).
     external: Option<(Found, Option<String>)>,
@@ -1318,5 +1460,92 @@ impl<'a> Throttle<'a> {
                 self.emit(k, l);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finish_waits_for_hub_lock_before_marking_worker_finished() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let hub = Orchestrator::new(DEFAULT_MAX_AUTO_CONTINUATIONS, Duration::from_secs(10));
+        let worker = Arc::new(Worker {
+            id: "a1".into(),
+            role: AgentRole::Explore,
+            profile: None,
+            model: "m".into(),
+            task: "t".into(),
+            session_id: "w1".into(),
+            parent: "s1".into(),
+            cancel: CancellationToken::new(),
+            state: Mutex::new(WState {
+                status: AgentStatus::Running,
+                finished: false,
+                started_at: Some(Instant::now()),
+                elapsed_ms: 0,
+                usage: None,
+                cost_usd: None,
+                last_activity: None,
+                summary: None,
+            }),
+        });
+        {
+            let mut st = hub.state.lock().unwrap();
+            st.sessions.insert(
+                "s1".into(),
+                OrchSession {
+                    enabled: true,
+                    config: OrchestratorConfig {
+                        auto_continue: false,
+                        ..Default::default()
+                    },
+                    options: TurnOptions::default(),
+                    orch_model: None,
+                    base_system: None,
+                    pool: SlotPool::new(1),
+                    locks: LockRegistry::new(),
+                    agents: vec!["a1".into()],
+                    pending: VecDeque::new(),
+                    spawned_this_user_turn: 0,
+                    continuations: 0,
+                    limit_notified: false,
+                    cancelled: false,
+                    orchestrator_usd: 0.0,
+                    workers_usd: 0.0,
+                    saved_usd: 0.0,
+                    saved_priced: 0,
+                    saved_unknown: 0,
+                },
+            );
+            st.workers.insert("a1".into(), worker.clone());
+            st.by_session.insert("w1".into(), worker.clone());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hub_t = hub.clone();
+        let worker_t = worker.clone();
+        let rt_handle = rt.handle().clone();
+        let st = hub.state.lock().unwrap();
+        let handle = std::thread::spawn(move || {
+            let _enter = rt_handle.enter();
+            tx.send(()).unwrap();
+            hub_t.finish(&worker_t, AgentStatus::Done, "result".into());
+        });
+        rx.recv().unwrap();
+        // Let the spawned thread reach the first lock inside `finish`.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !worker.is_finished(),
+            "worker must not appear finished before pending is pushed under the hub lock"
+        );
+        drop(st);
+        handle.join().unwrap();
+        assert!(worker.is_finished());
+        assert_eq!(hub.take_results_message("s1").map(|(_, n)| n), Some(1));
     }
 }

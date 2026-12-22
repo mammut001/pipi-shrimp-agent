@@ -198,10 +198,16 @@ thread_local! {
     /// Per-thread config dir for tests: unlike the environment variable it cannot leak into
     /// tests running in parallel on other threads.
     pub(crate) static TEST_CONFIG_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    /// Per-thread override simulating a missing config dir (no HOME / XDG_CONFIG_HOME).
+    pub(crate) static TEST_NO_CONFIG_DIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `PIPISHRIMP_CONFIG_DIR` overrides the platform config dir.
 pub fn config_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if TEST_NO_CONFIG_DIR.with(|c| c.get()) {
+        return None;
+    }
     #[cfg(test)]
     if let Some(d) = TEST_CONFIG_DIR.with(|c| c.borrow().clone()) {
         return Some(d);

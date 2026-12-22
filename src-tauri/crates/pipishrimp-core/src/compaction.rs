@@ -104,23 +104,48 @@ impl CompactionConfig {
 
 // ---------------------------------------------------------------- estimation
 
+/// One token each: CJK ideographs (with extensions), kana and hangul.
 fn is_cjk(c: char) -> bool {
     matches!(c as u32,
-        0x3000..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF
-        | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x2FFFF)
+        0x1100..=0x11FF | 0x3000..=0x30FF | 0x3130..=0x318F | 0x31F0..=0x31FF
+        | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xA960..=0xA97F | 0xAC00..=0xD7AF
+        | 0xD7B0..=0xD7FF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x1AFF0..=0x1B16F
+        | 0x20000..=0x3FFFF)
 }
 
-/// chars/4 for most text, one token per CJK character.
+/// Joiner, variation selector or skin tone. The base emoji already costs two tokens.
+fn is_emoji_joiner(cp: u32) -> bool {
+    matches!(cp, 0x200D | 0x20E3 | 0xFE0E | 0xFE0F | 0x1F3FB..=0x1F3FF)
+}
+
+fn is_emoji(cp: u32) -> bool {
+    matches!(cp, 0x2600..=0x27BF | 0x1F000..=0x1FAFF)
+}
+
+/// Rough token count for compaction budgets. ASCII stays about 4 characters per
+/// token (ceiling). CJK, kana and hangul are about one each; other non-ASCII
+/// letters (Cyrillic, Arabic, …) about one per two characters; an emoji about
+/// two. A single chars/4 rule makes a Chinese session look far smaller than it
+/// is, so compaction starts too late.
 pub fn estimate_text_tokens(s: &str) -> u64 {
-    let (mut cjk, mut other) = (0u64, 0u64);
+    let (mut cjk, mut letters, mut emoji, mut other) = (0u64, 0u64, 0u64, 0u64);
     for c in s.chars() {
+        let cp = c as u32;
+        // A joiner, variation selector or skin tone belongs to the emoji it modifies.
+        if is_emoji_joiner(cp) {
+            continue;
+        }
         if is_cjk(c) {
             cjk += 1;
+        } else if is_emoji(cp) {
+            emoji += 1;
+        } else if !c.is_ascii() && c.is_alphabetic() {
+            letters += 1;
         } else {
             other += 1;
         }
     }
-    cjk + other.div_ceil(4)
+    cjk + emoji * 2 + letters.div_ceil(2) + other.div_ceil(4)
 }
 
 pub fn estimate_message_tokens(m: &ChatMessage) -> u64 {
@@ -301,13 +326,9 @@ impl SessionContext {
         if let Some(m) = &self.marker {
             out.push(m.summary_message());
         }
-        // Which call each result answers, to say what a dropped output was.
-        let calls: std::collections::HashMap<&str, &pipishrimp_protocol::ToolCall> = self.raw
-            [start..]
-            .iter()
-            .flat_map(|m| m.tool_calls.iter())
-            .map(|c| (c.id.as_str(), c))
-            .collect();
+        // Calls from the assistant message directly preceding this tool-result block:
+        // providers may reuse call ids across turns, so a flat map picks the wrong tool.
+        let mut current_calls: &[pipishrimp_protocol::ToolCall] = &[];
         let mut images_kept = vec![0; self.raw.len()];
         let mut budget = MAX_IMAGES_IN_VIEW;
         for i in (start..self.raw.len()).rev() {
@@ -315,12 +336,21 @@ impl SessionContext {
             budget -= images_kept[i];
         }
         for (i, m) in self.raw.iter().enumerate().skip(start) {
+            if m.role == Role::Assistant {
+                current_calls = &m.tool_calls;
+            } else if m.role != Role::Tool {
+                current_calls = &[];
+            }
             if i < trunc_upto
                 && m.role == Role::Tool
                 && (m.content.len() > TOOL_PLACEHOLDER.len() || !m.images.is_empty())
             {
                 let mut t = m.clone();
-                let placeholder = match m.tool_call_id.as_deref().and_then(|id| calls.get(id)) {
+                let placeholder = match m
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|id| current_calls.iter().find(|c| c.id == id))
+                {
                     Some(c) => masked_placeholder(&c.name, &c.arguments),
                     None => TOOL_PLACEHOLDER.into(),
                 };
@@ -505,6 +535,8 @@ pub struct CompactParams<'a> {
     pub config: &'a CompactionConfig,
     /// Tokens of system prompt + tool specs (for the before/after figures).
     pub overhead_tokens: u64,
+    /// Raw index below which tool results are already masked by placeholders.
+    pub trunc_upto: usize,
     /// Keep at most this share of the current live tokens verbatim (manual
     /// compaction summarises roughly the older half).
     pub keep_cap_ratio: Option<f64>,
@@ -519,14 +551,21 @@ pub async fn compact_context(
     p: CompactParams<'_>,
 ) -> Result<Option<CompactionMarker>, CompactError> {
     let live = ctx.live();
+    let masked = ctx.view(p.trunc_upto);
+    let masked_live = if ctx.marker.is_some() {
+        &masked[1..]
+    } else {
+        &masked[..]
+    };
+    debug_assert_eq!(masked_live.len(), live.len());
     let mut keep = p.config.keep_budget(p.window);
     if let Some(r) = p.keep_cap_ratio {
-        keep = keep.min((estimate_messages_tokens(live) as f64 * r) as u64);
+        keep = keep.min((estimate_messages_tokens(masked_live) as f64 * r) as u64);
     }
-    let Some(cut) = choose_cut(live, keep) else {
+    let Some(cut) = choose_cut(masked_live, keep) else {
         return Ok(None);
     };
-    let before = p.overhead_tokens + estimate_messages_tokens(&ctx.view(0));
+    let before = p.overhead_tokens + estimate_messages_tokens(&masked);
     let prompt = build_summary_prompt(
         ctx.marker.as_ref().map(|m| m.summary.as_str()),
         &live[..cut],
@@ -580,7 +619,7 @@ pub async fn compact_context(
     };
     let mut next = ctx.clone();
     next.marker = Some(marker.clone());
-    let after = p.overhead_tokens + estimate_messages_tokens(&next.view(0));
+    let after = p.overhead_tokens + estimate_messages_tokens(&next.view(p.trunc_upto));
     Ok(Some(CompactionMarker {
         after_tokens: after,
         ..marker
@@ -670,10 +709,48 @@ mod tests {
     }
 
     #[test]
-    fn estimate_weights_cjk() {
-        assert_eq!(estimate_text_tokens("abcdefgh"), 2);
-        assert_eq!(estimate_text_tokens("你好世界"), 4);
+    fn estimate_weights_scripts_and_keeps_ascii() {
+        // ASCII stays ceil(chars / 4), including punctuation.
         assert_eq!(estimate_text_tokens(""), 0);
+        assert_eq!(estimate_text_tokens("a"), 1);
+        assert_eq!(estimate_text_tokens("abcd"), 1);
+        assert_eq!(estimate_text_tokens("abcde"), 2);
+        assert_eq!(estimate_text_tokens("abcdefgh"), 2);
+        assert_eq!(estimate_text_tokens("!!!!!!!!"), 2);
+
+        // CJK, kana and hangul: one token each, including jamo and extensions.
+        assert_eq!(estimate_text_tokens("你好世界"), 4);
+        assert_eq!(estimate_text_tokens("こんにちは"), 5);
+        assert_eq!(estimate_text_tokens("カタカナ"), 4);
+        assert_eq!(estimate_text_tokens("한글"), 2);
+        assert_eq!(estimate_text_tokens("\u{1100}\u{1101}\u{1102}\u{1103}"), 4);
+        assert_eq!(estimate_text_tokens("\u{3131}\u{3132}\u{3133}\u{3134}"), 4);
+        assert_eq!(estimate_text_tokens("\u{31F0}\u{31F1}\u{31F2}\u{31F3}"), 4);
+        assert_eq!(
+            estimate_text_tokens("\u{1B000}\u{1B001}\u{1B002}\u{1B003}"),
+            4
+        );
+        assert_eq!(
+            estimate_text_tokens("\u{30000}\u{30001}\u{30002}\u{30003}"),
+            4
+        );
+        // Fullwidth letters live in the halfwidth block, still one each.
+        assert_eq!(estimate_text_tokens("ＡＢＣＤ"), 4);
+
+        // Other non-ASCII letters: one token per two characters (ceiling).
+        assert_eq!(estimate_text_tokens("Я"), 1);
+        assert_eq!(estimate_text_tokens("Привет"), 3);
+        assert_eq!(estimate_text_tokens("مرحبا"), 3);
+        assert_eq!(estimate_text_tokens("abЯЯ"), 2);
+
+        // Emoji about two. A skin tone or variation selector is not a second emoji.
+        assert_eq!(estimate_text_tokens("😀"), 2);
+        assert_eq!(estimate_text_tokens("😀😁"), 4);
+        assert_eq!(estimate_text_tokens("👍🏻"), 2);
+        assert_eq!(estimate_text_tokens("\u{2764}\u{FE0F}"), 2);
+
+        // Neighbouring CJK does not pull ASCII into another bucket.
+        assert_eq!(estimate_text_tokens("ab你好"), 3);
     }
 
     #[test]
@@ -782,6 +859,51 @@ mod tests {
             "[output of t omitted to save context; run it again if you still need it]"
         );
         assert_eq!(ctx.view(0)[2].content.len(), 500);
+    }
+
+    #[test]
+    fn masked_placeholder_uses_the_preceding_turns_call_when_ids_are_reused() {
+        let ctx = SessionContext {
+            raw: vec![
+                ChatMessage::user("first"),
+                ChatMessage::assistant(
+                    "",
+                    vec![ToolCall {
+                        id: "call_0".into(),
+                        name: "read_file".into(),
+                        arguments: r#"{"path":"src/a.rs"}"#.into(),
+                    }],
+                ),
+                ChatMessage::tool_result("call_0", "a".repeat(500), false),
+                ChatMessage::user("second"),
+                ChatMessage::assistant(
+                    "",
+                    vec![ToolCall {
+                        id: "call_0".into(),
+                        name: "execute_command".into(),
+                        arguments: r#"{"command":"cargo test"}"#.into(),
+                    }],
+                ),
+                ChatMessage::tool_result("call_0", "b".repeat(500), false),
+            ],
+            marker: None,
+        };
+        let v = ctx.view(4);
+        assert_eq!(
+            v[2].content,
+            "[output of read_file src/a.rs omitted to save context; run it again if you still need it]"
+        );
+        assert_eq!(v[5].content.len(), 500);
+        // When both are masked, each names its own turn's call.
+        let v = ctx.view(6);
+        assert_eq!(
+            v[2].content,
+            "[output of read_file src/a.rs omitted to save context; run it again if you still need it]"
+        );
+        assert_eq!(
+            v[5].content,
+            "[output of execute_command cargo test omitted to save context; run it again if you still need it]"
+        );
     }
 
     #[test]

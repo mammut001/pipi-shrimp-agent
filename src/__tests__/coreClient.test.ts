@@ -1,4 +1,5 @@
 import { CoreClient } from '@/core/CoreClient';
+import type { CoreEvent } from '@/core/protocol';
 import { CoreRpcError, toRpcError } from '@/core/Transport';
 import { collect, ev, FakeTransport, tick } from './fakeTransport';
 
@@ -141,6 +142,43 @@ describe('CoreClient', () => {
     const events = await collect(stream);
     expect(events.map((e) => e.seq)).toEqual([1, 2, 3]);
   });
+  it('replays a running worker session too on events_lagged', async () => {
+    const { t, client } = setup();
+    t.handlers['turn.send'] = () => ({ turnId: 't1' });
+    const stream = await client.sendTurn({ sessionId: 'core-s1', text: 'hi' });
+    const seen: CoreEvent[] = [];
+    client.onEvent((e) => seen.push(e));
+    t.emit(
+      ev(
+        1,
+        {
+          type: 'agent_started',
+          agentId: 'a1',
+          parentSessionId: 'core-s1',
+          agentSessionId: 'w1',
+          role: 'code',
+          model: 'm',
+          task: 'x',
+        },
+        null,
+      ),
+    );
+    const replayed: Array<{ sessionId: string; afterSeq?: number }> = [];
+    t.handlers['events.replay'] = (p: { sessionId: string; afterSeq?: number }) => {
+      replayed.push(p);
+      // The worker's own events flow under its session id, not the parent's.
+      return p.sessionId === 'w1'
+        ? { events: [ev(1, { type: 'text_delta', content: 'worker text' }, null, 'w1')], truncated: false }
+        : { events: [], truncated: false };
+    };
+    t.emit({ type: 'events_lagged' });
+    for (let i = 0; i < 10; i++) await tick();
+    stream.close();
+    expect(replayed.map((p) => p.sessionId)).toEqual(['core-s1', 'w1']);
+    expect(replayed[1].afterSeq).toBe(0);
+    expect(seen.some((e) => e.sessionId === 'w1' && e.type === 'text_delta')).toBe(true);
+  });
+
   it('initialize sends the version range and keeps the result; listModels wraps models.list', async () => {
     const { t, client } = setup();
     t.handlers.initialize = () => ({ protocolVersion: 1, minProtocolVersion: 1, maxProtocolVersion: 1, schemaVersion: 8, coreVersion: '0.1.0', tools: [] });

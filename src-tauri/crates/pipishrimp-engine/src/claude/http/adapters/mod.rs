@@ -52,6 +52,8 @@ pub struct StreamContext {
     pub no_tools: bool,
     /// Last provider finish/stop reason observed while parsing the stream.
     pub finish_reason: Option<String>,
+    /// A provider usage object was seen. The input estimate alone is not usage.
+    pub saw_provider_usage: bool,
 }
 
 impl StreamContext {
@@ -87,6 +89,17 @@ impl StreamContext {
             emitted_tool_calls: 0,
             no_tools,
             finish_reason: None,
+            saw_provider_usage: false,
+        }
+    }
+
+    /// Remember that this SSE payload carried a provider usage object.
+    pub fn note_reported_usage(&mut self, data: &str) {
+        if self.saw_provider_usage || !data.contains("\"usage\"") {
+            return;
+        }
+        if chunk_reports_usage(data) {
+            self.saw_provider_usage = true;
         }
     }
 
@@ -122,14 +135,25 @@ impl StreamContext {
         }
     }
 
-    pub fn emit_usage(&self) {
+    pub fn emit_usage(&mut self) {
+        // Emit the current total on every usage chunk so the listener keeps the latest one.
         if let Some(ref window) = self.window {
             let payload = serde_json::json!({
                 "session_id": self.session_id.clone().unwrap_or_default(),
                 "input_tokens": self.usage.input_tokens,
                 "output_tokens": self.usage.output_tokens,
+                "cache_read_tokens": self.usage.cache_read_tokens,
+                "cache_write_tokens": self.usage.cache_write_tokens,
+                "cache_write_1h_tokens": self.usage.cache_write_1h_tokens,
             });
             window.emit("claude-usage", payload);
+        }
+    }
+
+    /// Emit the latest provider usage when the attempt is about to fail.
+    pub fn emit_usage_on_failure(&mut self) {
+        if self.saw_provider_usage {
+            self.emit_usage();
         }
     }
 
@@ -165,6 +189,16 @@ impl StreamContext {
         self.emitted_tool_calls = self.tool_calls.len();
         Ok(events)
     }
+}
+
+/// Top-level `usage` (OpenAI, Anthropic `message_delta`) or `message.usage` (`message_start`).
+fn chunk_reports_usage(data: &str) -> bool {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(data) else {
+        return false;
+    };
+    json.get("usage")
+        .or_else(|| json.pointer("/message/usage"))
+        .is_some_and(serde_json::Value::is_object)
 }
 
 fn finalize_pending_tool_call(tool_call: &mut ToolCall, fallback_index: usize) -> AppResult<()> {
@@ -359,5 +393,26 @@ mod tests {
             get_adapter(ProviderId::OpenAI).provider_id(),
             ProviderId::OpenAI
         );
+    }
+
+    #[test]
+    fn note_reported_usage_skips_non_usage_chunks_and_sticks_once_true() {
+        let mut ctx = StreamContext::new(0, None, None);
+        ctx.note_reported_usage(r#"{"choices":[{"delta":{"content":"hi"}}]}"#);
+        ctx.note_reported_usage(r#"{"usage":null}"#);
+        assert!(!ctx.saw_provider_usage);
+
+        ctx.note_reported_usage(r#"{"usage":{"prompt_tokens":5}}"#);
+        assert!(ctx.saw_provider_usage);
+
+        // Already true: malformed payload is skipped and keeps the flag set.
+        ctx.note_reported_usage("not json");
+        assert!(ctx.saw_provider_usage);
+
+        let mut ctx2 = StreamContext::new(0, None, None);
+        ctx2.note_reported_usage(
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":3}}}"#,
+        );
+        assert!(ctx2.saw_provider_usage);
     }
 }

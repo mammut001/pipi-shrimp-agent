@@ -156,30 +156,59 @@ where
         })
     };
 
-    let mut lines = BufReader::new(reader).lines();
-    while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
+    let mut reader = BufReader::new(reader);
+    // Keep the buffer outside the loop and clear it after each line so read_until stays cancel-safe.
+    let mut raw = Vec::new();
+    let mut io_err = None;
+    loop {
+        match reader.read_until(b'\n', &mut raw).await {
+            Ok(0) => break,
+            Err(e) => {
+                // Keep the normal shutdown path so running turns are cancelled before returning.
+                io_err = Some(e);
+                break;
+            }
+            Ok(_) => {}
         }
-        if let Some(reply) = intercept_config_set(&line, &provider) {
+        if raw.last() == Some(&b'\n') {
+            raw.pop();
+            if raw.last() == Some(&b'\r') {
+                raw.pop();
+            }
+        }
+        let reply = match std::str::from_utf8(&raw) {
+            Ok(text) if text.trim().is_empty() => {
+                raw.clear();
+                continue;
+            }
+            Ok(text) => intercept_config_set(text, &provider),
+            // Forward invalid UTF-8 unchanged so the core answers with -32700 and keeps running.
+            Err(_) => None,
+        };
+        if let Some(reply) = reply {
             let mut w = out.lock().await;
-            w.write_all(reply.to_string().as_bytes()).await?;
-            w.write_all(b"\n").await?;
-            w.flush().await?;
-            continue;
-        }
-        if to_core.write_all(line.as_bytes()).await.is_err()
-            || to_core.write_all(b"\n").await.is_err()
+            let mut line = reply.to_string();
+            line.push('\n');
+            if let Err(e) = w.write_all(line.as_bytes()).await {
+                io_err = Some(e);
+                break;
+            }
+            if let Err(e) = w.flush().await {
+                io_err = Some(e);
+                break;
+            }
+        } else if to_core.write_all(&raw).await.is_err() || to_core.write_all(b"\n").await.is_err()
         {
             break;
         }
+        raw.clear();
     }
-    // EOF: let the core wind down (it cancels running turns) and drain output.
+    // Let the core wind down (it cancels running turns) and drain output.
     let _ = to_core.shutdown().await;
     drop(to_core);
     let _ = core.await;
     let _ = out_task.await;
-    Ok(())
+    io_err.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
@@ -306,5 +335,176 @@ mod tests {
         assert_eq!(init["result"]["maxProtocolVersion"], 1);
         let r: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(r["error"]["code"], error_code::PROVIDER_NOT_CONFIGURED);
+    }
+
+    /// A line that is not valid UTF-8 must be forwarded to the core (which answers -32700)
+    /// without ending the proxy or later requests.
+    #[tokio::test]
+    async fn proxy_survives_invalid_utf8_line() {
+        use pipishrimp_core::mock::{MemoryStore, MockLlm, MockTools};
+        use pipishrimp_core::PolicyGate;
+        let deps = RuntimeDeps {
+            llm: Arc::new(MockLlm::new(vec![])),
+            tools: Arc::new(MockTools::new()),
+            store: Arc::new(MemoryStore::new()),
+            permissions: Arc::new(PolicyGate),
+        };
+        let (client_io, server_io) = duplex(1 << 16);
+        let (sr, sw) = tokio::io::split(server_io);
+        tokio::spawn(serve_with_deps(sr, sw, deps, new_shared()));
+        let (cr, mut cw) = tokio::io::split(client_io);
+        let mut lines = BufReader::new(cr).lines();
+        async fn next(
+            l: &mut tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        ) -> Value {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), l.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+        cw.write_all(
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"client":"desktop"}})
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let init = next(&mut lines).await;
+        assert_eq!(init["id"], 1);
+        assert!(init.get("error").is_none());
+
+        cw.write_all(b"{\"x\":\"\xff\"}\n").await.unwrap();
+        let err = next(&mut lines).await;
+        assert_eq!(err["error"]["code"], error_code::PARSE_ERROR);
+
+        cw.write_all(
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":2,"method":"session.create","params":{}})
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let created = next(&mut lines).await;
+        assert_eq!(created["id"], 2);
+        assert!(created["result"]["sessionId"].as_str().is_some());
+    }
+
+    struct FailAfter {
+        data: Vec<u8>,
+        pos: usize,
+        err: Option<std::io::Error>,
+    }
+
+    impl AsyncRead for FailAfter {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.pos < self.data.len() {
+                let remaining = &self.data[self.pos..];
+                let n = remaining.len().min(buf.remaining());
+                buf.put_slice(&remaining[..n]);
+                self.pos += n;
+                std::task::Poll::Ready(Ok(()))
+            } else {
+                let err = self
+                    .err
+                    .take()
+                    .unwrap_or_else(|| std::io::Error::other("read failed"));
+                std::task::Poll::Ready(Err(err))
+            }
+        }
+    }
+
+    struct FailWrite;
+
+    impl AsyncWrite for FailWrite {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "write boom",
+            )))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_returns_reader_error_after_initialize() {
+        use pipishrimp_core::mock::{MemoryStore, MockLlm, MockTools};
+        use pipishrimp_core::PolicyGate;
+        let deps = RuntimeDeps {
+            llm: Arc::new(MockLlm::new(vec![])),
+            tools: Arc::new(MockTools::new()),
+            store: Arc::new(MemoryStore::new()),
+            permissions: Arc::new(PolicyGate),
+        };
+        let init_line = format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"client":"desktop"}})
+        );
+        let reader = FailAfter {
+            data: init_line.into_bytes(),
+            pos: 0,
+            err: Some(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "stdin boom",
+            )),
+        };
+        let (client_io, server_io) = duplex(1 << 16);
+        let err = serve_with_deps(reader, server_io, deps, new_shared())
+            .await
+            .expect_err("read error must be returned");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(err.to_string().contains("stdin boom"), "{err}");
+        let mut lines = BufReader::new(client_io).lines();
+        let reply: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(reply["id"], 1);
+    }
+
+    #[tokio::test]
+    async fn serve_returns_writer_error_on_config_set_reply() {
+        use pipishrimp_core::mock::{MemoryStore, MockLlm, MockTools};
+        use pipishrimp_core::PolicyGate;
+        let deps = RuntimeDeps {
+            llm: Arc::new(MockLlm::new(vec![])),
+            tools: Arc::new(MockTools::new()),
+            store: Arc::new(MemoryStore::new()),
+            permissions: Arc::new(PolicyGate),
+        };
+        let line = format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":1,"method":"config.set","params":{"key":"provider","value":{"id":"openai","style":"openai","baseUrl":"http://x/v1","model":"m","apiKey":"secret"}}})
+        );
+        let reader = std::io::Cursor::new(line.into_bytes());
+        let err = serve_with_deps(reader, FailWrite, deps, new_shared())
+            .await
+            .expect_err("config.set write error must be returned");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(err.to_string().contains("write boom"), "{err}");
     }
 }
