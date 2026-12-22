@@ -65,6 +65,8 @@ or `Accepted, but check these first:` when the pass needs a look (below).
    when it can tell.
 2. Act on every line of `Accepted, but check these first:`. The check already passed before any agent ran: verify
    by hand. The agent was cut off while still working: read the diff for missing parts and run a follow-up round.
+   An accepted stage that exited non-zero or by a signal is listed too (with any usage-limit line from its output or
+   stderr); a failed stage with changed files still checks stderr for a usage limit and is not retried.
    No file changed: the check proved nothing; tighten it. The same reasons are `cautions` in `run.json`.
 3. Read the diff: `git diff <base>..relay/<id>`. "Accepted" only means the acceptance command passed. Look for edits
    whose only purpose is to satisfy the check, and for notes relay printed: files hidden by `.gitignore` (not on the
