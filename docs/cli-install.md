@@ -350,18 +350,20 @@ long while no command of the agent is running, that agent is stopped. A long bui
 Stderr does not count as activity. On that stop, the next agent takes over, and the last agent in the chain is
 tried once more. `--stage-timeout` (default 900 s) is still the hard limit. `pipishrimp relay-status` (optional id;
 `--json`) shows which relays are running, what each agent is doing, how long it has been quiet, and files changed
-so far. On 30 real runs, 29 chains named
-one agent and 8 acceptance commands already passed before any work: put a second agent in `--chain` when one is
-installed, and make `--accept` require something only the finished task makes true (a new name with `grep`, a new
-test) beside the build. The median task took 16 minutes, so `--stage-timeout 2400` suits a medium feature.
+so far. On 30 real runs, 29 chains named one agent and 8 acceptance commands already passed before any work:
+put a second agent in `--chain` when one is installed, and make `--accept` require something only the finished
+task makes true (a new name with `grep`, a new test) beside the build. The median task took 16 minutes, so
+`--stage-timeout 2400` suits a medium feature.
 
 **Run records.** Every relay is recorded in `relay-runs/<id>/` under the data directory (`PIPI_SHRIMP_DATA_DIR`, else
 the user data directory): `run.json` (task, chain, acceptance command, base commit, branch, a top-level `cautions`
-array, and per stage the agent, how it ended, seconds, files changed, acceptance result), `live.json` and
-`stageN.events.jsonl` (each stdout line as it arrives), plus `stageN.agent.log` (everything the agent printed) and
-`stageN.accept.log`. A stage that failed, changed nothing and printed a usage-limit message is marked
-`(looks like a usage limit: "...")` in the output and in `run.json`. `pipishrimp relay-log` lists recent runs as
-running, interrupted, or accepted (`!` when that run has cautions). `pipishrimp relay-log last` (or an id, or the
+array, and per stage the agent, how it ended, seconds, files changed, acceptance result). `live.json` exists only
+while a stage runs. `stageN.events.jsonl` holds the raw events without thinking, at most 8 MiB.
+`stageN.agent.log` holds the agent's words (its final text when it prints events). `stageN.accept.log`
+holds what the acceptance command printed. A stage that failed, changed nothing and printed
+a usage-limit message is marked `(looks like a usage limit: "...")` in the output and in `run.json`.
+`pipishrimp relay-log` lists recent runs as running, interrupted, or accepted (`!` when that run has cautions).
+`pipishrimp relay-log last` (or an id, or the
 start of one) shows a run's stages and the end of each failed log, and `--json` prints the raw record. The files
 are readable only by you, each log keeps its last 1 MiB, and the newest 30 runs are kept. The logs contain your
 task text and whatever the agents printed, so they stay on this machine.

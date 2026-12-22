@@ -8,9 +8,9 @@
 //! The logs hold the user's task text and whatever the agents printed, so they stay on this machine
 //! (owner-only permissions), each log keeps at most its last 1 MiB, and only the newest
 //! [`KEEP_RUNS`] runs are kept. While a stage is running, `stageN.events.jsonl` collects that
-//! agent's stdout as it arrives (at most 8 MiB) and `live.json` says what it is doing; `live.json`
-//! goes away when the stage is recorded or the run finishes. Nothing here ever makes a relay fail:
-//! a log that cannot be written is skipped.
+//! agent's stdout as it arrives (thinking lines left out, at most 8 MiB) and `live.json` says what
+//! it is doing; `live.json` goes away when the stage is recorded or the run finishes. Nothing here
+//! ever makes a relay fail: a log that cannot be written is skipped.
 
 use pipishrimp_core::external::tail;
 use serde_json::{json, Value};
@@ -213,6 +213,7 @@ impl RunLog {
             started,
             last_event: started,
             last_action: None,
+            action_since: None,
             tool_calls: 0,
             event_bytes: 0,
             last_write: Instant::now(),
@@ -233,6 +234,8 @@ pub struct LiveStage {
     started: u64,
     last_event: u64,
     last_action: Option<String>,
+    /// Unix seconds when `last_action` last changed. None until the first action.
+    action_since: Option<u64>,
     tool_calls: usize,
     event_bytes: u64,
     last_write: Instant,
@@ -244,9 +247,16 @@ impl LiveStage {
     /// `live.json` is rewritten at once when `last_action` changes, and otherwise at most once a
     /// second, so a busy agent does not rewrite the file on every token.
     pub fn line(&mut self, raw: &str, last_action: Option<&str>, tool_calls: usize) {
-        self.append_event(raw);
+        // Thinking deltas are most of a run. They still count as activity.
+        if !is_thinking_line(raw) {
+            self.append_event(raw);
+        }
         let action = last_action.map(str::to_string);
         let changed = action != self.last_action;
+        if changed {
+            // The "(started … ago)" next to an action is this moment, not the stage start.
+            self.action_since = action.as_ref().map(|_| now());
+        }
         self.last_action = action;
         self.tool_calls = tool_calls;
         self.last_event = now();
@@ -274,6 +284,7 @@ impl LiveStage {
             "started": self.started,
             "last_event": self.last_event,
             "last_action": self.last_action,
+            "action_since": self.action_since,
             "tool_calls": self.tool_calls,
         });
         let Ok(text) = serde_json::to_string_pretty(&body) else {
@@ -284,6 +295,24 @@ impl LiveStage {
             self.last_write = Instant::now();
         }
     }
+}
+
+/// A thinking delta. `type` is the first key on these streams, so this does not parse the line
+/// and does not drop an assistant line that also carries a thinking block.
+fn is_thinking_line(raw: &str) -> bool {
+    let rest = raw.trim_start();
+    let Some(rest) = rest.strip_prefix('{') else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let Some(rest) = rest.strip_prefix("\"type\"") else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let Some(rest) = rest.strip_prefix(':') else {
+        return false;
+    };
+    rest.trim_start().starts_with("\"thinking\"")
 }
 
 fn append_private(path: &Path, a: &[u8], b: &[u8]) -> std::io::Result<()> {
@@ -372,7 +401,12 @@ pub(crate) fn ago(secs: u64) -> String {
 }
 
 pub(crate) fn one_line(s: &str, max: usize) -> String {
-    let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    // A task or an action copied from a stream must not move the cursor.
+    let flat: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let one: String = flat.split_whitespace().collect::<Vec<_>>().join(" ");
     if one.chars().count() > max {
         format!(
             "{}...",
@@ -458,7 +492,7 @@ pub fn show<W: Write>(w: &mut W, root: &Path, which: Option<&str>, json_out: boo
                 r["id"].as_str().unwrap_or("?"),
                 ago(r["started"].as_u64().unwrap_or(0)),
                 result_word(r),
-                chain,
+                one_line(&chain, usize::MAX),
                 one_line(r["task"].as_str().unwrap_or(""), 50)
             );
         }
@@ -511,7 +545,7 @@ pub fn show<W: Write>(w: &mut W, root: &Path, which: Option<&str>, json_out: boo
             w,
             "stage {}  {:<13} {}, {}s, {} file(s) changed, acceptance: {}{}",
             s["n"],
-            s["agent"].as_str().unwrap_or("?"),
+            one_line(s["agent"].as_str().unwrap_or("?"), usize::MAX),
             s["how"].as_str().unwrap_or("?"),
             s["secs"],
             s["files"],
@@ -766,11 +800,13 @@ mod tests {
         assert_eq!(v["model"], "gpt");
         assert_eq!(v["tool_calls"], 0);
         assert!(v["last_action"].is_null());
+        assert!(v["action_since"].is_null());
         assert_eq!(v["started"], v["last_event"]);
         let keys: std::collections::BTreeSet<_> = v.as_object().unwrap().keys().cloned().collect();
         assert_eq!(
             keys,
             [
+                "action_since",
                 "agent",
                 "last_action",
                 "last_event",
@@ -879,5 +915,110 @@ mod tests {
         assert!(ids.contains(&"relay-0-0-1".to_string()), "{ids:?}");
         assert!(ids.len() > KEEP_RUNS, "{ids:?}");
         assert!(!ids.contains(&"relay-0-9-9".to_string()), "{ids:?}");
+    }
+
+    #[test]
+    fn one_line_replaces_control_characters_with_spaces() {
+        assert_eq!(one_line("fix\nit\tnow", 50), "fix it now");
+        assert_eq!(
+            one_line("shell:\u{1b}cargo\u{0}test", 80),
+            "shell: cargo test"
+        );
+        assert_eq!(one_line("agy\u{7}cursor", 40), "agy cursor");
+        assert_eq!(one_line("abcdef", 5), "ab...");
+        assert_eq!(one_line("\u{1}\u{2}", 10), "");
+    }
+
+    #[test]
+    fn relay_log_prints_task_chain_and_agent_without_control_characters() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(
+            root.path(),
+            "relay/7-7-0",
+            json!({
+                "task": "fix\u{1}it\nnow",
+                "chain": ["agy\nclaude", "grok"],
+                "accept": "true",
+                "branch": "b",
+                "base": "abc",
+                "worktree": "/w",
+            }),
+        )
+        .unwrap();
+        log.stage(
+            1,
+            "out",
+            "",
+            "",
+            json!({
+                "agent": "cursor\u{7}agent",
+                "how": "exit 1",
+                "secs": 1,
+                "files": 0,
+                "accepted": false,
+            }),
+        );
+        log.finish(false);
+        let stored = read_json(&log.dir().join("run.json"));
+        assert!(stored["stages"][0]["agent"].as_str().unwrap().contains('\u{7}'));
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, root.path(), None, false), 0);
+        let list = String::from_utf8(out).unwrap();
+        assert!(list.contains("fix it now"), "{list}");
+        assert!(list.contains("agy claude,grok"), "{list}");
+        assert!(
+            list.chars().all(|c| c == '\n' || !c.is_control()),
+            "{list:?}"
+        );
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, root.path(), Some("last"), false), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("cursor agent"), "{text}");
+        assert!(text.contains("fix it now"), "{text}");
+        assert!(
+            text.chars().all(|c| c == '\n' || !c.is_control()),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn action_since_tracks_the_action_and_thinking_lines_are_not_stored() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(root.path(), "relay/2-3-0", meta("t")).unwrap();
+        let mut live = log.start_stage(1, "cursor-agent", None);
+        let path = log.dir().join("live.json");
+        assert!(read_json(&path)["action_since"].is_null());
+        live.line(
+            r#"{"type":"thinking","text":"secret plan"}"#,
+            Some("shell: cargo test"),
+            1,
+        );
+        let since = read_json(&path)["action_since"].as_u64().unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        live.line(
+            r#"{"type": "thinking", "text":"still secret"}"#,
+            Some("shell: cargo test"),
+            4,
+        );
+        let v = read_json(&path);
+        assert_eq!(v["action_since"].as_u64(), Some(since));
+        assert!(v["last_event"].as_u64().unwrap() >= since + 1);
+        assert_eq!(v["tool_calls"].as_u64(), Some(4));
+        let nested = r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hidden"}]}}"#;
+        live.line(nested, Some("edit: src/a.rs"), 5);
+        live.line(
+            r#"{"type":"thinking_delta","text":"keep me"}"#,
+            Some("edit: src/a.rs"),
+            5,
+        );
+        let events = std::fs::read_to_string(log.dir().join("stage1.events.jsonl")).unwrap();
+        assert!(!events.contains("secret plan"), "{events}");
+        assert!(!events.contains("still secret"), "{events}");
+        assert!(events.contains("\"type\":\"assistant\""), "{events}");
+        assert!(events.contains("hidden"), "{events}");
+        assert!(events.contains("keep me"), "{events}");
+        let v = read_json(&path);
+        assert!(v["action_since"].as_u64().unwrap() > since);
+        assert_eq!(v["last_action"], "edit: src/a.rs");
     }
 }
