@@ -249,20 +249,47 @@ async fn execute_arxiv_search_tool(args: &Value) -> AppResult<String> {
     Ok(json!({ "papers": papers }).to_string())
 }
 
-/// The first of [`arxiv_queries`] that finds something.
+/// How many hits are fetched for plain words: arXiv may rank the paper of that very title low.
+const ARXIV_TITLE_POOL: u64 = 20;
+
+/// The first of [`arxiv_queries`] that finds something. For plain words, papers titled exactly
+/// like the query come first.
 async fn search_arxiv(api: &str, query: &str, limit: u64) -> AppResult<Vec<PaperReference>> {
+    let plain = !is_fielded(query) && !is_boolean(query);
+    let wanted = title_key(query);
+    let max_results = if plain {
+        limit.max(ARXIV_TITLE_POOL)
+    } else {
+        limit
+    };
     for search in arxiv_queries(query) {
         let url = format!(
-            "{api}?search_query={}&start=0&max_results={limit}",
+            "{api}?search_query={}&start=0&max_results={max_results}",
             urlencoding::encode(&search)
         );
         let feed = fetch_arxiv_feed(&url, ARXIV_TIMEOUT).await?;
-        let papers = parse_arxiv_atom_feed(&feed)?;
+        let mut papers = parse_arxiv_atom_feed(&feed)?;
         if !papers.is_empty() {
+            if plain {
+                // Stable: the others keep arXiv's order.
+                papers.sort_by_key(|paper| title_key(&paper.title) != wanted);
+                papers.truncate(limit as usize);
+            }
             return Ok(papers);
         }
     }
     Ok(Vec::new())
+}
+
+/// A title without case, punctuation or extra spaces.
+fn title_key(title: &str) -> String {
+    title
+        .replace("&amp;", "&")
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 const ARXIV_FIELDS: [&str; 9] = [
@@ -275,20 +302,26 @@ const STOP_WORDS: [&str; 24] = [
     "on", "or", "that", "the", "this", "to", "via", "we", "with",
 ];
 
+fn is_fielded(query: &str) -> bool {
+    query.split_whitespace().any(|word| {
+        let word = word.trim_start_matches(['(', '"']);
+        ARXIV_FIELDS.iter().any(|field| word.starts_with(field))
+    })
+}
+
+fn is_boolean(query: &str) -> bool {
+    query
+        .split_whitespace()
+        .any(|word| ARXIV_OPERATORS.contains(&word.trim_matches(['(', ')'])))
+}
+
 /// The `search_query` values to try, in order. A bare `all:several words` is an OR of each word,
 /// so plain words are tried as a title or phrase, then all together, and only then as before.
 fn arxiv_queries(query: &str) -> Vec<String> {
-    let fielded = query.split_whitespace().any(|word| {
-        let word = word.trim_start_matches(['(', '"']);
-        ARXIV_FIELDS.iter().any(|field| word.starts_with(field))
-    });
-    if fielded {
+    if is_fielded(query) {
         return vec![query.to_string()];
     }
-    if query
-        .split_whitespace()
-        .any(|word| ARXIV_OPERATORS.contains(&word.trim_matches(['(', ')'])))
-    {
+    if is_boolean(query) {
         return vec![arxiv_boolean_query(query)];
     }
     let as_before = format!("all:{query}");
@@ -504,5 +537,40 @@ mod tests {
             "{}",
             seen[1]
         );
+    }
+
+    #[tokio::test]
+    async fn the_paper_with_that_very_title_comes_first() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}/q", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let body = "<feed><entry><title>Attention Is All You Need In 2026</title></entry>\
+                <entry><title>Another</title></entry>\
+                <entry><title>Attention  Is All\n You Need.</title></entry></feed>";
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let n = stream.read(&mut request).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            String::from_utf8_lossy(&request[..n]).into_owned()
+        });
+        let papers = search_arxiv(&api, "attention is all you need", 2)
+            .await
+            .unwrap();
+        let titles: Vec<&str> = papers.iter().map(|p| p.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Attention  Is All\n You Need.",
+                "Attention Is All You Need In 2026"
+            ]
+        );
+        let seen = server.join().unwrap();
+        assert!(seen.contains("max_results=20 "), "{seen}");
     }
 }

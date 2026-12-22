@@ -18,6 +18,7 @@ pub mod paper_tools;
 pub mod process_manager;
 pub mod registry;
 pub mod scheduler;
+pub(crate) mod self_kill;
 pub mod shell_profile;
 pub mod ssh_bridge;
 pub mod test_barrier;

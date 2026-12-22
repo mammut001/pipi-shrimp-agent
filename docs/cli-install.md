@@ -235,6 +235,13 @@ for example `pipishrimp stopped this command: it was using 18.2 GB of this machi
 growing 2.1 GB/s with 1.3 GB left. If it builds a huge structure or reads an infinite iterator,
 bound it (islice, a limit, a smaller input).`
 
+On Linux, a command that would **kill pipishrimp itself** is not run. `pkill -f <text>` matches whole
+command lines, and pipishrimp's own often contains that text (the prompt, `--accept`); unlike macOS,
+`pkill` there does not leave its ancestors out. The agent's `pkill`, and `pgrep -f` feeding `kill`, are
+checked against the command lines of pipishrimp and the processes above it, and the model is told to
+use the process id or the port instead. This is a best-effort reading of the command text: patterns
+held in variables, and scripts in files, are not checked.
+
 In the chat, **Shift-Tab** cycles the mode for the next messages (also `/mode <name>`); the status
 line shows a tag for anything but turbo:
 
