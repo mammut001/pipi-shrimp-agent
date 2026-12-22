@@ -126,7 +126,7 @@ impl StreamState {
 
     /// `Some(ok)` after the final result event.
     pub fn finished(&self) -> Option<bool> {
-        self.result.map(|(ok, _)| ok)
+        self.result.as_ref().map(|(ok, _)| *ok)
     }
 
     /// The result event's text, otherwise the assistant text so far.
