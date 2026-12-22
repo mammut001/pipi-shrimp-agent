@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
@@ -101,18 +101,32 @@ impl CoreBridge {
 
         // stderr -> tracing, never the protocol.
         let stderr_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                eprintln!("[pipishrimp] {line}");
+            let mut reader = BufReader::new(stderr);
+            loop {
+                match read_lossy_line(&mut reader).await {
+                    Ok(Some(line)) => eprintln!("[pipishrimp] {line}"),
+                    Ok(None) => break,
+                    Err(e) => {
+                        eprintln!("[pipishrimp] stderr read failed: {e}");
+                        break;
+                    }
+                }
             }
         });
 
         let reader_pending = pending.clone();
         let emitter = self.0.emitter.clone();
         let reader_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                dispatch_line(&line, &reader_pending, emitter.as_ref());
+            let mut reader = BufReader::new(stdout);
+            loop {
+                match read_lossy_line(&mut reader).await {
+                    Ok(Some(line)) => dispatch_line(&line, &reader_pending, emitter.as_ref()),
+                    Ok(None) => break,
+                    Err(e) => {
+                        eprintln!("core stdout read failed: {e}");
+                        break;
+                    }
+                }
             }
         });
 
@@ -295,6 +309,28 @@ impl Pending {
             let _ = tx.send(Err(local_error(reason)));
         }
     }
+}
+
+/// One line from the child. `BufRead::lines` stops at the first non-UTF-8
+/// byte and leaves the child running, so the app goes deaf. Read bytes
+/// through the newline and decode lossily; only EOF or a real I/O error ends it.
+async fn read_lossy_line(
+    reader: &mut (impl AsyncBufRead + Unpin),
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    if reader.read_until(b'\n', &mut buf).await? == 0 {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.truncate(buf.len() - 1);
+        if buf.last() == Some(&b'\r') {
+            buf.truncate(buf.len() - 1);
+        }
+    }
+    Ok(Some(match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }))
 }
 
 fn dispatch_line(line: &str, pending: &Pending, emitter: &dyn CoreEmitter) {

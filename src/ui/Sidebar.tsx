@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 
 import type { SessionSummary } from '@/core/protocol';
 import { age, folderName } from '@/lib/format';
@@ -17,10 +17,24 @@ function groupByFolder(sessions: SessionSummary[]): Array<[string | null, Sessio
 function SessionRow({ s, active }: { s: SessionSummary; active: boolean }) {
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState(s.title ?? '');
-  const commit = async () => {
+  // Enter commits and Escape cancels; both then blur the input, which would commit again.
+  const closing = useRef<null | 'commit' | 'cancel'>(null);
+  const commit = () => {
+    if (closing.current) return;
+    closing.current = 'commit';
     setEditing(false);
     const t = title.trim();
-    if (t && t !== s.title) await renameSession(s.sessionId, t).catch(() => undefined);
+    if (t && t !== s.title) void renameSession(s.sessionId, t).catch(() => undefined);
+  };
+  const cancel = () => {
+    closing.current = 'cancel';
+    setTitle(s.title ?? '');
+    setEditing(false);
+  };
+  const begin = () => {
+    closing.current = null;
+    setTitle(s.title ?? '');
+    setEditing(true);
   };
   return (
     <li
@@ -33,10 +47,15 @@ function SessionRow({ s, active }: { s: SessionSummary; active: boolean }) {
           value={title}
           aria-label="Session title"
           onChange={(e) => setTitle(e.target.value)}
-          onBlur={() => void commit()}
+          onBlur={() => commit()}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') void commit();
-            if (e.key === 'Escape') setEditing(false);
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              commit();
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              cancel();
+            }
           }}
           className="min-w-0 flex-1 rounded bg-white px-1 outline-none ring-1 ring-stone-300"
         />
@@ -47,7 +66,7 @@ function SessionRow({ s, active }: { s: SessionSummary; active: boolean }) {
       )}
       <span className="shrink-0 text-[10px] text-stone-400 group-hover:hidden">{age(s.updatedAt)}</span>
       <span className="hidden shrink-0 gap-1 group-hover:flex">
-        <button type="button" title="Rename" aria-label="Rename" className="px-0.5 text-stone-400 hover:text-stone-800" onClick={() => setEditing(true)}>
+        <button type="button" title="Rename" aria-label="Rename" className="px-0.5 text-stone-400 hover:text-stone-800" onClick={begin}>
           ✎
         </button>
         <button
