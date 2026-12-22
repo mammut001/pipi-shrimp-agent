@@ -254,9 +254,15 @@ async fn run(
     let mut ticker = tokio::time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut dirty = true;
+    let mut last_draw: Option<std::time::Instant> = None;
     let result = async {
         loop {
-            if dirty {
+            // Keys and events that are already waiting go into one frame, not one each: text sent
+            // to the terminal without bracketed paste, or a fast stream, would lag behind.
+            let more = !key_rx.is_empty() || events.as_ref().is_some_and(|e| !e.is_empty());
+            let just_drawn = last_draw.is_some_and(|t| t.elapsed() < Duration::from_millis(33));
+            if dirty && !(more && just_drawn) {
+                last_draw = Some(std::time::Instant::now());
                 terminal.draw(|f| match &mode {
                     Mode::Chat => render::draw(f, &chat),
                     Mode::Onboard(o) => onboarding::render::draw(f, o),
