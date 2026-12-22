@@ -398,9 +398,15 @@ The logs contain your task text and whatever the agents printed, so they stay on
   relay branch. The agent works on your real copy of them.
 - Started from a subdirectory, the agent and `--accept` run in the same subdirectory of the worktree (if that
   directory does not exist there, relay uses the worktree root and says so).
-- On Ctrl-C (`SIGINT`) or `SIGTERM`, relay kills the running agent or acceptance command group, keeps the worktree
-  and branch, marks the run interrupted, prints where the work is, and exits 130 or 143 (a second signal quits at
-  once).
+- On Ctrl-C (`SIGINT`), `SIGTERM` or a terminal hangup (`SIGHUP`), relay kills the running agent or acceptance
+  command group, keeps the worktree and branch, marks the run interrupted, prints where the work is, and exits 130,
+  143 or 129 (a second `SIGINT` or `SIGTERM` quits at once). Under `nohup` a hangup stays ignored.
+- An agent that has given its final answer but does not exit is stopped after 12 seconds without output, and its
+  answer counts.
+- Files that `--accept` changes (a lockfile, formatting) are not committed: relay names them, and adds a caution to
+  a pass. Changes made by the first run on the untouched checkout are restored, as are a failed stage's before the
+  next agent starts.
+- Edits inside a submodule or a nested repository are not on the relay branch; relay says so and adds a caution.
 - Before any agent starts, `--accept` is run once on the untouched checkout; a note says if it already passes (it then
   cannot show the task was done) or cannot run (exit 126/127).
 - Notes after a stage: files the agent made that `.gitignore` hides are not on the relay branch; an agent that made its

@@ -8,7 +8,7 @@
 //! only says what it would do.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
@@ -216,14 +216,27 @@ fn remove_worktree_dir(repo: &Path, wt: &str) -> Result<(), &'static str> {
     Err("git worktree remove refused")
 }
 
+/// Where to run git for a recorded run. The directory relay was started from may be gone (a
+/// linked worktree removed after its merge): then ask the relay worktree, then the record.
+fn run_repo(r: &Value) -> Option<PathBuf> {
+    let dir = |key: &str| r[key].as_str().map(PathBuf::from).filter(|p| p.is_dir());
+    dir("repo")
+        .or_else(|| {
+            let common = git_ok(
+                &dir("worktree")?,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )?;
+            Some(PathBuf::from(common.trim())).filter(|p| p.is_dir())
+        })
+        .or_else(|| dir("git_dir"))
+}
+
 fn classify_runs(all: &[Value], older_than_days: u64) -> (Vec<Plan>, Vec<Hold>) {
     let cutoff = now().saturating_sub(older_than_days.saturating_mul(86_400));
     let mut out = Vec::new();
     let mut holds = Vec::new();
     for r in all {
-        let (Some(id), Some(repo), Some(branch)) =
-            (r["id"].as_str(), r["repo"].as_str(), r["branch"].as_str())
-        else {
+        let (Some(id), Some(branch)) = (r["id"].as_str(), r["branch"].as_str()) else {
             continue;
         };
         let started = r["started"].as_u64().unwrap_or(u64::MAX);
@@ -234,11 +247,21 @@ fn classify_runs(all: &[Value], older_than_days: u64) -> (Vec<Plan>, Vec<Hold>) 
         if r["finished"].as_bool() != Some(true) && !is_interrupted(r) && alive(r) != Some(false) {
             continue;
         }
-        let repo = Path::new(repo);
-        if !repo.is_dir() || !branch.starts_with("relay/") {
+        if !branch.starts_with("relay/") {
             continue;
         }
         let wt_dir = r["worktree"].as_str().filter(|w| Path::new(w).is_dir());
+        let Some(repo) = run_repo(r) else {
+            if let Some(w) = wt_dir {
+                holds.push(Hold {
+                    id: id.to_string(),
+                    path: w.to_string(),
+                    reason: "its repository was not found",
+                });
+            }
+            continue;
+        };
+        let repo = repo.as_path();
         // Every run, finished or not: uncommitted work (or a tree we cannot read) is the only
         // copy when the branch is still at its base. Keep the branch too, so neither half goes.
         if let Some(w) = wt_dir {
@@ -334,10 +357,12 @@ pub fn run<W: Write>(w: &mut W, root: &Path, older_than_days: u64, yes: bool) ->
             .iter()
             .find(|r| r["id"] == p.id.as_str())
             .unwrap_or(&Value::Null);
-        let repo = r["repo"].as_str().unwrap_or("");
+        let Some(repo) = run_repo(r) else {
+            continue;
+        };
         let base = r["base"].as_str().unwrap_or("");
         let _ = writeln!(w, "{}", p.id);
-        carry_out(w, repo, base, p, yes);
+        carry_out(w, &repo.to_string_lossy(), base, p, yes);
     }
     if !yes && !plans.is_empty() {
         let _ = writeln!(
@@ -1208,5 +1233,70 @@ mod tests {
         std::fs::write(&file, "").unwrap();
         let mut out = Vec::new();
         assert_eq!(run(&mut out, &file, 3, false), 2);
+    }
+
+    #[test]
+    fn a_run_started_from_a_directory_that_is_gone_is_still_cleaned_or_named() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let linked = tmp.path().join("linked");
+        let wa = tmp.path().join("wa");
+        for (branch, path) in [("feature", &linked), ("relay/1-1-0", &wa)] {
+            let path = path.to_str().unwrap();
+            g(
+                r.path(),
+                &["worktree", "add", "-q", "-b", branch, path, "main"],
+            );
+        }
+        record(
+            root.path(),
+            &linked,
+            "relay/1-1-0",
+            wa.to_str().unwrap(),
+            10,
+        );
+        g(
+            r.path(),
+            &["worktree", "remove", "--force", linked.to_str().unwrap()],
+        );
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, root.path(), 3, true), 0);
+        assert!(!wa.exists(), "{}", String::from_utf8_lossy(&out));
+        assert!(!g(r.path(), &["branch", "--list", "relay/*"]).contains("relay/1-1-0"));
+
+        // Nothing leads to a repository any more, but the directory is still there.
+        let root = tempfile::tempdir().unwrap();
+        let orphan = tmp.path().join("orphan");
+        std::fs::create_dir(&orphan).unwrap();
+        record(
+            root.path(),
+            r.path(),
+            "relay/2-2-0",
+            orphan.to_str().unwrap(),
+            10,
+        );
+        let dir = root.path().join("relay-2-2-0/run.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&dir).unwrap()).unwrap();
+        v["repo"] = json!(linked.display().to_string());
+        std::fs::write(&dir, v.to_string()).unwrap();
+        let mut out = Vec::new();
+        run(&mut out, root.path(), 3, true);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("its repository was not found"), "{text}");
+        assert!(orphan.exists());
+
+        // The worktree is gone too: the recorded git directory finds the branch.
+        v["git_dir"] = json!(r.path().join(".git").display().to_string());
+        std::fs::write(&dir, v.to_string()).unwrap();
+        std::fs::remove_dir(&orphan).unwrap();
+        g(r.path(), &["branch", "relay/2-2-0", "main"]);
+        let mut out = Vec::new();
+        run(&mut out, root.path(), 3, true);
+        assert!(
+            !g(r.path(), &["branch", "--list", "relay/*"]).contains("relay/2-2-0"),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
     }
 }

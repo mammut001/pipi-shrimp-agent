@@ -56,21 +56,23 @@ pub(crate) fn now() -> u64 {
 }
 
 /// Phrases agents print when their plan or quota is used up.
-const LIMIT_PHRASES: [&str; 14] = [
+const LIMIT_PHRASES: [&str; 9] = [
     "usage limit",
     "rate limit",
-    "quota",
-    "exhaust",
     "limit reached",
-    "reached your",
     "too many requests",
-    "429",
     "out of credits",
     "out of usage",
     "resets at",
     "resets in",
     "upgrade your plan",
-    "insufficient",
+];
+
+/// Words too ordinary on their own: the first counts only with one of the others on the line.
+const LIMIT_PAIRS: [(&str, &[&str]); 3] = [
+    ("quota", &["exceed", "reached", "exhausted"]),
+    ("insufficient", &["credit", "quota", "balance", "funds"]),
+    ("reached your", &["limit", "quota", "usage"]),
 ];
 
 /// The first line of `text` that reads like a usage-limit message, cut to 160 characters.
@@ -79,8 +81,52 @@ pub fn usage_limit_line(text: &str) -> Option<String> {
         .find(|l| {
             let low = l.to_lowercase();
             LIMIT_PHRASES.iter().any(|p| low.contains(p))
+                || LIMIT_PAIRS
+                    .iter()
+                    .any(|(a, with)| low.contains(a) && with.iter().any(|b| low.contains(b)))
+                || says_exhausted(&low)
+                || says_429(&low)
         })
         .map(|l| l.trim().chars().take(160).collect())
+}
+
+fn says_exhausted(low: &str) -> bool {
+    const WHAT: [&str; 7] = [
+        "usage", "quota", "balance", "credit", "credits", "resource", "limit",
+    ];
+    let mut words = low.split(|c: char| !c.is_ascii_alphanumeric());
+    low.contains("resourceexhausted")
+        || (words.any(|w| w == "exhausted")
+            && low
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| WHAT.contains(&w)))
+}
+
+/// 429 as an HTTP status, not a line number.
+fn says_429(low: &str) -> bool {
+    let is_word = |c: char| c.is_ascii_alphanumeric();
+    low.match_indices("429").any(|(at, _)| {
+        let (before, after) = (&low[..at], &low[at + 3..]);
+        // `app.rs:429` is a place in a file; `"code":429` is JSON.
+        if before.ends_with(is_word)
+            || after.starts_with(is_word)
+            || (before.ends_with(':') && !before.ends_with("\":"))
+        {
+            return false;
+        }
+        let mut earlier = before.rsplit(|c| !is_word(c)).filter(|w| !w.is_empty());
+        let previous = earlier.next().unwrap_or("");
+        // `HTTP/1.1 429`
+        let http_version = previous.bytes().all(|b| b.is_ascii_digit())
+            && earlier.find(|w| !w.bytes().all(|b| b.is_ascii_digit())) == Some("http");
+        let next = after.split(|c| !is_word(c)).find(|w| !w.is_empty());
+        http_version
+            || matches!(
+                previous,
+                "http" | "status" | "statuscode" | "error" | "code"
+            )
+            || matches!(next, Some("error" | "status"))
+    })
 }
 
 fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
@@ -2001,5 +2047,33 @@ mod tests {
         assert!(own.contains("mine") && !own.contains("other"), "{own}");
         let outside = tempfile::tempdir().unwrap();
         assert_eq!(list(outside.path(), true).0, 2);
+    }
+
+    #[test]
+    fn ordinary_words_and_line_numbers_are_not_a_usage_limit() {
+        for ordinary in [
+            "I'll do an exhaustive search of the callers",
+            "the bug is at src/app.rs:429",
+            "see line 429 of the parser",
+            "error at src/error.rs:429",
+            "I exhausted every branch of the match",
+            "the quota table is now sorted",
+            "there is insufficient test coverage here",
+            "I reached your helper function",
+        ] {
+            assert_eq!(usage_limit_line(ordinary), None, "{ordinary}");
+        }
+        for limit in [
+            "API error (status 402 Payment Required): Grok Build usage balance exhausted",
+            "RESOURCE_EXHAUSTED: try again later",
+            "API Error: 429 {}",
+            "HTTP/1.1 429",
+            r#"{"code":429}"#,
+            "you exceeded your current quota",
+            "insufficient_quota",
+            "Insufficient funds",
+        ] {
+            assert!(usage_limit_line(limit).is_some(), "{limit}");
+        }
     }
 }

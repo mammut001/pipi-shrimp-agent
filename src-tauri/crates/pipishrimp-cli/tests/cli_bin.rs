@@ -1338,3 +1338,115 @@ async fn an_image_is_sent_with_the_task() {
 
 /// A real 1x1 PNG (images are checked by their bytes, not their name).
 const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+/// A closed terminal or a lost ssh session: the agent has its own process group, so only relay
+/// can stop it. Under `nohup` (SIGHUP ignored) the run goes on.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hangup_stops_relay_and_its_agent_unless_hangups_are_ignored() {
+    use std::os::unix::fs::PermissionsExt;
+    for ignored in [false, true] {
+        let repo = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["commit", "-q", "--allow-empty", "-m", "base"],
+        ] {
+            let ok = std::process::Command::new("git")
+                .current_dir(repo.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(ok.success());
+        }
+        let pid_file = bin.path().join("agent.pid");
+        let agent = bin.path().join("agy");
+        std::fs::write(
+            &agent,
+            format!(
+                "#!/bin/sh\necho $$ > {}\nexec sleep 600\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pipishrimp"));
+        command
+            .args(["relay", "wait", "--chain", "agy", "--accept", "true"])
+            .current_dir(repo.path())
+            .env("PATH", path)
+            .env("HOME", data.path())
+            .env("TMPDIR", data.path())
+            .env("PIPISHRIMP_CONFIG_DIR", data.path())
+            .env("PIPI_SHRIMP_DATA_DIR", data.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let disposition = if ignored {
+            libc::SIG_IGN
+        } else {
+            libc::SIG_DFL
+        };
+        // SAFETY: `signal` is async-signal-safe.
+        unsafe {
+            command.pre_exec(move || {
+                libc::signal(libc::SIGHUP, disposition);
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let mut agent_pid = None;
+        for _ in 0..200 {
+            if let Some(p) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|t| t.trim().parse::<i32>().ok())
+            {
+                agent_pid = Some(p);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let agent_pid = agent_pid.expect("the agent never started");
+        let relay_pid = child.id().unwrap() as i32;
+        // A tab close can deliver two hangups: the second must not skip the record.
+        unsafe { libc::kill(relay_pid, libc::SIGHUP) };
+        unsafe { libc::kill(relay_pid, libc::SIGHUP) };
+        let expect = if ignored {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            assert!(child.try_wait().unwrap().is_none(), "nohup did not hold");
+            unsafe { libc::kill(relay_pid, libc::SIGTERM) };
+            143
+        } else {
+            129
+        };
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+            .await
+            .expect("relay ignored the signal")
+            .unwrap();
+        assert_eq!(status.code(), Some(expect));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_ne!(
+            unsafe { libc::kill(agent_pid, 0) },
+            0,
+            "the agent outlived relay"
+        );
+        let run = std::fs::read_dir(data.path().join("relay-runs"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let record = std::fs::read_to_string(run.path().join("run.json")).unwrap();
+        let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+        assert_eq!(record["interrupted"], true, "{record}");
+        assert_eq!(record["exit_code"], expect, "{record}");
+    }
+}

@@ -1436,10 +1436,22 @@ fn spawn_relay_signal_handler(stop: Arc<pipishrimp_cli::relay::StopFlag>) {
         ) else {
             return;
         };
+        // A closed terminal or lost ssh session does not reach the agent's process group. Under
+        // `nohup` the hangup is ignored, and a handler here would undo that.
+        let mut hup = (!hangup_is_ignored())
+            .then(|| signal(SignalKind::hangup()).ok())
+            .flatten();
         tokio::spawn(async move {
+            let hung_up = async {
+                match hup.as_mut() {
+                    Some(hup) => hup.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
             let first = tokio::select! {
                 _ = int.recv() => 130,
                 _ = term.recv() => 143,
+                _ = hung_up => 129,
             };
             stop.request(first);
             let _ = std::io::Write::write_all(
@@ -1466,6 +1478,16 @@ fn spawn_relay_signal_handler(stop: Arc<pipishrimp_cli::relay::StopFlag>) {
         pipishrimp_core::external::kill_live_groups();
         std::process::exit(130);
     });
+}
+
+#[cfg(unix)]
+fn hangup_is_ignored() -> bool {
+    // SAFETY: a null new action only reads the current one into a zeroed struct.
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut old) == 0
+            && old.sa_sigaction == libc::SIG_IGN
+    }
 }
 
 /// SIGINT/SIGTERM/SIGHUP end a headless run cleanly: tool processes live in their own process

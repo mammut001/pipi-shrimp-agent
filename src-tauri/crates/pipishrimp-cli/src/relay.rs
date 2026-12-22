@@ -10,10 +10,11 @@
 use crate::relay_log::{self, RunLog};
 use pipishrimp_core::agent_stream::{parse_line, AgentEvent, StreamState};
 use pipishrimp_core::external::{
-    clean_command, git, run_limited, run_watched, scan, tail, unattended_argv_with_model, Found,
-    Outcome, Settled, Worktree,
+    clean_command, commit_failure, git, run_limited, run_watched_until_result, scan, tail,
+    unattended_argv_with_model, Found, Outcome, Settled, Worktree,
 };
 use serde_json::json;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io::Write;
@@ -567,6 +568,7 @@ fn signal_name(code: i32) -> &'static str {
     match code {
         130 => "interrupted (SIGINT)",
         143 => "interrupted (SIGTERM)",
+        129 => "interrupted (SIGHUP)",
         _ => "interrupted",
     }
 }
@@ -600,6 +602,24 @@ fn finish_interrupted<W: Write>(
     code
 }
 
+/// How long an agent that has given its final result may stay alive (and silent) before relay
+/// stops it: long enough to write its session files.
+const RESULT_GRACE: Duration = Duration::from_secs(12);
+/// What [`Settled::Adopted`] holds when the commits were on no branch.
+const DETACHED: &str = "(a detached commit)";
+
+/// The path of a `git status --porcelain` line.
+fn status_path(line: &str) -> &str {
+    line.get(3..).unwrap_or(line)
+}
+
+/// A few of `paths`, for a note.
+fn some_of(paths: &[String]) -> String {
+    let shown: Vec<&str> = paths.iter().take(4).map(String::as_str).collect();
+    let more = if paths.len() > 4 { ", ..." } else { "" };
+    format!("{}{more}", shown.join(", "))
+}
+
 /// The longest task relay passes on (the prompt is one argument of the agent's command line).
 const MAX_TASK_BYTES: usize = 100_000;
 
@@ -610,8 +630,8 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
     run_with_stop(w, path_var, opts, &stop)
 }
 
-/// Like [`run`], but stops cleanly when `stop` is requested (for SIGINT/SIGTERM or tests).
-/// Returns 130/143 (or the code passed to [`StopFlag::request`]) when interrupted.
+/// Like [`run`], but stops cleanly when `stop` is requested (for a signal or tests).
+/// Returns 130/143/129 (or the code passed to [`StopFlag::request`]) when interrupted.
 pub fn run_with_stop<W: Write>(
     w: &mut W,
     path_var: &OsStr,
@@ -712,6 +732,12 @@ pub fn run_with_stop<W: Write>(
                 "base": wt.base,
                 "branch": wt.branch,
                 "worktree": wt.path.display().to_string(),
+                // Still there when the directory relay was started from is gone.
+                "git_dir": git(
+                    &wt.repo,
+                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                )
+                .trim(),
             }),
         )
     });
@@ -777,6 +803,21 @@ pub fn run_with_stop<W: Write>(
     if let Some(code) = stop.exit_code() {
         return finish_interrupted(w, &wt, &mut log, code);
     }
+    // The tree was fresh: whatever differs now would be committed as the first agent's work.
+    let left = wt.status_lines();
+    if !left.is_empty() {
+        let paths: Vec<String> = left.iter().map(|l| status_path(l).to_string()).collect();
+        let _ = writeln!(
+            w,
+            "note: the acceptance command changed files on the untouched checkout ({}); they were restored",
+            some_of(&paths)
+        );
+        wt.restore();
+    }
+    // Branches an earlier stage made: a later one may go back to them.
+    let mut adopted: Vec<String> = Vec::new();
+    // What the accepted stage's result depends on that is not on the relay branch.
+    let mut accepted_off_branch: Vec<String> = Vec::new();
     let mut index = 0usize;
     let mut stage = 0usize;
     let mut retried = false;
@@ -830,7 +871,11 @@ pub fn run_with_stop<W: Write>(
         // Events make silence meaningful. Without them a quiet agent and a long command look the
         // same, so the idle limit stays off. stderr is not activity either way.
         let idle = f.agent.stream_args.and(opts.idle_timeout);
-        let before = wt.branch_names();
+        for name in &adopted {
+            wt.fast_forward(name);
+        }
+        let mut before = wt.branch_names();
+        before.retain(|b| !adopted.contains(b));
         let ignored_before = ignored_entries(&wt.path);
         let tip_before = git(&wt.path, &["rev-parse", &wt.branch]).trim().to_string();
         let started = Instant::now();
@@ -840,18 +885,22 @@ pub fn run_with_stop<W: Write>(
         // Only the tail is kept: an agent that prints for the whole stage must not fill memory.
         let mut spoken = TailText::default();
         let mut plain_lines = TailText::default();
+        let streams = f.agent.stream_args.is_some();
+        let result_seen = Cell::new(false);
         // `live` must not outlive this block: the stage record below borrows `log` again.
         let watched = {
             let mut live = log
                 .as_mut()
                 .map(|l| l.start_stage(stage, f.agent.binary, model.as_deref()));
-            run_watched(
+            run_watched_until_result(
                 command,
                 opts.stage_timeout,
                 idle,
                 Some(stop.as_cancel()),
+                (&result_seen, RESULT_GRACE),
                 &mut |line| {
                     state.push_line(line);
+                    result_seen.set(streams && state.finished().is_some());
                     if let Some(live) = live.as_mut() {
                         live.line(line, state.last_action(), state.tool_calls());
                     }
@@ -861,8 +910,12 @@ pub fn run_with_stop<W: Write>(
             )
         };
         let start_failed = watched.is_err();
+        let mut lingered = false;
         let mut outcome = match watched {
-            Ok(o) => o,
+            Ok((o, stopped)) => {
+                lingered = stopped;
+                o
+            }
             Err(e) => {
                 let _ = writeln!(w, "note: {} could not be started: {e}", f.agent.binary);
                 Outcome {
@@ -877,6 +930,15 @@ pub fn run_with_stop<W: Write>(
         };
         let last_action = state.last_action().map(str::to_string);
         let tool_calls = state.tool_calls();
+        // The answer is in: a process that then did not leave says nothing about the work.
+        let left_running = streams
+            && state.finished().is_some()
+            && (lingered || outcome.timed_out)
+            && !outcome.cancelled;
+        if left_running {
+            outcome.exit = Some(0);
+            outcome.timed_out = false;
+        }
         // Exited 0 with events but no result: it stopped before answering (a headless run cannot
         // ask for approval, and the process then ends). Not a clean finish and not a stall.
         let ended_early = state.saw_events()
@@ -945,8 +1007,14 @@ pub fn run_with_stop<W: Write>(
         };
         let taken = !matches!(
             settled,
-            Settled::UserBranch(_) | Settled::Unrelated | Settled::CommitFailed
+            Settled::UserBranch(_) | Settled::Unrelated | Settled::CommitFailed(_)
         );
+        if let Settled::Adopted(b) = &settled {
+            if b != DETACHED {
+                adopted.push(b.clone());
+            }
+        }
+        let status_before = if taken { wt.status_lines() } else { Vec::new() };
         let files = if taken {
             git(&wt.path, &["diff", "--name-only", &tip_before, "HEAD"])
                 .lines()
@@ -1008,6 +1076,19 @@ pub fn run_with_stop<W: Write>(
             }
             return finish_interrupted(w, &wt, &mut log, code);
         }
+        let accept_changed: Vec<String> = if taken {
+            wt.status_lines()
+                .iter()
+                .filter(|l| !status_before.contains(l))
+                .map(|l| status_path(l).to_string())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let nested: Vec<String> = status_before
+            .iter()
+            .map(|l| status_path(l).to_string())
+            .collect();
         // Passing on files that are not on the relay branch is not a result the user can keep.
         accepted = matches!(&accept_outcome, Some(o) if o.exit == Some(0)) && taken;
         accept_timed_out = !accepted && matches!(&accept_outcome, Some(o) if o.timed_out);
@@ -1090,10 +1171,17 @@ pub fn run_with_stop<W: Write>(
             Settled::Unrelated => Some(format!(
                 "note: {name} left its worktree on a commit that does not come from where it started; nothing was taken from it"
             )),
-            Settled::CommitFailed => Some(format!(
-                "note: a hook or setting refused the commit of what {name} left; its edits are uncommitted in the worktree"
+            Settled::CommitFailed(why) => Some(format!(
+                "note: what {name} left could not be committed ({}); its edits are uncommitted in the worktree",
+                commit_failure(why)
             )),
         };
+        if left_running {
+            let _ = writeln!(
+                w,
+                "note: {name} gave its final answer but did not exit; relay stopped it"
+            );
+        }
         if let Some(n) = &settle_note {
             let _ = writeln!(w, "{n}");
         }
@@ -1118,6 +1206,22 @@ pub fn run_with_stop<W: Write>(
                 if ignored_new.len() > 4 { ", ..." } else { "" },
                 if ignored_new.len() == 1 { "it" } else { "them" },
             );
+        }
+        let mut off_branch = Vec::new();
+        if !nested.is_empty() {
+            off_branch.push(format!(
+                "edits inside {} (a submodule or nested repository) are not on the relay branch; the acceptance command may have passed only thanks to them",
+                some_of(&nested)
+            ));
+        }
+        if !accept_changed.is_empty() {
+            off_branch.push(format!(
+                "the acceptance command changed files that are not on the relay branch: {}",
+                some_of(&accept_changed)
+            ));
+        }
+        for n in &off_branch {
+            let _ = writeln!(w, "note: {n}");
         }
         if let Some(log) = log.as_mut() {
             log.stage(
@@ -1146,6 +1250,7 @@ pub fn run_with_stop<W: Write>(
             );
         }
         if accepted {
+            accepted_off_branch = off_branch;
             accepted_early = ended_early;
             accepted_stop = if outcome.stalled {
                 Some("stalled")
@@ -1196,6 +1301,9 @@ pub fn run_with_stop<W: Write>(
             };
             let _ = writeln!(w, "note: {name} {why}; trying it once more");
             retried = true;
+            if !accept_changed.is_empty() {
+                wt.restore();
+            }
             previous = Some((name.to_string(), outcome, ended_early));
             continue;
         }
@@ -1206,6 +1314,10 @@ pub fn run_with_stop<W: Write>(
         }
         previous = Some((name.to_string(), outcome, ended_early || result_error));
         index += 1;
+        // Or the next checkpoint would commit them as the next agent's work.
+        if index < chain.len() && !accept_changed.is_empty() {
+            wt.restore();
+        }
     }
     // Printed once, on the verdict. The stage line stays "acceptance: PASSED".
     let mut cautions: Vec<String> = Vec::new();
@@ -1228,6 +1340,7 @@ pub fn run_with_stop<W: Write>(
         } else if let Some(caution) = accepted_cut_off {
             cautions.push(caution);
         }
+        cautions.append(&mut accepted_off_branch);
         if wt.changed_files().is_empty() {
             cautions.push(format!(
                 "the acceptance command passed but no file differs from {}: the agent changed nothing, so `--accept` may not test this task",
@@ -3534,5 +3647,125 @@ exit 0\n",
             crate::relay_log::runs(logs.path()).is_empty(),
             "RunLog::create must not run"
         );
+    }
+
+    const RESULT_OK: &str = r#"{"type":"result","is_error":false,"result":"all done"}"#;
+
+    #[test]
+    fn an_agent_that_does_not_exit_after_its_result_is_finished_not_silent() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            &format!("echo fixed > state.txt\n{}\nsleep 60", echo_json(RESULT_OK)),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(40));
+        o.idle_timeout = Some(Duration::from_secs(1));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("finished"), "{text}");
+        assert!(text.contains("did not exit; relay stopped it"), "{text}");
+        assert!(!text.contains("no activity"), "{text}");
+        assert!(!text.contains("still working"), "{text}");
+    }
+
+    #[test]
+    fn a_time_limit_after_the_result_is_not_an_unfinished_task() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            &format!("echo fixed > state.txt\n{}\nsleep 30", echo_json(RESULT_OK)),
+        );
+        let r = repo();
+        let o = opts(r.path(), &["agy"], Duration::from_millis(2000));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(!text.contains("time limit"), "{text}");
+        assert!(!text.contains("still working"), "{text}");
+    }
+
+    #[test]
+    fn files_the_acceptance_command_changes_are_called_out() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.accept = "echo gen > Cargo.lock; grep -q fixed state.txt".into();
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("they were restored"), "{text}");
+        assert!(text.contains("1 file(s) changed"), "{text}");
+        assert!(text.contains("Accepted, but check these first:"), "{text}");
+        assert!(
+            text.contains("changed files that are not on the relay branch: Cargo.lock"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn what_a_failed_acceptance_left_is_not_the_next_agents_work() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "true");
+        script(bin.path(), "cursor-agent", "true");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        o.accept = "echo x >> generated.txt; exit 1".into();
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("stage 2"), "{text}");
+        assert_eq!(text.matches("0 file(s) changed").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn edits_inside_a_nested_repository_do_not_fail_the_stage() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "echo fixed > state.txt\ngit init -q sub && cd sub && echo a > f && git add f && git -c user.name=a -c user.email=a@a commit -qm s && echo dirty > g",
+        );
+        let r = repo();
+        let o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("acceptance: PASSED"), "{text}");
+        assert!(
+            text.contains("edits inside sub (a submodule or nested repository) are not on"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_later_stage_may_go_back_to_the_branch_an_earlier_one_made() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "git checkout -q -b fix/foo && echo half > state.txt && git -c user.name=a -c user.email=a@a commit -qam half",
+        );
+        script(
+            bin.path(),
+            "cursor-agent",
+            "git checkout -q fix/foo && grep -q half state.txt && echo fixed > state.txt",
+        );
+        let r = repo();
+        let o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(!text.contains("your branch"), "{text}");
     }
 }

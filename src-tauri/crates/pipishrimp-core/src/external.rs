@@ -9,6 +9,7 @@
 //! this process runs in (a child `claude` that inherited another agent's token answered 401), so it
 //! uses its own saved login; nothing here reads or copies a credential.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io::{ErrorKind, Read};
@@ -328,6 +329,8 @@ struct StopFlags {
     timed_out: bool,
     cancelled: bool,
     stalled: bool,
+    /// Stopped because it stayed alive after its final result (`run_watched_until_result`).
+    lingered: bool,
     /// When the direct child was reaped or killed. Pipe reads are bounded from here.
     at: Instant,
 }
@@ -339,6 +342,7 @@ impl StopFlags {
             timed_out: false,
             cancelled: false,
             stalled: false,
+            lingered: false,
             at: Instant::now(),
         }
     }
@@ -349,6 +353,18 @@ impl StopFlags {
             timed_out: !cancelled,
             cancelled,
             stalled: false,
+            lingered: false,
+            at: Instant::now(),
+        }
+    }
+
+    fn lingered() -> Self {
+        Self {
+            exit: None,
+            timed_out: false,
+            cancelled: false,
+            stalled: false,
+            lingered: true,
             at: Instant::now(),
         }
     }
@@ -359,13 +375,14 @@ impl StopFlags {
             timed_out: false,
             cancelled: false,
             stalled: true,
+            lingered: false,
             at: Instant::now(),
         }
     }
 
     /// The child exited on its own. A kill (time limit, cancel, idle) keeps the short copy.
     fn graceful(&self) -> bool {
-        !self.timed_out && !self.cancelled && !self.stalled
+        !self.timed_out && !self.cancelled && !self.stalled && !self.lingered
     }
 
     fn outcome(self, stdout: String, stderr: String) -> Outcome {
@@ -432,6 +449,32 @@ pub fn run_watched(
     cancel: Option<&AtomicBool>,
     on_line: &mut dyn FnMut(&str) -> bool,
 ) -> std::io::Result<Outcome> {
+    watch_child(command, limit, idle, cancel, None, on_line).map(|(outcome, _)| outcome)
+}
+
+/// Like [`run_watched`], for an agent that says when it is done: once `on_line` has set the flag
+/// in `result`, silence is no longer a stall. A child still alive after the grace that goes with
+/// the flag (restarted by every further line) is stopped with its group, and the second value
+/// returned is true. Its outcome has no exit code and neither `stalled` nor `timed_out`.
+pub fn run_watched_until_result(
+    command: Command,
+    limit: Duration,
+    idle: Option<Duration>,
+    cancel: Option<&AtomicBool>,
+    result: (&Cell<bool>, Duration),
+    on_line: &mut dyn FnMut(&str) -> bool,
+) -> std::io::Result<(Outcome, bool)> {
+    watch_child(command, limit, idle, cancel, Some(result), on_line)
+}
+
+fn watch_child(
+    command: Command,
+    limit: Duration,
+    idle: Option<Duration>,
+    cancel: Option<&AtomicBool>,
+    result: Option<(&Cell<bool>, Duration)>,
+    on_line: &mut dyn FnMut(&str) -> bool,
+) -> std::io::Result<(Outcome, bool)> {
     let mut child = spawn_grouped(command)?;
     #[cfg(unix)]
     let mut group = LiveGroup::new(child.id());
@@ -461,6 +504,8 @@ pub fn run_watched(
             stdout: &mut stdout,
             on_line,
             idle_since: &mut idle_since,
+            result,
+            finished_at: None,
         };
         watch_loop(&mut watch)?
     };
@@ -483,7 +528,11 @@ pub fn run_watched(
     // The live buffer may still sit in the slack past the cap. The outcome is the tail, at the cap.
     trim_stdout(&mut stdout);
     let stderr_deadline = flags.at + PIPE_WAIT;
-    Ok(flags.outcome(stdout, err.take_until(stderr_deadline)))
+    let lingered = flags.lingered;
+    Ok((
+        flags.outcome(stdout, err.take_until(stderr_deadline)),
+        lingered,
+    ))
 }
 
 fn spawn_grouped(mut command: Command) -> std::io::Result<Child> {
@@ -673,6 +722,9 @@ struct Watch<'a> {
     stdout: &'a mut String,
     on_line: &'a mut dyn FnMut(&str) -> bool,
     idle_since: &'a mut Option<Instant>,
+    result: Option<(&'a Cell<bool>, Duration)>,
+    /// The last line seen since the final result.
+    finished_at: Option<Instant>,
 }
 
 impl Watch<'_> {
@@ -683,6 +735,9 @@ impl Watch<'_> {
             hand_over(stdout, &raw, on_line)
         };
         *self.idle_since = since;
+        if self.result.is_some_and(|(seen, _)| seen.get()) {
+            self.finished_at = Some(Instant::now());
+        }
     }
 
     fn drain_queued(&mut self) {
@@ -726,7 +781,12 @@ fn watch_loop(watch: &mut Watch<'_>) -> std::io::Result<StopFlags> {
         if watch.claim_queued() {
             continue;
         }
-        if idle_hit(watch.idle, *watch.idle_since) {
+        if let (Some(at), Some((_, grace))) = (watch.finished_at, watch.result) {
+            if at.elapsed() >= grace {
+                kill_like_limit(watch.child);
+                return Ok(StopFlags::lingered());
+            }
+        } else if idle_hit(watch.idle, *watch.idle_since) {
             if let Some(flags) = reap_or_stop(watch.child, watch.start, watch.limit, watch.cancel)?
             {
                 return Ok(flags);
@@ -1374,6 +1434,21 @@ fn lock_bus(mutex: &Mutex<LineState>) -> std::sync::MutexGuard<'_, LineState> {
 }
 
 pub fn git(dir: &Path, args: &[&str]) -> String {
+    run_limited(git_command(dir, args), Duration::from_secs(60), None)
+        .map(|o| o.output())
+        .unwrap_or_default()
+}
+
+/// Like [`git`], but a failure is an error carrying what git said, on one line.
+fn git_or_why(dir: &Path, args: &[&str]) -> Result<(), String> {
+    match run_limited(git_command(dir, args), Duration::from_secs(60), None) {
+        Ok(o) if o.exit == Some(0) => Ok(()),
+        Ok(o) => Err(tail(o.output().trim(), 300).replace('\n', "; ")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn git_command(dir: &Path, args: &[&str]) -> Command {
     let mut c = Command::new("git");
     c.current_dir(dir)
         .stdin(Stdio::null())
@@ -1384,9 +1459,7 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
             "user.email=relay@localhost",
         ])
         .args(args);
-    run_limited(c, Duration::from_secs(60), None)
-        .map(|o| o.output())
-        .unwrap_or_default()
+    c
 }
 
 /// A checkout of the user's last commit on a new branch, in a temporary directory: where an
@@ -1418,8 +1491,18 @@ pub enum Settled {
     UserBranch(String),
     /// It left HEAD on a commit that does not come from where it started: nothing was taken.
     Unrelated,
-    /// Our commit of what it left was refused (a hook, signing): its edits are uncommitted.
-    CommitFailed,
+    /// Our commit of what it left failed: its edits are uncommitted. Holds what git said,
+    /// which may be nothing (see [`commit_failure`]).
+    CommitFailed(String),
+}
+
+/// Why a [`Settled::CommitFailed`] happened, for a message.
+pub fn commit_failure(why: &str) -> String {
+    if why.is_empty() {
+        "a hook or setting refused the commit".to_string()
+    } else {
+        format!("git said: {why}")
+    }
 }
 
 impl Worktree {
@@ -1527,10 +1610,10 @@ impl Worktree {
 
     /// Commit whatever the agent left where it is, so each stage's changes are one commit. Hooks
     /// and signing are the user's settings for their own commits, not for this bookkeeping one.
-    pub fn checkpoint(&self, label: &str) {
+    pub fn checkpoint(&self, label: &str) -> Result<(), String> {
         let before = git(&self.path, &["rev-parse", "HEAD"]).trim().to_string();
-        git(&self.path, &["add", "-A"]);
-        git(
+        git_or_why(&self.path, &["add", "-A"])?;
+        let committed = git_or_why(
             &self.path,
             &[
                 "-c",
@@ -1547,6 +1630,50 @@ impl Worktree {
         if !after.is_empty() && after != before {
             self.checkpoints.lock().unwrap().push(after);
         }
+        committed
+    }
+
+    /// Uncommitted entries, without what is only dirty inside a submodule or nested repository:
+    /// no commit here can take that.
+    fn uncommitted(&self) -> String {
+        git(
+            &self.path,
+            &["status", "--porcelain", "--ignore-submodules=dirty"],
+        )
+        .trim()
+        .to_string()
+    }
+
+    /// `git status --porcelain` lines of the worktree (none when git fails).
+    pub fn status_lines(&self) -> Vec<String> {
+        git_checked(&self.path, &["status", "--porcelain"])
+            .map(|o| o.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    /// Submodules and nested repositories with edits of their own, after a [`Worktree::settle`].
+    pub fn nested_changes(&self) -> Vec<String> {
+        self.status_lines()
+            .iter()
+            .filter_map(|l| l.get(3..).map(str::to_string))
+            .collect()
+    }
+
+    /// Undo what a command changed since the last commit. Ignored files (build output, links),
+    /// submodules and nested repositories are left alone.
+    pub fn restore(&self) {
+        git(
+            &self.path,
+            &["reset", "-q", "--hard", "--no-recurse-submodules"],
+        );
+        git(&self.path, &["clean", "-fdq"]);
+    }
+
+    /// Bring a branch that is behind ours up to it, unless some worktree has it checked out.
+    pub fn fast_forward(&self, name: &str) {
+        if self.is_ancestor(name, &self.branch) {
+            git(&self.path, &["branch", "-f", name, &self.branch]);
+        }
     }
 
     /// After the agent stopped: commit what it left and make our branch hold its work, whatever it
@@ -1561,12 +1688,7 @@ impl Worktree {
         }
         // Detached on a commit our branch already holds (it went back to look at older code) and
         // nothing changed there: back to our branch, which keeps its work.
-        if at == "HEAD"
-            && self.is_ancestor("HEAD", &self.branch)
-            && git(&self.path, &["status", "--porcelain"])
-                .trim()
-                .is_empty()
-        {
+        if at == "HEAD" && self.is_ancestor("HEAD", &self.branch) && self.uncommitted().is_empty() {
             git(&self.path, &["checkout", "-q", &self.branch]);
             at = self.branch.clone();
         }
@@ -1575,12 +1697,9 @@ impl Worktree {
         if at != self.branch && !self.only_new_commits("HEAD") {
             return Settled::Unrelated;
         }
-        self.checkpoint(label);
-        if !git(&self.path, &["status", "--porcelain"])
-            .trim()
-            .is_empty()
-        {
-            return Settled::CommitFailed;
+        let committed = self.checkpoint(label);
+        if !self.uncommitted().is_empty() {
+            return Settled::CommitFailed(committed.err().unwrap_or_default());
         }
         if at != self.branch {
             let sha = git(&self.path, &["rev-parse", "HEAD"]).trim().to_string();
@@ -2021,8 +2140,12 @@ pub fn run_task(
     let name = found.agent.binary;
     let settled = wt.settle(&branches_before, &format!("{name} worker"));
     let files = match settled {
-        Settled::UserBranch(_) | Settled::Unrelated | Settled::CommitFailed => Vec::new(),
+        Settled::UserBranch(_) | Settled::Unrelated | Settled::CommitFailed(_) => Vec::new(),
         _ => wt.changed_files(),
+    };
+    let nested = match settled {
+        Settled::UserBranch(_) | Settled::Unrelated | Settled::CommitFailed(_) => Vec::new(),
+        _ => wt.nested_changes(),
     };
     // The handoff keeps two things apart: what the tool said about its work (it may be wrong,
     // e.g. about what is committed) and what pipishrimp checked itself afterwards.
@@ -2072,11 +2195,19 @@ pub fn run_task(
                 "it left its worktree on a commit that does not come from where it started, so pipishrimp took nothing from it.".to_string(),
             ));
         }
-        Settled::CommitFailed => {
+        Settled::CommitFailed(why) => {
             broken = true;
-            summary.push_str(&kept_as_is(
-                "pipishrimp could not commit what it left (a hook or setting refused the commit), so its edits are uncommitted.".to_string(),
-            ));
+            summary.push_str(&kept_as_is(format!(
+                "pipishrimp could not commit what it left ({}), so its edits are uncommitted.",
+                commit_failure(why)
+            )));
+        }
+        _ if files.is_empty() && !nested.is_empty() => {
+            summary.push_str(&kept_as_is(format!(
+                "it changed no files on its branch, but the edits inside {} (a submodule or nested repository) are not on it.",
+                nested.join(", ")
+            )));
+            summary.push_str(&kept_note(&wt.keep_stray_commits().0));
         }
         _ if files.is_empty() => {
             let (kept, all) = wt.keep_stray_commits();
@@ -2117,6 +2248,12 @@ pub fn run_task(
                 wt.branch,
                 wt.branch,
             ));
+            if !nested.is_empty() {
+                summary.push_str(&format!(
+                    "\nEdits inside {} (a submodule or nested repository) are not on that branch: they are only in the worktree.",
+                    nested.join(", ")
+                ));
+            }
             let (kept, all) = wt.keep_stray_commits();
             summary.push_str(&kept_note(&kept));
             if !all {
@@ -2153,7 +2290,8 @@ pub fn run_task(
         );
     }
     // Exit 0 with nothing said and nothing changed is not success: it did no work.
-    let silent = outcome.exit == Some(0) && said.is_empty() && files.is_empty();
+    let silent =
+        outcome.exit == Some(0) && said.is_empty() && files.is_empty() && nested.is_empty();
     if silent && limit.is_none() {
         summary = format!(
             "{name} ended without saying anything and changed no file, so it did no work. That usually means it could not run the task (for example its account is out of usage or not logged in); run `{name}` yourself to see why.\n\n{summary}"
@@ -3976,5 +4114,77 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_stays_after_its_result_is_stopped_without_being_called_stalled() {
+        let seen = Cell::new(false);
+        let started = Instant::now();
+        let (outcome, lingered) = run_watched_until_result(
+            sh("echo done; sleep 30"),
+            Duration::from_secs(20),
+            Some(Duration::from_millis(100)),
+            None,
+            (&seen, Duration::from_millis(500)),
+            &mut |line| {
+                seen.set(seen.get() || line == "done");
+                false
+            },
+        )
+        .unwrap();
+        assert!(lingered);
+        assert!(!outcome.stalled && !outcome.timed_out && !outcome.cancelled);
+        assert!(started.elapsed() >= Duration::from_millis(500));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A base commit with a repository inside the project, on the branch only as a pointer.
+    #[cfg(unix)]
+    fn with_nested_repo(p: &Path) {
+        git(p, &["init", "-q", "sub"]);
+        std::fs::write(p.join("sub/f"), "1\n").unwrap();
+        git(&p.join("sub"), &["add", "-A"]);
+        git(&p.join("sub"), &["commit", "-q", "-m", "inner"]);
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "add sub"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edits_only_inside_a_nested_repository_keep_the_worktree() {
+        let (r, _repo) = run_fake_in(
+            with_nested_repo,
+            "git clone -q \"$(git rev-parse --git-common-dir)/../sub\" sub && echo only-copy > sub/new && echo edited",
+        );
+        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
+        assert!(r.summary.contains("the edits inside sub"), "{}", r.summary);
+        let path = r
+            .summary
+            .split("for you to look at: ")
+            .nth(1)
+            .and_then(|rest| rest.lines().next())
+            .expect("the worktree path");
+        assert!(
+            Path::new(path.trim()).join("sub/new").is_file(),
+            "{}",
+            r.summary
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_nested_repository_without_a_commit_shows_what_git_said() {
+        let (r, _repo) = run_fake_in(
+            |_| {},
+            "git init -q sub && echo x > sub/f && echo y > a.txt && echo edited",
+        );
+        assert_eq!(r.status, TaskStatus::Failed, "{}", r.summary);
+        assert!(
+            r.summary.contains("does not have a commit"),
+            "{}",
+            r.summary
+        );
+        assert!(!r.summary.contains("a hook or setting"), "{}", r.summary);
     }
 }
