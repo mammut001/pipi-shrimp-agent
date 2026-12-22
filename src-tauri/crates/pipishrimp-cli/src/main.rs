@@ -418,6 +418,9 @@ enum Command {
         /// Seconds each agent may take
         #[arg(long, default_value_t = 900)]
         stage_timeout: u64,
+        /// Stop an agent that has printed no event for this long and is not waiting for a command it started; 0 turns it off
+        #[arg(long, default_value_t = 600)]
+        idle_timeout: u64,
         /// Untracked paths of your checkout to link into the worktree (e.g. `node_modules,.venv`); the agent sees your real copy
         #[arg(long, value_delimiter = ',')]
         link: Vec<String>,
@@ -770,6 +773,7 @@ async fn real_main(cli: Cli) -> i32 {
             chain,
             accept,
             stage_timeout,
+            idle_timeout,
             link,
         }) => {
             let task = if prompt == "-" {
@@ -785,6 +789,8 @@ async fn real_main(cli: Cli) -> i32 {
                 chain,
                 accept,
                 stage_timeout: std::time::Duration::from_secs(stage_timeout),
+                idle_timeout: (idle_timeout != 0)
+                    .then_some(std::time::Duration::from_secs(idle_timeout)),
                 repo: std::env::current_dir().unwrap_or_default(),
                 log_root: pipishrimp_cli::relay_log::default_root(),
                 link,
