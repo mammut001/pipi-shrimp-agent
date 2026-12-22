@@ -9,11 +9,13 @@
 //! this process runs in (a child `claude` that inherited another agent's token answered 401), so it
 //! uses its own saved login; nothing here reads or copies a credential.
 
+use std::collections::VecDeque;
 use std::ffi::OsStr;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub struct KnownAgent {
@@ -30,6 +32,10 @@ pub struct KnownAgent {
     /// standing for the task. Only filled in for tools this was actually run with; `pipishrimp relay`
     /// refuses the others rather than guess flags that give a stranger write access.
     pub unattended: Option<&'static [&'static str]>,
+    /// Extra arguments that make the tool print one JSON event per line. Only for tools this was
+    /// run and checked with (`--output-format stream-json`); the others are `None`, claude included,
+    /// rather than a flag that was never tried.
+    pub stream_args: Option<&'static [&'static str]>,
     /// The flag that picks the model for one run (`--model`), for the tools that have one and
     /// were checked to accept the names their own model list prints.
     pub model_flag: Option<&'static str>,
@@ -43,6 +49,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: None,
         models: None,
         unattended: Some(&["-p", "{prompt}", "--permission-mode", "auto"]),
+        stream_args: None,
         model_flag: Some("--model"),
     },
     KnownAgent {
@@ -52,6 +59,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: Some("agy acp"),
         models: Some("agy models"),
         unattended: Some(&["-p", "{prompt}", "--mode", "auto"]),
+        stream_args: Some(&["--output-format", "stream-json"]),
         model_flag: Some("--model"),
     },
     KnownAgent {
@@ -60,8 +68,16 @@ pub const KNOWN: &[KnownAgent] = &[
         headless: "grok -p <prompt>",
         acp: None,
         models: Some("grok models"),
-        unattended: None,
-        model_flag: None,
+        unattended: Some(&[
+            "-p",
+            "{prompt}",
+            "--permission-mode",
+            "auto",
+            "--sandbox",
+            "workspace",
+        ]),
+        stream_args: Some(&["--output-format", "stream-json"]),
+        model_flag: Some("--model"),
     },
     KnownAgent {
         name: "opencode",
@@ -70,6 +86,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: Some("opencode acp"),
         models: Some("opencode models"),
         unattended: None,
+        stream_args: None,
         model_flag: None,
     },
     KnownAgent {
@@ -79,6 +96,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: None,
         models: Some("cursor-agent models"),
         unattended: Some(&["-p", "{prompt}", "--force", "--sandbox", "enabled"]),
+        stream_args: Some(&["--output-format", "stream-json"]),
         model_flag: Some("--model"),
     },
     KnownAgent {
@@ -88,6 +106,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: None,
         models: None,
         unattended: None,
+        stream_args: None,
         model_flag: None,
     },
     KnownAgent {
@@ -97,6 +116,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: Some("copilot --acp"),
         models: None,
         unattended: None,
+        stream_args: None,
         model_flag: None,
     },
 ];
@@ -203,6 +223,9 @@ pub struct Outcome {
     pub stderr: String,
     pub timed_out: bool,
     pub cancelled: bool,
+    /// Stopped because stdout was silent for the idle limit (`run_watched`). A time limit or
+    /// cancel leaves this false. Stderr does not count as activity.
+    pub stalled: bool,
 }
 
 impl Outcome {
@@ -213,7 +236,7 @@ impl Outcome {
 
 #[cfg(unix)]
 fn kill_group(pid: u32) {
-    // SAFETY: plain syscall; a negative pid addresses the process group started by `run_limited`.
+    // SAFETY: plain syscall; a negative pid addresses the process group started for this run.
     unsafe {
         libc::kill(-(pid as i32), libc::SIGKILL);
     }
@@ -222,68 +245,478 @@ fn kill_group(pid: u32) {
 #[cfg(not(unix))]
 fn kill_group(_pid: u32) {}
 
+/// How often a running child is checked. A streamed line wakes the waiter sooner than this.
+const POLL: Duration = Duration::from_millis(25);
+/// `run_watched` keeps the tail of stdout so a long run cannot fill memory.
+const STDOUT_CAP: usize = 16 * 1024 * 1024;
+/// A line with no newline is handed over here so one binary blob cannot grow the buffer forever.
+const LINE_CAP: usize = 4 * 1024 * 1024;
+
+struct StopFlags {
+    exit: Option<i32>,
+    timed_out: bool,
+    cancelled: bool,
+    stalled: bool,
+}
+
+impl StopFlags {
+    fn exited(code: Option<i32>) -> Self {
+        Self {
+            exit: code,
+            timed_out: false,
+            cancelled: false,
+            stalled: false,
+        }
+    }
+
+    fn stopped(cancelled: bool) -> Self {
+        Self {
+            exit: None,
+            timed_out: !cancelled,
+            cancelled,
+            stalled: false,
+        }
+    }
+
+    fn stalled() -> Self {
+        Self {
+            exit: None,
+            timed_out: false,
+            cancelled: false,
+            stalled: true,
+        }
+    }
+
+    fn outcome(self, stdout: String, stderr: String) -> Outcome {
+        Outcome {
+            exit: self.exit,
+            stdout,
+            stderr,
+            timed_out: self.timed_out,
+            cancelled: self.cancelled,
+            stalled: self.stalled,
+        }
+    }
+}
+
 /// Run `command`, collecting stdout and stderr; stop it (and everything it started) when `limit`
-/// passes or `cancel` is set.
+/// passes or `cancel` is set. Never an idle stop (`stalled` is false); see [`run_watched`].
 pub fn run_limited(
-    mut command: Command,
+    command: Command,
     limit: Duration,
     cancel: Option<&AtomicBool>,
 ) -> std::io::Result<Outcome> {
+    let mut child = spawn_grouped(command)?;
+    let out = spawn_collect(child.stdout.take());
+    let err = spawn_collect(child.stderr.take());
+    let start = Instant::now();
+    let flags = loop {
+        if let Some(flags) = reap_or_stop(&mut child, start, limit, cancel)? {
+            break flags;
+        }
+        std::thread::sleep(POLL);
+    };
+    Ok(flags.outcome(
+        out.join().unwrap_or_default(),
+        err.join().unwrap_or_default(),
+    ))
+}
+
+/// Like [`run_limited`], but hands every complete stdout line to `on_line` as it arrives.
+///
+/// `on_line` runs on this thread and returns true while the agent is waiting for a tool it
+/// started; the idle limit does not count then, and starts again from the next line. Stderr is
+/// not activity. `idle` of `None` never stops for silence. An idle stop is `stalled` (the time
+/// limit is `timed_out`); the child is killed the same way either way. Bytes after the last
+/// newline, including a run that ends without one, are still delivered before this returns.
+/// Stdout in the [`Outcome`] is lossy UTF-8 and keeps at most the last 16 MiB.
+pub fn run_watched(
+    command: Command,
+    limit: Duration,
+    idle: Option<Duration>,
+    cancel: Option<&AtomicBool>,
+    on_line: &mut dyn FnMut(&str) -> bool,
+) -> std::io::Result<Outcome> {
+    let mut child = spawn_grouped(command)?;
+    let err = spawn_collect(child.stderr.take());
+    let bus = Arc::new(LineBus::new());
+    let reading = Arc::clone(&bus);
+    let stdout_pipe = child.stdout.take();
+    let out_thread = std::thread::spawn(move || {
+        if let Some(pipe) = stdout_pipe {
+            read_stdout_lines(pipe, &reading);
+        }
+        reading.close();
+    });
+    let start = Instant::now();
+    // Before the first line the idle clock runs from the start. `None` means it is paused
+    // because the last line said a tool is still running.
+    let mut idle_since = Some(start);
+    let mut stdout = String::new();
+    let flags = {
+        let mut watch = Watch {
+            child: &mut child,
+            start,
+            limit,
+            idle,
+            cancel,
+            bus: &*bus,
+            stdout: &mut stdout,
+            on_line,
+            idle_since: &mut idle_since,
+        };
+        watch_loop(&mut watch)?
+    };
+    take_rest(&bus, &out_thread, &mut stdout, on_line);
+    let _ = out_thread.join();
+    Ok(flags.outcome(stdout, err.join().unwrap_or_default()))
+}
+
+fn spawn_grouped(mut command: Command) -> std::io::Result<Child> {
     // Its own process group, so stopping it can stop whatever it started: a child left holding the
     // output pipe would make us wait for it long after the tool itself was killed.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let mut child = command
+    command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
-    let reader = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            // Bytes, not a String: one invalid UTF-8 byte (a legacy code page, a binary blob) made
-            // `read_to_string` give up and the whole output was lost.
-            let mut raw = Vec::new();
-            if let Some(mut p) = pipe {
-                let _ = p.read_to_end(&mut raw);
-            }
-            String::from_utf8_lossy(&raw).into_owned()
-        })
-    };
-    let out = reader(
-        child
-            .stdout
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    let err = reader(
-        child
-            .stderr
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    let start = Instant::now();
-    let (exit, timed_out, cancelled) = loop {
-        if let Some(status) = child.try_wait()? {
-            // a background process it started (a dev server, a watcher) would otherwise hold the
-            // output pipe open and keep us waiting for ever
-            kill_group(child.id());
-            break (status.code(), false, false);
+        .spawn()
+}
+
+fn spawn_collect<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        // Bytes, not a String: one invalid UTF-8 byte (a legacy code page, a binary blob) made
+        // `read_to_string` give up and the whole output was lost.
+        let mut raw = Vec::new();
+        if let Some(mut p) = pipe {
+            let _ = p.read_to_end(&mut raw);
         }
-        let cancelled = cancel.is_some_and(|c| c.load(Ordering::Relaxed));
-        if cancelled || start.elapsed() > limit {
-            kill_group(child.id());
-            let _ = child.kill();
-            let _ = child.wait();
-            break (None, !cancelled, cancelled);
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    };
-    Ok(Outcome {
-        exit,
-        stdout: out.join().unwrap_or_default(),
-        stderr: err.join().unwrap_or_default(),
-        timed_out,
-        cancelled,
+        String::from_utf8_lossy(&raw).into_owned()
     })
+}
+
+/// `Some` when the child has exited, hit `limit`, or `cancel` is set. The time limit loses to
+/// cancel, matching the old `run_limited` loop. Idle is decided by the caller.
+fn reap_or_stop(
+    child: &mut Child,
+    start: Instant,
+    limit: Duration,
+    cancel: Option<&AtomicBool>,
+) -> std::io::Result<Option<StopFlags>> {
+    if let Some(status) = child.try_wait()? {
+        // a background process it started (a dev server, a watcher) would otherwise hold the
+        // output pipe open and keep us waiting for ever
+        kill_group(child.id());
+        return Ok(Some(StopFlags::exited(status.code())));
+    }
+    let cancelled = cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if cancelled || start.elapsed() > limit {
+        kill_like_limit(child);
+        return Ok(Some(StopFlags::stopped(cancelled)));
+    }
+    Ok(None)
+}
+
+fn kill_like_limit(child: &mut Child) {
+    kill_group(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn idle_hit(idle: Option<Duration>, since: Option<Instant>) -> bool {
+    match (idle, since) {
+        (Some(limit), Some(at)) => at.elapsed() >= limit,
+        _ => false,
+    }
+}
+
+struct Watch<'a> {
+    child: &'a mut Child,
+    start: Instant,
+    limit: Duration,
+    idle: Option<Duration>,
+    cancel: Option<&'a AtomicBool>,
+    bus: &'a LineBus,
+    stdout: &'a mut String,
+    on_line: &'a mut dyn FnMut(&str) -> bool,
+    idle_since: &'a mut Option<Instant>,
+}
+
+impl Watch<'_> {
+    fn pump(&mut self, raw: Vec<u8>) {
+        let since = {
+            let stdout = &mut *self.stdout;
+            let on_line = &mut *self.on_line;
+            hand_over(stdout, &raw, on_line)
+        };
+        *self.idle_since = since;
+    }
+
+    fn drain_queued(&mut self) {
+        loop {
+            let popped = self.bus.pop(None);
+            match popped {
+                Popped::Line(raw) => self.pump(raw),
+                Popped::Done | Popped::Empty => break,
+            }
+        }
+    }
+
+    /// True when a line was already queued. Pumping it restarts (or pauses) the idle clock, so
+    /// the caller must not treat the silence as real.
+    fn claim_queued(&mut self) -> bool {
+        let popped = self.bus.pop(None);
+        match popped {
+            Popped::Line(raw) => {
+                self.pump(raw);
+                self.drain_queued();
+                true
+            }
+            Popped::Done | Popped::Empty => false,
+        }
+    }
+}
+
+fn watch_loop(watch: &mut Watch<'_>) -> std::io::Result<StopFlags> {
+    loop {
+        // The time limit is checked even while lines are arriving, and before an idle verdict.
+        if let Some(flags) = reap_or_stop(watch.child, watch.start, watch.limit, watch.cancel)? {
+            return Ok(flags);
+        }
+        // Anything already split off the pipe is activity, even if this thread has not called
+        // `on_line` for it yet. Idle must not win over a line sitting in the queue.
+        if watch.claim_queued() {
+            continue;
+        }
+        if idle_hit(watch.idle, *watch.idle_since) {
+            if let Some(flags) = reap_or_stop(watch.child, watch.start, watch.limit, watch.cancel)?
+            {
+                return Ok(flags);
+            }
+            if watch.claim_queued() {
+                continue;
+            }
+            kill_like_limit(watch.child);
+            return Ok(StopFlags::stalled());
+        }
+        let popped = watch.bus.pop(Some(POLL));
+        match popped {
+            Popped::Line(raw) => {
+                watch.pump(raw);
+                watch.drain_queued();
+            }
+            Popped::Empty => {}
+            // Closed and empty: the next pop would return at once, so wait for the process.
+            Popped::Done => std::thread::sleep(POLL),
+        }
+    }
+}
+
+fn take_rest(
+    bus: &LineBus,
+    thread: &std::thread::JoinHandle<()>,
+    stdout: &mut String,
+    on_line: &mut dyn FnMut(&str) -> bool,
+) {
+    loop {
+        match bus.pop(Some(Duration::from_millis(50))) {
+            Popped::Line(raw) => {
+                let _ = hand_over(stdout, &raw, on_line);
+            }
+            Popped::Done => break,
+            Popped::Empty => {
+                if thread.is_finished() {
+                    match bus.pop(None) {
+                        Popped::Line(raw) => {
+                            let _ = hand_over(stdout, &raw, on_line);
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn hand_over(
+    stdout: &mut String,
+    raw: &[u8],
+    on_line: &mut dyn FnMut(&str) -> bool,
+) -> Option<Instant> {
+    append_capped(stdout, raw);
+    let text = line_text(raw);
+    if on_line(&text) {
+        None
+    } else {
+        Some(Instant::now())
+    }
+}
+
+fn append_capped(buf: &mut String, raw: &[u8]) {
+    buf.push_str(&String::from_utf8_lossy(raw));
+    if buf.len() > STDOUT_CAP {
+        let mut at = buf.len() - STDOUT_CAP;
+        while at < buf.len() && !buf.is_char_boundary(at) {
+            at += 1;
+        }
+        buf.drain(..at);
+    }
+}
+
+fn line_text(raw: &[u8]) -> String {
+    let mut raw = raw;
+    if raw.last() == Some(&b'\n') {
+        raw = &raw[..raw.len() - 1];
+    }
+    if raw.last() == Some(&b'\r') {
+        raw = &raw[..raw.len() - 1];
+    }
+    String::from_utf8_lossy(raw).into_owned()
+}
+
+fn read_stdout_lines(mut pipe: impl Read, bus: &LineBus) {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        match pipe.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if !flush_ready(&mut buf, bus) {
+                    return;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if !buf.is_empty() {
+        let _ = bus.push(std::mem::take(&mut buf));
+    }
+}
+
+fn flush_ready(buf: &mut Vec<u8>, bus: &LineBus) -> bool {
+    loop {
+        if let Some(i) = buf.iter().position(|&b| b == b'\n') {
+            if i >= LINE_CAP {
+                let line = buf.drain(..LINE_CAP).collect::<Vec<_>>();
+                if !bus.push(line) {
+                    return false;
+                }
+                continue;
+            }
+            let line = buf.drain(..=i).collect::<Vec<_>>();
+            if !bus.push(line) {
+                return false;
+            }
+            continue;
+        }
+        if buf.len() >= LINE_CAP {
+            let line = buf.drain(..LINE_CAP).collect::<Vec<_>>();
+            if !bus.push(line) {
+                return false;
+            }
+            continue;
+        }
+        return true;
+    }
+}
+
+/// Lines the stdout thread has split, capped so a fast child cannot queue without bound.
+/// The caller is woken when a line arrives, which is what keeps delivery inside the poll interval.
+struct LineBus {
+    lock: Mutex<LineState>,
+    cv: Condvar,
+}
+
+struct LineState {
+    lines: VecDeque<Vec<u8>>,
+    bytes: usize,
+    done: bool,
+}
+
+enum Popped {
+    Line(Vec<u8>),
+    Empty,
+    Done,
+}
+
+impl LineBus {
+    fn new() -> Self {
+        Self {
+            lock: Mutex::new(LineState {
+                lines: VecDeque::new(),
+                bytes: 0,
+                done: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push(&self, line: Vec<u8>) -> bool {
+        let mut guard = lock_bus(&self.lock);
+        while !guard.done && guard.bytes > 0 && guard.bytes.saturating_add(line.len()) > STDOUT_CAP
+        {
+            guard = match self.cv.wait(guard) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+        if guard.done {
+            return false;
+        }
+        guard.bytes = guard.bytes.saturating_add(line.len());
+        guard.lines.push_back(line);
+        self.cv.notify_all();
+        true
+    }
+
+    fn pop(&self, wait: Option<Duration>) -> Popped {
+        let mut guard = lock_bus(&self.lock);
+        let deadline = wait.map(|w| Instant::now() + w);
+        loop {
+            if let Some(line) = guard.lines.pop_front() {
+                guard.bytes = guard.bytes.saturating_sub(line.len());
+                self.cv.notify_all();
+                return Popped::Line(line);
+            }
+            if guard.done {
+                return Popped::Done;
+            }
+            let Some(end) = deadline else {
+                return Popped::Empty;
+            };
+            let now = Instant::now();
+            if now >= end {
+                return Popped::Empty;
+            }
+            let waited = self
+                .cv
+                .wait_timeout(guard, end.saturating_duration_since(now));
+            let (next, status) = match waited {
+                Ok(pair) => pair,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard = next;
+            if status.timed_out() && guard.lines.is_empty() {
+                return if guard.done {
+                    Popped::Done
+                } else {
+                    Popped::Empty
+                };
+            }
+        }
+    }
+
+    fn close(&self) {
+        let mut guard = lock_bus(&self.lock);
+        guard.done = true;
+        self.cv.notify_all();
+    }
+}
+
+fn lock_bus(mutex: &Mutex<LineState>) -> std::sync::MutexGuard<'_, LineState> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 pub fn git(dir: &Path, args: &[&str]) -> String {
@@ -374,7 +807,7 @@ impl Worktree {
         let made = run_limited(add, Duration::from_secs(300), None);
         let ok = made
             .as_ref()
-            .is_ok_and(|o| o.exit == Some(0) && !o.timed_out);
+            .is_ok_and(|o| o.exit == Some(0) && !o.timed_out && !o.stalled);
         if !ok || !path.exists() {
             // A killed `worktree add` leaves its entry locked ("initializing"): unlock, and force
             // twice (removes locked ones), before the branch can go.
@@ -739,7 +1172,7 @@ fn git_checked(dir: &Path, args: &[&str]) -> Option<String> {
     let mut c = Command::new("git");
     c.current_dir(dir).stdin(Stdio::null()).args(args);
     let o = run_limited(c, Duration::from_secs(60), None).ok()?;
-    (o.exit == Some(0) && !o.timed_out).then_some(o.stdout)
+    (o.exit == Some(0) && !o.timed_out && !o.stalled).then_some(o.stdout)
 }
 
 /// Most commits kept as refs for one run; past that the worktree itself is kept.
@@ -919,6 +1352,8 @@ pub fn run_task(
         "it was cancelled".to_string()
     } else if outcome.timed_out {
         format!("it was stopped at the time limit ({}s)", limit.as_secs())
+    } else if outcome.stalled {
+        "it was stopped because it produced no output for the idle limit".to_string()
     } else {
         match outcome.exit {
             Some(0) => "it finished normally".to_string(),
@@ -1033,7 +1468,7 @@ pub fn run_task(
         TaskStatus::Cancelled
     } else if outcome.timed_out {
         TaskStatus::TimedOut
-    } else if outcome.exit == Some(0) && limit.is_none() && !silent && !broken {
+    } else if outcome.exit == Some(0) && !outcome.stalled && limit.is_none() && !silent && !broken {
         TaskStatus::Done
     } else {
         TaskStatus::Failed
@@ -1591,6 +2026,333 @@ mod tests {
                 .contains("the 1 uncommitted change(s) in your checkout were not visible to it"),
             "{}",
             r.summary
+        );
+    }
+
+    #[test]
+    fn grok_is_relayable_with_a_model_and_only_checked_agents_stream() {
+        // qwen stands in for an agent that still has no verified unattended mode. grok used to be
+        // in that set; it was run and checked, so relay may start it.
+        let grok = known("grok").unwrap();
+        assert!(grok.unattended.is_some());
+        assert_eq!(grok.model_flag, Some("--model"));
+        assert!(known("qwen").unwrap().unattended.is_none());
+        assert!(known("opencode").unwrap().unattended.is_none());
+        assert!(known("copilot").unwrap().unattended.is_none());
+        let stream = Some(&["--output-format", "stream-json"][..]);
+        assert_eq!(grok.stream_args, stream);
+        assert_eq!(known("agy").unwrap().stream_args, stream);
+        assert_eq!(known("cursor-agent").unwrap().stream_args, stream);
+        // claude's unattended flags were checked; its stream flags were not.
+        assert!(known("claude").unwrap().unattended.is_some());
+        assert!(known("claude").unwrap().stream_args.is_none());
+        for bin in ["opencode", "qwen", "copilot"] {
+            assert!(known(bin).unwrap().stream_args.is_none(), "{bin}");
+        }
+        let argv = unattended_argv_with_model(grok, "fix the tests", Some("grok-4.7"));
+        assert_eq!(
+            argv,
+            [
+                "-p",
+                "fix the tests",
+                "--permission-mode",
+                "auto",
+                "--sandbox",
+                "workspace",
+                "--model",
+                "grok-4.7",
+            ]
+        );
+        // stream flags stay on `stream_args`; the caller adds them when it wants events.
+        assert!(!argv.iter().any(|a| a == "--output-format"));
+        assert_eq!(
+            unattended_argv_with_model(grok, "fix the tests", None),
+            [
+                "-p",
+                "fix the tests",
+                "--permission-mode",
+                "auto",
+                "--sandbox",
+                "workspace",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    fn sh(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(script);
+        // A startup file named by the environment would run on `sh -c` and could touch the user's
+        // home or print extra bytes into the output under test.
+        command.env_remove("BASH_ENV");
+        command.env_remove("ENV");
+        command
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_limited_still_keeps_lossy_output_and_does_not_stall() {
+        let outcome = run_limited(sh(r"printf 'ok\377\n'"), Duration::from_secs(2), None).unwrap();
+        assert_eq!(outcome.exit, Some(0));
+        assert!(!outcome.stalled && !outcome.timed_out && !outcome.cancelled);
+        assert!(outcome.stdout.contains("ok"));
+        assert!(outcome.stdout.contains('\u{FFFD}'), "{}", outcome.stdout);
+        let started = Instant::now();
+        let outcome = run_limited(sh("sleep 30"), Duration::from_millis(300), None).unwrap();
+        assert!(outcome.timed_out && !outcome.stalled && outcome.exit.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watched_lines_arrive_while_the_child_is_still_running() {
+        let mut seen: Vec<(String, Instant)> = Vec::new();
+        let outcome = run_watched(
+            sh("/bin/echo one; sleep 0.4; /bin/echo two; sleep 0.4; /bin/echo three"),
+            Duration::from_secs(5),
+            Some(Duration::from_secs(3)),
+            None,
+            &mut |line| {
+                seen.push((line.to_string(), Instant::now()));
+                false
+            },
+        )
+        .unwrap();
+        let returned = Instant::now();
+        assert_eq!(
+            seen.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(),
+            ["one", "two", "three"]
+        );
+        assert!(
+            seen[2].1.saturating_duration_since(seen[0].1) >= Duration::from_millis(500),
+            "lines were held until the child exited: {:?}",
+            seen
+        );
+        assert!(
+            returned.saturating_duration_since(seen[0].1) >= Duration::from_millis(500),
+            "the first line was not delivered while the child was still running"
+        );
+        assert_eq!(outcome.exit, Some(0));
+        assert!(!outcome.stalled && !outcome.timed_out && !outcome.cancelled);
+        assert_eq!(outcome.stdout, "one\ntwo\nthree\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watched_idle_stops_a_silent_child() {
+        let started = Instant::now();
+        let mut lines = Vec::new();
+        let outcome = run_watched(
+            sh("/bin/echo hi; sleep 30"),
+            Duration::from_secs(5),
+            Some(Duration::from_millis(300)),
+            None,
+            &mut |line| {
+                lines.push(line.to_string());
+                false
+            },
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(outcome.stalled, "timed_out={}", outcome.timed_out);
+        assert!(!outcome.timed_out && !outcome.cancelled && outcome.exit.is_none());
+        assert_eq!(lines, ["hi"]);
+        assert_eq!(outcome.stdout, "hi\n");
+        assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watched_stderr_does_not_count_as_activity() {
+        let started = Instant::now();
+        let mut lines = Vec::new();
+        let outcome = run_watched(
+            sh("/bin/echo busy >&2; sleep 30"),
+            Duration::from_secs(5),
+            Some(Duration::from_millis(300)),
+            None,
+            &mut |line| {
+                lines.push(line.to_string());
+                false
+            },
+        )
+        .unwrap();
+        assert!(lines.is_empty(), "{lines:?}");
+        assert!(outcome.stalled && !outcome.timed_out);
+        assert!(outcome.stderr.contains("busy"), "{}", outcome.stderr);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watched_idle_does_not_run_while_a_tool_is_busy() {
+        let started = Instant::now();
+        let mut lines = Vec::new();
+        let outcome = run_watched(
+            sh("/bin/echo tool; sleep 0.8; /bin/echo done"),
+            Duration::from_secs(5),
+            Some(Duration::from_millis(250)),
+            None,
+            &mut |line| {
+                lines.push(line.to_string());
+                line == "tool"
+            },
+        )
+        .unwrap();
+        assert_eq!(lines, ["tool", "done"]);
+        assert_eq!(outcome.exit, Some(0));
+        assert!(!outcome.stalled && !outcome.timed_out);
+        assert!(
+            started.elapsed() >= Duration::from_millis(600),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watched_time_limit_wins_over_a_busy_tool() {
+        let started = Instant::now();
+        let outcome = run_watched(
+            sh("/bin/echo tool; sleep 30"),
+            Duration::from_millis(500),
+            Some(Duration::from_millis(150)),
+            None,
+            &mut |_| true,
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(outcome.timed_out, "stalled={}", outcome.stalled);
+        assert!(!outcome.stalled && !outcome.cancelled && outcome.exit.is_none());
+        assert!(outcome.stdout.contains("tool"));
+        assert!(elapsed >= Duration::from_millis(450), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watched_idle_handles_lines_already_queued() {
+        // Three lines are written at once. Handling each takes longer than a slice of the idle
+        // limit, and a fourth line is written only after that. Stalling on the clock while those
+        // lines sit in the queue would kill the child before it prints the fourth.
+        let mut lines = Vec::new();
+        let outcome = run_watched(
+            sh("/bin/echo 1; /bin/echo 2; /bin/echo 3; sleep 0.5; /bin/echo 4; sleep 30"),
+            Duration::from_secs(3),
+            Some(Duration::from_millis(400)),
+            None,
+            &mut |line| {
+                lines.push(line.to_string());
+                std::thread::sleep(Duration::from_millis(100));
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(lines, ["1", "2", "3", "4"]);
+        assert!(outcome.stalled, "timed_out={}", outcome.timed_out);
+        assert!(!outcome.timed_out && outcome.exit.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watched_delivers_a_last_line_without_a_newline() {
+        let mut lines = Vec::new();
+        let outcome = run_watched(
+            sh(r"printf 'a\nb'"),
+            Duration::from_secs(2),
+            Some(Duration::from_secs(2)),
+            None,
+            &mut |line| {
+                lines.push(line.to_string());
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(lines, ["a", "b"]);
+        assert_eq!(outcome.stdout, "a\nb");
+        assert_eq!(outcome.exit, Some(0));
+        assert!(!outcome.stalled && !outcome.timed_out);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watched_keeps_invalid_utf8_as_a_lossy_line() {
+        let mut lines = Vec::new();
+        let outcome = run_watched(
+            sh(r"printf 'ok\377\nmore'"),
+            Duration::from_secs(2),
+            None,
+            None,
+            &mut |line| {
+                lines.push(line.to_string());
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("ok"), "{lines:?}");
+        assert!(lines[0].contains('\u{FFFD}'), "{lines:?}");
+        assert_eq!(lines[1], "more");
+        assert!(outcome.stdout.contains('\u{FFFD}'));
+        assert!(outcome.stdout.contains("more"));
+        assert_eq!(outcome.exit, Some(0));
+        assert!(!outcome.stalled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watched_does_not_wait_on_a_background_child_holding_the_pipe() {
+        let started = Instant::now();
+        let outcome = run_watched(
+            sh("sleep 4 & /bin/echo up"),
+            Duration::from_secs(2),
+            Some(Duration::from_secs(2)),
+            None,
+            &mut |_| false,
+        )
+        .unwrap();
+        assert_eq!(outcome.exit, Some(0), "stalled={}", outcome.stalled);
+        assert!(!outcome.timed_out && !outcome.stalled);
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watched_cancel_is_not_an_idle_stop_or_a_time_limit() {
+        let cancel = AtomicBool::new(true);
+        let started = Instant::now();
+        let outcome = run_watched(
+            sh("sleep 30"),
+            Duration::from_secs(5),
+            Some(Duration::from_secs(5)),
+            Some(&cancel),
+            &mut |_| false,
+        )
+        .unwrap();
+        assert!(outcome.cancelled);
+        assert!(!outcome.timed_out && !outcome.stalled && outcome.exit.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
         );
     }
 }
