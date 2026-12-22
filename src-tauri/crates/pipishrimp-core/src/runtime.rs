@@ -883,6 +883,14 @@ impl SessionRuntime {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         {
+            // Deleted while we waited: the state in hand belongs to no session any more.
+            let sessions = self.inner.sessions.lock().unwrap();
+            if !sessions
+                .get(session_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &state))
+            {
+                return Err(RuntimeError::SessionNotFound(session_id.to_string()));
+            }
             let mut active = state.active.lock().unwrap();
             if active.is_some() {
                 return Err(RuntimeError::SessionBusy(session_id.to_string()));
