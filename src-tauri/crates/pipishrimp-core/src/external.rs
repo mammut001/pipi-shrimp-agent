@@ -3027,11 +3027,8 @@ mod tests {
     fn lines_already_popped_are_not_delivered_again_on_abandon() {
         let (bus, handle) = finished_reader(b"one\ntwo\npartial");
         let mut got = Vec::new();
-        loop {
-            match bus.pop(None) {
-                Popped::Line(raw) => got.push(line_text(&raw)),
-                _ => break,
-            }
+        while let Popped::Line(raw) = bus.pop(None) {
+            got.push(line_text(&raw));
         }
         let mut stdout = String::new();
         abandon(&bus, &handle, &mut stdout, &mut |line| {
