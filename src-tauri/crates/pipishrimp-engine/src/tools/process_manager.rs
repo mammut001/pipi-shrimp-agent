@@ -521,7 +521,9 @@ fn wait_for_managed_process_with_machine(
             next_sample = Instant::now() + MEMORY_SAMPLE_INTERVAL;
         }
 
-        std::thread::sleep(Duration::from_millis(25));
+        // Most commands and searches end within milliseconds: do not make them wait.
+        let pause = if started.elapsed() < Duration::from_millis(100) { 3 } else { 25 };
+        std::thread::sleep(Duration::from_millis(pause));
     }
 }
 

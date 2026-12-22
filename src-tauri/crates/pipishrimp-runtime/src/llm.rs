@@ -313,12 +313,14 @@ fn refuses_image_input(error: &ClaudeHttpError) -> bool {
     UNSUPPORTED.iter().any(|k| e.contains(k))
 }
 
-/// Known provider ids the engine can use as a hint; any other chosen provider stays `custom`
-/// so the engine does not guess from API key prefixes or URL substrings.
-fn provider_hint(id: &str) -> Option<&str> {
-    match id {
-        "anthropic" | "openai" | "minimax" | "deepseek" | "gemini" => Some(id),
-        _ => Some("custom"),
+/// Known provider ids the engine can use as a hint. Any other OpenAI-style provider stays
+/// `custom`: guessed from the key (`sk-ant-`) or the URL it could lose its tools. An
+/// Anthropic-style one is still guessed, which is what turns thinking on.
+fn provider_hint(cfg: &ProviderConfig) -> Option<&str> {
+    match (cfg.id.as_str(), cfg.style) {
+        (id @ ("anthropic" | "openai" | "minimax" | "deepseek" | "gemini"), _) => Some(id),
+        (_, ProviderStyle::OpenAi) => Some("custom"),
+        _ => None,
     }
 }
 
@@ -427,7 +429,7 @@ impl LlmClient for EngineLlmClient {
                     no_tools,
                     sink.clone(),
                     &request_id,
-                    provider_hint(&cfg.id),
+                    provider_hint(&cfg),
                     Some(cfg.style.as_str()),
                     None,
                     None,

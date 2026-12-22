@@ -236,7 +236,7 @@ fn stage_matching<'a>(stage: &'a str, names: &[&str]) -> Option<&'a str> {
 
 /// The fetcher (`curl`, `wget`, `fetch`) invoked inside `$(...)`, `<(...)`, or backticks, if any.
 fn substituted_fetcher<'a>(command: &str, fetchers: &[&'a str]) -> Option<&'a str> {
-    for (idx, _) in command.match_indices(|c| matches!(c, '(' | '`')) {
+    for (idx, _) in command.match_indices(['(', '`']) {
         if command.as_bytes()[idx] == b'(' {
             let Some(prev) = command[..idx].chars().next_back() else {
                 continue;
@@ -246,7 +246,7 @@ fn substituted_fetcher<'a>(command: &str, fetchers: &[&'a str]) -> Option<&'a st
             }
         }
         let inner = command[idx + 1..]
-            .split(|c: char| matches!(c, ')' | '`' | ';' | '|' | '&'))
+            .split([')', '`', ';', '|', '&'])
             .next()
             .unwrap_or("");
         if let Some(found) = stage_matching(inner, fetchers) {
@@ -289,18 +289,24 @@ fn crontab_lists_only(args: &[&str]) -> bool {
     has_l
 }
 
-/// True if `command` has an output redirection (`>`, `>>`, `>|`, `&>`, `>& file`) outside plain
-/// quotes whose target is not `/dev/null` or a file-descriptor duplicate like `2>&1`. Also checks
-/// inside `$(...)` / `` `...` `` in double quotes and inside `eval` or shell `-c` script strings.
+/// True if `command` may write to a file with `>`. Not counted: a `>` in quotes, `2>&1` and
+/// `/dev/null`. Where the text could be read in another way (a here-document, a shell or `eval`
+/// that runs a quoted string, a quote that never closes) every other `>` counts.
 fn writes_via_redirect(command: &str) -> bool {
     if has_real_redirect(command) {
         return true;
     }
-    embedded_scripts(command)
-        .iter()
-        .any(|s| writes_via_redirect(s))
+    if !(command.contains("<<") || starts_a_shell(command)) {
+        return false;
+    }
+    let mut rest = command.replace("> /dev/null", ">/dev/null");
+    for harmless in ["2>&1", "1>&2", ">&2", ">/dev/null"] {
+        rest = rest.replace(harmless, "");
+    }
+    rest.contains('>')
 }
 
+/// A `>` outside plain quotes that writes to a file, by the quoting rules of `sh`.
 fn has_real_redirect(command: &str) -> bool {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Mode {
@@ -413,110 +419,19 @@ fn has_real_redirect(command: &str) -> bool {
         }
         prev = Some(c);
     }
-    false
+    stack.len() > 1 && command.contains('>')
 }
 
-/// Script strings passed to `eval` or a shell's `-c` flag (outside quotes).
-fn embedded_scripts(command: &str) -> Vec<String> {
-    let mut commands: Vec<Vec<String>> = Vec::new();
-    let mut words: Vec<String> = Vec::new();
-    let mut word: Option<String> = None;
-    let mut quote: Option<char> = None;
-    let mut chars = command.chars().peekable();
-    while let Some(c) = chars.next() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some('"') if c == '\\' => match chars.peek().copied() {
-                Some(n @ ('"' | '\\' | '$' | '`')) => {
-                    chars.next();
-                    word.get_or_insert_with(String::new).push(n);
-                }
-                _ => word.get_or_insert_with(String::new).push(c),
-            },
-            Some(_) => word.get_or_insert_with(String::new).push(c),
-            None => match c {
-                '\'' | '"' => {
-                    quote = Some(c);
-                    word.get_or_insert_with(String::new);
-                }
-                '\\' => {
-                    if let Some(n) = chars.next() {
-                        word.get_or_insert_with(String::new).push(n);
-                    }
-                }
-                '#' if word.is_none() => {
-                    for n in chars.by_ref() {
-                        if n == '\n' {
-                            if !words.is_empty() {
-                                commands.push(std::mem::take(&mut words));
-                            }
-                            break;
-                        }
-                    }
-                }
-                ' ' | '\t' | '\r' => {
-                    if let Some(w) = word.take() {
-                        words.push(w);
-                    }
-                }
-                ';' | '&' | '|' | '(' | ')' | '`' | '\n' => {
-                    if let Some(w) = word.take() {
-                        words.push(w);
-                    }
-                    if !words.is_empty() {
-                        commands.push(std::mem::take(&mut words));
-                    }
-                }
-                _ => word.get_or_insert_with(String::new).push(c),
-            },
-        }
-    }
-    if let Some(w) = word.take() {
-        words.push(w);
-    }
-    if !words.is_empty() {
-        commands.push(words);
-    }
-
-    let mut scripts = Vec::new();
-    for cmd in &commands {
-        let mut i = 0;
-        let mut wrapped = false;
-        while i < cmd.len() {
-            let w = cmd[i].as_str();
-            if is_assignment(w) || WRAPPERS.contains(&base_name(w)) {
-                if !is_assignment(w) {
-                    wrapped = true;
-                }
-                i += 1;
-            } else {
-                break;
-            }
-        }
-        let last = if wrapped {
-            cmd.len()
-        } else {
-            (i + 1).min(cmd.len())
-        };
-        for start in i..last {
-            let prog = base_name(&cmd[start]);
-            let args = &cmd[start + 1..];
-            if prog == "eval" && !args.is_empty() {
-                scripts.push(args.join(" "));
-            } else if matches!(prog, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish") {
-                if let Some(s) = args
-                    .iter()
-                    .position(|w| {
-                        w.starts_with('-') && !w.starts_with("--") && w[1..].contains('c')
-                    })
-                    .and_then(|c_at| args.get(c_at + 1))
-                {
-                    scripts.push(s.clone());
-                }
-            }
-        }
-    }
-    scripts
+/// Whether a shell or `eval` is started anywhere in `command`: text in quotes may then be code.
+fn starts_a_shell(command: &str) -> bool {
+    command
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, '(' | ')' | ';' | '&' | '|' | '`' | '"' | '\'')
+        })
+        .any(|w| {
+            let b = base_name(w);
+            SHELLS.contains(&b) || b == "eval"
+        })
 }
 
 /// Commands that hand control to something outside the project: a download run as a script,
@@ -571,11 +486,11 @@ fn privilege_reason(command: &str) -> Option<String> {
             return Some(format!("a `{f}` download is run as a script"));
         }
     }
+    // Quoted text is only code when something runs it: `grep "sudo" README` is a search.
+    let quoted_code = starts_a_shell(command);
     for seg in command.split(|c: char| {
-        matches!(
-            c,
-            ';' | '&' | '|' | '(' | ')' | '`' | '"' | '\'' | '\n' | '{' | '}'
-        )
+        matches!(c, ';' | '&' | '|' | '(' | ')' | '`' | '\n' | '{' | '}')
+            || (quoted_code && matches!(c, '"' | '\''))
     }) {
         let words: Vec<&str> = seg.split_whitespace().collect();
         let mut i = 0;
@@ -775,8 +690,17 @@ fn analyze(words: &[&str]) -> Option<String> {
                     w.starts_with('-') && !w.starts_with("--") && w.len() > 1 && w[1..].contains(c)
                 })
             };
+            // A flag that makes the command harmless, not a letter in the value of `value_flag`:
+            // `-enode_modules` is no `-n`.
+            let short_safe = |c: char, value_flag: char| {
+                opts.iter().any(|w| {
+                    w.starts_with('-')
+                        && !w.starts_with("--")
+                        && w[1..].chars().take_while(|x| *x != value_flag).any(|x| x == c)
+                })
+            };
             let force = short_has('f')
-                || opts.iter().any(|w| {
+                || rest.iter().any(|w| {
                     matches!(*w, "--delete" | "-D")
                         || w.starts_with("--force")
                         || w.starts_with('+')
@@ -785,7 +709,7 @@ fn analyze(words: &[&str]) -> Option<String> {
             let remote_delete = rest.iter().any(|w| w.starts_with(':') && w.len() > 1);
             match sub {
                 // `git clean -n` and `--dry-run` only list what would be removed.
-                "clean" if !(short_has('n') || opt_has("--dry-run")) => {
+                "clean" if !(short_safe('n', 'e') || opt_has("--dry-run")) => {
                     return Some("`git clean` deletes untracked files".into())
                 }
                 "rm" => return Some("`git rm` deletes files".into()),
@@ -806,7 +730,7 @@ fn analyze(words: &[&str]) -> Option<String> {
                 }
                 // `git restore --staged` / `-S` only unstages; anything else overwrites files.
                 "restore"
-                    if !(opt_has("--staged") || short_has('S'))
+                    if !(opt_has("--staged") || short_safe('S', 's'))
                         || opt_has("--worktree")
                         || short_has('W') =>
                 {
@@ -1079,7 +1003,6 @@ mod tests {
             "cat ~/.bashrc 2> /dev/null 1>&2",
             "cat ~/.BASHRC 2>/dev/null",
             "echo \"$(cat ~/.bashrc 2>/dev/null)\"",
-            "bash -c 'echo \"a > b\" && cat ~/.bashrc'",
         ] {
             assert!(cmd(c).is_none(), "should be allowed: {c} -> {:?}", cmd(c));
         }
@@ -1094,6 +1017,10 @@ mod tests {
             r#"echo "$(echo x > ~/.bashrc)""#,
             "echo x >& ~/.bashrc",
             "# don't forget\necho x > ~/.bashrc",
+            "cat <<E\ndon't\nE\necho x > ~/.bashrc",
+            r"echo $'it\'s' > ~/.bashrc",
+            "find . -exec sh -c 'echo x > ~/.bashrc' \\;",
+            r#"echo "$(sh -c 'echo x > ~/.bashrc')""#,
         ] {
             assert!(cmd(c).is_some(), "should be flagged: {c}");
         }
@@ -1159,6 +1086,9 @@ mod tests {
         for c in [
             "git clean -fd",
             "git clean -fd -- -n",
+            "git clean -fd -enode_modules",
+            "git restore -sSTABLE src/lib.rs",
+            "git push -- origin +main",
             "git restore --staged -W src/lib.rs",
             "git restore -SW src/lib.rs",
             "git restore -- -S",

@@ -347,8 +347,10 @@ export function reduceEvent(data: OrchestratorData, e: CoreEvent, nowMs: number)
           },
         };
       }
+      // Workers outlive the turn that started them: their questions stay. Only when the core is
+      // gone (synthetic error, seq -1) is nobody left to answer.
       const session = data.sessions[e.sessionId];
-      if (!session?.pendingPermissions?.length) return data;
+      if (e.type !== 'error' || e.seq !== -1 || !session?.pendingPermissions?.length) return data;
       return {
         ...data,
         sessions: {

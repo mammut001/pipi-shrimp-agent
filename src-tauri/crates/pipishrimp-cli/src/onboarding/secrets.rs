@@ -151,21 +151,18 @@ impl SecretStore for FallbackStore {
 /// never written into the current working directory.
 struct NoConfigDirStore;
 
-impl NoConfigDirStore {
-    fn err() -> anyhow::Error {
-        anyhow::anyhow!("no config directory available (set PIPISHRIMP_CONFIG_DIR)")
-    }
-}
-
 impl SecretStore for NoConfigDirStore {
+    // Nothing was ever stored here: a key from the keychain or the environment still works.
     fn get(&self, _: &str) -> anyhow::Result<Option<String>> {
-        Err(Self::err())
+        Ok(None)
     }
     fn set(&self, _: &str, _: &str) -> anyhow::Result<()> {
-        Err(Self::err())
+        Err(anyhow::anyhow!(
+            "no config directory available (set PIPISHRIMP_CONFIG_DIR)"
+        ))
     }
     fn delete(&self, _: &str) -> anyhow::Result<()> {
-        Err(Self::err())
+        Ok(())
     }
 }
 
@@ -423,7 +420,7 @@ mod tests {
         let s = fallback_store_for(None);
         let err = s.set("a", "secret").unwrap_err().to_string();
         assert!(err.contains("PIPISHRIMP_CONFIG_DIR"), "{err}");
-        assert!(s.get("a").is_err());
-        assert!(s.delete("a").is_err());
+        assert_eq!(s.get("a").unwrap(), None);
+        s.delete("a").unwrap();
     }
 }

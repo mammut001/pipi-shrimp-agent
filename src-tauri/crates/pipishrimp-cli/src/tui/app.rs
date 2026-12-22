@@ -368,11 +368,8 @@ async fn run(
                     // Pick up the live model list fetched in the background (no keypress needed).
                     match &mut mode {
                         Mode::Onboard(o) => {
-                            let was_loading = o.models_loading;
                             o.poll_models();
-                            if was_loading != o.models_loading {
-                                dirty = true;
-                            }
+                            dirty = true;
                         }
                         Mode::Chat => {
                             if chat.needs_tick_redraw() {
