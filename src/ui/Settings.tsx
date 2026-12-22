@@ -25,8 +25,12 @@ function ModelSection() {
   const [error, setError] = useState<string | null>(null);
   const [value, setValue] = useState(current);
   const [saved, setSaved] = useState<string | null>(null);
+  const account = useApp((s) => `${s.provider?.id} ${s.provider?.baseUrl}`);
+  useEffect(() => setValue(current), [current]);
   useEffect(() => {
     let alive = true;
+    setModels(null);
+    setError(null);
     ensureProvider()
       .then(() => getClient().listModels())
       .then((r) => {
@@ -38,7 +42,7 @@ function ModelSection() {
     return () => {
       alive = false;
     };
-  }, []);
+  }, [account]);
   const save = async () => {
     const id = value.trim();
     if (!id) return;

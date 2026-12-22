@@ -1,7 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
 import { completions, pluginCommandDefs } from '@/lib/commands';
-import { useApp } from '@/store/app';
+import { currentChat, takeReturned, useApp } from '@/store/app';
 
 /**
  * The input line. Enter sends, Shift+Enter is a newline. A leading `/` opens the command list
@@ -24,6 +24,12 @@ export function Composer({
   const plugins = useApp((s) => s.pluginCommands);
   const extra = useMemo(() => pluginCommandDefs(plugins), [plugins]);
   const items = useMemo(() => (dismissed ? [] : completions(text, extra)), [text, dismissed, extra]);
+
+  const returned = useApp((s) => currentChat(s)?.returned ?? null);
+  useEffect(() => {
+    const back = takeReturned();
+    if (back !== null) setText((typed) => (typed ? `${back}\n\n${typed}` : back));
+  }, [returned]);
 
   const complete = (i: number) => {
     const c = items[i];

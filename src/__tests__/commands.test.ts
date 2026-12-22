@@ -50,3 +50,9 @@ describe('plugin commands', () => {
     expect(def).toEqual({ name: 'chrome', hint: undefined, desc: 'Let the agent use your own Chrome ("chrome" plugin, not installed: asks first)' });
   });
 });
+
+it('a message that starts with a path is sent, not taken for a command', () => {
+  expect(parseCommand('/Users/me/notes.md explain this')).toBeNull();
+  expect(parseCommand('/tmp/x.log why did it fail')).toBeNull();
+  expect(parseCommand('// a comment')).toBeNull();
+});

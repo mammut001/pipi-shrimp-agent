@@ -7,19 +7,33 @@ import { create } from 'zustand';
 
 import { CoreClient } from '@/core/CoreClient';
 import { getHost, type Host } from '@/core/host';
-import type {
-  CoreEvent,
-  OrchestratorConfig,
-  PermissionDecision,
-  PermissionMode,
-  ProviderConfig,
-  SessionSummary,
+import {
+  ERROR_CODES,
+  isTerminalEvent,
+  type CoreEvent,
+  type OrchestratorConfig,
+  type PermissionDecision,
+  type PermissionMode,
+  type ProviderConfig,
+  type SessionSummary,
 } from '@/core/protocol';
+import { CoreRpcError } from '@/core/Transport';
 import { helpText, parseCommand, pluginCommandDefs, type PluginCommand } from '@/lib/commands';
 import { formatTokens, formatUsd } from '@/lib/format';
 import { firstPrompt, nextStep } from '@/lib/goal';
 import { buildPriceTable, estimateCost, priceOf, type PriceTable } from '@/lib/pricing';
-import { applyEvent, beginTurn, blocksFromHistory, newChat, notice, turnReply, type Chat } from '@/lib/transcript';
+import {
+  applyEvent,
+  beginTurn,
+  blocksFromHistory,
+  giveBack,
+  newChat,
+  notice,
+  returnQueued,
+  turnReply,
+  type Chat,
+  type Queued,
+} from '@/lib/transcript';
 import { useOrchestratorStore } from './orchestrator';
 
 export interface ProviderInfo {
@@ -110,6 +124,10 @@ let client: CoreClient | null = null;
 /** The provider with its key: memory only, never in the store, never logged. */
 let providerWithKey: ProviderConfig | null = null;
 let providerGeneration = -1;
+/** The CLI's saved provider as last read, to notice `pipishrimp login` on a reload. */
+let savedProvider: ProviderInfo | null = null;
+/** Sends in progress: `stop` = Stop was pressed; `ended` = a turn of the session ended meanwhile. */
+const sending = new Map<string, { stop: boolean; ended: boolean }>();
 
 export function getClient(): CoreClient {
   if (!client) throw new Error('the core is not connected yet');
@@ -151,6 +169,7 @@ function flush(): void {
   queue = [];
   const chats = { ...get().chats };
   let changed = false;
+  const ended: string[] = [];
   for (const e of events) {
     useOrchestratorStore.getState().applyEvent(e);
     const chat = chats[e.sessionId];
@@ -160,8 +179,15 @@ function flush(): void {
       chats[e.sessionId] = next;
       changed = true;
     }
+    if (isTerminalEvent(e)) {
+      const send = sending.get(e.sessionId);
+      if (send) send.ended = true;
+      else ended.push(e.sessionId);
+    }
   }
   if (changed) set({ chats });
+  // No sendTurn waits for these (the core started the turn itself): go on from here.
+  for (const id of ended) void afterTurn(id);
 }
 function onCoreEvent(e: CoreEvent): void {
   queue.push(e);
@@ -195,7 +221,13 @@ async function loadProvider(): Promise<void> {
   }
   providerWithKey = { id: p.id, style: p.style, baseUrl: p.baseUrl, model: p.model, apiKey: p.apiKey };
   providerGeneration = -1;
-  set({ provider: { id: p.id, style: p.style, model: p.model ?? null, baseUrl: p.baseUrl ?? null } });
+  const next = { id: p.id, style: p.style, model: p.model ?? null, baseUrl: p.baseUrl ?? null };
+  const prev = savedProvider;
+  savedProvider = next;
+  // A model picked for the old provider must not go to the new one. An unchanged provider keeps
+  // it: a model whose save failed lives only here.
+  const changed = !!prev && (prev.id !== next.id || prev.baseUrl !== next.baseUrl || prev.model !== next.model);
+  set({ provider: next, ...(changed ? { model: null } : {}) });
 }
 
 /** The core keeps the provider in memory: hand it over again after a (re)start. */
@@ -255,7 +287,7 @@ export function boot(injected?: { host: Host }): Promise<void> {
 
 async function connect(injected?: { host: Host }): Promise<void> {
   try {
-    host = injected?.host ?? (await getHost());
+    host = injected?.host ?? host ?? (await getHost());
     if (!client) {
       client = new CoreClient(host.transport, { client: 'desktop' });
       client.onEvent(onCoreEvent);
@@ -388,12 +420,31 @@ async function contextPrompt(folder: string | null): Promise<string | undefined>
   }
 }
 
-async function sendTurn(display: string, prompt: string): Promise<void> {
-  const openId = get().currentId;
+interface SendOptions {
+  /** The session to send to; the open chat when absent. */
+  to?: string;
+  /** This is the first turn of `/goal <condition>`. */
+  goal?: string;
+  /** This is a goal continuation, carrying these queued messages. */
+  step?: Queued[];
+}
+
+/** A turn is running: keep the message (or undo the goal step) for when it ends. */
+function holdBack(chat: Chat, item: Queued, step: Queued[] | undefined, front: boolean): Chat {
+  if (step) {
+    const goal = chat.goal && { ...chat.goal, turns: chat.goal.turns - 1 };
+    return { ...chat, goal, queued: [...step, ...chat.queued] };
+  }
+  const queued = front ? [item, ...chat.queued] : [...chat.queued, item];
+  return { ...chat, goal: item.goal ? null : chat.goal, queued };
+}
+
+async function sendTurn(display: string, prompt: string, opts: SendOptions = {}): Promise<void> {
+  const openId = opts.to ?? get().currentId;
   if (openId && !get().chats[openId]) return;
   let sessionId: string;
   try {
-    sessionId = await ensureSession();
+    sessionId = opts.to ?? (await ensureSession());
   } catch (err) {
     updateChat(openId ?? DRAFT_ID, (ch) => ({
       ...ch,
@@ -406,35 +457,98 @@ async function sendTurn(display: string, prompt: string): Promise<void> {
     }));
     return;
   }
-  const chat = get().chats[sessionId];
-  if (chat?.busy) {
-    say('a turn is in progress (Stop to cancel)');
+  const item: Queued = { text: display, prompt, ...(opts.goal ? { goal: opts.goal } : {}) };
+  flush();
+  if (get().chats[sessionId]?.busy) {
+    updateChat(sessionId, (ch) => holdBack(ch, item, opts.step, false));
     return;
   }
+  const send = { stop: false, ended: false };
+  sending.set(sessionId, send);
   updateChat(sessionId, (c) => beginTurn(c, display));
+  const blocks = get().chats[sessionId]?.blocks;
+  const bubble = blocks?.[blocks.length - 1];
+  /** The message never became a turn: take it out of the transcript. */
+  const withdraw = (ch: Chat): Chat => ({
+    ...ch,
+    // Events seen meanwhile belong to another turn, which is still running.
+    busy: !!ch.turnId && ch.turnId !== ch.lastDoneTurnId,
+    status: null,
+    blocks: ch.blocks.filter((b) => b !== bubble),
+  });
+  const unsent = opts.step ? opts.step.map((q) => q.text) : [display];
   const c = getClient();
   try {
-    await ensureProvider();
-    const folder = get().sessions.find((x) => x.sessionId === sessionId)?.projectFolder ?? null;
-    const systemPrompt = await contextPrompt(folder);
-    const model = get().model ?? undefined;
-    const stream = await c.sendTurn({
-      sessionId,
-      text: prompt,
-      permissionMode: get().permissionMode,
-      ...(model ? { model } : {}),
-      ...(systemPrompt ? { systemPrompt } : {}),
-    });
+    let stream;
+    try {
+      await ensureProvider();
+      const folder = get().sessions.find((x) => x.sessionId === sessionId)?.projectFolder ?? null;
+      const systemPrompt = await contextPrompt(folder);
+      const model = get().model ?? undefined;
+      if (send.stop) {
+        updateChat(sessionId, (ch) => giveBack(withdraw(ch), unsent));
+        return;
+      }
+      stream = await c.sendTurn({
+        sessionId,
+        text: prompt,
+        permissionMode: get().permissionMode,
+        ...(model ? { model } : {}),
+        ...(systemPrompt ? { systemPrompt } : {}),
+      });
+    } catch (err) {
+      if (err instanceof CoreRpcError && err.code === ERROR_CODES.SESSION_BUSY) {
+        updateChat(sessionId, (ch) => holdBack(withdraw(ch), item, opts.step, true));
+        sending.delete(sessionId);
+        // The turn that was in the way may have ended while we were asking.
+        if (send.ended) await afterTurn(sessionId);
+        return;
+      }
+      updateChat(sessionId, (ch) => {
+        const failed = returnQueued(giveBack(withdraw(ch), unsent));
+        const shown: Chat = { ...failed, blocks: [...failed.blocks, { kind: 'error', text: errorText(err) }] };
+        return shown.goal ? notice({ ...shown, goal: null }, 'goal stopped by the error (/goal <condition> to resume)') : shown;
+      });
+      return;
+    }
+    const turnId = stream.turnId ?? undefined;
+    updateChat(sessionId, (ch) => (ch.turnId === null ? { ...ch, turnId: turnId ?? null } : ch));
+    if (send.stop) await c.cancelTurn(sessionId, turnId).catch(() => undefined);
     for await (const ev of stream) {
       // Synthetic errors from CoreClient.failCollector are not broadcast to listeners.
       if (ev.type === 'error' && ev.seq === -1) onCoreEvent(ev);
     }
-  } catch (err) {
-    updateChat(sessionId, (ch) => ({ ...ch, busy: false, blocks: [...ch.blocks, { kind: 'error', text: errorText(err) }] }));
+    flush();
+  } finally {
+    if (sending.get(sessionId) === send) sending.delete(sessionId);
   }
-  flush();
   void refreshSessions().catch(() => undefined);
+  await afterTurn(sessionId);
+}
+
+/** A turn ended: the goal loop first, then whatever was typed meanwhile. */
+async function afterTurn(sessionId: string): Promise<void> {
   await continueGoal(sessionId);
+  await drainQueue(sessionId);
+}
+
+async function drainQueue(sessionId: string): Promise<void> {
+  const chat = get().chats[sessionId];
+  if (!chat?.queued.length || chat.busy || sending.has(sessionId)) return;
+  const [head] = chat.queued;
+  // Messages go as one prompt, like the TUI; a `/goal` goes by itself.
+  let n = 1;
+  if (!head.goal) while (n < chat.queued.length && !chat.queued[n].goal) n++;
+  const take = chat.queued.slice(0, n);
+  updateChat(sessionId, (c) => ({
+    ...c,
+    queued: c.queued.slice(n),
+    goal: head.goal ? { condition: head.goal, turns: 1 } : c.goal,
+  }));
+  await sendTurn(take.map((q) => q.text).join('\n\n'), take.map((q) => q.prompt).join('\n\n'), {
+    to: sessionId,
+    goal: head.goal,
+  });
 }
 
 /** After a turn: the goal loop of the CLI (`goal.rs`). */
@@ -444,8 +558,15 @@ async function continueGoal(sessionId: string): Promise<void> {
   const { goal } = chat;
   const step = nextStep(goal.condition, turnReply(chat), goal.turns);
   if (step.kind === 'continue') {
-    updateChat(sessionId, (c) => ({ ...c, goal: { ...goal, turns: goal.turns + 1 } }));
-    await sendTurn(`(goal, turn ${goal.turns + 1}) keep going`, step.prompt);
+    // Typed during the goal turn: goes with the next one, not after the whole goal.
+    const stop = chat.queued.findIndex((q) => q.goal);
+    const take = stop < 0 ? chat.queued : chat.queued.slice(0, stop);
+    updateChat(sessionId, (c) => ({ ...c, goal: { ...goal, turns: goal.turns + 1 }, queued: c.queued.slice(take.length) }));
+    await sendTurn(
+      [...take.map((q) => q.text), `(goal, turn ${goal.turns + 1}) keep going`].join('\n\n'),
+      [...take.map((q) => q.prompt), step.prompt].join('\n\n'),
+      { to: sessionId, step: take },
+    );
     return;
   }
   const msg =
@@ -457,14 +578,40 @@ async function continueGoal(sessionId: string): Promise<void> {
   updateChat(sessionId, (c) => notice({ ...c, goal: null }, msg));
 }
 
+/** Take a queued message back into the composer. */
+export function takeBack(index: number): void {
+  const sessionId = get().currentId;
+  if (!sessionId) return;
+  updateChat(sessionId, (c) => {
+    const item = c.queued[index];
+    return item ? giveBack({ ...c, queued: c.queued.filter((_, i) => i !== index) }, [item.text]) : c;
+  });
+}
+
+/** The composer collects the text handed back to it. */
+export function takeReturned(): string | null {
+  const text = currentChat()?.returned ?? null;
+  if (text !== null) updateChat(get().currentId ?? DRAFT_ID, (c) => ({ ...c, returned: null }));
+  return text;
+}
+
 export async function cancel(): Promise<void> {
   const sessionId = get().currentId;
   if (!sessionId) return;
+  const send = sending.get(sessionId);
+  if (send) send.stop = true;
   const chat = get().chats[sessionId];
   if (chat?.goal) updateChat(sessionId, (c) => notice({ ...c, goal: null }, 'goal cleared'));
-  await getClient()
+  updateChat(sessionId, returnQueued);
+  const result = await getClient()
     .cancelTurn(sessionId, chat?.turnId ?? undefined)
     .catch(() => undefined);
+  // A turn the core started has no stream to report a lost core: nothing to cancel means it is over.
+  if (result && !result.cancelled && !sending.has(sessionId)) {
+    updateChat(sessionId, (c) =>
+      c.busy && c.turnId === chat?.turnId ? { ...c, busy: false, status: null, pending: null, lastDoneTurnId: c.turnId } : c,
+    );
+  }
 }
 
 export async function respondPermission(decision: PermissionDecision): Promise<void> {
@@ -520,6 +667,7 @@ export async function chooseModel(id: string): Promise<boolean> {
   if (r?.ok) {
     const p = get().provider;
     if (p) set({ provider: { ...p, model: id } });
+    if (savedProvider) savedProvider = { ...savedProvider, model: id };
     if (providerWithKey) providerWithKey = { ...providerWithKey, model: id };
     providerGeneration = -1;
   }
@@ -625,16 +773,22 @@ export async function runCommand(name: string, arg: string, typed: string): Prom
           if (chat) updateChat(chat.sessionId, (c) => ({ ...c, goal: null }));
           return say('goal cleared');
         }
-        if (chat?.busy) return say('a turn is in progress (Stop to cancel)');
+        if (chat?.busy) {
+          const item = { text: typed, prompt: firstPrompt(arg), goal: arg };
+          return updateChat(chat.sessionId, (c) => ({ ...c, queued: [...c.queued, item] }));
+        }
         if (s.currentId && !s.chats[s.currentId]) return;
         const sessionId = await ensureSession();
         updateChat(sessionId, (c) => ({ ...c, goal: { condition: arg, turns: 1 } }));
-        return sendTurn(typed, firstPrompt(arg));
+        return sendTurn(typed, firstPrompt(arg), { goal: arg });
       }
       case 'compact': {
         if (!session) return say('nothing to compact yet');
         await ensureProvider();
-        const r = await getClient().compact(session.sessionId, arg || undefined);
+        // A message sent during the compaction was refused and queued.
+        const r = await getClient()
+          .compact(session.sessionId, arg || undefined)
+          .finally(() => setTimeout(() => void drainQueue(session.sessionId), 0));
         return say(
           r.compacted
             ? `context compacted: ~${r.beforeTokens} -> ~${r.afterTokens} tokens (${r.summarizedMessages} messages summarised)`
