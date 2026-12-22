@@ -791,3 +791,241 @@ fn peek_schema_version_is_read_only() {
         assert_eq!(peek_schema_version(&empty).expect("no table"), None);
     });
 }
+
+fn assert_closed_write(name: &str, result: rusqlite::Result<()>) {
+    let text = result.expect_err(name).to_string();
+    assert!(
+        text.contains("not initialized"),
+        "{name} must not report success when the database is closed, got {text}"
+    );
+}
+
+fn closed_session(id: &str) -> DbSession {
+    DbSession {
+        id: id.to_string(),
+        title: "t".to_string(),
+        created_at: 1,
+        updated_at: 1,
+        cwd: None,
+        project_id: None,
+        model: None,
+        work_dir: None,
+        working_files: None,
+        permission_mode: None,
+        project_dir: None,
+        pipi_output_dir: None,
+        execution_mode: None,
+    }
+}
+
+#[test]
+fn writes_fail_when_the_database_is_closed_and_reads_stay_empty() {
+    with_temp_data_dir(|_| {
+        {
+            let mut guard = DATABASE.lock().expect("db lock");
+            *guard = None;
+        }
+
+        assert_closed_write("save_session", save_session(&closed_session("s")));
+        assert_closed_write(
+            "save_message",
+            save_message(&DbMessage {
+                id: "m".to_string(),
+                session_id: "s".to_string(),
+                role: "user".to_string(),
+                content: "c".to_string(),
+                reasoning: None,
+                attachments: None,
+                artifacts: None,
+                tool_calls: None,
+                token_usage: None,
+                created_at: 1,
+            }),
+        );
+        assert_closed_write(
+            "save_messages",
+            save_messages(&[DbMessage {
+                id: "m2".to_string(),
+                session_id: "s".to_string(),
+                role: "user".to_string(),
+                content: "c".to_string(),
+                reasoning: None,
+                attachments: None,
+                artifacts: None,
+                tool_calls: None,
+                token_usage: None,
+                created_at: 2,
+            }]),
+        );
+        // Nothing was going to be written.
+        save_messages(&[]).expect("empty batch");
+        delete_messages_by_ids(&[]).expect("empty delete");
+
+        assert_closed_write("delete_session", delete_session("s"));
+        assert_closed_write("delete_message", delete_message("m"));
+        assert_closed_write(
+            "delete_messages_by_ids",
+            delete_messages_by_ids(&["m".to_string()]),
+        );
+        assert_closed_write("clear_messages", clear_messages_for_session("s"));
+        assert_closed_write(
+            "save_project",
+            save_project(&DbProject {
+                id: "p".to_string(),
+                name: "n".to_string(),
+                description: None,
+                color: None,
+                work_dir: None,
+                created_at: 1,
+                updated_at: 1,
+            }),
+        );
+        assert_closed_write(
+            "update_project",
+            update_project(&DbProject {
+                id: "p".to_string(),
+                name: "n".to_string(),
+                description: None,
+                color: None,
+                work_dir: None,
+                created_at: 1,
+                updated_at: 1,
+            }),
+        );
+        assert_closed_write("delete_project", delete_project("p"));
+        assert_closed_write(
+            "save_token_usage",
+            save_token_usage(&DbTokenUsage {
+                id: "u".to_string(),
+                session_id: None,
+                date: "2026-01-01".to_string(),
+                input_tokens: 1,
+                output_tokens: 1,
+                model: "m".to_string(),
+                api_config_id: None,
+                created_at: 1,
+            }),
+        );
+        assert_closed_write("delete_all_token_usage", delete_all_token_usage());
+        assert_closed_write(
+            "save_telegram_binding",
+            save_telegram_binding(&DbTelegramBinding {
+                chat_id: 1,
+                chat_type: "private".to_string(),
+                display_name: "n".to_string(),
+                is_owner: false,
+                auto_run: false,
+                allowed_modes_json: "[]".to_string(),
+                default_project_id: None,
+                default_work_dir: None,
+                default_permission_mode: "standard".to_string(),
+                default_autoresearch_profile_id: None,
+                created_at: 1,
+                updated_at: 1,
+            }),
+        );
+        assert_closed_write(
+            "save_telegram_task",
+            save_telegram_task(&DbTelegramTask {
+                id: "t".to_string(),
+                chat_id: 1,
+                source_message_id: 1,
+                r#type: "prompt".to_string(),
+                status: "queued".to_string(),
+                prompt: "p".to_string(),
+                local_session_id: None,
+                result_summary: None,
+                error_message: None,
+                created_at: 1,
+                started_at: None,
+                finished_at: None,
+                updated_at: 1,
+            }),
+        );
+        assert_closed_write(
+            "set_telegram_runtime_state",
+            set_telegram_runtime_state("k", "v"),
+        );
+
+        assert!(get_all_sessions().expect("sessions").is_empty());
+        assert!(get_all_projects().expect("projects").is_empty());
+        assert!(get_messages_for_session("s").expect("messages").is_empty());
+        assert!(get_telegram_binding(1).expect("binding").is_none());
+        assert_eq!(
+            get_total_token_stats(None).expect("totals"),
+            (0, 0, 0)
+        );
+    });
+}
+
+#[test]
+fn export_keeps_rows_when_the_wal_checkpoint_is_busy() {
+    with_temp_data_dir(|temp_dir| {
+        {
+            let mut guard = DATABASE.lock().expect("db lock");
+            *guard = None;
+        }
+        init_database().expect("init");
+        {
+            let guard = get_db().expect("db");
+            let conn = guard.as_ref().expect("connection");
+            conn.execute_batch("PRAGMA wal_autocheckpoint=0;")
+                .expect("autocheckpoint");
+            conn.execute(
+                "INSERT INTO sessions (id, title, created_at, updated_at) VALUES ('only-wal', 't', 1, 1)",
+                [],
+            )
+            .expect("insert");
+        }
+
+        let db_path = get_db_path();
+        // An open read transaction keeps FULL from folding the new row into
+        // the main file. A plain copy would then miss it.
+        let reader = Connection::open(&db_path).expect("reader");
+        reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM sessions;")
+            .expect("reader txn");
+        {
+            let guard = get_db().expect("db");
+            let conn = guard.as_ref().expect("connection");
+            conn.busy_timeout(std::time::Duration::from_millis(0))
+                .expect("timeout");
+            let busy: i64 = conn
+                .query_row("PRAGMA wal_checkpoint(FULL)", [], |row| row.get(0))
+                .expect("checkpoint");
+            assert_eq!(busy, 1, "the reader must block the checkpoint");
+        }
+
+        let raw = temp_dir.join("raw-main.sqlite");
+        fs::copy(&db_path, &raw).expect("copy main file");
+        let raw_count: i64 = Connection::open(&raw)
+            .ok()
+            .and_then(|raw_conn| {
+                raw_conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sessions WHERE id = 'only-wal'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .ok()
+            })
+            .unwrap_or(0);
+        assert_eq!(
+            raw_count, 0,
+            "the new row must still be only in the WAL"
+        );
+
+        let dest = temp_dir.join("export.sqlite");
+        export_database_backup_file(&dest, None).expect("export");
+        let exported: i64 = Connection::open(&dest)
+            .expect("open export")
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE id = 'only-wal'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("exported row");
+        assert_eq!(exported, 1);
+        drop(reader);
+    });
+}

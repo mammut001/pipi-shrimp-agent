@@ -4,8 +4,7 @@ use super::*;
  * Save a project to database (INSERT OR REPLACE)
  */
 pub fn save_project(project: &DbProject) -> SqliteResult<()> {
-    let guard = get_db()?;
-    if let Some(conn) = guard.as_ref() {
+    with_connection(|conn| {
         conn.execute(
             "INSERT OR REPLACE INTO projects (id, name, description, color, work_dir, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -19,8 +18,8 @@ pub fn save_project(project: &DbProject) -> SqliteResult<()> {
                 project.updated_at
             ],
         )?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /**
@@ -56,8 +55,7 @@ pub fn get_all_projects() -> SqliteResult<Vec<DbProject>> {
  * non-existent project.
  */
 pub fn delete_project(project_id: &str) -> SqliteResult<()> {
-    let guard = get_db()?;
-    if let Some(conn) = guard.as_ref() {
+    with_connection(|conn| {
         conn.execute_batch("BEGIN")?;
         let result = (|| -> SqliteResult<()> {
             conn.execute(
@@ -77,17 +75,14 @@ pub fn delete_project(project_id: &str) -> SqliteResult<()> {
                 Err(e)
             }
         }
-    } else {
-        Ok(())
-    }
+    })
 }
 
 /**
  * Update a project
  */
 pub fn update_project(project: &DbProject) -> SqliteResult<()> {
-    let guard = get_db()?;
-    if let Some(conn) = guard.as_ref() {
+    with_connection(|conn| {
         conn.execute(
             "UPDATE projects SET name = ?1, description = ?2, color = ?3, work_dir = ?4, updated_at = ?5 WHERE id = ?6",
             params![
@@ -99,6 +94,6 @@ pub fn update_project(project: &DbProject) -> SqliteResult<()> {
                 project.id
             ],
         )?;
-    }
-    Ok(())
+        Ok(())
+    })
 }

@@ -4,8 +4,7 @@ use super::*;
  * Save a session to database
  */
 pub fn save_session(session: &DbSession) -> SqliteResult<()> {
-    let guard = get_db()?;
-    if let Some(conn) = guard.as_ref() {
+    with_connection(|conn| {
         conn.execute(
             // Upsert, not INSERT OR REPLACE: REPLACE deletes the existing row
             // first, and with foreign_keys=ON that cascades to every message
@@ -41,8 +40,8 @@ pub fn save_session(session: &DbSession) -> SqliteResult<()> {
                 session.execution_mode,
             ],
         )?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 const RESEARCH_WORKTREE_MARKER: &str = "/.pipishrimp/research/wt/";
@@ -115,8 +114,7 @@ pub fn get_all_sessions() -> SqliteResult<Vec<DbSession>> {
  * messages) cannot leave the session row with no associated messages.
  */
 pub fn delete_session(session_id: &str) -> SqliteResult<()> {
-    let guard = get_db()?;
-    if let Some(conn) = guard.as_ref() {
+    with_connection(|conn| {
         conn.execute_batch("BEGIN")?;
         let result = (|| -> SqliteResult<()> {
             conn.execute(
@@ -136,17 +134,14 @@ pub fn delete_session(session_id: &str) -> SqliteResult<()> {
                 Err(e)
             }
         }
-    } else {
-        Ok(())
-    }
+    })
 }
 
 /**
  * Save a message to database
  */
 pub fn save_message(message: &DbMessage) -> SqliteResult<()> {
-    let guard = get_db()?;
-    if let Some(conn) = guard.as_ref() {
+    with_connection(|conn| {
         conn.execute(
             "INSERT OR REPLACE INTO messages (id, session_id, role, content, reasoning, attachments, artifacts, tool_calls, token_usage, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -163,8 +158,8 @@ pub fn save_message(message: &DbMessage) -> SqliteResult<()> {
                 message.created_at
             ],
         )?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /**
@@ -178,8 +173,7 @@ pub fn save_messages(messages: &[DbMessage]) -> SqliteResult<()> {
     if messages.is_empty() {
         return Ok(());
     }
-    let guard = get_db()?;
-    if let Some(conn) = guard.as_ref() {
+    with_connection(|conn| {
         conn.execute_batch("BEGIN")?;
         let result = (|| -> SqliteResult<()> {
             for message in messages {
@@ -212,17 +206,14 @@ pub fn save_messages(messages: &[DbMessage]) -> SqliteResult<()> {
                 Err(e)
             }
         }
-    } else {
-        Ok(())
-    }
+    })
 }
 
 /**
  * Save a Telegram binding to database (INSERT OR REPLACE)
  */
 pub fn save_telegram_binding(binding: &DbTelegramBinding) -> SqliteResult<()> {
-    let guard = get_db()?;
-    if let Some(conn) = guard.as_ref() {
+    with_connection(|conn| {
         conn.execute(
             "INSERT OR REPLACE INTO telegram_bindings (
                 chat_id, chat_type, display_name, is_owner, auto_run, allowed_modes_json,
@@ -244,8 +235,8 @@ pub fn save_telegram_binding(binding: &DbTelegramBinding) -> SqliteResult<()> {
                 binding.updated_at,
             ],
         )?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /**
@@ -297,8 +288,7 @@ pub fn list_telegram_bindings() -> SqliteResult<Vec<DbTelegramBinding>> {
  * Save a Telegram task to database (INSERT OR REPLACE)
  */
 pub fn save_telegram_task(task: &DbTelegramTask) -> SqliteResult<()> {
-    let guard = get_db()?;
-    if let Some(conn) = guard.as_ref() {
+    with_connection(|conn| {
         conn.execute(
             "INSERT OR REPLACE INTO telegram_tasks (
                 id, chat_id, source_message_id, type, status, prompt, local_session_id,
@@ -320,8 +310,8 @@ pub fn save_telegram_task(task: &DbTelegramTask) -> SqliteResult<()> {
                 task.updated_at,
             ],
         )?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /**
@@ -482,14 +472,13 @@ pub fn list_telegram_tasks_by_statuses(
  * Save a Telegram runtime state value
  */
 pub fn set_telegram_runtime_state(key: &str, value: &str) -> SqliteResult<()> {
-    let guard = get_db()?;
-    if let Some(conn) = guard.as_ref() {
+    with_connection(|conn| {
         conn.execute(
             "INSERT OR REPLACE INTO telegram_runtime_state (key, value) VALUES (?1, ?2)",
             params![key, value],
         )?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /**
@@ -511,25 +500,27 @@ pub fn get_telegram_runtime_state(key: &str) -> SqliteResult<Option<String>> {
  * Delete a specific message by ID
  */
 pub fn delete_message(message_id: &str) -> SqliteResult<()> {
-    let guard = get_db()?;
-    if let Some(conn) = guard.as_ref() {
+    with_connection(|conn| {
         conn.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /**
  * Delete multiple messages by IDs
  */
 pub fn delete_messages_by_ids(message_ids: &[String]) -> SqliteResult<()> {
-    let guard = get_db()?;
-    if let Some(conn) = guard.as_ref() {
+    // An empty id list deletes nothing, so it does not need an open database.
+    if message_ids.is_empty() {
+        return Ok(());
+    }
+    with_connection(|conn| {
         let mut stmt = conn.prepare("DELETE FROM messages WHERE id = ?1")?;
         for id in message_ids {
             stmt.execute(params![id])?;
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /**
@@ -560,12 +551,11 @@ pub fn get_messages_for_session(session_id: &str) -> SqliteResult<Vec<DbMessage>
  */
 #[allow(dead_code)]
 pub fn clear_messages_for_session(session_id: &str) -> SqliteResult<()> {
-    let guard = get_db()?;
-    if let Some(conn) = guard.as_ref() {
+    with_connection(|conn| {
         conn.execute(
             "DELETE FROM messages WHERE session_id = ?1",
             params![session_id],
         )?;
-    }
-    Ok(())
+        Ok(())
+    })
 }

@@ -535,6 +535,52 @@ fn ssh_upload_rejects_remote_path_escape() {
 }
 
 #[test]
+fn ssh_upload_rejects_tilde_paths_the_remote_shell_would_expand() {
+    for remote_path in ["~/../../etc", "~other/x", "~/secret"] {
+        let mut request = make_request("ssh_upload_file");
+        request.source = ToolExecutionSource::AssistantToolCall;
+        let args = serde_json::json!({
+            "remoteWorkDir": "/srv/project",
+            "remotePath": remote_path,
+            "content": "owned"
+        });
+        request.arguments = args.to_string();
+
+        let error = preview_request_policy(&request, &args, Some("session-1"))
+            .expect_err("tilde path should be rejected");
+        let message = error.to_string();
+        assert!(
+            message.contains("remote shell") && message.contains(remote_path),
+            "{remote_path}: {message}"
+        );
+    }
+}
+
+#[test]
+fn ssh_upload_allows_tilde_when_the_root_is_the_filesystem_root() {
+    let mut request = make_request("ssh_upload_file");
+    request.source = ToolExecutionSource::AssistantToolCall;
+    let args = serde_json::json!({
+        "remoteWorkDir": "/",
+        "remotePath": "~/notes.txt",
+        "content": "ok"
+    });
+    request.arguments = args.to_string();
+
+    preview_request_policy(&request, &args, Some("session-1"))
+        .expect("a home path is inside '/'");
+
+    let inside = serde_json::json!({
+        "remoteWorkDir": "/srv/project",
+        "remotePath": "src/main.rs",
+        "content": "ok"
+    });
+    request.arguments = inside.to_string();
+    preview_request_policy(&request, &inside, Some("session-1"))
+        .expect("a relative path inside the root stays allowed");
+}
+
+#[test]
 fn test_barrier_tool_allows_without_long_running_confirmation() {
     let mut request = make_request("test_barrier_tool");
     request.source = ToolExecutionSource::AssistantToolCall;

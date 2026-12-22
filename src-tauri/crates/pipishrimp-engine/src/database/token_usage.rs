@@ -9,8 +9,7 @@ use super::*;
  * key so this is a true upsert.
  */
 pub fn save_token_usage(usage: &DbTokenUsage) -> SqliteResult<()> {
-    let guard = get_db()?;
-    if let Some(conn) = guard.as_ref() {
+    with_connection(|conn| {
         conn.execute(
             "INSERT OR REPLACE INTO token_usage (id, session_id, date, input_tokens, output_tokens, model, api_config_id, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -25,19 +24,18 @@ pub fn save_token_usage(usage: &DbTokenUsage) -> SqliteResult<()> {
                 usage.created_at
             ],
         )?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /**
  * Delete all token usage records
  */
 pub fn delete_all_token_usage() -> SqliteResult<()> {
-    let guard = get_db()?;
-    if let Some(conn) = guard.as_ref() {
+    with_connection(|conn| {
         conn.execute("DELETE FROM token_usage", [])?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /**
