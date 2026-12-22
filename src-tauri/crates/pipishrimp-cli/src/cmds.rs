@@ -317,7 +317,11 @@ pub async fn models(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    let (cfg, _) = load_cfg(cfg_path);
+    let (cfg, perr) = load_cfg(cfg_path);
+    if let Some(e) = perr {
+        let _ = writeln!(err, "error: cannot read {}: {e}", cfg_path.display());
+        return 1;
+    }
     let Some(id) = provider
         .map(String::from)
         .or_else(|| cfg.as_ref().and_then(|c| c.provider.clone()))
@@ -1370,6 +1374,73 @@ mod tests {
             0
         );
         assert_eq!(store.get(&account_for("openai")).unwrap(), None);
+    }
+
+    #[test]
+    fn logout_with_broken_keychain_and_fallback_file() {
+        use crate::onboarding::secrets::{FallbackStore, FileSecretStore};
+        struct BrokenKeychain;
+        impl SecretStore for BrokenKeychain {
+            fn get(&self, _: &str) -> anyhow::Result<Option<String>> {
+                anyhow::bail!("OS keychain unavailable")
+            }
+            fn set(&self, _: &str, _: &str) -> anyhow::Result<()> {
+                anyhow::bail!("OS keychain unavailable")
+            }
+            fn delete(&self, _: &str) -> anyhow::Result<()> {
+                anyhow::bail!("OS keychain unavailable")
+            }
+        }
+        let (d, p) = setup("openai", None);
+        let store = FallbackStore {
+            primary: Box::new(BrokenKeychain),
+            fallback: Box::new(FileSecretStore {
+                path: d.path().join("secrets.toml"),
+            }),
+        };
+        // No fallback entry: logout must fail and leave config.toml intact.
+        let mut out = Vec::new();
+        assert_eq!(
+            logout(&store, &p, None, true, &mut std::io::empty(), &mut out),
+            1
+        );
+        assert_eq!(
+            config::load_from(&p).unwrap().unwrap().provider.as_deref(),
+            Some("openai")
+        );
+
+        // Key stored in fallback file: logout deletes it, clears config.toml, exits 0.
+        store.set(&account_for("openai"), "sk-fallback").unwrap();
+        let mut out = Vec::new();
+        assert_eq!(
+            logout(&store, &p, None, true, &mut std::io::empty(), &mut out),
+            0,
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+        assert_eq!(store.fallback.get(&account_for("openai")).unwrap(), None);
+        assert_eq!(config::load_from(&p).unwrap().unwrap(), Config::default());
+    }
+
+    #[tokio::test]
+    async fn models_reports_corrupt_config() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        std::fs::write(&p, "provider = [broken\n").unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = models(
+            &p,
+            &no_env,
+            &MemorySecretStore::default(),
+            Some("openai"),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let e = String::from_utf8(err).unwrap();
+        assert!(e.contains("cannot read"), "{e}");
     }
 
     #[test]

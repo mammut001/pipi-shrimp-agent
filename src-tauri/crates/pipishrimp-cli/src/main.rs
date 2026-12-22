@@ -728,7 +728,13 @@ async fn real_main(cli: Cli) -> i32 {
             action: Some(ConfigCmd::Export),
         }) => {
             let store = secrets::default_store();
-            let cfg = config::load().ok().flatten();
+            let cfg = match load_config_from(config::config_path().as_deref()) {
+                Ok(c) => c,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return EXIT_FAILED;
+                }
+            };
             match pipishrimp_cli::onboarding::resolve::resolve(
                 &Overrides::default(),
                 cfg.as_ref(),
@@ -1445,6 +1451,13 @@ async fn report(f: impl std::future::Future<Output = anyhow::Result<()>>) -> i32
     }
 }
 
+fn load_config_from(path: Option<&std::path::Path>) -> Result<Option<config::Config>, String> {
+    let Some(p) = path else {
+        return Ok(None);
+    };
+    config::load_from(p).map_err(|e| format!("cannot read {}: {e}", p.display()))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
     prompt: String,
@@ -1461,13 +1474,16 @@ async fn run(
     session: pipishrimp_cli::session::SessionPick,
 ) -> i32 {
     let store = secrets::default_store();
-    let cfg = config::load().ok().flatten();
     let setup_failed = |code: i32, msg: String| {
         eprintln!("error: {msg}");
         if json {
             pipishrimp_cli::headless::write_failure_record(&mut std::io::stdout(), code, &msg);
         }
         code
+    };
+    let cfg = match load_config_from(config::config_path().as_deref()) {
+        Ok(c) => c,
+        Err(msg) => return setup_failed(EXIT_FAILED, msg),
     };
     let resolved = match resolve(
         &ov,
@@ -1526,6 +1542,17 @@ async fn run(
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn load_config_from_reports_corrupt_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        assert_eq!(load_config_from(None), Ok(None));
+        assert_eq!(load_config_from(Some(&p)), Ok(None));
+        std::fs::write(&p, "provider = [broken\n").unwrap();
+        let err = load_config_from(Some(&p)).unwrap_err();
+        assert!(err.contains("cannot read"), "{err}");
+    }
 
     #[test]
     fn the_resume_command_names_the_session_and_the_cd_folder() {

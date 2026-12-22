@@ -353,14 +353,19 @@ pub struct DbDiagnostics {
 /**
  * Get the database path in app data directory
  */
-fn get_app_data_dir() -> PathBuf {
-    if let Ok(override_dir) = std::env::var("PIPI_SHRIMP_DATA_DIR") {
-        return PathBuf::from(override_dir);
+fn resolve_app_data_dir(override_dir: Option<&str>, data_local_dir: Option<PathBuf>) -> PathBuf {
+    if let Some(dir) = override_dir.filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
     }
 
-    dirs::data_local_dir()
+    data_local_dir
         .unwrap_or_else(|| PathBuf::from("."))
         .join("pipi-shrimp-agent")
+}
+
+fn get_app_data_dir() -> PathBuf {
+    let override_dir = std::env::var("PIPI_SHRIMP_DATA_DIR").ok();
+    resolve_app_data_dir(override_dir.as_deref(), dirs::data_local_dir())
 }
 
 pub fn get_data_directory() -> PathBuf {

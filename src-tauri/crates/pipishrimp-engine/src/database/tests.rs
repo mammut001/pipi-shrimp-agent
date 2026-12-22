@@ -1101,3 +1101,20 @@ fn vacuum_snapshot_skips_pre_delete_and_cleans_partial_on_rename_error() {
         );
     });
 }
+
+#[test]
+fn resolve_app_data_dir_ignores_empty_override() {
+    let base = PathBuf::from("/example/local");
+    assert_eq!(
+        resolve_app_data_dir(Some(""), Some(base.clone())),
+        base.join("pipi-shrimp-agent")
+    );
+    assert_eq!(
+        resolve_app_data_dir(None, Some(base.clone())),
+        base.join("pipi-shrimp-agent")
+    );
+    assert_eq!(
+        resolve_app_data_dir(Some("/custom/data"), Some(base)),
+        PathBuf::from("/custom/data")
+    );
+}

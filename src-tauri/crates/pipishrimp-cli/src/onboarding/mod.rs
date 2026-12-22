@@ -14,6 +14,9 @@ use state::Outcome;
 
 /// Persist the outcome: key to the secret store, the rest to config.toml.
 pub fn persist(out: &Outcome, store: &dyn SecretStore) -> anyhow::Result<()> {
+    config::config_path().ok_or_else(|| {
+        anyhow::anyhow!("no config directory available (set PIPISHRIMP_CONFIG_DIR)")
+    })?;
     // Read the saved config first, once. One that cannot be read (a typo in config.toml) is not
     // "no config": saving over it would throw away everything else in it, so stop here, before
     // the key is stored either.
@@ -53,6 +56,35 @@ pub fn persist(out: &Outcome, store: &dyn SecretStore) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persist_fails_before_storing_key_when_no_config_dir() {
+        use secrets::MemorySecretStore;
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                config::TEST_NO_CONFIG_DIR.with(|c| c.set(false));
+            }
+        }
+        config::TEST_NO_CONFIG_DIR.with(|c| c.set(true));
+        let _reset = Reset;
+        let out = Outcome {
+            config: config::Config {
+                provider: Some("groq".into()),
+                ..Default::default()
+            },
+            api_key: "sk-secret".into(),
+            provider: providers::find("groq").unwrap(),
+            key_unchanged: false,
+        };
+        let store = MemorySecretStore::default();
+        let err = persist(&out, &store).unwrap_err().to_string();
+        assert!(err.contains("PIPISHRIMP_CONFIG_DIR"), "{err}");
+        assert!(
+            store.get(&account_for("groq")).unwrap().is_none(),
+            "no key may be stored without a config directory"
+        );
+    }
 
     #[test]
     fn persist_refuses_to_overwrite_a_config_it_cannot_read() {
