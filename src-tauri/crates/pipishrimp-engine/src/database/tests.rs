@@ -966,6 +966,13 @@ fn export_keeps_rows_when_the_wal_checkpoint_is_busy() {
             *guard = None;
         }
         init_database().expect("init");
+        let db_path = get_db_path();
+        // A read transaction opened before the insert holds an older snapshot, so
+        // FULL cannot fold the new row into the main file. A plain copy misses it.
+        let reader = Connection::open(&db_path).expect("reader");
+        reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM sessions;")
+            .expect("reader txn");
         {
             let guard = get_db().expect("db");
             let conn = guard.as_ref().expect("connection");
@@ -978,13 +985,6 @@ fn export_keeps_rows_when_the_wal_checkpoint_is_busy() {
             .expect("insert");
         }
 
-        let db_path = get_db_path();
-        // An open read transaction keeps FULL from folding the new row into
-        // the main file. A plain copy would then miss it.
-        let reader = Connection::open(&db_path).expect("reader");
-        reader
-            .execute_batch("BEGIN; SELECT COUNT(*) FROM sessions;")
-            .expect("reader txn");
         {
             let guard = get_db().expect("db");
             let conn = guard.as_ref().expect("connection");
