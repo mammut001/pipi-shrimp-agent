@@ -2282,6 +2282,402 @@ async fn an_external_profile_runs_the_agent_in_a_worktree_and_reports_where_the_
     assert_eq!(agents[0].profile.as_deref(), Some("helper"));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_finished_during_compact_triggers_auto_continue() {
+    use tokio::sync::Notify;
+
+    struct CompactGateLlm {
+        inner: Arc<Router>,
+        entered: Notify,
+        release: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmClient for CompactGateLlm {
+        async fn stream_chat(&self, request: ChatRequest) -> anyhow::Result<LlmStream> {
+            let is_compact = request
+                .messages
+                .first()
+                .is_some_and(|m| m.content.starts_with("Summarise the conversation below"));
+            if is_compact {
+                self.entered.notify_one();
+                self.release.notified().await;
+                return Ok(stream::iter(vec![Ok(LlmChunk::Text("SUMMARY".into()))]).boxed());
+            }
+            self.inner.stream_chat(request).await
+        }
+    }
+
+    let router = Arc::new(Router {
+        orch: script(vec![
+            tools(&[(
+                "s1",
+                "spawn_agent",
+                json!({"role":"explore","task":"GATE find x"}),
+            )]),
+            text("spawned"),
+            text("synthesis"),
+        ]),
+        worker: Box::new(default_worker),
+        requests: Mutex::new(vec![]),
+        gate: Arc::new(Semaphore::new(0)),
+        active: Arc::new(AtomicUsize::new(0)),
+        max_active: Arc::new(AtomicUsize::new(0)),
+    });
+    let llm = Arc::new(CompactGateLlm {
+        inner: router.clone(),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let store = Arc::new(MemoryStore::new());
+    let rt = SessionRuntime::new(
+        RuntimeDeps {
+            llm: llm.clone(),
+            tools: Arc::new(mock_tools()),
+            store,
+            permissions: Arc::new(PolicyGate),
+        },
+        RuntimeConfig {
+            context_window: Some(400),
+            compaction: CompactionConfig {
+                reserve_tokens: 0,
+                ..Default::default()
+            },
+            orchestrator_continue_debounce: Duration::from_millis(10),
+            ..Default::default()
+        },
+    );
+    let sid = rt
+        .create_session(pipishrimp_protocol::SessionCreateParams {
+            title: Some("orch".into()),
+            project_folder: None,
+            model: Some("orch-m".into()),
+        })
+        .await
+        .unwrap()
+        .id;
+    let mut c = cfg();
+    c.auto_continue = true;
+    let mut rx = rt.subscribe();
+    rt.send_turn(&sid, &"x".repeat(4000), opts(c))
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &sid).await;
+    wait_idle(&rt, &sid).await;
+
+    let rt_compact = rt.clone();
+    let sid_compact = sid.clone();
+    let compact_task = tokio::spawn(async move { rt_compact.compact_session(&sid_compact, None).await });
+    tokio::time::timeout(Duration::from_secs(2), llm.entered.notified())
+        .await
+        .expect("compaction never reached the model");
+
+    // Finish the worker while compaction holds the session slot.
+    router.gate.add_permits(1000);
+    finished(&mut rx, &sid, 1).await;
+    // Let schedule_continue run and hit SessionBusy while compaction is still paused.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    llm.release.notify_one();
+    let outcome = tokio::time::timeout(Duration::from_secs(2), compact_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(outcome.compacted);
+
+    wait_for(&mut rx, &sid, |e| matches!(e, Event::TurnComplete { .. })).await;
+    let reqs = router.requests.lock().unwrap();
+    let orch_reqs: Vec<_> = reqs.iter().filter(|r| is_orch(r)).collect();
+    assert_eq!(orch_reqs.len(), 3, "continuation turn must run after compaction");
+    let last_user = orch_reqs[2]
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::User)
+        .unwrap();
+    assert!(last_user.content.contains("<agent-result"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_finished_during_undo_triggers_auto_continue() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+
+    struct PauseAppendStore {
+        inner: MemoryStore,
+        pause_append: AtomicBool,
+        entered: Notify,
+        release: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionStore for PauseAppendStore {
+        async fn create_session(&self, meta: SessionMeta) -> anyhow::Result<()> {
+            self.inner.create_session(meta).await
+        }
+        async fn get_session(&self, id: &str) -> anyhow::Result<Option<SessionMeta>> {
+            self.inner.get_session(id).await
+        }
+        async fn list_sessions(&self) -> anyhow::Result<Vec<SessionMeta>> {
+            self.inner.list_sessions().await
+        }
+        async fn append_messages(&self, id: &str, messages: &[ChatMessage]) -> anyhow::Result<()> {
+            if self.pause_append.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.append_messages(id, messages).await
+        }
+        async fn load_messages(&self, id: &str) -> anyhow::Result<Vec<ChatMessage>> {
+            self.inner.load_messages(id).await
+        }
+        async fn rename_session(&self, id: &str, title: &str) -> anyhow::Result<()> {
+            self.inner.rename_session(id, title).await
+        }
+        async fn delete_session(&self, id: &str) -> anyhow::Result<bool> {
+            self.inner.delete_session(id).await
+        }
+    }
+
+    let work = tempfile::tempdir().unwrap();
+    let cps = tempfile::tempdir().unwrap();
+    let folder = work.path().to_string_lossy().to_string();
+    std::fs::write(work.path().join("a.txt"), "original").unwrap();
+    let wdir = folder.clone();
+    let tools = Arc::new(MockTools::new().tool(
+        "write_file",
+        false,
+        RiskLevel::Medium,
+        move |c| {
+            let v: Value = serde_json::from_str(&c.arguments).unwrap();
+            let p = std::path::Path::new(&wdir).join(v["path"].as_str().unwrap());
+            std::fs::write(p, v["content"].as_str().unwrap()).unwrap();
+            ToolOutput::ok("written")
+        },
+    ));
+    let router = Arc::new(Router {
+        orch: script(vec![
+            tools(&[
+                ("w1", "write_file", json!({"path":"a.txt","content":"changed"})),
+                ("s1", "spawn_agent", json!({"role":"explore","task":"GATE find x"})),
+            ]),
+            text("spawned"),
+            text("synthesis"),
+        ]),
+        worker: Box::new(default_worker),
+        requests: Mutex::new(vec![]),
+        gate: Arc::new(Semaphore::new(0)),
+        active: Arc::new(AtomicUsize::new(0)),
+        max_active: Arc::new(AtomicUsize::new(0)),
+    });
+    let store = Arc::new(PauseAppendStore {
+        inner: MemoryStore::new(),
+        pause_append: AtomicBool::new(false),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let rt = SessionRuntime::new(
+        RuntimeDeps {
+            llm: router.clone(),
+            tools,
+            store: store.clone(),
+            permissions: Arc::new(PolicyGate),
+        },
+        RuntimeConfig {
+            checkpoint_dir: Some(cps.path().to_path_buf()),
+            orchestrator_continue_debounce: Duration::from_millis(300),
+            ..Default::default()
+        },
+    );
+    let sid = rt
+        .create_session(pipishrimp_protocol::SessionCreateParams {
+            title: Some("orch".into()),
+            project_folder: Some(folder),
+            model: Some("orch-m".into()),
+        })
+        .await
+        .unwrap()
+        .id;
+    let mut c = cfg();
+    c.auto_continue = true;
+    let mut rx = rt.subscribe();
+    rt.send_turn(&sid, "go", opts(c)).await.unwrap();
+    collect_turn(&mut rx, &sid).await;
+    wait_idle(&rt, &sid).await;
+    let worker_sid = rt.agents(&sid)[0].session_id.clone();
+
+    // Finish the worker and wait for its turn slot to clear before debounce fires.
+    router.gate.add_permits(1000);
+    finished(&mut rx, &sid, 1).await;
+    wait_idle(&rt, &worker_sid).await;
+
+    // Pause undo_last_turn while it holds the parent slot across the continuation debounce.
+    store.pause_append.store(true, Ordering::SeqCst);
+    let rt_undo = rt.clone();
+    let sid_undo = sid.clone();
+    let undo_task = tokio::spawn(async move { rt_undo.undo_last_turn(&sid_undo).await });
+    tokio::time::timeout(Duration::from_secs(2), store.entered.notified())
+        .await
+        .expect("undo never reached append_messages");
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    store.release.notify_one();
+    let undone = tokio::time::timeout(Duration::from_secs(2), undo_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(undone.is_some());
+
+    wait_for(&mut rx, &sid, |e| matches!(e, Event::TurnComplete { .. })).await;
+    let reqs = router.requests.lock().unwrap();
+    let orch_reqs: Vec<_> = reqs.iter().filter(|r| is_orch(r)).collect();
+    assert_eq!(orch_reqs.len(), 3, "continuation turn must run after undo");
+    let last_user = orch_reqs[2]
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::User)
+        .unwrap();
+    assert!(last_user.content.contains("<agent-result"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_continue_does_not_resend_or_store_user_images() {
+    let r = rig(script(vec![
+        tools(&[(
+            "s1",
+            "spawn_agent",
+            json!({"role":"explore","task":"GATE find x"}),
+        )]),
+        text("spawned"),
+        text("synthesis"),
+    ]))
+    .await;
+    let mut c = cfg();
+    c.auto_continue = true;
+    let mut o = opts(c);
+    o.images = vec![ToolImage {
+        mime_type: "image/png".into(),
+        data: "aGVsbG8=".into(),
+    }];
+    let mut rx = r.send("look at this", o).await;
+    collect_turn(&mut rx, &r.session).await;
+    r.open_gate();
+    wait_for(&mut rx, &r.session, |e| {
+        matches!(e, Event::TurnComplete { .. })
+    })
+    .await;
+
+    let stored = r.store.load_messages(&r.session).await.unwrap();
+    let users: Vec<_> = stored.iter().filter(|m| m.role == Role::User).collect();
+    assert_eq!(users.len(), 2);
+    assert_eq!(users[0].images.len(), 1);
+    assert!(users[1].content.contains("<agent-result"));
+    assert!(
+        users[1].images.is_empty(),
+        "continuation message must not store the user's images again"
+    );
+
+    let reqs = r.orch_requests();
+    assert_eq!(reqs.len(), 3);
+    let cont_user = reqs[2]
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::User)
+        .unwrap();
+    assert!(cont_user.content.contains("<agent-result"));
+    assert!(
+        cont_user.images.is_empty(),
+        "continuation request must not resend the user's images"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_session_refuses_while_external_worker_runs() {
+    let _path_guard = PATH_LOCK.lock().await;
+    use std::os::unix::fs::PermissionsExt;
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(repo.path().join("state.txt"), "base\n").unwrap();
+    git(repo.path(), &["init", "-q"]);
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-q", "-m", "base"]);
+    let bin = tempfile::tempdir().unwrap();
+    let fake = bin.path().join("agy");
+    std::fs::write(&fake, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    std::env::set_var("PATH", format!("{}:{old_path}", bin.path().display()));
+
+    let mut c = cfg();
+    c.max_concurrent = 1;
+    c.worker_profiles.insert(
+        "helper".into(),
+        WorkerProfile {
+            role: AgentRole::Code,
+            model: None,
+            prompt: None,
+            agent: Some("agy".into()),
+        },
+    );
+    let r = profile_rig(c).await;
+    let mut rx = r.rt.subscribe();
+    let ctx = ToolContext {
+        session_id: r.session.clone(),
+        turn_id: String::new(),
+        work_dir: Some(repo.path().to_string_lossy().into_owned()),
+        cancel: CancellationToken::new(),
+    };
+    let spawned1 = r
+        .rt
+        .deps()
+        .tools
+        .execute(
+            &call("x1", "spawn_agent", r#"{"profile":"helper","task":"first"}"#),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!spawned1.is_error, "{}", spawned1.content);
+    let spawned2 = r
+        .rt
+        .deps()
+        .tools
+        .execute(
+            &call("x2", "spawn_agent", r#"{"profile":"helper","task":"second"}"#),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!spawned2.is_error, "{}", spawned2.content);
+
+    wait_for(&mut rx, &r.session, |e| {
+        matches!(e, Event::AgentActivity { summary, .. } if summary.contains("running agy"))
+    })
+    .await;
+
+    let err = r.rt.delete_session(&r.session).await.unwrap_err();
+    assert!(
+        matches!(&err, RuntimeError::WorkersRunning(id) if id == &r.session),
+        "{err}"
+    );
+
+    r.rt.cancel_turn(&r.session, None);
+    finished(&mut rx, &r.session, 2).await;
+    std::env::set_var("PATH", old_path);
+    r.rt.delete_session(&r.session).await.unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_agent_chosen_as_a_role_model_runs_that_agent_with_its_model() {

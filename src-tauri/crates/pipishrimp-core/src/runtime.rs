@@ -121,6 +121,9 @@ impl Default for RuntimeConfig {
 
 /// Default time a client gets to answer one `tool.gate` request.
 pub const DEFAULT_TOOL_GATE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a cancelled `write_file` / `edit_file` gets to finish its blocking write
+/// before the turn gives up on it (leaving its checkpoint entry intact).
+const WRITE_CANCEL_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Default)]
 pub struct TurnOptions {
@@ -683,10 +686,21 @@ impl SessionRuntime {
 
     /// Delete a session, its messages and its orchestrator worker sessions for good.
     /// `SessionBusy` while a turn of the session (or one of its workers) is running;
+    /// `WorkersRunning` while an orchestrator worker is running or queued;
     /// `SessionInUse` when another process holds the session lock.
     pub async fn delete_session(&self, id: &str) -> Result<(), RuntimeError> {
         let state = self.ensure_state(id).await?;
         let _guard = claim_slot(&state, id)?;
+        // External-agent and queued workers never hold a turn slot on their child session.
+        if self
+            .inner
+            .hub
+            .list(id)
+            .iter()
+            .any(|a| a.status == pipishrimp_protocol::AgentStatus::Running)
+        {
+            return Err(RuntimeError::WorkersRunning(id.to_string()));
+        }
         // Hold the lock until deletion finishes so another process cannot write to gone rows.
         // The `.lock` file itself is kept (see session_lock::try_lock).
         let _lock = self.try_session_lock(id)?;
@@ -701,7 +715,11 @@ impl SessionRuntime {
         let mut worker_guards = Vec::with_capacity(workers.len());
         let mut worker_locks = Vec::with_capacity(workers.len());
         for w in &workers {
-            let ws = self.inner.sessions.lock().unwrap().get(w).cloned();
+            let ws = match self.ensure_state(w).await {
+                Ok(s) => Some(s),
+                Err(RuntimeError::SessionNotFound(_)) => None,
+                Err(e) => return Err(e),
+            };
             if let Some(ws) = ws {
                 worker_guards.push(claim_slot(&ws, w)?);
             }
@@ -730,7 +748,20 @@ impl SessionRuntime {
         session_id: &str,
     ) -> Result<Option<crate::checkpoint::Undone>, RuntimeError> {
         let state = self.ensure_state(session_id).await?;
-        let _guard = claim_slot(&state, session_id)?;
+        let guard = claim_slot(&state, session_id)?;
+        let res = self.undo_last_turn_inner(session_id).await;
+        // Free the slot before resuming any worker continuation that waited on it.
+        drop(guard);
+        if !matches!(res, Err(RuntimeError::SessionInUse(_))) {
+            self.inner.hub.maybe_continue(session_id).await;
+        }
+        res
+    }
+
+    async fn undo_last_turn_inner(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::checkpoint::Undone>, RuntimeError> {
         // A worker counts until its own turn has ended: one marked cancelled or timed out may
         // still be writing for a moment.
         let workers_busy = self.inner.hub.list(session_id).iter().any(|a| {
@@ -976,7 +1007,23 @@ impl SessionRuntime {
                 return Err(e);
             }
         };
-        let _guard = ActiveGuard(state.clone(), lock);
+        let guard = ActiveGuard(state.clone(), lock);
+        let res = self
+            .compact_session_inner(session_id, state, cancel, instructions)
+            .await;
+        // Free the slot before resuming any worker continuation that waited on it.
+        drop(guard);
+        self.inner.hub.maybe_continue(session_id).await;
+        res
+    }
+
+    async fn compact_session_inner(
+        &self,
+        session_id: &str,
+        state: Arc<SessionState>,
+        cancel: CancellationToken,
+        instructions: Option<String>,
+    ) -> Result<CompactOutcome, RuntimeError> {
         let emitter = Emitter {
             state: state.clone(),
             tx: self.inner.tx.clone(),
@@ -2172,6 +2219,7 @@ impl TurnCtx {
                             Ok(()) => Ok(exec_call),
                         },
                     };
+                let mut cancelled_during_write = false;
                 let (content, is_error, images) = match authorized {
                     Err(msg) => (msg, true, vec![]),
                     Ok(exec_call) => {
@@ -2204,12 +2252,25 @@ impl TurnCtx {
                             Some((cp.clone(), owner, f))
                         });
                         let tools = self.deps().tools.clone();
+                        let mut exec = tools.execute(&exec_call, &tctx);
                         let out = tokio::select! {
                             biased;
-                            _ = self.cancel.cancelled() => None,
-                            r = tools.execute(&exec_call, &tctx) => Some(r),
+                            _ = self.cancel.cancelled() => {
+                                if checkpoint.is_some() {
+                                    // write_file/edit_file run in spawn_blocking and can still land
+                                    // after drop; wait briefly so the checkpoint and history match.
+                                    cancelled_during_write = true;
+                                    tokio::time::timeout(WRITE_CANCEL_GRACE, &mut exec)
+                                        .await
+                                        .ok()
+                                } else {
+                                    None
+                                }
+                            }
+                            r = &mut exec => Some(r),
                         };
-                        if let Some((cp, owner, f)) = &checkpoint {
+                        drop(exec);
+                        if let (Some(_), Some((cp, owner, f))) = (&out, &checkpoint) {
                             cp.written(owner, &tctx.turn_id, f);
                         }
                         self.flush_notices();
@@ -2264,6 +2325,13 @@ impl TurnCtx {
                     .await
                 {
                     return LoopEnd::Failed(e);
+                }
+                if cancelled_during_write {
+                    return if i + 1 < calls.len() {
+                        self.cancel_remaining(&calls[i + 1..]).await
+                    } else {
+                        LoopEnd::Cancelled
+                    };
                 }
             }
             // Messages the user sent during this round follow as a real user message so

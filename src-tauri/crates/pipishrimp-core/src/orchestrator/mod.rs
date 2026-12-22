@@ -447,6 +447,7 @@ impl Orchestrator {
         if !options.continuation {
             let mut o = options.clone();
             o.completion = None;
+            o.images.clear();
             s.options = o;
             s.spawned_this_user_turn = 0;
             s.continuations = 0;
@@ -544,13 +545,15 @@ impl Orchestrator {
             let mut o = s.options.clone();
             o.continuation = true;
             o.completion = None;
+            o.images.clear();
             s.continuations += 1;
             o
         };
         match rt.send_turn(sid, "", opts).await {
             Ok(_) => {}
             Err(_) => {
-                // Busy (a turn started meanwhile, which will drain the queue) or gone: undo the count.
+                // Busy (a turn, compaction or undo holds the slot and will call
+                // maybe_continue when done) or failed/gone: undo the count.
                 let mut st = self.state.lock().unwrap();
                 if let Some(s) = st.sessions.get_mut(sid) {
                     s.continuations = s.continuations.saturating_sub(1);
@@ -1104,28 +1107,28 @@ impl Orchestrator {
     /// cost ledger + `cost_update`, waiter wake-up, auto-continuation.
     fn finish(self: &Arc<Self>, w: &Arc<Worker>, status: AgentStatus, summary: String) {
         let summary = cap_summary(&summary);
-        let (usage, cost, elapsed_ms) = {
-            let mut s = w.state.lock().unwrap();
-            if s.finished {
-                return;
-            }
-            s.finished = true;
-            s.status = status;
-            s.summary = Some(summary.clone());
-            s.elapsed_ms = s
-                .started_at
-                .map(|t| t.elapsed().as_millis() as u64)
-                .unwrap_or(0);
-            (s.usage.clone(), s.cost_usd, s.elapsed_ms)
-        };
         let parent = w.parent.clone();
-        {
+        // Take the hub lock before the worker lock (the order `list`, `cancel_session`
+        // and `wait` use) so observers never see `finished` without the pending result.
+        let (usage, cost, elapsed_ms) = {
             let mut st = self.state.lock().unwrap();
             let orch_price = st
                 .sessions
                 .get(&parent)
                 .and_then(|s| s.orch_model.clone())
                 .and_then(|m| self.price(Some(&m)));
+            let mut ws = w.state.lock().unwrap();
+            if ws.finished {
+                return;
+            }
+            ws.finished = true;
+            ws.status = status;
+            ws.summary = Some(summary.clone());
+            ws.elapsed_ms = ws
+                .started_at
+                .map(|t| t.elapsed().as_millis() as u64)
+                .unwrap_or(0);
+            let out = (ws.usage.clone(), ws.cost_usd, ws.elapsed_ms);
             if let Some(s) = st.sessions.get_mut(&parent) {
                 s.pending.push_back(PendingResult {
                     id: w.id.clone(),
@@ -1133,8 +1136,8 @@ impl Orchestrator {
                     status,
                     summary: summary.clone(),
                 });
-                if let Some(u) = &usage {
-                    match (cost, orch_price) {
+                if let Some(u) = &out.0 {
+                    match (out.1, orch_price) {
                         (Some(c), Some(op)) => {
                             s.workers_usd += c;
                             s.saved_usd += op.usage_cost_usd(u) - c;
@@ -1147,7 +1150,8 @@ impl Orchestrator {
                     }
                 }
             }
-        }
+            out
+        };
         if let Some(rt) = self.rt() {
             rt.emit_to(
                 &parent,
@@ -1221,27 +1225,30 @@ impl Orchestrator {
                 r = rx.changed() => { if r.is_err() { break; } }
             }
         }
-        let mut finished = vec![];
-        let mut still = vec![];
-        for w in &targets {
-            if w.is_finished() {
-                let s = w.state.lock().unwrap();
-                finished.push((
-                    w.id.clone(),
-                    w.role,
-                    s.status,
-                    s.summary.clone().unwrap_or_default(),
-                ));
-            } else {
-                still.push(w.id.clone());
-            }
-        }
-        if !finished.is_empty() {
+        let (finished, still) = {
             let mut st = self.state.lock().unwrap();
-            if let Some(s) = st.sessions.get_mut(sid) {
-                s.pending.retain(|p| !finished.iter().any(|f| f.0 == p.id));
+            let mut finished = vec![];
+            let mut still = vec![];
+            for w in &targets {
+                let s = w.state.lock().unwrap();
+                if s.finished {
+                    finished.push((
+                        w.id.clone(),
+                        w.role,
+                        s.status,
+                        s.summary.clone().unwrap_or_default(),
+                    ));
+                } else {
+                    still.push(w.id.clone());
+                }
             }
-        }
+            if !finished.is_empty() {
+                if let Some(s) = st.sessions.get_mut(sid) {
+                    s.pending.retain(|p| !finished.iter().any(|f| f.0 == p.id));
+                }
+            }
+            (finished, still)
+        };
         Ok(WaitOutcome {
             finished,
             still_running: still,
@@ -1453,5 +1460,92 @@ impl<'a> Throttle<'a> {
                 self.emit(k, l);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finish_waits_for_hub_lock_before_marking_worker_finished() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let hub = Orchestrator::new(DEFAULT_MAX_AUTO_CONTINUATIONS, Duration::from_secs(10));
+        let worker = Arc::new(Worker {
+            id: "a1".into(),
+            role: AgentRole::Explore,
+            profile: None,
+            model: "m".into(),
+            task: "t".into(),
+            session_id: "w1".into(),
+            parent: "s1".into(),
+            cancel: CancellationToken::new(),
+            state: Mutex::new(WState {
+                status: AgentStatus::Running,
+                finished: false,
+                started_at: Some(Instant::now()),
+                elapsed_ms: 0,
+                usage: None,
+                cost_usd: None,
+                last_activity: None,
+                summary: None,
+            }),
+        });
+        {
+            let mut st = hub.state.lock().unwrap();
+            st.sessions.insert(
+                "s1".into(),
+                OrchSession {
+                    enabled: true,
+                    config: OrchestratorConfig {
+                        auto_continue: false,
+                        ..Default::default()
+                    },
+                    options: TurnOptions::default(),
+                    orch_model: None,
+                    base_system: None,
+                    pool: SlotPool::new(1),
+                    locks: LockRegistry::new(),
+                    agents: vec!["a1".into()],
+                    pending: VecDeque::new(),
+                    spawned_this_user_turn: 0,
+                    continuations: 0,
+                    limit_notified: false,
+                    cancelled: false,
+                    orchestrator_usd: 0.0,
+                    workers_usd: 0.0,
+                    saved_usd: 0.0,
+                    saved_priced: 0,
+                    saved_unknown: 0,
+                },
+            );
+            st.workers.insert("a1".into(), worker.clone());
+            st.by_session.insert("w1".into(), worker.clone());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hub_t = hub.clone();
+        let worker_t = worker.clone();
+        let rt_handle = rt.handle().clone();
+        let st = hub.state.lock().unwrap();
+        let handle = std::thread::spawn(move || {
+            let _enter = rt_handle.enter();
+            tx.send(()).unwrap();
+            hub_t.finish(&worker_t, AgentStatus::Done, "result".into());
+        });
+        rx.recv().unwrap();
+        // Let the spawned thread reach the first lock inside `finish`.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !worker.is_finished(),
+            "worker must not appear finished before pending is pushed under the hub lock"
+        );
+        drop(st);
+        handle.join().unwrap();
+        assert!(worker.is_finished());
+        assert_eq!(hub.take_results_message("s1").map(|(_, n)| n), Some(1));
     }
 }

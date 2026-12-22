@@ -1179,3 +1179,201 @@ async fn session_rename_and_delete_over_the_wire() {
         .await;
     assert_eq!(again["error"]["code"], -32602);
 }
+
+#[tokio::test]
+async fn run_start_followed_by_eof_does_not_start_a_turn() {
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    struct CreatePauseStore {
+        inner: MemoryStore,
+        pause_create: AtomicBool,
+        entered: Notify,
+        release: Notify,
+    }
+
+    #[async_trait]
+    impl SessionStore for CreatePauseStore {
+        async fn create_session(&self, meta: SessionMeta) -> anyhow::Result<()> {
+            if self.pause_create.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.create_session(meta).await
+        }
+        async fn get_session(&self, id: &str) -> anyhow::Result<Option<SessionMeta>> {
+            self.inner.get_session(id).await
+        }
+        async fn list_sessions(&self) -> anyhow::Result<Vec<SessionMeta>> {
+            self.inner.list_sessions().await
+        }
+        async fn append_messages(&self, id: &str, messages: &[ChatMessage]) -> anyhow::Result<()> {
+            self.inner.append_messages(id, messages).await
+        }
+        async fn load_messages(&self, id: &str) -> anyhow::Result<Vec<ChatMessage>> {
+            self.inner.load_messages(id).await
+        }
+        async fn rename_session(&self, id: &str, title: &str) -> anyhow::Result<()> {
+            self.inner.rename_session(id, title).await
+        }
+        async fn delete_session(&self, id: &str) -> anyhow::Result<bool> {
+            self.inner.delete_session(id).await
+        }
+    }
+
+    let llm = Arc::new(MockLlm::new(vec![MockStep::tool("c1", "write", "{}")]));
+    let store = Arc::new(CreatePauseStore {
+        inner: MemoryStore::new(),
+        pause_create: AtomicBool::new(false),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let rt = SessionRuntime::new(
+        RuntimeDeps {
+            llm: llm.clone(),
+            tools: Arc::new(tools()),
+            store: store.clone(),
+            permissions: Arc::new(InteractiveGate::new()),
+        },
+        RuntimeConfig::default(),
+    );
+    let (client_io, server_io) = duplex(64 * 1024);
+    let (sr, sw) = tokio::io::split(server_io);
+    let server = tokio::spawn(serve_with_runtime(sr, sw, rt.clone()));
+    let (cr, cw) = tokio::io::split(client_io);
+    let mut c = Client {
+        w: cw,
+        r: BufReader::new(cr).lines(),
+        next_id: 1,
+        notes: vec![],
+        server,
+    };
+    c.init().await;
+
+    store.pause_create.store(true, Ordering::SeqCst);
+    c.send_raw(
+        &json!({"jsonrpc":"2.0","id":100,"method":"run.start",
+                "params":{"text":"x","permissionMode":"ask"}})
+        .to_string(),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(2), store.entered.notified())
+        .await
+        .unwrap();
+
+    c.w.shutdown().await.unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(5), c.server)
+        .await
+        .expect("server did not exit")
+        .unwrap();
+    assert!(res.is_ok());
+
+    store.release.notify_one();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        llm.requests().is_empty(),
+        "run.start must not start a turn after EOF"
+    );
+    for s in store.list_sessions().await.unwrap() {
+        assert!(!rt.is_busy(&s.id), "session {} left busy after EOF", s.id);
+    }
+}
+
+#[tokio::test]
+async fn session_compact_followed_by_eof_does_not_outlive_connection() {
+    use async_trait::async_trait;
+    use futures::stream::{self, StreamExt};
+    use tokio::sync::Notify;
+
+    struct CompactPauseLlm {
+        entered: Notify,
+        release: Notify,
+    }
+
+    #[async_trait]
+    impl LlmClient for CompactPauseLlm {
+        async fn stream_chat(&self, request: ChatRequest) -> anyhow::Result<LlmStream> {
+            let is_compact = request
+                .messages
+                .first()
+                .is_some_and(|m| m.content.starts_with("Summarise the conversation below"));
+            if is_compact {
+                self.entered.notify_one();
+                self.release.notified().await;
+                return Ok(stream::iter(vec![Ok(LlmChunk::Text("SUMMARY".into()))]).boxed());
+            }
+            Ok(stream::iter(vec![Ok(LlmChunk::Text("hi".into()))]).boxed())
+        }
+    }
+
+    let llm = Arc::new(CompactPauseLlm {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let rt = SessionRuntime::new(
+        RuntimeDeps {
+            llm: llm.clone(),
+            tools: Arc::new(tools()),
+            store: Arc::new(MemoryStore::new()),
+            permissions: Arc::new(PolicyGate),
+        },
+        RuntimeConfig {
+            context_window: Some(400),
+            compaction: CompactionConfig {
+                reserve_tokens: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let (client_io, server_io) = duplex(64 * 1024);
+    let (sr, sw) = tokio::io::split(server_io);
+    let server = tokio::spawn(serve_with_runtime(sr, sw, rt.clone()));
+    let (cr, cw) = tokio::io::split(client_io);
+    let mut c = Client {
+        w: cw,
+        r: BufReader::new(cr).lines(),
+        next_id: 1,
+        notes: vec![],
+        server,
+    };
+    c.init().await;
+    let sid = c.call("session.create", json!({})).await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.call(
+        "turn.send",
+        json!({"sessionId": sid, "text": "x".repeat(4000)}),
+    )
+    .await;
+    c.events_until_terminal().await;
+
+    c.send_raw(
+        &json!({"jsonrpc":"2.0","id":200,"method":"session.compact","params":{"sessionId": sid}})
+            .to_string(),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(2), llm.entered.notified())
+        .await
+        .unwrap();
+    assert!(rt.is_busy(&sid));
+
+    c.w.shutdown().await.unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(5), c.server)
+        .await
+        .expect("server did not exit")
+        .unwrap();
+    assert!(res.is_ok());
+
+    // Without releasing the summary call, the session.compact task must have been
+    // dropped on EOF and released its turn slot.
+    for _ in 0..200 {
+        if !rt.is_busy(&sid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("session.compact outlived the connection and kept the session busy");
+}

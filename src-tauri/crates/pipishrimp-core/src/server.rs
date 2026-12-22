@@ -8,21 +8,23 @@
 use crate::capability::{ClientLink, ProviderHandle, ProviderOptions};
 use crate::completion::CompletionContract;
 use crate::config::{redact_value, CatalogError, ServeOptions};
-use crate::runtime::{RuntimeConfig, RuntimeDeps, RuntimeError, SessionRuntime, TurnOptions};
+use crate::runtime::{
+    RuntimeConfig, RuntimeDeps, RuntimeError, SessionRuntime, TurnOptions, TURN_CANCELLED_MESSAGE,
+};
 use crate::scope::{
     clamp_mode, valid_plugin_name, Access, ConnectionRole, PluginScope, TokenBucket,
 };
 use pipishrimp_protocol::{
     error_code, method, negotiate_protocol, AgentCancelParams, AgentCancelResult, AgentListParams,
-    AgentListResult, ConfigGetParams, ConfigGetResult, ConfigSetParams, ConfigSetResult,
-    EventsLaggedParams, EventsReplayParams, EventsReplayResult, InitializeParams, InitializeResult,
-    ModelsListParams, ModelsListResult, Notification, OrchestratorConfig, PermissionRespondParams,
-    PluginInitializeParams, ProviderConfig, Request, RequestId, RunStartParams,
-    SessionCompactParams, SessionCompactResult, SessionCreateParams, SessionCreateResult,
-    SessionDeleteResult, SessionListParams, SessionListResult, SessionRef, SessionRenameParams,
-    SessionResumeResult, SessionSummary, TurnCancelParams, TurnCancelResult, TurnSendParams,
-    TurnSendResult, CONFIG_KEY_ORCHESTRATOR, CONFIG_KEY_PROVIDER, MIN_PROTOCOL_VERSION,
-    PROTOCOL_VERSION,
+    AgentListResult, CompletionState, ConfigGetParams, ConfigGetResult, ConfigSetParams,
+    ConfigSetResult, Event, EventEnvelope, EventsLaggedParams, EventsReplayParams,
+    EventsReplayResult, InitializeParams, InitializeResult, ModelsListParams, ModelsListResult,
+    Notification, OrchestratorConfig, PermissionRespondParams, PluginInitializeParams,
+    ProviderConfig, Request, RequestId, RunResult, RunStartParams, RunState, SessionCompactParams,
+    SessionCompactResult, SessionCreateParams, SessionCreateResult, SessionDeleteResult,
+    SessionListParams, SessionListResult, SessionRef, SessionRenameParams, SessionResumeResult,
+    SessionSummary, TurnCancelParams, TurnCancelResult, TurnSendParams, TurnSendResult,
+    CONFIG_KEY_ORCHESTRATOR, CONFIG_KEY_PROVIDER, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -30,6 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
 
 pub const EVENTS_REPLAY: &str = method::EVENTS_REPLAY;
 pub const EVENTS_LAGGED: &str = method::EVENTS_LAGGED;
@@ -118,6 +121,8 @@ struct Conn {
     provider: Mutex<Option<ProviderHandle>>,
     /// Compactions a plugin may run at once (its turn limit; they are model requests too).
     compactions: Option<Arc<tokio::sync::Semaphore>>,
+    /// Cancelled at EOF before `cancel_all` so spawned tasks do not start or outlive cleanup.
+    closed: CancellationToken,
 }
 
 impl Conn {
@@ -149,6 +154,7 @@ impl Conn {
             }),
             scope,
             provider: Mutex::new(None),
+            closed: CancellationToken::new(),
         })
     }
 }
@@ -407,6 +413,9 @@ where
         }
     }
 
+    // Stop spawned tasks (run.start, session.compact) before cancel_all so none can
+    // start a turn after cleanup has already run.
+    conn.closed.cancel();
     // Fail in-flight capability calls first so turns unblock with a clear error.
     link.close();
     if conn.scope.is_some() {
@@ -554,8 +563,12 @@ async fn handle_line(
         let runtime = runtime.clone();
         let out = out_tx.clone();
         let id = req.id.clone();
+        let closed = conn.closed.clone();
         tokio::spawn(async move {
-            let reply = match crate::run::run_start(&runtime, rp).await {
+            let Some(res) = run_start_for_conn(&runtime, rp, &closed).await else {
+                return;
+            };
+            let reply = match res {
                 Ok(r) => ok_response(&id, serde_json::to_value(r).unwrap()),
                 Err(e) => {
                     let RpcFail(code, msg) = e.into();
@@ -605,23 +618,34 @@ async fn handle_line(
         let runtime = runtime.clone();
         let out = out_tx.clone();
         let id = req.id.clone();
+        let closed = conn.closed.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let reply = match runtime.compact_session(&c.session_id, c.instructions).await {
-                Ok(o) => ok_response(
-                    &id,
-                    serde_json::to_value(SessionCompactResult {
-                        compacted: o.compacted,
-                        before_tokens: o.before_tokens,
-                        after_tokens: o.after_tokens,
-                        summarized_messages: o.summarized_messages as u64,
-                        reason: o.reason,
-                    })
-                    .unwrap(),
-                ),
-                Err(e) => {
-                    let RpcFail(code, msg) = e.into();
-                    err_response(Some(&id), code, msg)
+            if closed.is_cancelled() {
+                return;
+            }
+            let reply = tokio::select! {
+                biased;
+                _ = closed.cancelled() => {
+                    runtime.cancel_turn(&c.session_id, None);
+                    return;
+                }
+                res = runtime.compact_session(&c.session_id, c.instructions) => match res {
+                    Ok(o) => ok_response(
+                        &id,
+                        serde_json::to_value(SessionCompactResult {
+                            compacted: o.compacted,
+                            before_tokens: o.before_tokens,
+                            after_tokens: o.after_tokens,
+                            summarized_messages: o.summarized_messages as u64,
+                            reason: o.reason,
+                        })
+                        .unwrap(),
+                    ),
+                    Err(e) => {
+                        let RpcFail(code, msg) = e.into();
+                        err_response(Some(&id), code, msg)
+                    }
                 }
             };
             let _ = out.send(reply.to_string());
@@ -662,6 +686,160 @@ async fn handle_line(
         Ok(result) => Some(ok_response(&req.id, result)),
         Err(RpcFail(code, msg)) => Some(err_response(Some(&req.id), code, msg)),
     }
+}
+
+/// Like `crate::run::run_start`, but stops cleanly when the connection closes:
+/// checks `closed` before creating the session, after it exists, and again right
+/// after starting the turn so EOF cannot leave an uncancelled turn running.
+async fn run_start_for_conn(
+    runtime: &SessionRuntime,
+    p: RunStartParams,
+    closed: &CancellationToken,
+) -> Option<Result<RunResult, RuntimeError>> {
+    if closed.is_cancelled() {
+        return None;
+    }
+    let meta = match runtime
+        .create_session(SessionCreateParams {
+            title: p.title,
+            project_folder: p.project_folder,
+            model: p.model.clone(),
+        })
+        .await
+    {
+        Ok(m) => m,
+        Err(e) => return Some(Err(e)),
+    };
+    if closed.is_cancelled() {
+        return None;
+    }
+    let session_id = meta.id;
+    let completion = CompletionContract::from_request(
+        &p.accept_commands,
+        &p.overrides.acceptance_commands,
+        p.max_repair_turns,
+        p.overrides.require_delivery_report,
+    );
+    let has_contract = completion.is_some();
+    // Subscribe before sending so the terminal event cannot be missed.
+    let mut rx = runtime.subscribe();
+    let turn_id = match runtime
+        .send_turn(
+            &session_id,
+            &p.text,
+            TurnOptions {
+                model: p.model,
+                permission_mode: p.permission_mode,
+                completion,
+                system_prompt: p.overrides.system_prompt,
+                system_prompt_suffix: p.overrides.system_prompt_suffix,
+                allowed_tools: p.overrides.allowed_tools,
+                max_tool_rounds: p.overrides.max_tool_rounds,
+                provider: p.overrides.provider,
+                path_rewrites: p.overrides.path_rewrites,
+                tool_gate: p.overrides.tool_gate.unwrap_or(false),
+                context_window: p.overrides.context_window,
+                effort: p.overrides.effort,
+                orchestrator: p.overrides.orchestrator,
+                continuation: false,
+                images: vec![],
+                unattended: p.overrides.unattended,
+            },
+        )
+        .await
+    {
+        Ok(id) => id,
+        Err(e) => return Some(Err(e)),
+    };
+    if closed.is_cancelled() {
+        runtime.cancel_turn(&session_id, Some(&turn_id));
+        return None;
+    }
+
+    let mine =
+        |e: &EventEnvelope| e.session_id == session_id && e.turn_id.as_deref() == Some(&turn_id);
+    let mut completion_state: Option<(CompletionState, Option<String>)> = None;
+    let mut cancelled = false;
+    let fold = |completion_state: &mut Option<(CompletionState, Option<String>)>,
+                cancelled: &mut bool,
+                ev: &Event|
+     -> Option<(RunState, Option<String>)> {
+        match ev {
+            Event::StatusUpdate { message } if message == TURN_CANCELLED_MESSAGE => {
+                *cancelled = true;
+                None
+            }
+            Event::CompletionUpdate { state, detail } => {
+                *completion_state = Some((*state, detail.clone()));
+                None
+            }
+            Event::TurnComplete { .. } => Some(if *cancelled {
+                (RunState::Error, Some("cancelled".to_string()))
+            } else if !has_contract {
+                (RunState::Complete, None)
+            } else if matches!(*completion_state, Some((CompletionState::Accepted, _))) {
+                (RunState::Accepted, None)
+            } else {
+                (
+                    RunState::Error,
+                    Some("turn ended without an acceptance verdict".to_string()),
+                )
+            }),
+            Event::Error { error, .. } => Some(match completion_state {
+                Some((CompletionState::Rejected, detail)) => (
+                    RunState::Rejected,
+                    detail.clone().or_else(|| Some(error.clone())),
+                ),
+                _ => (RunState::Error, Some(error.clone())),
+            }),
+            _ => None,
+        }
+    };
+    let (state, detail) = loop {
+        let recv = tokio::select! {
+            biased;
+            _ = closed.cancelled() => {
+                runtime.cancel_turn(&session_id, Some(&turn_id));
+                return None;
+            }
+            r = rx.recv() => r,
+        };
+        match recv {
+            Ok(env) if mine(&env) => {
+                if let Some(done) = fold(&mut completion_state, &mut cancelled, &env.event) {
+                    break done;
+                }
+            }
+            Ok(_) => {}
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                completion_state = None;
+                cancelled = false;
+                let replay = match runtime.replay(&session_id, 0) {
+                    Ok(r) => r,
+                    Err(e) => return Some(Err(e)),
+                };
+                let mut done = None;
+                for env in replay.events.iter().filter(|e| mine(e)) {
+                    if let Some(d) = fold(&mut completion_state, &mut cancelled, &env.event) {
+                        done = Some(d);
+                        break;
+                    }
+                }
+                if let Some(d) = done {
+                    break d;
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => {
+                break (RunState::Error, Some("event stream closed".to_string()))
+            }
+        }
+    };
+    Some(Ok(RunResult {
+        session_id,
+        turn_id,
+        state,
+        detail,
+    }))
 }
 
 /// `toolGate: true` is only accepted when the client advertised `tool_gate`:

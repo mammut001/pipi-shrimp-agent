@@ -2698,6 +2698,279 @@ async fn delete_and_undo_hold_the_session_slot_against_send_turn() {
     );
 }
 
+#[tokio::test]
+async fn delete_session_loads_unloaded_worker_and_ignores_missing_worker() {
+    use async_trait::async_trait;
+    use pipishrimp_core::mock::MemoryStore;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    struct WorkerDeleteStore {
+        inner: MemoryStore,
+        pause_delete: AtomicBool,
+        ghost_id: Option<&'static str>,
+        entered: Notify,
+        release: Notify,
+    }
+
+    #[async_trait]
+    impl SessionStore for WorkerDeleteStore {
+        async fn create_session(&self, meta: SessionMeta) -> anyhow::Result<()> {
+            self.inner.create_session(meta).await
+        }
+        async fn get_session(&self, id: &str) -> anyhow::Result<Option<SessionMeta>> {
+            if self.ghost_id == Some(id) {
+                return Ok(None);
+            }
+            self.inner.get_session(id).await
+        }
+        async fn list_sessions(&self) -> anyhow::Result<Vec<SessionMeta>> {
+            self.inner.list_sessions().await
+        }
+        async fn append_messages(&self, id: &str, messages: &[ChatMessage]) -> anyhow::Result<()> {
+            self.inner.append_messages(id, messages).await
+        }
+        async fn load_messages(&self, id: &str) -> anyhow::Result<Vec<ChatMessage>> {
+            self.inner.load_messages(id).await
+        }
+        async fn rename_session(&self, id: &str, title: &str) -> anyhow::Result<()> {
+            self.inner.rename_session(id, title).await
+        }
+        async fn delete_session(&self, id: &str) -> anyhow::Result<bool> {
+            if self.pause_delete.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.delete_session(id).await
+        }
+    }
+
+    let store = Arc::new(WorkerDeleteStore {
+        inner: MemoryStore::new(),
+        pause_delete: AtomicBool::new(false),
+        ghost_id: Some("ghost-worker"),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let rt = SessionRuntime::new(
+        RuntimeDeps {
+            llm: Arc::new(MockLlm::new(vec![])),
+            tools: Arc::new(echo_tools()),
+            store: store.clone(),
+            permissions: Arc::new(PolicyGate),
+        },
+        RuntimeConfig::default(),
+    );
+    let parent = rt
+        .create_session(pipishrimp_protocol::SessionCreateParams {
+            title: Some("p".into()),
+            project_folder: None,
+            model: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    let worker = "unloaded-worker";
+    store
+        .create_session(SessionMeta {
+            id: worker.to_string(),
+            title: Some("w".into()),
+            project_folder: None,
+            model: None,
+            created_at: 0,
+            updated_at: 0,
+            parent_session_id: Some(parent.clone()),
+        })
+        .await
+        .unwrap();
+    // Leave `worker` unloaded in the runtime: delete_session must load it and claim its slot.
+    store.pause_delete.store(true, Ordering::SeqCst);
+    let rt_del = rt.clone();
+    let parent_del = parent.clone();
+    let del_task = tokio::spawn(async move { rt_del.delete_session(&parent_del).await });
+    tokio::time::timeout(Duration::from_secs(2), store.entered.notified())
+        .await
+        .unwrap();
+    let err = rt.send_turn(worker, "hi", allow_all()).await.unwrap_err();
+    store.release.notify_one();
+    assert!(
+        matches!(&err, RuntimeError::SessionBusy(id) if id == worker),
+        "{err}"
+    );
+    tokio::time::timeout(Duration::from_secs(2), del_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // A worker row that vanished from the store between list_sessions and get_session
+    // must not make deleting its parent fail.
+    let parent2 = rt
+        .create_session(pipishrimp_protocol::SessionCreateParams {
+            title: Some("p2".into()),
+            project_folder: None,
+            model: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    store
+        .create_session(SessionMeta {
+            id: "ghost-worker".to_string(),
+            title: Some("g".into()),
+            project_folder: None,
+            model: None,
+            created_at: 0,
+            updated_at: 0,
+            parent_session_id: Some(parent2.clone()),
+        })
+        .await
+        .unwrap();
+    rt.delete_session(&parent2).await.unwrap();
+    assert!(rt.list_sessions().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cancel_during_write_file_waits_for_write_and_keeps_checkpoint() {
+    use async_trait::async_trait;
+    use tokio::sync::Notify;
+
+    struct WriteAfterCancelTools {
+        path: std::path::PathBuf,
+        entered: Notify,
+    }
+
+    #[async_trait]
+    impl ToolExecutor for WriteAfterCancelTools {
+        fn list_tools(&self) -> Vec<ToolSpec> {
+            vec![
+                ToolSpec::new("write_file", false, RiskLevel::Medium),
+                ToolSpec::new("echo", true, RiskLevel::Low),
+            ]
+        }
+
+        async fn execute(&self, call: &pipishrimp_protocol::ToolCall, ctx: &ToolContext) -> anyhow::Result<ToolOutput> {
+            if call.name == "write_file" {
+                self.entered.notify_one();
+                ctx.cancel.cancelled().await;
+                let path = self.path.clone();
+                tokio::task::spawn_blocking(move || {
+                    std::fs::write(&path, "after").unwrap();
+                })
+                .await
+                .unwrap();
+                return Ok(ToolOutput::ok("real write result"));
+            }
+            Ok(ToolOutput::ok("echoed"))
+        }
+    }
+
+    let work = tempfile::tempdir().unwrap();
+    let cps = tempfile::tempdir().unwrap();
+    let folder = work.path().to_string_lossy().to_string();
+    let file = work.path().join("a.txt");
+    std::fs::write(&file, "before").unwrap();
+    let tools = Arc::new(WriteAfterCancelTools {
+        path: file.clone(),
+        entered: Notify::new(),
+    });
+    let llm = Arc::new(MockLlm::new(vec![MockStep::Chunks(vec![
+        LlmChunk::ToolCall(call("c1", "write_file", r#"{"path":"a.txt","content":"after"}"#)),
+        LlmChunk::ToolCall(call("c2", "echo", "{}")),
+    ])]));
+    let store = Arc::new(pipishrimp_core::mock::MemoryStore::new());
+    let rt = SessionRuntime::new(
+        RuntimeDeps {
+            llm: llm.clone(),
+            tools: tools.clone(),
+            store: store.clone(),
+            permissions: Arc::new(PolicyGate),
+        },
+        RuntimeConfig {
+            checkpoint_dir: Some(cps.path().to_path_buf()),
+            ..Default::default()
+        },
+    );
+    let sid = rt
+        .create_session(pipishrimp_protocol::SessionCreateParams {
+            title: Some("t".into()),
+            project_folder: Some(folder),
+            model: None,
+        })
+        .await
+        .unwrap()
+        .id;
+
+    // 1. Cancelled write_file followed by another call: real result kept, remaining cancelled.
+    let mut rx = rt.subscribe();
+    rt.send_turn(&sid, "go", allow_all()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), tools.entered.notified())
+        .await
+        .unwrap();
+    assert!(rt.cancel_turn(&sid, None));
+    let ev = collect_turn(&mut rx, &sid).await;
+    assert!(ev.iter().any(|e| matches!(
+        &e.event,
+        Event::ToolResult { id, content, is_error: false, .. }
+            if id == "c1" && content == "real write result"
+    )));
+    let cancelled = ev.iter().find_map(|e| match &e.event {
+        Event::ToolsCancelled { tools, reason } => Some((tools.clone(), *reason)),
+        _ => None,
+    });
+    let (ctools, reason) = cancelled.expect("remaining call cancelled");
+    assert_eq!(ctools.len(), 1);
+    assert_eq!(ctools[0].id, "c2");
+    assert_eq!(reason, CancelReason::UserCancel);
+    assert!(ev.iter().any(|e| matches!(
+        &e.event,
+        Event::StatusUpdate { message } if message == pipishrimp_core::runtime::TURN_CANCELLED_MESSAGE
+    )));
+    assert!(matches!(ev.last().unwrap().event, Event::TurnComplete { .. }));
+    let stored = store.load_messages(&sid).await.unwrap();
+    assert!(stored
+        .iter()
+        .any(|m| m.tool_call_id.as_deref() == Some("c1") && m.content == "real write result"));
+    assert!(stored
+        .iter()
+        .any(|m| m.tool_call_id.as_deref() == Some("c2") && m.content == "Cancelled by user."));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+    wait_idle(&rt, &sid).await;
+    let undone = rt.undo_last_turn(&sid).await.unwrap().unwrap();
+    assert_eq!(undone.restored, vec![file.clone()]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+
+    // 2. Cancelled write_file as the last call: turn still ends as cancelled, no empty ToolsCancelled.
+    llm.push(MockStep::tool(
+        "c3",
+        "write_file",
+        r#"{"path":"a.txt","content":"after"}"#,
+    ));
+    rt.send_turn(&sid, "again", allow_all()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), tools.entered.notified())
+        .await
+        .unwrap();
+    assert!(rt.cancel_turn(&sid, None));
+    let ev = collect_turn(&mut rx, &sid).await;
+    assert!(ev.iter().any(|e| matches!(
+        &e.event,
+        Event::ToolResult { id, content, is_error: false, .. }
+            if id == "c3" && content == "real write result"
+    )));
+    assert!(!ev.iter().any(|e| matches!(e.event, Event::ToolsCancelled { .. })));
+    assert!(ev.iter().any(|e| matches!(
+        &e.event,
+        Event::StatusUpdate { message } if message == pipishrimp_core::runtime::TURN_CANCELLED_MESSAGE
+    )));
+    assert!(matches!(ev.last().unwrap().event, Event::TurnComplete { .. }));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+    wait_idle(&rt, &sid).await;
+    let undone = rt.undo_last_turn(&sid).await.unwrap().unwrap();
+    assert_eq!(undone.restored, vec![file.clone()]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+}
+
 /// Runs a one-text-step turn under `mode` with the runtime's real tool names and risks;
 /// returns the first request sent to the provider.
 async fn first_request_under(mode: PermissionMode) -> ChatRequest {
