@@ -7,6 +7,7 @@
 //! * [`server`]: NDJSON JSON-RPC protocol server over any async reader/writer.
 //! * [`mock`]: scripted implementations for tests and dry runs.
 
+pub mod agent_stream;
 pub mod capability;
 pub mod checkpoint;
 pub mod compaction;
