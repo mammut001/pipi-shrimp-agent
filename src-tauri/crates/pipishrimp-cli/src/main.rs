@@ -412,12 +412,15 @@ enum Command {
         /// Agents in order, e.g. `agy,cursor-agent` (see `pipishrimp agents`); `agent:model` picks that agent's model, e.g. `agy:gemini-helium-high,claude:claude-sonnet-5-5`
         #[arg(long, value_delimiter = ',', required = true)]
         chain: Vec<String>,
-        /// A shell command that exits 0 when the work is right; run by pipishrimp after every stage
+        /// A shell command that exits 0 when the work is right; run by pipishrimp after every stage (in the starting subdirectory, or the worktree root if missing there)
         #[arg(long)]
         accept: String,
         /// Seconds each agent may take
         #[arg(long, default_value_t = 900)]
         stage_timeout: u64,
+        /// Stop an agent that has printed no event for this long and is not waiting for a command it started; 0 turns it off
+        #[arg(long, default_value_t = 600)]
+        idle_timeout: u64,
         /// Untracked paths of your checkout to link into the worktree (e.g. `node_modules,.venv`); the agent sees your real copy
         #[arg(long, value_delimiter = ',')]
         link: Vec<String>,
@@ -426,6 +429,15 @@ enum Command {
     #[command(name = "relay-log")]
     RelayLog {
         /// A run id (or the start of one, or `last`); with none, list recent runs
+        id: Option<String>,
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
+    /// What `relay` runs are doing right now
+    #[command(name = "relay-status")]
+    RelayStatus {
+        /// A run id (or the start of one, or `last`); with none, every relay that is still running
         id: Option<String>,
         /// Print JSON instead of text
         #[arg(long)]
@@ -761,6 +773,7 @@ async fn real_main(cli: Cli) -> i32 {
             chain,
             accept,
             stage_timeout,
+            idle_timeout,
             link,
         }) => {
             let task = if prompt == "-" {
@@ -776,15 +789,20 @@ async fn real_main(cli: Cli) -> i32 {
                 chain,
                 accept,
                 stage_timeout: std::time::Duration::from_secs(stage_timeout),
+                idle_timeout: (idle_timeout != 0)
+                    .then_some(std::time::Duration::from_secs(idle_timeout)),
                 repo: std::env::current_dir().unwrap_or_default(),
                 log_root: pipishrimp_cli::relay_log::default_root(),
                 link,
             };
-            std::process::exit(pipishrimp_cli::relay::run(
-                &mut std::io::stdout(),
-                &path,
-                &opts,
-            ));
+            let stop = std::sync::Arc::new(pipishrimp_cli::relay::StopFlag::new());
+            spawn_relay_signal_handler(stop.clone());
+            let code = tokio::task::spawn_blocking(move || {
+                pipishrimp_cli::relay::run_with_stop(&mut std::io::stdout(), &path, &opts, &stop)
+            })
+            .await
+            .unwrap_or(2);
+            std::process::exit(code);
         }
         Some(Command::RelayClean { days, yes }) => {
             let Some(root) = pipishrimp_cli::relay_log::default_root() else {
@@ -823,6 +841,18 @@ async fn real_main(cli: Cli) -> i32 {
                 std::process::exit(2);
             };
             std::process::exit(pipishrimp_cli::relay_log::show(
+                &mut std::io::stdout(),
+                &root,
+                id.as_deref(),
+                json,
+            ));
+        }
+        Some(Command::RelayStatus { id, json }) => {
+            let Some(root) = pipishrimp_cli::relay_log::default_root() else {
+                eprintln!("relay-status: no data directory available (set PIPI_SHRIMP_DATA_DIR)");
+                std::process::exit(2);
+            };
+            std::process::exit(pipishrimp_cli::relay_status::show(
                 &mut std::io::stdout(),
                 &root,
                 id.as_deref(),
@@ -1292,6 +1322,49 @@ async fn research(action: ResearchCmd) -> i32 {
         }
     })
     .await
+}
+
+fn spawn_relay_signal_handler(stop: Arc<pipishrimp_cli::relay::StopFlag>) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        // Register before relay spawns any child so an early signal is not missed.
+        let (Ok(mut int), Ok(mut term)) = (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+        ) else {
+            return;
+        };
+        tokio::spawn(async move {
+            let first = tokio::select! {
+                _ = int.recv() => 130,
+                _ = term.recv() => 143,
+            };
+            stop.request(first);
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                b"\nstopping: terminating the running command (send SIGINT/SIGTERM again to quit now)...\n",
+            );
+            let second = tokio::select! {
+                _ = int.recv() => 130,
+                _ = term.recv() => 143,
+            };
+            pipishrimp_core::external::kill_live_groups();
+            std::process::exit(second);
+        });
+    }
+    #[cfg(not(unix))]
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        stop.request(130);
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            b"\nstopping: terminating the running command (Ctrl-C again to quit now)...\n",
+        );
+        let _ = tokio::signal::ctrl_c().await;
+        pipishrimp_core::external::kill_live_groups();
+        std::process::exit(130);
+    });
 }
 
 /// SIGINT/SIGTERM/SIGHUP end a headless run cleanly: tool processes live in their own process

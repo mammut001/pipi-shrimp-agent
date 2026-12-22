@@ -3,15 +3,17 @@
 //! A relay run leaves a temporary worktree and a `relay/...` branch for review. Worktrees of runs older
 //! than a few days are removed (the branch keeps the work); a branch is deleted only when it holds
 //! nothing the user lacks: no commit beyond its base, or already merged into the repository's HEAD.
-//! Without `--yes` it only says what it would do.
+//! A worktree that still has uncommitted work, or commits that exist only on a detached HEAD, is the
+//! only copy: it and its branch stay, and the run is named so the user can look. Without `--yes` it
+//! only says what it would do.
 
 use std::io::Write;
 use std::path::Path;
+use std::process::Command;
 
-use pipishrimp_core::external::git;
 use serde_json::Value;
 
-use crate::relay_log::runs;
+use crate::relay_log::{alive, is_interrupted, runs, try_runs};
 
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -28,45 +30,233 @@ pub struct Plan {
     pub delete_branch: Option<(String, &'static str)>,
 }
 
-pub fn plan(root: &Path, older_than_days: u64) -> Vec<Plan> {
-    let cutoff = now().saturating_sub(older_than_days * 86_400);
+/// A run we will not touch. One line of output names `path` and `reason`.
+struct Hold {
+    id: String,
+    path: String,
+    reason: &'static str,
+}
+
+/// `git` in `dir`, with the exit status. The shared helper returns an empty string on failure,
+/// which is what `status` prints for a clean tree, so it cannot be used for these checks.
+/// `GIT_CEILING_DIRECTORIES` stops a directory that is not a repository from attaching to a
+/// checkout above it and looking dirty or clean for the wrong reason.
+fn git_cmd(dir: &Path, args: &[&str]) -> Option<std::process::Output> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE");
+    if let Some(parent) = dir.parent() {
+        cmd.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    cmd.args(args).output().ok()
+}
+
+fn git_ok(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = git_cmd(dir, args)?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn git_code(dir: &Path, args: &[&str]) -> Option<i32> {
+    git_cmd(dir, args)?.status.code()
+}
+
+/// Why `wt` must stay, if it must. Ignored files (build output) are not changes.
+/// `None` only when the directory is already gone, or git could be read and there is nothing
+/// here that the branch does not have. A missing directory is not "could not read": there is
+/// nothing left to lose, and the branch decision can stand.
+fn hold_reason(wt: &Path) -> Option<&'static str> {
+    if !wt.exists() {
+        return None;
+    }
+    let status = match git_cmd(wt, &["status", "--porcelain", "--untracked-files=all"]) {
+        Some(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => return Some("could not read the worktree"),
+    };
+    if !status.trim().is_empty() {
+        return Some("uncommitted changes");
+    }
+    match detached_commits_unreferenced(wt) {
+        Some(true) => Some("detached HEAD has commits not on any branch"),
+        Some(false) => None,
+        None => Some("could not read the worktree"),
+    }
+}
+
+/// `Some(true)` when HEAD is detached and a commit it reaches is on no branch. Those commits
+/// die with the worktree: the relay branch is still at its base.
+fn detached_commits_unreferenced(wt: &Path) -> Option<bool> {
+    let name = git_ok(wt, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    if name.trim() != "HEAD" {
+        return Some(false);
+    }
+    let stray = git_ok(
+        wt,
+        &["rev-list", "--max-count=1", "HEAD", "--not", "--branches"],
+    )?;
+    Some(!stray.trim().is_empty())
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn git_lists_worktree(repo: &Path, wt: &Path) -> Option<bool> {
+    let text = git_ok(repo, &["worktree", "list", "--porcelain"])?;
+    let mut known = false;
+    for line in text.lines() {
+        let Some(path) = line.strip_prefix("worktree ") else {
+            continue;
+        };
+        if same_path(Path::new(path.trim()), wt) {
+            known = true;
+        }
+    }
+    Some(known)
+}
+
+fn worktree_is_locked(repo: &Path, wt: &Path) -> bool {
+    let Some(text) = git_ok(repo, &["worktree", "list", "--porcelain"]) else {
+        return false;
+    };
+    let mut current = false;
+    for line in text.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            current = same_path(Path::new(path.trim()), wt);
+        } else if current && (line == "locked" || line.starts_with("locked ")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Exact branch match against `git branch --merged HEAD --list <branch>` stdout.
+fn merged_lists_branch(stdout: &str, branch: &str) -> bool {
+    stdout
+        .lines()
+        .any(|l| l.trim_start_matches(['*', '+', ' ']).trim() == branch)
+}
+
+/// Why `branch` can be deleted without losing commits, if git answers cleanly.
+/// Any git error or unclear output keeps the branch.
+fn branch_delete_reason(repo: &Path, base: &str, branch: &str) -> Option<&'static str> {
+    let rev = git_ok(repo, &["rev-parse", "--verify", "-q", branch])?;
+    if rev.trim().is_empty() {
+        return None;
+    }
+    if !base.is_empty() {
+        let ahead = git_ok(repo, &["rev-list", "--count", &format!("{base}..{branch}")]);
+        if ahead.as_deref().map(str::trim) == Some("0") {
+            return Some("no commits of its own");
+        }
+    }
+    let merged = git_ok(repo, &["branch", "--merged", "HEAD", "--list", branch])?;
+    if merged_lists_branch(&merged, branch) {
+        Some("already merged into HEAD")
+    } else {
+        None
+    }
+}
+
+/// `Some(true)` when nothing in `wt` is worth keeping: no tracked file, no untracked file that
+/// git does not ignore. A `.git` directory holds objects of its own, so that is not "only
+/// ignored files". `None` when git could not say.
+fn only_ignored_files(wt: &Path) -> Option<bool> {
+    if wt.join(".git").is_dir() {
+        return Some(false);
+    }
+    let tracked = git_ok(wt, &["ls-files"])?;
+    if !tracked.trim().is_empty() {
+        return Some(false);
+    }
+    let dirty = git_ok(wt, &["status", "--porcelain", "--untracked-files=all"])?;
+    Some(dirty.trim().is_empty())
+}
+
+/// `git worktree remove` refused, and the directory is a leftover git no longer lists, holding
+/// nothing but ignored files. Anything less sure stays.
+fn safe_leftover(repo: &Path, wt: &Path) -> bool {
+    git_lists_worktree(repo, wt) == Some(false) && only_ignored_files(wt) == Some(true)
+}
+
+/// Remove `wt`. `Err` when it is still on disk and must be kept (and so must the branch).
+fn remove_worktree_dir(repo: &Path, wt: &str) -> Result<(), &'static str> {
+    let path = Path::new(wt);
+    if !path.exists() {
+        // The files are already gone. Drop a registration git still has for this path.
+        let _ = git_code(repo, &["worktree", "prune"]);
+        return Ok(());
+    }
+    // Never unlock a worktree: a recorded one only has a lock the user placed on it.
+    if worktree_is_locked(repo, path) {
+        return Err("locked");
+    }
+    if git_code(repo, &["worktree", "remove", "--force", wt]) == Some(0) {
+        // Git agreed. A directory it left behind is not a refusal.
+        if path.exists() && std::fs::remove_dir_all(path).is_err() && path.exists() {
+            return Err("git worktree remove refused");
+        }
+        let _ = git_code(repo, &["worktree", "prune"]);
+        return Ok(());
+    }
+    if path.exists() && safe_leftover(repo, path) && std::fs::remove_dir_all(path).is_ok() {
+        let _ = git_code(repo, &["worktree", "prune"]);
+        return Ok(());
+    }
+    Err("git worktree remove refused")
+}
+
+fn classify_runs(all: &[Value], older_than_days: u64) -> (Vec<Plan>, Vec<Hold>) {
+    let cutoff = now().saturating_sub(older_than_days.saturating_mul(86_400));
     let mut out = Vec::new();
-    for r in runs(root) {
+    let mut holds = Vec::new();
+    for r in all {
         let (Some(id), Some(repo), Some(branch)) =
             (r["id"].as_str(), r["repo"].as_str(), r["branch"].as_str())
         else {
             continue;
         };
-        if r["finished"].as_bool() != Some(true)
-            || r["started"].as_u64().unwrap_or(u64::MAX) > cutoff
-        {
-            continue; // still running, or too recent to judge
+        let started = r["started"].as_u64().unwrap_or(u64::MAX);
+        if started > cutoff {
+            continue; // too recent to judge
+        }
+        // A dead or interrupted process will not finish. Unknown stays until we can tell.
+        if r["finished"].as_bool() != Some(true) && !is_interrupted(r) && alive(r) != Some(false) {
+            continue;
         }
         let repo = Path::new(repo);
         if !repo.is_dir() || !branch.starts_with("relay/") {
             continue;
         }
-        let remove_worktree = r["worktree"]
-            .as_str()
-            .filter(|w| Path::new(w).is_dir())
-            .map(str::to_string);
-        let exists = !git(repo, &["rev-parse", "--verify", "-q", branch])
-            .trim()
-            .is_empty();
-        let delete_branch = if !exists {
-            None
-        } else {
-            let base = r["base"].as_str().unwrap_or("");
-            let ahead = git(repo, &["rev-list", "--count", &format!("{base}..{branch}")]);
-            let merged = git(repo, &["branch", "--merged", "HEAD", "--list", branch]);
-            if !base.is_empty() && ahead.trim() == "0" {
-                Some((branch.to_string(), "no commits of its own"))
-            } else if merged.contains(branch) {
-                Some((branch.to_string(), "already merged into HEAD"))
-            } else {
-                None
+        let wt_dir = r["worktree"].as_str().filter(|w| Path::new(w).is_dir());
+        // Every run, finished or not: uncommitted work (or a tree we cannot read) is the only
+        // copy when the branch is still at its base. Keep the branch too, so neither half goes.
+        if let Some(w) = wt_dir {
+            if let Some(reason) = hold_reason(Path::new(w))
+                .or_else(|| worktree_is_locked(repo, Path::new(w)).then_some("locked"))
+            {
+                holds.push(Hold {
+                    id: id.to_string(),
+                    path: w.to_string(),
+                    reason,
+                });
+                continue;
             }
-        };
+        }
+        let remove_worktree = wt_dir.map(str::to_string);
+        let base = r["base"].as_str().unwrap_or("");
+        let delete_branch =
+            branch_delete_reason(repo, base, branch).map(|why| (branch.to_string(), why));
         if remove_worktree.is_some() || delete_branch.is_some() {
             out.push(Plan {
                 id: id.to_string(),
@@ -75,51 +265,84 @@ pub fn plan(root: &Path, older_than_days: u64) -> Vec<Plan> {
             });
         }
     }
-    out
+    (out, holds)
+}
+
+pub fn plan(root: &Path, older_than_days: u64) -> Vec<Plan> {
+    classify_runs(&runs(root), older_than_days).0
+}
+
+/// Checked again here: the tree can change after [`plan`].
+fn carry_out<W: Write>(w: &mut W, repo: &str, base: &str, plan: &Plan, yes: bool) {
+    let repo_path = Path::new(repo);
+    if let Some(wt) = &plan.remove_worktree {
+        if !yes {
+            let _ = writeln!(w, "  worktree  {wt}");
+        } else if let Some(why) = hold_reason(Path::new(wt))
+            .or_else(|| worktree_is_locked(repo_path, Path::new(wt)).then_some("locked"))
+        {
+            let _ = writeln!(w, "  kept      {wt} ({why})");
+            return;
+        } else {
+            match remove_worktree_dir(repo_path, wt) {
+                Ok(()) => {
+                    let _ = writeln!(w, "  worktree  {wt}  removed");
+                }
+                Err(why) => {
+                    let _ = writeln!(w, "  kept      {wt} ({why})");
+                    return;
+                }
+            }
+        }
+    }
+    if let Some((b, why)) = &plan.delete_branch {
+        if !yes {
+            let _ = writeln!(w, "  branch    {b} ({why})");
+        } else {
+            let Some(now_why) = branch_delete_reason(repo_path, base, b) else {
+                let _ = writeln!(w, "  kept      {b} (branch changed or cannot be checked)");
+                return;
+            };
+            if git_code(repo_path, &["branch", "-D", b]) == Some(0) {
+                let _ = writeln!(w, "  branch    {b} ({now_why})  deleted");
+            } else {
+                let _ = writeln!(w, "  kept      {b} (could not delete)");
+            }
+        }
+    }
 }
 
 /// Print the plan; with `yes` also carry it out. Returns the exit code.
 pub fn run<W: Write>(w: &mut W, root: &Path, older_than_days: u64, yes: bool) -> i32 {
-    let plans = plan(root, older_than_days);
-    if plans.is_empty() {
+    let all = match try_runs(root) {
+        Ok(all) => all,
+        Err(e) => {
+            eprintln!("relay-clean: cannot read {}: {e}", root.display());
+            return 2;
+        }
+    };
+    let (plans, holds) = classify_runs(&all, older_than_days);
+    if plans.is_empty() && holds.is_empty() {
         let _ = writeln!(w, "nothing to clean (runs older than {older_than_days} day(s) with a worktree or a branch that holds nothing new)");
         return 0;
     }
-    let all = runs(root);
+    for h in &holds {
+        let _ = writeln!(w, "{}  kept {} ({})", h.id, h.path, h.reason);
+    }
     for p in &plans {
         let r: &Value = all
             .iter()
             .find(|r| r["id"] == p.id.as_str())
             .unwrap_or(&Value::Null);
         let repo = r["repo"].as_str().unwrap_or("");
+        let base = r["base"].as_str().unwrap_or("");
         let _ = writeln!(w, "{}", p.id);
-        if let Some(wt) = &p.remove_worktree {
-            let _ = writeln!(w, "  worktree  {wt}{}", if yes { "  removed" } else { "" });
-            if yes {
-                git(Path::new(repo), &["worktree", "unlock", wt]);
-                git(
-                    Path::new(repo),
-                    &["worktree", "remove", "--force", "--force", wt],
-                );
-                let _ = std::fs::remove_dir_all(wt);
-                git(Path::new(repo), &["worktree", "prune"]);
-            }
-        }
-        if let Some((b, why)) = &p.delete_branch {
-            let _ = writeln!(
-                w,
-                "  branch    {b} ({why}){}",
-                if yes { "  deleted" } else { "" }
-            );
-            if yes {
-                git(Path::new(repo), &["branch", "-D", b]);
-            }
-        }
+        carry_out(w, repo, base, p, yes);
     }
-    if !yes {
+    if !yes && !plans.is_empty() {
         let _ = writeln!(
             w,
-            "\nThis was a preview. Run `pipishrimp relay-clean --yes` to do it. Branches that hold work you have not merged are never deleted."
+            "\nThis was a preview. Run `pipishrimp relay-clean --yes` to do it. Branches that hold work you have not merged are never deleted. Worktrees with uncommitted changes are kept, and so are their branches."
         );
     }
     0
@@ -129,6 +352,7 @@ pub fn run<W: Write>(w: &mut W, root: &Path, older_than_days: u64, yes: bool) ->
 mod tests {
     use super::*;
     use crate::relay_log::RunLog;
+    use pipishrimp_core::external::git;
     use serde_json::json;
 
     fn g(dir: &Path, a: &[&str]) -> String {
@@ -262,5 +486,727 @@ mod tests {
         assert!(wa.exists());
         assert!(g(r.path(), &["branch", "--list", "relay/*"]).contains("relay/1-1-0"));
         assert!(String::from_utf8(out).unwrap().contains("preview"));
+    }
+
+    /// A run that was not finished. `pid` of `None` removes the pid `create` recorded.
+    fn open_record(
+        root: &Path,
+        repo: &Path,
+        branch: &str,
+        worktree: &str,
+        days: u64,
+        pid: Option<u64>,
+    ) {
+        let base = g(repo, &["rev-parse", "main"]).trim().to_string();
+        let l = RunLog::create(
+            root,
+            branch,
+            json!({
+                "repo": repo.display().to_string(),
+                "base": base,
+                "branch": branch,
+                "worktree": worktree,
+            }),
+        )
+        .unwrap();
+        let p = l.dir().join("run.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        v["started"] = json!(now().saturating_sub(days * 86_400));
+        v["finished"] = json!(false);
+        match pid {
+            Some(pid) => v["pid"] = json!(pid),
+            None => {
+                v.as_object_mut().unwrap().remove("pid");
+            }
+        }
+        std::fs::write(p, v.to_string()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dead_unfinished_run_is_cleaned_once_it_is_old_enough() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let wa = tmp.path().join("wa");
+        g(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/1-1-0",
+                wa.to_str().unwrap(),
+                "main",
+            ],
+        );
+        open_record(
+            root.path(),
+            r.path(),
+            "relay/1-1-0",
+            wa.to_str().unwrap(),
+            10,
+            Some(0x7fff_fff0),
+        );
+        let plans = plan(root.path(), 3);
+        assert_eq!(plans.len(), 1, "{plans:?}");
+        assert!(plans[0].remove_worktree.is_some());
+
+        // Same run, but started just now: still too recent.
+        let p = root.path().join("relay-1-1-0/run.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        v["started"] = json!(now());
+        std::fs::write(p, v.to_string()).unwrap();
+        assert!(plan(root.path(), 3).is_empty());
+    }
+
+    #[test]
+    fn an_unfinished_run_with_an_unknown_process_is_not_cleaned() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let wa = tmp.path().join("wa");
+        g(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/4-4-0",
+                wa.to_str().unwrap(),
+                "main",
+            ],
+        );
+        open_record(
+            root.path(),
+            r.path(),
+            "relay/4-4-0",
+            wa.to_str().unwrap(),
+            10,
+            None,
+        );
+        assert!(
+            plan(root.path(), 3).is_empty(),
+            "cannot tell if it is alive, so it stays"
+        );
+        assert!(wa.exists());
+    }
+
+    fn branch_at_main(repo: &Path, branch: &str) {
+        g(repo, &["branch", branch, "main"]);
+    }
+
+    #[test]
+    fn uncommitted_changes_keep_the_worktree_and_the_branch_and_are_named() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let wa = tmp.path().join("wa");
+        g(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/1-1-0",
+                wa.to_str().unwrap(),
+                "main",
+            ],
+        );
+        // Died before the checkpoint commit. The branch is still at base; this file is the only copy.
+        std::fs::write(wa.join("agent.rs"), "fn f() {}\n").unwrap();
+        record(
+            root.path(),
+            r.path(),
+            "relay/1-1-0",
+            wa.to_str().unwrap(),
+            10,
+        );
+        assert!(
+            plan(root.path(), 3).is_empty(),
+            "a dirty worktree is not scheduled"
+        );
+        let mut out = Vec::new();
+        run(&mut out, root.path(), 3, true);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains(wa.to_str().unwrap()) && text.contains("uncommitted changes"),
+            "{text}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wa.join("agent.rs")).unwrap(),
+            "fn f() {}\n"
+        );
+        assert!(
+            g(r.path(), &["branch", "--list", "relay/*"]).contains("relay/1-1-0"),
+            "the branch stays with the worktree"
+        );
+    }
+
+    #[test]
+    fn ignored_build_output_does_not_keep_a_worktree() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        std::fs::write(r.path().join(".gitignore"), "build.out\n").unwrap();
+        g(r.path(), &["add", "-A"]);
+        g(r.path(), &["commit", "-q", "-m", "ignore"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let wa = tmp.path().join("wa");
+        g(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/1-1-0",
+                wa.to_str().unwrap(),
+                "main",
+            ],
+        );
+        std::fs::write(wa.join("build.out"), "binary\n").unwrap();
+        record(
+            root.path(),
+            r.path(),
+            "relay/1-1-0",
+            wa.to_str().unwrap(),
+            10,
+        );
+        let mut out = Vec::new();
+        run(&mut out, root.path(), 3, true);
+        assert!(!wa.exists(), "ignored files are not changes");
+        assert!(!g(r.path(), &["branch", "--list", "relay/*"]).contains("relay/1-1-0"));
+        assert!(!String::from_utf8(out).unwrap().contains("kept"));
+    }
+
+    #[test]
+    fn a_worktree_git_cannot_read_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        branch_at_main(r.path(), "relay/9-9-0");
+        let tmp = tempfile::tempdir().unwrap();
+        let wa = tmp.path().join("wa");
+        std::fs::create_dir(&wa).unwrap();
+        std::fs::write(wa.join("only-copy.rs"), "fn kept() {}\n").unwrap();
+        record(
+            root.path(),
+            r.path(),
+            "relay/9-9-0",
+            wa.to_str().unwrap(),
+            10,
+        );
+        assert!(plan(root.path(), 3).is_empty());
+        let mut out = Vec::new();
+        run(&mut out, root.path(), 3, false);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains(wa.to_str().unwrap()) && text.contains("could not read the worktree"),
+            "{text}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wa.join("only-copy.rs")).unwrap(),
+            "fn kept() {}\n"
+        );
+        assert!(g(r.path(), &["branch", "--list", "relay/*"]).contains("relay/9-9-0"));
+    }
+
+    #[test]
+    fn commits_only_on_a_detached_head_keep_the_worktree_and_the_branch() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let wa = tmp.path().join("wa");
+        g(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/1-1-0",
+                wa.to_str().unwrap(),
+                "main",
+            ],
+        );
+        g(&wa, &["checkout", "-q", "--detach"]);
+        std::fs::write(wa.join("c.rs"), "fn c() {}\n").unwrap();
+        g(&wa, &["add", "-A"]);
+        g(&wa, &["commit", "-q", "-m", "stray"]);
+        record(
+            root.path(),
+            r.path(),
+            "relay/1-1-0",
+            wa.to_str().unwrap(),
+            10,
+        );
+        assert!(
+            plan(root.path(), 3).is_empty(),
+            "the commit is not on the relay branch"
+        );
+        let mut out = Vec::new();
+        run(&mut out, root.path(), 3, true);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains(wa.to_str().unwrap())
+                && text.contains("detached HEAD has commits not on any branch"),
+            "{text}"
+        );
+        assert!(wa.join("c.rs").is_file());
+        assert!(g(r.path(), &["branch", "--list", "relay/*"]).contains("relay/1-1-0"));
+    }
+
+    #[test]
+    fn a_change_after_planning_is_checked_again_before_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let wa = tmp.path().join("wa");
+        g(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/1-1-0",
+                wa.to_str().unwrap(),
+                "main",
+            ],
+        );
+        record(
+            root.path(),
+            r.path(),
+            "relay/1-1-0",
+            wa.to_str().unwrap(),
+            10,
+        );
+        let plans = plan(root.path(), 3);
+        assert_eq!(plans.len(), 1);
+        assert!(plans[0].remove_worktree.is_some());
+        assert!(plans[0].delete_branch.is_some());
+        // Landed after plan() and before the delete. The second check has to see it.
+        std::fs::write(wa.join("late.rs"), "fn late() {}\n").unwrap();
+        let all = runs(root.path());
+        let mut out = Vec::new();
+        let repo = all[0]["repo"].as_str().unwrap();
+        let base = all[0]["base"].as_str().unwrap();
+        carry_out(&mut out, repo, base, &plans[0], true);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains(wa.to_str().unwrap()) && text.contains("uncommitted changes"),
+            "{text}"
+        );
+        assert!(wa.join("late.rs").is_file());
+        assert!(g(r.path(), &["branch", "--list", "relay/*"]).contains("relay/1-1-0"));
+    }
+
+    #[test]
+    fn a_worktree_that_vanished_after_planning_does_not_keep_the_branch() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let wa = tmp.path().join("wa");
+        g(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/1-1-0",
+                wa.to_str().unwrap(),
+                "main",
+            ],
+        );
+        record(
+            root.path(),
+            r.path(),
+            "relay/1-1-0",
+            wa.to_str().unwrap(),
+            10,
+        );
+        let plans = plan(root.path(), 3);
+        assert_eq!(plans.len(), 1, "{plans:?}");
+        std::fs::remove_dir_all(&wa).unwrap();
+        let all = runs(root.path());
+        let mut out = Vec::new();
+        carry_out(
+            &mut out,
+            all[0]["repo"].as_str().unwrap(),
+            all[0]["base"].as_str().unwrap(),
+            &plans[0],
+            true,
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            !text.contains("could not read") && !text.contains("kept"),
+            "{text}"
+        );
+        assert!(
+            !g(r.path(), &["branch", "--list", "relay/*"]).contains("relay/1-1-0"),
+            "the directory is gone, so the empty branch goes too"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dead_unfinished_run_with_uncommitted_work_is_not_cleaned() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let wa = tmp.path().join("wa");
+        g(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/1-1-0",
+                wa.to_str().unwrap(),
+                "main",
+            ],
+        );
+        std::fs::write(wa.join("half.rs"), "fn half() {}\n").unwrap();
+        open_record(
+            root.path(),
+            r.path(),
+            "relay/1-1-0",
+            wa.to_str().unwrap(),
+            10,
+            Some(0x7fff_fff0),
+        );
+        assert!(plan(root.path(), 3).is_empty());
+        let mut out = Vec::new();
+        run(&mut out, root.path(), 3, true);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("uncommitted changes"), "{text}");
+        assert_eq!(
+            std::fs::read_to_string(wa.join("half.rs")).unwrap(),
+            "fn half() {}\n"
+        );
+        assert!(g(r.path(), &["branch", "--list", "relay/*"]).contains("relay/1-1-0"));
+    }
+
+    #[test]
+    fn a_refused_worktree_remove_does_not_delete_the_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        branch_at_main(r.path(), "relay/1-1-0");
+        // A real checkout, but not a worktree of `r`. `worktree remove` refuses it.
+        // It has a tracked file, so it is not a leftover of ignored build output.
+        let other = repo();
+        record(
+            root.path(),
+            r.path(),
+            "relay/1-1-0",
+            other.path().to_str().unwrap(),
+            10,
+        );
+        let plans = plan(root.path(), 3);
+        assert!(
+            plans.iter().any(|p| p.remove_worktree.is_some()),
+            "{plans:?}"
+        );
+        let mut out = Vec::new();
+        run(&mut out, root.path(), 3, true);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains(other.path().to_str().unwrap())
+                && text.contains("git worktree remove refused"),
+            "{text}"
+        );
+        assert!(other.path().join("a").is_file(), "the directory stays");
+        assert!(
+            g(r.path(), &["branch", "--list", "relay/*"]).contains("relay/1-1-0"),
+            "the branch stays while the directory stays"
+        );
+    }
+
+    #[test]
+    fn a_forgotten_directory_of_only_ignored_files_can_be_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        branch_at_main(r.path(), "relay/1-1-0");
+        // Not a worktree of `r`, so `git worktree remove` there refuses it. Empty tree: the
+        // only file is ignored, and `.git` is a pointer rather than a private object store.
+        let objects = tempfile::tempdir().unwrap();
+        g(objects.path(), &["init", "-q", "-b", "main"]);
+        g(objects.path(), &["config", "user.email", "t@t"]);
+        g(objects.path(), &["config", "user.name", "t"]);
+        g(
+            objects.path(),
+            &["commit", "-q", "--allow-empty", "-m", "empty"],
+        );
+        // `info/exclude` is not always the file a linked worktree reads. `core.excludesFile`
+        // is in the shared config, so status in the worktree sees the same rule.
+        let exclude = objects.path().join("exclude.list");
+        std::fs::write(&exclude, "build.out\n").unwrap();
+        g(
+            objects.path(),
+            &["config", "core.excludesFile", exclude.to_str().unwrap()],
+        );
+        std::fs::create_dir_all(objects.path().join(".git/info")).unwrap();
+        std::fs::write(objects.path().join(".git/info/exclude"), "build.out\n").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        // On a branch, not detached: the empty commit is on `side`, so the stray-commit
+        // rule does not apply. The directory is still not a worktree of `r`.
+        g(
+            objects.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "side",
+                left.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        std::fs::write(left.join("build.out"), "obj\n").unwrap();
+        assert!(left.join(".git").is_file(), "worktree add did not run");
+        let status = git_cmd(&left, &["status", "--porcelain", "--untracked-files=all"]);
+        assert_eq!(
+            hold_reason(&left),
+            None,
+            "ignored build output is not a change: {status:?}"
+        );
+        assert_eq!(only_ignored_files(&left), Some(true), "{status:?}");
+        assert_eq!(git_lists_worktree(r.path(), &left), Some(false));
+        record(
+            root.path(),
+            r.path(),
+            "relay/1-1-0",
+            left.to_str().unwrap(),
+            10,
+        );
+        let mut out = Vec::new();
+        run(&mut out, root.path(), 3, true);
+        assert!(
+            !left.exists(),
+            "only ignored files, and {} does not know this worktree: {}",
+            r.path().display(),
+            String::from_utf8_lossy(&out)
+        );
+        assert!(
+            objects.path().join(".git").is_dir(),
+            "the other repository stays"
+        );
+        assert!(!g(r.path(), &["branch", "--list", "relay/*"]).contains("relay/1-1-0"));
+    }
+
+    #[test]
+    fn huge_days_does_not_overflow_or_clean_anything() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let wa = tmp.path().join("wa");
+        g(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/1-1-0",
+                wa.to_str().unwrap(),
+                "main",
+            ],
+        );
+        record(
+            root.path(),
+            r.path(),
+            "relay/1-1-0",
+            wa.to_str().unwrap(),
+            10,
+        );
+        let huge = u64::MAX / 86_400 + 1;
+        assert!(plan(root.path(), huge).is_empty());
+        assert!(wa.exists());
+    }
+
+    #[test]
+    fn branch_checks_do_not_walk_up_or_match_substrings() {
+        assert!(!merged_lists_branch(
+            "warning: refname 'relay/1-1-0' is ambiguous\n",
+            "relay/1-1-0"
+        ));
+        assert!(!merged_lists_branch("  relay/1-1-0-extra\n", "relay/1-1-0"));
+        assert!(merged_lists_branch("* relay/1-1-0\n", "relay/1-1-0"));
+        assert!(merged_lists_branch("+ relay/1-1-0\n", "relay/1-1-0"));
+        assert!(merged_lists_branch("  relay/1-1-0\n", "relay/1-1-0"));
+
+        let root = tempfile::tempdir().unwrap();
+        let parent = repo();
+        branch_at_main(parent.path(), "relay/1-1-0");
+        let child = parent.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        let base = g(parent.path(), &["rev-parse", "main"]).trim().to_string();
+        let mut l = RunLog::create(
+            root.path(),
+            "relay/1-1-0",
+            json!({
+                "repo": child.display().to_string(),
+                "base": base,
+                "branch": "relay/1-1-0",
+                "worktree": "/nonexistent",
+            }),
+        )
+        .unwrap();
+        l.finish(true);
+        let p = l.dir().join("run.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        v["started"] = json!(now() - 10 * 86_400);
+        std::fs::write(p, v.to_string()).unwrap();
+
+        assert!(plan(root.path(), 3).is_empty());
+    }
+
+    #[test]
+    fn carry_out_rechecks_branch_and_reports_delete_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let wa = tmp.path().join("wa");
+        g(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/1-1-0",
+                wa.to_str().unwrap(),
+                "main",
+            ],
+        );
+        record(
+            root.path(),
+            r.path(),
+            "relay/1-1-0",
+            wa.to_str().unwrap(),
+            10,
+        );
+        let plans = plan(root.path(), 3);
+        assert_eq!(plans.len(), 1);
+        assert!(plans[0].delete_branch.is_some());
+        // New commit landed on the branch after planning; worktree is clean.
+        std::fs::write(wa.join("new.rs"), "fn new() {}\n").unwrap();
+        g(&wa, &["add", "-A"]);
+        g(&wa, &["commit", "-q", "-m", "late commit"]);
+        let all = runs(root.path());
+        let mut out = Vec::new();
+        carry_out(
+            &mut out,
+            all[0]["repo"].as_str().unwrap(),
+            all[0]["base"].as_str().unwrap(),
+            &plans[0],
+            true,
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("kept") && !text.contains("deleted"), "{text}");
+        assert!(g(r.path(), &["branch", "--list", "relay/*"]).contains("relay/1-1-0"));
+
+        // Merged branch checked out in main repo: `git branch -D` fails and must not say deleted.
+        let root2 = tempfile::tempdir().unwrap();
+        let r2 = repo();
+        g(r2.path(), &["checkout", "-q", "-b", "relay/2-2-0"]);
+        record(root2.path(), r2.path(), "relay/2-2-0", "/nonexistent", 10);
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, root2.path(), 3, true), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("could not delete") && !text.contains("deleted"),
+            "{text}"
+        );
+        assert!(g(r2.path(), &["branch", "--list", "relay/*"]).contains("relay/2-2-0"));
+    }
+
+    #[test]
+    fn a_locked_worktree_and_its_branch_are_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let wa = tmp.path().join("wa");
+        g(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/1-1-0",
+                wa.to_str().unwrap(),
+                "main",
+            ],
+        );
+        g(
+            r.path(),
+            &["worktree", "lock", "--reason", "keep", wa.to_str().unwrap()],
+        );
+        record(
+            root.path(),
+            r.path(),
+            "relay/1-1-0",
+            wa.to_str().unwrap(),
+            10,
+        );
+        assert!(plan(root.path(), 3).is_empty());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, root.path(), 3, true), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains(wa.to_str().unwrap()) && text.contains("(locked)"),
+            "{text}"
+        );
+        assert!(wa.exists());
+        assert!(g(r.path(), &["branch", "--list", "relay/*"]).contains("relay/1-1-0"));
+    }
+
+    #[test]
+    fn an_interrupted_run_is_cleaned_even_when_its_pid_matches_a_live_process() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let wa = tmp.path().join("wa");
+        g(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/5-5-0",
+                wa.to_str().unwrap(),
+                "main",
+            ],
+        );
+        open_record(
+            root.path(),
+            r.path(),
+            "relay/5-5-0",
+            wa.to_str().unwrap(),
+            10,
+            Some(u64::from(std::process::id())),
+        );
+        let p = root.path().join("relay-5-5-0/run.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        v["interrupted"] = json!(true);
+        std::fs::write(p, v.to_string()).unwrap();
+        let plans = plan(root.path(), 3);
+        assert_eq!(plans.len(), 1, "{plans:?}");
+    }
+
+    #[test]
+    fn unreadable_runs_dir_returns_error_code_2() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("not-a-dir");
+        std::fs::write(&file, "").unwrap();
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, &file, 3, false), 2);
     }
 }
