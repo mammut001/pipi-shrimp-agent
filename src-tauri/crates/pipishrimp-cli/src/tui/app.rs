@@ -2644,8 +2644,8 @@ mod export_tests {
                 let call = json!({"id": "c1", "name": "read_file", "arguments": "{}"});
                 let messages = json!([
                     {"role": "user", "content": "the first question"},
-                    {"role": "assistant", "content": "", "tool_calls": [call]},
-                    {"role": "tool", "content": "x", "tool_call_id": "c1"},
+                    {"role": "assistant", "content": "", "toolCalls": [call]},
+                    {"role": "tool", "content": "x", "toolCallId": "c1"},
                     {"role": "assistant", "content": "the whole answer"},
                     {"role": "user", "content": "a new question"},
                 ]);

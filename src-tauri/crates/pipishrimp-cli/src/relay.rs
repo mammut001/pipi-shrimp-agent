@@ -2771,14 +2771,12 @@ mod tests {
         let bin = tempfile::tempdir().unwrap();
         let rec = tempfile::tempdir().unwrap();
         let retry = r#"{"type":"retry","message":"rate limit reached, resets at 5pm"}"#;
-        let stopped = r#"{"type":"result","is_error":true,"result":"stopped"}"#;
         script(
             bin.path(),
             "agy",
             &format!(
-                "{}\n{}\necho x >> {}/starts.txt\nsleep 30",
+                "{}\necho x >> {}/starts.txt\nsleep 30",
                 echo_json(retry),
-                echo_json(stopped),
                 rec.path().display()
             ),
         );
