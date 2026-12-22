@@ -191,10 +191,25 @@ function flush(): void {
 }
 function onCoreEvent(e: CoreEvent): void {
   queue.push(e);
+  // A hidden window gets no frames, and the queue and the goal loop go on from the flush. A frame
+  // may already be waiting, so this comes before the check.
+  if (isTerminalEvent(e) || (typeof document !== 'undefined' && document.hidden)) setTimeout(flush, 0);
   if (flushScheduled) return;
   flushScheduled = true;
   if (typeof requestAnimationFrame === 'function') requestAnimationFrame(flush);
   else setTimeout(flush, 0);
+}
+/** Events from the client; the only synthetic ones (seq -1) end a turn that has no stream. */
+function onClientEvent(e: CoreEvent): void {
+  if (e.type !== 'error' || e.seq !== -1) return onCoreEvent(e);
+  flush();
+  const chat = get().chats[e.sessionId];
+  if (!sending.has(e.sessionId) && chat?.busy && chat.turnId === e.turnId) return onCoreEvent(e);
+  useOrchestratorStore.getState().applyEvent(e);
+  // The send in progress keeps the chat: only forget the lost turn, or a refusal would stay busy.
+  if (sending.has(e.sessionId)) {
+    updateChat(e.sessionId, (c) => ({ ...c, turnId: c.turnId === e.turnId ? null : c.turnId, lastDoneTurnId: e.turnId }));
+  }
 }
 /** Tests: apply queued events now. */
 export const flushEvents = flush;
@@ -290,7 +305,7 @@ async function connect(injected?: { host: Host }): Promise<void> {
     host = injected?.host ?? host ?? (await getHost());
     if (!client) {
       client = new CoreClient(host.transport, { client: 'desktop' });
-      client.onEvent(onCoreEvent);
+      client.onEvent(onClientEvent);
     }
     await loadProvider();
     const info = await client.start();
@@ -475,6 +490,8 @@ async function sendTurn(display: string, prompt: string, opts: SendOptions = {})
     busy: !!ch.turnId && ch.turnId !== ch.lastDoneTurnId,
     status: null,
     blocks: ch.blocks.filter((b) => b !== bubble),
+    // The blocks after the bubble move down, those of a turn still running among them.
+    turnStart: ch.blocks.some((b) => b === bubble) ? ch.turnStart - 1 : ch.turnStart,
   });
   const unsent = opts.step ? opts.step.map((q) => q.text) : [display];
   const c = getClient();
@@ -487,6 +504,9 @@ async function sendTurn(display: string, prompt: string, opts: SendOptions = {})
       const model = get().model ?? undefined;
       if (send.stop) {
         updateChat(sessionId, (ch) => giveBack(withdraw(ch), unsent));
+        // Typed after Stop: no turn will end to send it.
+        sending.delete(sessionId);
+        await drainQueue(sessionId);
         return;
       }
       stream = await c.sendTurn({
@@ -497,11 +517,15 @@ async function sendTurn(display: string, prompt: string, opts: SendOptions = {})
         ...(systemPrompt ? { systemPrompt } : {}),
       });
     } catch (err) {
-      if (err instanceof CoreRpcError && err.code === ERROR_CODES.SESSION_BUSY) {
-        updateChat(sessionId, (ch) => holdBack(withdraw(ch), item, opts.step, true));
+      // The code also means "locked by another process": no event of ours would ever end that wait.
+      if (err instanceof CoreRpcError && err.code === ERROR_CODES.SESSION_BUSY && err.message.includes('already has a running turn')) {
+        updateChat(sessionId, (ch) =>
+          send.stop ? giveBack(withdraw(ch), unsent) : holdBack(withdraw(ch), item, opts.step, true),
+        );
         sending.delete(sessionId);
         // The turn that was in the way may have ended while we were asking.
         if (send.ended) await afterTurn(sessionId);
+        else if (send.stop) await drainQueue(sessionId);
         return;
       }
       updateChat(sessionId, (ch) => {
@@ -785,10 +809,11 @@ export async function runCommand(name: string, arg: string, typed: string): Prom
       case 'compact': {
         if (!session) return say('nothing to compact yet');
         await ensureProvider();
-        // A message sent during the compaction was refused and queued.
+        // A message or goal step sent during the compaction was refused and held back.
+        const id = session.sessionId;
         const r = await getClient()
-          .compact(session.sessionId, arg || undefined)
-          .finally(() => setTimeout(() => void drainQueue(session.sessionId), 0));
+          .compact(id, arg || undefined)
+          .finally(() => setTimeout(() => void (sending.has(id) || afterTurn(id)), 0));
         return say(
           r.compacted
             ? `context compacted: ~${r.beforeTokens} -> ~${r.afterTokens} tokens (${r.summarizedMessages} messages summarised)`

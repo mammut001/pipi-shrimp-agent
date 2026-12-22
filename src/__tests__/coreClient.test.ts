@@ -179,6 +179,18 @@ describe('CoreClient', () => {
     expect(seen.some((e) => e.sessionId === 'w1' && e.type === 'text_delta')).toBe(true);
   });
 
+  it('replays a turn that has no stream on events_lagged, and reports it when truncated', async () => {
+    const { t, client } = setup();
+    await client.start();
+    const seen: CoreEvent[] = [];
+    client.onEvent((e) => seen.push(e));
+    t.emit(ev(1, { type: 'text_delta', content: 'a' }, 'auto1'));
+    t.handlers['events.replay'] = () => ({ events: [], truncated: true });
+    t.emit({ type: 'events_lagged' });
+    await tick();
+    expect(seen[seen.length - 1]).toMatchObject({ type: 'error', turnId: 'auto1', seq: -1 });
+  });
+
   it('initialize sends the version range and keeps the result; listModels wraps models.list', async () => {
     const { t, client } = setup();
     t.handlers.initialize = () => ({ protocolVersion: 1, minProtocolVersion: 1, maxProtocolVersion: 1, schemaVersion: 8, coreVersion: '0.1.0', tools: [] });

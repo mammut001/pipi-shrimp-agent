@@ -106,6 +106,8 @@ export class CoreClient {
   private stopping = false;
   private readonly lastSeq = new Map<string, number>();
   private readonly activeWorkers = new Map<string, { agentSessionId: string; parentSessionId: string }>();
+  /** sessionId -> turn seen running; a turn the core started itself has no collector. */
+  private readonly openTurns = new Map<string, string>();
   private readonly collectors = new Set<Collector>();
   private readonly listeners = new Set<(e: CoreEvent) => void>();
   private readonly unsubs: Array<() => void> = [];
@@ -156,6 +158,7 @@ export class CoreClient {
     this.ready = null;
     for (const c of [...this.collectors]) this.failCollector(c, 'core client stopped');
     this.activeWorkers.clear();
+    this.openTurns.clear();
     await this.transport.stop();
   }
 
@@ -336,12 +339,18 @@ export class CoreClient {
     const last = this.lastSeq.get(e.sessionId) ?? 0;
     if (typeof e.seq === 'number' && e.seq <= last) return; // duplicate (live vs replay)
     this.lastSeq.set(e.sessionId, e.seq);
+    if (e.turnId) {
+      if (isTerminalEvent(e)) this.openTurns.delete(e.sessionId);
+      else this.openTurns.set(e.sessionId, e.turnId);
+    }
     if (e.type === 'agent_started') {
       this.activeWorkers.set(e.agentId, {
         agentSessionId: e.agentSessionId,
         parentSessionId: e.parentSessionId || e.sessionId,
       });
     } else if (e.type === 'agent_finished') {
+      const worker = this.activeWorkers.get(e.agentId);
+      if (worker) this.openTurns.delete(worker.agentSessionId);
       this.activeWorkers.delete(e.agentId);
     }
     for (const cb of this.listeners) cb(e);
@@ -353,7 +362,7 @@ export class CoreClient {
   }
 
   private activeSessionIds(): string[] {
-    const ids = new Set<string>();
+    const ids = new Set<string>(this.openTurns.keys());
     for (const c of this.collectors) ids.add(c.sessionId);
     for (const w of this.activeWorkers.values()) ids.add(w.agentSessionId);
     return [...ids];
@@ -386,7 +395,17 @@ export class CoreClient {
     }
   }
 
+  /** A lost turn without a collector: only the listeners can hear that it is over. */
+  private failOpenTurn(sessionId: string, message: string): void {
+    const turnId = this.openTurns.get(sessionId);
+    if (!turnId) return;
+    this.openTurns.delete(sessionId);
+    if ([...this.collectors].some((c) => c.sessionId === sessionId && c.turnId === turnId)) return;
+    for (const cb of this.listeners) cb({ sessionId, turnId, seq: -1, type: 'error', error: message });
+  }
+
   private failSession(sessionId: string, message: string): void {
+    this.failOpenTurn(sessionId, message);
     for (const c of [...this.collectors]) {
       if (c.sessionId === sessionId) this.failCollector(c, message);
     }
@@ -421,6 +440,7 @@ export class CoreClient {
         this.ready = null;
       }
     }
+    for (const id of [...this.openTurns.keys()]) this.failOpenTurn(id, `${reason}; reconnect failed`);
     for (const c of [...this.collectors]) this.failCollector(c, `${reason}; reconnect failed`);
     this.activeWorkers.clear();
     this.lastSeq.clear();
@@ -442,7 +462,7 @@ export class CoreClient {
           continue;
         }
         for (const ev of res.events) this.dispatch(ev);
-        if ([...this.collectors].some((c) => c.sessionId === sessionId && c.turnId)) {
+        if (this.openTurns.has(sessionId) || [...this.collectors].some((c) => c.sessionId === sessionId && c.turnId)) {
           const resumed = await this.rawRequest('session.resume', { sessionId });
           lost = resumed.lastSeq < (this.lastSeq.get(sessionId) ?? 0);
         }

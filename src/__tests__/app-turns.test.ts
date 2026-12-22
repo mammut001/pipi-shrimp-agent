@@ -182,6 +182,136 @@ it('any other refusal hands the text back', async () => {
   expect(takeReturned()).toBe('hello');
 });
 
+/** Holds `context --prompt` until the returned function is called. */
+const holdContext = () => {
+  let open!: () => void;
+  contextGate = new Promise<void>((r) => (open = r));
+  return () => {
+    contextGate = null;
+    open();
+  };
+};
+
+it('a session locked by another process is refused with the reason, not queued', async () => {
+  const message = 'session s1 is running in another pipishrimp process';
+  t.handlers['turn.send'] = () => {
+    throw { code: -32001, message };
+  };
+  await submit('fix the test');
+  const chat = currentChat()!;
+  expect(chat.queued).toEqual([]);
+  expect(chat.blocks.at(-1)).toEqual({ kind: 'error', text: message });
+  expect(takeReturned()).toBe('fix the test');
+});
+
+it('the verdict of a turn that began while the goal step was being refused is read', async () => {
+  void submit('/goal tests pass');
+  await settle();
+  const open = holdContext();
+  await complete();
+  emit({ type: 'status_update', message: '1 agent result(s) delivered' }, 'auto3');
+  flushEvents();
+  t.handlers['turn.send'] = busyError;
+  open();
+  await settle();
+  t.handlers['turn.send'] = silentTurn;
+  emit({ type: 'text_delta', content: 'GOAL MET' }, 'auto3');
+  emit({ type: 'turn_complete' }, 'auto3');
+  await settle();
+  expect(currentChat()!.goal).toBeNull();
+  expect(sends()).toHaveLength(2);
+});
+
+it('a message typed after Stop, before turn.send, is sent', async () => {
+  const open = holdContext();
+  const done = submit('A');
+  await settle();
+  await cancel();
+  await submit('B');
+  open();
+  // `done` now also waits for the turn of B.
+  await settle();
+  expect(sends()).toEqual(['B']);
+  expect(takeReturned()).toBe('A');
+  await complete();
+  await done;
+});
+
+it('a message stopped while turn.send is refused as busy is handed back, not queued', async () => {
+  let refuse!: () => void;
+  const gate = new Promise<void>((r) => (refuse = r));
+  t.handlers['turn.send'] = async () => {
+    await gate;
+    busyError();
+  };
+  const done = submit('delete the old module');
+  await settle();
+  await cancel();
+  refuse();
+  await done;
+  expect(currentChat()!.queued).toEqual([]);
+  expect(currentChat()!.busy).toBe(false);
+  expect(takeReturned()).toBe('delete the old module');
+});
+
+it('a goal step refused because of /compact is retried after it', async () => {
+  let compacted!: () => void;
+  const gate = new Promise<void>((r) => (compacted = r));
+  t.handlers['session.compact'] = async () => {
+    await gate;
+    return { compacted: false, reason: 'short' };
+  };
+  void submit('/goal tests pass');
+  await settle();
+  const open = holdContext();
+  await complete();
+  const compact = submit('/compact');
+  await settle();
+  t.handlers['turn.send'] = busyError;
+  open();
+  await settle();
+  t.handlers['turn.send'] = silentTurn;
+  compacted();
+  await compact;
+  await settle();
+  expect(sends()).toHaveLength(3);
+  expect(currentChat()!.goal).toEqual({ condition: 'tests pass', turns: 2 });
+  await cancel();
+  await complete();
+});
+
+it('the queue follows a core-started turn while the window gets no frames', async () => {
+  const g = globalThis as { requestAnimationFrame?: unknown };
+  g.requestAnimationFrame = () => 0;
+  try {
+    emit({ type: 'text_delta', content: 'working' }, 'auto4');
+    flushEvents();
+    await submit('next');
+    emit({ type: 'turn_complete' }, 'auto4');
+    for (let i = 0; i < 20; i++) await tick();
+    expect(sends()).toEqual(['next']);
+  } finally {
+    delete g.requestAnimationFrame;
+    flushEvents();
+  }
+  await complete();
+});
+
+it('a core-started turn lost with the core ends, and the queue comes back', async () => {
+  t.handlers['events.replay'] = () => ({ events: [], truncated: false });
+  t.handlers['session.resume'] = () => ({ sessionId: 's1', session, messageCount: 0, lastSeq: 0 });
+  emit({ type: 'text_delta', content: 'working' }, 'auto5');
+  flushEvents();
+  await submit('after that');
+  t.exit({ code: 1 });
+  await new Promise((r) => setTimeout(r, 400));
+  await settle();
+  const chat = currentChat()!;
+  expect(chat.busy).toBe(false);
+  expect(chat.blocks.at(-1)).toMatchObject({ kind: 'error' });
+  expect(takeReturned()).toBe('after that');
+});
+
 it('reloading keeps a picked model for the same provider and drops it for a new one', async () => {
   useApp.setState({ model: 'picked' });
   await retry();
