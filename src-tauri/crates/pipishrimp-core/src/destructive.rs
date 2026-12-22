@@ -907,6 +907,76 @@ mod tests {
         command_reason(c)
     }
 
+    /// The command text comes from a model: no spelling of it may panic, and the check is quick.
+    #[test]
+    fn odd_commands_neither_panic_nor_take_long() {
+        const PARTS: &[&str] = &[
+            "git", "push", "clean", "rm", "-rf", "-", "--", "+", "+main", "-e", "-c", "sh", "bash", "eval", "env", "X=1",
+            "sudo", "'", "\"", "\\", "$'", "$(", ")", "`", "<<", "<<<", "EOF", "\n", " ", " ", " ", "|", "||", "&&", ";", "&",
+            ">", ">>", "2>&1", "<(", "{", "}", "~", "~/.bashrc", "/", "..", "é", "数据", "🦐", "\u{0}", "\t", "=", "*", "$HOME", "find", "-exec", "+", "{}", "xargs", "sed", "-i",
+        ];
+        let mut seed: u64 = 42;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let started = std::time::Instant::now();
+        for _ in 0..20_000 {
+            let len = 1 + next(24);
+            let c: String = (0..len).map(|_| PARTS[next(PARTS.len())]).collect();
+            let _ = command_reason(&c);
+        }
+        for c in [
+            "sh -c '".repeat(2000),
+            "$(".repeat(5000),
+            "a ".repeat(50_000),
+            "'\"".repeat(20_000),
+        ] {
+            let _ = command_reason(&c);
+        }
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn everyday_commands_are_not_asked_about() {
+        for c in [
+            "git status --short && git diff --stat",
+            "git log --oneline -5 | cat",
+            "git commit -m \"rm -rf the old cache; sudo is gone\"",
+            "git commit -m 'drop table users'",
+            "git push origin feature/x",
+            "git push -u origin HEAD",
+            "git checkout -b fix/x",
+            "git stash list",
+            "git clean -nfd",
+            "git restore --staged src/a.rs",
+            "cargo test -- --nocapture 2>&1 | tail -50",
+            "npm run build > build.log 2>&1",
+            "python3 -c \"print('rm -rf /')\"",
+            "grep -rn \"sudo\" docs",
+            "grep -rn 'git push --force' .",
+            "rg 'eval \\$\\(' src",
+            "bash -c \"echo hi && ls\"",
+            "sh -c 'cd src && python3 check.py'",
+            "find . -name '*.py' -exec grep -l foo {} +",
+            "find . -name '*.py' | xargs wc -l",
+            "cat <<'EOF' > notes.md\nrun sudo rm -rf build to clean\nEOF",
+            "echo 'use sudo' >> README.md",
+            "sed -n '1,20p' ~/.bashrc",
+            "sed -i 's/a/b/' src/main.rs",
+            "curl -s https://x.example/data.json | python3 -m json.tool",
+            "curl -s https://x.example/data.json | jq .",
+            "docker ps -a",
+            "kill -0 1234",
+            "make clean && make",
+            "awk '{ if ($1 > 3) print $2 }' data.txt",
+        ] {
+            assert_eq!(cmd(c), None, "{c}");
+        }
+    }
+
     #[test]
     fn flags_downloads_run_as_scripts_admin_rights_and_startup_files() {
         for c in [
