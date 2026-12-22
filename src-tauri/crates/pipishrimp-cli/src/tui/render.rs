@@ -14,7 +14,7 @@ use super::markdown;
 use super::panel;
 use super::state::{Block, ChatState, UsageReport};
 use super::tools::{
-    plugin_reply, prompt_summary, relative_to_cwd, result_preview, summarize_tool, truncate,
+    plugin_reply, prompt_summary, relative_to_cwd, result_preview_in, summarize_tool, truncate,
 };
 
 const TOOL_BODY_MAX_LINES: usize = 200;
@@ -42,6 +42,42 @@ pub fn wrap_text(s: &str, width: usize) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+/// Hard-wrap `s` to `width` display columns, keeping at most `max_lines` lines.
+/// Stops wrapping once `max_lines` lines are built so huge tool outputs do not allocate
+/// every wrapped line; returns `(lines, extra_lines, approx)`.
+fn wrap_text_limited(s: &str, width: usize, max_lines: usize) -> (Vec<String>, usize, bool) {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    let mut raw_iter = s.split('\n');
+    while let Some(raw) = raw_iter.next() {
+        if out.len() == max_lines {
+            let mut approx = raw.len() > width;
+            let mut extra = 1;
+            for r in raw_iter {
+                extra += 1;
+                approx |= r.len() > width;
+            }
+            return (out, extra, approx);
+        }
+        let mut cur = String::new();
+        let mut w = 0;
+        for ch in raw.chars() {
+            let cw = ch.width().unwrap_or(0);
+            if w + cw > width {
+                out.push(std::mem::take(&mut cur));
+                if out.len() == max_lines {
+                    return (out, 1 + raw_iter.count(), true);
+                }
+                w = 0;
+            }
+            cur.push(ch);
+            w += cw;
+        }
+        out.push(cur);
+    }
+    (out, 0, false)
 }
 
 fn push_wrapped(
@@ -91,6 +127,8 @@ pub fn scrollback_lines(
     busy: bool,
 ) -> Vec<Line<'static>> {
     let dim = Style::default().add_modifier(Modifier::DIM);
+    let cwd = std::env::current_dir().ok();
+    let cwd_str = cwd.as_deref().and_then(|p| p.to_str());
     let mut lines: Vec<Line<'static>> = Vec::new();
     for (i, b) in blocks.iter().enumerate() {
         let prev = i.checked_sub(1).map(|j| &blocks[j]);
@@ -193,12 +231,8 @@ pub fn scrollback_lines(
                     Some((_, false)) => ("✓", Color::Green),
                     Some((_, true)) => ("✗", Color::Red),
                 };
-                let cwd = std::env::current_dir().ok();
                 let summary = truncate(
-                    &relative_to_cwd(
-                        &summarize_tool(name, args),
-                        cwd.as_deref().and_then(|p| p.to_str()),
-                    ),
+                    &relative_to_cwd(&summarize_tool(name, args), cwd_str),
                     width.saturating_sub(4).max(8),
                 );
                 lines.push(Line::from(vec![
@@ -219,7 +253,7 @@ pub fn scrollback_lines(
                         lines.push(Line::from(Span::styled(
                             format!(
                                 "    ↳ {}",
-                                result_preview(content, width.saturating_sub(6).max(8))
+                                result_preview_in(content, width.saturating_sub(6).max(8), cwd_str)
                             ),
                             st,
                         )));
@@ -234,19 +268,21 @@ pub fn scrollback_lines(
                             dim
                         };
                         let reply = plugin_reply(content);
-                        let all = wrap_text(
+                        let (shown, extra, approx) = wrap_text_limited(
                             reply.as_deref().unwrap_or(content),
                             width.saturating_sub(4).max(1),
+                            TOOL_BODY_MAX_LINES,
                         );
-                        let extra = all.len().saturating_sub(TOOL_BODY_MAX_LINES);
-                        for l in all.into_iter().take(TOOL_BODY_MAX_LINES) {
+                        for l in shown {
                             lines.push(Line::from(Span::styled(format!("    {l}"), st)));
                         }
                         if extra > 0 {
-                            lines.push(Line::from(Span::styled(
-                                format!("    … {extra} more lines"),
-                                dim,
-                            )));
+                            let label = if approx {
+                                format!("    … {extra}+ more lines")
+                            } else {
+                                format!("    … {extra} more lines")
+                            };
+                            lines.push(Line::from(Span::styled(label, dim)));
                         }
                     }
                 }
@@ -625,16 +661,19 @@ fn draw_screen(f: &mut Frame, s: &ChatState) {
     let panel_lines = panel::panel_rows_for(s, area.width as usize, spare);
     let panel_h = panel_lines.len() as u16;
     let top_h = area.height.saturating_sub(fixed_h + panel_h + 1).max(1) as usize;
-    let lines = scrollback_lines(&s.blocks, area.width as usize, s.tick, s.busy);
+    let width = area.width as usize;
+    let lines = scrollback_lines(&s.blocks, width, s.tick, s.busy);
     let total = lines.len();
     let mut scroll = s.scroll.get();
     let prev_total = s.last_total.get();
-    if scroll > 0 && prev_total > 0 && total > prev_total {
+    let prev_width = s.last_width.get();
+    if scroll > 0 && prev_total > 0 && prev_width == width && total > prev_total {
         scroll += total - prev_total; // keep the user's place while output grows
     }
     scroll = scroll.min(total.saturating_sub(top_h));
     s.scroll.set(scroll);
     s.last_total.set(total);
+    s.last_width.set(width);
 
     let ind = indicator_line(s, scroll);
     let ind_h = ind.is_some() as u16;
@@ -1129,6 +1168,49 @@ mod tests {
         assert_eq!(s.scroll.get(), s.last_total.get() - s.view_h.get());
         s.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
         assert!(s.scroll.get() < s.last_total.get() - s.view_h.get());
+    }
+
+    #[test]
+    fn resizing_while_scrolled_up_does_not_add_wrapped_lines_to_scroll() {
+        let mut s = ChatState::default();
+        for i in 0..30 {
+            s.blocks.push(Block::Notice(format!(
+                "line{i} {}",
+                "word ".repeat(12)
+            )));
+        }
+        dump(&s, 80, 12);
+        let wide_total = s.last_total.get();
+        s.scroll.set(5);
+        dump(&s, 40, 12);
+        assert!(s.last_total.get() > wide_total);
+        assert_eq!(s.scroll.get(), 5);
+        assert_eq!(s.last_width.get(), 40);
+        // Same width with new output still keeps the scroll anchored.
+        let before = s.last_total.get();
+        s.blocks.push(Block::Notice("new tail line".into()));
+        dump(&s, 40, 12);
+        assert_eq!(s.scroll.get(), 5 + (s.last_total.get() - before));
+    }
+
+    #[test]
+    fn wrap_text_limited_stops_at_max_lines_and_counts_rest() {
+        assert_eq!(
+            wrap_text_limited("a\nb\nc", 10, 2),
+            (vec!["a".to_string(), "b".to_string()], 1, false)
+        );
+        assert_eq!(
+            wrap_text_limited("a\nb", 10, 2),
+            (vec!["a".to_string(), "b".to_string()], 0, false)
+        );
+        assert_eq!(
+            wrap_text_limited("abcdef", 2, 1),
+            (vec!["ab".to_string()], 1, true)
+        );
+        let (lines, extra, approx) = wrap_text_limited("abcdefghij\nx\ny", 4, 2);
+        assert_eq!(lines, vec!["abcd".to_string(), "efgh".to_string()]);
+        assert_eq!(extra, 3);
+        assert!(approx);
     }
 
     #[test]
