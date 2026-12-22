@@ -1423,8 +1423,15 @@ mod tests {
 
     #[tokio::test]
     async fn early_eof_includes_error_in_json_result_record() {
-        let (code, out, _, _) = run(vec![], PermissionMode::AllowAll, vec![], true).await;
-        assert_eq!(code, EXIT_FAILED);
+        let (t, _rec) = mock::spawn_closing(vec![text("half")]);
+        let (c, ev) = Client::connect(Box::new(t));
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let opts = RunOptions {
+            json: true,
+            ..RunOptions::new("go", PermissionMode::AllowAll)
+        };
+        assert_eq!(run_headless(c, ev, opts, &mut o, &mut e).await, EXIT_FAILED);
+        let out = String::from_utf8(o).unwrap();
         let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
         assert_eq!(last["status"], "failed");
         assert_eq!(last["isError"], true);
@@ -1447,7 +1454,7 @@ mod tests {
                 },
             ],
         ] {
-            let (t, _rec) = mock::spawn(script);
+            let (t, _rec) = mock::spawn_closing(script);
             let (c, ev) = Client::connect(Box::new(t));
             let (mut o, mut e) = (Vec::new(), Vec::new());
             let opts = RunOptions {

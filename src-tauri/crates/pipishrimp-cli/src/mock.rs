@@ -17,8 +17,20 @@ pub fn spawn(script: Vec<Event>) -> (DuplexTransport, Received) {
     spawn_sessions(script.into_iter().map(|e| (None, e)).collect())
 }
 
+/// Like [`spawn`], but the core goes away after the script, like one that crashed.
+pub fn spawn_closing(script: Vec<Event>) -> (DuplexTransport, Received) {
+    spawn_with(script.into_iter().map(|e| (None, e)).collect(), true)
+}
+
 /// Like [`spawn`], but an event may carry its own session id (a worker's events).
 pub fn spawn_sessions(script: Vec<(Option<String>, Event)>) -> (DuplexTransport, Received) {
+    spawn_with(script, false)
+}
+
+fn spawn_with(
+    script: Vec<(Option<String>, Event)>,
+    close_at_end: bool,
+) -> (DuplexTransport, Received) {
     let (client_end, server_end) = DuplexTransport::pair();
     let received: Received = Arc::default();
     let rec = received.clone();
@@ -75,6 +87,9 @@ pub fn spawn_sessions(script: Vec<(Option<String>, Event)>) -> (DuplexTransport,
                         if pause {
                             perm.notified().await;
                         }
+                    }
+                    if close_at_end {
+                        let _ = w.lock().await.shutdown().await;
                     }
                 });
             }
