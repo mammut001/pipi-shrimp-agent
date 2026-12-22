@@ -11,7 +11,7 @@ use std::path::Path;
 use pipishrimp_core::external::git;
 use serde_json::Value;
 
-use crate::relay_log::runs;
+use crate::relay_log::{alive, runs};
 
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -37,10 +37,13 @@ pub fn plan(root: &Path, older_than_days: u64) -> Vec<Plan> {
         else {
             continue;
         };
-        if r["finished"].as_bool() != Some(true)
-            || r["started"].as_u64().unwrap_or(u64::MAX) > cutoff
-        {
-            continue; // still running, or too recent to judge
+        let started = r["started"].as_u64().unwrap_or(u64::MAX);
+        if started > cutoff {
+            continue; // too recent to judge
+        }
+        // A dead process will not finish. Unknown (no pid, or not Unix) stays until we can tell.
+        if r["finished"].as_bool() != Some(true) && alive(&r) != Some(false) {
+            continue;
         }
         let repo = Path::new(repo);
         if !repo.is_dir() || !branch.starts_with("relay/") {
@@ -262,5 +265,111 @@ mod tests {
         assert!(wa.exists());
         assert!(g(r.path(), &["branch", "--list", "relay/*"]).contains("relay/1-1-0"));
         assert!(String::from_utf8(out).unwrap().contains("preview"));
+    }
+
+    /// A run that was not finished. `pid` of `None` removes the pid `create` recorded.
+    fn open_record(
+        root: &Path,
+        repo: &Path,
+        branch: &str,
+        worktree: &str,
+        days: u64,
+        pid: Option<u64>,
+    ) {
+        let base = g(repo, &["rev-parse", "main"]).trim().to_string();
+        let l = RunLog::create(
+            root,
+            branch,
+            json!({
+                "repo": repo.display().to_string(),
+                "base": base,
+                "branch": branch,
+                "worktree": worktree,
+            }),
+        )
+        .unwrap();
+        let p = l.dir().join("run.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        v["started"] = json!(now().saturating_sub(days * 86_400));
+        v["finished"] = json!(false);
+        match pid {
+            Some(pid) => v["pid"] = json!(pid),
+            None => {
+                v.as_object_mut().unwrap().remove("pid");
+            }
+        }
+        std::fs::write(p, v.to_string()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dead_unfinished_run_is_cleaned_once_it_is_old_enough() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let wa = tmp.path().join("wa");
+        g(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/1-1-0",
+                wa.to_str().unwrap(),
+                "main",
+            ],
+        );
+        open_record(
+            root.path(),
+            r.path(),
+            "relay/1-1-0",
+            wa.to_str().unwrap(),
+            10,
+            Some(0x7fff_fff0),
+        );
+        let plans = plan(root.path(), 3);
+        assert_eq!(plans.len(), 1, "{plans:?}");
+        assert!(plans[0].remove_worktree.is_some());
+
+        // Same run, but started just now: still too recent.
+        let p = root.path().join("relay-1-1-0/run.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        v["started"] = json!(now());
+        std::fs::write(p, v.to_string()).unwrap();
+        assert!(plan(root.path(), 3).is_empty());
+    }
+
+    #[test]
+    fn an_unfinished_run_with_an_unknown_process_is_not_cleaned() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let wa = tmp.path().join("wa");
+        g(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/4-4-0",
+                wa.to_str().unwrap(),
+                "main",
+            ],
+        );
+        open_record(
+            root.path(),
+            r.path(),
+            "relay/4-4-0",
+            wa.to_str().unwrap(),
+            10,
+            None,
+        );
+        assert!(
+            plan(root.path(), 3).is_empty(),
+            "cannot tell if it is alive, so it stays"
+        );
+        assert!(wa.exists());
     }
 }
