@@ -721,8 +721,8 @@ fn common_dir(dir: &Path) -> Option<PathBuf> {
 /// Which runs belong to the repository of the current directory.
 pub(crate) struct Here {
     common: Option<PathBuf>,
-    /// By recorded repo, so git runs once for each.
-    seen: HashMap<String, bool>,
+    /// By recorded repo, worktree and git directory, so git runs once for each.
+    seen: HashMap<[String; 3], bool>,
 }
 
 impl Here {
@@ -741,11 +741,21 @@ impl Here {
         let Some(common) = &self.common else {
             return false;
         };
-        let repo = run["repo"].as_str().unwrap_or("");
+        let key =
+            ["repo", "worktree", "git_dir"].map(|k| run[k].as_str().unwrap_or("").to_string());
         *self
             .seen
-            .entry(repo.to_string())
-            .or_insert_with(|| common_dir(Path::new(repo)).as_ref() == Some(common))
+            .entry(key)
+            .or_insert_with_key(|[repo, worktree, git_dir]| {
+                // The directory relay was started from may be gone (a removed linked worktree).
+                let recorded = if Path::new(repo).is_dir() {
+                    common_dir(Path::new(repo))
+                } else {
+                    common_dir(Path::new(worktree))
+                        .or_else(|| Path::new(git_dir).canonicalize().ok())
+                };
+                recorded.as_ref() == Some(common)
+            })
     }
 }
 
@@ -2047,6 +2057,23 @@ mod tests {
         assert!(own.contains("mine") && !own.contains("other"), "{own}");
         let outside = tempfile::tempdir().unwrap();
         assert_eq!(list(outside.path(), true).0, 2);
+    }
+
+    #[test]
+    fn here_finds_a_run_whose_starting_directory_is_gone() {
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "-q"]);
+        let gone = repo.path().join("removed").display().to_string();
+        let mut here = Here::new(repo.path());
+        assert!(!here.owns(&json!({"repo": gone})));
+        let git_dir = repo.path().join(".git").display().to_string();
+        assert!(here.owns(&json!({"repo": gone, "git_dir": git_dir})));
+        let worktree = repo.path().display().to_string();
+        assert!(here.owns(&json!({"repo": gone, "worktree": worktree})));
+        let other = tempfile::tempdir().unwrap();
+        git(other.path(), &["init", "-q"]);
+        let theirs = other.path().join(".git").display().to_string();
+        assert!(!here.owns(&json!({"repo": gone, "git_dir": theirs})));
     }
 
     #[test]

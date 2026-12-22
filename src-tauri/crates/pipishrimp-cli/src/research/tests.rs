@@ -590,6 +590,56 @@ fn a_new_eval_gets_a_new_baseline_and_its_own_experiment_budget() {
 }
 
 #[test]
+fn a_mistyped_eval_keeps_the_log_until_it_gives_a_number() {
+    let d = repo();
+    let mut b = brief();
+    b.patience = 1;
+    b.max_experiments = 2;
+    run(d.path(), &b, vec!["12", "9"]);
+    let before = load_log(d.path());
+
+    let mut typo = b.clone();
+    typo.metric_prefix = "METRlC".into();
+    let cancel = AtomicBool::new(false);
+    let err = run_loop(
+        d.path(),
+        &typo,
+        &Script(RefCell::new(vec![])),
+        &mut Vec::new(),
+        &cancel,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("baseline-new.log"), "{err}");
+    assert_eq!(load_log(d.path()), before);
+    assert!(state_dir(d.path()).join("eval-baseline.log").exists());
+
+    let (s, out) = run(d.path(), &b, vec![]);
+    assert_eq!(s.best, 12.0, "{out}");
+    assert!(!out.contains("baseline:"), "{out}");
+}
+
+#[test]
+fn going_back_to_an_earlier_metric_restores_its_log() {
+    let d = repo();
+    let mut b = brief();
+    b.patience = 1;
+    b.max_experiments = 2;
+    run(d.path(), &b, vec!["12", "9"]);
+    let before = load_log(d.path());
+
+    let mut wrong = b.clone();
+    wrong.direction = Direction::Min;
+    run(d.path(), &wrong, vec!["11"]);
+    assert_ne!(load_log(d.path()), before);
+
+    let (s, out) = run(d.path(), &b, vec![]);
+    assert_eq!(s.best, 12.0, "{out}");
+    assert_eq!(s.best_branch.as_deref(), Some("research/exp-1"));
+    assert!(!out.contains("baseline:"), "{out}");
+    assert_eq!(load_log(d.path()), before);
+}
+
+#[test]
 fn a_new_goal_keeps_the_best_and_restarts_patience() {
     let d = repo();
     let mut b = brief();

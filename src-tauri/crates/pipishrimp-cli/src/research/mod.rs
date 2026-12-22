@@ -196,7 +196,11 @@ pub fn load_brief(repo: &Path) -> Result<Brief> {
 }
 
 pub fn load_log(repo: &Path) -> Vec<Entry> {
-    std::fs::read_to_string(state_dir(repo).join("log.jsonl"))
+    read_log(&state_dir(repo).join("log.jsonl"))
+}
+
+fn read_log(path: &Path) -> Vec<Entry> {
+    std::fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
         .filter_map(|l| serde_json::from_str(l).ok())
@@ -613,6 +617,43 @@ fn best_of(log: &[Entry]) -> Option<(String, f64, Option<String>)> {
         })
 }
 
+/// The stamp of the newest archived log that was measured like the current brief and has a best.
+fn archived_log(dir: &Path, metric_id: &str) -> Option<u128> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|file| {
+            let name = file.ok()?.file_name().into_string().ok()?;
+            let stamp = name.strip_prefix("log-")?.strip_suffix(".jsonl")?;
+            stamp.parse::<u128>().ok()
+        })
+        .filter(|stamp| {
+            let log = read_log(&dir.join(format!("log-{stamp}.jsonl")));
+            log.iter()
+                .rev()
+                .find_map(|e| e.metric_id.as_deref())
+                .is_some_and(|id| id == metric_id)
+                && best_of(&log).is_some()
+        })
+        .max()
+}
+
+/// Undo [`archive_log`]: the log and its eval outputs get their old names back.
+fn restore_log(dir: &Path, stamp: u128) -> Result<()> {
+    let prefix = format!("old-{stamp}-");
+    for file in std::fs::read_dir(dir)? {
+        let file = file?;
+        let name = file.file_name().to_string_lossy().into_owned();
+        if let Some(original) = name.strip_prefix(&prefix) {
+            std::fs::rename(file.path(), dir.join(original))?;
+        }
+    }
+    std::fs::rename(
+        dir.join(format!("log-{stamp}.jsonl")),
+        dir.join("log.jsonl"),
+    )?;
+    Ok(())
+}
+
 /// Move a log whose numbers mean something else out of the way, with the eval outputs
 /// (`last_eval_tail` reads those). Returns the log's new name.
 fn archive_log(dir: &Path) -> Result<String> {
@@ -645,15 +686,24 @@ pub fn run_loop(
     std::fs::create_dir_all(dir.join("wt"))?;
     let mut log = load_log(repo);
     let metric_id = brief.metric_id();
+    // The old log stays where it is until the new metric has produced a number: the change may
+    // be a typo.
+    let mut archive_due = false;
     if log
         .iter()
         .rev()
         .find_map(|e| e.metric_id.as_ref())
         .is_some_and(|old| *old != metric_id)
     {
-        let name = archive_log(&dir)?;
-        writeln!(out, "note: evalCmd, metricPrefix or direction changed, so earlier metrics cannot be compared; the old log is now {name}")?;
-        log.clear();
+        if let Some(stamp) = archived_log(&dir, &metric_id) {
+            let name = archive_log(&dir)?;
+            restore_log(&dir, stamp)?;
+            writeln!(out, "note: evalCmd, metricPrefix or direction changed back, so the earlier log for them is restored; the other one is now {name}")?;
+            log = load_log(repo);
+        } else {
+            archive_due = true;
+            log.clear();
+        }
     }
 
     if git::is_dirty(repo) {
@@ -673,15 +723,27 @@ pub fn run_loop(
             &base[..8.min(base.len())]
         )?;
         let t = Instant::now();
-        let m = run_eval(&wt, brief, &dir.join("eval-baseline.log"), cancel);
+        // Not an `eval-*.log` name, so that archiving the old eval outputs leaves it alone.
+        let eval_log = dir.join(if archive_due {
+            "baseline-new.log"
+        } else {
+            "eval-baseline.log"
+        });
+        let m = run_eval(&wt, brief, &eval_log, cancel);
         git::worktree_remove(repo, &wt);
-        let Some(metric) = m? else {
+        let m = m.map_err(|e| anyhow::anyhow!("{e} (see {})", eval_log.display()))?;
+        let Some(metric) = m else {
             bail!(
                 "the eval printed no `{}: <number>` line (see {}); fix evalCmd first",
                 brief.metric_prefix,
-                dir.join("eval-baseline.log").display()
+                eval_log.display()
             );
         };
+        if archive_due {
+            let name = archive_log(&dir)?;
+            std::fs::rename(&eval_log, dir.join("eval-baseline.log"))?;
+            writeln!(out, "note: evalCmd, metricPrefix or direction changed, so earlier metrics cannot be compared; the old log is now {name}")?;
+        }
         let e = Entry {
             n: 0,
             outcome: Outcome::Baseline,

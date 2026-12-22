@@ -877,8 +877,14 @@ pub fn run_with_stop<W: Write>(
         for name in &adopted {
             wt.fast_forward(name);
         }
-        let mut before = wt.branch_names();
-        before.retain(|b| !adopted.contains(b));
+        let before = wt.branch_names();
+        let earlier: Vec<(String, String)> = adopted
+            .iter()
+            .map(|name| {
+                let tip = git(&wt.path, &["rev-parse", name]).trim().to_string();
+                (name.clone(), tip)
+            })
+            .collect();
         let ignored_before = ignored_entries(&wt.path);
         let tip_before = git(&wt.path, &["rev-parse", &wt.branch]).trim().to_string();
         let started = Instant::now();
@@ -1007,7 +1013,8 @@ pub fn run_with_stop<W: Write>(
         let settled = if worktree_gone {
             Settled::Unrelated
         } else {
-            wt.settle(&before, &format!("relay stage {stage}: {}", f.agent.binary))
+            let label = format!("relay stage {stage}: {}", f.agent.binary);
+            wt.settle(&before, &earlier, &label)
         };
         let taken = !matches!(
             settled,
@@ -3813,6 +3820,51 @@ exit 0\n",
         let text = String::from_utf8(out).unwrap();
         assert_eq!(code, 0, "{text}");
         assert!(!text.contains("your branch"), "{text}");
+    }
+
+    #[test]
+    fn a_later_stage_that_undoes_an_earlier_branch_keeps_the_undo() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "git checkout -q -b fix/foo && echo half > state.txt && git -c user.name=a -c user.email=a@a commit -qam half",
+        );
+        script(bin.path(), "cursor-agent", "echo broken > state.txt");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        o.accept = format!(
+            "cat state.txt >> {}/seen; grep -q fixed state.txt",
+            rec.path().display()
+        );
+        let mut out = Vec::new();
+        run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        let seen = std::fs::read_to_string(rec.path().join("seen")).unwrap();
+        assert_eq!(seen.lines().last(), Some("broken"), "{seen}{text}");
+    }
+
+    #[test]
+    fn new_work_on_an_earlier_branch_is_taken_after_switching_back() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "git checkout -q -b fix/foo && echo half > state.txt && git -c user.name=a -c user.email=a@a commit -qam half",
+        );
+        script(
+            bin.path(),
+            "cursor-agent",
+            "echo broken > state.txt && git -c user.name=a -c user.email=a@a commit -qam undo && git checkout -q fix/foo && echo fixed > state.txt && git -c user.name=a -c user.email=a@a commit -qam done && git checkout -q -",
+        );
+        let r = repo();
+        let o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("acceptance: PASSED"), "{text}");
     }
 
     const CLAUDE_STREAM: &str = include_str!("../../pipishrimp-core/testdata/claude_stream.jsonl");

@@ -674,6 +674,30 @@ fn privilege_reason(command: &str) -> Option<String> {
     None
 }
 
+/// Whether `word` is a folder that holds startup files.
+fn names_startup_folder(word: &str) -> bool {
+    let mut path = word.replace(['"', '\''], "").to_ascii_lowercase();
+    // `~/.ssh/` and `~/.ssh/.` are the folder too.
+    while path.ends_with('/') || path.ends_with("/.") {
+        path.pop();
+    }
+    let path = path.strip_prefix("/private").unwrap_or(&path);
+    matches!(
+        path,
+        "/etc" | "/etc/cron.d" | "/etc/systemd" | "launchagents" | "launchdaemons"
+    ) || [
+        ".ssh",
+        ".config/fish",
+        "library/launchagents",
+        "library/launchdaemons",
+    ]
+    .iter()
+    .any(|folder| {
+        path.strip_suffix(folder)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('/'))
+    })
+}
+
 /// True when every mention of a startup file is plainly a read (`source ~/.zshrc && npm install`),
 /// so a writer word elsewhere in the line is not about it. Anything that could hand the name on (an
 /// assignment, a loop, a substitution, a pipe, `$_`, a shell) does not count as a plain read.
@@ -684,6 +708,14 @@ fn only_reads_startup_files(command: &str) -> bool {
     ];
     const KEYWORDS: &[&str] = &["if", "then", "elif", "else", "while", "until", "do", "!"];
     if command.contains(['\\', '`', '(']) || command.contains("$_") || command.contains("${_") {
+        return false;
+    }
+    // A writer can name the folder alone (`cp x ~/.ssh/`, `cd /etc && cp h hosts`), so its own
+    // part of the line shows no startup file.
+    if command
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '<' | '>' | '='))
+        .any(names_startup_folder)
+    {
         return false;
     }
     let reads = |segment: &str, piped: bool| {
@@ -987,7 +1019,7 @@ fn analyze(words: &[&str]) -> Option<String> {
 /// Whether the operands of `git checkout` name files rather than a branch. There is no repository
 /// to ask, so this goes by the text: two operands (`HEAD file`), or one that looks like a path (a
 /// trailing or leading `/`-form, a glob, a dot file, an extension starting with a letter, so
-/// `v1.2` and `release/1.2` stay branches).
+/// `v1.2`, `release/1.2` and `release/1.2.x` stay branches).
 fn checks_out_paths(args: &[&str]) -> bool {
     let mut operands = Vec::new();
     let mut words = args.iter();
@@ -1014,9 +1046,14 @@ fn checks_out_paths(args: &[&str]) -> bool {
         || only.starts_with(":/")
         || only.contains(['*', '?', '['])
         || name.starts_with('.')
-        || name
-            .rsplit_once('.')
-            .is_some_and(|(_, ext)| ext.starts_with(|c: char| c.is_ascii_alphabetic()))
+        || name.rsplit_once('.').is_some_and(|(stem, ext)| {
+            // `3.x` and `v1.2.x` are release branches.
+            let version = stem.strip_prefix('v').unwrap_or(stem);
+            let release = ext == "x"
+                && version.starts_with(|c: char| c.is_ascii_digit())
+                && version.chars().all(|c| c.is_ascii_digit() || c == '.');
+            !release && ext.starts_with(|c: char| c.is_ascii_alphabetic())
+        })
 }
 
 /// The reason with its first backtick-quoted span (the program name) replaced by the simple
@@ -1753,6 +1790,45 @@ mod tests {
     }
 
     #[test]
+    fn a_write_to_a_startup_folder_after_a_read_is_asked_about() {
+        for c in [
+            "ls ~/Library/LaunchAgents/",
+            "ls ~/.ssh/ && cat ~/.ssh/config",
+            "cd /etc && cat /etc/hosts",
+            "cat /etc/hosts; cp a.txt b.txt",
+            "source ~/.zshrc && cd app && npm install",
+            "cat ~/.ssh/config && cp a.txt docs/ssh/",
+            "cat /etc/hosts && cp /etc/hosts.bak /tmp/etc/",
+        ] {
+            assert!(cmd(c).is_none(), "should be allowed: {c} -> {:?}", cmd(c));
+        }
+        for c in [
+            "ls ~/Library/LaunchAgents/ && cp com.x.plist ~/Library/LaunchAgents",
+            "ls ~/Library/LaunchAgents/; mv com.x.plist ~/library/launchagents",
+            "ls /Library/LaunchDaemons/ && install x.plist /Library/LaunchDaemons",
+            "ls ~/Library/LaunchAgents/ && cd ~/Library && cp x.plist LaunchAgents",
+            "cat ~/.ssh/authorized_keys; cd ~/.ssh && cp /tmp/k authorized_keys",
+            "cat ~/.ssh/authorized_keys; cd ~/.ssh && tee -a authorized_keys < /tmp/k",
+            "cat ~/.ssh/authorized_keys; cd ~/.ssh && cat /tmp/k >> authorized_keys",
+            "cat ~/.ssh/config; pushd ~/.ssh; ln -sf /tmp/c config",
+            "cat /etc/hosts; cd /etc && cp /tmp/h hosts",
+            "cat /etc/hosts; cd '/etc/' && mv /tmp/h hosts",
+            "cat /etc/hosts && cp /tmp/hosts /private/etc",
+            "ls ~/.ssh/config && cp /tmp/config ~/.ssh/",
+            "ls ~/.ssh/config && cp /tmp/config ~/.ssh/.",
+            "ls ~/.ssh/config && cp /tmp/config \"$HOME\"/.ssh",
+            "ls ~/.ssh/config && cp /tmp/config '$HOME/.ssh/'",
+            "ls ~/.ssh/config && cd ~ && cp /tmp/config .ssh",
+            "ls ~/.ssh/config && cp --target-directory=~/.ssh /tmp/config",
+            "cat ~/.config/fish/config.fish; cp /tmp/config.fish ~/.config/fish",
+            "ls /etc/cron.d/ && cp job /etc/cron.d",
+            "ls /etc/systemd/ && cp x.service /etc/systemd",
+        ] {
+            assert!(cmd(c).is_some(), "should be flagged: {c}");
+        }
+    }
+
+    #[test]
     fn arguments_behind_a_wrapper_are_not_programs() {
         for c in [
             "find . -name '*.rs' | xargs grep -n truncate",
@@ -1806,6 +1882,8 @@ mod tests {
     fn git_checkout_of_paths_is_asked_about() {
         for c in [
             "git checkout src/main.rs",
+            "git checkout src/1.c",
+            "git checkout lib.x",
             "git checkout src/",
             "git checkout HEAD src/main.rs",
             "git checkout HEAD@{1} src/main.rs",
@@ -1827,6 +1905,9 @@ mod tests {
             "git checkout -t origin/x",
             "git checkout v1.2",
             "git checkout release/1.2",
+            "git checkout 3.x",
+            "git checkout release/1.2.x",
+            "git checkout v2.x",
             "git checkout main 2>&1 | tail -1",
             "git checkout main > log.txt",
             "git checkout main # back again",

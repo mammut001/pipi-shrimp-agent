@@ -63,7 +63,8 @@ and you get a note if there are any, untracked files included: commit what the e
 When it stops, review the best branch and merge it: `git merge research/exp-N`.
 
 If you change `evalCmd`, `metricPrefix` or `direction`, old metrics no longer compare: the next run renames the log to
-`log-<time>.jsonl` and measures a new baseline. A new `goal` keeps the best and restarts the patience count.
+`log-<time>.jsonl` once the new baseline has given a number (until then the log stays). Going back to an earlier
+combination restores its log. A new `goal` keeps the best and restarts the patience count.
 
 Experiments run as `pipishrimp run --permission-mode allow-all` inside the worktree, so the usual rules apply:
 destructive calls (`rm`, force pushes...) are refused there because nobody can confirm them.

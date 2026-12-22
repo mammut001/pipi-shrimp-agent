@@ -1677,12 +1677,18 @@ impl Worktree {
     }
 
     /// After the agent stopped: commit what it left and make our branch hold its work, whatever it
-    /// did with branches. `before` = the branch names before it started.
-    pub fn settle(&self, before: &[String], label: &str) -> Settled {
+    /// did with branches. `before` = the branch names before it started; `earlier` = those of them
+    /// that earlier agents of this run made, each with its tip before this one started.
+    pub fn settle(&self, before: &[String], earlier: &[(String, String)], label: &str) -> Settled {
         let mut at = git(&self.path, &["rev-parse", "--abbrev-ref", "HEAD"])
             .trim()
             .to_string();
-        if !at.is_empty() && at != "HEAD" && at != self.branch && before.contains(&at) {
+        if !at.is_empty()
+            && at != "HEAD"
+            && at != self.branch
+            && before.contains(&at)
+            && !earlier.iter().any(|(name, _)| *name == at)
+        {
             // the user's own branch: never commit on it or report its history as the agent's
             return Settled::UserBranch(at);
         }
@@ -1711,7 +1717,7 @@ impl Worktree {
             });
         }
         if self.changed_files().is_empty() {
-            if let Some(b) = self.branch_it_made(before) {
+            if let Some(b) = self.branch_it_made(before, earlier) {
                 let sha = git(&self.path, &["rev-parse", &b]).trim().to_string();
                 self.move_branch_to(&sha);
                 return Settled::Adopted(b);
@@ -1894,14 +1900,20 @@ impl Worktree {
     }
 
     /// A branch this agent made in this worktree and committed on before switching back to ours:
-    /// new since `before`, checked out here (this worktree's own HEAD log says so, which rules
+    /// new since `before` (or an earlier agent's that moved since), checked out here (this worktree's own HEAD log says so, which rules
     /// out branches other workers or the user made meanwhile), descending from where it started
     /// and holding changes. The newest if several.
-    fn branch_it_made(&self, before: &[String]) -> Option<String> {
+    fn branch_it_made(&self, before: &[String], earlier: &[(String, String)]) -> Option<String> {
         let visited = git(&self.path, &["reflog", "show", "--format=%gs", "HEAD"]);
         self.branch_names()
             .into_iter()
-            .filter(|b| *b != self.branch && !before.contains(b))
+            .filter(|b| *b != self.branch)
+            // An earlier agent's branch that stayed put is not this one's work: taking it would
+            // undo a revert made on our branch.
+            .filter(|b| match earlier.iter().find(|(name, _)| name == b) {
+                Some((_, tip)) => git(&self.path, &["rev-parse", b]).trim() != tip,
+                None => !before.contains(b),
+            })
             .filter(|b| {
                 visited
                     .lines()
@@ -2138,7 +2150,7 @@ pub fn run_task(
         }
     };
     let name = found.agent.binary;
-    let settled = wt.settle(&branches_before, &format!("{name} worker"));
+    let settled = wt.settle(&branches_before, &[], &format!("{name} worker"));
     let files = match settled {
         Settled::UserBranch(_) | Settled::Unrelated | Settled::CommitFailed(_) => Vec::new(),
         _ => wt.changed_files(),
