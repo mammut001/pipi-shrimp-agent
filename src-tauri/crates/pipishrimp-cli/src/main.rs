@@ -1324,32 +1324,6 @@ async fn research(action: ResearchCmd) -> i32 {
     .await
 }
 
-/// SIGINT/SIGTERM/SIGHUP end a headless run cleanly: tool processes live in their own process
-/// groups (so a timeout can kill them whole), which means neither Ctrl-C in a terminal nor a
-/// `kill` reaches them. Without this they outlive the CLI.
-/// Set when `run --cd` moved the process: the printed resume command must move there too.
-static CD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The command that resumes this run from the shell it was started in.
-fn resume_command(session: Option<&str>, cd: Option<&std::path::Path>) -> String {
-    let mut cmd = String::from("pipishrimp run");
-    if let Some(dir) = cd {
-        let d = dir.display().to_string();
-        if d.chars()
-            .all(|c| c.is_alphanumeric() || "/._-+".contains(c))
-        {
-            cmd.push_str(&format!(" --cd {d}"));
-        } else {
-            cmd.push_str(&format!(" --cd '{}'", d.replace('\'', r"'\''")));
-        }
-    }
-    match session {
-        Some(id) => cmd.push_str(&format!(" --session {id}")),
-        None => cmd.push_str(" -c"),
-    }
-    cmd + " \"continue\""
-}
-
 fn spawn_relay_signal_handler(stop: Arc<pipishrimp_cli::relay::StopFlag>) {
     #[cfg(unix)]
     {
@@ -1391,6 +1365,32 @@ fn spawn_relay_signal_handler(stop: Arc<pipishrimp_cli::relay::StopFlag>) {
         pipishrimp_core::external::kill_live_groups();
         std::process::exit(130);
     });
+}
+
+/// SIGINT/SIGTERM/SIGHUP end a headless run cleanly: tool processes live in their own process
+/// groups (so a timeout can kill them whole), which means neither Ctrl-C in a terminal nor a
+/// `kill` reaches them. Without this they outlive the CLI.
+/// Set when `run --cd` moved the process: the printed resume command must move there too.
+static CD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The command that resumes this run from the shell it was started in.
+fn resume_command(session: Option<&str>, cd: Option<&std::path::Path>) -> String {
+    let mut cmd = String::from("pipishrimp run");
+    if let Some(dir) = cd {
+        let d = dir.display().to_string();
+        if d.chars()
+            .all(|c| c.is_alphanumeric() || "/._-+".contains(c))
+        {
+            cmd.push_str(&format!(" --cd {d}"));
+        } else {
+            cmd.push_str(&format!(" --cd '{}'", d.replace('\'', r"'\''")));
+        }
+    }
+    match session {
+        Some(id) => cmd.push_str(&format!(" --session {id}")),
+        None => cmd.push_str(" -c"),
+    }
+    cmd + " \"continue\""
 }
 
 fn exit_on_signal() {
