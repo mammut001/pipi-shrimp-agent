@@ -590,3 +590,18 @@ cost -0.0120 [-0.0323, +0.0006]. Pooled over both days (2 runs per arm per task)
 还是两边都全对，没改过测试，只改了出错的那个源文件。Sonnet 平均少用约 6 次工具调用（Haiku 在两个突变里用了 19–21 次）、快约四分之一；费用差约 7.6 倍。耗时主要是等测试集跑完，不是模型思考。
 
 **实验里顺带发现的**：`pipishrimp run --accept` 默认给验收命令 120 秒，我的 2.5 分钟脚本在运行内的检查和启动前检查里都超时，所以 6×2 次的 `run` 退出码全是 1，尽管最后都改对了；输出里有 `hint: give the command longer with --accept-timeout <secs>`，说明提示是够用的，但启动前检查每次白等 120 秒。慢验收命令要加 `--accept-timeout`。
+
+## 2026-12-22 · Process note: 30 relay runs, two exhausted quotas, 59 reported bugs
+
+**30 earlier relay runs, read from their records.** 9.4 agent hours, median 16 minutes a run. 5 stopped at the time limit, 2 wrote no output at all, 3 were cut off half way and still reported "Accepted". At least 8 used an acceptance command that passed before the agent started, so passing said nothing. 29 of 30 had one agent in the chain: there was nobody to hand over to. This is what the live progress, the early stop of a silent agent and the plainer verdicts of `relay` were built for.
+
+**One night of delegating.** Six read-only bug hunts reported 59 findings over the loop, tools, permissions, TUI, `run` and the desktop client. About 56 went to writers, 2 were left on purpose, one job at a time per set of files.
+
+- Both subscriptions ran dry in the middle of the work (Grok first, agy 40 minutes later, five agy jobs cut off at once). What the agents had written was on their relay branches, so the work went on by reviewing those halves instead of starting over. A quota has no warning: keep jobs small and start the important ones first.
+- agy needed 2 to 5 minutes a job, cursor-agent more than 20 for a similar one.
+- Reading every diff paid off most in the safety check: the first fix for quoted commands opened new holes (`git clean -fd -enode_modules`, `git push -- origin +main`) that its own tests did not cover. Of the 7 compile errors and 2 wrong tests in the merged halves, all came from jobs that were cut off.
+- Two of the supervisor's own mistakes. An acceptance command that looked for uncommitted changes failed every job, because relay commits first. And a "1757 passed" was read from a check of the old commit: always print the commit next to the result.
+
+**A drill with a scripted model.** The API key on the bench machine had stopped working (401), so a 40-line fake server that plays fixed tool calls stood in for the model. It drives the real binary, costs nothing and gives the same run every time. One trap: it edits so fast that Python kept its old bytecode (same size, same second), and the acceptance test failed on correct code.
+
+**Limits.** One night, one repository, one supervisor. Whether a finding was real was decided by the supervisor and by tests, not by a second person. The times are wall clock on a shared machine.
