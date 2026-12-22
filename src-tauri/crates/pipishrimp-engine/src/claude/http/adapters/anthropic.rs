@@ -259,6 +259,12 @@ impl ProviderAdapter for AnthropicAdapter {
         let _ = ctx.emit_pending_tool_calls();
         let artifacts = detect_artifacts(&ctx.content);
 
+        if ctx.finish_reason.is_none() {
+            // `message_start` does not emit usage on its own; send any provider-reported
+            // total before filling in estimates below.
+            ctx.emit_usage_on_failure();
+        }
+
         if ctx.usage.input_tokens == 0 {
             ctx.usage.input_tokens = ctx.estimated_input;
         }

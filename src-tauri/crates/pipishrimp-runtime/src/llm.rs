@@ -413,10 +413,9 @@ impl LlmClient for EngineLlmClient {
             match res {
                 // The stream ended with no finish reason at all: the connection dropped mid-reply.
                 // Handing the fragment on would report half an answer (or half a tool call) as done.
-                // The finalized usage is this attempt's one report (the event is the same total).
+                // Emit only provider-reported usage, never estimates filled in by finalize_stream.
                 Ok(resp) if resp.truncated && resp.finish_reason.is_none() => {
-                    sink.usage.lock().unwrap().take();
-                    let _ = tx.send(Ok(LlmChunk::Usage(usage_of(&resp, &model))));
+                    forward_stashed_usage(&sink, &tx, &model);
                     let _ = tx.send(Err(anyhow!(
                         "the connection closed before the model finished its answer"
                     )));
@@ -660,6 +659,118 @@ mod tests {
         }
         let message = failed.expect("a cut stream must surface as an error");
         assert!(message.contains("connection closed"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn truncated_openai_stream_without_usage_emits_no_usage() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(&[
+                r#"data: {"id":"1","model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","content":"half an answer"}}]}"#,
+            ]))
+            .mount(&server)
+            .await;
+        let c = client(
+            ProviderStyle::OpenAi,
+            "openai",
+            format!("{}/v1", server.uri()),
+        );
+        let mut s = c.stream_chat(req()).await.unwrap();
+        let mut items = Vec::new();
+        while let Some(item) = s.next().await {
+            items.push(item);
+        }
+        let err = items
+            .iter()
+            .find_map(|item| item.as_ref().err())
+            .expect("expected error");
+        assert!(err.to_string().contains("connection closed"), "{err}");
+        assert!(
+            items
+                .iter()
+                .all(|item| !matches!(item, Ok(LlmChunk::Usage(_)))),
+            "estimated usage must not be emitted: {items:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn truncated_openai_stream_reports_provider_usage_without_estimates() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(&[
+                r#"data: {"id":"1","model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","content":"half an answer"}}],"usage":{"prompt_tokens":0,"completion_tokens":3}}"#,
+            ]))
+            .mount(&server)
+            .await;
+        let c = client(
+            ProviderStyle::OpenAi,
+            "openai",
+            format!("{}/v1", server.uri()),
+        );
+        let mut s = c.stream_chat(req()).await.unwrap();
+        let mut items = Vec::new();
+        while let Some(item) = s.next().await {
+            items.push(item);
+        }
+        let err_pos = items
+            .iter()
+            .position(Result::is_err)
+            .expect("expected error");
+        let usages: Vec<_> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| match item {
+                Ok(LlmChunk::Usage(u)) => Some((i, u)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usages.len(), 1, "{items:?}");
+        assert!(usages[0].0 < err_pos, "{items:?}");
+        assert_eq!((usages[0].1.input_tokens, usages[0].1.output_tokens), (0, 3));
+    }
+
+    #[tokio::test]
+    async fn truncated_anthropic_stream_reports_message_start_usage_without_estimates() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse(&[
+                r#"data: {"type":"message_start","message":{"id":"m","model":"test-model","usage":{"input_tokens":17,"output_tokens":0}}}"#,
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"half an answer"}}"#,
+            ]))
+            .mount(&server)
+            .await;
+        let c = client(
+            ProviderStyle::Anthropic,
+            "anthropic",
+            format!("{}/v1", server.uri()),
+        );
+        let mut s = c.stream_chat(req()).await.unwrap();
+        let mut items = Vec::new();
+        while let Some(item) = s.next().await {
+            items.push(item);
+        }
+        let err_pos = items
+            .iter()
+            .position(Result::is_err)
+            .expect("expected error");
+        let usages: Vec<_> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| match item {
+                Ok(LlmChunk::Usage(u)) => Some((i, u)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usages.len(), 1, "{items:?}");
+        assert!(usages[0].0 < err_pos, "{items:?}");
+        assert_eq!(
+            (usages[0].1.input_tokens, usages[0].1.output_tokens),
+            (17, 0)
+        );
     }
 
     #[tokio::test]

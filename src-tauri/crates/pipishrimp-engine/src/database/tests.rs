@@ -1023,3 +1023,81 @@ fn export_keeps_rows_when_the_wal_checkpoint_is_busy() {
         drop(reader);
     });
 }
+
+#[test]
+fn export_uses_snapshot_even_when_checkpoint_is_not_busy() {
+    with_temp_data_dir(|temp_dir| {
+        {
+            let mut guard = DATABASE.lock().expect("db lock");
+            *guard = None;
+        }
+        init_database().expect("init");
+        {
+            let guard = get_db().expect("db");
+            let conn = guard.as_ref().expect("connection");
+            conn.execute(
+                "INSERT INTO sessions (id, title, created_at, updated_at) VALUES ('snap-row', 't', 1, 1)",
+                [],
+            )
+            .expect("insert");
+            let busy: i64 = conn
+                .query_row("PRAGMA wal_checkpoint(FULL)", [], |row| row.get(0))
+                .expect("checkpoint");
+            assert_eq!(busy, 0, "checkpoint must not be busy for this test");
+        }
+
+        let dest = temp_dir.join("export.sqlite");
+        fs::write(&dest, b"previous-export").expect("write existing export");
+        let old_link = temp_dir.join("old-link.sqlite");
+        fs::hard_link(&dest, &old_link).expect("hard link existing export");
+
+        export_database_backup_file(&dest, None).expect("export");
+
+        // fs::copy overwrites the existing inode in place and clobbers old_link;
+        // vacuum_snapshot writes a new file and renames it into place.
+        assert_eq!(
+            fs::read(&old_link).expect("read old link"),
+            b"previous-export"
+        );
+        let exported: i64 = Connection::open(&dest)
+            .expect("open export")
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE id = 'snap-row'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("exported row");
+        assert_eq!(exported, 1);
+        assert!(!path_with_suffix(&dest, ".partial").exists());
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn vacuum_snapshot_skips_pre_delete_and_cleans_partial_on_rename_error() {
+    with_temp_data_dir(|temp_dir| {
+        {
+            let mut guard = DATABASE.lock().expect("db lock");
+            *guard = None;
+        }
+        init_database().expect("init");
+
+        let dest = temp_dir.join("existing-dir.sqlite");
+        fs::create_dir(&dest).expect("create blocking dir");
+        let keep = dest.join("keep.txt");
+        fs::write(&keep, b"keep").expect("write keep marker");
+
+        let err = export_database_backup_file(&dest, None)
+            .expect_err("renaming a file over a directory must fail")
+            .to_string();
+        assert!(
+            err.contains("Failed to finish export at"),
+            "expected rename error rather than pre-delete error: {err}"
+        );
+        assert!(keep.exists(), "existing destination must stay intact");
+        assert!(
+            !path_with_suffix(&dest, ".partial").exists(),
+            "partial snapshot must be removed when rename fails"
+        );
+    });
+}
