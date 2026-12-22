@@ -3020,7 +3020,10 @@ exit 0\n",
         });
         let text = String::from_utf8(out).unwrap();
         assert_eq!(code, 143, "{text}");
-        assert!(wait_gone(accept_pid, Duration::from_secs(2)), "accept alive");
+        assert!(
+            wait_gone(accept_pid, Duration::from_secs(2)),
+            "accept alive"
+        );
         assert!(wait_gone(child_pid, Duration::from_secs(2)), "child alive");
         assert!(text.contains("Interrupted."), "{text}");
         assert!(text.contains("acceptance: interrupted"), "{text}");

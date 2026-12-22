@@ -275,7 +275,9 @@ impl Drop for LiveGroup {
 pub fn kill_live_groups() {
     #[cfg(unix)]
     {
-        let pids = LIVE_GROUPS.lock().map_or_else(|_| Vec::new(), |g| g.clone());
+        let pids = LIVE_GROUPS
+            .lock()
+            .map_or_else(|_| Vec::new(), |g| g.clone());
         for pid in pids {
             kill_group(pid);
         }
