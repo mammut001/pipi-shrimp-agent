@@ -695,6 +695,8 @@ fn main() -> ExitCode {
         }
     };
     let code = rt.block_on(real_main(cli));
+    // External agents run on blocking threads, which dropping the runtime would wait for.
+    pipishrimp_core::external::kill_live_groups();
     // Plugin processes (MCP servers) never outlive the CLI, even if a task held them open.
     pipishrimp_plugins::supervisor::shutdown_all();
     ExitCode::from(code as u8)
