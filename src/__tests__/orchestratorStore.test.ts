@@ -131,6 +131,82 @@ describe('reduceEvent', () => {
     const d = run([e(P, { type: 'cost_update', orchestratorUsd: 1, workersUsd: 2, savedEstimateUsd: null })]);
     expect(d.sessions[P].cost).toEqual({ orchestratorUsd: 1, workersUsd: 2, savedEstimateUsd: null });
   });
+
+  describe('worker permission requests', () => {
+    const perm = (workerSession: string, requestId: string) =>
+      e(workerSession, {
+        type: 'permission_request',
+        requestId,
+        tool: { id: `c-${requestId}`, name: 'bash', arguments: '{"command":"rm -rf build"}' },
+        risk: 'high',
+        suggestedScope: 'bash',
+      });
+    const queued = (d: OrchestratorData) => d.sessions[P].pendingPermissions?.map((p) => p.requestId);
+
+    it('queues it with the worker name and the destructive warning before it', () => {
+      const d = run([
+        started(1),
+        e('w1', { type: 'status_update', message: '⚠ destructive: rm -rf build' }),
+        perm('w1', 'p1'),
+      ]);
+      expect(d.sessions[P].pendingPermissions).toEqual([
+        {
+          requestId: 'p1',
+          tool: { id: 'c-p1', name: 'bash', arguments: '{"command":"rm -rf build"}' },
+          risk: 'high',
+          destructive: 'rm -rf build',
+          scope: 'bash',
+          agentId: 'a1',
+          worker: 'explore',
+        },
+      ]);
+      expect(worker(d, 'a1').destructive).toBeNull(); // used up by the question
+    });
+
+    it('names a profiled worker by its profile', () => {
+      const d = run([
+        e(P, {
+          type: 'agent_started',
+          agentId: 'a1',
+          parentSessionId: P,
+          agentSessionId: 'w1',
+          role: 'review',
+          profile: 'tester',
+          model: 'm',
+          task: 't',
+        }),
+        perm('w1', 'p1'),
+      ]);
+      expect(d.sessions[P].pendingPermissions?.[0]).toMatchObject({ worker: 'tester', destructive: null });
+    });
+
+    it('keeps them in arrival order, one per id', () => {
+      const d = run([started(1), started(2), perm('w2', 'p2'), perm('w1', 'p1')]);
+      expect(queued(d)).toEqual(['p2', 'p1']);
+      expect(reduceEvent(d, perm('w1', 'p1'), 1000)).toBe(d); // the same request twice
+    });
+
+    it("agent_finished drops that worker's question, not another worker's", () => {
+      const d = run([
+        started(1),
+        started(2),
+        perm('w1', 'p1'),
+        perm('w2', 'p2'),
+        e(P, { type: 'agent_finished', agentId: 'a1', status: 'done', summary: '', usage: null, costUsd: null, elapsedMs: 1 }),
+      ]);
+      expect(queued(d)).toEqual(['p2']);
+    });
+
+    it("the parent's turn_complete does not drop them: workers outlive the turn", () => {
+      const d = run([started(1), perm('w1', 'p1'), e(P, { type: 'turn_complete' })]);
+      expect(queued(d)).toEqual(['p1']);
+    });
+
+    it('a synthetic core-lost error (seq -1) clears them: nobody is left to answer', () => {
+      const d = run([started(1), perm('w1', 'p1'), e(P, { type: 'error', error: 'core exited', seq: -1 })]);
+      expect(d.sessions[P].pendingPermissions).toEqual([]);
+    });
+  });
 });
 
 describe('hydrateSession', () => {
