@@ -7,6 +7,7 @@ use pipishrimp_protocol::{
     CompletionState, Event, EventEnvelope, RunResult, RunStartParams, RunState, SessionCreateParams,
 };
 use tokio::sync::broadcast::error::RecvError;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 struct Acc {
@@ -55,6 +56,20 @@ pub async fn run_start(
     runtime: &SessionRuntime,
     p: RunStartParams,
 ) -> Result<RunResult, RuntimeError> {
+    let never = CancellationToken::new();
+    match run_start_until(runtime, p, &never).await? {
+        Some(r) => Ok(r),
+        None => unreachable!("the token is never cancelled"),
+    }
+}
+
+/// [`run_start`] for a connection that can go away: `None` once `closed` is cancelled, and then
+/// no turn of this run is left running (EOF may come between any two steps here).
+pub(crate) async fn run_start_until(
+    runtime: &SessionRuntime,
+    p: RunStartParams,
+    closed: &CancellationToken,
+) -> Result<Option<RunResult>, RuntimeError> {
     let meta = runtime
         .create_session(SessionCreateParams {
             title: p.title,
@@ -62,6 +77,9 @@ pub async fn run_start(
             model: p.model.clone(),
         })
         .await?;
+    if closed.is_cancelled() {
+        return Ok(None);
+    }
     let session_id = meta.id;
     let completion = CompletionContract::from_request(
         &p.accept_commands,
@@ -101,7 +119,16 @@ pub async fn run_start(
         |e: &EventEnvelope| e.session_id == session_id && e.turn_id.as_deref() == Some(&turn_id);
     let mut acc = Acc::default();
     let (state, detail) = loop {
-        match rx.recv().await {
+        let recv = tokio::select! {
+            biased;
+            // Also true at once when the connection closed while the turn was being started.
+            _ = closed.cancelled() => {
+                runtime.cancel_turn(&session_id, Some(&turn_id));
+                return Ok(None);
+            }
+            r = rx.recv() => r,
+        };
+        match recv {
             Ok(env) if mine(&env) => {
                 if let Some(done) = acc.fold(has_contract, &env.event) {
                     break done;
@@ -128,12 +155,12 @@ pub async fn run_start(
             }
         }
     };
-    Ok(RunResult {
+    Ok(Some(RunResult {
         session_id,
         turn_id,
         state,
         detail,
-    })
+    }))
 }
 
 #[cfg(test)]

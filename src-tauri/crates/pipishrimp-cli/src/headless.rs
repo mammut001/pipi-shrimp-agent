@@ -726,13 +726,14 @@ pub async fn run_headless<O: Write, E: Write>(
                     }
                     continue;
                 }
-                _ = wait_grace(grace_deadline) => {
-                    break; // no continuation turn came
-                }
                 next = events.recv() => match next {
                     Some(env) => env,
                     None => break,
                 },
+                // After the events: one that is already here beats a deadline that just passed.
+                _ = wait_grace(grace_deadline) => {
+                    break; // no continuation turn came
+                }
             };
             if opts.json {
                 if let Ok(line) = json_event_line(&env) {
@@ -2944,7 +2945,7 @@ more",
                 let req: serde_json::Value = serde_json::from_str(&line).unwrap();
                 let id = req["id"].clone();
                 let m = req["method"].as_str().unwrap_or("");
-                let result = match m {
+                let answer = match m {
                     "initialize" => {
                         serde_json::json!({"protocolVersion":1,"coreVersion":"mock","tools":[]})
                     }
@@ -2959,7 +2960,7 @@ more",
                     "turn.send" => serde_json::json!({"turnId": "t1"}),
                     _ => serde_json::json!({}),
                 };
-                let reply = serde_json::json!({"jsonrpc":"2.0","id":id,"result":result});
+                let reply = serde_json::json!({"jsonrpc":"2.0","id":id,"result":answer});
                 w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
                 if m == "turn.send" {
                     let events = vec![

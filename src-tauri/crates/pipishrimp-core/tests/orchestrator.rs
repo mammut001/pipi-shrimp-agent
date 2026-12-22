@@ -2450,7 +2450,7 @@ async fn worker_finished_during_undo_triggers_auto_continue() {
     let folder = work.path().to_string_lossy().to_string();
     std::fs::write(work.path().join("a.txt"), "original").unwrap();
     let wdir = folder.clone();
-    let tools = Arc::new(
+    let mock_tools = Arc::new(
         MockTools::new().tool("write_file", false, RiskLevel::Medium, move |c| {
             let v: Value = serde_json::from_str(&c.arguments).unwrap();
             let p = std::path::Path::new(&wdir).join(v["path"].as_str().unwrap());
@@ -2490,7 +2490,7 @@ async fn worker_finished_during_undo_triggers_auto_continue() {
     let rt = SessionRuntime::new(
         RuntimeDeps {
             llm: router.clone(),
-            tools,
+            tools: mock_tools,
             store: store.clone(),
             permissions: Arc::new(PolicyGate),
         },
