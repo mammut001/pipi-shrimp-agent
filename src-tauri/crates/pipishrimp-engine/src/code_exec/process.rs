@@ -4,17 +4,34 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 /// Check if a command exists in PATH
+#[cfg(not(unix))]
 pub fn command_exists(command: &str) -> bool {
-    let locator = if cfg!(target_os = "windows") {
-        "where"
-    } else {
-        "which"
-    };
-    Command::new(locator)
+    Command::new("where")
         .arg(command)
         .output()
         .map(|output| output.status.success())
         .unwrap_or(false)
+}
+
+/// Check if a command exists in PATH. PATH is read here: minimal Linux images have no `which`.
+#[cfg(unix)]
+pub fn command_exists(command: &str) -> bool {
+    // With PATH unset, programs are still found in the system's default folders.
+    let path = std::env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
+    exists_in(command, &path)
+}
+
+/// A name with a `/` is taken as the file itself; any other is looked up in `path`.
+#[cfg(unix)]
+fn exists_in(command: &str, path: &std::ffi::OsStr) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let executable = |file: &std::path::Path| {
+        std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if command.contains('/') {
+        return executable(std::path::Path::new(command));
+    }
+    std::env::split_paths(path).any(|dir| executable(&dir.join(command)))
 }
 
 /// Returns (stdout, stderr, exit_code, timed_out).
@@ -153,5 +170,30 @@ pub fn run_with_timeout(
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(AppError::ProcessError(
             "Process channel disconnected".to_string(),
         )),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::exists_in;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_program_is_found_on_path_without_which() {
+        let dir = std::env::temp_dir().join(format!("pipi-exists-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        for (name, mode) in [("tool", 0o755), ("data", 0o644)] {
+            std::fs::write(dir.join(name), "").unwrap();
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+        }
+        let path = std::env::join_paths([std::path::Path::new("/nonexistent"), &dir]).unwrap();
+        assert!(exists_in("tool", &path));
+        for no in ["data", "folder", "missing"] {
+            assert!(!exists_in(no, &path), "{no}");
+        }
+        let full = dir.join("tool");
+        assert!(exists_in(full.to_str().unwrap(), std::ffi::OsStr::new("")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

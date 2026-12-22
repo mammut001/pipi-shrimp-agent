@@ -342,8 +342,12 @@ pub fn format_result(
                 other => format!("[unsupported content block: {}]", sanitize_name(other)),
             });
         }
-    } else if let Some(s) = result.get("structuredContent") {
-        parts.push(s.to_string());
+    }
+    // `content` is required, so a server with only structured data sends it empty.
+    if parts.iter().all(|p| p.trim().is_empty()) {
+        if let Some(s) = result.get("structuredContent").filter(|s| !s.is_null()) {
+            parts = vec![s.to_string()];
+        }
     }
     let mut body = parts.join("\n");
     let source = format!(
@@ -2123,6 +2127,24 @@ mod tests {
         let d = clean_description(&format!("a\u{7}b{}", "é".repeat(2000)), 1024);
         assert!(d.len() <= 1024 && d.starts_with("ab"));
         assert!(d.is_char_boundary(d.len()));
+    }
+
+    #[test]
+    fn structured_content_stands_in_for_empty_content() {
+        for content in [json!([]), json!([{"type": "text", "text": " "}])] {
+            let r = json!({"content": content, "structuredContent": {"rows": [1, 2]}});
+            let o = format_result(&r, "p", "s", "t", None);
+            assert!(o.content.contains(r#"{"rows":[1,2]}"#), "{}", o.content);
+        }
+        let r = json!({
+            "content": [{"type": "text", "text": "two rows"}],
+            "structuredContent": {"rows": [1, 2]}
+        });
+        let o = format_result(&r, "p", "s", "t", None);
+        assert!(o.content.contains("two rows") && !o.content.contains("rows\":"));
+        let r = json!({"content": [], "structuredContent": null});
+        let o = format_result(&r, "p", "s", "t", None);
+        assert!(o.content.contains("(the tool returned no content)"));
     }
 
     #[test]
