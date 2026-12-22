@@ -550,16 +550,95 @@ mod task_tip_tests {
     }
 }
 
+/// Clap rejects the argv before `run` starts. A `run --json` script still gets one result
+/// record for a bad flag combination or an invalid value. `--help` (exit 0) and plain `run`
+/// print nothing extra on stdout.
+fn finish_parse_error(e: &clap::Error) -> i32 {
+    let args: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    finish_parse_error_with(&args, e, &mut std::io::stdout())
+}
+
+fn finish_parse_error_with(args: &[String], e: &clap::Error, out: &mut impl Write) -> i32 {
+    let _ = e.print();
+    if let Some(tip) = task_tip(e) {
+        eprintln!("\n{tip}");
+    }
+    let code = e.exit_code();
+    write_run_json_usage(args, code, &clap_usage_text(e), out);
+    code
+}
+
+/// First paragraph of clap's message, without the `error:` prefix the other usage records omit.
+fn clap_usage_text(e: &clap::Error) -> String {
+    let rendered = e.to_string();
+    let mut lines = Vec::new();
+    for line in rendered.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            if !lines.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if t.starts_with("Usage:") || t.starts_with("For more information") {
+            break;
+        }
+        lines.push(t.strip_prefix("error: ").unwrap_or(t).to_string());
+    }
+    if lines.is_empty() {
+        "invalid arguments".into()
+    } else {
+        lines.join(" ")
+    }
+}
+
+/// `pipishrimp run ... --json`, including when clap rejected the rest. Global flags may precede
+/// `run`. Stops at `--`. `--json=false` does not count.
+fn is_run_json(args: &[String]) -> bool {
+    let mut saw_run = false;
+    let mut json = false;
+    for arg in args.iter().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        if !saw_run {
+            if arg == "run" {
+                saw_run = true;
+                continue;
+            }
+            if !arg.starts_with('-') {
+                return false;
+            }
+        }
+        if arg_enables_json(arg) {
+            json = true;
+        }
+    }
+    saw_run && json
+}
+
+fn arg_enables_json(arg: &str) -> bool {
+    if arg == "--json" {
+        return true;
+    }
+    let Some(v) = arg.strip_prefix("--json=") else {
+        return false;
+    };
+    !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "no")
+}
+
+fn write_run_json_usage(args: &[String], code: i32, message: &str, out: &mut impl Write) {
+    if code == EXIT_USAGE && is_run_json(args) {
+        pipishrimp_cli::headless::write_failure_record(out, code, message);
+    }
+}
+
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(e) => {
-            let _ = e.print();
-            if let Some(tip) = task_tip(&e) {
-                eprintln!("\n{tip}");
-            }
-            return ExitCode::from(e.exit_code() as u8);
-        }
+        Err(e) => return ExitCode::from(finish_parse_error(&e) as u8),
     };
     // Engine startup chatter (database paths, migrations) would corrupt the TUI
     // and pollute `run` output. Set this before the runtime spawns any threads.
@@ -1526,5 +1605,74 @@ mod tests {
                 assert!(text.contains(sub), "{shell}: {sub}");
             }
         }
+    }
+
+    /// A bad `run --json` flag combination is exit 2 and still one result record. Plain `run`
+    /// and `--help` leave stdout alone.
+    #[test]
+    fn run_json_usage_errors_print_one_result_record() {
+        let parse_out = |args: &[&str]| {
+            let err = Cli::try_parse_from(args).unwrap_err();
+            let owned: Vec<String> = args.iter().copied().map(str::to_owned).collect();
+            let mut buf = Vec::new();
+            let code = finish_parse_error_with(&owned, &err, &mut buf);
+            (code, String::from_utf8(buf).unwrap(), clap_usage_text(&err))
+        };
+        let record = |out: &str| -> serde_json::Value {
+            assert_eq!(out.trim().lines().count(), 1, "{out}");
+            serde_json::from_str(out.trim()).unwrap()
+        };
+        let (code, out, msg) = parse_out(&[
+            "pipishrimp",
+            "run",
+            "task",
+            "--json",
+            "--quiet",
+            "--verbose",
+        ]);
+        assert_eq!(code, EXIT_USAGE);
+        let v = record(&out);
+        assert_eq!(v["type"], "result");
+        assert_eq!(v["exitCode"], EXIT_USAGE);
+        assert_eq!(v["isError"], true);
+        assert_eq!(v["status"], "failed");
+        assert_eq!(v["result"], "");
+        assert!(v["sessionId"].is_null());
+        assert_eq!(v["toolCalls"].as_i64(), Some(0));
+        assert_eq!(v["error"], msg.as_str());
+        assert!(msg.contains("cannot be used with"), "conflict text: {msg}");
+
+        let (code, out, _) = parse_out(&["pipishrimp", "run", "task", "--quiet", "--verbose"]);
+        assert_eq!(code, EXIT_USAGE);
+        assert_eq!(out, "");
+
+        let (code, out, _) = parse_out(&[
+            "pipishrimp",
+            "run",
+            "task",
+            "--json=false",
+            "--quiet",
+            "--verbose",
+        ]);
+        assert_eq!(code, EXIT_USAGE);
+        assert_eq!(out, "", "--json=false is not json mode");
+
+        let (code, out, msg) =
+            parse_out(&["pipishrimp", "run", "task", "--json", "--worker-model", "x"]);
+        assert_eq!(code, EXIT_USAGE);
+        let v = record(&out);
+        assert_eq!(v["exitCode"], EXIT_USAGE);
+        assert!(
+            msg.contains("orchestrate") && v["error"] == msg.as_str(),
+            "{msg}"
+        );
+
+        let (code, out, _) = parse_out(&["pipishrimp", "run", "--json", "--help"]);
+        assert_eq!(code, 0);
+        assert_eq!(out, "");
+
+        let (code, out, _) = parse_out(&["pipishrimp", "doctor", "--json"]);
+        assert_eq!(code, EXIT_USAGE);
+        assert_eq!(out, "", "a non-run command writes no result record");
     }
 }
