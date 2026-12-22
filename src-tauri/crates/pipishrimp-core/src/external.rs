@@ -257,15 +257,25 @@ const LINE_CAP: usize = 4 * 1024 * 1024;
 /// A child that prints without pausing (`yes`) must not keep a drain running so long that the
 /// time limit and cancel are never looked at.
 const DRAIN_SLICE: Duration = Duration::from_millis(100);
-/// After the child is already stopped, copy a leftover flood only this long. Then the bus is
-/// closed so the reader can leave a full queue and the join can finish.
+/// After the child was killed, copy a leftover stdout flood only this long. Then the bus is
+/// closed so the reader can leave a full queue. A normal exit uses [`REST_GRACE`]: on a loaded
+/// machine the final result event is still in the pipe after a few hundred milliseconds.
 const REST_BUDGET: Duration = Duration::from_millis(400);
+/// After a normal exit, keep taking stdout lines for this long while they are still arriving.
+const REST_GRACE: Duration = Duration::from_secs(5);
+/// After the direct child has been reaped or killed, wait at most this long for its pipes.
+/// A descendant that left the process group (`setsid`, a detached grandchild; on Windows any
+/// grandchild) still holds the pipe, and joining the reader would wait until that process exits.
+/// Same bound as `completion/acceptance.rs`. Never kill a process outside the group.
+const PIPE_WAIT: Duration = Duration::from_secs(2);
 
 struct StopFlags {
     exit: Option<i32>,
     timed_out: bool,
     cancelled: bool,
     stalled: bool,
+    /// When the direct child was reaped or killed. Pipe reads are bounded from here.
+    at: Instant,
 }
 
 impl StopFlags {
@@ -275,6 +285,7 @@ impl StopFlags {
             timed_out: false,
             cancelled: false,
             stalled: false,
+            at: Instant::now(),
         }
     }
 
@@ -284,6 +295,7 @@ impl StopFlags {
             timed_out: !cancelled,
             cancelled,
             stalled: false,
+            at: Instant::now(),
         }
     }
 
@@ -293,7 +305,13 @@ impl StopFlags {
             timed_out: false,
             cancelled: false,
             stalled: true,
+            at: Instant::now(),
         }
+    }
+
+    /// The child exited on its own. A kill (time limit, cancel, idle) keeps the short copy.
+    fn graceful(&self) -> bool {
+        !self.timed_out && !self.cancelled && !self.stalled
     }
 
     fn outcome(self, stdout: String, stderr: String) -> Outcome {
@@ -310,6 +328,10 @@ impl StopFlags {
 
 /// Run `command`, collecting stdout and stderr; stop it (and everything it started) when `limit`
 /// passes or `cancel` is set. Never an idle stop (`stalled` is false); see [`run_watched`].
+///
+/// Once the direct child is gone, readers are waited on only for [`PIPE_WAIT`]. What they have
+/// by then is the result; a reader still blocked on a pipe held open outside the process group
+/// is left behind.
 pub fn run_limited(
     command: Command,
     limit: Duration,
@@ -325,10 +347,8 @@ pub fn run_limited(
         }
         std::thread::sleep(POLL);
     };
-    Ok(flags.outcome(
-        out.join().unwrap_or_default(),
-        err.join().unwrap_or_default(),
-    ))
+    let deadline = flags.at + PIPE_WAIT;
+    Ok(flags.outcome(out.take_until(deadline), err.take_until(deadline)))
 }
 
 /// Like [`run_limited`], but hands every complete stdout line to `on_line` as it arrives.
@@ -337,8 +357,13 @@ pub fn run_limited(
 /// started; the idle limit does not count then, and starts again from the next line. Stderr is
 /// not activity. `idle` of `None` never stops for silence. An idle stop is `stalled` (the time
 /// limit is `timed_out`); the child is killed the same way either way. Bytes after the last
-/// newline, including a run that ends without one, are still delivered before this returns.
+/// newline, including a run that ends without one, are delivered when the pipe closes or when
+/// the wait below gives up on a pipe that stays open.
 /// Stdout in the [`Outcome`] is lossy UTF-8 and keeps at most the last 16 MiB.
+///
+/// After the direct child is gone, a pipe held open outside the process group does not keep this
+/// waiting: stdout is copied for [`REST_GRACE`] after a normal exit (or [`REST_BUDGET`] after a
+/// kill) and at most [`PIPE_WAIT`] when nothing more is arriving, then the readers are left behind.
 pub fn run_watched(
     command: Command,
     limit: Duration,
@@ -350,10 +375,14 @@ pub fn run_watched(
     let err = spawn_collect(child.stderr.take());
     let bus = Arc::new(LineBus::new());
     let reading = Arc::clone(&bus);
+    // Bytes of the current line that have no newline yet. The reader parks them here before it
+    // blocks, so a pipe that never closes can still be taken without joining the thread.
+    let tail = Arc::new(Mutex::new(Vec::new()));
+    let reading_tail = Arc::clone(&tail);
     let stdout_pipe = child.stdout.take();
     let out_thread = std::thread::spawn(move || {
         if let Some(pipe) = stdout_pipe {
-            read_stdout_lines(pipe, &reading);
+            read_stdout_lines(pipe, &reading, &reading_tail);
         }
         reading.close();
     });
@@ -376,11 +405,22 @@ pub fn run_watched(
         };
         watch_loop(&mut watch)?
     };
-    take_rest(&bus, &out_thread, &mut stdout, on_line);
-    let _ = out_thread.join();
+    take_rest(
+        &bus,
+        &tail,
+        &out_thread,
+        &mut stdout,
+        on_line,
+        flags.graceful(),
+        flags.at,
+    );
+    // The line thread's bytes already live on `stdout` and the bus. Joining it would wait for
+    // a grandchild that still holds the pipe.
+    release_reader(out_thread);
     // The live buffer may still sit in the slack past the cap. The outcome is the tail, at the cap.
     trim_stdout(&mut stdout);
-    Ok(flags.outcome(stdout, err.join().unwrap_or_default()))
+    let stderr_deadline = flags.at + PIPE_WAIT;
+    Ok(flags.outcome(stdout, err.take_until(stderr_deadline)))
 }
 
 fn spawn_grouped(mut command: Command) -> std::io::Result<Child> {
@@ -394,16 +434,130 @@ fn spawn_grouped(mut command: Command) -> std::io::Result<Child> {
         .spawn()
 }
 
-fn spawn_collect<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<String> {
-    std::thread::spawn(move || {
-        // Bytes, not a String: one invalid UTF-8 byte (a legacy code page, a binary blob) made
-        // `read_to_string` give up and the whole output was lost.
-        let mut raw = Vec::new();
-        if let Some(mut p) = pipe {
-            let _ = p.read_to_end(&mut raw);
+/// Stdout or stderr bytes, written as they arrive so the caller can take them without waiting
+/// for the pipe to close. The reader thread is the other owner; dropping it detaches the thread.
+struct Collected {
+    lock: Mutex<CollectState>,
+    cv: Condvar,
+}
+
+struct CollectState {
+    raw: Vec<u8>,
+    /// Set when the pipe hits EOF, or when the caller has taken the bytes and left.
+    done: bool,
+}
+
+struct Finish(Arc<Collected>);
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
+impl Collected {
+    fn new() -> Self {
+        Self {
+            lock: Mutex::new(CollectState {
+                raw: Vec::new(),
+                done: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// `false` once the caller has given up: the reader should drop the pipe and leave.
+    fn append(&self, bytes: &[u8]) -> bool {
+        let mut guard = lock_collect(&self.lock);
+        if guard.done {
+            return false;
+        }
+        guard.raw.extend_from_slice(bytes);
+        true
+    }
+
+    fn finish(&self) {
+        let mut guard = lock_collect(&self.lock);
+        guard.done = true;
+        self.cv.notify_all();
+    }
+}
+
+struct Collecting {
+    shared: Arc<Collected>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Collecting {
+    /// Bytes read so far, once the pipe closes or `deadline` passes, whichever is first.
+    /// A reader still blocked after that is detached; it no longer keeps these bytes.
+    fn take_until(self, deadline: Instant) -> String {
+        let Collecting { shared, thread } = self;
+        let mut guard = lock_collect(&shared.lock);
+        while !guard.done {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let waited = shared
+                .cv
+                .wait_timeout(guard, deadline.saturating_duration_since(now));
+            let (next, status) = match waited {
+                Ok(pair) => pair,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard = next;
+            if status.timed_out() && !guard.done {
+                break;
+            }
+        }
+        let finished = guard.done;
+        // Stop a reader we are about to leave from appending into a buffer nobody reads.
+        guard.done = true;
+        let raw = std::mem::take(&mut guard.raw);
+        drop(guard);
+        if finished || thread.is_finished() {
+            let _ = thread.join();
         }
         String::from_utf8_lossy(&raw).into_owned()
-    })
+    }
+}
+
+fn spawn_collect<R: Read + Send + 'static>(pipe: Option<R>) -> Collecting {
+    let shared = Arc::new(Collected::new());
+    let writing = Arc::clone(&shared);
+    let thread = std::thread::spawn(move || {
+        let _finish = Finish(Arc::clone(&writing));
+        if let Some(mut pipe) = pipe {
+            let mut tmp = [0u8; 8192];
+            loop {
+                match pipe.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        // `false`: the caller already took the bytes and left. Drop the pipe.
+                        if !writing.append(&tmp[..n]) {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+    });
+    Collecting { shared, thread }
+}
+
+fn lock_collect(mutex: &Mutex<CollectState>) -> std::sync::MutexGuard<'_, CollectState> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Join a reader that has already finished. Dropping the handle detaches one that is still
+/// blocked in `read`: it holds no bytes the caller still needs.
+fn release_reader(thread: std::thread::JoinHandle<()>) {
+    if thread.is_finished() {
+        let _ = thread.join();
+    }
 }
 
 /// `Some` when the child has exited, hit `limit`, or `cancel` is set. The time limit loses to
@@ -530,36 +684,116 @@ fn watch_loop(watch: &mut Watch<'_>) -> std::io::Result<StopFlags> {
 
 fn take_rest(
     bus: &LineBus,
+    tail: &Mutex<Vec<u8>>,
     thread: &std::thread::JoinHandle<()>,
     stdout: &mut String,
     on_line: &mut dyn FnMut(&str) -> bool,
+    graceful: bool,
+    stopped: Instant,
 ) {
-    // The child is already stopped. Lines still queued (or still sitting in the pipe) must not
-    // keep us copying: a `yes` flood is millions of tiny lines. Closing the bus unblocks a reader
-    // waiting to push, so the join after this returns.
-    let deadline = Instant::now() + REST_BUDGET;
+    // A `yes` flood after a kill is millions of tiny lines: copy only [`REST_BUDGET`], then close
+    // the bus so a reader blocked on a full queue can leave. A normal exit waits longer. Lines
+    // that keep arriving are copied until [`REST_GRACE`]; a pipe that stays open and quiet is
+    // given only until [`PIPE_WAIT`] from the child's exit (item: a setsid grandchild).
+    let copy_deadline = Instant::now() + if graceful { REST_GRACE } else { REST_BUDGET };
+    let pipe_deadline = stopped + PIPE_WAIT;
     loop {
         let now = Instant::now();
-        if now >= deadline {
-            bus.close();
+        if now >= copy_deadline {
+            abandon(bus, tail, thread, stdout, on_line);
             break;
         }
-        let wait = Duration::from_millis(50).min(deadline.saturating_duration_since(now));
+        // Past the pipe bound, take a line that is already queued (the stream is still moving)
+        // but do not sit on a pipe that has gone quiet.
+        if graceful && now >= pipe_deadline {
+            let slice = Duration::from_millis(50).min(copy_deadline.saturating_duration_since(now));
+            match bus.pop(Some(slice)) {
+                Popped::Line(raw) => {
+                    let _ = hand_over(stdout, &raw, on_line);
+                    continue;
+                }
+                Popped::Done => break,
+                Popped::Empty => {
+                    if drain_if_finished(bus, thread, stdout, on_line) {
+                        break;
+                    }
+                    // A line can land between the empty pop and the decision to stop.
+                    match bus.pop(None) {
+                        Popped::Line(raw) => {
+                            let _ = hand_over(stdout, &raw, on_line);
+                            continue;
+                        }
+                        Popped::Done => break,
+                        Popped::Empty => {
+                            abandon(bus, tail, thread, stdout, on_line);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let horizon = if graceful {
+            copy_deadline.min(pipe_deadline)
+        } else {
+            copy_deadline
+        };
+        let wait = Duration::from_millis(50).min(horizon.saturating_duration_since(Instant::now()));
         match bus.pop(Some(wait)) {
             Popped::Line(raw) => {
                 let _ = hand_over(stdout, &raw, on_line);
             }
             Popped::Done => break,
             Popped::Empty => {
-                if thread.is_finished() {
-                    match bus.pop(None) {
-                        Popped::Line(raw) => {
-                            let _ = hand_over(stdout, &raw, on_line);
-                        }
-                        _ => break,
-                    }
+                if drain_if_finished(bus, thread, stdout, on_line) {
+                    break;
+                }
+                if !graceful && Instant::now() >= copy_deadline {
+                    abandon(bus, tail, thread, stdout, on_line);
+                    break;
                 }
             }
+        }
+    }
+}
+
+/// Close the bus and, if the reader is still blocked, keep the unfinished line it parked.
+/// Lines still queued are left there: the copy budget is already over.
+fn abandon(
+    bus: &LineBus,
+    tail: &Mutex<Vec<u8>>,
+    thread: &std::thread::JoinHandle<()>,
+    stdout: &mut String,
+    on_line: &mut dyn FnMut(&str) -> bool,
+) {
+    bus.close();
+    if thread.is_finished() {
+        return;
+    }
+    let pending = {
+        let mut guard = tail.lock().unwrap_or_else(|p| p.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    if !pending.is_empty() {
+        let _ = hand_over(stdout, &pending, on_line);
+    }
+}
+
+/// `true` when the reader has finished. Every line it queued is handed over first.
+fn drain_if_finished(
+    bus: &LineBus,
+    thread: &std::thread::JoinHandle<()>,
+    stdout: &mut String,
+    on_line: &mut dyn FnMut(&str) -> bool,
+) -> bool {
+    if !thread.is_finished() {
+        return false;
+    }
+    loop {
+        match bus.pop(None) {
+            Popped::Line(raw) => {
+                let _ = hand_over(stdout, &raw, on_line);
+            }
+            _ => return true,
         }
     }
 }
@@ -611,18 +845,28 @@ fn line_text(raw: &[u8]) -> String {
     String::from_utf8_lossy(raw).into_owned()
 }
 
-fn read_stdout_lines(mut pipe: impl Read, bus: &LineBus) {
+fn publish_tail(tail: &Mutex<Vec<u8>>, buf: &[u8]) {
+    let mut guard = tail.lock().unwrap_or_else(|p| p.into_inner());
+    guard.clear();
+    guard.extend_from_slice(buf);
+}
+
+fn read_stdout_lines(mut pipe: impl Read, bus: &LineBus, tail: &Mutex<Vec<u8>>) {
     let mut buf = Vec::new();
     // How far `buf` has already been searched for a newline. Each read is 8 KiB; searching
     // from the start again would walk a long line on every read.
     let mut scanned = 0usize;
     let mut tmp = [0u8; 8192];
     loop {
+        // Park the unfinished line before blocking, so the caller can take it if this read
+        // never returns (a grandchild still holds the pipe).
+        publish_tail(tail, &buf);
         match pipe.read(&mut tmp) {
             Ok(0) => break,
             Ok(n) => {
                 buf.extend_from_slice(&tmp[..n]);
                 if !flush_ready(&mut buf, bus, &mut scanned) {
+                    publish_tail(tail, &buf);
                     return;
                 }
             }
@@ -633,6 +877,7 @@ fn read_stdout_lines(mut pipe: impl Read, bus: &LineBus) {
     if !buf.is_empty() {
         let _ = bus.push(std::mem::take(&mut buf));
     }
+    publish_tail(tail, &[]);
 }
 
 fn flush_ready(buf: &mut Vec<u8>, bus: &LineBus, scanned: &mut usize) -> bool {
@@ -2509,10 +2754,10 @@ mod tests {
         assert!(matches!(bus.pop(None), Popped::Empty));
 
         // A searched prefix, then a line that crosses LINE_CAP, newline included.
-        buf.extend(std::iter::repeat(b'd').take(100));
+        buf.extend(std::iter::repeat_n(b'd', 100));
         assert!(flush_ready(&mut buf, &bus, &mut scanned));
         assert_eq!(scanned, 100);
-        buf.extend(std::iter::repeat(b'e').take(LINE_CAP));
+        buf.extend(std::iter::repeat_n(b'e', LINE_CAP));
         buf.push(b'\n');
         buf.extend_from_slice(b"Z");
         assert!(flush_ready(&mut buf, &bus, &mut scanned));
@@ -2575,5 +2820,246 @@ mod tests {
         assert!(!outcome.timed_out && !outcome.stalled && outcome.exit.is_none());
         assert!(elapsed >= Duration::from_millis(80), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    /// A grandchild that called `setsid` (or Python `os.setsid`) is outside the process group, so
+    /// killing the group does not close the pipes it inherited. `None` when this machine has no
+    /// such tool: the test skips.
+    #[cfg(unix)]
+    fn detached_grandchild(kind: Detached) -> Option<Command> {
+        if perl_can_leave_the_session() {
+            let mut command = Command::new("perl");
+            command.arg("-MPOSIX").arg("-e").arg(kind.perl());
+            isolate_child(&mut command);
+            return Some(command);
+        }
+        if let Some(python) = python_can_leave_the_session() {
+            let mut command = Command::new(python);
+            command.arg("-I").arg("-B").arg("-c").arg(kind.python());
+            isolate_child(&mut command);
+            return Some(command);
+        }
+        None
+    }
+
+    #[cfg(unix)]
+    fn isolate_child(command: &mut Command) {
+        // A startup file or the real HOME must not be touched by the probe or the child.
+        command.env("HOME", std::env::temp_dir());
+        command.env_remove("BASH_ENV");
+        command.env_remove("ENV");
+        command.env_remove("PERL5OPT");
+        command.env_remove("PERL5LIB");
+        command.env_remove("PERLLIB");
+        command.env_remove("PYTHONSTARTUP");
+        command.env_remove("PYTHONPATH");
+        command.env_remove("PYTHONHOME");
+        command.env("PYTHONDONTWRITEBYTECODE", "1");
+        command.env("PYTHONNOUSERSITE", "1");
+        command.env("PYTHONUNBUFFERED", "1");
+        command.stdin(Stdio::null());
+    }
+
+    #[cfg(unix)]
+    fn tool_status_ok(mut command: Command) -> bool {
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        command.status().is_ok_and(|status| status.success())
+    }
+
+    #[cfg(unix)]
+    fn perl_can_leave_the_session() -> bool {
+        let mut command = Command::new("perl");
+        command.arg("-MPOSIX").arg("-e").arg(
+            r#"pipe(my $r, my $w) or exit 1; my $pid = fork(); exit 1 unless defined $pid; if ($pid == 0) { close $r; POSIX::setsid() or exit 1; print $w "1"; close $w; exit 0 } close $w; sysread($r, my $buf, 1); exit($buf eq "1" ? 0 : 1);"#,
+        );
+        isolate_child(&mut command);
+        tool_status_ok(command)
+    }
+
+    #[cfg(unix)]
+    fn python_can_leave_the_session() -> Option<&'static str> {
+        for bin in ["python3", "python"] {
+            let mut command = Command::new(bin);
+            command.arg("-I").arg("-B").arg("-c").arg(
+                "import os,sys\nr,w=os.pipe()\npid=os.fork()\nif pid==0:\n os.close(r)\n os.setsid()\n os.write(w,b'1')\n os._exit(0)\nos.close(w)\n sys.exit(0 if os.read(r,1)==b'1' else 1)\n",
+            );
+            isolate_child(&mut command);
+            if tool_status_ok(command) {
+                return Some(bin);
+            }
+        }
+        None
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Copy)]
+    enum Detached {
+        /// Print OUT/ERR, then a new session holds both pipes for 20s.
+        Hold,
+        /// The direct child exits; the new session prints LATE after the short rest budget.
+        LateThenExit,
+        /// The direct child stays until killed; the new session prints LATE after that budget.
+        LateAfterKill,
+    }
+
+    #[cfg(unix)]
+    impl Detached {
+        fn perl(&self) -> &'static str {
+            match self {
+                Self::Hold => {
+                    r#"$|=1; pipe(my $r, my $w) or exit 1; my $pid = fork(); exit 1 unless defined $pid; if ($pid == 0) { close $r; POSIX::setsid() or exit 1; print $w "1"; close $w; sleep 20; exit 0 } close $w; sysread($r, my $buf, 1); close $r; print STDOUT "OUT\n"; print STDERR "ERR\n"; exit 0;"#
+                }
+                Self::LateThenExit => {
+                    r#"$|=1; pipe(my $r, my $w) or exit 1; my $pid = fork(); exit 1 unless defined $pid; if ($pid == 0) { close $r; POSIX::setsid() or exit 1; print $w "1"; close $w; select(undef, undef, undef, 0.8); print STDOUT "LATE\n"; print STDERR "LATEERR\n"; exit 0 } close $w; sysread($r, my $buf, 1); close $r; print STDOUT "OUT\n"; print STDERR "ERR\n"; exit 0;"#
+                }
+                Self::LateAfterKill => {
+                    r#"$|=1; pipe(my $r, my $w) or exit 1; my $pid = fork(); exit 1 unless defined $pid; if ($pid == 0) { close $r; POSIX::setsid() or exit 1; print $w "1"; close $w; select(undef, undef, undef, 1.6); print STDOUT "LATE\n"; sleep 30; exit 0 } close $w; sysread($r, my $buf, 1); close $r; print STDOUT "OUT\n"; print STDERR "ERR\n"; sleep 30; exit 0;"#
+                }
+            }
+        }
+
+        fn python(&self) -> &'static str {
+            match self {
+                Self::Hold => {
+                    "import os,sys\nr,w=os.pipe()\npid=os.fork()\nif pid==0:\n os.close(r)\n os.setsid()\n os.write(w,b'1')\n os.close(w)\n import time\n time.sleep(20)\n os._exit(0)\nos.close(w)\nos.read(r,1)\nos.close(r)\nsys.stdout.write('OUT\\n')\nsys.stdout.flush()\nsys.stderr.write('ERR\\n')\nsys.stderr.flush()\nos._exit(0)\n"
+                }
+                Self::LateThenExit => {
+                    "import os,sys,time\nr,w=os.pipe()\npid=os.fork()\nif pid==0:\n os.close(r)\n os.setsid()\n os.write(w,b'1')\n os.close(w)\n time.sleep(0.8)\n sys.stdout.write('LATE\\n')\n sys.stdout.flush()\n sys.stderr.write('LATEERR\\n')\n sys.stderr.flush()\n os._exit(0)\nos.close(w)\nos.read(r,1)\nos.close(r)\nsys.stdout.write('OUT\\n')\nsys.stdout.flush()\nsys.stderr.write('ERR\\n')\nsys.stderr.flush()\nos._exit(0)\n"
+                }
+                Self::LateAfterKill => {
+                    "import os,sys,time\nr,w=os.pipe()\npid=os.fork()\nif pid==0:\n os.close(r)\n os.setsid()\n os.write(w,b'1')\n os.close(w)\n time.sleep(1.6)\n sys.stdout.write('LATE\\n')\n sys.stdout.flush()\n time.sleep(30)\n os._exit(0)\nos.close(w)\nos.read(r,1)\nos.close(r)\nsys.stdout.write('OUT\\n')\nsys.stdout.flush()\nsys.stderr.write('ERR\\n')\nsys.stderr.flush()\ntime.sleep(30)\nos._exit(0)\n"
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_quick(started: Instant, outcome: &Outcome) {
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "waited {elapsed:?} for a grandchild outside the process group"
+        );
+        assert!(
+            outcome.stdout.contains("OUT"),
+            "stdout {:?}",
+            outcome.stdout
+        );
+        assert!(
+            outcome.stderr.contains("ERR"),
+            "stderr {:?}",
+            outcome.stderr
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_limited_does_not_wait_on_a_setsid_grandchild_holding_the_pipes() {
+        let Some(command) = detached_grandchild(Detached::Hold) else {
+            return;
+        };
+        let started = Instant::now();
+        let outcome = run_limited(command, Duration::from_secs(30), None).unwrap();
+        assert_eq!(outcome.exit, Some(0));
+        assert!(!outcome.timed_out && !outcome.stalled && !outcome.cancelled);
+        assert_quick(started, &outcome);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_watched_does_not_wait_on_a_setsid_grandchild_holding_the_pipes() {
+        let Some(command) = detached_grandchild(Detached::Hold) else {
+            return;
+        };
+        let started = Instant::now();
+        let mut lines = Vec::new();
+        let outcome = run_watched(
+            command,
+            Duration::from_secs(30),
+            None,
+            None,
+            &mut |line| {
+                lines.push(line.to_string());
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome.exit, Some(0), "stalled={}", outcome.stalled);
+        assert!(!outcome.timed_out && !outcome.stalled && !outcome.cancelled);
+        assert_eq!(lines, ["OUT"]);
+        assert_quick(started, &outcome);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normal_exit_keeps_a_line_that_arrives_after_the_short_rest_budget() {
+        // The direct child has already exited. LATE is written 0.8s later, past the 400ms kill
+        // budget and inside the 2s the open pipe is still waited on, then the pipe closes.
+        let Some(command) = detached_grandchild(Detached::LateThenExit) else {
+            return;
+        };
+        let started = Instant::now();
+        let limited = run_limited(command, Duration::from_secs(10), None).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+        assert_eq!(limited.exit, Some(0));
+        assert!(limited.stdout.contains("OUT"), "{}", limited.stdout);
+        assert!(limited.stdout.contains("LATE"), "{}", limited.stdout);
+        assert!(limited.stderr.contains("LATEERR"), "{}", limited.stderr);
+
+        let Some(command) = detached_grandchild(Detached::LateThenExit) else {
+            return;
+        };
+        let started = Instant::now();
+        let mut lines = Vec::new();
+        let watched = run_watched(
+            command,
+            Duration::from_secs(10),
+            None,
+            None,
+            &mut |line| {
+                lines.push(line.to_string());
+                false
+            },
+        )
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+        assert_eq!(watched.exit, Some(0));
+        assert!(watched.stdout.contains("LATE"), "{}", watched.stdout);
+        assert!(lines.iter().any(|line| line == "LATE"), "{lines:?}");
+        assert!(watched.stderr.contains("LATEERR"), "{}", watched.stderr);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn killed_run_keeps_the_short_rest_budget() {
+        // LATE is printed about 1.6s after start: after the 400ms post-kill copy, and before the
+        // 2s pipe bound. A normal-exit grace would still be copying and would take the line.
+        let Some(command) = detached_grandchild(Detached::LateAfterKill) else {
+            return;
+        };
+        let started = Instant::now();
+        let mut lines = Vec::new();
+        let outcome = run_watched(
+            command,
+            Duration::from_millis(500),
+            None,
+            None,
+            &mut |line| {
+                lines.push(line.to_string());
+                false
+            },
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(outcome.timed_out, "stalled={}", outcome.stalled);
+        assert!(!outcome.stalled && !outcome.cancelled && outcome.exit.is_none());
+        assert!(outcome.stdout.contains("OUT"), "{}", outcome.stdout);
+        assert!(
+            !outcome.stdout.contains("LATE"),
+            "copied a line after the kill budget: {}",
+            outcome.stdout
+        );
+        assert!(!lines.iter().any(|line| line.contains("LATE")), "{lines:?}");
+        assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
     }
 }

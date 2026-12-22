@@ -76,7 +76,10 @@ pub struct StreamState {
     /// while something is still running.
     open: Vec<OpenTool>,
     /// Ids already counted. A repeated done-without-active line must not count again.
+    /// A start with no id is not recorded: there is nothing to tell it from the next one.
     seen: HashSet<String>,
+    /// Internal ids handed to starts that carried no id. They must not share `""`.
+    idless_seq: u64,
     last_action: Option<String>,
     assistant: String,
     retries: String,
@@ -87,6 +90,8 @@ pub struct StreamState {
 #[derive(Debug)]
 struct OpenTool {
     id: String,
+    /// The event had no id. A finish with no id closes the newest of these.
+    idless: bool,
     action: String,
 }
 
@@ -129,11 +134,13 @@ impl StreamState {
         self.result.as_ref().map(|(ok, _)| *ok)
     }
 
-    /// The result event's text, otherwise the assistant text so far.
-    /// Retry messages are added only when there was no result.
+    /// The result event's text when it is non-empty. An empty result is not an answer:
+    /// the assistant text so far, plus retry messages, as when no result has arrived.
     pub fn final_text(&self) -> String {
         if let Some((_, text)) = &self.result {
-            return text.clone();
+            if !text.is_empty() {
+                return text.clone();
+            }
         }
         if self.retries.is_empty() {
             return self.assistant.clone();
@@ -160,28 +167,39 @@ impl StreamState {
     }
 
     fn on_tool_started(&mut self, id: String, name: String, detail: String) {
+        // No id would make every such call the same tool, and `seen` would swallow the next one.
+        let idless = id.is_empty();
         // The result already closed the run: a late start must not look still in flight.
         if self.result.is_some() {
-            if self.seen.insert(id) {
+            if idless || self.seen.insert(id) {
                 self.tool_calls += 1;
             }
             return;
         }
         let action = action_line(&name, &detail);
-        if let Some(pos) = self.open.iter().position(|t| t.id == id) {
-            self.open[pos].action.clone_from(&action);
-            if pos + 1 == self.open.len() {
-                self.last_action = Some(action);
+        if !idless {
+            if let Some(pos) = self.open.iter().position(|t| !t.idless && t.id == id) {
+                self.open[pos].action.clone_from(&action);
+                if pos + 1 == self.open.len() {
+                    self.last_action = Some(action);
+                }
+                return;
             }
-            return;
-        }
-        // Already counted and already finished: a second copy of the same done line.
-        if !self.seen.insert(id.clone()) {
-            return;
+            // Already counted and already finished: a second copy of the same done line.
+            if !self.seen.insert(id.clone()) {
+                return;
+            }
         }
         self.tool_calls += 1;
+        let id = if idless {
+            self.idless_seq = self.idless_seq.saturating_add(1);
+            format!("\u{0}{}", self.idless_seq)
+        } else {
+            id
+        };
         self.open.push(OpenTool {
             id,
+            idless,
             action: action.clone(),
         });
         self.last_action = Some(action);
@@ -191,8 +209,15 @@ impl StreamState {
         if self.result.is_some() {
             return;
         }
+        // No id closes the newest id-less tool still open, and nothing when there is none.
+        // A real id must not match one of those internal ids.
+        let pos = if id.is_empty() {
+            self.open.iter().rposition(|t| t.idless)
+        } else {
+            self.open.iter().position(|t| !t.idless && t.id == id)
+        };
         // Finished twice, or finished without a start: nothing to close.
-        let Some(pos) = self.open.iter().position(|t| t.id == id) else {
+        let Some(pos) = pos else {
             return;
         };
         let newest = pos + 1 == self.open.len();
@@ -319,7 +344,8 @@ fn step_events(value: &Value) -> Vec<AgentEvent> {
     if step_type == "agent_response" {
         events.extend(text_delta(step));
     }
-    if step_type == "tool" {
+    // A subagent is work in flight, same as a tool. user_input and the other types are not.
+    if step_type == "tool" || step_type == "subagent" {
         events.extend(agy_tool(step));
     }
     events
@@ -337,11 +363,14 @@ fn text_delta(value: &Value) -> Vec<AgentEvent> {
 /// [`StreamState`] ignores that start when this id is already open.
 fn agy_tool(step: &Value) -> Vec<AgentEvent> {
     let id = id_str(step.get("step_index"));
-    let name = step
-        .get("tool_name")
-        .and_then(Value::as_str)
-        .or_else(|| step.pointer("/tool_info/name").and_then(Value::as_str))
-        .unwrap_or("tool");
+    let name = if step.get("step_type").and_then(Value::as_str) == Some("subagent") {
+        "subagent"
+    } else {
+        step.get("tool_name")
+            .and_then(Value::as_str)
+            .or_else(|| step.pointer("/tool_info/name").and_then(Value::as_str))
+            .unwrap_or("tool")
+    };
     let detail = step
         .pointer("/tool_info/parameters")
         .map(detail_of)
@@ -364,11 +393,14 @@ fn agy_result(value: &Value) -> AgentEvent {
         .filter(|v| v.is_object())
         .unwrap_or(value);
     let ok = body.get("status").and_then(Value::as_str) == Some("SUCCESS");
-    let text = body
-        .get("response")
-        .map(value_text)
-        .or_else(|| body.get("error").map(value_text))
-        .unwrap_or_default();
+    // Failures often leave `response` empty and put the reason in `error`. An empty string
+    // is not a response, so it must not hide that field.
+    let response = body.get("response").map(value_text).unwrap_or_default();
+    let text = if response.is_empty() {
+        body.get("error").map(value_text).unwrap_or_default()
+    } else {
+        response
+    };
     AgentEvent::Finished { ok, text }
 }
 
@@ -436,9 +468,19 @@ fn tool_call_events(value: &Value) -> Vec<AgentEvent> {
                 .unwrap_or_else(|| ("tool".into(), String::new()));
             vec![AgentEvent::ToolStarted { id, name, detail }]
         }
+        // Moving a shell to the background reports `completed` at once, with
+        // `result.isBackground`. The command is still running.
+        Some("completed") if shell_moved_to_background(value) => Vec::new(),
         Some("completed") => vec![AgentEvent::ToolFinished { id }],
         _ => Vec::new(),
     }
+}
+
+fn shell_moved_to_background(value: &Value) -> bool {
+    value
+        .pointer("/tool_call/shellToolCall/result/isBackground")
+        .and_then(Value::as_bool)
+        == Some(true)
 }
 
 fn call_id_of(value: &Value) -> String {
@@ -1279,5 +1321,251 @@ mod tests {
         state.push_line(&named);
         assert_eq!(state.last_action(), Some("echo c"));
         assert!(!state.last_action().unwrap().chars().any(char::is_control));
+    }
+
+    #[test]
+    fn background_shell_completion_does_not_close_the_tool() {
+        let start = serde_json::json!({
+            "type": "tool_call",
+            "subtype": "started",
+            "call_id": "s",
+            "tool_call": {"shellToolCall": {"args": {"command": "sleep 20"}}}
+        })
+        .to_string();
+        let background = serde_json::json!({
+            "type": "tool_call",
+            "subtype": "completed",
+            "call_id": "s",
+            "tool_call": {"shellToolCall": {
+                "args": {"command": "sleep 20"},
+                "result": {"success": {"command": "sleep 20"}, "isBackground": true}
+            }}
+        })
+        .to_string();
+        let finished = serde_json::json!({
+            "type": "tool_call",
+            "subtype": "completed",
+            "call_id": "s",
+            "tool_call": {"shellToolCall": {
+                "args": {"command": "sleep 20"},
+                "result": {"success": {"stdout": "hi"}, "isBackground": false}
+            }}
+        })
+        .to_string();
+        assert_eq!(parse_line(&background), Vec::<AgentEvent>::new());
+        assert_eq!(
+            parse_line(&finished),
+            vec![AgentEvent::ToolFinished { id: "s".into() }]
+        );
+
+        let mut state = StreamState::default();
+        state.push_line(&start);
+        state.push_line(&background);
+        assert!(state.tool_running());
+        assert_eq!(state.tool_calls(), 1);
+        assert_eq!(state.last_action(), Some("shell: sleep 20"));
+        // A later completion for the same id is the real end.
+        state.push_line(&finished);
+        assert!(!state.tool_running());
+        assert_eq!(state.tool_calls(), 1);
+        assert_eq!(state.last_action(), Some("shell: sleep 20"));
+
+        // The final result also clears a background command that never completed again.
+        let mut state = StreamState::default();
+        state.push_line(&start);
+        state.push_line(&background);
+        assert!(state.tool_running());
+        state.push_line(r#"{"type":"result","is_error":false,"result":"done"}"#);
+        assert!(!state.tool_running());
+        assert_eq!(state.finished(), Some(true));
+        assert_eq!(state.final_text(), "done");
+    }
+
+    #[test]
+    fn id_less_starts_stay_separate_and_finish_newest_first() {
+        let start = |command: &str| {
+            format!(
+                r#"{{"type":"tool_call","subtype":"started","tool_call":{{"shellToolCall":{{"args":{{"command":"{command}"}}}}}}}}"#
+            )
+        };
+        let finish = r#"{"type":"tool_call","subtype":"completed"}"#;
+
+        let mut state = StreamState::default();
+        state.push_line(&start("one"));
+        state.push_line(&start("two"));
+        assert_eq!(state.tool_calls(), 2);
+        assert!(state.tool_running());
+        assert_eq!(state.last_action(), Some("shell: two"));
+
+        // The newest id-less tool closes. The older one stays.
+        state.push_line(finish);
+        assert!(state.tool_running());
+        assert_eq!(state.tool_calls(), 2);
+        assert_eq!(state.last_action(), Some("shell: one"));
+        state.push_line(finish);
+        assert!(!state.tool_running());
+        assert_eq!(state.tool_calls(), 2);
+        assert_eq!(state.last_action(), Some("shell: one"));
+
+        // Nothing id-less is open: a finish with no id changes nothing.
+        state.push_line(finish);
+        assert_eq!(state.tool_calls(), 2);
+        assert!(!state.tool_running());
+
+        // `seen` must not swallow the next start just because an earlier one had no id.
+        state.push_line(&start("three"));
+        assert_eq!(state.tool_calls(), 3);
+        assert!(state.tool_running());
+        assert_eq!(state.last_action(), Some("shell: three"));
+
+        // An id-less finish does not close a tool that has an id, and it does not close an
+        // older id-less tool while a newer one is open.
+        let mut state = StreamState::default();
+        state.push_line(&start("temp"));
+        state.push_line(
+            r#"{"type":"tool_call","subtype":"started","call_id":"real","tool_call":{"shellToolCall":{"args":{"command":"keep"}}}}"#,
+        );
+        state.push_line(&start("newer"));
+        state.push_line(finish);
+        assert!(state.tool_running());
+        assert_eq!(state.tool_calls(), 3);
+        assert_eq!(state.last_action(), Some("shell: keep"));
+        state.push_line(finish);
+        assert!(state.tool_running());
+        assert_eq!(state.tool_calls(), 3);
+        assert_eq!(state.last_action(), Some("shell: keep"));
+        state.push_line(r#"{"type":"tool_call","subtype":"completed","call_id":"real"}"#);
+        assert!(!state.tool_running());
+        assert_eq!(state.last_action(), Some("shell: keep"));
+
+        // Only a real tool is open: an id-less finish closes nothing.
+        let mut state = StreamState::default();
+        state.push_line(
+            r#"{"type":"tool_call","subtype":"started","call_id":"real","tool_call":{"readToolCall":{"args":{"path":"src/a.rs"}}}}"#,
+        );
+        state.push_line(finish);
+        assert!(state.tool_running());
+        assert_eq!(state.tool_calls(), 1);
+        assert_eq!(state.last_action(), Some("read: src/a.rs"));
+    }
+
+    #[test]
+    fn agy_subagent_step_is_work_in_flight() {
+        let active = r#"{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"subagent","tool_info":{"parameters":{"CommandLine":"investigate"}}}}"#;
+        let done = r#"{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"subagent","tool_info":{"parameters":{"CommandLine":"investigate"}}}}"#;
+        let other = r#"{"event":"step_update","step_update":{"step_index":4,"state":"ACTIVE","step_type":"system_message"}}"#;
+        assert_eq!(
+            parse_line(active),
+            vec![AgentEvent::ToolStarted {
+                id: "3".into(),
+                name: "subagent".into(),
+                detail: "investigate".into(),
+            }]
+        );
+        assert_eq!(
+            parse_line(done),
+            vec![
+                AgentEvent::ToolStarted {
+                    id: "3".into(),
+                    name: "subagent".into(),
+                    detail: "investigate".into(),
+                },
+                AgentEvent::ToolFinished { id: "3".into() },
+            ]
+        );
+        assert_eq!(parse_line(other), Vec::<AgentEvent>::new());
+
+        let mut state = StreamState::default();
+        state.push_line(active);
+        assert!(state.tool_running());
+        assert_eq!(state.tool_calls(), 1);
+        assert_eq!(state.last_action(), Some("subagent: investigate"));
+        state.push_line(other);
+        assert!(state.tool_running());
+        assert_eq!(state.tool_calls(), 1);
+        state.push_line(done);
+        assert!(!state.tool_running());
+        assert_eq!(state.tool_calls(), 1);
+        assert_eq!(state.last_action(), Some("subagent: investigate"));
+
+        // Shows up already finished: still one call, and not left running.
+        let mut state = StreamState::default();
+        state.push_line(done);
+        assert_eq!(state.tool_calls(), 1);
+        assert!(!state.tool_running());
+        state.push_line(done);
+        assert_eq!(state.tool_calls(), 1);
+
+        let error = r#"{"event":"step_update","step_update":{"step_index":3,"state":"ERROR","step_type":"subagent"}}"#;
+        let mut state = StreamState::default();
+        state.push_line(active);
+        state.push_line(error);
+        assert!(!state.tool_running());
+        assert_eq!(state.tool_calls(), 1);
+    }
+
+    #[test]
+    fn empty_result_text_falls_back_to_assistant_text_and_retries() {
+        let mut state = StreamState::default();
+        state.push_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"partial"}]}}"#,
+        );
+        state.push_line(r#"{"type":"retry","message":"rate limit"}"#);
+        state.push_line(r#"{"type":"result","is_error":true,"result":""}"#);
+        assert_eq!(state.finished(), Some(false));
+        assert_eq!(state.final_text(), "partial\nrate limit");
+
+        // A later non-empty result is the answer.
+        state.push_line(r#"{"type":"result","is_error":false,"result":"done"}"#);
+        assert_eq!(state.finished(), Some(true));
+        assert_eq!(state.final_text(), "done");
+
+        let missing = r#"{"event":"result","result":{"status":"ERROR"}}"#;
+        let mut state = StreamState::default();
+        state.push_line(
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE","text_delta":"partial"}}"#,
+        );
+        state.push_line(r#"{"type":"retry","message":"again"}"#);
+        state.push_line(missing);
+        assert_eq!(state.finished(), Some(false));
+        assert_eq!(state.final_text(), "partial\nagain");
+    }
+
+    #[test]
+    fn agy_empty_response_uses_the_error_field() {
+        let failed = r#"{"event":"result","result":{"status":"ERROR","response":"","error":"boom"}}"#;
+        assert_eq!(
+            parse_line(failed),
+            vec![AgentEvent::Finished {
+                ok: false,
+                text: "boom".into(),
+            }]
+        );
+        let mut state = StreamState::default();
+        state.push_line(
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"partial"}}"#,
+        );
+        state.push_line(failed);
+        assert_eq!(state.finished(), Some(false));
+        assert_eq!(state.final_text(), "boom");
+
+        // No `response` at all: `error` is still the answer, and it wins over assistant text.
+        let only_error = r#"{"event":"result","result":{"status":"ERROR","error":"nope"}}"#;
+        let mut state = StreamState::default();
+        state.push_line(
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"partial"}}"#,
+        );
+        state.push_line(only_error);
+        assert_eq!(state.final_text(), "nope");
+
+        // A real response wins over `error`.
+        let both = r#"{"event":"result","result":{"status":"SUCCESS","response":"done","error":"boom"}}"#;
+        assert_eq!(
+            parse_line(both),
+            vec![AgentEvent::Finished {
+                ok: true,
+                text: "done".into(),
+            }]
+        );
     }
 }
