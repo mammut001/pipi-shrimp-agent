@@ -47,9 +47,11 @@ or `Accepted, but check these first:` when the pass needs a look (below).
   still running. A long build the agent started keeps the stage alive. Stderr does not count as activity. An agent
   that ends without a final answer (for example it asked for a command nobody can approve) is treated like a silent
   one. On that stop, the next agent takes over, or the last agent is tried once more, only when the check does not
-  already pass. Of those 30 runs, 29 used a chain of one agent, so a hang had nobody to take over: name a second
-  agent when one is installed. Set `--stage-timeout` for the size of the task. The median real task took 16 minutes,
-  so the default 900 s is too short for a medium feature: 2400 is a sensible value now that a hang is caught earlier.
+  already pass. A stage marked as a usage limit is not retried. When nothing could be taken from the worktree,
+  there is no hand-over and the chain stops. Of those 30 runs, 29 used a chain of one agent, so a hang had nobody
+  to take over: name a second agent when one is installed. Set `--stage-timeout` for the size of the task.
+  The median real task took 16 minutes, so the default 900 s is too short for a medium feature: 2400 is a sensible
+  value now that a hang is caught earlier.
 - **Models:** `--chain agy:gemini-helium-high,claude:claude-sonnet-5-5,grok:grok-4.7` picks a model per agent.
   relay runs `grok` with `--permission-mode auto --sandbox workspace`. A bare `claude` stage can fail with
   "issue with the selected model": name one. `agy models` lists agy models.
@@ -69,10 +71,12 @@ or `Accepted, but check these first:` when the pass needs a look (below).
    branch), a symlink leaving the repo, a file over 10 MB, a git repository inside the project.
 4. Run the project's real tests yourself. Then `git merge relay/<id>`.
 5. Clean up when done: `pipishrimp relay-clean` previews, `--yes` removes old worktrees and empty branches.
+   A worktree with uncommitted changes is kept, and so is its branch; relay-clean prints the path and why.
    The newest 30 runs are kept in full. Older runs whose worktree is still there keep only `run.json` until
    relay-clean removes the worktree (the record then goes at the next relay); at most 500 records are kept.
-   A run that may still be going is kept past that (its process is alive, or it is unfinished, its process
-   cannot be checked, and it started less than 2 days ago). `stageN.events.jsonl` keeps the first 8 MiB.
+   A run that may still be going is kept past that: its process is alive, or it is unfinished, its process
+   cannot be checked, and `run.json` was modified in the last 2 days while the worktree exists (otherwise,
+   if the worktree is gone, it started less than 2 days ago). `stageN.events.jsonl` keeps the first 8 MiB.
 
 ## Follow-up round
 `git merge --ff-only relay/<id>` into your branch first, then run relay again with a prompt describing only the
@@ -83,4 +87,4 @@ remaining fixes.
 - Stopped for silence: `--idle-timeout` (see **Time limits**). Stopped "at the time limit": raise `--stage-timeout`
   or split the task.
 - An agent that made its own branch or commit is adopted onto the relay branch; one that switched to your branch or
-  deleted its worktree is reported and nothing is taken from it.
+  deleted its worktree is reported and nothing is taken from it. Nothing is handed to the next agent in that case.

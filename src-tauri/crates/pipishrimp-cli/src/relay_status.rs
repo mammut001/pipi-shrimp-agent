@@ -78,23 +78,45 @@ struct View {
     checking: bool,
     /// Acceptance command on the untouched checkout, before stage 1 exists.
     starting: bool,
+    /// The process is gone, or we cannot tell and nothing is live on disk. Elapsed and quiet
+    /// stay put; the text says "was doing".
+    past: bool,
 }
 
 fn view(root: &Path, run: &Value) -> View {
     let dir = root.join(run["id"].as_str().unwrap_or(""));
     let live = read_live(&dir);
+    // Written when the agent stops, removed when the stage result is recorded. Present while
+    // relay commits and runs acceptance, and left behind if relay is killed there.
+    let checking_note = if live.is_none() {
+        read_object(&dir.join("checking.json"))
+    } else {
+        None
+    };
     let clock = now();
     let state = state_word(run);
-    // A finished run ended when it ended. An interrupted one stopped at its last event, when
-    // that event is still on disk. "Now" is only for a run that is still going.
+    // Dead, or not knowable and no agent is writing `live.json`. Not "now".
+    let past = state == "interrupted" || (state == "unfinished" && live.is_none());
     let started_at = run["started"].as_u64().unwrap_or(clock);
-    let elapsed_end = match state {
-        "finished" => run["ended"].as_u64().unwrap_or(clock),
-        "interrupted" => live
-            .as_ref()
-            .and_then(|l| l["last_event"].as_u64())
-            .unwrap_or(clock),
-        _ => clock,
+    let last_event = live
+        .as_ref()
+        .and_then(|l| l["last_event"].as_u64())
+        .or_else(|| {
+            checking_note
+                .as_ref()
+                .and_then(|c| c["last_event"].as_u64())
+        });
+    // A finished run ended when it ended. A past run stops at its last event, or at the last
+    // time `run.json` was written. "Now" is only for a run that is still going, so a second
+    // look does not add a second of quiet or elapsed.
+    let elapsed_end = if state == "finished" {
+        run["ended"].as_u64().unwrap_or(clock)
+    } else if past {
+        last_event
+            .or_else(|| file_mtime(&dir.join("run.json")))
+            .unwrap_or(started_at)
+    } else {
+        clock
     };
     let elapsed = elapsed_end.saturating_sub(started_at);
     let (
@@ -111,7 +133,13 @@ fn view(root: &Path, run: &Value) -> View {
             live["stage"].as_u64().unwrap_or(0),
             live["agent"].as_str().map(str::to_string),
             live["model"].as_str().map(str::to_string),
-            live["last_event"].as_u64().map(|t| clock.saturating_sub(t)),
+            // Quiet is how long the live agent has been silent. Once it is in the past that
+            // number is not known, and `now - last_event` would grow on every look.
+            if past {
+                None
+            } else {
+                live["last_event"].as_u64().map(|t| clock.saturating_sub(t))
+            },
             live["last_action"].as_str().map(str::to_string),
             live["tool_calls"].as_u64(),
             live["started"].as_u64().or(live["last_event"].as_u64()),
@@ -150,6 +178,14 @@ fn view(root: &Path, run: &Value) -> View {
         stage_started = None;
         action_since = None;
     }
+    if let Some(text) = checking_note
+        .as_ref()
+        .filter(|_| past)
+        .and_then(|c| c["last_action"].as_str())
+        .filter(|s| !s.is_empty())
+    {
+        action = Some(text.to_string());
+    }
     let chain_len = run["chain"]
         .as_array()
         .map(|c| c.len() as u64)
@@ -165,7 +201,11 @@ fn view(root: &Path, run: &Value) -> View {
     let files = files_changed(worktree, run["base"].as_str().unwrap_or(""));
     // How long the current action has been the current action. Null before the first one.
     let action_secs = action_since.map(|t| clock.saturating_sub(t));
-    let starting = live.is_none() && state != "finished" && stage == 0;
+    // Only a process we know is alive, before any stage, is "starting". A past run is not.
+    let starting = live.is_none()
+        && checking_note.is_none()
+        && state == "running"
+        && stage == 0;
     View {
         json: json!({
             "id": run["id"].as_str().unwrap_or(""),
@@ -189,11 +229,24 @@ fn view(root: &Path, run: &Value) -> View {
         action_since,
         checking: live.is_none() && state != "finished",
         starting,
+        past,
     }
 }
 
+fn file_mtime(path: &Path) -> Option<u64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
 fn read_live(dir: &Path) -> Option<Value> {
-    let text = std::fs::read_to_string(dir.join("live.json")).ok()?;
+    read_object(&dir.join("live.json"))
+}
+
+fn read_object(path: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(path).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
     v.is_object().then_some(v)
 }
@@ -316,6 +369,13 @@ fn write_doing<W: Write>(w: &mut W, v: &View) {
     let body = if v.checking || v.stage_started.is_none() {
         if v.json["state"].as_str() == Some("finished") {
             "finished".to_string()
+        } else if v.past {
+            match v.json["last_action"].as_str().filter(|s| !s.is_empty()) {
+                Some(action) => {
+                    format!("checking the result (last: {})", one_line(action, 120))
+                }
+                None => "checking the result".to_string(),
+            }
         } else {
             "checking the result".to_string()
         }
@@ -327,8 +387,8 @@ fn write_doing<W: Write>(w: &mut W, v: &View) {
         let when = ago(v.stage_started.unwrap_or(0));
         format!("thinking (started {when})")
     };
-    // The process is gone: this is what it was doing, not what it is doing.
-    if v.json["state"].as_str() == Some("interrupted") {
+    // Gone, or not knowable and not live: this is what it was doing.
+    if v.past {
         let _ = writeln!(w, "  was doing {body}");
     } else {
         let _ = writeln!(w, "  doing    {body}");
@@ -741,11 +801,14 @@ mod tests {
         assert!(text.contains("interrupted 33m"), "{text}");
         assert!(text.contains("was doing shell: cargo test"), "{text}");
         assert!(!text.contains("  doing    "), "{text}");
+        // Quiet is not "now minus the last event": that grows every time someone looks.
+        assert!(text.contains("quiet    --"), "{text}");
         let mut out = Vec::new();
         assert_eq!(show(&mut out, root.path(), Some("relay-3-1-0"), true), 0);
         let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
         assert_eq!(rows[0]["state"], "interrupted");
         assert_eq!(rows[0]["elapsed_secs"], 2_000);
+        assert!(rows[0]["quiet_secs"].is_null(), "{rows:?}");
     }
 
     #[test]
@@ -791,13 +854,24 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(show(&mut out, root.path(), Some("relay-6-1-0"), false), 0);
         let text = String::from_utf8(out).unwrap();
-        assert!(
-            text.contains("starting: checking the acceptance command"),
-            "{text}"
-        );
-        assert!(!text.contains("stage "), "{text}");
-        assert!(!text.contains("checking the result"), "{text}");
-        assert!(!text.contains('?'), "{text}");
+        // Unix can see this process. Elsewhere liveness is unknown and, with no live.json,
+        // the run is already in the past.
+        #[cfg(unix)]
+        {
+            assert!(
+                text.contains("starting: checking the acceptance command"),
+                "{text}"
+            );
+            assert!(!text.contains("was doing"), "{text}");
+            assert!(!text.contains("checking the result"), "{text}");
+            assert!(!text.contains("stage "), "{text}");
+            assert!(!text.contains('?'), "{text}");
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(text.contains("was doing"), "{text}");
+            assert!(!text.contains("starting:"), "{text}");
+        }
     }
 
     #[test]
@@ -896,14 +970,30 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(show(&mut out, root.path(), Some("relay-5-1-0"), false), 0);
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("doing    checking the result"), "{text}");
         assert!(text.contains("stage 1/2 cursor-agent"), "{text}");
-        assert!(!text.contains("shell:"), "{text}");
         assert!(!text.contains("starting:"), "{text}");
+        // Still this process: present tense, and the agent's last command is not the current
+        // one. Where the process cannot be checked, the same files are a run in the past.
+        #[cfg(unix)]
+        {
+            assert!(text.contains("doing    checking the result"), "{text}");
+            assert!(!text.contains("shell:"), "{text}");
+            assert!(!text.contains("was doing"), "{text}");
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(
+                text.contains("was doing checking the result (last: shell: cargo test)"),
+                "{text}"
+            );
+        }
         let mut out = Vec::new();
         assert_eq!(show(&mut out, root.path(), Some("relay-5-1-0"), true), 0);
         let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
+        #[cfg(unix)]
         assert!(rows[0]["last_action"].is_null(), "{rows:?}");
+        #[cfg(not(unix))]
+        assert_eq!(rows[0]["last_action"], "shell: cargo test");
         assert!(rows[0]["model"].is_null(), "{rows:?}");
         assert!(rows[0]["tool_calls"].is_null(), "{rows:?}");
         assert_eq!(rows[0]["stage"], 1);
@@ -929,5 +1019,99 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("shell: cargo test"), "{text}");
         assert!(!text.contains("checking the result"), "{text}");
+    }
+
+    fn age_file(path: &Path, secs: u64) {
+        use std::time::{Duration, SystemTime};
+        let t = SystemTime::now().checked_sub(Duration::from_secs(secs)).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.set_modified(t).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupted_checking_window_freezes_elapsed_and_names_the_last_action() {
+        let root = tempfile::tempdir().unwrap();
+        let clock = now();
+        let mut dead = RunLog::create(
+            root.path(),
+            "relay/3-2-0",
+            meta("killed while accepting", "/no/such/worktree"),
+        )
+        .unwrap();
+        dead.set("started", json!(clock.saturating_sub(10_000)));
+        dead.set("pid", json!(0x7fff_fff0_u32));
+        {
+            let mut stage = dead.start_stage(1, "cursor-agent", Some("gpt"));
+            stage.line("{}", Some("shell: cargo test"), 4);
+        }
+        let path = dead.dir().join("checking.json");
+        assert!(path.is_file(), "drop writes checking.json before removing live.json");
+        assert!(!dead.dir().join("live.json").exists());
+        let mut body: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        body["last_event"] = json!(clock.saturating_sub(8_000));
+        body["last_action"] = json!("shell: cargo test");
+        std::fs::write(&path, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, root.path(), Some("relay-3-2-0"), false), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("interrupted 33m"), "{text}");
+        assert!(
+            text.contains("was doing checking the result (last: shell: cargo test)"),
+            "{text}"
+        );
+        assert!(text.contains("quiet    --"), "{text}");
+        assert!(!text.contains("starting:"), "{text}");
+        assert!(!text.contains("  doing    "), "{text}");
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, root.path(), Some("relay-3-2-0"), true), 0);
+        let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
+        assert_eq!(rows[0]["elapsed_secs"], 2_000);
+        assert!(rows[0]["quiet_secs"].is_null(), "{rows:?}");
+        assert_eq!(rows[0]["last_action"], "shell: cargo test");
+        assert_eq!(rows[0]["stage"], 1);
+    }
+
+    #[test]
+    fn an_unfinished_run_with_unknown_liveness_and_no_live_json_is_in_the_past() {
+        let root = tempfile::tempdir().unwrap();
+        let clock = now();
+        let mut log = RunLog::create(
+            root.path(),
+            "relay/3-3-0",
+            meta("no process to check", "/no/such/worktree"),
+        )
+        .unwrap();
+        let started = clock.saturating_sub(10_000);
+        log.set("started", json!(started));
+        let path = log.dir().join("run.json");
+        let mut body: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        body.as_object_mut().unwrap().remove("pid");
+        std::fs::write(&path, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+        // Last write is the end. Not `started`, and not the clock: a clock end would be ~10000s.
+        age_file(&path, 8_000);
+        let expect = file_mtime(&path).unwrap().saturating_sub(started);
+
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, root.path(), Some("relay-3-3-0"), false), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains(&format!("unfinished {}", compact_duration(expect))),
+            "{text}"
+        );
+        assert!(text.contains("was doing"), "{text}");
+        assert!(!text.contains("starting:"), "{text}");
+        assert!(!text.contains("  doing    "), "{text}");
+        assert!(text.contains("quiet    --"), "{text}");
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, root.path(), Some("relay-3-3-0"), true), 0);
+        let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
+        assert_eq!(rows[0]["state"], "unfinished");
+        assert_eq!(rows[0]["elapsed_secs"], expect);
+        assert!((1_900..=2_100).contains(&expect), "{expect}");
+        assert!(rows[0]["quiet_secs"].is_null(), "{rows:?}");
     }
 }

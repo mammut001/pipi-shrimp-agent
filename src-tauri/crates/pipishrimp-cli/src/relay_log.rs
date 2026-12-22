@@ -11,10 +11,11 @@
 //! (`logs_pruned`) so `relay-clean` can still find it; once that directory is gone the record goes.
 //! At most [`MAX_RUN_RECORDS`] records are kept. While a stage is running, `stageN.events.jsonl`
 //! collects that agent's stdout as it arrives (thinking lines left out, the first 8 MiB) and
-//! `live.json` says what it is doing. `live.json` goes away when the stage handle is dropped, so
-//! status says the result is being checked while relay commits and runs acceptance. A killed relay
-//! does not run that drop, so its `live.json` stays. Nothing here ever makes a relay fail: a log
-//! that cannot be written is skipped.
+//! `live.json` says what it is doing. When the stage handle is dropped it writes `checking.json`
+//! (when the agent stopped, and its last action) and then removes `live.json`, so a relay killed
+//! while it commits or runs acceptance still has an end time. [`RunLog::stage`] and [`RunLog::finish`]
+//! remove `checking.json`. A killed relay does not run that drop, so its `live.json` stays. Nothing
+//! here ever makes a relay fail: a log that cannot be written is skipped.
 
 use pipishrimp_core::external::tail;
 use serde_json::{json, Value};
@@ -27,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const KEEP_RUNS: usize = 30;
 /// Hard cap on run records. Past this the oldest go, except a relay that may still be running.
 const MAX_RUN_RECORDS: usize = 500;
-/// An unfinished run with no pid (an older record, or Windows) is kept whole this long.
+/// An unfinished run whose process cannot be checked is kept whole this long.
 const UNKNOWN_ALIVE_KEEP_SECS: u64 = 2 * 86_400;
 /// The most one log file keeps (its end).
 const MAX_LOG_CHARS: usize = 1 << 20;
@@ -214,6 +215,8 @@ impl RunLog {
 
     fn clear_live(&self) {
         let _ = std::fs::remove_file(self.dir.join("live.json"));
+        // The stage handle's drop wrote this for the commit and the acceptance command.
+        let _ = std::fs::remove_file(self.dir.join("checking.json"));
     }
 
     /// Call before stage `n` starts. Makes `live.json` and `stage<n>.events.jsonl` in the run's
@@ -316,8 +319,18 @@ impl LiveStage {
 impl Drop for LiveStage {
     fn drop(&mut self) {
         // The agent has stopped. Relay still has to commit and run acceptance, which can take
-        // minutes; leaving `live.json` would keep showing the agent's last action. A killed
-        // relay does not run Drop, so an interrupted run keeps the file. That is wanted.
+        // minutes; leaving `live.json` would keep showing the agent's last action. Write the
+        // end time first: a relay killed in that window does not reach `stage` or `finish`,
+        // and status would otherwise keep growing elapsed from the clock. A killed relay does
+        // not run Drop, so an interrupted run keeps `live.json`. That is wanted.
+        let checking = self.live_path.with_file_name("checking.json");
+        let body = json!({
+            "last_event": self.last_event,
+            "last_action": self.last_action,
+        });
+        if let Ok(text) = serde_json::to_string_pretty(&body) {
+            let _ = write_private(&checking, &text);
+        }
         let _ = std::fs::remove_file(&self.live_path);
     }
 }
@@ -370,8 +383,10 @@ fn worktree_exists(run: &Value) -> bool {
         .is_some_and(|path| !path.is_empty() && Path::new(path).is_dir())
 }
 
-/// Still running, or unfinished and we cannot tell, and it started less than two days ago.
-/// A dead process (`alive` is `Some(false)`) is as done as a finished run.
+/// Still running, or unfinished and we cannot tell. A dead process (`alive` is `Some(false)`)
+/// is as done as a finished run. Unknown liveness with the worktree still on disk is decided
+/// from `run.json`'s modification time ([`run_json_fresh`]), not from `started`: a long run
+/// keeps writing that file. With no worktree left, `started` is the only clock we have.
 fn keep_record_whole(run: &Value) -> bool {
     if run["finished"].as_bool() == Some(true) {
         return false;
@@ -380,9 +395,28 @@ fn keep_record_whole(run: &Value) -> bool {
         Some(true) => true,
         Some(false) => false,
         None => {
-            let started = run["started"].as_u64().unwrap_or(0);
-            now().saturating_sub(started) < UNKNOWN_ALIVE_KEEP_SECS
+            if worktree_exists(run) {
+                false
+            } else {
+                let started = run["started"].as_u64().unwrap_or(0);
+                now().saturating_sub(started) < UNKNOWN_ALIVE_KEEP_SECS
+            }
         }
+    }
+}
+
+/// `run.json` was modified within [`UNKNOWN_ALIVE_KEEP_SECS`]. Unreadable counts as fresh:
+/// a file we cannot stat is not one we should strip.
+fn run_json_fresh(dir: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(dir.join("run.json")) else {
+        return true;
+    };
+    let Ok(modified) = meta.modified() else {
+        return true;
+    };
+    match SystemTime::now().duration_since(modified) {
+        Ok(age) => age.as_secs() < UNKNOWN_ALIVE_KEEP_SECS,
+        Err(_) => true,
     }
 }
 
@@ -396,10 +430,10 @@ fn prune(root: &Path, keep: usize) {
 /// than [`MAX_RUN_RECORDS`] because it is about to add a record.
 ///
 /// A run whose worktree directory is still there keeps `run.json` (with `logs_pruned`) and loses
-/// its logs, so `relay-clean` can still remove the worktree. Once that directory is gone, the
-/// record goes. Already stripped records are left alone apart from that one check. A run that may
-/// still be going is kept whole, even past `cap`. Only directories that hold a `run.json` are
-/// touched.
+/// its logs, so `relay-clean` can still remove the worktree. That record is not deleted while the
+/// worktree exists, except past `cap`. Once the directory is gone, the record goes. Already
+/// stripped records are left alone apart from that check. A run that may still be going is kept
+/// whole, even past `cap`. Only directories that hold a `run.json` are touched.
 fn prune_capped(root: &Path, keep: usize, cap: usize) {
     for (i, old) in runs(root).iter().enumerate() {
         if i < keep {
@@ -415,21 +449,29 @@ fn prune_capped(root: &Path, keep: usize, cap: usize) {
         if !dir.join("run.json").is_file() {
             continue;
         }
+        let wt = worktree_exists(old);
+        // `started` can be days ago while relay is still writing `run.json`. The file's mtime
+        // is the clock, and only while the worktree (the work itself) is still there.
+        if old["finished"].as_bool() != Some(true)
+            && alive(old).is_none()
+            && wt
+            && run_json_fresh(&dir)
+        {
+            continue;
+        }
         if keep_record_whole(old) {
             continue;
         }
         if i >= cap {
+            // Hard cap, worktree or not. A run kept above is still going.
             let _ = std::fs::remove_dir_all(&dir);
             continue;
         }
-        if old["logs_pruned"].as_bool() == Some(true) {
-            if !worktree_exists(old) {
-                let _ = std::fs::remove_dir_all(&dir);
+        // Below the cap, never delete a record whose worktree directory still exists.
+        if wt {
+            if old["logs_pruned"].as_bool() != Some(true) {
+                strip_logs(&dir, old);
             }
-            continue;
-        }
-        if worktree_exists(old) {
-            strip_logs(&dir, old);
         } else {
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -1171,13 +1213,43 @@ mod tests {
             "drop removes live.json so status says the result is being checked"
         );
         assert!(events.is_file(), "events stay; only live.json is the stage handle");
+        let checking = read_json(&log.dir().join("checking.json"));
+        assert!(checking["last_event"].as_u64().is_some());
+        assert_eq!(checking["last_action"], "shell: cargo test");
+        let keys: std::collections::BTreeSet<_> =
+            checking.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(
+            keys,
+            ["last_action", "last_event"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        );
 
-        let live = log.start_stage(2, "agy", None);
+        log.stage(1, "done", "", "ok", json!({}));
+        assert!(
+            !log.dir().join("checking.json").exists(),
+            "stage() drops the checking note once the result is recorded"
+        );
+
+        {
+            let mut again = log.start_stage(2, "agy", None);
+            again.line("y", Some("edit: a.rs"), 1);
+        }
+        assert_eq!(
+            read_json(&log.dir().join("checking.json"))["last_action"],
+            "edit: a.rs"
+        );
+        log.finish(false);
+        assert!(!log.dir().join("checking.json").exists());
+
+        let live = log.start_stage(3, "agy", None);
         assert!(log.dir().join("live.json").is_file());
-        // A killed relay does not run Drop.
+        // A killed relay does not run Drop, so it never writes checking.json either.
         std::mem::forget(live);
         assert!(log.dir().join("live.json").is_file());
-        assert!(log.dir().join("stage2.events.jsonl").is_file());
+        assert!(log.dir().join("stage3.events.jsonl").is_file());
+        assert!(!log.dir().join("checking.json").exists());
     }
 
     fn write_run(
@@ -1281,6 +1353,26 @@ mod tests {
         );
         std::fs::write(root.path().join("recent-unknown/stage1.agent.log"), "keep").unwrap();
         std::fs::write(root.path().join("old-unknown/stage1.agent.log"), "strip").unwrap();
+        // `started` is three days ago, but the file was just written. mtime, not `started`.
+        write_run(
+            root.path(),
+            "old-start-fresh",
+            clock.saturating_sub(3 * 86_400),
+            &wt_s,
+            false,
+            None,
+            false,
+        );
+        std::fs::write(
+            root.path().join("old-start-fresh/stage1.agent.log"),
+            "fresh",
+        )
+        .unwrap();
+        // This one's run.json really is old.
+        age_file(
+            &root.path().join("old-unknown/run.json"),
+            3 * 86_400,
+        );
         for i in 0..KEEP_RUNS {
             write_run(
                 root.path(),
@@ -1302,6 +1394,20 @@ mod tests {
         let old = root.path().join("old-unknown");
         assert!(!old.join("stage1.agent.log").exists());
         assert_eq!(read_json(&old.join("run.json"))["logs_pruned"], true);
+        assert!(old.is_dir(), "the worktree is still there, so the record stays");
+        let fresh = root.path().join("old-start-fresh");
+        assert_eq!(
+            std::fs::read_to_string(fresh.join("stage1.agent.log")).unwrap(),
+            "fresh",
+            "started long ago, but run.json was just written"
+        );
+        assert!(read_json(&fresh.join("run.json"))["logs_pruned"].is_null());
+    }
+
+    fn age_file(path: &Path, secs: u64) {
+        let t = SystemTime::now().checked_sub(Duration::from_secs(secs)).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.set_modified(t).unwrap();
     }
 
     #[cfg(unix)]
@@ -1369,22 +1475,42 @@ mod tests {
         std::fs::write(root.path().join("recent-unknown/stage1.agent.log"), "whole").unwrap();
         write_run(root.path(), "ancient", 1, &wt_s, true, None, false);
         std::fs::write(root.path().join("ancient/stage1.agent.log"), "old").unwrap();
+        // Unfinished, started long ago, run.json still fresh: kept whole even past the cap.
+        write_run(root.path(), "old-start-fresh", 2, &wt_s, false, None, false);
+        std::fs::write(
+            root.path().join("old-start-fresh/stage1.agent.log"),
+            "fresh",
+        )
+        .unwrap();
+        // Same shape, but run.json has not been touched for two days: the cap may delete it.
+        write_run(root.path(), "stale-unknown", 3, &wt_s, false, None, false);
+        std::fs::write(root.path().join("stale-unknown/stage1.agent.log"), "stale").unwrap();
+        age_file(&root.path().join("stale-unknown/run.json"), 3 * 86_400);
 
         prune(root.path(), KEEP_RUNS);
 
         assert!(!root.path().join("ancient").exists(), "past 500, the oldest goes");
+        assert!(
+            !root.path().join("stale-unknown").exists(),
+            "past the cap, an unknown run whose run.json is old goes with its worktree"
+        );
         assert_eq!(
             std::fs::read_to_string(root.path().join("recent-unknown/stage1.agent.log")).unwrap(),
             "whole",
             "unknown and under two days is kept whole even past the cap"
         );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("old-start-fresh/stage1.agent.log")).unwrap(),
+            "fresh"
+        );
         assert!(read_json(&root.path().join("recent-unknown/run.json"))["logs_pruned"].is_null());
+        assert!(read_json(&root.path().join("old-start-fresh/run.json"))["logs_pruned"].is_null());
         assert_eq!(
             std::fs::read_to_string(root.path().join("fill-0000/sentinel.log")).unwrap(),
             "stay"
         );
-        // The recent unknown run is kept past the cap, so the total is one over it.
-        assert_eq!(runs(root.path()).len(), MAX_RUN_RECORDS + 1);
+        // recent-unknown and old-start-fresh are kept past the cap.
+        assert_eq!(runs(root.path()).len(), MAX_RUN_RECORDS + 2);
     }
 
     #[test]

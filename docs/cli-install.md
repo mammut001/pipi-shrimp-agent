@@ -349,7 +349,10 @@ fails, goes quiet, runs out of time or hits a limit and another should pick up w
 long while no command of the agent is running, that agent is stopped. A long build it started pauses the clock.
 Stderr does not count as activity. An agent that ends without a final answer (for example it asked for a command
 nobody can approve) is treated like a silent one. On that stop, the next agent takes over, and the last agent in
-the chain is tried once more, only when the acceptance check does not already pass. `--stage-timeout` (default
+the chain is tried once more, only when the acceptance check does not already pass. A stage marked as a usage
+limit is not retried. When the work could not be taken from the worktree (the agent switched to your branch,
+deleted the worktree, left a commit that does not come from where it started, or the commit was refused), nothing
+is handed to the next agent and the chain stops. `--stage-timeout` (default
 900 s) is still the hard limit. `pipishrimp relay-status` (optional id; `--json`) shows which relays are running,
 what each agent is doing, how long it has been quiet, and files changed so far. While relay commits and runs the
 acceptance command it says "checking the result". On 30 real runs, 29 chains named one agent and 8 acceptance
@@ -360,8 +363,10 @@ build. The median task took 16 minutes, so `--stage-timeout 2400` suits a medium
 **Run records.** Every relay is recorded in `relay-runs/<id>/` under the data directory (`PIPI_SHRIMP_DATA_DIR`, else
 the user data directory): `run.json` (task, chain, acceptance command, base commit, branch, a top-level `cautions`
 array, and per stage the agent, how it ended, seconds, files changed, acceptance result). `live.json` exists only
-while the agent is running. It is removed when the agent stops (a killed relay leaves it), so status says
-"checking the result" during the commit and the acceptance command. `stageN.events.jsonl` holds the raw events
+while the agent is running. When the agent stops, relay writes `checking.json` (when it stopped, and the last
+action) and removes `live.json` (a killed relay leaves `live.json` instead). Status says "checking the result"
+during the commit and the acceptance command, and "was doing checking the result (last: …)" if relay was killed
+there, with elapsed frozen at that end time. `stageN.events.jsonl` holds the raw events
 without thinking, the first 8 MiB. `stageN.agent.log` holds the agent's words (its final text when it prints
 events). `stageN.accept.log` holds what the acceptance command printed. A stage that failed, changed nothing and
 printed a usage-limit message is marked `(looks like a usage limit: "...")` in the output and in `run.json`.
@@ -370,9 +375,11 @@ not accepted. `pipishrimp relay-log last` (or an id, or the start of one, includ
 stages and the end of each failed log, and `--json` prints the raw record. The files are readable only by you,
 and each log keeps its last 1 MiB. The newest 30 runs are kept in full. An older run whose worktree is still on
 disk keeps only `run.json` (`logs_pruned`) until `relay-clean` removes that worktree; the record then goes the
-next time a relay starts. At most 500 records are kept; a relay that may still be running is kept past
-that. An interrupted run whose process is dead is cleaned like a finished one. A run whose process cannot
-be checked (an older record, or Windows) is left whole for 2 days, even past that cap.
+next time a relay starts. At most 500 records are kept. A record whose worktree is still on disk is not
+deleted below that cap. An interrupted run whose process is dead is cleaned like a finished one. A run whose
+process cannot be checked is left whole while it may still be going, even past the cap: if the worktree exists,
+for 2 days after `run.json` was last modified (the file's modification time, not `started`); if the worktree is
+already gone, for 2 days after the run started.
 The logs contain your task text and whatever the agents printed, so they stay on this machine.
 
 **Options and checks.**
@@ -389,9 +396,11 @@ The logs contain your task text and whatever the agents printed, so they stay on
 - When no stage passes, the end of the acceptance output is printed.
 - `pipishrimp relay-clean [--days 3] [--yes]` previews (or with `--yes` does) removing worktrees of runs older
   than that many days (finished, or interrupted and the process is dead) and the branches that hold nothing the
-  user lacks (no commit of their own, or already merged). A branch with unmerged work is never deleted. A run
-  whose process cannot be checked is left alone. After `--yes` removes a worktree, a stripped record goes the
-  next time a relay starts.
+  user lacks (no commit of their own, or already merged). A branch with unmerged work is never deleted. A
+  worktree with uncommitted changes, or whose state cannot be read, or a detached HEAD with commits that are
+  not on any branch, is kept together with its branch, and relay-clean prints the path and the reason. Ignored
+  files do not count as changes. A run whose process cannot be checked is left alone. After `--yes` removes a
+  worktree, a stripped record goes the next time a relay starts.
 
 ### Teaching Claude the relay workflow
 
