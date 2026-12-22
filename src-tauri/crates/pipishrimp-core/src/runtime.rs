@@ -1541,8 +1541,11 @@ impl TurnCtx {
                 });
             }
             Ok(None) => {}
-            // A summary that is no smaller than what it replaces is dropped: history stays.
-            Ok(Some(marker)) if marker.after_tokens >= marker.before_tokens => {}
+            // A summary that is no smaller than what it replaces is dropped: history stays. Not
+            // tried again this turn, or every round would pay for another useless one.
+            Ok(Some(marker)) if marker.after_tokens >= marker.before_tokens => {
+                self.summary_failed = true;
+            }
             Ok(Some(marker)) => {
                 let summarized = marker.summarized_messages - self.ctx.live_start();
                 self.deps()
