@@ -4,7 +4,7 @@
 //! input. An unterminated fence renders as an open code block, an unterminated
 //! `**` styles to the end of its line, other unterminated markers stay literal.
 
-use super::width::{clusters, prefix, width as columns};
+use super::width::{clusters, prefix, width as columns, wrap_ranges};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -130,40 +130,35 @@ fn cells_width(cells: &[Cluster]) -> usize {
     cells.iter().map(|(g, _)| columns(g)).sum()
 }
 
-/// Greedy wrap preferring spaces; falls back to a hard break (CJK, long words).
+/// Word wrap, as [`wrap_ranges`] does it.
 fn wrap_cells(cells: Vec<Cell>, width: usize) -> Vec<Vec<Cluster>> {
-    let width = width.max(1);
-    let mut lines: Vec<Vec<Cluster>> = Vec::new();
-    let mut cur: Vec<Cluster> = Vec::new();
-    let mut w = 0;
+    let cells = group(cells);
+    let parts: Vec<(&str, usize)> = cells
+        .iter()
+        .map(|(g, _)| (g.as_str(), columns(g)))
+        .collect();
+    wrap_ranges(&parts, width)
+        .into_iter()
+        .map(|row| cells[row].to_vec())
+        .collect()
+}
+
+/// Cut at the exact column, keeping every space: for code.
+fn cut_cells(cells: Vec<Cell>, width: usize) -> Vec<Vec<Cluster>> {
+    let mut rows = vec![Vec::new()];
+    let mut used = 0;
     for cell in group(cells) {
-        let cw = columns(&cell.0);
-        if w + cw > width && !cur.is_empty() {
-            let brk = if cell.0 == " " {
-                None
-            } else {
-                cur.iter().rposition(|(c, _)| c == " ").filter(|&p| p > 0)
-            };
-            match brk {
-                Some(p) => {
-                    let rest = cur.split_off(p + 1);
-                    while cur.last().is_some_and(|(c, _)| c == " ") {
-                        cur.pop();
-                    }
-                    lines.push(std::mem::replace(&mut cur, rest));
-                }
-                None => lines.push(std::mem::take(&mut cur)),
-            }
-            w = cells_width(&cur);
-            if cell.0 == " " && cur.is_empty() {
-                continue;
-            }
+        let w = columns(&cell.0);
+        if used + w > width && used > 0 {
+            rows.push(Vec::new());
+            used = 0;
         }
-        cur.push(cell);
-        w += cw;
+        used += w;
+        if let Some(row) = rows.last_mut() {
+            row.push(cell);
+        }
     }
-    lines.push(cur);
-    lines
+    rows
 }
 
 fn to_line(prefix: &str, prefix_style: Style, cells: &[Cluster]) -> Line<'static> {
@@ -248,6 +243,211 @@ fn fit_columns(s: &str, max: usize) -> String {
     format!("{}…", prefix(s, max.saturating_sub(1)).0)
 }
 
+/// The cells of a table row, `None` for a line without a column separator. `\|` and a `|` inside
+/// backticks belong to their cell; the outer pipes are optional.
+fn split_row(line: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = line.trim().chars().collect();
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    // Inside a code span up to (not including) this index.
+    let mut code_to = 0;
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' if chars.get(i + 1) == Some(&'|') => {
+                cur.push('|');
+                i += 1;
+            }
+            '\\' if i >= code_to && i + 1 < chars.len() => {
+                cur.extend([chars[i], chars[i + 1]]);
+                i += 1;
+            }
+            '`' => {
+                if i >= code_to {
+                    if let Some(p) = chars[i + 1..].iter().position(|&c| c == '`') {
+                        code_to = i + p + 2;
+                    }
+                }
+                cur.push('`');
+            }
+            '|' if i >= code_to => cells.push(std::mem::take(&mut cur)),
+            c => cur.push(c),
+        }
+        i += 1;
+    }
+    if cells.is_empty() {
+        return None;
+    }
+    cells.push(cur);
+    let cells_len = cells.len();
+    let trailing = cells_len > 1 && cells[cells_len - 1].trim().is_empty();
+    if trailing {
+        cells.pop();
+    }
+    if chars.first() == Some(&'|') {
+        cells.remove(0);
+    }
+    Some(cells.iter().map(|c| c.trim().to_string()).collect())
+}
+
+#[derive(Clone, Copy)]
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// The alignments of a separator row such as `|:--|:-:|--:|`.
+fn separator(line: &str) -> Option<Vec<Align>> {
+    split_row(line)?
+        .iter()
+        .map(|c| {
+            let left = c.starts_with(':');
+            let c = c.strip_prefix(':').unwrap_or(c);
+            let right = c.ends_with(':');
+            let c = c.strip_suffix(':').unwrap_or(c);
+            (!c.is_empty() && c.chars().all(|x| x == '-')).then_some(match (left, right) {
+                (true, true) => Align::Center,
+                (false, true) => Align::Right,
+                _ => Align::Left,
+            })
+        })
+        .collect()
+}
+
+/// Whether `line` starts a block of its own, so it is neither a table header nor a row.
+fn is_block_start(line: &str) -> bool {
+    let t = line.trim_start();
+    fence_marker(line).is_some()
+        || list_item(line).is_some()
+        || t.starts_with('>')
+        || t.starts_with('#')
+}
+
+/// Columns a table column keeps at least (less when nothing in it is that wide).
+const MIN_COL: usize = 4;
+const COL_GAP: &str = " │ ";
+
+/// The width of each column in a pane of `width`: the widest give way first. `None` when even
+/// [`MIN_COL`] columns each do not fit.
+fn column_widths(natural: &[usize], width: usize) -> Option<Vec<usize>> {
+    let room = width.checked_sub(columns(COL_GAP) * natural.len().saturating_sub(1))?;
+    let total = |cap: usize| natural.iter().map(|&n| n.min(cap)).sum::<usize>();
+    if total(MIN_COL) > room {
+        return None;
+    }
+    // The largest cap on a column that still fits.
+    let (mut lo, mut hi) = (MIN_COL, room.max(MIN_COL));
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if total(mid) <= room {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut spare = room - total(lo);
+    Some(
+        natural
+            .iter()
+            .map(|&n| {
+                if n > lo && spare > 0 {
+                    spare -= 1;
+                    lo + 1
+                } else {
+                    n.min(lo)
+                }
+            })
+            .collect(),
+    )
+}
+
+fn push_table(
+    lines: &mut Vec<Line<'static>>,
+    header: &[String],
+    aligns: &[Align],
+    rows: &[Vec<String>],
+    width: usize,
+) {
+    let dim = Style::default().add_modifier(Modifier::DIM);
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let head: Vec<Vec<Cell>> = header.iter().map(|c| inline(c, bold)).collect();
+    // Missing cells are empty, extra ones are dropped.
+    let body: Vec<Vec<Vec<Cell>>> = rows
+        .iter()
+        .map(|row| {
+            (0..head.len())
+                .map(|c| {
+                    row.get(c)
+                        .map_or_else(Vec::new, |t| inline(t, Style::default()))
+                })
+                .collect()
+        })
+        .collect();
+    let mut natural = vec![1; head.len()];
+    for row in std::iter::once(&head).chain(&body) {
+        for (n, cell) in natural.iter_mut().zip(row) {
+            *n = (*n).max(cells_width(&group(cell.clone())));
+        }
+    }
+    let Some(widths) = column_widths(&natural, width) else {
+        // Too narrow for columns: every row as `header: value` lines.
+        if body.is_empty() {
+            for name in &head {
+                push_block(lines, "", "", dim, name.clone(), width);
+            }
+        }
+        for (i, row) in body.into_iter().enumerate() {
+            if i > 0 {
+                lines.push(Line::default());
+            }
+            for (name, value) in head.iter().zip(row) {
+                let mut cells = name.clone();
+                cells.extend([(':', bold), (' ', bold)]);
+                cells.extend(value);
+                push_block(lines, "", "", dim, cells, width);
+            }
+        }
+        return;
+    };
+    let push_row = |lines: &mut Vec<Line<'static>>, row: Vec<Vec<Cell>>| {
+        let wrapped: Vec<Vec<Vec<Cluster>>> = row
+            .into_iter()
+            .zip(&widths)
+            .map(|(cell, &w)| wrap_cells(cell, w))
+            .collect();
+        let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+        for k in 0..height {
+            let mut spans = Vec::new();
+            for (c, (cell, &w)) in wrapped.iter().zip(&widths).enumerate() {
+                if c > 0 {
+                    spans.push(Span::styled(COL_GAP, dim));
+                }
+                let part = cell.get(k).map_or(&[][..], Vec::as_slice);
+                let pad = w.saturating_sub(cells_width(part));
+                let before = match aligns.get(c) {
+                    Some(Align::Right) => pad,
+                    Some(Align::Center) => pad / 2,
+                    _ => 0,
+                };
+                spans.push(Span::raw(" ".repeat(before)));
+                spans.extend(to_line("", dim, part).spans);
+                if c + 1 < widths.len() {
+                    spans.push(Span::raw(" ".repeat(pad - before)));
+                }
+            }
+            spans.retain(|s| !s.content.is_empty());
+            lines.push(Line::from(spans));
+        }
+    };
+    push_row(lines, head);
+    let rule: Vec<String> = widths.iter().map(|&w| "─".repeat(w)).collect();
+    lines.push(Line::from(Span::styled(rule.join("─┼─"), dim)));
+    for row in body {
+        push_row(lines, row);
+    }
+}
+
 /// Render `text` as styled lines no wider than `width` columns.
 pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
     let width = width.max(4);
@@ -256,10 +456,10 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
     // The open fence's character and length: only a fence of the same character, at least as long,
     // closes it (a ``` inside a ````md block is content).
     let mut fence: Option<(char, usize)> = None;
-    for raw in text.split('\n') {
-        // A tab has no width here but takes a cell on screen, where it is drawn as U+FFFD.
-        let raw = raw.replace('\t', "    ");
-        let raw = raw.as_str();
+    // A tab has no width here but takes a cell on screen, where it is drawn as U+FFFD.
+    let text = text.replace('\t', "    ");
+    let mut source = text.split('\n').peekable();
+    while let Some(raw) = source.next() {
         if let Some((fc, flen)) = fence {
             if fence_marker(raw).is_some_and(|m| {
                 let m = m.trim_end();
@@ -269,7 +469,7 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
                 continue;
             }
             let code = Style::default().bg(CODE_BG);
-            for part in wrap_cells(raw.chars().map(|c| (c, code)).collect(), width - 2) {
+            for part in cut_cells(raw.chars().map(|c| (c, code)).collect(), width - 2) {
                 let pad = (width - 2).saturating_sub(cells_width(&part));
                 let mut l = to_line("  ", code, &part);
                 l.spans.push(Span::styled(" ".repeat(pad), code));
@@ -287,6 +487,27 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
             let label = fit_columns(label, width.saturating_sub(3).max(1));
             lines.push(Line::from(Span::styled(format!("╭─ {label}"), dim)));
             continue;
+        }
+        // A table: a header row, then a separator row with as many cells.
+        if !is_block_start(raw) {
+            let table = split_row(raw).and_then(|header| {
+                let aligns = separator(source.peek()?)?;
+                (aligns.len() == header.len()).then_some((header, aligns))
+            });
+            if let Some((header, aligns)) = table {
+                source.next();
+                let mut rows = Vec::new();
+                while let Some(row) = source
+                    .peek()
+                    .filter(|l| !is_block_start(l))
+                    .and_then(|l| split_row(l))
+                {
+                    rows.push(row);
+                    source.next();
+                }
+                push_table(&mut lines, &header, &aligns, &rows, width);
+                continue;
+            }
         }
         let t = raw.trim_start();
         if t.is_empty() {
@@ -434,6 +655,84 @@ mod tests {
     }
 
     #[test]
+    fn a_table_is_drawn_in_aligned_columns() {
+        let src = "| 类别 | 代表种类 | n |\n|:--|:-:|--:|\n| 鸟 | 麻雀 | 5 |\n| mammal | 虎 | 12 |";
+        let l = render(src, 40);
+        assert_eq!(
+            plain(&l),
+            vec![
+                "类别   │ 代表种类 │  n",
+                "───────┼──────────┼───",
+                "鸟     │   麻雀   │  5",
+                "mammal │    虎    │ 12",
+            ]
+        );
+        assert!(has_mod(&l, "类别", Modifier::BOLD));
+    }
+
+    #[test]
+    fn table_cells_render_inline_markup_and_keep_their_pipes() {
+        let src = "a | b\n---|---\n**x** `p|q` | [l](u) \\| r\nonly\n1 | 2 | 3 |\n| z |";
+        let p = plain(&render(src, 60));
+        assert_eq!(p[2], "x p|q │ [l](u) | r");
+        // `only` has no pipe: the table ends there.
+        assert_eq!(p[3], "only");
+        let p = plain(&render("|a|b|\n|-|-|\n| z |\n|1|2|3|", 60));
+        assert_eq!(p[2..], ["z │ ", "1 │ 2"]);
+    }
+
+    #[test]
+    fn a_wide_table_wraps_inside_its_widest_column() {
+        let src = "| id | what it does |\n|---|---|\n| 1 | reads the file and prints it |";
+        assert_eq!(
+            plain(&render(src, 20)),
+            vec![
+                "id │ what it does",
+                "───┼────────────────",
+                "1  │ reads the file",
+                "   │ and prints it",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_table_too_wide_for_the_pane_becomes_header_value_lines() {
+        let src = "|one|two|three|\n|-|-|-|\n|1|2|3|\n|4|5|6|";
+        assert_eq!(
+            plain(&render(src, 10)),
+            vec!["one: 1", "two: 2", "three: 3", "", "one: 4", "two: 5", "three: 6"]
+        );
+    }
+
+    #[test]
+    fn pipes_that_are_no_table_stay() {
+        for src in [
+            "run `ls | wc` or a | b",
+            "a | b\n---",
+            "a | b\n|---|",
+            "```\n|a|\n|-|\n```",
+        ] {
+            let p = plain(&render(src, 60)).join("\n");
+            assert!(p.contains('|') && !p.contains('│'), "{p}");
+        }
+    }
+
+    #[test]
+    fn a_table_is_safe_at_every_prefix_and_width() {
+        let src = "text\n| 类别 | 😀 ⚠️ | **b** `c|d` |\n|:--|:-:|--:|\n| 鸟类很多很多 | a long cell of words | \\| |\n| x\nafter";
+        let mut acc = String::new();
+        for ch in src.chars() {
+            acc.push(ch);
+            for w in 4usize..48 {
+                for l in render(&acc, w) {
+                    let n: usize = l.spans.iter().map(|s| columns(&s.content)).sum();
+                    assert!(n <= w, "line too wide ({n} > {w}) for {acc:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn streaming_prefixes_never_panic() {
         let src = "# H\n**bold *it* `c` _x_\n```rs\nfn 你好() {}\n```\n> q\n1. a\n- b 你好吗\\";
         let mut acc = String::new();
@@ -453,9 +752,43 @@ mod tests {
     #[test]
     fn random_markdown_soup_never_panics_or_overflows() {
         const TOKENS: &[&str] = &[
-            "*", "**", "_", "__", "`", "```", "```rs\n", "\n", "\n\n", "# ", "## ", "> ", "- ",
-            "1. ", "10. ", "\\", "[", "](", ")", "|", " ", "  ", "\t", "word", "你好", "😀", "é",
-            "\u{200d}", "\u{0301}", "~~", "---", "***", "<", ">", "&", "\0",
+            "*",
+            "**",
+            "_",
+            "__",
+            "`",
+            "```",
+            "```rs\n",
+            "\n",
+            "\n\n",
+            "# ",
+            "## ",
+            "> ",
+            "- ",
+            "1. ",
+            "10. ",
+            "\\",
+            "[",
+            "](",
+            ")",
+            "|",
+            " ",
+            "  ",
+            "\t",
+            "word",
+            "你好",
+            "😀",
+            "é",
+            "\u{200d}",
+            "\u{0301}",
+            "~~",
+            "---",
+            "***",
+            "<",
+            ">",
+            "&",
+            "\0",
+            "\n|---|--:|\n",
         ];
         let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
         let mut next = move || {

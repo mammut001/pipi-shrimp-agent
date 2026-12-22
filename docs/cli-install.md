@@ -286,6 +286,10 @@ field) can still restrict a run:
   `checkpoints/` and are deleted after 14 days or with the session.
 - `/diff` lists the files changed since the last commit with their line counts; `/diff <path>` or `/diff all`
   shows the diff. The path may contain spaces or start with `~/`.
+- Prose in the chat (answers, thinking, notices, errors, plan steps) wraps between words; tool output, diffs,
+  code and your own messages are cut at the edge of the pane, never reflowed. A Markdown table in an answer is
+  drawn in aligned columns, wrapping inside the cells when the pane is narrow, or as `header: value` lines when
+  it is too narrow for columns.
 - `/export [file]` saves the conversation as Markdown (default `pipishrimp-<session>.md` in the working folder).
   The name may contain spaces or start with `~/`.
 - When a turn that took 15 seconds or more ends, or a permission prompt appears, the terminal bell rings

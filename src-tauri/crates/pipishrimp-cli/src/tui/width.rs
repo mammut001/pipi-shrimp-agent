@@ -3,6 +3,7 @@
 
 use ratatui::style::Style;
 use ratatui::text::Span;
+use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 
 /// Calls `f` with each grapheme cluster of `s` and its columns, until it returns `false`.
@@ -61,9 +62,84 @@ pub fn prefix(s: &str, max: usize) -> (&str, usize) {
     (&s[..end], used)
 }
 
+/// Word wrap of one source line, given as its [`clusters`]: the clusters of each screen row.
+///
+/// A row breaks at a space, or next to a wide cluster (CJK needs no spaces); a word longer than
+/// the row is cut. A break leaves no space at the end of a row or the start of the next, while
+/// the indentation of the source line stays. Always returns at least one row.
+pub fn wrap_ranges(parts: &[(&str, usize)], max: usize) -> Vec<Range<usize>> {
+    let max = max.max(1);
+    let space = |i: usize| parts[i].0 == " ";
+    let mut rows = Vec::new();
+    let (mut start, mut i, mut used) = (0, 0, 0);
+    // Where the current row may end, and whether it holds more than spaces yet.
+    let (mut brk, mut text) = (None, false);
+    while i < parts.len() {
+        let w = parts[i].1;
+        if text && (space(i) || space(i - 1) || w >= 2 || parts[i - 1].1 >= 2) {
+            brk = Some(i);
+        }
+        if used + w > max && i > start {
+            let cut = brk.unwrap_or(i);
+            let mut end = cut;
+            while end > start && space(end - 1) {
+                end -= 1;
+            }
+            if end > start {
+                rows.push(start..end);
+            }
+            start = cut;
+            while start < parts.len() && space(start) {
+                start += 1;
+            }
+            // At most one row is read again, so the whole stays linear in the text.
+            (i, used, brk, text) = (start, 0, None, false);
+            continue;
+        }
+        used += w;
+        text |= !space(i);
+        i += 1;
+    }
+    if start < parts.len() || rows.is_empty() {
+        rows.push(start..parts.len());
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wrapped(s: &str, max: usize) -> Vec<String> {
+        let parts = clusters(s);
+        wrap_ranges(&parts, max)
+            .into_iter()
+            .map(|r| parts[r].iter().map(|p| p.0).collect())
+            .collect()
+    }
+
+    #[test]
+    fn rows_break_between_words() {
+        assert_eq!(
+            wrapped("inside a tool result before acting", 22),
+            ["inside a tool result", "before acting"]
+        );
+        assert_eq!(wrapped("hello     world", 7), ["hello", "world"]);
+        assert_eq!(wrapped("hello     ", 5), ["hello"]);
+        assert_eq!(wrapped("a abcdefghij b", 4), ["a", "abcd", "efgh", "ij b"]);
+        assert_eq!(wrapped("    one two", 8), ["    one", "two"]);
+        assert_eq!(wrapped("    abcdefgh", 8), ["    abcd", "efgh"]);
+        assert_eq!(wrapped("      x", 4), ["x"]);
+        assert_eq!(wrapped("", 4), [""]);
+        assert_eq!(wrapped("        ", 4), [""]);
+    }
+
+    #[test]
+    fn cjk_breaks_anywhere_even_after_a_space() {
+        assert_eq!(wrapped("你好世界你好", 8), ["你好世界", "你好"]);
+        assert_eq!(wrapped("见 你好世界你好", 9), ["见 你好世", "界你好"]);
+        assert_eq!(wrapped("abc你好", 5), ["abc你", "好"]);
+    }
 
     #[test]
     fn clusters_are_measured_as_ratatui_draws_them() {

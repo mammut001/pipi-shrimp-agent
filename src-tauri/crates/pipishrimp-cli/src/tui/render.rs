@@ -15,7 +15,7 @@ use super::state::{Block, ChatState, UsageReport};
 use super::tools::{
     plugin_reply, prompt_summary, relative_to_cwd, result_preview_in, summarize_tool, truncate,
 };
-use super::width::each_cluster;
+use super::width::{clusters, each_cluster, wrap_ranges};
 
 const TOOL_BODY_MAX_LINES: usize = 200;
 const INPUT_MAX_ROWS: usize = 6;
@@ -41,6 +41,18 @@ pub fn wrap_text(s: &str, width: usize) -> Vec<String> {
             true
         });
         out.push(cur);
+    }
+    out
+}
+
+/// Word-wrap prose to `width` display columns, honouring newlines (see [`wrap_ranges`]).
+fn wrap_words(s: &str, width: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in s.replace('\t', "    ").split('\n') {
+        let parts = clusters(raw);
+        for row in wrap_ranges(&parts, width) {
+            out.push(parts[row].iter().map(|p| p.0).collect());
+        }
     }
     out
 }
@@ -86,26 +98,21 @@ fn wrap_text_limited(s: &str, width: usize, max_lines: usize) -> (Vec<String>, u
     (out, 0, false)
 }
 
+/// How [`push_wrapped`] breaks a text that is too long for one row.
+type Wrap = fn(&str, usize) -> Vec<String>;
+
+/// `text` behind `prefix`, later rows indented to match. `wrap` is [`wrap_words`] for prose and
+/// [`wrap_text`] for text that must not be reflowed.
 fn push_wrapped(
     lines: &mut Vec<Line<'static>>,
-    prefix: &str,
+    (prefix, prefix_style): (&str, Style),
     text: &str,
     width: usize,
     style: Style,
-) {
-    push_wrapped_p(lines, prefix, style, text, width, style);
-}
-
-fn push_wrapped_p(
-    lines: &mut Vec<Line<'static>>,
-    prefix: &str,
-    prefix_style: Style,
-    text: &str,
-    width: usize,
-    style: Style,
+    wrap: Wrap,
 ) {
     let pw = prefix.chars().count();
-    for (i, l) in wrap_text(text, width.saturating_sub(pw).max(1))
+    for (i, l) in wrap(text, width.saturating_sub(pw).max(1))
         .into_iter()
         .enumerate()
     {
@@ -143,15 +150,17 @@ pub fn scrollback_lines(
                 if i > 0 {
                     lines.push(Line::default());
                 }
-                push_wrapped_p(
+                let mark = Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD);
+                // As typed or pasted: it may be code.
+                push_wrapped(
                     &mut lines,
-                    "❯ ",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
+                    ("❯ ", mark),
                     t,
                     width,
                     Style::default().add_modifier(Modifier::BOLD),
+                    wrap_text,
                 );
                 lines.push(Line::default());
             }
@@ -169,14 +178,11 @@ pub fn scrollback_lines(
                     lines.push(l);
                 }
             }
-            Block::Reasoning(t) => push_wrapped(
-                &mut lines,
-                "· ",
-                t,
-                width,
-                dim.add_modifier(Modifier::ITALIC),
-            ),
-            Block::Notice(t) => push_wrapped(&mut lines, "• ", t, width, dim),
+            Block::Reasoning(t) => {
+                let st = dim.add_modifier(Modifier::ITALIC);
+                push_wrapped(&mut lines, ("· ", st), t, width, st, wrap_words);
+            }
+            Block::Notice(t) => push_wrapped(&mut lines, ("• ", dim), t, width, dim, wrap_words),
             Block::Usage(r) => lines.extend(usage_lines(r, width)),
             Block::Diff(p) => lines.extend(diff_lines(p, width)),
             Block::Plan(steps) => {
@@ -196,16 +202,14 @@ pub fn scrollback_lines(
                         ),
                         _ => ("☐", Style::default()),
                     };
-                    push_wrapped(&mut lines, &format!("  {mark} "), step, width, style);
+                    let mark = format!("  {mark} ");
+                    push_wrapped(&mut lines, (&mark, style), step, width, style, wrap_words);
                 }
             }
-            Block::Error(t) => push_wrapped(
-                &mut lines,
-                "error: ",
-                t,
-                width,
-                Style::default().fg(Color::Red),
-            ),
+            Block::Error(t) => {
+                let st = Style::default().fg(Color::Red);
+                push_wrapped(&mut lines, ("error: ", st), t, width, st, wrap_words);
+            }
             Block::Agent { status, text } => {
                 let (mark, color) = match status {
                     None | Some(AgentStatus::Running) => ("↳", Color::Cyan),
@@ -271,7 +275,7 @@ pub fn scrollback_lines(
                     }
                 }
                 if !*collapsed {
-                    push_wrapped(&mut lines, "    args: ", args, width, dim);
+                    push_wrapped(&mut lines, ("    args: ", dim), args, width, dim, wrap_text);
                     if let Some((content, _)) = result {
                         let st = if is_err {
                             Style::default().fg(Color::Red)
@@ -999,6 +1003,33 @@ mod tests {
     fn wraps() {
         assert_eq!(wrap_text("abcdef", 4), vec!["abcd", "ef"]);
         assert_eq!(wrap_text("a\nb", 4), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn prose_wraps_at_spaces_and_code_does_not() {
+        let rows = |b: Block| -> Vec<String> {
+            scrollback_lines(&[b], 16, 0, false)
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                .collect()
+        };
+        let t = "read it before acting\n\n  then stop";
+        assert_eq!(
+            rows(Block::Reasoning(t.into())),
+            ["· read it before", "  acting", "  ", "    then stop"]
+        );
+        assert_eq!(
+            rows(Block::Notice("read it before acting".into())),
+            ["• read it before", "  acting"]
+        );
+        assert_eq!(
+            rows(Block::User("read it before acting".into()))[0],
+            "❯ read it before"
+        );
+        assert_eq!(
+            rows(Block::User("read it, then act".into()))[..2],
+            ["❯ read it, then ", "  act"]
+        );
     }
 
     #[test]
