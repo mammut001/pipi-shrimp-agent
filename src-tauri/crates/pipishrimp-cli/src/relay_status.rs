@@ -10,7 +10,9 @@ use std::path::Path;
 use pipishrimp_core::external::git as git_in_repo;
 use serde_json::{json, Value};
 
-use crate::relay_log::{ago, alive, compact_duration, now, one_line, pick_run, runs, RunPick};
+use crate::relay_log::{
+    ago, alive, compact_duration, is_interrupted, now, one_line, pick_run, try_runs, RunPick,
+};
 
 /// Git in a worktree an agent may be using. `--no-optional-locks` is the first argument we pass
 /// (the shared helper puts its own `-c` name and email before that), still ahead of the
@@ -25,11 +27,21 @@ fn git(dir: &Path, args: &[&str]) -> String {
 /// `pipishrimp relay-status`. Exit 0 when the report was printed (including "nothing is running"),
 /// 1 when an id matches nothing or more than one run.
 pub fn show<W: Write>(w: &mut W, root: &Path, which: Option<&str>, json_out: bool) -> i32 {
-    let all = runs(root);
+    let all = match try_runs(root) {
+        Ok(all) => all,
+        Err(e) => {
+            eprintln!("relay-status: cannot read {}: {e}", root.display());
+            return 2;
+        }
+    };
     let chosen: Vec<&Value> = match which {
         None => all
             .iter()
-            .filter(|r| r["finished"].as_bool() != Some(true) && alive(r) == Some(true))
+            .filter(|r| {
+                r["finished"].as_bool() != Some(true)
+                    && !is_interrupted(r)
+                    && alive(r) == Some(true)
+            })
             .collect(),
         Some(id) => match pick_run(&all, id) {
             RunPick::One(r) => vec![r],
@@ -78,6 +90,12 @@ struct View {
     checking: bool,
     /// Acceptance command on the untouched checkout, before stage 1 exists.
     starting: bool,
+    /// Stopped gracefully during the acceptance preflight, before stage 1 started.
+    stopped_preflight: bool,
+    /// The last recorded stage was marked interrupted.
+    stage_interrupted: bool,
+    /// That interrupted stage was stopped while running acceptance (not skipped).
+    accept_interrupted: bool,
     /// The process is gone, or we cannot tell and nothing is live on disk. Elapsed and quiet
     /// stay put; the text says "was doing".
     past: bool,
@@ -106,19 +124,25 @@ fn view(root: &Path, run: &Value) -> View {
                 .as_ref()
                 .and_then(|c| c["last_event"].as_u64())
         });
-    // A finished run ended when it ended. A past run stops at its last event, or at the last
-    // time `run.json` was written. "Now" is only for a run that is still going, so a second
-    // look does not add a second of quiet or elapsed.
+    // A finished run ended when it ended (or when `run.json` was last written for older records).
+    // A past run stops at its last event, `ended`, or the last time `run.json` was written.
     let elapsed_end = if state == "finished" {
-        run["ended"].as_u64().unwrap_or(clock)
+        run["ended"]
+            .as_u64()
+            .or_else(|| file_mtime(&dir.join("run.json")))
+            .unwrap_or(started_at)
     } else if past {
         last_event
+            .or_else(|| run["ended"].as_u64())
             .or_else(|| file_mtime(&dir.join("run.json")))
             .unwrap_or(started_at)
     } else {
         clock
     };
     let elapsed = elapsed_end.saturating_sub(started_at);
+    let last_stage = run["stages"].as_array().and_then(|s| s.last());
+    let last_stage_interrupted =
+        last_stage.is_some_and(|s| s["interrupted"].as_bool() == Some(true));
     let (
         mut stage,
         mut agent,
@@ -145,19 +169,24 @@ fn view(root: &Path, run: &Value) -> View {
             live["started"].as_u64().or(live["last_event"].as_u64()),
             live["action_since"].as_u64(),
         ),
-        None => {
-            let last = run["stages"].as_array().and_then(|s| s.last());
-            (
-                last.and_then(|s| s["n"].as_u64()).unwrap_or(0),
-                last.and_then(|s| s["agent"].as_str()).map(str::to_string),
-                last.and_then(|s| s["model"].as_str()).map(str::to_string),
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-        }
+        None => (
+            last_stage.and_then(|s| s["n"].as_u64()).unwrap_or(0),
+            last_stage
+                .and_then(|s| s["agent"].as_str())
+                .map(str::to_string),
+            last_stage
+                .and_then(|s| s["model"].as_str())
+                .map(str::to_string),
+            None,
+            last_stage
+                .filter(|s| past && s["interrupted"].as_bool() == Some(true))
+                .and_then(|s| s["last_action"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            None,
+            None,
+            None,
+        ),
     };
     // The agent has stopped: `live.json` is gone, but `stageN.events.jsonl` is already there
     // and the stage is not in `run.json` yet. That window is the commit and the acceptance
@@ -203,6 +232,14 @@ fn view(root: &Path, run: &Value) -> View {
     let action_secs = action_since.map(|t| clock.saturating_sub(t));
     // Only a process we know is alive, before any stage, is "starting". A past run is not.
     let starting = live.is_none() && checking_note.is_none() && state == "running" && stage == 0;
+    let stopped_preflight =
+        past && live.is_none() && checking_note.is_none() && is_interrupted(run) && stage == 0;
+    let stage_interrupted =
+        past && live.is_none() && checking_note.is_none() && last_stage_interrupted;
+    let accept_interrupted = stage_interrupted
+        && last_stage
+            .and_then(|s| s["how"].as_str())
+            .is_some_and(|h| h.contains("acceptance interrupted"));
     View {
         json: json!({
             "id": run["id"].as_str().unwrap_or(""),
@@ -226,6 +263,9 @@ fn view(root: &Path, run: &Value) -> View {
         action_since,
         checking: live.is_none() && state != "finished",
         starting,
+        stopped_preflight,
+        stage_interrupted,
+        accept_interrupted,
         past,
     }
 }
@@ -308,6 +348,8 @@ fn chain_slot(run: &Value, stage: u64) -> (Option<String>, Option<String>) {
 fn state_word(run: &Value) -> &'static str {
     if run["finished"].as_bool() == Some(true) {
         "finished"
+    } else if is_interrupted(run) {
+        "interrupted"
     } else {
         match alive(run) {
             Some(true) => "running",
@@ -326,6 +368,11 @@ fn write_text<W: Write>(w: &mut W, v: &View) {
         let _ = writeln!(
             w,
             "{id}  {state} {elapsed}  starting: checking the acceptance command"
+        );
+    } else if v.stopped_preflight {
+        let _ = writeln!(
+            w,
+            "{id}  {state} {elapsed}  stopped during the acceptance preflight"
         );
     } else {
         let stage = v.json["stage"].as_u64().unwrap_or(0);
@@ -363,15 +410,26 @@ fn write_doing<W: Write>(w: &mut W, v: &View) {
     if v.starting {
         return;
     }
+    if v.stopped_preflight {
+        let _ = writeln!(w, "  was doing checking the acceptance command");
+        return;
+    }
     let body = if v.checking || v.stage_started.is_none() {
         if v.json["state"].as_str() == Some("finished") {
             "finished".to_string()
         } else if v.past {
-            match v.json["last_action"].as_str().filter(|s| !s.is_empty()) {
-                Some(action) => {
-                    format!("checking the result (last: {})", one_line(action, 120))
+            if v.stage_interrupted && !v.accept_interrupted {
+                match v.json["last_action"].as_str().filter(|s| !s.is_empty()) {
+                    Some(action) => format!("interrupted (last: {})", one_line(action, 120)),
+                    None => "interrupted".to_string(),
                 }
-                None => "checking the result".to_string(),
+            } else {
+                match v.json["last_action"].as_str().filter(|s| !s.is_empty()) {
+                    Some(action) => {
+                        format!("checking the result (last: {})", one_line(action, 120))
+                    }
+                    None => "checking the result".to_string(),
+                }
             }
         } else {
             "checking the result".to_string()
@@ -503,7 +561,7 @@ mod tests {
             meta("make the build pass\nplease", "/no/such/worktree"),
         )
         .unwrap();
-        live.set("started", json!(clock.saturating_sub(750)));
+        live.set("started", json!(clock.saturating_sub(2)));
         let mut stage = live.start_stage(1, "cursor-agent", Some("gpt"));
         stage.line("{}", Some("shell: xcodebuild build"), 57);
         // Stage began 100s ago; the action began then too; the last line arrived 40s ago.
@@ -530,7 +588,7 @@ mod tests {
             meta("already done", "/no/such/worktree"),
         )
         .unwrap();
-        done.set("started", json!(clock.saturating_sub(10)));
+        done.set("started", json!(clock));
         done.finish(true);
 
         let mut out = Vec::new();
@@ -539,7 +597,7 @@ mod tests {
         assert!(text.contains("relay-9-1-0"), "{text}");
         assert!(!text.contains("relay-9-0-0"), "{text}");
         assert!(!text.contains("relay-8-0-0"), "{text}");
-        assert!(text.contains("running 12m"), "{text}");
+        assert!((2..=10).any(|n| text.contains(&format!("running {n}s"))), "{text}");
         assert!(text.contains("stage 1/2 cursor-agent"), "{text}");
         assert!(text.contains("make the build pass please"), "{text}");
         assert!(
@@ -570,7 +628,7 @@ mod tests {
         let quiet = rows[0]["quiet_secs"].as_u64().unwrap();
         assert!((40..=45).contains(&quiet), "{quiet}");
         let elapsed = rows[0]["elapsed_secs"].as_u64().unwrap();
-        assert!((750..=760).contains(&elapsed), "{elapsed}");
+        assert!((2..=10).contains(&elapsed), "{elapsed}");
         let action_secs = rows[0]["action_secs"].as_u64().unwrap();
         assert!((100..=120).contains(&action_secs), "{action_secs}");
 
@@ -1115,5 +1173,142 @@ mod tests {
         assert_eq!(rows[0]["elapsed_secs"], expect);
         assert!((1_900..=2_100).contains(&expect), "{expect}");
         assert!(rows[0]["quiet_secs"].is_null(), "{rows:?}");
+    }
+
+    #[test]
+    fn old_finished_run_without_ended_uses_run_json_mtime() {
+        let root = tempfile::tempdir().unwrap();
+        let clock = now();
+        let mut done = RunLog::create(
+            root.path(),
+            "relay/7-0-0",
+            meta("old finished", "/no/such/worktree"),
+        )
+        .unwrap();
+        let started = clock.saturating_sub(10_000);
+        done.set("started", json!(started));
+        done.finish(true);
+        let path = done.dir().join("run.json");
+        let mut body: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        body.as_object_mut().unwrap().remove("ended");
+        std::fs::write(&path, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+        age_file(&path, 8_000);
+        let expect = file_mtime(&path).unwrap().saturating_sub(started);
+
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, root.path(), Some("relay-7-0-0"), true), 0);
+        let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
+        assert_eq!(rows[0]["state"], "finished");
+        assert_eq!(rows[0]["elapsed_secs"], expect);
+        assert!((1_900..=2_100).contains(&expect), "{expect}");
+    }
+
+    #[test]
+    fn interrupted_preflight_and_stage_show_accurate_status_even_with_live_pid() {
+        let root = tempfile::tempdir().unwrap();
+        let clock = now();
+        let mut pre = RunLog::create(
+            root.path(),
+            "relay/7-1-0",
+            meta("preflight stop", "/no/such/worktree"),
+        )
+        .unwrap();
+        pre.set("started", json!(clock.saturating_sub(30)));
+        pre.set("interrupted", json!(true));
+        pre.set("ended", json!(clock.saturating_sub(20)));
+
+        // Must not be listed as running even though `pid` is this live process.
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, root.path(), None, false), 0);
+        assert_eq!(String::from_utf8(out).unwrap(), "no relay is running\n");
+
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, root.path(), Some("relay-7-1-0"), false), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("interrupted 10s"), "{text}");
+        assert!(
+            text.contains("stopped during the acceptance preflight"),
+            "{text}"
+        );
+        assert!(!text.contains("stage 0/"), "{text}");
+        assert!(!text.contains("checking the result"), "{text}");
+
+        let mut st = RunLog::create(
+            root.path(),
+            "relay/7-2-0",
+            meta("stage stop", "/no/such/worktree"),
+        )
+        .unwrap();
+        st.set("started", json!(clock.saturating_sub(60)));
+        st.stage(
+            1,
+            "",
+            "",
+            "",
+            json!({
+                "agent": "agy",
+                "how": "interrupted (SIGINT) (last: shell: cargo test)",
+                "interrupted": true,
+                "last_action": "shell: cargo test",
+            }),
+        );
+        st.set("interrupted", json!(true));
+        st.set("ended", json!(clock.saturating_sub(10)));
+
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, root.path(), Some("relay-7-2-0"), false), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("interrupted 50s"), "{text}");
+        assert!(
+            text.contains("was doing interrupted (last: shell: cargo test)"),
+            "{text}"
+        );
+        assert!(!text.contains("checking the result"), "{text}");
+
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, root.path(), Some("relay-7-2-0"), true), 0);
+        let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
+        assert_eq!(rows[0]["state"], "interrupted");
+        assert_eq!(rows[0]["last_action"], "shell: cargo test");
+        assert_eq!(rows[0]["elapsed_secs"], 50);
+
+        let mut acc = RunLog::create(
+            root.path(),
+            "relay/7-3-0",
+            meta("accept stop", "/no/such/worktree"),
+        )
+        .unwrap();
+        acc.set("started", json!(clock.saturating_sub(60)));
+        acc.stage(
+            1,
+            "",
+            "",
+            "",
+            json!({
+                "agent": "agy",
+                "how": "interrupted (SIGINT) (acceptance interrupted)",
+                "interrupted": true,
+                "last_action": "edit: src/a.rs",
+            }),
+        );
+        acc.set("interrupted", json!(true));
+        acc.set("ended", json!(clock.saturating_sub(10)));
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, root.path(), Some("relay-7-3-0"), false), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("was doing checking the result (last: edit: src/a.rs)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn unreadable_runs_dir_returns_error_code_2() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("not-a-dir");
+        std::fs::write(&file, "").unwrap();
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, &file, None, false), 2);
     }
 }

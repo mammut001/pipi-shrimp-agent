@@ -363,10 +363,12 @@ fn append_private(path: &Path, a: &[u8], b: &[u8]) -> std::io::Result<()> {
     file.write_all(b)
 }
 
-/// The recorded runs, newest first, as their `run.json` contents.
-pub fn runs(root: &Path) -> Vec<Value> {
-    let Ok(rd) = std::fs::read_dir(root) else {
-        return Vec::new();
+/// Like [`runs`], except errors other than `NotFound` are returned.
+pub fn try_runs(root: &Path) -> std::io::Result<Vec<Value>> {
+    let rd = match std::fs::read_dir(root) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
     let mut out: Vec<Value> = rd
         .flatten()
@@ -374,7 +376,12 @@ pub fn runs(root: &Path) -> Vec<Value> {
         .filter_map(|t| serde_json::from_str(&t).ok())
         .collect();
     out.sort_by_key(|r| std::cmp::Reverse(r["started"].as_u64().unwrap_or(0)));
-    out
+    Ok(out)
+}
+
+/// The recorded runs, newest first, as their `run.json` contents.
+pub fn runs(root: &Path) -> Vec<Value> {
+    try_runs(root).unwrap_or_default()
 }
 
 fn worktree_exists(run: &Value) -> bool {
@@ -383,12 +390,17 @@ fn worktree_exists(run: &Value) -> bool {
         .is_some_and(|path| !path.is_empty() && Path::new(path).is_dir())
 }
 
+/// Whether `run.json` records a graceful interrupt (`"interrupted": true`).
+pub(crate) fn is_interrupted(run: &Value) -> bool {
+    run["interrupted"].as_bool() == Some(true)
+}
+
 /// Still running, or unfinished and we cannot tell. A dead process (`alive` is `Some(false)`)
 /// is as done as a finished run. Unknown liveness with the worktree still on disk is decided
 /// from `run.json`'s modification time ([`run_json_fresh`]), not from `started`: a long run
 /// keeps writing that file. With no worktree left, `started` is the only clock we have.
 fn keep_record_whole(run: &Value) -> bool {
-    if run["finished"].as_bool() == Some(true) {
+    if run["finished"].as_bool() == Some(true) || is_interrupted(run) {
         return false;
     }
     match alive(run) {
@@ -453,6 +465,7 @@ fn prune_capped(root: &Path, keep: usize, cap: usize) {
         // `started` can be days ago while relay is still writing `run.json`. The file's mtime
         // is the clock, and only while the worktree (the work itself) is still there.
         if old["finished"].as_bool() != Some(true)
+            && !is_interrupted(old)
             && alive(old).is_none()
             && wt
             && run_json_fresh(&dir)
@@ -507,10 +520,76 @@ fn strip_logs(dir: &Path, run: &Value) {
     }
 }
 
+/// Slack allowed between `run["started"]` and `ps -o etime=` for clock rounding.
+#[cfg(any(unix, test))]
+const PID_START_SLACK_SECS: u64 = 10;
+
+/// Parse `ps -o etime=` output (`[[dd-]hh:]mm:ss`) into elapsed seconds.
+#[cfg(any(unix, test))]
+pub(crate) fn parse_ps_etime(text: &str) -> Option<u64> {
+    let s = text.trim();
+    if s.is_empty() || s.lines().count() != 1 {
+        return None;
+    }
+    let (days, rest) = match s.split_once('-') {
+        Some((d, r)) => (Some(parse_digits(d)?), r),
+        None => (None, s),
+    };
+    let mut parts = rest.split(':');
+    let (hours, mins, secs) = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(m), Some(sec), None, None) if days.is_none() => {
+            (0, parse_digits(m)?, parse_digits(sec)?)
+        }
+        (Some(h), Some(m), Some(sec), None) => {
+            (parse_digits(h)?, parse_digits(m)?, parse_digits(sec)?)
+        }
+        _ => return None,
+    };
+    if mins >= 60 || secs >= 60 || (days.is_some() && hours >= 24) {
+        return None;
+    }
+    days.unwrap_or(0)
+        .checked_mul(86_400)?
+        .checked_add(hours.checked_mul(3_600)?)?
+        .checked_add(mins.checked_mul(60)?)?
+        .checked_add(secs)
+}
+
+#[cfg(any(unix, test))]
+fn parse_digits(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+/// True when the process started more than [`PID_START_SLACK_SECS`] after `run["started"]`.
+#[cfg(any(unix, test))]
+fn is_reused_pid(proc_started: u64, run_started: u64) -> bool {
+    proc_started > run_started.saturating_add(PID_START_SLACK_SECS)
+}
+
+#[cfg(unix)]
+fn process_elapsed_secs(pid: libc::pid_t) -> Option<u64> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "etime=", "-p", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_ps_etime(&String::from_utf8_lossy(&out.stdout))
+}
+
 /// `Some(true)` when `run`'s pid is a live process, `Some(false)` when it is not, `None` when
 /// there is no pid or this is not Unix. `EPERM` counts as alive: the process exists, we may
 /// just not be allowed to signal it.
 pub(crate) fn alive(run: &Value) -> Option<bool> {
+    if is_interrupted(run) {
+        return Some(false);
+    }
     let pid = run["pid"].as_u64()?;
     #[cfg(unix)]
     {
@@ -523,10 +602,19 @@ pub(crate) fn alive(run: &Value) -> Option<bool> {
         }
         // SAFETY: signal 0 does not deliver a signal; it only reports whether the pid exists.
         let rc = unsafe { libc::kill(pid, 0) };
-        if rc == 0 {
-            return Some(true);
+        let exists =
+            rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        if !exists {
+            return Some(false);
         }
-        Some(std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+        if let (Some(started), Some(elapsed)) =
+            (run["started"].as_u64(), process_elapsed_secs(pid))
+        {
+            if is_reused_pid(now().saturating_sub(elapsed), started) {
+                return Some(false);
+            }
+        }
+        Some(true)
     }
     #[cfg(not(unix))]
     {
@@ -573,6 +661,7 @@ fn result_word(r: &Value) -> &'static str {
         }
         (Some(true), Some(true)) => "accepted",
         (Some(true), _) => "not accepted",
+        _ if is_interrupted(r) => "interrupted",
         _ => match alive(r) {
             Some(true) => "running",
             Some(false) => "interrupted",
@@ -615,7 +704,13 @@ pub(crate) fn pick_run<'a>(all: &'a [Value], which: &str) -> RunPick<'a> {
 /// `pipishrimp relay-log`: with no `which`, a list of recent runs; with a run id (or a unique
 /// start of one, or `last`), that run's stages and the end of each failed stage's agent log.
 pub fn show<W: Write>(w: &mut W, root: &Path, which: Option<&str>, json_out: bool) -> i32 {
-    let all = runs(root);
+    let all = match try_runs(root) {
+        Ok(all) => all,
+        Err(e) => {
+            eprintln!("relay-log: cannot read {}: {e}", root.display());
+            return 2;
+        }
+    };
     let Some(which) = which else {
         // Records past the newest KEEP_RUNS still exist when their worktree does. The list
         // stays short; the count is what tells the user to run relay-clean.
@@ -1068,8 +1163,9 @@ mod tests {
     fn live_files_are_private_and_an_alive_run_is_not_pruned() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
+        let clock = now();
         let mut old = RunLog::create(root.path(), "relay/0-0-1", meta("still going")).unwrap();
-        old.run["started"] = json!(1);
+        old.run["started"] = json!(clock);
         old.save();
         let mut live = old.start_stage(1, "agy", None);
         live.line("x", Some("shell: true"), 1);
@@ -1079,7 +1175,7 @@ mod tests {
         for i in 0..KEEP_RUNS + 3 {
             let mut log =
                 RunLog::create(root.path(), &format!("relay/{i}-9-9"), meta("t")).unwrap();
-            log.run["started"] = json!(100 + i as u64);
+            log.run["started"] = json!(clock + 100 + i as u64);
             log.run["pid"] = json!(0x7fff_fff0_u32);
             log.save();
         }
@@ -1631,5 +1727,103 @@ mod tests {
         assert_eq!(show(&mut out, root.path(), Some("old-wt"), false), 0);
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("old-wt"), "{text}");
+    }
+
+    #[test]
+    fn parse_ps_etime_handles_all_formats_and_rejects_bad_input() {
+        assert_eq!(parse_ps_etime("00:00"), Some(0));
+        assert_eq!(parse_ps_etime("05:42\n"), Some(342));
+        assert_eq!(parse_ps_etime("  1:02:03  "), Some(3_723));
+        assert_eq!(parse_ps_etime("2-03:04:05"), Some(183_845));
+        assert_eq!(parse_ps_etime("12-00:05:09\n"), Some(12 * 86_400 + 309));
+        for bad in [
+            "",
+            "5",
+            "1-02:03",
+            "01:60",
+            "00:61",
+            "1-24:00:00",
+            "1:2:3:4",
+            "-1:00",
+            "abc",
+            "01:02\n03:04",
+            "9999999999999999999999:00:00",
+        ] {
+            assert_eq!(parse_ps_etime(bad), None, "{bad:?}");
+        }
+        assert!(!is_reused_pid(1_010, 1_000));
+        assert!(is_reused_pid(1_011, 1_000));
+        assert!(!is_reused_pid(900, 1_000));
+        assert!(!is_reused_pid(1_000, u64::MAX));
+    }
+
+    #[test]
+    fn interrupted_runs_are_never_alive_and_are_pruned_past_the_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let wt_s = wt.path().to_string_lossy().to_string();
+        let clock = now();
+        let interrupted = json!({
+            "finished": false,
+            "interrupted": true,
+            "pid": std::process::id(),
+            "started": clock,
+        });
+        assert_eq!(alive(&interrupted), Some(false));
+        assert_eq!(result_word(&interrupted), "interrupted");
+        assert!(!keep_record_whole(&interrupted));
+
+        write_run(
+            root.path(),
+            "old-interrupted",
+            1,
+            &wt_s,
+            false,
+            Some(u64::from(std::process::id())),
+            false,
+        );
+        let p = root.path().join("old-interrupted/run.json");
+        let mut v = read_json(&p);
+        v["interrupted"] = json!(true);
+        std::fs::write(&p, v.to_string()).unwrap();
+        std::fs::write(root.path().join("old-interrupted/stage1.agent.log"), "old").unwrap();
+        for i in 0..MAX_RUN_RECORDS {
+            write_run(
+                root.path(),
+                &format!("fill-{i:04}"),
+                clock + 10 + i as u64,
+                &wt_s,
+                true,
+                None,
+                true,
+            );
+        }
+        prune(root.path(), KEEP_RUNS);
+        assert!(!root.path().join("old-interrupted").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reused_pid_started_long_after_the_run_is_not_alive() {
+        let run = json!({
+            "finished": false,
+            "pid": std::process::id(),
+            "started": now().saturating_sub(3_600),
+        });
+        assert_eq!(alive(&run), Some(false));
+        assert_eq!(result_word(&run), "interrupted");
+    }
+
+    #[test]
+    fn unreadable_runs_dir_fails_instead_of_looking_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(try_runs(&tmp.path().join("missing"))
+            .unwrap()
+            .is_empty());
+        let file = tmp.path().join("not-a-dir");
+        std::fs::write(&file, "").unwrap();
+        assert!(try_runs(&file).is_err());
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, &file, None, false), 2);
     }
 }
