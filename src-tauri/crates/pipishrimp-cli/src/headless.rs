@@ -251,20 +251,37 @@ struct Reporter<'a, O: Write, E: Write> {
     notes: bool,
     /// Text written to stdout that has not been terminated by a newline yet.
     open_line: bool,
+    /// Stdout returned `BrokenPipe`; stop writing and cancel the active turn.
+    pipe_closed: bool,
 }
 
 impl<O: Write, E: Write> Reporter<'_, O, E> {
-    fn text(&mut self, s: &str) {
-        if s.is_empty() {
+    fn check_out(&mut self, r: std::io::Result<()>) -> bool {
+        if matches!(r, Err(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe) {
+            self.pipe_closed = true;
+        }
+        !self.pipe_closed
+    }
+    fn json_line(&mut self, line: &str) {
+        if self.pipe_closed {
             return;
         }
-        let _ = write!(self.out, "{s}");
-        let _ = self.out.flush();
+        if self.check_out(writeln!(self.out, "{line}")) {
+            self.check_out(self.out.flush());
+        }
+    }
+    fn text(&mut self, s: &str) {
+        if s.is_empty() || self.pipe_closed {
+            return;
+        }
+        if self.check_out(write!(self.out, "{s}")) {
+            self.check_out(self.out.flush());
+        }
         self.open_line = !s.ends_with('\n');
     }
     fn close_line(&mut self) {
-        if self.open_line {
-            let _ = writeln!(self.out);
+        if self.open_line && !self.pipe_closed {
+            self.check_out(writeln!(self.out));
             self.open_line = false;
         }
     }
@@ -310,6 +327,7 @@ pub async fn run_headless<O: Write, E: Write>(
         err,
         notes: human && !opts.quiet,
         open_line: false,
+        pipe_closed: false,
     };
     // A mistyped plugin command would otherwise cost a turn as plain text. Only a prompt that is
     // nothing but the word is stopped: `/preview returns a 500` is a message, and gets a hint.
@@ -471,8 +489,9 @@ pub async fn run_headless<O: Write, E: Write>(
     let mut tool_calls = 0usize;
     // The repair round of `--accept` asks for a [[DELIVERY]] block: it is for the gate, not the reader.
     let mut delivery = pipishrimp_core::completion::DeliveryFilter::default();
-    // Why the gate rejected the run, for the --json record.
-    let mut rejection: Option<String> = None;
+    // Why the run failed (rejection, core error, or early EOF), for the --json record.
+    let mut failure_reason: Option<String> = None;
+    let mut pipe_closed = false;
     'turns: loop {
         loop {
             let next = if grace {
@@ -486,7 +505,12 @@ pub async fn run_headless<O: Write, E: Write>(
             let Some(env) = next else { break };
             if opts.json {
                 if let Ok(line) = json_event_line(&env) {
-                    let _ = writeln!(rep.out, "{line}");
+                    rep.json_line(&line);
+                    if rep.pipe_closed {
+                        let _ = client.turn_cancel(&sid, None).await;
+                        pipe_closed = true;
+                        break 'turns;
+                    }
                 }
             }
             // A worker's own events flow under its own session id: not part of this run's output.
@@ -683,7 +707,9 @@ pub async fn run_headless<O: Write, E: Write>(
                         ));
                     }
                     if let Err(e) = client.permission_respond(&request_id, d).await {
-                        rep.error(&format!("error: {e}"));
+                        let msg = e.to_string();
+                        rep.error(&format!("error: {msg}"));
+                        failure_reason = Some(msg);
                         failed = true;
                         break;
                     }
@@ -715,7 +741,7 @@ pub async fn run_headless<O: Write, E: Write>(
                                 if d.contains("timed out (") {
                                     rep.error("hint: give the command longer with --accept-timeout <secs>");
                                 }
-                                rejection = Some(d.to_string());
+                                failure_reason = Some(d.to_string());
                             }
                         }
                         _ => {}
@@ -729,6 +755,9 @@ pub async fn run_headless<O: Write, E: Write>(
                     // `--accept` still failing after the repair turns ends the turn with an
                     // error; the run is a rejection and is reported as one.
                     if matches!(state, Some(CompletionState::Rejected)) {
+                        if failure_reason.is_none() {
+                            failure_reason = Some(error);
+                        }
                         finished = true;
                         break;
                     }
@@ -746,6 +775,7 @@ pub async fn run_headless<O: Write, E: Write>(
                             rep.error("hint: raise the limit with --max-rounds N; a run that loops for no reason is better narrowed down.");
                         }
                     }
+                    failure_reason = Some(error);
                     failed = true;
                     finished = true;
                     break;
@@ -769,6 +799,11 @@ pub async fn run_headless<O: Write, E: Write>(
                 }
                 _ => {}
             }
+            if rep.pipe_closed {
+                let _ = client.turn_cancel(&sid, None).await;
+                pipe_closed = true;
+                break 'turns;
+            }
             if matches!(
                 state,
                 Some(CompletionState::Accepted | CompletionState::Rejected)
@@ -779,7 +814,17 @@ pub async fn run_headless<O: Write, E: Write>(
             }
         }
         // `--goal`: a finished turn that does not report the goal as met is followed by another.
-        let Some(goal) = opts.goal.as_deref().filter(|_| finished && !failed) else {
+        // Wait for `--accept` to settle so an unconfirmed acceptance can never report "goal met".
+        let accept_settled = opts.accept.is_empty()
+            || matches!(
+                state,
+                Some(CompletionState::Accepted | CompletionState::Rejected)
+            );
+        let Some(goal) = opts
+            .goal
+            .as_deref()
+            .filter(|_| finished && !failed && accept_settled)
+        else {
             break 'turns;
         };
         let rejected = matches!(state, Some(CompletionState::Rejected));
@@ -806,7 +851,9 @@ pub async fn run_headless<O: Write, E: Write>(
                     .turn_send_after_turn(build_params(&next_prompt))
                     .await
                 {
-                    rep.error(&format!("error: {e}"));
+                    let msg = e.to_string();
+                    rep.error(&format!("error: {msg}"));
+                    failure_reason = Some(msg);
                     failed = true;
                     break 'turns;
                 }
@@ -817,9 +864,15 @@ pub async fn run_headless<O: Write, E: Write>(
             }
         }
     }
+    if pipe_closed {
+        return EXIT_FAILED;
+    }
     if human {
         rep.text(&delivery.finish());
         rep.close_line();
+        if rep.pipe_closed {
+            return EXIT_FAILED;
+        }
     }
     // The answer as a person or a script gets it: without the gate's and the goal's control text.
     let shown = |text: &str| {
@@ -840,7 +893,10 @@ pub async fn run_headless<O: Write, E: Write>(
         }
         let answer = answer.trim();
         if !answer.is_empty() {
-            let _ = writeln!(rep.out, "{answer}");
+            rep.check_out(writeln!(rep.out, "{answer}"));
+            if rep.pipe_closed {
+                return EXIT_FAILED;
+            }
         }
     }
     // Calls that never reported a result (e.g. cancelled).
@@ -856,11 +912,11 @@ pub async fn run_headless<O: Write, E: Write>(
     if answer.trim().is_empty() && !failed {
         answer = shown(&last_block);
     }
-    let record = |code: i32, status: &str| RunRecord {
+    let record = |code: i32, status: &str, err_msg: Option<&str>| RunRecord {
         session_id: &sid,
         exit_code: code,
         status: status.to_string(),
-        error: rejection.as_deref().filter(|_| code != EXIT_OK),
+        error: err_msg.filter(|_| code != EXIT_OK),
         result: &answer,
         files_changed: &files_changed,
         tool_calls,
@@ -876,10 +932,14 @@ pub async fn run_headless<O: Write, E: Write>(
     };
     if failed || !finished {
         if !finished && !failed {
-            rep.error("error: core closed before the turn completed");
+            let msg = "core closed before the turn completed";
+            rep.error(&format!("error: {msg}"));
+            if failure_reason.is_none() {
+                failure_reason = Some(msg.to_string());
+            }
         }
         if opts.json {
-            record(EXIT_FAILED, "failed").write(rep.out);
+            let _ = record(EXIT_FAILED, "failed", failure_reason.as_deref()).write(rep.out);
         }
         return EXIT_FAILED;
     }
@@ -899,9 +959,10 @@ pub async fn run_headless<O: Write, E: Write>(
         Some(CompletionState::Rejected) => (EXIT_FAILED, "rejected".to_string()),
         Some(CompletionState::Accepted) => (EXIT_OK, "accepted".to_string()),
         _ if !opts.accept.is_empty() => {
-            rep.error("error: acceptance was not confirmed");
+            let msg = "acceptance was not confirmed";
+            rep.error(&format!("error: {msg}"));
             if opts.json {
-                record(EXIT_FAILED, "unconfirmed").write(rep.out);
+                let _ = record(EXIT_FAILED, "unconfirmed", Some(msg)).write(rep.out);
             }
             return EXIT_FAILED;
         }
@@ -950,8 +1011,8 @@ pub async fn run_headless<O: Write, E: Write>(
         rep.error(&label);
     }
     rep.note(&summary);
-    if opts.json {
-        record(code, &label).write(rep.out);
+    if opts.json && !record(code, &label, failure_reason.as_deref()).write(rep.out) {
+        return EXIT_FAILED;
     }
     code
 }
@@ -1005,7 +1066,8 @@ struct RunRecord<'a> {
 }
 
 impl RunRecord<'_> {
-    fn write(&self, out: &mut impl Write) {
+    /// Returns `false` when stdout returned `BrokenPipe`.
+    fn write(&self, out: &mut impl Write) -> bool {
         let mut v = serde_json::json!({
             "type": "result",
             "sessionId": self.session_id,
@@ -1022,8 +1084,10 @@ impl RunRecord<'_> {
         if let Some(e) = self.error {
             v["error"] = e.into();
         }
-        let _ = writeln!(out, "{v}");
-        let _ = out.flush();
+        if matches!(writeln!(out, "{v}"), Err(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe) {
+            return false;
+        }
+        !matches!(out.flush(), Err(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe)
     }
 }
 
@@ -1356,6 +1420,125 @@ mod tests {
             (Some("result"), Some(1))
         );
         assert_eq!(last["isError"], true);
+        assert_eq!(last["error"], "model request failed: 401");
+    }
+
+    #[tokio::test]
+    async fn early_eof_includes_error_in_json_result_record() {
+        let (code, out, _, _) = run(vec![], PermissionMode::AllowAll, vec![], true).await;
+        assert_eq!(code, EXIT_FAILED);
+        let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(last["status"], "failed");
+        assert_eq!(last["isError"], true);
+        assert_eq!(last["error"], "core closed before the turn completed");
+    }
+
+    #[tokio::test]
+    async fn goal_with_accept_fails_when_acceptance_never_confirms() {
+        for script in [
+            vec![
+                text("done\nGOAL MET"),
+                Event::TurnComplete { token_usage: None },
+            ],
+            vec![
+                text("done\nGOAL MET"),
+                Event::TurnComplete { token_usage: None },
+                Event::CompletionUpdate {
+                    state: CompletionState::Verifying,
+                    detail: None,
+                },
+            ],
+        ] {
+            let (t, _rec) = mock::spawn(script);
+            let (c, ev) = Client::connect(Box::new(t));
+            let (mut o, mut e) = (Vec::new(), Vec::new());
+            let opts = RunOptions {
+                json: true,
+                accept: vec!["cargo test".into()],
+                goal: Some("tests pass".into()),
+                ..RunOptions::new("go", PermissionMode::AllowAll)
+            };
+            assert_eq!(run_headless(c, ev, opts, &mut o, &mut e).await, EXIT_FAILED);
+            let err = String::from_utf8(e).unwrap();
+            assert!(err.contains("acceptance was not confirmed"), "{err}");
+            let out = String::from_utf8(o).unwrap();
+            let last: serde_json::Value =
+                serde_json::from_str(out.lines().last().unwrap()).unwrap();
+            assert_eq!(last["status"], "unconfirmed", "{last}");
+            assert_eq!(last["isError"], true);
+            assert_eq!(last["error"], "acceptance was not confirmed");
+        }
+    }
+
+    struct BrokenPipeWriter;
+    impl Write for BrokenPipeWriter {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_stdout_cancels_turn_and_exits_nonzero_for_text_and_json() {
+        for json in [false, true] {
+            let (t, rec) = mock::spawn(vec![
+                text("first"),
+                Event::PermissionRequest {
+                    request_id: "p1".into(),
+                    tool: ToolCall {
+                        id: "c1".into(),
+                        name: "bash".into(),
+                        arguments: "{}".into(),
+                    },
+                    risk: RiskLevel::Low,
+                    suggested_scope: None,
+                },
+                Event::TurnComplete { token_usage: None },
+            ]);
+            let (c, ev) = Client::connect(Box::new(t));
+            let (mut o, mut e) = (BrokenPipeWriter, Vec::new());
+            let opts = RunOptions {
+                json,
+                ..RunOptions::new("go", PermissionMode::AllowAll)
+            };
+            let code = run_headless(c, ev, opts, &mut o, &mut e).await;
+            assert_ne!(code, EXIT_OK, "json={json}");
+            let methods: Vec<String> = rec.lock().unwrap().iter().map(|(m, _)| m.clone()).collect();
+            assert!(
+                methods.contains(&"turn.cancel".to_string()),
+                "json={json}, methods={methods:?}"
+            );
+            assert!(
+                !methods.contains(&"permission.respond".to_string()),
+                "must stop before answering later events: json={json}, methods={methods:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_stderr_does_not_stop_the_run() {
+        let (t, rec) = mock::spawn(vec![
+            call("t1", "read_file", r#"{"path":"a"}"#),
+            result("t1", "ok", false),
+            text("done"),
+            Event::TurnComplete { token_usage: None },
+        ]);
+        let (c, ev) = Client::connect(Box::new(t));
+        let (mut o, mut e) = (Vec::new(), BrokenPipeWriter);
+        let code = run_headless(
+            c,
+            ev,
+            RunOptions::new("go", PermissionMode::AllowAll),
+            &mut o,
+            &mut e,
+        )
+        .await;
+        assert_eq!(code, EXIT_OK);
+        assert_eq!(String::from_utf8(o).unwrap(), "done\n");
+        let methods: Vec<String> = rec.lock().unwrap().iter().map(|(m, _)| m.clone()).collect();
+        assert!(!methods.contains(&"turn.cancel".to_string()), "{methods:?}");
     }
 
     #[tokio::test]
@@ -1406,6 +1589,7 @@ mod tests {
         assert_eq!(code, EXIT_FAILED);
         let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
         assert_eq!(last["status"], "failed");
+        assert_eq!(last["error"], "exceeded max tool rounds (50)");
         assert_eq!(last["usage"]["inputTokens"], 120_000, "{last}");
         assert!(last["costUsd"].as_f64().is_some_and(|c| c > 0.0), "{last}");
     }

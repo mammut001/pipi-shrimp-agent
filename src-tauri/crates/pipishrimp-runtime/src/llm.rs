@@ -15,7 +15,7 @@ use pipishrimp_core::{ChatRequest, LlmChunk, LlmClient, LlmStream, Role};
 use pipishrimp_engine::claude::http::executor::{
     build_streaming_http_client, send_streaming_request,
 };
-use pipishrimp_engine::claude::http::{EXTRA_TOOLS, REQUEST_EFFORT};
+use pipishrimp_engine::claude::http::{ClaudeHttpError, EXTRA_TOOLS, REQUEST_EFFORT};
 use pipishrimp_engine::claude::message::{
     ChatResponse, ImageAttachment, Message, ToolCall as EngineToolCall,
 };
@@ -262,13 +262,64 @@ fn mentions_images(error: &str) -> bool {
         .any(|k| e.contains(k))
 }
 
-/// Known provider ids the engine can use as a hint; others are inferred.
+/// True only when a 400/422 response says this model does not accept image input at all
+/// (not rate limits, server errors, or a single oversized/corrupt image).
+fn refuses_image_input(error: &ClaudeHttpError) -> bool {
+    let ClaudeHttpError::Validation { message, .. } = error else {
+        return false;
+    };
+    let e = message.to_lowercase();
+    if !mentions_images(&e) {
+        return false;
+    }
+    const PER_IMAGE_OR_TRANSIENT: &[&str] = &[
+        "size",
+        "large",
+        "exceed",
+        "too big",
+        "dimension",
+        "pixel",
+        "resolution",
+        "corrupt",
+        "decode",
+        "invalid base64",
+        "could not process image",
+        "could not load",
+        "image format",
+        "mime",
+    ];
+    if PER_IMAGE_OR_TRANSIENT.iter().any(|k| e.contains(k)) {
+        return false;
+    }
+    const UNSUPPORTED: &[&str] = &[
+        "not support",
+        "does not support",
+        "doesn't support",
+        "unsupported",
+        "only supported by",
+        "cannot read",
+        "not a vision",
+        "no vision",
+        "without vision",
+        "text-only",
+        "text only",
+        "not multimodal",
+        "invalid content type",
+        "unknown variant `image",
+        "unknown variant \"image",
+        "unknown type `image",
+        "unknown type \"image",
+    ];
+    UNSUPPORTED.iter().any(|k| e.contains(k))
+}
+
+/// Known provider ids the engine can use as a hint; any other chosen provider stays `custom`
+/// so the engine does not guess from API key prefixes or URL substrings.
 fn provider_hint(id: &str) -> Option<&str> {
-    matches!(
-        id,
-        "anthropic" | "openai" | "minimax" | "deepseek" | "gemini"
-    )
-    .then_some(id)
+    match id {
+        "anthropic" | "openai" | "minimax" | "deepseek" | "gemini" => Some(id),
+        _ => Some("custom"),
+    }
 }
 
 /// Effective provider for one request: the per-turn override (missing fields
@@ -400,8 +451,11 @@ impl LlmClient for EngineLlmClient {
                         )));
                     }
                     // A model we guessed reads images may not: retry once without them.
+                    // Only remember the endpoint as non-vision when a 400/422 says so.
                     Err(e) if mentions_images(&e.to_string()) && drop_images(&mut messages) => {
-                        refuses_images().lock().unwrap().insert(image_key.clone());
+                        if refuses_image_input(e) {
+                            refuses_images().lock().unwrap().insert(image_key.clone());
+                        }
                         forward_stashed_usage(&sink, &tx, &model);
                         let _ = tx.send(Ok(LlmChunk::Restart(
                             "the model does not read images; sent again without them".into(),
@@ -1328,6 +1382,153 @@ mod tests {
         assert!(bodies[0].contains("image_url"));
         assert!(!bodies[1].contains("image_url") && bodies[1].contains("image not shown"));
         assert!(!bodies[2].contains("image_url"));
+    }
+
+    #[tokio::test]
+    async fn compatible_provider_with_anthropic_key_and_deepseek_url_keeps_tools_and_limits() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/deepseek/v1/chat/completions"))
+            .respond_with(sse(&[
+                r#"data: {"id":"1","model":"deepseek-reasoner","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+                "data: [DONE]",
+            ]))
+            .mount(&server)
+            .await;
+        let p = new_shared();
+        *p.write().unwrap() = Some(ProviderConfig {
+            id: "openai-compatible".into(),
+            style: ProviderStyle::OpenAi,
+            base_url: format!("{}/deepseek/v1", server.uri()),
+            model: "deepseek-reasoner".into(),
+            api_key: "sk-ant-proxy-key".into(),
+        });
+        let c = EngineLlmClient::new(p);
+        let mut s = c.stream_chat(core_defined_request()).await.unwrap();
+        while s.next().await.is_some() {}
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        let names: Vec<&str> = body["tools"]
+            .as_array()
+            .expect("tools must not be stripped")
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(
+            names.contains(&"read_file") && names.contains(&"spawn_agent"),
+            "{names:?}"
+        );
+        assert_eq!(body["max_tokens"], 32_768, "{body}");
+    }
+
+    #[test]
+    fn refuses_image_input_requires_unsupported_client_error() {
+        let val = |m: &str| ClaudeHttpError::Validation {
+            field: "request".into(),
+            message: m.into(),
+        };
+        assert!(refuses_image_input(&val(
+            "Invalid content type. image_url is only supported by certain models."
+        )));
+        assert!(refuses_image_input(&val(
+            "This model does not support image input."
+        )));
+        assert!(refuses_image_input(&val("model does not support multimodal")));
+        assert!(refuses_image_input(&val("vision is not supported")));
+        assert!(refuses_image_input(&val(
+            "unknown variant `image_url`, expected `text`"
+        )));
+
+        assert!(!refuses_image_input(&val("image exceeds 5 MB")));
+        assert!(!refuses_image_input(&val("could not decode image data")));
+        assert!(!refuses_image_input(&val("image too large")));
+        assert!(!refuses_image_input(&val(
+            "unsupported image format: image/bmp"
+        )));
+        assert!(!refuses_image_input(&ClaudeHttpError::RateLimit {
+            retry_after: Some(1)
+        }));
+        assert!(!refuses_image_input(&ClaudeHttpError::Network {
+            retryable: true,
+            detail: Some("HTTP 500: vision backend down".into()),
+        }));
+        assert!(!refuses_image_input(&ClaudeHttpError::Provider {
+            provider: "http".into(),
+            message: "HTTP 413: image too large".into(),
+        }));
+    }
+
+    #[tokio::test]
+    async fn transient_image_error_retries_without_disabling_future_images() {
+        use wiremock::matchers::body_string_contains;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains("image_url"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_string(r#"{"error":{"message":"image exceeds 5 MB maximum size"}}"#),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(sse(&[
+                r#"data: {"id":"1","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+                "data: [DONE]",
+            ]))
+            .mount(&server)
+            .await;
+        let p = new_shared();
+        *p.write().unwrap() = Some(ProviderConfig {
+            id: "custom".into(),
+            style: ProviderStyle::OpenAi,
+            base_url: format!("{}/v1", server.uri()),
+            model: "some/claude-transient-test".into(),
+            api_key: "k".into(),
+        });
+        let c = EngineLlmClient::new(p);
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "shot".into(),
+            arguments: "{}".into(),
+        };
+        let mut r = req();
+        r.messages = vec![
+            ChatMessage::user("look"),
+            ChatMessage::assistant("", vec![call]),
+            ChatMessage {
+                images: vec![pipishrimp_core::ToolImage {
+                    mime_type: "image/png".into(),
+                    data: "iVBORw0KGgo=".into(),
+                }],
+                ..ChatMessage::tool_result("c1", "[image attached]", false)
+            },
+        ];
+        for _ in 0..2 {
+            let mut s = c.stream_chat(r.clone()).await.unwrap();
+            let mut text = String::new();
+            while let Some(item) = s.next().await {
+                if let LlmChunk::Text(t) = item.expect("retry without images should succeed") {
+                    text.push_str(&t);
+                }
+            }
+            assert_eq!(text, "ok");
+        }
+        let bodies: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect();
+        // Both turns still try the image first (endpoint was NOT added to refuses_images).
+        assert_eq!(bodies.len(), 4);
+        assert!(bodies[0].contains("image_url"));
+        assert!(!bodies[1].contains("image_url"));
+        assert!(bodies[2].contains("image_url"));
+        assert!(!bodies[3].contains("image_url"));
     }
 
     #[test]
