@@ -326,13 +326,9 @@ impl SessionContext {
         if let Some(m) = &self.marker {
             out.push(m.summary_message());
         }
-        // Which call each result answers, to say what a dropped output was.
-        let calls: std::collections::HashMap<&str, &pipishrimp_protocol::ToolCall> = self.raw
-            [start..]
-            .iter()
-            .flat_map(|m| m.tool_calls.iter())
-            .map(|c| (c.id.as_str(), c))
-            .collect();
+        // Calls from the assistant message directly preceding this tool-result block:
+        // providers may reuse call ids across turns, so a flat map picks the wrong tool.
+        let mut current_calls: &[pipishrimp_protocol::ToolCall] = &[];
         let mut images_kept = vec![0; self.raw.len()];
         let mut budget = MAX_IMAGES_IN_VIEW;
         for i in (start..self.raw.len()).rev() {
@@ -340,12 +336,21 @@ impl SessionContext {
             budget -= images_kept[i];
         }
         for (i, m) in self.raw.iter().enumerate().skip(start) {
+            if m.role == Role::Assistant {
+                current_calls = &m.tool_calls;
+            } else if m.role != Role::Tool {
+                current_calls = &[];
+            }
             if i < trunc_upto
                 && m.role == Role::Tool
                 && (m.content.len() > TOOL_PLACEHOLDER.len() || !m.images.is_empty())
             {
                 let mut t = m.clone();
-                let placeholder = match m.tool_call_id.as_deref().and_then(|id| calls.get(id)) {
+                let placeholder = match m
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|id| current_calls.iter().find(|c| c.id == id))
+                {
                     Some(c) => masked_placeholder(&c.name, &c.arguments),
                     None => TOOL_PLACEHOLDER.into(),
                 };
@@ -530,6 +535,8 @@ pub struct CompactParams<'a> {
     pub config: &'a CompactionConfig,
     /// Tokens of system prompt + tool specs (for the before/after figures).
     pub overhead_tokens: u64,
+    /// Raw index below which tool results are already masked by placeholders.
+    pub trunc_upto: usize,
     /// Keep at most this share of the current live tokens verbatim (manual
     /// compaction summarises roughly the older half).
     pub keep_cap_ratio: Option<f64>,
@@ -544,14 +551,21 @@ pub async fn compact_context(
     p: CompactParams<'_>,
 ) -> Result<Option<CompactionMarker>, CompactError> {
     let live = ctx.live();
+    let masked = ctx.view(p.trunc_upto);
+    let masked_live = if ctx.marker.is_some() {
+        &masked[1..]
+    } else {
+        &masked[..]
+    };
+    debug_assert_eq!(masked_live.len(), live.len());
     let mut keep = p.config.keep_budget(p.window);
     if let Some(r) = p.keep_cap_ratio {
-        keep = keep.min((estimate_messages_tokens(live) as f64 * r) as u64);
+        keep = keep.min((estimate_messages_tokens(masked_live) as f64 * r) as u64);
     }
-    let Some(cut) = choose_cut(live, keep) else {
+    let Some(cut) = choose_cut(masked_live, keep) else {
         return Ok(None);
     };
-    let before = p.overhead_tokens + estimate_messages_tokens(&ctx.view(0));
+    let before = p.overhead_tokens + estimate_messages_tokens(&masked);
     let prompt = build_summary_prompt(
         ctx.marker.as_ref().map(|m| m.summary.as_str()),
         &live[..cut],
@@ -605,7 +619,7 @@ pub async fn compact_context(
     };
     let mut next = ctx.clone();
     next.marker = Some(marker.clone());
-    let after = p.overhead_tokens + estimate_messages_tokens(&next.view(0));
+    let after = p.overhead_tokens + estimate_messages_tokens(&next.view(p.trunc_upto));
     Ok(Some(CompactionMarker {
         after_tokens: after,
         ..marker
@@ -845,6 +859,51 @@ mod tests {
             "[output of t omitted to save context; run it again if you still need it]"
         );
         assert_eq!(ctx.view(0)[2].content.len(), 500);
+    }
+
+    #[test]
+    fn masked_placeholder_uses_the_preceding_turns_call_when_ids_are_reused() {
+        let ctx = SessionContext {
+            raw: vec![
+                ChatMessage::user("first"),
+                ChatMessage::assistant(
+                    "",
+                    vec![ToolCall {
+                        id: "call_0".into(),
+                        name: "read_file".into(),
+                        arguments: r#"{"path":"src/a.rs"}"#.into(),
+                    }],
+                ),
+                ChatMessage::tool_result("call_0", "a".repeat(500), false),
+                ChatMessage::user("second"),
+                ChatMessage::assistant(
+                    "",
+                    vec![ToolCall {
+                        id: "call_0".into(),
+                        name: "execute_command".into(),
+                        arguments: r#"{"command":"cargo test"}"#.into(),
+                    }],
+                ),
+                ChatMessage::tool_result("call_0", "b".repeat(500), false),
+            ],
+            marker: None,
+        };
+        let v = ctx.view(4);
+        assert_eq!(
+            v[2].content,
+            "[output of read_file src/a.rs omitted to save context; run it again if you still need it]"
+        );
+        assert_eq!(v[5].content.len(), 500);
+        // When both are masked, each names its own turn's call.
+        let v = ctx.view(6);
+        assert_eq!(
+            v[2].content,
+            "[output of read_file src/a.rs omitted to save context; run it again if you still need it]"
+        );
+        assert_eq!(
+            v[5].content,
+            "[output of execute_command cargo test omitted to save context; run it again if you still need it]"
+        );
     }
 
     #[test]

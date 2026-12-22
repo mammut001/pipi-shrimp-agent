@@ -347,22 +347,24 @@ where
             Ok(Line::TooLong(head, tail)) => {
                 // An answer to one of our calls (`capability.invoke`) that is too large: fail that
                 // call now, or it waits for its full timeout for an answer that never comes.
-                if let Some(id) = answer_id(&head, &tail) {
+                let handled = answer_id(&head, &tail).is_some_and(|id| {
                     link.handle_response(&json!({
                         "id": id,
                         "error": {
                             "code": error_code::LIMIT_EXCEEDED,
                             "message": format!("the answer was larger than {max_line} bytes and was discarded"),
                         }
-                    }));
-                }
-                let r = err_response(
-                    None,
-                    error_code::LIMIT_EXCEEDED,
-                    format!("request larger than {max_line} bytes was discarded"),
-                );
-                if out_tx.send(r.to_string()).is_err() {
-                    break;
+                    }))
+                });
+                if !handled {
+                    let r = err_response(
+                        None,
+                        error_code::LIMIT_EXCEEDED,
+                        format!("request larger than {max_line} bytes was discarded"),
+                    );
+                    if out_tx.send(r.to_string()).is_err() {
+                        break;
+                    }
                 }
                 continue;
             }

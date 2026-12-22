@@ -710,9 +710,11 @@ impl SessionRuntime {
         for w in &workers {
             store.delete_session(w).await?;
             self.inner.sessions.lock().unwrap().remove(w);
+            self.inner.owners.forget(w);
         }
         store.delete_session(id).await?;
         self.inner.sessions.lock().unwrap().remove(id);
+        self.inner.owners.forget(id);
         if let Some(cp) = &self.inner.checkpoints {
             cp.forget(id);
         }
@@ -984,6 +986,7 @@ impl SessionRuntime {
                 window,
                 config: &self.inner.config.compaction,
                 overhead_tokens: overhead,
+                trunc_upto: 0,
                 keep_cap_ratio: Some(0.5),
                 instructions,
                 cancel,
@@ -1464,10 +1467,6 @@ impl TurnCtx {
         model: &Option<String>,
         system: Option<&str>,
     ) -> Result<(), LoopEnd> {
-        let cfg = self.rt.inner.config.compaction.clone();
-        if !cfg.enabled {
-            return Ok(());
-        }
         let provider_model = self.options.provider.as_ref().and_then(|p| p.model.clone());
         let window = self.rt.window_for(
             self.options.context_window,
@@ -1475,12 +1474,19 @@ impl TurnCtx {
             model.as_deref(),
         );
         self.window = window;
+        let cfg = self.rt.inner.config.compaction.clone();
+        if !cfg.enabled {
+            return Ok(());
+        }
         let threshold = cfg.threshold(window);
         let overhead = compaction::estimate_overhead_tokens(system, &self.offered_specs());
         let est_now = self.estimate_request(overhead);
         if est_now <= threshold {
             return Ok(());
         }
+        // Measured before masking so `scale` below compares counts of the same request.
+        let heuristic_before =
+            overhead + compaction::estimate_messages_tokens(&self.ctx.view(self.trunc_upto));
         // First drop old tool outputs (free, and studies of coding agents find it about as good as
         // summarising): well below the threshold, in one go, so the cached prefix changes once
         // rather than every round. Only when that is not enough is the older part summarised.
@@ -1500,9 +1506,7 @@ impl TurnCtx {
         // base64, minified code) by 2-3x: the tail then really holds far more than its budget and
         // the next compaction follows within a few rounds. Shrink the budget by how far off the
         // estimate is, as measured by the provider's own count.
-        let heuristic =
-            overhead + compaction::estimate_messages_tokens(&self.ctx.view(self.trunc_upto));
-        let scale = (est_now as f64 / heuristic.max(1) as f64).clamp(1.0, 4.0);
+        let scale = (est_now as f64 / heuristic_before.max(1) as f64).clamp(1.0, 4.0);
         let mut cfg = cfg;
         cfg.keep_recent_ratio /= scale;
 
@@ -1518,6 +1522,7 @@ impl TurnCtx {
                     window,
                     config: &cfg,
                     overhead_tokens: overhead,
+                    trunc_upto: self.trunc_upto,
                     keep_cap_ratio: None,
                     instructions: None,
                     cancel: self.cancel.clone(),
@@ -1536,6 +1541,8 @@ impl TurnCtx {
                 });
             }
             Ok(None) => {}
+            // A summary that is no smaller than what it replaces is dropped: history stays.
+            Ok(Some(marker)) if marker.after_tokens >= marker.before_tokens => {}
             Ok(Some(marker)) => {
                 let summarized = marker.summarized_messages - self.ctx.live_start();
                 self.deps()
@@ -1580,14 +1587,16 @@ impl TurnCtx {
                 break;
             }
             let m = &self.ctx.raw[i];
-            if m.role == Role::Tool {
+            if m.role == Role::Tool
+                && (m.content.len() > compaction::TOOL_PLACEHOLDER.len() || !m.images.is_empty())
+            {
                 let t = compaction::estimate_message_tokens(m);
                 if t > placeholder {
                     est = est.saturating_sub(t - placeholder);
                 }
+                changed = true;
             }
             self.trunc_upto = i + 1;
-            changed = true;
         }
         if changed {
             // The provider-reported size no longer describes this request.

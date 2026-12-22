@@ -216,7 +216,7 @@ impl SessionOwners {
         Ok(())
     }
 
-    /// Drop a registration (session creation failed after `register`).
+    /// Drop a registration (session creation failed after `register`, or the session was deleted).
     pub(crate) fn forget(&self, session: &str) {
         self.map.lock().unwrap().remove(session);
     }
