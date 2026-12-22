@@ -32,7 +32,7 @@ describe('transcript', () => {
       { kind: 'assistant', text: 'Done' },
     ]);
     expect(c.busy).toBe(false);
-    expect(c.usage).toEqual({ input: 100, output: 20, cached: 40, model: 'm' });
+    expect(c.usage).toEqual({ input: 100, output: 20, cached: 40, cacheWrite: 0, cacheWrite1h: 0, model: 'm' });
     expect(turnReply(c)).toBe('Hello\nDone');
   });
 
@@ -182,5 +182,15 @@ describe('tool calls that get no result, and retries', () => {
     }
     expect(c.blocks.map((b) => b.kind)).toEqual(['user', 'assistant', 'tool', 'notice', 'assistant']);
     expect(tools(c)[0]).toMatchObject({ result: 'Not run: the model was asked again.' });
+  });
+
+  it('counts the tokens of a turn that ends in an error', () => {
+    let c = beginTurn(newChat('s1'), 'go');
+    const tokenUsage = { inputTokens: 100, outputTokens: 5, cacheReadTokens: 60, cacheWriteTokens: 30, cacheWrite1hTokens: 10 };
+    c = applyEvent(c, ev(1, { type: 'error', error: 'provider failed', tokenUsage }));
+    expect(c.usage).toEqual({ input: 100, output: 5, cached: 60, cacheWrite: 30, cacheWrite1h: 10, model: null });
+    // A client-made error carries none.
+    c = applyEvent(beginTurn(c, 'again'), ev(2, { type: 'error', error: 'core lost' }, 's1', 't2'));
+    expect(c.usage.input).toBe(100);
   });
 });

@@ -3,7 +3,7 @@
  * fed by core events, plus the bits of turn state the UI shows. Pure functions only.
  */
 import { isTerminalEvent } from '@/core/protocol';
-import type { AgentStatus, CoreEvent, HistoryMessage, RiskLevel, ToolCallInfo, ToolImage } from '@/core/protocol';
+import type { AgentStatus, CoreEvent, HistoryMessage, RiskLevel, TokenUsageWire, ToolCallInfo, ToolImage } from '@/core/protocol';
 import { roleLabel } from './format';
 
 export type Block =
@@ -38,6 +38,9 @@ export interface Usage {
   input: number;
   output: number;
   cached: number;
+  /** Part of `input` written to the prompt cache, and the one-hour part of that. */
+  cacheWrite: number;
+  cacheWrite1h: number;
   model: string | null;
 }
 
@@ -79,7 +82,19 @@ export interface Chat {
   turnStart: number;
 }
 
-export const emptyUsage = (): Usage => ({ input: 0, output: 0, cached: 0, model: null });
+export const emptyUsage = (): Usage => ({ input: 0, output: 0, cached: 0, cacheWrite: 0, cacheWrite1h: 0, model: null });
+
+function addUsage(usage: Usage, u: TokenUsageWire | null | undefined): Usage {
+  if (!u) return usage;
+  return {
+    input: usage.input + u.inputTokens,
+    output: usage.output + u.outputTokens,
+    cached: usage.cached + (u.cacheReadTokens ?? 0),
+    cacheWrite: usage.cacheWrite + (u.cacheWriteTokens ?? 0),
+    cacheWrite1h: usage.cacheWrite1h + (u.cacheWrite1hTokens ?? 0),
+    model: u.model ?? usage.model,
+  };
+}
 
 export function newChat(sessionId: string, blocks: Block[] = []): Chat {
   return {
@@ -215,21 +230,15 @@ export function applyEvent(chat: Chat, e: CoreEvent): Chat {
     case 'completion_update':
       return e.detail ? { ...c, status: e.detail } : c;
     case 'turn_complete': {
-      const u = e.tokenUsage;
-      const usage = u
-        ? {
-            input: c.usage.input + u.inputTokens,
-            output: c.usage.output + u.outputTokens,
-            cached: c.usage.cached + (u.cacheReadTokens ?? 0),
-            model: u.model ?? c.usage.model,
-          }
-        : c.usage;
+      const usage = addUsage(c.usage, e.tokenUsage);
       const blocks = closeTools(c.blocks, c.turnStart, '(no result)');
       return { ...c, blocks, busy: false, pending: null, status: null, usage, lastDoneTurnId: c.turnId };
     }
     case 'error': {
       const blocks: Block[] = [...closeTools(c.blocks, c.turnStart, '(no result)'), { kind: 'error', text: e.error }];
-      const stopped = returnQueued({ ...c, busy: false, pending: null, status: null, blocks, lastDoneTurnId: c.turnId });
+      // A failed turn was paid for too.
+      const usage = addUsage(c.usage, e.tokenUsage);
+      const stopped = returnQueued({ ...c, busy: false, pending: null, status: null, blocks, usage, lastDoneTurnId: c.turnId });
       return c.goal ? notice({ ...stopped, goal: null }, 'goal stopped by the error (/goal <condition> to resume)') : stopped;
     }
     case 'agent_started': {

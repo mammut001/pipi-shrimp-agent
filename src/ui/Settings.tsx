@@ -77,6 +77,17 @@ export function Settings() {
   const coreVersion = useApp((s) => s.coreVersion);
   const mode = useApp((s) => s.permissionMode);
   const close = () => useApp.setState({ settingsOpen: false });
+  // On the document: nothing in the dialog has focus right after it opens.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      // The agents' worker drawer listens too and must see this press as taken.
+      e.preventDefault();
+      close();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, []);
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30" onClick={close}>
       <div
@@ -84,13 +95,6 @@ export function Settings() {
         aria-label="Settings"
         className="max-h-[85vh] w-[520px] space-y-5 overflow-y-auto rounded-xl bg-white p-5 shadow-xl"
         onClick={(e) => e.stopPropagation()}
-        onKeyDown={(e) => {
-          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-          if (e.key === 'Escape') {
-            e.preventDefault();
-            close();
-          }
-        }}
       >
         <div className="flex items-center">
           <h2 className="text-base font-semibold text-stone-900">Settings</h2>

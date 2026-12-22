@@ -103,7 +103,7 @@ export function Chat() {
           Agents
         </button>
       </header>
-      <Transcript blocks={chat?.blocks ?? []} empty={<Empty folder={folder} />} />
+      <Transcript key={currentId ?? 'draft'} blocks={chat?.blocks ?? []} empty={<Empty folder={folder} />} />
       {pending && <PermissionCard p={pending} />}
       {chat?.queued.map((q, i) => (
         <div key={i} className="mx-auto mb-1 flex w-full max-w-3xl items-center gap-2 px-6 text-xs text-stone-500" data-testid="queued-message">
