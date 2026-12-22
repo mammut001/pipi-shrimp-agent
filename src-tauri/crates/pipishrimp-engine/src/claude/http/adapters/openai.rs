@@ -400,6 +400,12 @@ impl ProviderAdapter for OpenAIAdapter {
             ));
         }
 
+        if ctx.finish_reason.is_none() {
+            // Stream ended without a finish reason; send only provider-reported usage
+            // before filling in estimates below.
+            ctx.emit_usage_on_failure();
+        }
+
         if ctx.usage.input_tokens == 0 {
             ctx.usage.input_tokens = ctx.estimated_input;
         }

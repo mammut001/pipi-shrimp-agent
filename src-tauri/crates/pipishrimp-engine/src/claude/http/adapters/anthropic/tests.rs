@@ -93,3 +93,48 @@ fn an_error_event_in_the_stream_is_an_error() {
         "{events:?}"
     );
 }
+
+#[derive(Debug, Default)]
+struct RecordingSink(std::sync::Mutex<Vec<(String, serde_json::Value)>>);
+
+impl crate::events::EventSink for RecordingSink {
+    fn emit_value(&self, event: &str, payload: serde_json::Value) {
+        self.0.lock().unwrap().push((event.to_string(), payload));
+    }
+}
+
+#[test]
+fn finalize_stream_without_finish_reason_emits_message_start_usage_before_estimates() {
+    let adapter = AnthropicAdapter::new();
+    let sink = std::sync::Arc::new(RecordingSink::default());
+    let mut ctx = StreamContext::new(
+        9,
+        Some(sink.clone() as crate::events::SharedEventSink),
+        Some("s1".to_string()),
+    );
+    let start = r#"{"type":"message_start","message":{"id":"m","model":"x","usage":{"input_tokens":17,"output_tokens":0}}}"#;
+    let delta =
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"half"}}"#;
+    adapter.parse_stream_chunk(start, &mut ctx).unwrap();
+    ctx.note_reported_usage(start);
+    adapter.parse_stream_chunk(delta, &mut ctx).unwrap();
+
+    let config = ResolvedProviderConfig::resolve(
+        "claude-sonnet-5-5",
+        "token",
+        None,
+        Some(ProviderId::Anthropic),
+    );
+    let resp = adapter.finalize_stream(ctx, &config).unwrap();
+    assert!(resp.truncated);
+    assert!(resp.finish_reason.is_none());
+
+    let emitted = sink.0.lock().unwrap();
+    let usages: Vec<_> = emitted
+        .iter()
+        .filter(|(event, _)| event == "claude-usage")
+        .collect();
+    assert_eq!(usages.len(), 1, "{emitted:?}");
+    assert_eq!(usages[0].1["input_tokens"], 17);
+    assert_eq!(usages[0].1["output_tokens"], 0);
+}
