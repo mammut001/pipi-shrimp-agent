@@ -253,14 +253,21 @@ async fn run(
     term::set_mouse_capture(chat.mouse);
     let mut ticker = tokio::time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut dirty = true;
     let result = async {
         loop {
-            terminal.draw(|f| match &mode {
-                Mode::Chat => render::draw(f, &chat),
-                Mode::Onboard(o) => onboarding::render::draw(f, o),
-            })?;
+            if dirty {
+                terminal.draw(|f| match &mode {
+                    Mode::Chat => render::draw(f, &chat),
+                    Mode::Onboard(o) => onboarding::render::draw(f, o),
+                })?;
+                dirty = false;
+            }
             tokio::select! {
                 Some(te) = key_rx.recv() => {
+                    if !matches!(te, TermEvent::Key(k) if k.kind == KeyEventKind::Release) {
+                        dirty = true;
+                    }
                     match (&mut mode, te) {
                         (Mode::Onboard(o), TermEvent::Key(k)) if k.kind != KeyEventKind::Release => {
                             match o.on_key(k) {
@@ -347,6 +354,7 @@ async fn run(
                     chat.held_deadline().unwrap_or_else(std::time::Instant::now).into()
                 ), if matches!(mode, Mode::Chat) && chat.held_deadline().is_some() => {
                     if key_rx.is_empty() {
+                        dirty = true;
                         let action = chat.fire_held(std::time::Instant::now());
                         if handle_action(action, &mut chat, &mut client, &mut events, &mut mode, launcher, store.as_ref(), &svc).await {
                             break;
@@ -358,11 +366,23 @@ async fn run(
                 _ = ticker.tick() => {
                     chat.tick = chat.tick.wrapping_add(1);
                     // Pick up the live model list fetched in the background (no keypress needed).
-                    if let Mode::Onboard(o) = &mut mode {
-                        o.poll_models();
+                    match &mut mode {
+                        Mode::Onboard(o) => {
+                            let was_loading = o.models_loading;
+                            o.poll_models();
+                            if was_loading != o.models_loading {
+                                dirty = true;
+                            }
+                        }
+                        Mode::Chat => {
+                            if chat.needs_tick_redraw() {
+                                dirty = true;
+                            }
+                        }
                     }
                 }
                 Some(i) = int_rx.recv() => {
+                    dirty = true;
                     match i {
                         Internal::Models(r) => chat.set_models(r),
                         Internal::Sessions(l) => chat.set_sessions(l),
@@ -379,10 +399,12 @@ async fn run(
                     }
                 }
                 Some(ev) = offer_rx.recv() => {
+                    dirty = true;
                     let effect = chat.offer_event(ev);
                     handle_offer_effect(effect, &mut chat, &client, &svc).await;
                 }
                 ev = next_event(&mut events) => {
+                    dirty = true;
                     match ev {
                         Some(env) => {
                             chat.apply_event(env);
@@ -392,30 +414,7 @@ async fn run(
                                 let _ = out.write_all(b"\x07");
                                 let _ = out.flush();
                             }
-                            // `/goal`: a finished turn that did not reach the goal gets another.
-                            if let Some(prompt) = chat.goal_after_turn() {
-                                let n = chat.goal.as_ref().map_or(0, |g| g.turns);
-                                let mut shown = format!(
-                                    "\u{21bb} goal not met yet; continuing (turn {n}/{})",
-                                    crate::goal::MAX_TURNS
-                                );
-                                let mut prompt = prompt;
-                                // Typed during the goal turn: goes with the next one, not after
-                                // the whole goal.
-                                if let Some(q) = chat.queued_after_turn() {
-                                    shown = format!("{q}\n\n{shown}");
-                                    prompt = format!("{q}\n\n{prompt}");
-                                }
-                                send_user_turn(&mut chat, &client, &shown, &prompt).await;
-                            } else if let Some(text) = chat.queued_after_turn() {
-                                // Typed while the turn ran; already in the input history.
-                                chat.auto_turn = true;
-                                if !try_send_user_turn(&mut chat, &client, &text, &text).await {
-                                    // A turn the core started itself (orchestrator results) is
-                                    // running: wait for its end instead of dropping the message.
-                                    chat.requeue_after_failed_send(text);
-                                }
-                            }
+                            send_after_turn(&mut chat, &client).await;
                         }
                         None => {
                             events = None;
@@ -433,6 +432,7 @@ async fn run(
     }
     .await;
     term::restore_terminal();
+    stop_running_shell(&mut chat);
     // An untouched session this chat created is not worth keeping.
     if let Some(id) = chat.empty_new_session.take() {
         chat.discard.push(id);
@@ -566,6 +566,47 @@ fn request_arg_data(
                 });
             }
             None => chat.set_sessions(vec![]),
+        }
+    }
+}
+
+/// Signal a running `!command` to kill its process group so exiting does not wait for it.
+fn stop_running_shell(chat: &mut ChatState) {
+    if let Some((_, stop)) = chat.shell_running.take() {
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Send the next `/goal` continuation or queued message after a turn finishes.
+async fn send_after_turn(chat: &mut ChatState, client: &Option<Client>) {
+    if let Some(prompt) = chat.goal_after_turn() {
+        let n = chat.goal.as_ref().map_or(0, |g| g.turns);
+        let mut shown = format!(
+            "\u{21bb} goal not met yet; continuing (turn {n}/{})",
+            crate::goal::MAX_TURNS
+        );
+        let mut prompt = prompt;
+        // Typed during the goal turn: goes with the next one, not after
+        // the whole goal.
+        let queued = chat.queued_after_turn();
+        if let Some(q) = &queued {
+            shown = format!("{q}\n\n{shown}");
+            prompt = format!("{q}\n\n{prompt}");
+        }
+        if !try_send_user_turn(chat, client, &shown, &prompt).await {
+            if let Some(q) = queued {
+                chat.requeue_after_failed_send_shown(q, &shown);
+            } else {
+                chat.auto_turn = false;
+            }
+        }
+    } else if let Some(text) = chat.queued_after_turn() {
+        // Typed while the turn ran; already in the input history.
+        chat.auto_turn = true;
+        if !try_send_user_turn(chat, client, &text, &text).await {
+            // A turn the core started itself (orchestrator results) is
+            // running: wait for its end instead of dropping the message.
+            chat.requeue_after_failed_send(text);
         }
     }
 }
@@ -1298,6 +1339,8 @@ async fn handle_action(
             Command::Model(Some(id)) => {
                 chat.set_price(price_of(&id), cache_price_of(&id));
                 chat.model = Some(id.clone());
+                // Drop the previous model's resolved id so status/usage/export update immediately.
+                chat.usage.model = None;
                 // Non-secret setting only; the API key is never touched here.
                 let saved = match onboarding::config::load() {
                     Ok(Some(mut cfg)) => {
@@ -2197,6 +2240,123 @@ mod shell_tests {
             "{out}"
         );
         assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quitting_stops_a_running_bang_command() {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut chat = ChatState {
+            shell_running: Some(("sleep 30".into(), stop.clone())),
+            ..Default::default()
+        };
+        let dir = std::env::temp_dir();
+        let stop_bg = stop.clone();
+        let handle = std::thread::spawn(move || run_user_shell(&dir, "sleep 30", &stop_bg));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let t = std::time::Instant::now();
+        stop_running_shell(&mut chat);
+        assert!(chat.shell_running.is_none());
+        assert!(stop.load(std::sync::atomic::Ordering::SeqCst));
+        let (out, code) = handle.join().unwrap();
+        assert!(
+            out.ends_with("[stopped (Ctrl-C)]") && code.is_none(),
+            "{out}"
+        );
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+mod model_and_queue_tests {
+    use super::*;
+    use crate::onboarding::secrets::MemorySecretStore;
+    use crate::tui::state::{Block, GoalState};
+
+    #[tokio::test]
+    async fn switching_model_updates_status_usage_and_export_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
+        let mut chat = ChatState {
+            session_id: Some("s1".into()),
+            model: Some("old-model".into()),
+            ..Default::default()
+        };
+        chat.usage.model = Some("old-model-resolved".into());
+        let (mut client, mut events) = (None, None);
+        let mut mode = Mode::Chat;
+        let launcher = crate::demo::DemoLauncher { speed: 0.0 };
+        let store = MemorySecretStore::default();
+        let svc = Services {
+            installer: Arc::new(NoInstaller),
+            offer_tx: mpsc::unbounded_channel().0,
+            int_tx: mpsc::unbounded_channel().0,
+            research: Arc::new(std::sync::Mutex::new(None)),
+        };
+        handle_action(
+            Action::Command(Command::Model(Some("new-model".into()))),
+            &mut chat,
+            &mut client,
+            &mut events,
+            &mut mode,
+            &launcher,
+            &store,
+            &svc,
+        )
+        .await;
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
+        assert_eq!(chat.usage.model, None);
+        assert!(render::status_line(&chat).contains("new-model"));
+        assert_eq!(chat.usage_report().model.as_deref(), Some("new-model"));
+        assert!(chat.transcript_markdown().contains("`new-model`"));
+    }
+
+    #[tokio::test]
+    async fn failed_after_turn_send_restores_queue_and_clears_auto_turn() {
+        // Path A: goal continuation with a queued message while disconnected.
+        let mut chat = ChatState {
+            session_id: Some("s1".into()),
+            goal: Some(GoalState {
+                text: "pass tests".into(),
+                turns: 1,
+            }),
+            queued: vec!["follow up".into()],
+            finished_turn: true,
+            queue_due: true,
+            ..Default::default()
+        };
+        chat.blocks.push(Block::Assistant("GOAL NOT MET: red".into()));
+        send_after_turn(&mut chat, &None).await;
+        assert_eq!(chat.input.text(), "follow up");
+        assert!(chat.queued.is_empty());
+        assert!(!chat.auto_turn);
+
+        // Path A without a queued message still clears auto_turn.
+        let mut chat = ChatState {
+            session_id: Some("s1".into()),
+            goal: Some(GoalState {
+                text: "pass tests".into(),
+                turns: 1,
+            }),
+            finished_turn: true,
+            queue_due: true,
+            ..Default::default()
+        };
+        chat.blocks.push(Block::Assistant("GOAL NOT MET: red".into()));
+        send_after_turn(&mut chat, &None).await;
+        assert!(!chat.auto_turn);
+
+        // Path B: non-goal queued message while disconnected.
+        let mut chat = ChatState {
+            session_id: Some("s1".into()),
+            queued: vec!["queued msg".into()],
+            queue_due: true,
+            ..Default::default()
+        };
+        send_after_turn(&mut chat, &None).await;
+        assert_eq!(chat.input.text(), "queued msg");
+        assert!(chat.queued.is_empty());
+        assert!(!chat.auto_turn);
     }
 }
 

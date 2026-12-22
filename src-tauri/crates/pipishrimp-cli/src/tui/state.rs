@@ -256,8 +256,9 @@ pub struct ChatState {
     /// Lines scrolled up from the bottom (0 = follow the newest output).
     /// A `Cell` because the renderer anchors/clamps it as content grows.
     pub scroll: Cell<usize>,
-    /// Renderer feedback: total transcript lines / viewport height last frame.
+    /// Renderer feedback: total transcript lines / width / viewport height last frame.
     pub last_total: Cell<usize>,
+    pub last_width: Cell<usize>,
     pub view_h: Cell<usize>,
     pub turn_id: Option<String>,
     /// Animation frame counter, bumped by the app's timer.
@@ -639,6 +640,14 @@ impl ChatState {
     /// an orchestrator continuation): drop the failed attempt from the transcript and keep the
     /// message queued for the end of that turn.
     pub fn requeue_after_failed_send(&mut self, text: String) {
+        let shown = text.clone();
+        self.requeue_after_failed_send_shown(text, &shown);
+    }
+
+    /// Like [`Self::requeue_after_failed_send`], when the pushed `Block::User` text differs from
+    /// the queued user message (for example, a `/goal` continuation banner).
+    pub fn requeue_after_failed_send_shown(&mut self, text: String, shown: &str) {
+        self.auto_turn = false;
         let busy_core = matches!(self.blocks.last(),
             Some(Block::Error(e)) if e.contains("already has a running turn"));
         if !busy_core {
@@ -648,8 +657,12 @@ impl ChatState {
             return;
         }
         self.blocks.pop();
-        if matches!(self.blocks.last(), Some(Block::User(u)) if *u == text) {
-            self.blocks.pop();
+        if let Some(i) = self
+            .blocks
+            .iter()
+            .rposition(|b| matches!(b, Block::User(u) if u == shown))
+        {
+            self.blocks.remove(i);
         }
         self.queued.insert(0, text);
         // That turn is under way: its events flow and its turn_complete sends the queue.
@@ -822,9 +835,10 @@ impl ChatState {
         if self.pending.is_none() {
             self.pending = Some(p);
             self.pending_since = Some(Instant::now());
-            // The prompt is drawn over the chat, not over a worker's transcript: leave that view,
-            // or the question would wait unseen.
+            // The prompt is drawn over the chat, not over a worker's transcript or the
+            // orchestrator panel: close both so the question cannot wait unseen.
             self.agents.view = None;
+            self.orch_panel = None;
         } else {
             self.pending_more.push_back(p);
         }
@@ -958,6 +972,16 @@ impl ChatState {
         self.turn_started.map_or(0, |t| t.elapsed().as_secs())
     }
 
+    /// Whether the periodic timer needs to redraw the screen: spinners, elapsed time,
+    /// or clearing the expired "press Ctrl-C again to quit" title.
+    pub fn needs_tick_redraw(&mut self) -> bool {
+        let quit_expired = self.quit_armed.is_some_and(|t| t.elapsed() >= QUIT_WINDOW);
+        if quit_expired {
+            self.quit_armed = None;
+        }
+        self.busy || self.agents.running_count() > 0 || quit_expired
+    }
+
     pub fn reset_session(&mut self, id: String) {
         self.blocks.clear();
         self.session_id = Some(id);
@@ -976,6 +1000,15 @@ impl ChatState {
         self.orch_panel = None;
         self.goal = None;
         self.completion = None;
+        self.status = None;
+        self.turn_id = None;
+        self.cancel_requested = false;
+        self.finished_turn = false;
+        self.auto_turn = false;
+        self.steered_shown.clear();
+        self.hidden_tool_ids.clear();
+        self.held = None;
+        self.pending_since = None;
         self.scroll.set(0);
         self.last_total.set(0);
         self.turn_started = None;
@@ -1245,10 +1278,31 @@ impl ChatState {
             self.held = None;
             self.last_typed = Some(Instant::now());
         }
-        if self.pending.is_none() && self.orch_panel.is_none() {
+        if self.pending.is_none()
+            && self.orch_panel.is_none()
+            && !self.offer_awaiting()
+            && self.agents.view.is_none()
+            && !self.agents.focused
+        {
             self.history.stop_browsing();
-            self.input
-                .insert_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
+            // Expand tabs and drop control chars so layout_input matches rendered cell widths.
+            let mut clean = String::with_capacity(text.len());
+            let mut chars = text.chars().peekable();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\r' => {
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        }
+                        clean.push('\n');
+                    }
+                    '\n' => clean.push('\n'),
+                    '\t' => clean.push_str("    "),
+                    c if c.is_control() => {}
+                    c => clean.push(c),
+                }
+            }
+            self.input.insert_str(&clean);
             self.sync_menu();
         }
     }
@@ -3840,5 +3894,155 @@ mod tests {
         });
         s.set_price(Some((1.0, 1.0)), (None, None));
         assert_eq!(s.estimated_cost(), None);
+    }
+
+    #[test]
+    fn permission_request_closes_the_orchestrator_panel() {
+        let mut s = ChatState {
+            session_id: Some("main".into()),
+            ..Default::default()
+        };
+        s.agents.started_as(
+            "a1",
+            "ws1",
+            pipishrimp_protocol::AgentRole::Code,
+            None,
+            "m",
+            "work",
+        );
+        s.orch_open();
+        assert!(s.orch_panel.is_some());
+        s.apply_event(EventEnvelope {
+            session_id: "ws1".into(),
+            turn_id: None,
+            event: Event::PermissionRequest {
+                request_id: "r1".into(),
+                tool: ToolCall {
+                    id: "t1".into(),
+                    name: "execute_command".into(),
+                    arguments: r#"{"command":"rm -rf tmp"}"#.into(),
+                },
+                risk: RiskLevel::High,
+                reason: None,
+            },
+        });
+        assert!(s.orch_panel.is_none());
+        assert!(s.pending.is_some());
+        assert_eq!(
+            s.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)),
+            Action::Permission("r1".into(), PermissionDecision::Deny)
+        );
+    }
+
+    #[test]
+    fn paste_is_dropped_behind_overlays_and_normalizes_tabs_and_controls() {
+        let mut s = ChatState::default();
+        s.agents.focused = true;
+        s.on_paste("behind focus");
+        assert!(s.input.is_empty());
+        s.agents.focused = false;
+
+        s.agents.view = Some("a1".into());
+        s.on_paste("behind worker");
+        assert!(s.input.is_empty());
+        s.agents.view = None;
+
+        s.offer = Some(crate::tui::offer::Offer {
+            plugin: "p".into(),
+            command: "c".into(),
+            input: "/c".into(),
+            phase: crate::tui::offer::OfferPhase::Ask,
+            since: Instant::now(),
+        });
+        s.on_paste("behind offer");
+        assert!(s.input.is_empty());
+        s.offer = None;
+
+        s.on_paste("a\tb\r\nc\x07\x1b[31md\re");
+        assert_eq!(s.input.text(), "a    b\nc[31md\ne");
+        assert_eq!(s.input.cursor(), s.input.text().len());
+    }
+
+    #[test]
+    fn reset_session_clears_status_turn_id_and_turn_flags() {
+        let mut s = ChatState {
+            session_id: Some("s1".into()),
+            status: Some("turn cancelled".into()),
+            turn_id: Some("t9".into()),
+            cancel_requested: true,
+            finished_turn: true,
+            auto_turn: true,
+            steered_shown: vec!["hi".into()],
+            pending_since: Some(Instant::now()),
+            held: Some(HeldKey {
+                c: 'y',
+                at: Instant::now(),
+                request_id: "r1".into(),
+                answerable: true,
+            }),
+            ..Default::default()
+        };
+        s.hidden_tool_ids.insert("t1".into(), "spawn_agent".into());
+        s.reset_session("s2".into());
+        assert_eq!(s.session_id.as_deref(), Some("s2"));
+        assert!(s.status.is_none());
+        assert!(s.turn_id.is_none());
+        assert!(!s.cancel_requested);
+        assert!(!s.finished_turn);
+        assert!(!s.auto_turn);
+        assert!(s.steered_shown.is_empty());
+        assert!(s.hidden_tool_ids.is_empty());
+        assert!(s.held.is_none());
+        assert!(s.pending_since.is_none());
+    }
+
+    #[test]
+    fn needs_tick_redraw_tracks_animations_and_quit_window_expiry() {
+        let mut s = ChatState::default();
+        assert!(!s.needs_tick_redraw());
+        s.busy = true;
+        assert!(s.needs_tick_redraw());
+        s.busy = false;
+        s.agents.started_as(
+            "a1",
+            "ws1",
+            pipishrimp_protocol::AgentRole::Code,
+            None,
+            "m",
+            "work",
+        );
+        assert!(s.needs_tick_redraw());
+        s.agents.reset();
+        s.quit_armed = Some(Instant::now());
+        assert!(!s.needs_tick_redraw());
+        assert!(s.quit_armed.is_some());
+        s.quit_armed = Some(Instant::now() - QUIT_WINDOW);
+        assert!(s.needs_tick_redraw());
+        assert!(s.quit_armed.is_none());
+        assert!(!s.needs_tick_redraw());
+    }
+
+    #[test]
+    fn requeue_after_failed_send_shown_clears_auto_turn_and_matches_banner() {
+        let mut s = ChatState {
+            session_id: Some("s1".into()),
+            auto_turn: true,
+            ..Default::default()
+        };
+        let shown = "next\n\n\u{21bb} goal not met yet; continuing (turn 2/20)";
+        s.begin_turn(shown);
+        s.auto_turn = true;
+        s.busy = false;
+        s.blocks.push(Block::Notice("attached: a.rs".into()));
+        s.blocks
+            .push(Block::Error("session s1 already has a running turn".into()));
+        s.requeue_after_failed_send_shown("next".into(), shown);
+        assert!(!s.auto_turn);
+        assert!(s.busy);
+        assert_eq!(s.queued, vec!["next".to_string()]);
+        assert!(!s
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::Error(_) | Block::User(_))));
     }
 }

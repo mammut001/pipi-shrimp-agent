@@ -456,14 +456,15 @@ impl ChatState {
                 } else {
                     let argtext = &text[v.menu.range.0..];
                     // Closed sets (on/off, list) always take the selection; open ones
-                    // (model ids, session ids) keep what was typed unless the user navigated.
+                    // (model ids, session ids, and free-text /goal and /cd) keep what was
+                    // typed unless the user navigated.
                     // A model list with nothing typed yet is a picker: Enter takes the highlighted entry.
                     let closed = matches!(
                         &v.menu.kind,
                         Kind::Args {
+                            cmd,
                             arg: ArgKind::Fixed(_),
-                            ..
-                        }
+                        } if !matches!(cmd.as_str(), "goal" | "cd")
                     ) || (argtext.is_empty()
                         && matches!(
                             &v.menu.kind,
@@ -1450,6 +1451,65 @@ mod tests {
         // existing second words are untouched
         s.input.set("/orchestrate bogus ");
         assert!(s.menu_view().is_none());
+    }
+
+    #[test]
+    fn goal_and_cd_keep_free_text_on_enter_but_complete_on_tab_or_arrow() {
+        use crate::tui::cwd::CdRequest;
+        use crate::tui::state::Command;
+
+        // `/goal car` is a subsequence of "clear" but must set the goal, not clear it.
+        let mut s = st();
+        type_str(&mut s, "/goal car");
+        let a = press(&mut s, key(KeyCode::Enter));
+        assert_eq!(a, Action::Command(Command::Goal(Some("car".into()))));
+
+        // Empty `/goal ` + Enter shows the goal instead of clearing it.
+        let mut s = st();
+        type_str(&mut s, "/goal ");
+        let a = press(&mut s, key(KeyCode::Enter));
+        assert_eq!(a, Action::Command(Command::Goal(None)));
+
+        // Tab and Down+Enter still complete `clear`.
+        let mut s = st();
+        type_str(&mut s, "/goal cl");
+        press(&mut s, key(KeyCode::Tab));
+        assert_eq!(s.input.text(), "/goal clear");
+
+        let mut s = st();
+        type_str(&mut s, "/goal cl");
+        press(&mut s, key(KeyCode::Down));
+        let a = press(&mut s, key(KeyCode::Enter));
+        assert_eq!(a, Action::Command(Command::GoalClear));
+
+        let mut s = st();
+        type_str(&mut s, "/goal clear");
+        let a = press(&mut s, key(KeyCode::Enter));
+        assert_eq!(a, Action::Command(Command::GoalClear));
+
+        // `/cd new` is a subsequence of "--new" but must enter the folder named `new`.
+        let mut s = st();
+        type_str(&mut s, "/cd new");
+        let a = press(&mut s, key(KeyCode::Enter));
+        assert_eq!(
+            a,
+            Action::Command(Command::Cd(CdRequest {
+                path: "new".into(),
+                create: false,
+            }))
+        );
+
+        // Tab and Down+Enter still complete `--new`.
+        let mut s = st();
+        type_str(&mut s, "/cd n");
+        press(&mut s, key(KeyCode::Tab));
+        assert_eq!(s.input.text(), "/cd --new");
+
+        let mut s = st();
+        type_str(&mut s, "/cd n");
+        press(&mut s, key(KeyCode::Down));
+        let a = press(&mut s, key(KeyCode::Enter));
+        assert_eq!(a, Action::Command(Command::Unknown("/cd --new".into())));
     }
 
     #[test]
