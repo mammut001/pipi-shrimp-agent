@@ -452,8 +452,8 @@ pub fn run_watched(
     watch_child(command, limit, idle, cancel, None, on_line).map(|(outcome, _)| outcome)
 }
 
-/// Like [`run_watched`], for an agent that says when it is done: once `on_line` has set the flag
-/// in `result`, silence is no longer a stall. A child still alive after the grace that goes with
+/// Like [`run_watched`], for an agent that says when it is done: while the flag `on_line` keeps in
+/// `result` is set, silence is no longer a stall. A child still alive after the grace that goes with
 /// the flag (restarted by every further line) is stopped with its group, and the second value
 /// returned is true. Its outcome has no exit code and neither `stalled` nor `timed_out`.
 pub fn run_watched_until_result(
@@ -723,7 +723,7 @@ struct Watch<'a> {
     on_line: &'a mut dyn FnMut(&str) -> bool,
     idle_since: &'a mut Option<Instant>,
     result: Option<(&'a Cell<bool>, Duration)>,
-    /// The last line seen since the final result.
+    /// The last line seen while the final result stands.
     finished_at: Option<Instant>,
 }
 
@@ -735,8 +735,8 @@ impl Watch<'_> {
             hand_over(stdout, &raw, on_line)
         };
         *self.idle_since = since;
-        if self.result.is_some_and(|(seen, _)| seen.get()) {
-            self.finished_at = Some(Instant::now());
+        if let Some((seen, _)) = self.result {
+            self.finished_at = seen.get().then(Instant::now);
         }
     }
 

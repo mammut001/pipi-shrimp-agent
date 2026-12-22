@@ -72,6 +72,8 @@ pub struct RelayOptions {
     /// Stop a streaming agent that has printed no event for this long and is not waiting on a
     /// command it started. `None` turns the limit off.
     pub idle_timeout: Option<Duration>,
+    /// See [`RESULT_GRACE`].
+    pub result_grace: Duration,
     pub repo: PathBuf,
     /// Where the record of this run goes (`None`: no record). See [`crate::relay_log`].
     pub log_root: Option<PathBuf>,
@@ -605,7 +607,7 @@ fn finish_interrupted<W: Write>(
 
 /// How long an agent that has given its final result may stay alive (and silent) before relay
 /// stops it: long enough to write its session files.
-const RESULT_GRACE: Duration = Duration::from_secs(12);
+pub const RESULT_GRACE: Duration = Duration::from_secs(12);
 /// What [`Settled::Adopted`] holds when the commits were on no branch.
 const DETACHED: &str = "(a detached commit)";
 
@@ -898,15 +900,16 @@ pub fn run_with_stop<W: Write>(
                 opts.stage_timeout,
                 idle,
                 Some(stop.as_cancel()),
-                (&result_seen, RESULT_GRACE),
+                (&result_seen, opts.result_grace),
                 &mut |line| {
                     state.push_line(line);
-                    result_seen.set(streams && state.finished().is_some());
+                    let waiting = state.background_running();
+                    result_seen.set(streams && state.finished().is_some() && !waiting);
                     if let Some(live) = live.as_mut() {
                         live.line(line, state.last_action(), state.tool_calls());
                     }
                     note_stdout_line(&mut spoken, &mut plain_lines, line);
-                    state.tool_running()
+                    state.tool_running() || waiting
                 },
             )
         };
@@ -934,7 +937,7 @@ pub fn run_with_stop<W: Write>(
         // The answer is in: a process that then did not leave says nothing about the work.
         let left_running = streams
             && state.finished().is_some()
-            && (lingered || outcome.timed_out)
+            && (lingered || (outcome.timed_out && !state.background_running()))
             && !outcome.cancelled;
         if left_running {
             outcome.exit = Some(0);
@@ -1588,6 +1591,7 @@ mod tests {
             accept_timeout: Duration::from_secs(600),
             stage_timeout: timeout,
             idle_timeout: None,
+            result_grace: RESULT_GRACE,
             repo: repo.to_path_buf(),
             log_root: None,
             link: Vec::new(),
@@ -3669,6 +3673,7 @@ exit 0\n",
         let r = repo();
         let mut o = opts(r.path(), &["agy"], Duration::from_secs(40));
         o.idle_timeout = Some(Duration::from_secs(1));
+        o.result_grace = Duration::from_secs(2);
         let mut out = Vec::new();
         let code = run(&mut out, bin.path().as_os_str(), &o);
         let text = String::from_utf8(out).unwrap();
@@ -3677,6 +3682,40 @@ exit 0\n",
         assert!(text.contains("did not exit; relay stopped it"), "{text}");
         assert!(!text.contains("no activity"), "{text}");
         assert!(!text.contains("still working"), "{text}");
+    }
+
+    #[test]
+    fn a_claude_waiting_for_a_background_task_is_not_stopped_after_its_first_result() {
+        let bin = tempfile::tempdir().unwrap();
+        let first = [
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","description":"slow build"}]}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"Started."}"#,
+        ];
+        let second = [
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#,
+            r#"{"type":"system","subtype":"init"}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"built"}"#,
+        ];
+        script(
+            bin.path(),
+            "claude",
+            &format!(
+                "cat <<'EOF'\n{}\nEOF\nsleep 4\necho fixed > state.txt\ncat <<'EOF'\n{}\nEOF\nsleep 60",
+                first.join("\n"),
+                second.join("\n"),
+            ),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["claude"], Duration::from_secs(40));
+        o.idle_timeout = Some(Duration::from_secs(1));
+        o.result_grace = Duration::from_secs(2);
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("acceptance: PASSED"), "{text}");
+        assert!(text.contains("did not exit; relay stopped it"), "{text}");
+        assert!(!text.contains("no activity"), "{text}");
     }
 
     #[test]

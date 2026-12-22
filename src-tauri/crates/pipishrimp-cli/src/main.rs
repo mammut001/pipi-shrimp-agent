@@ -888,6 +888,7 @@ async fn real_main(cli: Cli) -> i32 {
                 stage_timeout: std::time::Duration::from_secs(stage_timeout),
                 idle_timeout: (idle_timeout != 0)
                     .then_some(std::time::Duration::from_secs(idle_timeout)),
+                result_grace: pipishrimp_cli::relay::RESULT_GRACE,
                 repo: std::env::current_dir().unwrap_or_default(),
                 log_root: pipishrimp_cli::relay_log::default_root(),
                 link,
