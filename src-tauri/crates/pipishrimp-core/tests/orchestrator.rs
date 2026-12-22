@@ -2931,3 +2931,61 @@ async fn acceptance_waits_for_workers_and_checks_after_their_results() {
         .iter()
         .any(|m| m.content.contains("report: GATE job")));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_or_refused_worker_reply_is_marked_in_its_report() {
+    let worker: PlanFn = Box::new(|r| {
+        let task = first_user(r);
+        let said = |t: &str| LlmChunk::Text(t.into());
+        let told = r
+            .messages
+            .last()
+            .is_some_and(|m| m.content.contains("smaller parts"));
+        let chunks = if task.contains("HALF") {
+            vec![said("half a report"), LlmChunk::Stop(StopReason::Cut)]
+        } else if task.contains("REFUSED") {
+            vec![LlmChunk::Stop(StopReason::Blocked)]
+        } else if task.contains("RECOVER") && !told {
+            vec![
+                said("Now writing the file."),
+                LlmChunk::Stop(StopReason::CutToolCall),
+            ]
+        } else if task.contains("THENCALL") && !last_is_tool(r) {
+            vec![
+                LlmChunk::ToolCall(call("c1", "read_file", r#"{"path":"a"}"#)),
+                LlmChunk::Stop(StopReason::Cut),
+            ]
+        } else {
+            vec![said("the answer")]
+        };
+        Plan {
+            chunks,
+            ..Default::default()
+        }
+    });
+    let spawns = vec![
+        spawn("s1", "explore", "HALF"),
+        spawn("s2", "explore", "REFUSED"),
+        spawn("s3", "explore", "RECOVER"),
+        spawn("s4", "explore", "THENCALL"),
+    ];
+    let orch = script(vec![spawn_plan(&spawns), text("ok")]);
+    let r = rig_full(orch, worker, fast_config(), None).await;
+    let mut rx = r.send("go", opts(cfg())).await;
+    let mut done = finished(&mut rx, &r.session, 4).await;
+    done.sort_by(|a, b| a.0.cmp(&b.0));
+    let reports: Vec<&str> = done.iter().map(|d| d.2.as_str()).collect();
+    let note = |why: &str| format!("[pipishrimp: {why}]\n");
+    assert_eq!(
+        reports,
+        [
+            format!("{}half a report", note(REPLY_CUT_STATUS)),
+            format!(
+                "{}(the worker finished without a final message)",
+                note(REPLY_BLOCKED_STATUS)
+            ),
+            "the answer".to_string(),
+            "the answer".to_string(),
+        ]
+    );
+}

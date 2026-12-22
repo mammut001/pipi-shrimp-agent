@@ -2141,8 +2141,8 @@ impl TurnCtx {
                             "the model's tool call was cut off at the output limit again".into(),
                         );
                     }
+                    // Not a tool round (nothing ran): MAX_CUT_TOOL_CALLS bounds these.
                     cut_calls += 1;
-                    rounds_here += 1;
                     self.emitter.emit(Event::StatusUpdate {
                         message: CUT_TOOL_CALL_STATUS.into(),
                     });
@@ -2225,6 +2225,7 @@ impl TurnCtx {
             }
             rounds_here += 1;
             self.tool_rounds += 1;
+            cut_calls = 0;
             round_note = if rounds_here >= max_rounds {
                 Some(format!(
                     "[pipishrimp: this was the last tool round of this turn ({max_rounds}). No more tools: reply now with what is done, what is left, and the files you changed.]"
@@ -2834,7 +2835,7 @@ pub const REPLY_BLOCKED_STATUS: &str =
 pub const CUT_TOOL_CALL_STATUS: &str =
     "a tool call was cut off at the output limit: asking for smaller parts";
 const CUT_TOOL_CALL_NOTE: &str = "[pipishrimp: your last tool call was cut off at the output limit and was not run. Do it in smaller parts: write a large file in several shorter calls.]";
-/// Cut tool calls per model loop before the turn gives up.
+/// Cut tool calls in a row before the turn gives up.
 const MAX_CUT_TOOL_CALLS: u32 = 2;
 
 /// `status_update` before the acceptance commands run ahead of a turn (the baseline).

@@ -286,6 +286,11 @@ fn refuses_image_input(error: &ClaudeHttpError) -> bool {
     let ClaudeHttpError::Validation { message, .. } = error else {
         return false;
     };
+    says_images_unsupported(message)
+}
+
+/// The wording of "this model takes no images", as opposed to one bad image.
+fn says_images_unsupported(message: &str) -> bool {
     let e = message.to_lowercase();
     if !mentions_images(&e) {
         return false;
@@ -329,6 +334,21 @@ fn refuses_image_input(error: &ClaudeHttpError) -> bool {
         "unknown type \"image",
     ];
     UNSUPPORTED.iter().any(|k| e.contains(k))
+}
+
+/// Whether a failed request may be sent again without its images. Rate limit and server error
+/// texts carry the provider's body, which can name a "vision" model or an image service.
+fn retry_without_images(error: &ClaudeHttpError) -> bool {
+    match error {
+        ClaudeHttpError::RateLimit { .. } => false,
+        ClaudeHttpError::Network { detail, .. } => {
+            detail.as_deref().is_some_and(says_images_unsupported)
+        }
+        ClaudeHttpError::Provider { message, .. } if message.starts_with("insufficient_quota") => {
+            false
+        }
+        _ => mentions_images(&error.to_string()),
+    }
 }
 
 /// Known provider ids the engine can use as a hint. Any other OpenAI-style provider stays
@@ -474,7 +494,7 @@ impl LlmClient for EngineLlmClient {
                     }
                     // A model we guessed reads images may not: retry once without them.
                     // Only remember the endpoint as non-vision when a 400/422 says so.
-                    Err(e) if mentions_images(&e.to_string()) && drop_images(&mut messages) => {
+                    Err(e) if retry_without_images(e) && drop_images(&mut messages) => {
                         if refuses_image_input(e) {
                             refuses_images().lock().unwrap().insert(image_key.clone());
                         }
@@ -1608,6 +1628,74 @@ mod tests {
         assert!(!bodies[1].contains("image_url"));
         assert!(bodies[2].contains("image_url"));
         assert!(!bodies[3].contains("image_url"));
+    }
+
+    #[test]
+    fn a_server_error_drops_images_only_when_it_says_they_are_unsupported() {
+        let server = |d: &str| ClaudeHttpError::Network {
+            retryable: true,
+            detail: Some(d.into()),
+        };
+        assert!(!retry_without_images(&server(
+            "HTTP 503: image service unavailable"
+        )));
+        assert!(retry_without_images(&server(
+            "HTTP 500: this model does not support image input"
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_or_empty_account_naming_vision_keeps_the_images() {
+        for body in [
+            r#"{"error":{"message":"Rate limit reached for model `x-vision`"}}"#,
+            r#"{"error":{"message":"No credit for `x-vision`","code":"insufficient_quota"}}"#,
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(429)
+                        .insert_header("retry-after", "0")
+                        .set_body_string(body),
+                )
+                .mount(&server)
+                .await;
+            let p = new_shared();
+            *p.write().unwrap() = Some(ProviderConfig {
+                id: "custom".into(),
+                style: ProviderStyle::OpenAi,
+                base_url: format!("{}/v1", server.uri()),
+                model: "some/claude-vision-429-test".into(),
+                api_key: "k".into(),
+            });
+            let call = ToolCall {
+                id: "c1".into(),
+                name: "shot".into(),
+                arguments: "{}".into(),
+                extra_content: None,
+            };
+            let mut r = req();
+            r.messages = vec![
+                ChatMessage::user("look"),
+                ChatMessage::assistant("", vec![call]),
+                ChatMessage {
+                    images: vec![pipishrimp_core::ToolImage {
+                        mime_type: "image/png".into(),
+                        data: "iVBORw0KGgo=".into(),
+                    }],
+                    ..ChatMessage::tool_result("c1", "[image attached]", false)
+                },
+            ];
+            let mut s = EngineLlmClient::new(p).stream_chat(r).await.unwrap();
+            let mut failed = false;
+            while let Some(item) = s.next().await {
+                failed |= item.is_err();
+            }
+            assert!(failed, "{body}");
+            for sent in server.received_requests().await.unwrap() {
+                let sent = String::from_utf8_lossy(&sent.body).into_owned();
+                assert!(sent.contains("image_url"), "{sent}");
+            }
+        }
     }
 
     #[test]

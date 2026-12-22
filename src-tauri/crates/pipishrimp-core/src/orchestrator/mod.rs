@@ -1058,14 +1058,18 @@ impl Orchestrator {
                 ),
             ),
             (Some(_), _) => (AgentStatus::Cancelled, with_partial("Cancelled.", &partial)),
-            (None, Some(Terminal::Done)) => (
-                AgentStatus::Done,
-                if partial.trim().is_empty() {
+            (None, Some(Terminal::Done)) => {
+                let mut report = if partial.trim().is_empty() {
                     "(the worker finished without a final message)".to_string()
                 } else {
                     partial
-                },
-            ),
+                };
+                // In front: a long summary loses its end.
+                if let Some(why) = fold.stopped {
+                    report = format!("[pipishrimp: {why}]\n{report}");
+                }
+                (AgentStatus::Done, report)
+            }
             (None, Some(Terminal::Failed(e))) => (
                 AgentStatus::Failed,
                 with_partial(&format!("Worker failed: {e}"), &partial),
@@ -1338,6 +1342,8 @@ struct Fold {
     terminal: Option<Terminal>,
     /// The turn announced it was cancelled (the status precedes its `turn_complete`).
     saw_cancelled: bool,
+    /// Why the latest reply ended early, if it did.
+    stopped: Option<&'static str>,
 }
 
 impl Fold {
@@ -1354,6 +1360,7 @@ impl Fold {
             }
             Event::ToolCall { tool } => {
                 self.buf.clear();
+                self.stopped = None;
                 Some((
                     AgentActivityKind::Tool,
                     tool_line(&tool.name, &tool.arguments),
@@ -1361,6 +1368,7 @@ impl Fold {
             }
             Event::ToolResult { .. } => {
                 self.buf.clear();
+                self.stopped = None;
                 None
             }
             Event::StatusUpdate { message } => {
@@ -1371,8 +1379,18 @@ impl Fold {
                 // the text since the last step is replaced by what follows.
                 if message.starts_with(crate::runtime::MODEL_RETRY_PREFIX)
                     || message == crate::runtime::FINISH_CHECK_STATUS
+                    || message == crate::runtime::CUT_TOOL_CALL_STATUS
                 {
                     self.buf.clear();
+                    self.stopped = None;
+                }
+                for status in [
+                    crate::runtime::REPLY_CUT_STATUS,
+                    crate::runtime::REPLY_BLOCKED_STATUS,
+                ] {
+                    if message == status {
+                        self.stopped = Some(status);
+                    }
                 }
                 None
             }

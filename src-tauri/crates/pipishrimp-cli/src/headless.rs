@@ -822,6 +822,10 @@ pub async fn run_headless<O: Write, E: Write>(
                 rep.close_line();
                 last_block = std::mem::take(&mut last_text);
             }
+            // Worker results start a new answer: how the one before it ended no longer counts.
+            if continuation_note {
+                stop_reason = None;
+            }
             if continuation_note
                 || matches!(
                     env.event,
@@ -832,6 +836,7 @@ pub async fn run_headless<O: Write, E: Write>(
                 if finished {
                     last_text.clear();
                     last_block.clear();
+                    stop_reason = None;
                 }
                 grace_deadline = None;
                 finished = false;
@@ -923,6 +928,8 @@ pub async fn run_headless<O: Write, E: Write>(
                     is_error,
                     ..
                 } => {
+                    // Another reply follows: a cut before this result is not the answer's.
+                    stop_reason = None;
                     let (name, summary) = pending
                         .remove(&id)
                         .unwrap_or_else(|| ("tool".into(), String::new()));
@@ -3683,6 +3690,57 @@ more",
         };
         assert_eq!(run_headless(c, ev, opts, &mut out, &mut err).await, EXIT_OK);
         assert_eq!(String::from_utf8(out).unwrap(), "synthesis\n");
+    }
+
+    #[tokio::test]
+    async fn an_earlier_cut_reply_does_not_mark_a_later_complete_answer() {
+        let status = |m: &str| Event::StatusUpdate { message: m.into() };
+        let cut = || status(pipishrimp_core::REPLY_CUT_STATUS);
+        let blocked = || status(pipishrimp_core::REPLY_BLOCKED_STATUS);
+        let delivered = || {
+            status(&format!(
+                "1 agent result(s) {}",
+                pipishrimp_core::runtime::AGENT_RESULTS_DELIVERED
+            ))
+        };
+        let end = || Event::TurnComplete { token_usage: None };
+        let check = |code: i32, out: &str| {
+            assert_eq!(code, EXIT_OK, "{out}");
+            let last: serde_json::Value =
+                serde_json::from_str(out.lines().last().unwrap()).unwrap();
+            assert_eq!(last["result"], "whole", "{last}");
+            assert!(last.get("cutOff").is_none(), "{last}");
+            assert!(last.get("blocked").is_none(), "{last}");
+        };
+
+        // A continuation turn, delivery inside the turn (the blocked reply had no text), and
+        // the round after a call that came with a cut reply.
+        let continued = vec![
+            started("a1", "w1"),
+            text("half"),
+            cut(),
+            end(),
+            finished("a1", AgentStatus::Done),
+            delivered(),
+            text("whole"),
+            end(),
+        ];
+        let script = continued.into_iter().map(|e| (None, e)).collect();
+        let (code, out, _, _) = orchestrated(script, true).await;
+        check(code, &out);
+        for script in [
+            vec![blocked(), delivered(), text("whole"), end()],
+            vec![
+                call("c1", "read_file", "{}"),
+                cut(),
+                result("c1", "ok", false),
+                text("whole"),
+                end(),
+            ],
+        ] {
+            let (code, out, _, _) = run(script, PermissionMode::AllowAll, vec![], true).await;
+            check(code, &out);
+        }
     }
 
     #[tokio::test]

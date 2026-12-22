@@ -3179,3 +3179,55 @@ async fn a_cut_tool_call_is_explained_to_the_model() {
         .content
         .contains("smaller parts"));
 }
+
+fn cut_call() -> MockStep {
+    MockStep::Chunks(vec![LlmChunk::Stop(StopReason::CutToolCall)])
+}
+
+#[tokio::test]
+async fn cut_tool_calls_that_were_recovered_from_do_not_add_up() {
+    let steps = vec![
+        cut_call(),
+        MockStep::tool("c1", "echo", r#"{"n":1}"#),
+        cut_call(),
+        MockStep::tool("c2", "echo", r#"{"n":2}"#),
+        cut_call(),
+        MockStep::text("finished"),
+    ];
+    let r = rig(steps, echo_tools()).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "go", allow_all()).await.unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    assert!(
+        matches!(ev.last().unwrap().event, Event::TurnComplete { .. }),
+        "{ev:?}"
+    );
+    assert_eq!(r.llm.requests().len(), 6);
+}
+
+#[tokio::test]
+async fn a_cut_tool_call_uses_no_tool_round() {
+    let steps = vec![
+        cut_call(),
+        MockStep::tool("c1", "echo", "{}"),
+        MockStep::text("finished"),
+    ];
+    let r = rig(steps, echo_tools()).await;
+    let mut rx = r.rt.subscribe();
+    let options = TurnOptions {
+        max_tool_rounds: Some(1),
+        ..allow_all()
+    };
+    r.rt.send_turn(&r.session, "go", options).await.unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    assert!(
+        matches!(ev.last().unwrap().event, Event::TurnComplete { .. }),
+        "{ev:?}"
+    );
+    // The smaller call ran, and the model was then told it had no rounds left.
+    assert!(ev
+        .iter()
+        .any(|e| matches!(&e.event, Event::ToolResult { id, .. } if id == "c1")));
+    let last = r.llm.requests()[2].messages.last().unwrap().content.clone();
+    assert!(last.contains("No more tools"), "{last}");
+}
