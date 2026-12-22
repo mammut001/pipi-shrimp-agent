@@ -1058,7 +1058,13 @@ async fn idle_server_is_evicted_with_its_children_and_restarts_on_next_call() {
     assert!(tools.iter().any(|t| t.name == "echo-mcp__tools__echo"));
     assert_eq!(starts_in_log(&rig), 1);
 
-    let r = run_in(&exec, &rig.work, "echo", serde_json::json!({"text": "back"})).await;
+    let r = run_in(
+        &exec,
+        &rig.work,
+        "echo",
+        serde_json::json!({"text": "back"}),
+    )
+    .await;
     assert!(!r.is_error && r.content.contains("back"), "{}", r.content);
     assert_eq!(starts_in_log(&rig), 2);
 }
@@ -1156,13 +1162,25 @@ async fn cap_never_evicts_instances_with_calls_in_flight() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let r3 = run_in(&exec, &d3, "echo", serde_json::json!({"text": "third"})).await;
-    assert!(!r3.is_error && r3.content.contains("third"), "{}", r3.content);
+    assert!(
+        !r3.is_error && r3.content.contains("third"),
+        "{}",
+        r3.content
+    );
     assert!(alive(pid1) && alive(pid2), "in-flight servers must survive");
 
     let r1 = t1.await.unwrap();
     let r2 = t2.await.unwrap();
-    assert!(!r1.is_error && r1.content.contains("slept"), "{}", r1.content);
-    assert!(!r2.is_error && r2.content.contains("slept"), "{}", r2.content);
+    assert!(
+        !r1.is_error && r1.content.contains("slept"),
+        "{}",
+        r1.content
+    );
+    assert!(
+        !r2.is_error && r2.content.contains("slept"),
+        "{}",
+        r2.content
+    );
     assert_eq!(starts_in_log(&rig), 3);
 
     // Once idle, a further call trims back down to the cap.

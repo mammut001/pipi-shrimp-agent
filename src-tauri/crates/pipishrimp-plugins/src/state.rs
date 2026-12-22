@@ -283,12 +283,7 @@ fn lock_state_for(paths: &Paths, wait: Duration) -> Result<StateLock> {
             .truncate(false)
             .write(true)
             .open(&path)
-            .map_err(|e| {
-                anyhow!(
-                    "cannot open the plugin state lock {}: {e}",
-                    path.display()
-                )
-            })?;
+            .map_err(|e| anyhow!("cannot open the plugin state lock {}: {e}", path.display()))?;
         wait_exclusive(&file, &path, wait)?;
         Some(file)
     };
@@ -500,13 +495,12 @@ mod tests {
         let path = p.config_dir.join(".plugins.lock");
         let _held = lock_state(&p).unwrap();
         let p2 = p.clone();
-        let err = std::thread::spawn(move || {
-            lock_state_for(&p2, Duration::from_millis(80)).map(|_| ())
-        })
-        .join()
-        .unwrap()
-        .unwrap_err()
-        .to_string();
+        let err =
+            std::thread::spawn(move || lock_state_for(&p2, Duration::from_millis(80)).map(|_| ()))
+                .join()
+                .unwrap()
+                .unwrap_err()
+                .to_string();
         assert!(err.contains("timed out"), "{err}");
         assert!(
             err.contains(&path.display().to_string()),
@@ -576,6 +570,9 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("cannot lock") && err.contains("plugins.lock"), "{err}");
+        assert!(
+            err.contains("cannot lock") && err.contains("plugins.lock"),
+            "{err}"
+        );
     }
 }

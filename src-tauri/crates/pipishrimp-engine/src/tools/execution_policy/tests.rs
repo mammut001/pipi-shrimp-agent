@@ -567,8 +567,7 @@ fn ssh_upload_allows_tilde_when_the_root_is_the_filesystem_root() {
     });
     request.arguments = args.to_string();
 
-    preview_request_policy(&request, &args, Some("session-1"))
-        .expect("a home path is inside '/'");
+    preview_request_policy(&request, &args, Some("session-1")).expect("a home path is inside '/'");
 
     let inside = serde_json::json!({
         "remoteWorkDir": "/srv/project",

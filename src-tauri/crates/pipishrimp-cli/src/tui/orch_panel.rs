@@ -411,12 +411,8 @@ impl OrchPanel {
         if n == 0 {
             return 0;
         }
-        let unchanged = self.row_ids.len() == n
-            && self
-                .row_ids
-                .iter()
-                .zip(entries)
-                .all(|(id, e)| id == &e.id);
+        let unchanged =
+            self.row_ids.len() == n && self.row_ids.iter().zip(entries).all(|(id, e)| id == &e.id);
         if self.row_ids.is_empty() || !self.same_rows() || unchanged {
             return self.sel.min(n - 1);
         }

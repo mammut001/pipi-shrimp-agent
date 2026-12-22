@@ -513,9 +513,7 @@ fn shown_source(source: &str, description: Option<&str>) -> String {
 fn source_of(s: &PluginStatus) -> String {
     let label = shown_source(
         &s.source,
-        s.manifest
-            .as_ref()
-            .map(|m| m.plugin.description.as_str()),
+        s.manifest.as_ref().map(|m| m.plugin.description.as_str()),
     );
     if s.linked {
         format!("{label} (linked)")

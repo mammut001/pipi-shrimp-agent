@@ -897,7 +897,10 @@ mod tests {
         while let Some(item) = s.next().await {
             items.push(item);
         }
-        let err_pos = items.iter().position(Result::is_err).expect("expected error");
+        let err_pos = items
+            .iter()
+            .position(Result::is_err)
+            .expect("expected error");
         let usages: Vec<_> = items
             .iter()
             .enumerate()
@@ -908,7 +911,10 @@ mod tests {
             .collect();
         assert_eq!(usages.len(), 1, "{items:?}");
         assert!(usages[0].0 < err_pos, "{items:?}");
-        assert_eq!((usages[0].1.input_tokens, usages[0].1.output_tokens), (10, 15));
+        assert_eq!(
+            (usages[0].1.input_tokens, usages[0].1.output_tokens),
+            (10, 15)
+        );
     }
 
     #[tokio::test]
@@ -956,9 +962,15 @@ mod tests {
             .collect();
         assert_eq!(usages.len(), 2, "{chunks:?}");
         assert!(usages[0].0 < restart_pos, "{chunks:?}");
-        assert_eq!((usages[0].1.input_tokens, usages[0].1.output_tokens), (17, 0));
+        assert_eq!(
+            (usages[0].1.input_tokens, usages[0].1.output_tokens),
+            (17, 0)
+        );
         assert!(usages[1].0 > restart_pos, "{chunks:?}");
-        assert_eq!((usages[1].1.input_tokens, usages[1].1.output_tokens), (20, 5));
+        assert_eq!(
+            (usages[1].1.input_tokens, usages[1].1.output_tokens),
+            (20, 5)
+        );
     }
 
     #[tokio::test]

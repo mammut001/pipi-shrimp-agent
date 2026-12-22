@@ -951,10 +951,7 @@ fn writes_fail_when_the_database_is_closed_and_reads_stay_empty() {
         assert!(get_all_projects().expect("projects").is_empty());
         assert!(get_messages_for_session("s").expect("messages").is_empty());
         assert!(get_telegram_binding(1).expect("binding").is_none());
-        assert_eq!(
-            get_total_token_stats(None).expect("totals"),
-            (0, 0, 0)
-        );
+        assert_eq!(get_total_token_stats(None).expect("totals"), (0, 0, 0));
     });
 }
 
@@ -1010,10 +1007,7 @@ fn export_keeps_rows_when_the_wal_checkpoint_is_busy() {
                     .ok()
             })
             .unwrap_or(0);
-        assert_eq!(
-            raw_count, 0,
-            "the new row must still be only in the WAL"
-        );
+        assert_eq!(raw_count, 0, "the new row must still be only in the WAL");
 
         let dest = temp_dir.join("export.sqlite");
         export_database_backup_file(&dest, None).expect("export");

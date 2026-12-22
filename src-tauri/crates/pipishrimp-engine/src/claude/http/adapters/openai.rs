@@ -24,7 +24,11 @@ fn apply_stream_usage(ctx: &mut StreamContext, usage: &serde_json::Map<String, s
         .get("prompt_tokens_details")
         .and_then(|d| d.get("cached_tokens"))
         .and_then(|v| v.as_i64())
-        .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(|v| v.as_i64()))
+        .or_else(|| {
+            usage
+                .get("prompt_cache_hit_tokens")
+                .and_then(|v| v.as_i64())
+        })
         .unwrap_or(0) as i32;
     ctx.emit_usage();
 }

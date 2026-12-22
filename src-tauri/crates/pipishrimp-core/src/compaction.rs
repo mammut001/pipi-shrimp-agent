@@ -712,8 +712,14 @@ mod tests {
         assert_eq!(estimate_text_tokens("\u{1100}\u{1101}\u{1102}\u{1103}"), 4);
         assert_eq!(estimate_text_tokens("\u{3131}\u{3132}\u{3133}\u{3134}"), 4);
         assert_eq!(estimate_text_tokens("\u{31F0}\u{31F1}\u{31F2}\u{31F3}"), 4);
-        assert_eq!(estimate_text_tokens("\u{1B000}\u{1B001}\u{1B002}\u{1B003}"), 4);
-        assert_eq!(estimate_text_tokens("\u{30000}\u{30001}\u{30002}\u{30003}"), 4);
+        assert_eq!(
+            estimate_text_tokens("\u{1B000}\u{1B001}\u{1B002}\u{1B003}"),
+            4
+        );
+        assert_eq!(
+            estimate_text_tokens("\u{30000}\u{30001}\u{30002}\u{30003}"),
+            4
+        );
         // Fullwidth letters live in the halfwidth block, still one each.
         assert_eq!(estimate_text_tokens("ＡＢＣＤ"), 4);
 
