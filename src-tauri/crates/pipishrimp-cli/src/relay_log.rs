@@ -602,13 +602,11 @@ pub(crate) fn alive(run: &Value) -> Option<bool> {
         }
         // SAFETY: signal 0 does not deliver a signal; it only reports whether the pid exists.
         let rc = unsafe { libc::kill(pid, 0) };
-        let exists =
-            rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        let exists = rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
         if !exists {
             return Some(false);
         }
-        if let (Some(started), Some(elapsed)) =
-            (run["started"].as_u64(), process_elapsed_secs(pid))
+        if let (Some(started), Some(elapsed)) = (run["started"].as_u64(), process_elapsed_secs(pid))
         {
             if is_reused_pid(now().saturating_sub(elapsed), started) {
                 return Some(false);
@@ -1817,9 +1815,7 @@ mod tests {
     #[test]
     fn unreadable_runs_dir_fails_instead_of_looking_empty() {
         let tmp = tempfile::tempdir().unwrap();
-        assert!(try_runs(&tmp.path().join("missing"))
-            .unwrap()
-            .is_empty());
+        assert!(try_runs(&tmp.path().join("missing")).unwrap().is_empty());
         let file = tmp.path().join("not-a-dir");
         std::fs::write(&file, "").unwrap();
         assert!(try_runs(&file).is_err());

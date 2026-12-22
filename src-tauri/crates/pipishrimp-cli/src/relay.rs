@@ -3171,10 +3171,7 @@ exit 0\n",
         script(
             bin.path(),
             "grok",
-            &format!(
-                "{}\necho 'boom details' >&2\nexit 0",
-                echo_json(err_result),
-            ),
+            &format!("{}\necho 'boom details' >&2\nexit 0", echo_json(err_result),),
         );
         script(
             bin.path(),
@@ -3417,10 +3414,7 @@ exit 0\n",
         assert_eq!(code, 130, "{text}");
         assert!(wait_gone(hook_pid, Duration::from_secs(2)), "hook alive");
         assert!(wait_gone(child_pid, Duration::from_secs(2)), "child alive");
-        assert_eq!(
-            git(r.path(), &["worktree", "list"]).lines().count(),
-            before
-        );
+        assert_eq!(git(r.path(), &["worktree", "list"]).lines().count(), before);
         assert!(git(r.path(), &["branch", "--list", "relay/*"])
             .trim()
             .is_empty());

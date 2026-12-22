@@ -1427,10 +1427,7 @@ impl Worktree {
         Self::create_with_cancel(dir, None)
     }
 
-    pub fn create_with_cancel(
-        dir: &Path,
-        cancel: Option<&AtomicBool>,
-    ) -> Result<Worktree, String> {
+    pub fn create_with_cancel(dir: &Path, cancel: Option<&AtomicBool>) -> Result<Worktree, String> {
         if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
             return Err("could not create a worktree: cancelled".to_string());
         }

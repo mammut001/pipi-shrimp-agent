@@ -72,9 +72,9 @@ pub fn parse_line(line: &str) -> Vec<AgentEvent> {
             .into_iter()
             .map(|event| match event {
                 StreamEvent::Public(event) => event,
-                StreamEvent::AgyIdlessFinished { .. } => AgentEvent::ToolFinished {
-                    id: String::new(),
-                },
+                StreamEvent::AgyIdlessFinished { .. } => {
+                    AgentEvent::ToolFinished { id: String::new() }
+                }
             })
             .collect(),
     }
@@ -328,7 +328,10 @@ enum StreamEvent {
     Public(AgentEvent),
     /// An agy tool/subagent finish without `step_index`: closes the newest open id-less tool,
     /// or counts one call and leaves nothing open when none is open.
-    AgyIdlessFinished { name: String, detail: String },
+    AgyIdlessFinished {
+        name: String,
+        detail: String,
+    },
 }
 
 enum Parsed {

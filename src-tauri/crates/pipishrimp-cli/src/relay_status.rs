@@ -597,7 +597,10 @@ mod tests {
         assert!(text.contains("relay-9-1-0"), "{text}");
         assert!(!text.contains("relay-9-0-0"), "{text}");
         assert!(!text.contains("relay-8-0-0"), "{text}");
-        assert!((2..=10).any(|n| text.contains(&format!("running {n}s"))), "{text}");
+        assert!(
+            (2..=10).any(|n| text.contains(&format!("running {n}s"))),
+            "{text}"
+        );
         assert!(text.contains("stage 1/2 cursor-agent"), "{text}");
         assert!(text.contains("make the build pass please"), "{text}");
         assert!(

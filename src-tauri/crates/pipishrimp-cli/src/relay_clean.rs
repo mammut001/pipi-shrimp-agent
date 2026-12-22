@@ -1035,10 +1035,7 @@ mod tests {
             "warning: refname 'relay/1-1-0' is ambiguous\n",
             "relay/1-1-0"
         ));
-        assert!(!merged_lists_branch(
-            "  relay/1-1-0-extra\n",
-            "relay/1-1-0"
-        ));
+        assert!(!merged_lists_branch("  relay/1-1-0-extra\n", "relay/1-1-0"));
         assert!(merged_lists_branch("* relay/1-1-0\n", "relay/1-1-0"));
         assert!(merged_lists_branch("+ relay/1-1-0\n", "relay/1-1-0"));
         assert!(merged_lists_branch("  relay/1-1-0\n", "relay/1-1-0"));
