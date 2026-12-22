@@ -156,23 +156,43 @@ where
         })
     };
 
-    let mut lines = BufReader::new(reader).lines();
-    while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
+    let mut reader = BufReader::new(reader);
+    // Keep the buffer outside the loop and clear it after each line so read_until stays cancel-safe.
+    let mut raw = Vec::new();
+    loop {
+        match reader.read_until(b'\n', &mut raw).await {
+            // Take the normal shutdown path on EOF or a genuine read error.
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
         }
-        if let Some(reply) = intercept_config_set(&line, &provider) {
+        if raw.last() == Some(&b'\n') {
+            raw.pop();
+            if raw.last() == Some(&b'\r') {
+                raw.pop();
+            }
+        }
+        let reply = match std::str::from_utf8(&raw) {
+            Ok(text) if text.trim().is_empty() => {
+                raw.clear();
+                continue;
+            }
+            Ok(text) => intercept_config_set(text, &provider),
+            // Forward invalid UTF-8 unchanged so the core answers with -32700 and keeps running.
+            Err(_) => None,
+        };
+        if let Some(reply) = reply {
             let mut w = out.lock().await;
-            w.write_all(reply.to_string().as_bytes()).await?;
-            w.write_all(b"\n").await?;
-            w.flush().await?;
-            continue;
-        }
-        if to_core.write_all(line.as_bytes()).await.is_err()
-            || to_core.write_all(b"\n").await.is_err()
+            if w.write_all(reply.to_string().as_bytes()).await.is_err()
+                || w.write_all(b"\n").await.is_err()
+                || w.flush().await.is_err()
+            {
+                break;
+            }
+        } else if to_core.write_all(&raw).await.is_err() || to_core.write_all(b"\n").await.is_err()
         {
             break;
         }
+        raw.clear();
     }
     // EOF: let the core wind down (it cancels running turns) and drain output.
     let _ = to_core.shutdown().await;
@@ -306,5 +326,63 @@ mod tests {
         assert_eq!(init["result"]["maxProtocolVersion"], 1);
         let r: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(r["error"]["code"], error_code::PROVIDER_NOT_CONFIGURED);
+    }
+
+    /// A line that is not valid UTF-8 must be forwarded to the core (which answers -32700)
+    /// without ending the proxy or later requests.
+    #[tokio::test]
+    async fn proxy_survives_invalid_utf8_line() {
+        use pipishrimp_core::mock::{MemoryStore, MockLlm, MockTools};
+        use pipishrimp_core::PolicyGate;
+        let deps = RuntimeDeps {
+            llm: Arc::new(MockLlm::new(vec![])),
+            tools: Arc::new(MockTools::new()),
+            store: Arc::new(MemoryStore::new()),
+            permissions: Arc::new(PolicyGate),
+        };
+        let (client_io, server_io) = duplex(1 << 16);
+        let (sr, sw) = tokio::io::split(server_io);
+        tokio::spawn(serve_with_deps(sr, sw, deps, new_shared()));
+        let (cr, mut cw) = tokio::io::split(client_io);
+        let mut lines = BufReader::new(cr).lines();
+        async fn next(
+            l: &mut tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        ) -> Value {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), l.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+        cw.write_all(
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"client":"desktop"}})
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let init = next(&mut lines).await;
+        assert_eq!(init["id"], 1);
+        assert!(init.get("error").is_none());
+
+        cw.write_all(b"{\"x\":\"\xff\"}\n").await.unwrap();
+        let err = next(&mut lines).await;
+        assert_eq!(err["error"]["code"], error_code::PARSE_ERROR);
+
+        cw.write_all(
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":2,"method":"session.create","params":{}})
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let created = next(&mut lines).await;
+        assert_eq!(created["id"], 2);
+        assert!(created["result"]["sessionId"].as_str().is_some());
     }
 }
