@@ -13,8 +13,13 @@ import type {
   AgentSummary,
   CoreEvent,
   OrchestratorConfig,
+  RiskLevel,
   TokenUsageWire,
+  ToolCallInfo,
 } from '@/core/protocol';
+import { roleLabel } from '@/lib/format';
+
+const DESTRUCTIVE = '⚠ destructive:';
 
 const MAX_ACTIVITY = 60;
 const MAX_TRANSCRIPT = 200;
@@ -61,6 +66,19 @@ export interface OrchWorker {
   summary: string | null;
   usage: TokenUsageWire | null;
   costUsd: number | null;
+  /** Pending destructive warning for this worker's next permission request. */
+  destructive?: string | null;
+}
+
+export interface WorkerPermission {
+  requestId: string;
+  tool: ToolCallInfo;
+  risk: RiskLevel;
+  destructive: string | null;
+  scope: string | null;
+  agentId: string;
+  /** Display name of the asking worker (profile name, or role label). */
+  worker: string;
 }
 
 export interface CostSplit {
@@ -75,6 +93,8 @@ export interface OrchSession {
   order: string[];
   workers: Record<string, OrchWorker>;
   cost: CostSplit | null;
+  /** Queued permission requests from workers of this session (FIFO). */
+  pendingPermissions?: WorkerPermission[];
 }
 
 export interface OrchestratorData {
@@ -150,6 +170,7 @@ export function reduceEvent(data: OrchestratorData, e: CoreEvent, nowMs: number)
         summary: null,
         usage: null,
         costUsd: null,
+        destructive: null,
       };
       return {
         sessions: {
@@ -172,15 +193,37 @@ export function reduceEvent(data: OrchestratorData, e: CoreEvent, nowMs: number)
         lastActivity: e.summary,
         activity: [...w.activity, { kind: e.kind, summary: e.summary }].slice(-MAX_ACTIVITY),
       }));
-    case 'agent_finished':
-      return withWorker(data, e.sessionId, e.agentId, (w) => ({
-        ...w,
-        status: e.status,
-        summary: e.summary,
-        usage: e.usage,
-        costUsd: e.costUsd,
-        elapsedMs: e.elapsedMs,
-      }));
+    case 'agent_finished': {
+      const session = data.sessions[e.sessionId];
+      const worker = session?.workers[e.agentId];
+      if (!session || !worker) return data;
+      const prev = session.pendingPermissions;
+      const pendingPermissions = prev?.some((p) => p.agentId === e.agentId)
+        ? prev.filter((p) => p.agentId !== e.agentId)
+        : prev;
+      return {
+        ...data,
+        sessions: {
+          ...data.sessions,
+          [e.sessionId]: {
+            ...session,
+            ...(pendingPermissions !== undefined ? { pendingPermissions } : {}),
+            workers: {
+              ...session.workers,
+              [e.agentId]: {
+                ...worker,
+                status: e.status,
+                summary: e.summary,
+                usage: e.usage,
+                costUsd: e.costUsd,
+                elapsedMs: e.elapsedMs,
+                destructive: null,
+              },
+            },
+          },
+        },
+      };
+    }
     case 'cost_update': {
       const session = data.sessions[e.sessionId] ?? emptySession(e.sessionId);
       return {
@@ -245,6 +288,75 @@ export function reduceEvent(data: OrchestratorData, e: CoreEvent, nowMs: number)
         };
       });
     }
+    case 'status_update': {
+      const idx = data.workerIndex[e.sessionId];
+      if (!idx || !e.message.startsWith(DESTRUCTIVE)) return data;
+      const msg = e.message.slice(DESTRUCTIVE.length).trim();
+      return withWorker(data, idx.parent, idx.agentId, (w) => ({ ...w, destructive: msg }));
+    }
+    case 'permission_request': {
+      const idx = data.workerIndex[e.sessionId];
+      if (!idx) return data;
+      const session = data.sessions[idx.parent];
+      const worker = session?.workers[idx.agentId];
+      if (!session || !worker) return data;
+      const prev = session.pendingPermissions ?? [];
+      if (prev.some((p) => p.requestId === e.requestId)) return data;
+      const req: WorkerPermission = {
+        requestId: e.requestId,
+        tool: e.tool,
+        risk: e.risk,
+        destructive: worker.destructive ?? null,
+        scope: e.suggestedScope ?? null,
+        agentId: idx.agentId,
+        worker: worker.profile || roleLabel(worker.role),
+      };
+      return {
+        ...data,
+        sessions: {
+          ...data.sessions,
+          [idx.parent]: {
+            ...session,
+            pendingPermissions: [...prev, req],
+            workers: { ...session.workers, [idx.agentId]: { ...worker, destructive: null } },
+          },
+        },
+      };
+    }
+    case 'turn_complete':
+    case 'error': {
+      const idx = data.workerIndex[e.sessionId];
+      if (idx) {
+        const session = data.sessions[idx.parent];
+        const worker = session?.workers[idx.agentId];
+        if (!session || !worker) return data;
+        const prev = session.pendingPermissions;
+        const pendingPermissions = prev?.some((p) => p.agentId === idx.agentId)
+          ? prev.filter((p) => p.agentId !== idx.agentId)
+          : prev;
+        if (pendingPermissions === prev && !worker.destructive) return data;
+        return {
+          ...data,
+          sessions: {
+            ...data.sessions,
+            [idx.parent]: {
+              ...session,
+              ...(pendingPermissions !== undefined ? { pendingPermissions } : {}),
+              workers: { ...session.workers, [idx.agentId]: { ...worker, destructive: null } },
+            },
+          },
+        };
+      }
+      const session = data.sessions[e.sessionId];
+      if (!session?.pendingPermissions?.length) return data;
+      return {
+        ...data,
+        sessions: {
+          ...data.sessions,
+          [e.sessionId]: { ...session, pendingPermissions: [] },
+        },
+      };
+    }
     default:
       return data;
   }
@@ -302,6 +414,7 @@ interface OrchestratorState extends OrchestratorData {
 
   applyEvent: (e: CoreEvent) => void;
   hydrate: (coreSessionId: string, agents: AgentSummary[]) => void;
+  dismissPermission: (coreSessionId: string, requestId: string) => void;
   select: (sel: Selected | null) => void;
   setOrchestratorConfig: (config: OrchestratorConfig | null) => void;
   reset: () => void;
@@ -324,6 +437,20 @@ export const useOrchestratorStore = create<OrchestratorState>((set, get) => ({
     const { sessions, workerIndex } = get();
     const next = hydrateSession({ sessions, workerIndex }, coreSessionId, agents, Date.now());
     set({ sessions: next.sessions, workerIndex: next.workerIndex });
+  },
+  dismissPermission: (coreSessionId, requestId) => {
+    const { sessions } = get();
+    const session = sessions[coreSessionId];
+    if (!session?.pendingPermissions?.some((p) => p.requestId === requestId)) return;
+    set({
+      sessions: {
+        ...sessions,
+        [coreSessionId]: {
+          ...session,
+          pendingPermissions: session.pendingPermissions.filter((p) => p.requestId !== requestId),
+        },
+      },
+    });
   },
   select: (selected) => set({ selected }),
   setOrchestratorConfig: (orchestratorConfig) => set({ orchestratorConfig }),

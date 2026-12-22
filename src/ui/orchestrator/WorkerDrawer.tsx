@@ -1,7 +1,7 @@
 import { useEffect } from 'react';
 
 import { t } from './strings';
-import { getClient } from '@/store/app';
+import { getClient, useApp } from '@/store/app';
 import { isRunning, useOrchestratorStore } from '@/store/orchestrator';
 import { ActivityTimeline, Empty, Section, Transcript, UsageChips } from './DrawerSections';
 import { formatElapsed, formatUsd, roleTheme, statusTheme } from './orchestratorTheme';
@@ -12,7 +12,10 @@ function DrawerBody({ coreSessionId, agentId }: { coreSessionId: string; agentId
   const select = useOrchestratorStore((s) => s.select);
   const elapsed = useElapsed(w ?? { status: 'cancelled', startedAtMs: 0, elapsedMs: 0 });
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && select(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229 || useApp.getState().settingsOpen) return;
+      select(null);
+    };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, [select]);
