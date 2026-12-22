@@ -333,8 +333,8 @@ pipishrimp relay "fix the failing test in calc.py" --chain agy,grok:grok-4.7 --a
 ```
 
 The first agent works in a new git worktree on a branch `relay/...` (started from your last commit; your own
-checkout is never touched). From 0.1.13, `agy`, `cursor-agent` and `grok` print one JSON event per line while they
-work. `claude` does not yet, so the idle limit below does not apply to it. When the agent stops, pipishrimp itself
+checkout is never touched). `claude`, `agy`, `cursor-agent` and `grok` print one JSON event per line while they
+work. When the agent stops, pipishrimp itself
 runs the `--accept` command; what the agent says about its own work is not the result. If it passes, the relay
 ends. If not, the next agent in the chain gets the task plus a handoff made of facts: the files the previous agent
 changed (from git), the real acceptance output, and the previous agent's last words labelled as an unverified claim

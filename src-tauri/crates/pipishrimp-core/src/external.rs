@@ -34,8 +34,8 @@ pub struct KnownAgent {
     /// refuses the others rather than guess flags that give a stranger write access.
     pub unattended: Option<&'static [&'static str]>,
     /// Extra arguments that make the tool print one JSON event per line. Only for tools this was
-    /// run and checked with (`--output-format stream-json`); the others are `None`, claude included,
-    /// rather than a flag that was never tried.
+    /// run and checked with (`--output-format stream-json`); the others are `None` rather than a
+    /// flag that was never tried. Claude Code refuses stream-json with `-p` without `--verbose`.
     pub stream_args: Option<&'static [&'static str]>,
     /// The flag that picks the model for one run (`--model`), for the tools that have one and
     /// were checked to accept the names their own model list prints.
@@ -50,7 +50,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: None,
         models: None,
         unattended: Some(&["-p", "{prompt}", "--permission-mode", "auto"]),
-        stream_args: None,
+        stream_args: Some(&["--output-format", "stream-json", "--verbose"]),
         model_flag: Some("--model"),
     },
     KnownAgent {
@@ -3016,9 +3016,11 @@ mod tests {
         assert_eq!(grok.stream_args, stream);
         assert_eq!(known("agy").unwrap().stream_args, stream);
         assert_eq!(known("cursor-agent").unwrap().stream_args, stream);
-        // claude's unattended flags were checked; its stream flags were not.
         assert!(known("claude").unwrap().unattended.is_some());
-        assert!(known("claude").unwrap().stream_args.is_none());
+        assert_eq!(
+            known("claude").unwrap().stream_args,
+            Some(&["--output-format", "stream-json", "--verbose"][..])
+        );
         for bin in ["opencode", "qwen", "copilot"] {
             assert!(known(bin).unwrap().stream_args.is_none(), "{bin}");
         }

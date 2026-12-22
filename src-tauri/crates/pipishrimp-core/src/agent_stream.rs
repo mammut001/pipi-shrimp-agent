@@ -53,6 +53,8 @@ pub enum AgentEvent {
     },
     Text(String),
     Retry(String),
+    /// The provider refused the request: the plan's usage is used up.
+    UsageLimit(String),
     Finished {
         ok: bool,
         text: String,
@@ -63,7 +65,8 @@ pub enum AgentEvent {
 /// The events in one output line; empty when the line is not a JSON object.
 ///
 /// A recognised line that carries nothing to report (the user prompt, thinking) is also empty.
-/// An object that is not one of the known event shapes is [`AgentEvent::Other`].
+/// An object that is not one of the known event shapes, a `system` line other than `init`, and
+/// an allowed rate-limit report are [`AgentEvent::Other`].
 pub fn parse_line(line: &str) -> Vec<AgentEvent> {
     match classify(line) {
         Parsed::NotObject => Vec::new(),
@@ -99,6 +102,7 @@ pub struct StreamState {
     /// Character count of `assistant` so `add_text` trims only past twice [`TEXT_CAP`].
     assistant_chars: usize,
     retries: String,
+    usage_limit: Option<String>,
     /// Set by the result event. `ok` is the verdict; the string is the result text.
     result: Option<(bool, String)>,
 }
@@ -150,6 +154,11 @@ impl StreamState {
         self.last_action.as_deref()
     }
 
+    /// Set when the stream itself said the usage limit was hit, not merely quoted such words.
+    pub fn usage_limit(&self) -> Option<&str> {
+        self.usage_limit.as_deref()
+    }
+
     /// `Some(ok)` after the final result event.
     pub fn finished(&self) -> Option<bool> {
         self.result.as_ref().map(|(ok, _)| *ok)
@@ -184,6 +193,10 @@ impl StreamState {
             AgentEvent::ToolFinished { id } => self.on_tool_finished(&id),
             AgentEvent::Text(text) => self.add_text(&text),
             AgentEvent::Retry(message) => self.add_retry(&message),
+            AgentEvent::UsageLimit(message) => {
+                self.add_retry(&message);
+                self.usage_limit = Some(message);
+            }
             AgentEvent::Finished { ok, text } => self.on_finished(ok, text),
         }
     }
@@ -399,9 +412,10 @@ fn classify_type(typ: &str, value: &Value) -> Option<Parsed> {
                     model: model_of(value.get("model")),
                 }])
             } else {
-                public_events(vec![])
+                public_events(vec![AgentEvent::Other])
             }
         }
+        "rate_limit_event" => public_events(vec![rate_limit(value)]),
         "user" => public_events(content_events(value, false)),
         "assistant" => public_events(content_events(value, true)),
         "thinking" => public_events(vec![]),
@@ -411,13 +425,37 @@ fn classify_type(typ: &str, value: &Value) -> Option<Parsed> {
         "tool_call" => public_events(tool_call_events(value)),
         "retry" => public_events(vec![AgentEvent::Retry(retry_message(value))]),
         "result" => {
-            let ok = !is_error(value);
+            let ok = !is_error(value)
+                && value
+                    .get("subtype")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s == "success");
             let text = value.get("result").map(value_text).unwrap_or_default();
             public_events(vec![AgentEvent::Finished { ok, text }])
         }
         _ => return None,
     };
     Some(parsed)
+}
+
+/// Claude Code reports its limits on every run; only `rejected` means it was refused.
+fn rate_limit(value: &Value) -> AgentEvent {
+    let info = value.get("rate_limit_info");
+    let field = |key: &str| info.and_then(|i| i.get(key));
+    if field("status").and_then(Value::as_str) != Some("rejected") {
+        return AgentEvent::Other;
+    }
+    let mut text = "usage limit reached".to_string();
+    if let Some(kind) = field("rateLimitType").and_then(Value::as_str) {
+        text.push_str(&format!(" ({})", cut_start(&one_line(kind), NAME_CAP)));
+    }
+    if let Some(at) = field("resetsAt")
+        .and_then(Value::as_i64)
+        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+    {
+        text.push_str(&format!(", resets at {}", at.format("%Y-%m-%d %H:%M UTC")));
+    }
+    AgentEvent::UsageLimit(text)
 }
 
 fn step_events(value: &Value) -> Vec<StreamEvent> {
@@ -534,6 +572,11 @@ fn error_text(value: &Value) -> String {
 }
 
 fn content_events(value: &Value, assistant: bool) -> Vec<AgentEvent> {
+    // A sub-agent's words are not this agent's answer. Its tool calls still show as activity.
+    let subagent = value
+        .get("parent_tool_use_id")
+        .is_some_and(|id| !id.is_null());
+    let assistant = assistant && !subagent;
     let Some(content) = value.pointer("/message/content") else {
         return Vec::new();
     };
@@ -1971,5 +2014,77 @@ mod tests {
                 text: "ok".into(),
             }]
         );
+    }
+
+    const CLAUDE: &str = include_str!("../testdata/claude_stream.jsonl");
+
+    #[test]
+    fn claude_stream_shows_actions_open_tools_and_the_answer() {
+        let mut state = StreamState::default();
+        let mut seen = Vec::new();
+        for line in lines(CLAUDE) {
+            state.push_line(line);
+            seen.push((
+                state.tool_running(),
+                state.last_action().map(str::to_string),
+            ));
+        }
+        let at = |i: usize| (seen[i].0, seen[i].1.as_deref());
+        assert_eq!(at(3), (true, Some("Read: /work/a.txt")));
+        assert_eq!(at(6), (false, Some("Read: /work/a.txt")));
+        assert_eq!(at(7), (true, Some("Bash: sleep 2; echo done")));
+        assert_eq!(at(8), (true, Some("Write: /work/b.txt")));
+        // Bash is done, Write is still open.
+        assert_eq!(at(9), (true, Some("Write: /work/b.txt")));
+        assert_eq!(at(10), (false, Some("Write: /work/b.txt")));
+        assert_eq!(state.tool_calls(), 3);
+        assert_eq!(state.finished(), Some(true));
+        assert_eq!(state.final_text(), "Done.");
+        assert_eq!(state.usage_limit(), None);
+        for line in lines(CLAUDE) {
+            if line.contains(r#""type": "rate_limit_event""#)
+                || line.contains("task_summary")
+                || line.contains("hook_")
+                || line.contains("post_turn_summary")
+            {
+                assert_eq!(parse_line(line), vec![AgentEvent::Other], "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn claude_rate_limit_counts_only_when_rejected() {
+        for status in ["allowed", "allowed_warning"] {
+            let line = format!(
+                r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"{status}","resetsAt":1797991200}}}}"#
+            );
+            assert_eq!(parse_line(&line), vec![AgentEvent::Other]);
+        }
+        let mut state = StreamState::default();
+        state.push_line(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1797991200,"rateLimitType":"five_hour"}}"#,
+        );
+        let limit = state.usage_limit().unwrap();
+        assert!(
+            limit.starts_with("usage limit reached (five_hour), resets at 20"),
+            "{limit}"
+        );
+        assert_eq!(state.final_text(), limit);
+        assert_eq!(
+            parse_line(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}"#),
+            vec![AgentEvent::UsageLimit("usage limit reached".into())]
+        );
+    }
+
+    #[test]
+    fn claude_error_subtypes_and_subagent_text() {
+        let mut state = StreamState::default();
+        state.push_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"inner"},{"type":"tool_use","id":"s1","name":"Bash","input":{"command":"ls"}}]},"parent_tool_use_id":"t0"}"#,
+        );
+        assert!(state.tool_running());
+        assert_eq!(state.final_text(), "");
+        state.push_line(r#"{"type":"result","subtype":"error_max_turns","is_error":false}"#);
+        assert_eq!(state.finished(), Some(false));
     }
 }

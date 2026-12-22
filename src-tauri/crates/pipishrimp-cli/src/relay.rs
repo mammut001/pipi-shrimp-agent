@@ -178,6 +178,7 @@ fn spoken_on_line(line: &str) -> Vec<String> {
         let text = match event {
             AgentEvent::Text(text)
             | AgentEvent::Retry(text)
+            | AgentEvent::UsageLimit(text)
             | AgentEvent::Finished { text, .. } => text,
             AgentEvent::Started { .. }
             | AgentEvent::ToolStarted { .. }
@@ -1128,7 +1129,10 @@ pub fn run_with_stop<W: Write>(
         let spoken = spoken.into_string();
         let limit = (!accepted && (outcome.exit != Some(0) || ended_early || result_error))
             .then(|| {
-                if files == 0 {
+                // The stream's own report is not a quoted phrase, so changed files do not matter.
+                if let Some(limit) = state.usage_limit() {
+                    Some(limit.to_string())
+                } else if files == 0 {
                     let text = words_for_limit(&spoken, &outcome.stderr);
                     relay_log::usage_limit_line(&text)
                 } else {
@@ -1274,7 +1278,10 @@ pub fn run_with_stop<W: Write>(
             accepted_cut_off = ended.map(|ended| {
                 // Prefer stderr over spoken text: a real limit error arrives there while
                 // stdout may mention limit phrases from code the agent worked on.
-                let line = relay_log::usage_limit_line(&outcome.stderr)
+                let line = state
+                    .usage_limit()
+                    .map(str::to_string)
+                    .or_else(|| relay_log::usage_limit_line(&outcome.stderr))
                     .or_else(|| relay_log::usage_limit_line(&spoken));
                 let suffix = line
                     .map(|l| format!(" (looks like a usage limit: \"{l}\")"))
@@ -3767,5 +3774,111 @@ exit 0\n",
         let text = String::from_utf8(out).unwrap();
         assert_eq!(code, 0, "{text}");
         assert!(!text.contains("your branch"), "{text}");
+    }
+
+    const CLAUDE_STREAM: &str = include_str!("../../pipishrimp-core/testdata/claude_stream.jsonl");
+
+    #[test]
+    fn claude_is_read_as_events_and_its_answer_is_handed_on() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        // Stop with `Bash` and `Write` open, keep what status reads, then finish.
+        let lines: Vec<&str> = CLAUDE_STREAM.lines().collect();
+        let (head, tail) = (lines[..9].join("\n"), lines[9..].join("\n"));
+        script(
+            bin.path(),
+            "claude",
+            &format!(
+                "echo \"$*\" > {rec}/args.txt\ncat <<'EOF'\n{head}\nEOF\nsleep 2\ncp {logs}/*/live.json {rec}/live.json\ncat <<'EOF'\n{tail}\nEOF",
+                rec = rec.path().display(),
+                logs = logs.path().display(),
+            ),
+        );
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "echo \"$2\" > {}/prompt2.txt; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        let mut o = opts(
+            r.path(),
+            &["claude", "cursor-agent"],
+            Duration::from_secs(20),
+        );
+        // Shorter than the sleep: the open tools must hold the idle limit off.
+        o.idle_timeout = Some(Duration::from_secs(1));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(!text.contains("no activity"), "{text}");
+        assert!(!text.contains("usage limit"), "{text}");
+        let args = std::fs::read_to_string(rec.path().join("args.txt")).unwrap();
+        assert!(
+            args.contains("--output-format stream-json --verbose"),
+            "{args}"
+        );
+        let live = std::fs::read_to_string(rec.path().join("live.json")).unwrap();
+        let live: serde_json::Value = serde_json::from_str(&live).unwrap();
+        assert_eq!(live["last_action"], "Write: /work/b.txt");
+        assert_eq!(live["tool_calls"], 3);
+        let prompt = std::fs::read_to_string(rec.path().join("prompt2.txt")).unwrap();
+        assert!(
+            prompt.contains("Done.") && !prompt.contains("rate_limit"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn a_rejected_claude_rate_limit_is_named_even_after_files_changed() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "claude",
+            "echo half > state.txt\ncat <<'EOF'\n{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"rejected\",\"resetsAt\":1797991200}}\n{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"stopped\"}\nEOF\nexit 1",
+        );
+        let r = repo();
+        let o = opts(r.path(), &["claude"], Duration::from_secs(20));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.contains("looks like a usage limit: \"usage limit reached, resets at 20"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_older_claude_that_prints_plain_text_is_still_handed_on() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        script(bin.path(), "claude", "echo plain-answer-7c1");
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "echo \"$2\" > {}/prompt2.txt; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        let o = opts(
+            r.path(),
+            &["claude", "cursor-agent"],
+            Duration::from_secs(20),
+        );
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(!text.contains("without a final answer"), "{text}");
+        let prompt = std::fs::read_to_string(rec.path().join("prompt2.txt")).unwrap();
+        assert!(prompt.contains("plain-answer-7c1"), "{prompt}");
     }
 }
