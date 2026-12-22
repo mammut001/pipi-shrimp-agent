@@ -581,6 +581,108 @@ async fn parallelism_is_capped_and_extra_spawns_queue() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lowering_max_concurrent_holds_queued_workers_until_below_new_limit() {
+    let spawns: Vec<_> = (1..=4)
+        .map(|i| spawn(&format!("s{i}"), "explore", &format!("GATE job {i}")))
+        .collect();
+    let r = rig(script(vec![
+        spawn_plan(&spawns),
+        text("ok"),
+        text("lowered"),
+    ]))
+    .await;
+    let mut c = cfg();
+    c.max_concurrent = 3;
+    let mut rx = r.send("go", opts(c.clone())).await;
+    collect_turn(&mut rx, &r.session).await;
+    for _ in 0..200 {
+        if r.llm.active.load(Ordering::SeqCst) == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(r.llm.active.load(Ordering::SeqCst), 3);
+    assert_eq!(r.worker_requests().len(), 3);
+
+    c.max_concurrent = 1;
+    let mut rx = r.send("lower", opts(c)).await;
+    collect_turn(&mut rx, &r.session).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(r.llm.active.load(Ordering::SeqCst), 3);
+    assert_eq!(r.worker_requests().len(), 3);
+
+    // 3 -> 2 running: still above the new limit of 1, so s4 stays queued.
+    r.llm.gate.add_permits(1);
+    finished(&mut rx, &r.session, 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(r.llm.active.load(Ordering::SeqCst), 2);
+    assert_eq!(r.worker_requests().len(), 3);
+
+    // 2 -> 1 running: still at the new limit of 1, so s4 stays queued.
+    r.llm.gate.add_permits(1);
+    finished(&mut rx, &r.session, 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(r.llm.active.load(Ordering::SeqCst), 1);
+    assert_eq!(r.worker_requests().len(), 3);
+
+    // 1 -> 0 running: now below the new limit of 1, so s4 starts.
+    r.llm.gate.add_permits(1);
+    for _ in 0..200 {
+        if r.worker_requests().len() == 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(r.worker_requests().len(), 4);
+    r.open_gate();
+    let done = finished(&mut rx, &r.session, 1).await;
+    assert_eq!(done[0].1, AgentStatus::Done);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn raising_max_concurrent_starts_queued_workers_at_once() {
+    let spawns: Vec<_> = (1..=4)
+        .map(|i| spawn(&format!("s{i}"), "explore", &format!("GATE job {i}")))
+        .collect();
+    let r = rig(script(vec![
+        spawn_plan(&spawns),
+        text("ok"),
+        text("raised"),
+    ]))
+    .await;
+    let mut c = cfg();
+    c.max_concurrent = 1;
+    let mut rx = r.send("go", opts(c.clone())).await;
+    collect_turn(&mut rx, &r.session).await;
+    for _ in 0..200 {
+        if r.llm.active.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(r.worker_requests().len(), 1);
+
+    // Raising 1 -> 3 must start two queued workers without waiting for s1 to finish.
+    c.max_concurrent = 3;
+    let mut rx = r.send("raise", opts(c)).await;
+    collect_turn(&mut rx, &r.session).await;
+    for _ in 0..200 {
+        if r.llm.active.load(Ordering::SeqCst) == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(r.llm.active.load(Ordering::SeqCst), 3);
+    assert_eq!(r.worker_requests().len(), 3);
+
+    r.open_gate();
+    let done = finished(&mut rx, &r.session, 4).await;
+    assert!(done.iter().all(|d| d.1 == AgentStatus::Done));
+    assert_eq!(r.llm.max_active.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelling_a_queued_worker_never_starts_it() {
     let spawns = vec![
         spawn("s1", "explore", "GATE one"),

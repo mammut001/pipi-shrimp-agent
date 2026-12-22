@@ -446,8 +446,21 @@ async fn oversized_result_is_capped_and_kept_to_read_on() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timeout_kills_the_call_and_the_next_call_restarts() {
-    let rig = rig_with(1, RestartPolicy::default(), |_| {});
-    list(&rig.exec).await;
+    // Under load, the 1s test timeout can cut off the first start during listing.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let rig = loop {
+        let rig = rig_with(1, RestartPolicy::default(), |_| {});
+        let tools = list(&rig.exec).await;
+        if tools.iter().any(|t| t.name == "echo-mcp__tools__sleep") {
+            break rig;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "echo-mcp__tools__sleep never appeared in {:?}",
+            tools.iter().map(|t| &t.name).collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     let t0 = Instant::now();
     let r = run(&rig, "sleep", serde_json::json!({"seconds": 20})).await;
     assert!(

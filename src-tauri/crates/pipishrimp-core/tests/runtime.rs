@@ -1945,16 +1945,30 @@ async fn a_message_injected_during_a_tool_round_reaches_the_model_with_its_resul
         .rev()
         .find(|m| m.tool_call_id.is_some())
         .unwrap();
-    assert!(
-        last_result
-            .content
-            .contains("the user wrote while you were working:]\nuse tabs, not spaces"),
-        "{}",
-        last_result.content
-    );
     assert_eq!(strip_round_note(&last_result.content), "slow done");
-    // no turn running: not accepted
+    assert!(!last_result.content.contains("use tabs, not spaces"));
+    let steered: Vec<_> = reqs[1]
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::User && m.content == "use tabs, not spaces")
+        .collect();
+    assert_eq!(steered.len(), 1, "{:?}", reqs[1].messages);
+    // Visible as a user message after reload, and tool result stays clean.
     wait_idle(&r.rt, &r.session).await;
+    let history = r.rt.history(&r.session).await.unwrap();
+    assert!(history
+        .iter()
+        .any(|m| m.role == Role::User && m.content == "use tabs, not spaces"));
+    let stored_tool = history
+        .iter()
+        .find(|m| m.tool_call_id.is_some())
+        .unwrap();
+    assert_eq!(stored_tool.content, "slow done");
+    let recent = r.rt.recent_messages(&r.session, 10, 200).await.unwrap();
+    assert!(recent
+        .iter()
+        .any(|(role, text)| *role == Role::User && text == "use tabs, not spaces"));
+    // no turn running: not accepted
     assert!(!r.rt.inject(&r.session, "late"));
 }
 

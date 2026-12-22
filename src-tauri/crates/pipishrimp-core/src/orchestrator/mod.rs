@@ -32,7 +32,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 pub use tools::OrchestratorToolExecutor;
 
@@ -108,6 +108,148 @@ impl Worker {
     }
 }
 
+struct SlotPoolState {
+    limit: usize,
+    running: usize,
+    queue: VecDeque<u64>,
+    next_ticket: u64,
+}
+
+/// Dynamic FIFO concurrency limiter. Raising the limit wakes queued waiters at
+/// once; lowering it lets running holders finish and blocks queued waiters until
+/// `running < limit`.
+struct SlotPool {
+    state: Mutex<SlotPoolState>,
+    tick: watch::Sender<u64>,
+}
+
+struct SlotPermit {
+    pool: Arc<SlotPool>,
+}
+
+impl Drop for SlotPermit {
+    fn drop(&mut self) {
+        let wake = {
+            let mut s = self.pool.state.lock().unwrap();
+            s.running = s.running.saturating_sub(1);
+            s.running < s.limit && !s.queue.is_empty()
+        };
+        if wake {
+            self.pool.notify();
+        }
+    }
+}
+
+struct SlotTicket {
+    pool: Arc<SlotPool>,
+    ticket: u64,
+    armed: bool,
+}
+
+impl Drop for SlotTicket {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let wake = {
+            let mut s = self.pool.state.lock().unwrap();
+            let was_front = s.queue.front() == Some(&self.ticket);
+            s.queue.retain(|&t| t != self.ticket);
+            was_front && s.running < s.limit && !s.queue.is_empty()
+        };
+        if wake {
+            self.pool.notify();
+        }
+    }
+}
+
+enum SlotGrant {
+    Permit(SlotPermit),
+    Ticket(SlotTicket),
+}
+
+impl SlotPool {
+    fn new(limit: usize) -> Arc<Self> {
+        let (tick, _) = watch::channel(0);
+        Arc::new(Self {
+            state: Mutex::new(SlotPoolState {
+                limit,
+                running: 0,
+                queue: VecDeque::new(),
+                next_ticket: 0,
+            }),
+            tick,
+        })
+    }
+
+    fn notify(&self) {
+        self.tick.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    fn set_limit(&self, limit: usize) {
+        let wake = {
+            let mut s = self.state.lock().unwrap();
+            s.limit = limit;
+            s.running < s.limit && !s.queue.is_empty()
+        };
+        if wake {
+            self.notify();
+        }
+    }
+
+    fn reserve(self: &Arc<Self>) -> SlotGrant {
+        let mut s = self.state.lock().unwrap();
+        if s.running < s.limit && s.queue.is_empty() {
+            s.running += 1;
+            SlotGrant::Permit(SlotPermit { pool: self.clone() })
+        } else {
+            let ticket = s.next_ticket;
+            s.next_ticket = s.next_ticket.wrapping_add(1);
+            s.queue.push_back(ticket);
+            SlotGrant::Ticket(SlotTicket {
+                pool: self.clone(),
+                ticket,
+                armed: true,
+            })
+        }
+    }
+
+    async fn wait(mut ticket: SlotTicket, cancel: &CancellationToken) -> Option<SlotPermit> {
+        let pool = ticket.pool.clone();
+        let mut rx = pool.tick.subscribe();
+        loop {
+            // Mark the current tick before checking state so no update is missed.
+            rx.borrow_and_update();
+            let acquired = {
+                let mut s = pool.state.lock().unwrap();
+                if s.running < s.limit && s.queue.front() == Some(&ticket.ticket) {
+                    s.queue.pop_front();
+                    s.running += 1;
+                    ticket.armed = false;
+                    Some(s.running < s.limit && !s.queue.is_empty())
+                } else {
+                    None
+                }
+            };
+            if let Some(wake) = acquired {
+                if wake {
+                    pool.notify();
+                }
+                return Some(SlotPermit { pool });
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                r = rx.changed() => {
+                    if r.is_err() {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct OrchSession {
     enabled: bool,
     config: OrchestratorConfig,
@@ -115,7 +257,7 @@ struct OrchSession {
     options: TurnOptions,
     orch_model: Option<String>,
     base_system: Option<String>,
-    semaphore: Arc<Semaphore>,
+    pool: Arc<SlotPool>,
     locks: Arc<LockRegistry>,
     agents: Vec<String>,
     pending: VecDeque<PendingResult>,
@@ -280,7 +422,7 @@ impl Orchestrator {
                 options: options.clone(),
                 orch_model: None,
                 base_system: None,
-                semaphore: Arc::new(Semaphore::new(cfg.max_concurrent as usize)),
+                pool: SlotPool::new(cfg.max_concurrent as usize),
                 locks: LockRegistry::new(),
                 agents: vec![],
                 pending: VecDeque::new(),
@@ -296,7 +438,8 @@ impl Orchestrator {
             });
         s.enabled = true;
         if s.config.max_concurrent != cfg.max_concurrent {
-            s.semaphore = Arc::new(Semaphore::new(cfg.max_concurrent as usize));
+            // Update the shared pool in place so running and queued workers follow the new limit.
+            s.pool.set_limit(cfg.max_concurrent as usize);
         }
         s.config = cfg;
         s.orch_model = orch_model;
@@ -609,7 +752,7 @@ impl Orchestrator {
             let options = s.options.clone();
             let orch_model = s.orch_model.clone();
             let base_system = s.base_system.clone();
-            let sem = s.semaphore.clone();
+            let pool = s.pool.clone();
             let locks = s.locks.clone();
             st.next_id += 1;
             let id = format!("a{}", st.next_id);
@@ -619,7 +762,7 @@ impl Orchestrator {
                 options,
                 orch_model,
                 base_system,
-                sem,
+                pool,
                 locks,
                 model,
                 role,
@@ -691,13 +834,12 @@ impl Orchestrator {
                 profile: args.profile.clone(),
             },
         );
-        // Take a slot now when one is free, so slots go out in spawn order; otherwise the
-        // worker queues (FIFO) inside its task.
-        let permit = sem.clone().try_acquire_owned().ok();
-        let queued_hint = permit.is_none();
+        // Reserve a slot or FIFO queue ticket now so slots go out in spawn order.
+        let slot = pool.reserve();
+        let queued_hint = matches!(slot, SlotGrant::Ticket(_));
         let hub = self.clone();
         let job = WorkerJob {
-            permit,
+            slot,
             worker,
             cfg,
             options,
@@ -705,7 +847,6 @@ impl Orchestrator {
             model: model_str,
             profile_prompt,
             context: args.context,
-            sem,
             locks,
             external: profile_agent,
             work_dir,
@@ -731,7 +872,7 @@ impl Orchestrator {
 
     async fn run_worker(&self, rt: SessionRuntime, job: WorkerJob) -> (AgentStatus, String) {
         let WorkerJob {
-            permit,
+            slot,
             worker,
             cfg,
             options,
@@ -739,24 +880,19 @@ impl Orchestrator {
             model,
             profile_prompt,
             context,
-            sem,
             locks,
             external,
             work_dir,
         } = job;
         let w = worker.clone();
         let mut throttle = Throttle::new(&rt, &w);
-        let _permit = match permit {
-            Some(p) => p,
-            None => {
+        let _permit = match slot {
+            SlotGrant::Permit(p) => p,
+            SlotGrant::Ticket(ticket) => {
                 throttle.force(AgentActivityKind::Status, "queued");
-                tokio::select! {
-                    biased;
-                    _ = w.cancel.cancelled() => return (AgentStatus::Cancelled, "cancelled before it started".into()),
-                    p = sem.acquire_owned() => match p {
-                        Ok(p) => p,
-                        Err(_) => return (AgentStatus::Failed, "worker queue closed".into()),
-                    },
+                match SlotPool::wait(ticket, &w.cancel).await {
+                    Some(p) => p,
+                    None => return (AgentStatus::Cancelled, "cancelled before it started".into()),
                 }
             }
         };
@@ -1116,7 +1252,7 @@ impl Orchestrator {
 }
 
 struct WorkerJob {
-    permit: Option<OwnedSemaphorePermit>,
+    slot: SlotGrant,
     worker: Arc<Worker>,
     cfg: OrchestratorConfig,
     options: TurnOptions,
@@ -1124,7 +1260,6 @@ struct WorkerJob {
     model: Option<String>,
     profile_prompt: Option<String>,
     context: Vec<String>,
-    sem: Arc<Semaphore>,
     locks: Arc<LockRegistry>,
     /// Set when the worker is another coding agent instead of a model (and the model it runs with).
     external: Option<(Found, Option<String>)>,
