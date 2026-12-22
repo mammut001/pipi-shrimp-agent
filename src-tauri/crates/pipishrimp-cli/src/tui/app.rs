@@ -73,6 +73,11 @@ enum Internal {
     Note(String),
     /// A `!command` finished: (command, output, exit code).
     ShellDone(String, String, Option<i32>),
+    /// `/compact` answered: (session id, result).
+    Compacted(
+        String,
+        Result<pipishrimp_protocol::SessionCompactResult, String>,
+    ),
 }
 
 pub async fn run_tui(
@@ -398,6 +403,9 @@ async fn run(
                             chat.shell_running = None;
                             chat.shell_done(&cmd, &out, code);
                         }
+                        Internal::Compacted(sid, r) => {
+                            compaction_done(&mut chat, &client, &sid, r).await;
+                        }
                         Internal::Validation(r) => {
                             if let Mode::Onboard(o) = &mut mode {
                                 o.set_validation(r);
@@ -428,6 +436,7 @@ async fn run(
                             client = None;
                             chat.orch_panel = None;
                             chat.busy = false;
+                            chat.compacting = false;
                             chat.notice("core connection closed");
                         }
                     }
@@ -615,6 +624,36 @@ async fn send_after_turn(chat: &mut ChatState, client: &Option<Client>) {
             // running: wait for its end instead of dropping the message.
             chat.requeue_after_failed_send(text);
         }
+    }
+}
+
+/// `/compact` finished: the chat is idle again and what was typed meanwhile is sent. After
+/// Esc/Ctrl-C it goes back to the input instead, as with a cancelled turn.
+async fn compaction_done(
+    chat: &mut ChatState,
+    client: &Option<Client>,
+    sid: &str,
+    result: Result<pipishrimp_protocol::SessionCompactResult, String>,
+) {
+    if !chat.compacting || chat.session_id.as_deref() != Some(sid) {
+        return;
+    }
+    let cancelled = chat.cancel_requested;
+    chat.compaction_ended();
+    match result {
+        // The `compaction` event already added the notice.
+        Ok(r) if r.compacted => {}
+        Ok(r) => chat.notice(format!(
+            "nothing compacted: {}",
+            r.reason.unwrap_or_default()
+        )),
+        Err(e) => chat.blocks.push(super::state::Block::Error(e)),
+    }
+    if cancelled {
+        chat.restore_queued("compaction cancelled");
+    } else {
+        chat.queue_due = true;
+        send_after_turn(chat, client).await;
     }
 }
 
@@ -830,11 +869,8 @@ pub(crate) fn stale_empty_sessions(
     list.iter()
         .filter(|s| Some(s.session_id.as_str()) != current)
         .filter(|s| in_scope(s))
-        .filter(|s| s.title.as_deref() == Some("CLI session"))
-        .filter(|s| match (s.created_at, s.updated_at) {
-            (Some(c), Some(u)) => c == u && now_ms - c > MIN_AGE_MS,
-            _ => false,
-        })
+        .filter(|s| crate::session::never_used(s))
+        .filter(|s| s.created_at.is_some_and(|c| now_ms - c > MIN_AGE_MS))
         .take(50)
         .map(|s| s.session_id.clone())
         .collect()
@@ -850,8 +886,11 @@ async fn sweep_empty_sessions(c: &Client, current: Option<&str>) {
         .unwrap_or(0);
     // Only this folder's: another folder's chat (or the desktop app) may still be about to use theirs.
     for id in stale_empty_sessions(&list, now, current, in_this_folder) {
-        let _ =
-            tokio::time::timeout(std::time::Duration::from_secs(2), c.session_delete(&id)).await;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            c.session_delete_if_empty(&id),
+        )
+        .await;
     }
 }
 
@@ -975,8 +1014,12 @@ async fn change_folder(req: super::cwd::CdRequest, chat: &mut ChatState, client:
 /// Delete the empty sessions queued in `chat.discard` (best effort, never blocks for long).
 async fn flush_discards(c: &Client, chat: &mut ChatState) {
     for id in chat.discard.drain(..).collect::<Vec<_>>() {
-        let _ =
-            tokio::time::timeout(std::time::Duration::from_secs(2), c.session_delete(&id)).await;
+        // Another process may have used the session since this chat made it.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            c.session_delete_if_empty(&id),
+        )
+        .await;
     }
 }
 
@@ -1129,7 +1172,11 @@ async fn continue_latest(c: &Client, chat: &mut ChatState) {
     let current = chat.session_id.clone();
     let latest = list
         .iter()
-        .filter(|s| in_this_folder(s) && Some(&s.session_id) != current.as_ref())
+        .filter(|s| {
+            in_this_folder(s)
+                && Some(&s.session_id) != current.as_ref()
+                && !crate::session::never_used(s)
+        })
         .max_by_key(|s| s.updated_at.unwrap_or(0));
     match latest {
         None => chat.notice("no earlier session for this folder; starting a new one"),
@@ -1246,7 +1293,8 @@ async fn handle_action(
                 chat.notice("goal dropped (cancelled)");
             }
             if let (Some(c), Some(sid)) = (client.clone(), chat.session_id.clone()) {
-                let tid = chat.turn_id.clone();
+                // A compaction has no turn id (and `turn_id` still names the last turn).
+                let tid = chat.turn_id.clone().filter(|_| !chat.compacting);
                 tokio::spawn(async move {
                     let _ = c.turn_cancel(&sid, tid).await;
                 });
@@ -1287,6 +1335,7 @@ async fn handle_action(
             // A goal turn's answer is checked for "GOAL MET": a follow-up in the same turn would
             // hide it, so during a goal messages wait in the queue.
             let accepted = !mentions
+                && !chat.compacting
                 && chat.goal.is_none()
                 && match (client.as_ref(), chat.session_id.clone()) {
                 (Some(c), Some(sid)) => c.turn_inject(&sid, &text).await.unwrap_or(false),
@@ -1639,15 +1688,17 @@ async fn handle_action(
                         None => chat.notice("no active session"),
                         Some(sid) => {
                             chat.notice("compacting context...");
-                            match c.session_compact(&sid, focus).await {
-                                // The `compaction` event already added the notice.
-                                Ok(r) if r.compacted => {}
-                                Ok(r) => chat.notice(format!(
-                                    "nothing compacted: {}",
-                                    r.reason.unwrap_or_default()
-                                )),
-                                Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
-                            }
+                            chat.compaction_started();
+                            // Off the event loop: it is a whole model request, and Esc/Ctrl-C
+                            // must reach the core meanwhile.
+                            let (c, tx, model) = (c.clone(), svc.int_tx.clone(), chat.model.clone());
+                            tokio::spawn(async move {
+                                let r = c
+                                    .session_compact(&sid, focus, model)
+                                    .await
+                                    .map_err(|e| e.to_string());
+                                let _ = tx.send(Internal::Compacted(sid, r));
+                            });
                         }
                     },
                     // Leaving a session while its turn runs would leave that turn working out of
@@ -2676,5 +2727,197 @@ mod export_tests {
 
         chat.reset_session("s2".into());
         assert_eq!(export_text(&mut chat, None).await.1, None);
+    }
+}
+
+#[cfg(test)]
+mod session_and_compact_tests {
+    use super::*;
+    use crate::onboarding::secrets::MemorySecretStore;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use serde_json::{json, Value};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    type Seen = Arc<std::sync::Mutex<Vec<Value>>>;
+
+    /// A core that records every request and writes what `answer` returns for it.
+    fn fake_core(
+        mut answer: impl FnMut(&Value) -> Vec<(Value, Value)> + Send + 'static,
+    ) -> (Client, EventRx, Seen) {
+        let (t, server_end) = crate::client::DuplexTransport::pair();
+        let (client, events) = Client::connect(Box::new(t));
+        let seen = Seen::default();
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(server_end);
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                log.lock().unwrap().push(req.clone());
+                for (id, result) in answer(&req) {
+                    let m = json!({"id": id, "result": result});
+                    w.write_all(format!("{m}\n").as_bytes()).await.unwrap();
+                }
+            }
+        });
+        (client, events, seen)
+    }
+
+    fn request(seen: &Seen, method: &str) -> Option<Value> {
+        let log = seen.lock().unwrap();
+        log.iter().find(|r| r["method"] == method).cloned()
+    }
+
+    fn compact_result(reason: &str) -> Value {
+        json!({"compacted": false, "beforeTokens": 1, "afterTokens": 1,
+               "summarizedMessages": 0, "reason": reason})
+    }
+
+    async fn act(
+        action: Action,
+        chat: &mut ChatState,
+        client: &mut Option<Client>,
+        int_tx: &mpsc::UnboundedSender<Internal>,
+    ) {
+        let svc = Services {
+            installer: Arc::new(NoInstaller),
+            offer_tx: mpsc::unbounded_channel().0,
+            int_tx: int_tx.clone(),
+            research: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let (mut events, mut mode) = (None, Mode::Chat);
+        let launcher = crate::demo::DemoLauncher { speed: 0.0 };
+        let store = MemorySecretStore::default();
+        let done = handle_action(
+            action,
+            chat,
+            client,
+            &mut events,
+            &mut mode,
+            &launcher,
+            &store,
+            &svc,
+        );
+        tokio::time::timeout(Duration::from_secs(5), done)
+            .await
+            .expect("the event loop is blocked");
+    }
+
+    async fn finish_compaction(
+        rx: &mut mpsc::UnboundedReceiver<Internal>,
+        chat: &mut ChatState,
+        client: &Option<Client>,
+    ) {
+        let got = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+        let Ok(Some(Internal::Compacted(sid, r))) = got else {
+            panic!("no compaction result");
+        };
+        compaction_done(chat, client, &sid, r).await;
+    }
+
+    fn chat() -> ChatState {
+        ChatState {
+            session_id: Some("s1".into()),
+            model: Some("model-in-use".into()),
+            turn_id: Some("earlier-turn".into()),
+            empty_new_session: Some("s1".into()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_can_be_stopped_and_keeps_the_typed_message() {
+        let mut pending = Value::Null;
+        let (client, _events, seen) = fake_core(move |req| match req["method"].as_str() {
+            Some("session.compact") => {
+                pending = req["id"].clone();
+                vec![]
+            }
+            Some("turn.cancel") => vec![
+                (req["id"].clone(), json!({"cancelled": true})),
+                (pending.clone(), compact_result("cancelled")),
+            ],
+            _ => vec![],
+        });
+        let mut client = Some(client);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut chat = chat();
+        let compact = Action::Command(Command::Compact(None));
+        act(compact, &mut chat, &mut client, &tx).await;
+        assert!(chat.busy && chat.compacting);
+        assert_eq!(chat.empty_new_session.as_deref(), Some("s1"));
+
+        let steer = Action::Steer("typed meanwhile".into());
+        act(steer, &mut chat, &mut client, &tx).await;
+        assert_eq!(chat.queued, ["typed meanwhile"]);
+
+        let esc = chat.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(esc, Action::Cancel);
+        act(esc, &mut chat, &mut client, &tx).await;
+        finish_compaction(&mut rx, &mut chat, &client).await;
+
+        assert!(!chat.busy && !chat.compacting);
+        assert_eq!(chat.input.text(), "typed meanwhile");
+        let cancel = request(&seen, "turn.cancel").unwrap();
+        assert!(cancel["params"]["turnId"].is_null(), "{cancel}");
+        let sent = request(&seen, "session.compact").unwrap();
+        assert_eq!(sent["params"]["model"], "model-in-use");
+        assert!(request(&seen, "turn.inject").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_message_typed_during_a_compaction_is_sent_after_it() {
+        let (client, _events, seen) = fake_core(|req| match req["method"].as_str() {
+            Some("session.compact") => vec![(req["id"].clone(), compact_result("too short"))],
+            Some("turn.send") => vec![(req["id"].clone(), json!({"turnId": "t2"}))],
+            _ => vec![],
+        });
+        let mut client = Some(client);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut chat = chat();
+        let compact = Action::Command(Command::Compact(None));
+        act(compact, &mut chat, &mut client, &tx).await;
+        let steer = Action::Steer("typed meanwhile".into());
+        act(steer, &mut chat, &mut client, &tx).await;
+        finish_compaction(&mut rx, &mut chat, &client).await;
+
+        let send = request(&seen, "turn.send").expect("queued message sent");
+        assert_eq!(send["params"]["text"], "typed meanwhile");
+        assert!(chat.queued.is_empty() && chat.busy && !chat.compacting);
+    }
+
+    #[tokio::test]
+    async fn discarded_sessions_are_only_deleted_when_empty() {
+        let (client, _events, seen) =
+            fake_core(|req| vec![(req["id"].clone(), json!({"deleted": false}))]);
+        let mut chat = ChatState {
+            discard: vec!["x".into()],
+            ..Default::default()
+        };
+        flush_discards(&client, &mut chat).await;
+        let delete = request(&seen, "session.delete").unwrap();
+        assert_eq!(delete["params"]["onlyIfEmpty"], true);
+    }
+
+    #[tokio::test]
+    async fn continue_latest_skips_sessions_nobody_wrote_to() {
+        let folder = std::env::current_dir().unwrap();
+        let (client, _events, seen) = fake_core(move |req| {
+            let result = match req["method"].as_str() {
+                Some("session.list") => json!({"sessions": [
+                    {"sessionId": "empty", "title": "CLI session", "createdAt": 9,
+                     "updatedAt": 9, "projectFolder": folder},
+                    {"sessionId": "used", "title": "fix it", "createdAt": 1,
+                     "updatedAt": 2, "projectFolder": folder},
+                ]}),
+                _ => json!({"sessionId": "used", "messageCount": 2}),
+            };
+            vec![(req["id"].clone(), result)]
+        });
+        let mut chat = ChatState::default();
+        continue_latest(&client, &mut chat).await;
+        let resume = request(&seen, "session.resume").unwrap();
+        assert_eq!(resume["params"]["sessionId"], "used");
     }
 }

@@ -186,6 +186,14 @@ pub fn in_this_folder(s: &crate::client::SessionSummary) -> bool {
     norm(std::path::Path::new(folder)) == norm(&cwd)
 }
 
+/// A session nobody ever wrote to: still the default title and never touched since creation
+/// (storing a message always bumps `updated_at`).
+pub fn never_used(s: &crate::client::SessionSummary) -> bool {
+    s.title.as_deref() == Some("CLI session")
+        && s.created_at.is_some()
+        && s.created_at == s.updated_at
+}
+
 /// Like [`start`], continuing an existing session when `pick` says so. Returns the session id
 /// and a note for the user (which session was continued, or why a new one was made).
 pub async fn start_with(
@@ -204,7 +212,7 @@ pub async fn start_with(
                 .session_list()
                 .await?
                 .into_iter()
-                .filter(in_this_folder)
+                .filter(|s| in_this_folder(s) && !never_used(s))
                 .max_by_key(|s| s.updated_at.unwrap_or(0))
                 .map(|s| s.session_id)
         }
@@ -381,6 +389,38 @@ mod tests {
             .iter()
             .map(|r| r["method"].as_str().unwrap().to_string())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn run_continue_skips_sessions_nobody_wrote_to() {
+        let folder = std::env::current_dir().unwrap();
+        let (t, server_end) = DuplexTransport::pair();
+        let (client, _events) = Client::connect(Box::new(t));
+        tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(server_end);
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let reply = match req["method"].as_str().unwrap() {
+                    "initialize" => json!({"protocolVersion": 1, "coreVersion": "t", "tools": []}),
+                    "session.list" => json!({"sessions": [
+                        {"sessionId": "empty", "title": "CLI session", "createdAt": 9,
+                         "updatedAt": 9, "projectFolder": folder},
+                        {"sessionId": "used", "title": "fix it", "createdAt": 1,
+                         "updatedAt": 2, "projectFolder": folder},
+                    ]}),
+                    // Answers with whichever session was asked for.
+                    _ => json!({"sessionId": req["params"]["sessionId"], "messageCount": 2}),
+                };
+                let m = json!({"id": req["id"], "result": reply});
+                w.write_all(format!("{m}\n").as_bytes()).await.unwrap();
+            }
+        });
+        let latest = SessionPick::Latest;
+        let (id, _) = start_with(&client, ClientKind::Headless, vec![], None, &latest)
+            .await
+            .unwrap();
+        assert_eq!(id, "used");
     }
 
     #[tokio::test]

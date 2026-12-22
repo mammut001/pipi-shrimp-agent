@@ -302,6 +302,8 @@ pub struct ChatState {
     /// Empty sessions waiting to be deleted by the async side.
     pub discard: Vec<String>,
     pub busy: bool,
+    /// `/compact` is running (`busy` is set too).
+    pub compacting: bool,
     /// `/goal` in progress: the condition and how many turns it has taken.
     pub goal: Option<GoalState>,
     /// Set by `turn_complete`, taken by the app loop to decide on the next goal turn.
@@ -743,7 +745,7 @@ impl ChatState {
     }
 
     /// The turn did not end normally: queued messages go back to the input instead of being sent.
-    fn restore_queued(&mut self, why: &str) {
+    pub(crate) fn restore_queued(&mut self, why: &str) {
         if self.queued.is_empty() {
             return;
         }
@@ -935,7 +937,9 @@ impl ChatState {
             return format!(" running !{cmd} (Ctrl-C stops it) ");
         }
         let q = self.queued.len();
-        if self.busy && q > 0 {
+        if self.compacting {
+            " compacting (Enter queues your message · Esc/Ctrl-C stops it) ".into()
+        } else if self.busy && q > 0 {
             format!(" message ({q} queued, sent when this turn ends · Up edits · Ctrl-C cancels) ")
         } else if let Some((_, tool)) = self.tools_running.first().filter(|_| self.busy) {
             format!(" message (Enter queues it until {tool} finishes · Esc/Ctrl-C stops it) ")
@@ -946,6 +950,24 @@ impl ChatState {
         } else {
             " message (/help for commands) ".into()
         }
+    }
+
+    /// `/compact` was sent. Not a turn: nothing about the session's turns changes.
+    pub fn compaction_started(&mut self) {
+        self.busy = true;
+        self.compacting = true;
+        self.cancel_requested = false;
+        self.completion = None;
+        self.status = None;
+        self.turn_started = Some(Instant::now());
+    }
+
+    pub fn compaction_ended(&mut self) {
+        self.busy = false;
+        self.compacting = false;
+        self.cancel_requested = false;
+        self.status = None;
+        self.turn_started = None;
     }
 
     pub fn begin_turn(&mut self, text: &str) {
@@ -1053,6 +1075,7 @@ impl ChatState {
         self.queue_due = false;
         self.shell_context.clear();
         self.busy = false;
+        self.compacting = false;
         self.tools_running.clear();
         self.pending = None;
         self.pending_more.clear();

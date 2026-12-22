@@ -27,6 +27,7 @@ use pipishrimp_protocol::{
     ToolRef,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -53,6 +54,8 @@ pub enum RuntimeError {
     SessionLimit(u32),
     #[error("session {0} has orchestrator workers still running; wait for them (or stop them) and try again")]
     WorkersRunning(String),
+    #[error("session {0} was deleted by another process; use /new")]
+    SessionDeleted(String),
 }
 
 #[derive(Clone)]
@@ -205,6 +208,9 @@ struct SessionState {
     ledger: Mutex<CompletionLedger>,
     /// Token usage of the most recent turn (also set when it failed).
     last_usage: Mutex<TokenUsage>,
+    /// Created by this runtime and no turn started yet: if another process removed the empty
+    /// row meanwhile, the next turn stores it again.
+    unwritten: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -454,6 +460,7 @@ impl SessionRuntime {
             env_block: Mutex::new(None),
             ledger: Mutex::new(CompletionLedger::default()),
             last_usage: Mutex::new(TokenUsage::default()),
+            unwritten: AtomicBool::new(false),
         })
     }
 
@@ -524,11 +531,13 @@ impl SessionRuntime {
             self.inner.owners.forget(&meta.id);
             return Err(e.into());
         }
+        let state = self.new_state(meta.clone());
+        state.unwritten.store(true, Ordering::SeqCst);
         self.inner
             .sessions
             .lock()
             .unwrap()
-            .insert(meta.id.clone(), self.new_state(meta.clone()));
+            .insert(meta.id.clone(), state);
         Ok(meta)
     }
 
@@ -694,6 +703,20 @@ impl SessionRuntime {
     /// `WorkersRunning` while an orchestrator worker is running or queued;
     /// `SessionInUse` when another process holds the session lock.
     pub async fn delete_session(&self, id: &str) -> Result<(), RuntimeError> {
+        self.delete_session_inner(id, false).await.map(|_| ())
+    }
+
+    /// [`delete_session`](Self::delete_session), but only for a session without stored
+    /// messages. `Ok(false)`: it has some and was left alone.
+    pub async fn delete_session_if_empty(&self, id: &str) -> Result<bool, RuntimeError> {
+        self.delete_session_inner(id, true).await
+    }
+
+    async fn delete_session_inner(
+        &self,
+        id: &str,
+        only_if_empty: bool,
+    ) -> Result<bool, RuntimeError> {
         let state = self.ensure_state(id).await?;
         let _guard = claim_slot(&state, id)?;
         // External-agent and queued workers never hold a turn slot on their child session.
@@ -710,6 +733,10 @@ impl SessionRuntime {
         // The `.lock` file itself is kept (see session_lock::try_lock).
         let _lock = self.try_session_lock(id)?;
         let store = &self.inner.deps.store;
+        // Read under the lock: another process may have used the session since the caller saw it.
+        if only_if_empty && !store.load_messages(id).await?.is_empty() {
+            return Ok(false);
+        }
         let workers: Vec<String> = store
             .list_sessions()
             .await?
@@ -741,7 +768,7 @@ impl SessionRuntime {
         if let Some(cp) = &self.inner.checkpoints {
             cp.forget(id);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Put back the files the session's most recent file-changing turn wrote with write_file or
@@ -970,6 +997,17 @@ impl SessionRuntime {
             None => None,
         };
         let guard = ActiveGuard(state.clone(), lock);
+        // Checked under the lock: another process may have deleted the session while it was idle.
+        let store = &self.inner.deps.store;
+        if store.get_session(session_id).await?.is_none() {
+            if !state.unwritten.load(Ordering::SeqCst) {
+                self.inner.sessions.lock().unwrap().remove(session_id);
+                return Err(RuntimeError::SessionDeleted(session_id.to_string()));
+            }
+            let meta = state.meta.lock().unwrap().clone();
+            store.create_session(meta).await?;
+        }
+        state.unwritten.store(false, Ordering::SeqCst);
         let runtime = self.clone();
         let text = text.to_string();
         let tid = turn_id.clone();
@@ -990,6 +1028,18 @@ impl SessionRuntime {
         &self,
         session_id: &str,
         instructions: Option<String>,
+    ) -> Result<CompactOutcome, RuntimeError> {
+        self.compact_session_with_model(session_id, instructions, None)
+            .await
+    }
+
+    /// [`compact_session`](Self::compact_session) with the model in use; `None` = the one the
+    /// session was created with.
+    pub async fn compact_session_with_model(
+        &self,
+        session_id: &str,
+        instructions: Option<String>,
+        model: Option<String>,
     ) -> Result<CompactOutcome, RuntimeError> {
         let state = self.ensure_state(session_id).await?;
         let cancel = CancellationToken::new();
@@ -1014,7 +1064,7 @@ impl SessionRuntime {
         };
         let guard = ActiveGuard(state.clone(), lock);
         let res = self
-            .compact_session_inner(session_id, state, cancel, instructions)
+            .compact_session_inner(session_id, state, cancel, instructions, model)
             .await;
         // Free the slot before resuming any worker continuation that waited on it.
         drop(guard);
@@ -1028,6 +1078,7 @@ impl SessionRuntime {
         state: Arc<SessionState>,
         cancel: CancellationToken,
         instructions: Option<String>,
+        model: Option<String>,
     ) -> Result<CompactOutcome, RuntimeError> {
         let emitter = Emitter {
             state: state.clone(),
@@ -1036,7 +1087,9 @@ impl SessionRuntime {
         };
         let store = &self.inner.deps.store;
         let ctx = SessionContext::from_stored(store.load_messages(session_id).await?);
-        let model = state.meta.lock().unwrap().model.clone();
+        let model = model
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| state.meta.lock().unwrap().model.clone());
         let window = self.window_for(None, None, model.as_deref());
         let system = self.inner.config.system_prompt.clone();
         let overhead = compaction::estimate_overhead_tokens(

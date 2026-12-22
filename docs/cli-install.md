@@ -141,7 +141,7 @@ the options of each command; this document may lag behind it.
   `exitCode` `130` / `143` / `129`, `isError` `true`, `error` `interrupted (<SIGNAL>)`, and the
   usage, cost, `filesChanged` and `toolCalls` known so far (`sessionId` is `null` if interrupted
   before a session existed).
-- **`-c` / `--continue`** continues this folder's most recent session, **`--session <id>`** a given one (the id is
+- **`-c` / `--continue`** continues this folder's most recent session that has been used, **`--session <id>`** a given one (the id is
   in the `--json` record and in `/sessions`): `pipishrimp run "add a parser"` then `pipishrimp run -c "now add
   tests for it"`.
 - **`-C <dir>`** runs in another folder (its AGENTS.md, tools and session), like `git -C`;
@@ -272,7 +272,8 @@ field) can still restrict a run:
 ## Sessions
 
 Every chat is saved (the same database the desktop app uses). `pipishrimp -c` (`--continue`) picks up the
-most recent session of the folder you start it in and shows where the conversation stopped. In the chat:
+most recent session of the folder you start it in (sessions nothing was ever written to are passed over) and
+shows where the conversation stopped. In the chat:
 `/sessions` lists this folder's sessions (newest first, with their age), `/sessions all` lists every folder,
 `/resume <id>` switches to one (Tab completes ids), `/new` starts a fresh one. A new session is named after
 its first message; `/rename <title>` changes the name. `/delete <id>` removes a saved session and its messages
@@ -280,7 +281,11 @@ for good: it describes what it will delete and only does so when you repeat the 
 session and running ones cannot be deleted).
 Opening and closing the chat leaves nothing behind: the session a chat created on its own is deleted again when
 nothing was sent, and the next chat in the same folder removes untouched `CLI session` leftovers of killed chats
-(older than an hour).
+(older than an hour). Neither ever deletes a session that has messages, for example one that `pipishrimp run -c`
+in another terminal has used meanwhile.
+
+`/compact` summarises the older conversation with the model in use. You can keep typing while it runs (the
+message is sent when it is done); Esc or Ctrl-C stops it and puts such a message back in the input.
 
 ## Working folder
 

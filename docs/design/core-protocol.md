@@ -158,7 +158,9 @@ are reported in a `status_update` starting "not delivered (the turn ended first)
 session's latest file-changing turn wrote with write_file / edit_file (the core saves each file before a turn's
 first write to it, when the host gave it a checkpoint folder). Refused while a turn runs. Shell commands are not
 tracked.
-Params `{sessionId, instructions?}`. Manual context compaction (see section 7): the older part of the
+Params `{sessionId, instructions?, model?}`. `model` writes the summary (and sets the context window); send
+the model in use. Without it: the one the session was created with. `turn.cancel` without a `turnId` stops it.
+Manual context compaction (see section 7): the older part of the
 session's model context is summarised with one model call; stored history is untouched. `-32001` while
 a turn is running. Emits a `compaction` event and a `status_update`.
 ```json
@@ -176,8 +178,11 @@ Params `{sessionId, title}` (the title is trimmed; empty is `-32602`). Result `{
 ```
 
 ### session.delete
-Params `{sessionId}`. Removes the session, its stored messages and its orchestrator worker sessions for
-good. Result `{"deleted":true}`; `-32001` while a turn of the session or one of its workers is running;
+Params `{sessionId, onlyIfEmpty?}`. Removes the session, its stored messages and its orchestrator worker
+sessions for good. With `onlyIfEmpty: true` a session that has stored messages is left alone and the result is
+`{"deleted":false}` (for clients discarding a session they made and never used). A `turn.send` to a session that
+another process deleted meanwhile is `-32602` "deleted by another process", except that a session this core
+created and has not run a turn in yet is stored again. Otherwise the result is `{"deleted":true}`; `-32001` while a turn of the session or one of its workers is running;
 `-32602` for an unknown session. The client is expected to confirm with the user first.
 ```json
 {"id":6,"method":"session.delete","params":{"sessionId":"s1"}}

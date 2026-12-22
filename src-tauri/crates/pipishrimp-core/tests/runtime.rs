@@ -3227,3 +3227,36 @@ async fn a_cut_tool_call_uses_no_tool_round() {
     let last = r.llm.requests()[2].messages.last().unwrap().content.clone();
     assert!(last.contains("No more tools"), "{last}");
 }
+
+#[tokio::test]
+async fn an_untouched_session_removed_by_another_process_is_stored_again() {
+    let r = rig(vec![MockStep::text("ok")], echo_tools()).await;
+    // What a second chat's sweep of empty sessions does.
+    r.store.delete_session(&r.session).await.unwrap();
+    r.rt.send_turn(&r.session, "hi", allow_all()).await.unwrap();
+    wait_idle(&r.rt, &r.session).await;
+    assert!(r.store.get_session(&r.session).await.unwrap().is_some());
+    assert_eq!(r.store.load_messages(&r.session).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_used_session_deleted_by_another_process_says_so() {
+    let r = rig(vec![MockStep::text("ok")], echo_tools()).await;
+    r.rt.send_turn(&r.session, "hi", allow_all()).await.unwrap();
+    wait_idle(&r.rt, &r.session).await;
+    r.store.delete_session(&r.session).await.unwrap();
+
+    let err =
+        r.rt.send_turn(&r.session, "again", allow_all())
+            .await
+            .unwrap_err();
+    assert!(matches!(err, RuntimeError::SessionDeleted(_)), "{err}");
+    assert!(err.to_string().contains("/new"), "{err}");
+    assert!(r.store.get_session(&r.session).await.unwrap().is_none());
+    // The cached state went with it.
+    let err =
+        r.rt.send_turn(&r.session, "again", allow_all())
+            .await
+            .unwrap_err();
+    assert!(matches!(err, RuntimeError::SessionNotFound(_)), "{err}");
+}

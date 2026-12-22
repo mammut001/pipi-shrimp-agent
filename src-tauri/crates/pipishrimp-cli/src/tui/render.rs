@@ -302,6 +302,9 @@ fn completion_label(s: &ChatState) -> String {
     if s.cancel_requested {
         return "cancelling".into();
     }
+    if s.compacting {
+        return "compacting".into();
+    }
     match s.completion {
         Some(CompletionState::Running) => "running",
         Some(CompletionState::Stalled) => "stalled",

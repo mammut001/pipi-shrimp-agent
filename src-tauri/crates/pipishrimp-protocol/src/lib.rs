@@ -1153,13 +1153,23 @@ pub struct SessionMessagesResult {
     pub messages: Vec<HistoryMessage>,
 }
 
-/// Result of `session.delete`: `{deleted: true}`.
+/// Params of `session.delete`: `{sessionId, onlyIfEmpty?}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDeleteParams {
+    pub session_id: String,
+    /// Delete only when the session has no stored messages; otherwise `{deleted: false}`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_if_empty: bool,
+}
+
+/// Result of `session.delete`: `{deleted}` (`false` only for `onlyIfEmpty` on a used session).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionDeleteResult {
     pub deleted: bool,
 }
 
-/// Params of `session.compact`: `{sessionId, instructions?}`.
+/// Params of `session.compact`: `{sessionId, instructions?, model?}`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionCompactParams {
@@ -1167,6 +1177,9 @@ pub struct SessionCompactParams {
     /// Extra focus for the summary (e.g. "keep the API decisions").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// Model that writes the summary; default: the one the session was created with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// Result of `session.compact`. `compacted: false` carries a `reason`
