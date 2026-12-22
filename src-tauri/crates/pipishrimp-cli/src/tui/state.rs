@@ -1918,6 +1918,8 @@ impl ChatState {
                 if text.is_empty() {
                     return Action::None;
                 }
+                // What a command answers is at the bottom.
+                self.scroll.set(0);
                 if let Some(cmd) = text.strip_prefix('!').map(str::trim) {
                     if cmd.is_empty() {
                         return Action::None;
@@ -4195,6 +4197,17 @@ mod tests {
             .blocks
             .iter()
             .any(|b| matches!(b, Block::Error(_) | Block::User(_))));
+    }
+
+    #[test]
+    fn a_command_typed_while_scrolled_up_shows_its_answer() {
+        let mut s = st();
+        s.scroll.set(7);
+        s.on_key(key(KeyCode::Enter));
+        assert_eq!(s.scroll.get(), 7, "nothing was sent");
+        type_str(&mut s, "/usage");
+        s.on_key(key(KeyCode::Enter));
+        assert_eq!(s.scroll.get(), 0);
     }
 
     #[test]
