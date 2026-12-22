@@ -119,7 +119,10 @@ impl LlmClient for Router {
         let chunks = plan.chunks;
         let s = stream::once(async move {
             if let Some(g) = gate {
-                let _ = g.acquire().await;
+                // One permit lets one plan through.
+                if let Ok(p) = g.acquire().await {
+                    p.forget();
+                }
             }
         })
         .flat_map(move |_| {
