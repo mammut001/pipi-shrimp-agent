@@ -149,6 +149,8 @@ pub struct OnboardState {
     pub configured: Option<String>,
     /// Base URL saved in config.toml for `configured` (kept when the same provider is chosen again).
     configured_base_url: Option<String>,
+    /// Default model saved in config.toml for `configured` (likewise kept).
+    configured_model: Option<String>,
     pub base_url: String,
     pub model: String,
     pub validation: Validation,
@@ -176,6 +178,7 @@ impl OnboardState {
             key_from_saved: false,
             configured: None,
             configured_base_url: None,
+            configured_model: None,
             base_url: String::new(),
             model: String::new(),
             validation: Validation::Idle,
@@ -205,6 +208,11 @@ impl OnboardState {
         self
     }
 
+    pub fn with_configured_model(mut self, model: Option<String>) -> Self {
+        self.configured_model = model;
+        self
+    }
+
     /// Skip welcome/provider screens and land on the key step for `id`.
     pub fn start_at_provider(&mut self, id: &str) -> bool {
         match providers::find(id) {
@@ -229,7 +237,8 @@ impl OnboardState {
                     .filter(|k| !k.is_empty())
             }))
             .with_configured(saved.as_ref().and_then(|c| c.provider.clone()))
-            .with_configured_base_url(saved.and_then(|c| c.base_url));
+            .with_configured_base_url(saved.as_ref().and_then(|c| c.base_url.clone()))
+            .with_configured_model(saved.and_then(|c| c.model));
         if let Some(id) = START_PROVIDER.get() {
             s.start_at_provider(id);
         }
@@ -571,7 +580,10 @@ impl OnboardState {
                 (Some(id), Some(url)) if id == p.id => url.clone(),
                 _ => p.base_url.to_string(),
             };
-            self.model = p.models.first().map(|m| m.to_string()).unwrap_or_default();
+            self.model = match (&self.configured, &self.configured_model) {
+                (Some(id), Some(model)) if id == p.id && !model.is_empty() => model.clone(),
+                _ => p.models.first().map(|m| m.to_string()).unwrap_or_default(),
+            };
             self.api_key.clear();
             self.key_from_env = false;
             self.key_from_saved = false;
@@ -951,6 +963,21 @@ mod tests {
             .with_configured_base_url(Some("https://api.minimax.io/v1".into()));
         assert!(t.start_at_provider("moonshot"));
         assert_eq!(t.base_url, "https://api.moonshot.cn/v1");
+    }
+
+    #[test]
+    fn choosing_the_configured_provider_again_keeps_its_saved_model() {
+        let saved = || {
+            state()
+                .with_configured(Some("minimax".into()))
+                .with_configured_model(Some("my-model".into()))
+        };
+        let mut s = saved();
+        assert!(s.start_at_provider("minimax"));
+        assert_eq!(s.model, "my-model");
+        let mut t = saved();
+        assert!(t.start_at_provider("moonshot"));
+        assert_ne!(t.model, "my-model");
     }
 
     #[test]

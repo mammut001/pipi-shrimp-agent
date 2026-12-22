@@ -4,6 +4,7 @@ use unicode_width::UnicodeWidthChar;
 
 /// Truncate to `max` display columns, appending an ellipsis when cut.
 pub fn truncate(s: &str, max: usize) -> String {
+    let s = &s.replace('\t', "    ");
     let total: usize = s.chars().map(|c| c.width().unwrap_or(0)).sum();
     if total <= max {
         return s.to_string();

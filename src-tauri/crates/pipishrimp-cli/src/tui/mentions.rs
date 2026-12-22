@@ -65,15 +65,19 @@ pub fn mentioned(text: &str, cwd: &Path) -> Vec<(String, PathBuf)> {
         let Some(raw) = word.strip_prefix('@') else {
             continue;
         };
-        let raw = raw.trim_end_matches([',', '.', ';', ':', ')', '!', '?', '"', '\'']);
-        if raw.is_empty() {
-            continue;
-        }
-        let expanded = match raw.strip_prefix("~/") {
-            Some(rest) => dirs::home_dir().map(|h| h.join(rest)),
-            None => Some(cwd.join(raw)),
-        };
-        let Some(path) = expanded.filter(|p| p.exists()) else {
+        // The whole word first (a name may hold full-width characters), then up to the first
+        // full-width punctuation: Chinese text has no space after it.
+        let cut = word[1..]
+            .split([
+                '，', '。', '；', '：', '！', '？', '、', '）', '」', '』', '】', '》', '”', '’',
+            ])
+            .next()
+            .unwrap_or_default();
+        let found = [raw, cut].into_iter().find_map(|w| {
+            let w = trim_ascii_tail(w);
+            existing(w, cwd).map(|p| (w, p))
+        });
+        let Some((raw, path)) = found else {
             continue;
         };
         if out.iter().any(|(r, _)| r == raw) {
@@ -85,6 +89,21 @@ pub fn mentioned(text: &str, cwd: &Path) -> Vec<(String, PathBuf)> {
         }
     }
     out
+}
+
+fn trim_ascii_tail(word: &str) -> &str {
+    word.trim_end_matches([',', '.', ';', ':', ')', '!', '?', '"', '\''])
+}
+
+fn existing(raw: &str, cwd: &Path) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    let path = match raw.strip_prefix("~/") {
+        Some(rest) => dirs::home_dir()?.join(rest),
+        None => cwd.join(raw),
+    };
+    path.exists().then_some(path)
 }
 
 /// The message with the mentioned files' contents appended.
@@ -201,6 +220,26 @@ mod tests {
             "{out}"
         );
         assert_eq!(expand("no mentions here", d.path()), "no mentions here");
+    }
+
+    #[test]
+    fn full_width_punctuation_ends_a_mention() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.rs"), "").unwrap();
+        std::fs::write(d.path().join("注，一.txt"), "").unwrap();
+        let names = |t: &str| -> Vec<String> {
+            mentioned(t, d.path()).into_iter().map(|(r, _)| r).collect()
+        };
+        for t in [
+            "看一下 @main.rs，解释这个函数",
+            "解释 @main.rs。",
+            "（见 @main.rs）。",
+            "@main.rs)。 @main.rs",
+        ] {
+            assert_eq!(names(t), ["main.rs"], "{t}");
+        }
+        // A real name with full-width punctuation is kept whole.
+        assert_eq!(names("@注，一.txt"), ["注，一.txt"]);
     }
 
     #[test]

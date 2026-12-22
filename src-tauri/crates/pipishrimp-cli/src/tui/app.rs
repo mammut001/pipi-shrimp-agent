@@ -746,6 +746,15 @@ fn run_user_shell(
 /// Most bytes of one `!command` output kept for display.
 const SHELL_OUTPUT_MAX: usize = 20_000;
 
+/// Put `text`, which was not sent, back into an empty input.
+fn restore_draft(chat: &mut ChatState, text: &str) {
+    if chat.input.is_empty() {
+        chat.input.set(text);
+        // No completion popup over the restored draft.
+        chat.menu_ui.dismissed = Some(text.to_string());
+    }
+}
+
 /// [`send_user_turn`] that says whether the turn was sent.
 async fn try_send_user_turn(
     chat: &mut ChatState,
@@ -1013,7 +1022,12 @@ pub(crate) fn session_lines(
 /// Switch to a resumed session and show where the conversation stopped.
 fn apply_resume(chat: &mut ChatState, r: crate::client::ResumeInfo) {
     if let Some(old) = chat.empty_new_session.take() {
-        chat.discard.push(old);
+        // The id typed may have been a prefix of the open session's.
+        if old == r.session_id {
+            chat.empty_new_session = Some(old);
+        } else {
+            chat.discard.push(old);
+        }
     }
     chat.reset_session(r.session_id.clone());
     chat.notice(format!(
@@ -1222,16 +1236,34 @@ async fn handle_action(
         }
         Action::Offer(effect) => handle_offer_effect(effect, chat, client, svc).await,
         Action::OrchSync(s) => sync_orchestrator(chat, client.as_ref(), &s).await,
-        Action::Submit(text) => send_user_turn(chat, client, &text, &text).await,
+        Action::Submit(text) => {
+            // Nothing to send to: the message stays in the input (and in Up) to send again.
+            if client.is_none() || chat.session_id.is_none() {
+                chat.history.push(&text);
+                restore_draft(chat, &text);
+            }
+            send_user_turn(chat, client, &text, &text).await
+        }
         Action::Steer(text) => {
+            // `@path` is only expanded when a turn is sent: such a message waits for the next one.
+            let cwd = chat
+                .cwd
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_default();
+            let mentions = !super::mentions::mentioned(&text, &cwd).is_empty();
             // A goal turn's answer is checked for "GOAL MET": a follow-up in the same turn would
             // hide it, so during a goal messages wait in the queue.
-            let accepted = chat.goal.is_none()
+            let accepted = !mentions
+                && chat.goal.is_none()
                 && match (client.as_ref(), chat.session_id.clone()) {
                 (Some(c), Some(sid)) => c.turn_inject(&sid, &text).await.unwrap_or(false),
                 _ => false,
             };
             chat.steered(text, accepted);
+            if mentions {
+                chat.notice("queued: sent with its attachment when the turn ends");
+            }
         }
         Action::Shell(cmd) => {
             let dir = chat
@@ -1313,6 +1345,16 @@ async fn handle_action(
                         chat.notice("agents panel hidden (/agents shows it again)");
                     }
                 }
+            }
+            // Saving a provider starts a new session: the running turn or workers would be
+            // left behind, as with /new. (Workers of a lost core do not count.)
+            Command::Provider if chat.busy => chat.notice(
+                "a turn is running: cancel it (Esc or Ctrl-C) or wait, then switch sessions",
+            ),
+            Command::Provider if client.is_some() && chat.agents.running_count() > 0 => {
+                chat.notice(
+                    "workers are still running: wait for them or stop them in the agents view, then switch sessions",
+                )
             }
             Command::Provider => *mode = Mode::Onboard(Box::new(OnboardState::from_process_env())),
             Command::Retry => {
@@ -1416,6 +1458,7 @@ async fn handle_action(
                 if let Some(exp) = chat.context.plugins().expand_command(&t) {
                     if chat.busy {
                         chat.notice("a turn is in progress (Ctrl-C to cancel)");
+                        restore_draft(chat, &t);
                     } else {
                         chat.notice(exp.notice);
                         send_user_turn(chat, client, &t, &exp.prompt).await;
@@ -1445,6 +1488,7 @@ async fn handle_action(
             Command::Goal(Some(text)) => {
                 if chat.busy {
                     chat.notice("a turn is in progress (Ctrl-C to cancel)");
+                    restore_draft(chat, &format!("/goal {text}"));
                 } else {
                     chat.goal = Some(super::state::GoalState { text: text.clone(), turns: 1 });
                     let prompt = crate::goal::first_prompt(None, &text);
@@ -1575,6 +1619,10 @@ async fn handle_action(
                         chat.notice(
                             "workers are still running: wait for them or stop them in the agents view, then switch sessions",
                         )
+                    }
+                    // Resuming an empty current session would discard the session itself.
+                    Command::Resume(id) if chat.session_id.as_deref() == Some(id.as_str()) => {
+                        chat.notice("already in this session")
                     }
                     Command::Resume(id) => {
                         match c.session_resume(&id).await {
@@ -2385,5 +2433,123 @@ mod resume_folder_tests {
         let gone = t.path().join("gone");
         let e = session_folder_move(gone.to_str().unwrap(), &b).unwrap_err();
         assert!(e.contains("cannot be opened"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod lost_input_tests {
+    use super::*;
+    use crate::onboarding::secrets::MemorySecretStore;
+    use crate::tui::state::Block;
+
+    async fn act(
+        action: Action,
+        chat: &mut ChatState,
+        client: &mut Option<Client>,
+        events: &mut Option<EventRx>,
+    ) -> Mode {
+        let dir = tempfile::tempdir().unwrap();
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
+        let mut mode = Mode::Chat;
+        let svc = Services {
+            installer: Arc::new(NoInstaller),
+            offer_tx: mpsc::unbounded_channel().0,
+            int_tx: mpsc::unbounded_channel().0,
+            research: Arc::new(std::sync::Mutex::new(None)),
+        };
+        handle_action(
+            action,
+            chat,
+            client,
+            events,
+            &mut mode,
+            &crate::demo::DemoLauncher { speed: 0.0 },
+            &MemorySecretStore::default(),
+            &svc,
+        )
+        .await;
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
+        mode
+    }
+
+    fn noticed(chat: &ChatState, what: &str) -> bool {
+        chat.blocks
+            .iter()
+            .any(|b| matches!(b, Block::Notice(t) if t.contains(what)))
+    }
+
+    #[tokio::test]
+    async fn resuming_the_current_session_keeps_it() {
+        let launcher = crate::demo::DemoLauncher { speed: 0.0 };
+        let mut chat = ChatState::default();
+        let (mut client, mut events) = (None, None);
+        let dir = tempfile::tempdir().unwrap();
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
+        connect(&launcher, &mut chat, &mut client, &mut events, None).await;
+        let id = chat.session_id.clone().unwrap();
+        let resume = Action::Command(Command::Resume(id.clone()));
+        act(resume, &mut chat, &mut client, &mut events).await;
+        assert!(noticed(&chat, "already in this session"));
+        assert!(chat.discard.is_empty());
+        assert_eq!(chat.empty_new_session, Some(id.clone()));
+
+        // Reached by an id prefix, so only the core's answer names the session.
+        let info = crate::client::ResumeInfo {
+            session_id: id.clone(),
+            message_count: 0,
+            recent: vec![],
+            session: None,
+        };
+        apply_resume(&mut chat, info);
+        assert!(chat.discard.is_empty());
+        assert_eq!(chat.empty_new_session, Some(id));
+    }
+
+    #[tokio::test]
+    async fn provider_is_refused_while_a_turn_runs() {
+        let mut chat = ChatState {
+            busy: true,
+            ..Default::default()
+        };
+        let provider = Action::Command(Command::Provider);
+        let mode = act(provider, &mut chat, &mut None, &mut None).await;
+        assert!(matches!(mode, Mode::Chat));
+        assert!(noticed(&chat, "a turn is running"));
+    }
+
+    #[tokio::test]
+    async fn a_message_that_cannot_be_sent_stays_in_the_input() {
+        let mut chat = ChatState::default();
+        let submit = Action::Submit("a long first message".into());
+        act(submit, &mut chat, &mut None, &mut None).await;
+        assert_eq!(chat.input.text(), "a long first message");
+        assert_eq!(chat.history.entries(), ["a long first message"]);
+    }
+
+    #[tokio::test]
+    async fn a_steered_mention_waits_to_be_attached() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("spec.md"), "x").unwrap();
+        let mut chat = ChatState {
+            busy: true,
+            cwd: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let steer = Action::Steer("follow @spec.md".into());
+        act(steer, &mut chat, &mut None, &mut None).await;
+        assert_eq!(chat.queued, ["follow @spec.md"]);
+        assert!(noticed(&chat, "sent with its attachment"));
+    }
+
+    #[tokio::test]
+    async fn a_goal_typed_during_a_turn_goes_back_to_the_input() {
+        let mut chat = ChatState {
+            busy: true,
+            ..Default::default()
+        };
+        let goal = Action::Command(Command::Goal(Some("all tests pass".into())));
+        act(goal, &mut chat, &mut None, &mut None).await;
+        assert_eq!(chat.input.text(), "/goal all tests pass");
+        assert!(chat.goal.is_none());
     }
 }

@@ -27,7 +27,8 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 pub fn wrap_text(s: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut out = Vec::new();
-    for raw in s.split('\n') {
+    // A tab has no width here but takes a cell on screen, where it is drawn as U+FFFD.
+    for raw in s.replace('\t', "    ").split('\n') {
         let mut cur = String::new();
         let mut w = 0;
         for ch in raw.chars() {
@@ -63,7 +64,7 @@ fn wrap_text_limited(s: &str, width: usize, max_lines: usize) -> (Vec<String>, u
         }
         let mut cur = String::new();
         let mut w = 0;
-        for ch in raw.chars() {
+        for ch in raw.replace('\t', "    ").chars() {
             let cw = ch.width().unwrap_or(0);
             if w + cw > width {
                 out.push(std::mem::take(&mut cur));
@@ -1210,6 +1211,17 @@ mod tests {
         s.blocks.push(Block::Notice("new tail line".into()));
         dump(&s, 40, 12);
         assert_eq!(s.scroll.get(), 5 + (s.last_total.get() - before));
+    }
+
+    #[test]
+    fn tabs_are_expanded_before_wrapping_and_truncating() {
+        assert_eq!(wrap_text("a\tbc", 5), ["a    ", "bc"]);
+        assert_eq!(
+            wrap_text_limited("\tx", 10, 2),
+            (vec!["    x".to_string()], 0, false)
+        );
+        assert_eq!(truncate("a\tb", 10), "a    b");
+        assert_eq!(truncate("a\tbcd", 6), "a    …");
     }
 
     #[test]
