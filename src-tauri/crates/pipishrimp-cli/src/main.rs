@@ -1612,7 +1612,7 @@ mod tests {
     #[test]
     fn run_json_usage_errors_print_one_result_record() {
         let parse_out = |args: &[&str]| {
-            let err = Cli::try_parse_from(args).unwrap_err();
+            let err = Cli::try_parse_from(args).err().unwrap();
             let owned: Vec<String> = args.iter().copied().map(str::to_owned).collect();
             let mut buf = Vec::new();
             let code = finish_parse_error_with(&owned, &err, &mut buf);
