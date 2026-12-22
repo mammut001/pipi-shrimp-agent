@@ -292,6 +292,10 @@ fn classify(line: &str) -> Parsed {
     {
         return parsed;
     }
+    // Not one of the stream shapes, but the object carries an error of its own.
+    if let Some(text) = object_error_message(&value) {
+        return Parsed::Known(vec![AgentEvent::Retry(text)]);
+    }
     Parsed::Unknown
 }
 
@@ -323,6 +327,9 @@ fn classify_type(typ: &str, value: &Value) -> Option<Parsed> {
         "user" => Parsed::Known(content_events(value, false)),
         "assistant" => Parsed::Known(content_events(value, true)),
         "thinking" => Parsed::Known(vec![]),
+        "error" => Parsed::Known(vec![AgentEvent::Retry(
+            agent_error_text(value).unwrap_or_default(),
+        )]),
         "tool_call" => Parsed::Known(tool_call_events(value)),
         "retry" => Parsed::Known(vec![AgentEvent::Retry(retry_message(value))]),
         "result" => {
@@ -347,6 +354,11 @@ fn step_events(value: &Value) -> Vec<AgentEvent> {
     // A subagent is work in flight, same as a tool. user_input and the other types are not.
     if step_type == "tool" || step_type == "subagent" {
         events.extend(agy_tool(step));
+    }
+    // An error step is the agent (`step_type` "error", state ERROR), not tool output.
+    // The message has to be a retry, or the raw JSON is mistaken for what it said.
+    if step_type == "error" {
+        events.extend(agent_error_text(step).map(AgentEvent::Retry));
     }
     events
 }
@@ -540,6 +552,35 @@ fn first_detail(map: &serde_json::Map<String, Value>) -> String {
         }
     }
     String::new()
+}
+
+/// `type: error` with `message`, or `error` as a string, or `error.message`.
+fn agent_error_text(value: &Value) -> Option<String> {
+    if let Some(text) = value
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(cut_start(text, DETAIL_CAP));
+    }
+    let err = value.get("error")?;
+    if let Some(text) = err.as_str().filter(|s| !s.is_empty()) {
+        return Some(cut_start(text, DETAIL_CAP));
+    }
+    let text = err
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    Some(cut_start(text, DETAIL_CAP))
+}
+
+/// An object that is not a known event, with `error: { message }`.
+fn object_error_message(value: &Value) -> Option<String> {
+    let text = value
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    Some(cut_start(text, DETAIL_CAP))
 }
 
 fn retry_message(value: &Value) -> String {
@@ -1566,6 +1607,54 @@ mod tests {
                 ok: true,
                 text: "done".into(),
             }]
+        );
+    }
+
+    #[test]
+    fn an_agy_error_step_and_an_error_object_are_retries() {
+        let step = r#"{"event":"step_update","step_update":{"step_index":1,"state":"ERROR","step_type":"error","message":"quota exceeded, resets in 2 hours"}}"#;
+        assert_eq!(
+            parse_line(step),
+            vec![AgentEvent::Retry(
+                "quota exceeded, resets in 2 hours".into(),
+            )]
+        );
+        let mut state = StreamState::default();
+        state.push_line(step);
+        assert!(state.saw_events());
+        assert_eq!(state.final_text(), "quota exceeded, resets in 2 hours");
+        assert_eq!(state.finished(), None);
+
+        // A tool that ends ERROR is the tool finishing, not the agent's words.
+        let tool_error = r#"{"event":"step_update","step_update":{"step_index":1,"state":"ERROR","step_type":"tool","tool_name":"run_command","message":"quota exceeded","tool_info":{"parameters":{"CommandLine":"false"}}}}"#;
+        assert_eq!(
+            parse_line(tool_error),
+            vec![
+                AgentEvent::ToolStarted {
+                    id: "1".into(),
+                    name: "run_command".into(),
+                    detail: "false".into(),
+                },
+                AgentEvent::ToolFinished { id: "1".into() },
+            ]
+        );
+
+        assert_eq!(
+            parse_line(r#"{"type":"error","message":"quota exceeded"}"#),
+            vec![AgentEvent::Retry("quota exceeded".into())]
+        );
+        assert_eq!(
+            parse_line(r#"{"type":"error","error":{"message":"try again"}}"#),
+            vec![AgentEvent::Retry("try again".into())]
+        );
+        assert_eq!(
+            parse_line(r#"{"error":{"message":"rate limit reached"}}"#),
+            vec![AgentEvent::Retry("rate limit reached".into())]
+        );
+        // A message that is not on an error is not the agent's words.
+        assert_eq!(
+            parse_line(r#"{"message":"quota exceeded"}"#),
+            vec![AgentEvent::Other]
         );
     }
 }

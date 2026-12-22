@@ -106,15 +106,16 @@ fn attach_last_error(mut packet: String, stderr: &str) -> String {
 }
 
 /// Texts the agent itself said on one stdout line: assistant text, a retry, or the final answer.
-/// A line that is not an event is kept as itself. Tool calls are not the agent's words.
+/// A line that is not a JSON object is kept as itself. A known event with nothing to say
+/// (the echoed prompt, thinking, a shell moved to the background) is not: its raw JSON
+/// would make the task text look like the agent's own words. Tool calls are not either.
 fn spoken_on_line(line: &str) -> Vec<String> {
     let events = parse_line(line);
     if events.is_empty() {
-        return if line.is_empty() {
-            Vec::new()
-        } else {
-            vec![line.to_string()]
-        };
+        if line.is_empty() || json_object_line(line) {
+            return Vec::new();
+        }
+        return vec![line.to_string()];
     }
     let mut texts = Vec::new();
     for event in events {
@@ -1712,7 +1713,26 @@ mod tests {
         let agy_tool = r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"output":"quota exceeded","parameters":{"CommandLine":"echo hi"}}}}"#;
         assert!(spoken_on_line(agy_tool).is_empty(), "{agy_tool}");
         let err = r#"{"event":"step_update","step_update":{"step_index":1,"state":"ERROR","step_type":"error","message":"quota exceeded, resets in 2 hours"}}"#;
-        assert_eq!(spoken_on_line(err), vec![err.to_string()]);
+        assert_eq!(
+            spoken_on_line(err),
+            vec!["quota exceeded, resets in 2 hours".to_string()]
+        );
+        let user = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"429 quota exhaustive"}]}}"#;
+        assert!(spoken_on_line(user).is_empty(), "{user}");
+        let thinking = r#"{"type":"thinking","text":"quota exceeded"}"#;
+        assert!(spoken_on_line(thinking).is_empty(), "{thinking}");
+        let system = r#"{"type":"system","subtype":"status"}"#;
+        assert!(spoken_on_line(system).is_empty(), "{system}");
+        let background = r#"{"type":"tool_call","subtype":"completed","call_id":"s","tool_call":{"shellToolCall":{"args":{"command":"sleep 20"},"result":{"success":{"stdout":"usage limit reached"},"isBackground":true}}}}"#;
+        assert!(spoken_on_line(background).is_empty(), "{background}");
+        assert_eq!(
+            spoken_on_line(r#"{"type":"error","message":"quota exceeded"}"#),
+            vec!["quota exceeded".to_string()]
+        );
+        assert_eq!(
+            spoken_on_line(r#"{"error":{"message":"rate limit reached"}}"#),
+            vec!["rate limit reached".to_string()]
+        );
         assert_eq!(
             spoken_on_line(r#"{"type":"retry","message":"rate limit reached"}"#),
             vec!["rate limit reached".to_string()]
