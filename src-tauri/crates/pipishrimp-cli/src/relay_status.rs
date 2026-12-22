@@ -7,10 +7,20 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::Path;
 
-use pipishrimp_core::external::git;
+use pipishrimp_core::external::git as git_in_repo;
 use serde_json::{json, Value};
 
 use crate::relay_log::{ago, alive, compact_duration, now, one_line, pick_run, runs, RunPick};
+
+/// Git in a worktree an agent may be using. `--no-optional-locks` is the first argument we pass
+/// (the shared helper puts its own `-c` name and email before that), still ahead of the
+/// subcommand, so `status` does not take `index.lock` and make the agent's git commands fail.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let mut full = Vec::with_capacity(args.len() + 1);
+    full.push("--no-optional-locks");
+    full.extend_from_slice(args);
+    git_in_repo(dir, &full)
+}
 
 /// `pipishrimp relay-status`. Exit 0 when the report was printed (including "nothing is running"),
 /// 1 when an id matches nothing or more than one run.
@@ -87,7 +97,16 @@ fn view(root: &Path, run: &Value) -> View {
         _ => clock,
     };
     let elapsed = elapsed_end.saturating_sub(started_at);
-    let (stage, agent, model, quiet, action, tools, stage_started, action_since) = match &live {
+    let (
+        mut stage,
+        mut agent,
+        mut model,
+        mut quiet,
+        mut action,
+        mut tools,
+        mut stage_started,
+        mut action_since,
+    ) = match &live {
         Some(live) => (
             live["stage"].as_u64().unwrap_or(0),
             live["agent"].as_str().map(str::to_string),
@@ -112,6 +131,25 @@ fn view(root: &Path, run: &Value) -> View {
             )
         }
     };
+    // The agent has stopped: `live.json` is gone, but `stageN.events.jsonl` is already there
+    // and the stage is not in `run.json` yet. That window is the commit and the acceptance
+    // command, which can take minutes. Without this, stage 1 looks like "still starting".
+    let pending = live
+        .is_none()
+        .then(|| event_stage(&dir))
+        .flatten()
+        .filter(|n| *n > stage);
+    if let Some(n) = pending {
+        stage = n;
+        let (name, chain_model) = chain_slot(run, n);
+        agent = name;
+        model = chain_model;
+        quiet = None;
+        action = None;
+        tools = None;
+        stage_started = None;
+        action_since = None;
+    }
     let chain_len = run["chain"]
         .as_array()
         .map(|c| c.len() as u64)
@@ -158,6 +196,63 @@ fn read_live(dir: &Path) -> Option<Value> {
     let text = std::fs::read_to_string(dir.join("live.json")).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
     v.is_object().then_some(v)
+}
+
+/// Highest `stageN.events.jsonl` in the run directory. `None` when a stage has not started.
+fn event_stage(dir: &Path) -> Option<u64> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<u64> = None;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("stage") else {
+            continue;
+        };
+        let Some(n) = rest.strip_suffix(".events.jsonl") else {
+            continue;
+        };
+        let Ok(n) = n.parse::<u64>() else {
+            continue;
+        };
+        if n == 0 {
+            continue;
+        }
+        best = Some(best.map_or(n, |b| b.max(n)));
+    }
+    best
+}
+
+/// Chain entries are `agent` or `agent:model`. A stage past the chain is the last agent, retried.
+fn chain_slot(run: &Value, stage: u64) -> (Option<String>, Option<String>) {
+    let Some(chain) = run["chain"].as_array() else {
+        return (None, None);
+    };
+    if chain.is_empty() || stage == 0 {
+        return (None, None);
+    }
+    let idx = (stage as usize - 1).min(chain.len() - 1);
+    let Some(entry) = chain.get(idx).and_then(Value::as_str) else {
+        return (None, None);
+    };
+    let entry = entry.trim();
+    let (name, model) = match entry.split_once(':') {
+        Some((name, model)) => (name.trim(), model.trim()),
+        None => (entry, ""),
+    };
+    (
+        if name.is_empty() {
+            None
+        } else {
+            Some(name.to_string())
+        },
+        if model.is_empty() {
+            None
+        } else {
+            Some(model.to_string())
+        },
+    )
 }
 
 fn state_word(run: &Value) -> &'static str {
@@ -742,5 +837,97 @@ mod tests {
         std::fs::write(sub.join("a.txt"), "a\n").unwrap();
         std::fs::write(sub.join("b.txt"), "b\n").unwrap();
         assert_eq!(files_changed(&dir.path().to_string_lossy(), ""), 2);
+    }
+
+    #[test]
+    fn status_git_does_not_take_the_index_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]);
+        std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        git(dir.path(), &["add", "a.txt"]);
+        git(
+            dir.path(),
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--no-verify",
+                "-m",
+                "base",
+            ],
+        );
+        let base = git(dir.path(), &["rev-parse", "HEAD"]);
+        let base = base.trim();
+        assert!(base.len() >= 7, "{base}");
+        std::fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+        // Held by the agent. `status` must not wait on it or replace it.
+        let lock = dir.path().join(".git/index.lock");
+        std::fs::write(&lock, "held\n").unwrap();
+        assert_eq!(files_changed(&dir.path().to_string_lossy(), base), 1);
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "held\n");
+        let listed = git(
+            dir.path(),
+            &["status", "--porcelain", "--untracked-files=all"],
+        );
+        assert!(
+            !listed.contains("index.lock") && !listed.to_lowercase().contains("unable to create"),
+            "{listed}"
+        );
+    }
+
+    #[test]
+    fn after_the_agent_stops_status_says_it_is_checking_the_result() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(
+            root.path(),
+            "relay/5-1-0",
+            meta("while accepting", "/no/such/worktree"),
+        )
+        .unwrap();
+        {
+            let mut stage = log.start_stage(1, "cursor-agent", Some("gpt"));
+            stage.line("{}", Some("shell: cargo test"), 4);
+            let mut out = Vec::new();
+            assert_eq!(show(&mut out, root.path(), Some("relay-5-1-0"), false), 0);
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains("shell: cargo test"), "{text}");
+        }
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, root.path(), Some("relay-5-1-0"), false), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("doing    checking the result"), "{text}");
+        assert!(text.contains("stage 1/2 cursor-agent"), "{text}");
+        assert!(!text.contains("shell:"), "{text}");
+        assert!(!text.contains("starting:"), "{text}");
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, root.path(), Some("relay-5-1-0"), true), 0);
+        let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
+        assert!(rows[0]["last_action"].is_null(), "{rows:?}");
+        assert!(rows[0]["model"].is_null(), "{rows:?}");
+        assert!(rows[0]["tool_calls"].is_null(), "{rows:?}");
+        assert_eq!(rows[0]["stage"], 1);
+        assert_eq!(rows[0]["agent"], "cursor-agent");
+    }
+
+    #[test]
+    fn a_killed_relay_keeps_the_action_in_live_json() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(
+            root.path(),
+            "relay/5-2-0",
+            meta("killed mid command", "/no/such/worktree"),
+        )
+        .unwrap();
+        let mut stage = log.start_stage(1, "agy", None);
+        stage.line("{}", Some("shell: cargo test"), 2);
+        // A killed process does not run Drop, so the last action stays on disk.
+        std::mem::forget(stage);
+        assert!(log.dir().join("live.json").is_file());
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, root.path(), Some("relay-5-2-0"), false), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("shell: cargo test"), "{text}");
+        assert!(!text.contains("checking the result"), "{text}");
     }
 }

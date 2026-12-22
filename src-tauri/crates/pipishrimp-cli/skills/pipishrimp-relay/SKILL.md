@@ -29,24 +29,27 @@ pipishrimp relay - --chain agy,grok:grok-4.7 --stage-timeout 2400 \
 Run it in the background. `agy`, `cursor-agent` and `grok` print one JSON event per line while they work, so a
 live run shows what the agent is doing. `claude` prints nothing until it finishes, so the idle limit does not apply
 to it. `pipishrimp relay-status` (a run id, or none for every current relay; `--json`) shows what each agent is
-doing, how long it has been quiet, and files changed so far. relay makes its own worktree and branch `relay/<id>`,
+doing, how long it has been quiet, and files changed so far. After the agent stops, status says "checking the
+result" while relay commits and runs `--accept`. relay makes its own worktree and branch `relay/<id>`,
 runs each agent in turn, runs `--accept` after every stage, and commits what the agent left. Your own branch is
 never touched. The log ends with `Accepted. Review: git diff <base>..<branch>` and `Keep it: git merge <branch>`,
 or `Accepted, but check these first:` when the pass needs a look (below).
 
 - **Prompt:** say what to change and where, what must not change, and "do not commit, work only in the current
-  directory" (relay commits). Tasks over 100,000 bytes are refused.
+  directory" (relay commits). Tell the agent that nobody can approve commands: avoid `rm -rf`, temp directories
+  and anything outside the worktree. Tasks over 100,000 bytes are refused.
 - **`--accept` is the authority.** Make it follow the task text exactly (a build, a test command, a `grep`). A check
   that is stricter than the task makes the next agent bend the spec to pass it. `--accept` runs once before any
   agent: if it already passes, or cannot run, fix the command first. In 30 real runs, 8 checks passed before any
   work. Include something only the finished task makes true (a new name with `grep`, a new test) next to the build.
 - **Time limits.** `--stage-timeout` (default 900 s) is still the hard limit. `--idle-timeout` (default 600 s, `0`
   turns it off) stops an agent that prints events when no event arrives for that long and no command it started is
-  still running. A long build the agent started keeps the stage alive. Stderr does not count as activity. On that
-  stop, the next agent takes over, and the last agent in the chain is tried once more. Of those 30 runs, 29 used a
-  chain of one agent, so a hang had nobody to take over: name a second agent when one is installed. Set
-  `--stage-timeout` for the size of the task. The median real task took 16 minutes, so the default 900 s is too
-  short for a medium feature: 2400 is a sensible value now that a hang is caught earlier.
+  still running. A long build the agent started keeps the stage alive. Stderr does not count as activity. An agent
+  that ends without a final answer (for example it asked for a command nobody can approve) is treated like a silent
+  one. On that stop, the next agent takes over, or the last agent is tried once more, only when the check does not
+  already pass. Of those 30 runs, 29 used a chain of one agent, so a hang had nobody to take over: name a second
+  agent when one is installed. Set `--stage-timeout` for the size of the task. The median real task took 16 minutes,
+  so the default 900 s is too short for a medium feature: 2400 is a sensible value now that a hang is caught earlier.
 - **Models:** `--chain agy:gemini-helium-high,claude:claude-sonnet-5-5,grok:grok-4.7` picks a model per agent.
   relay runs `grok` with `--permission-mode auto --sandbox workspace`. A bare `claude` stage can fail with
   "issue with the selected model": name one. `agy models` lists agy models.
@@ -55,8 +58,9 @@ or `Accepted, but check these first:` when the pass needs a look (below).
 
 ## After the run
 1. `pipishrimp relay-log last` shows each stage, how long it took, how many files changed, and the end of failed
-   logs. A run is shown as running, interrupted, or accepted, with `!` when that pass still needs a check. A stage
-   that failed in seconds with no files may be an agent out of usage; the stage line says so when it can tell.
+   logs. With no id, `relay-log` lists a run as running, interrupted, unfinished, accepted, accepted (!), or not
+   accepted. A stage that failed in seconds with no files may be an agent out of usage; the stage line says so
+   when it can tell.
 2. Act on every line of `Accepted, but check these first:`. The check already passed before any agent ran: verify
    by hand. The agent was cut off while still working: read the diff for missing parts and run a follow-up round.
    No file changed: the check proved nothing; tighten it. The same reasons are `cautions` in `run.json`.
@@ -65,6 +69,10 @@ or `Accepted, but check these first:` when the pass needs a look (below).
    branch), a symlink leaving the repo, a file over 10 MB, a git repository inside the project.
 4. Run the project's real tests yourself. Then `git merge relay/<id>`.
 5. Clean up when done: `pipishrimp relay-clean` previews, `--yes` removes old worktrees and empty branches.
+   The newest 30 runs are kept in full. Older runs whose worktree is still there keep only `run.json` until
+   relay-clean removes the worktree (the record then goes at the next relay); at most 500 records are kept.
+   A run that may still be going is kept past that (its process is alive, or it is unfinished, its process
+   cannot be checked, and it started less than 2 days ago). `stageN.events.jsonl` keeps the first 8 MiB.
 
 ## Follow-up round
 `git merge --ff-only relay/<id>` into your branch first, then run relay again with a prompt describing only the

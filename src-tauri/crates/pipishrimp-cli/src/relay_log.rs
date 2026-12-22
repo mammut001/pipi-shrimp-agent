@@ -6,20 +6,29 @@
 //! stderr) and `stageN.accept.log` (what the acceptance command printed after that stage).
 //!
 //! The logs hold the user's task text and whatever the agents printed, so they stay on this machine
-//! (owner-only permissions), each log keeps at most its last 1 MiB, and only the newest
-//! [`KEEP_RUNS`] runs are kept. While a stage is running, `stageN.events.jsonl` collects that
-//! agent's stdout as it arrives (thinking lines left out, at most 8 MiB) and `live.json` says what
-//! it is doing; `live.json` goes away when the stage is recorded or the run finishes. Nothing here
-//! ever makes a relay fail: a log that cannot be written is skipped.
+//! (owner-only permissions), each log keeps at most its last 1 MiB, and the newest [`KEEP_RUNS`]
+//! runs are kept in full. An older run whose worktree is still on disk keeps only `run.json`
+//! (`logs_pruned`) so `relay-clean` can still find it; once that directory is gone the record goes.
+//! At most [`MAX_RUN_RECORDS`] records are kept. While a stage is running, `stageN.events.jsonl`
+//! collects that agent's stdout as it arrives (thinking lines left out, the first 8 MiB) and
+//! `live.json` says what it is doing. `live.json` goes away when the stage handle is dropped, so
+//! status says the result is being checked while relay commits and runs acceptance. A killed relay
+//! does not run that drop, so its `live.json` stays. Nothing here ever makes a relay fail: a log
+//! that cannot be written is skipped.
 
 use pipishrimp_core::external::tail;
 use serde_json::{json, Value};
+use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// How many runs are kept; older ones are deleted when a new run starts.
+/// How many runs are kept in full. Older ones are trimmed when a new run starts.
 pub const KEEP_RUNS: usize = 30;
+/// Hard cap on run records. Past this the oldest go, except a relay that may still be running.
+const MAX_RUN_RECORDS: usize = 500;
+/// An unfinished run with no pid (an older record, or Windows) is kept whole this long.
+const UNKNOWN_ALIVE_KEEP_SECS: u64 = 2 * 86_400;
 /// The most one log file keeps (its end).
 const MAX_LOG_CHARS: usize = 1 << 20;
 /// `stageN.events.jsonl` stops growing once it has reached this. One line that crosses the cap is
@@ -106,10 +115,17 @@ pub struct RunLog {
 
 impl RunLog {
     /// Start a record for run `id`. `meta` is an object that is merged into `run.json`. Returns
-    /// `None` when the directory cannot be made; old runs beyond [`KEEP_RUNS`] are deleted first.
+    /// `None` when the directory cannot be made. Runs beyond [`KEEP_RUNS`] are trimmed first
+    /// (this run takes the last full slot).
     pub fn create(root: &Path, id: &str, meta: Value) -> Option<RunLog> {
         make_private_dir(root).ok()?;
-        prune(root, KEEP_RUNS.saturating_sub(1));
+        // The new record is not in the list yet. Reserving its slot keeps a finished backlog
+        // within [`MAX_RUN_RECORDS`] after this call. A run that may still be going is kept anyway.
+        prune_capped(
+            root,
+            KEEP_RUNS.saturating_sub(1),
+            MAX_RUN_RECORDS.saturating_sub(1),
+        );
         let dir = root.join(id.replace('/', "-"));
         make_private_dir(&dir).ok()?;
         let mut run = json!({
@@ -297,6 +313,15 @@ impl LiveStage {
     }
 }
 
+impl Drop for LiveStage {
+    fn drop(&mut self) {
+        // The agent has stopped. Relay still has to commit and run acceptance, which can take
+        // minutes; leaving `live.json` would keep showing the agent's last action. A killed
+        // relay does not run Drop, so an interrupted run keeps the file. That is wanted.
+        let _ = std::fs::remove_file(&self.live_path);
+    }
+}
+
 /// A thinking delta. `type` is the first key on these streams, so this does not parse the line
 /// and does not drop an assistant line that also carries a thinking block.
 fn is_thinking_line(raw: &str) -> bool {
@@ -339,22 +364,103 @@ pub fn runs(root: &Path) -> Vec<Value> {
     out
 }
 
-/// Delete all but the newest `keep` runs. Only directories that hold a `run.json` are touched.
-/// A run that is still going (its process is alive) is never deleted.
+fn worktree_exists(run: &Value) -> bool {
+    run["worktree"]
+        .as_str()
+        .is_some_and(|path| !path.is_empty() && Path::new(path).is_dir())
+}
+
+/// Still running, or unfinished and we cannot tell, and it started less than two days ago.
+/// A dead process (`alive` is `Some(false)`) is as done as a finished run.
+fn keep_record_whole(run: &Value) -> bool {
+    if run["finished"].as_bool() == Some(true) {
+        return false;
+    }
+    match alive(run) {
+        Some(true) => true,
+        Some(false) => false,
+        None => {
+            let started = run["started"].as_u64().unwrap_or(0);
+            now().saturating_sub(started) < UNKNOWN_ALIVE_KEEP_SECS
+        }
+    }
+}
+
+/// Trim runs past the newest `keep`, up to [`MAX_RUN_RECORDS`].
 fn prune(root: &Path, keep: usize) {
-    for old in runs(root).iter().skip(keep) {
-        if old["finished"].as_bool() != Some(true) && alive(old) == Some(true) {
+    prune_capped(root, keep, MAX_RUN_RECORDS);
+}
+
+/// Like [`prune`], but drop finished records at index `cap` and beyond. `create` passes one less
+/// than [`MAX_RUN_RECORDS`] because it is about to add a record.
+///
+/// A run whose worktree directory is still there keeps `run.json` (with `logs_pruned`) and loses
+/// its logs, so `relay-clean` can still remove the worktree. Once that directory is gone, the
+/// record goes. Already stripped records are left alone apart from that one check. A run that may
+/// still be going is kept whole, even past `cap`. Only directories that hold a `run.json` are
+/// touched.
+fn prune_capped(root: &Path, keep: usize, cap: usize) {
+    for (i, old) in runs(root).iter().enumerate() {
+        if i < keep {
             continue;
         }
-        if let Some(id) = old["id"]
-            .as_str()
-            .filter(|i| !i.is_empty() && !i.contains('/'))
-        {
-            let dir = root.join(id);
-            if dir.join("run.json").is_file() {
-                let _ = std::fs::remove_dir_all(dir);
-            }
+        let Some(id) = old["id"].as_str().filter(|id| {
+            // `/`, `.` and `..` would make `root.join` leave the runs directory.
+            !id.is_empty() && !id.contains('/') && *id != "." && *id != ".."
+        }) else {
+            continue;
+        };
+        let dir = root.join(id);
+        if !dir.join("run.json").is_file() {
+            continue;
         }
+        if keep_record_whole(old) {
+            continue;
+        }
+        if i >= cap {
+            let _ = std::fs::remove_dir_all(&dir);
+            continue;
+        }
+        if old["logs_pruned"].as_bool() == Some(true) {
+            if !worktree_exists(old) {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            continue;
+        }
+        if worktree_exists(old) {
+            strip_logs(&dir, old);
+        } else {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// Delete every file in the run directory except `run.json`, then mark that file.
+fn strip_logs(dir: &Path, run: &Value) {
+    let mut paths = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            if entry.file_name() == OsStr::new("run.json") {
+                continue;
+            }
+            paths.push(entry.path());
+        }
+    }
+    for path in paths {
+        if path.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    let mut kept = run.clone();
+    kept["logs_pruned"] = json!(true);
+    let Ok(text) = serde_json::to_string_pretty(&kept) else {
+        return;
+    };
+    let tmp = dir.join("run.json.tmp");
+    if write_private(&tmp, &text).is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join("run.json"));
     }
 }
 
@@ -468,15 +574,23 @@ pub(crate) fn pick_run<'a>(all: &'a [Value], which: &str) -> RunPick<'a> {
 pub fn show<W: Write>(w: &mut W, root: &Path, which: Option<&str>, json_out: bool) -> i32 {
     let all = runs(root);
     let Some(which) = which else {
+        // Records past the newest KEEP_RUNS still exist when their worktree does. The list
+        // stays short; the count is what tells the user to run relay-clean.
+        let older_with_worktree = all
+            .iter()
+            .skip(KEEP_RUNS)
+            .filter(|r| worktree_exists(r))
+            .count();
         if json_out {
-            let _ = writeln!(w, "{}", Value::Array(all));
+            let listed: Vec<Value> = all.into_iter().take(KEEP_RUNS).collect();
+            let _ = writeln!(w, "{}", Value::Array(listed));
             return 0;
         }
         if all.is_empty() {
             let _ = writeln!(w, "no relay runs recorded yet ({})", root.display());
             return 0;
         }
-        for r in &all {
+        for r in all.iter().take(KEEP_RUNS) {
             let chain = r["chain"]
                 .as_array()
                 .map(|c| {
@@ -494,6 +608,17 @@ pub fn show<W: Write>(w: &mut W, root: &Path, which: Option<&str>, json_out: boo
                 result_word(r),
                 one_line(&chain, usize::MAX),
                 one_line(r["task"].as_str().unwrap_or(""), 50)
+            );
+        }
+        if older_with_worktree > 0 {
+            let (runs_word, have) = if older_with_worktree == 1 {
+                ("run", "has")
+            } else {
+                ("runs", "have")
+            };
+            let _ = writeln!(
+                w,
+                "{older_with_worktree} older {runs_word} still {have} a worktree. `pipishrimp relay-clean` removes them."
             );
         }
         return 0;
@@ -587,7 +712,14 @@ mod tests {
     use super::*;
 
     fn meta(task: &str) -> Value {
-        json!({"task": task, "chain": ["agy"], "accept": "true", "branch": "relay/1-2-0", "base": "abc", "worktree": "/w"})
+        json!({
+            "task": task,
+            "chain": ["agy"],
+            "accept": "true",
+            "branch": "relay/1-2-0",
+            "base": "abc",
+            "worktree": "/no/such/worktree",
+        })
     }
 
     #[test]
@@ -860,7 +992,7 @@ mod tests {
         live.line("two", Some("shell: cargo test"), 4);
         let v = read_json(&log.dir().join("live.json"));
         assert_eq!(v["tool_calls"].as_u64(), Some(4));
-        assert!(v["last_event"].as_u64().unwrap() >= first + 1);
+        assert!(v["last_event"].as_u64().unwrap() > first);
     }
 
     #[test]
@@ -1002,7 +1134,7 @@ mod tests {
         );
         let v = read_json(&path);
         assert_eq!(v["action_since"].as_u64(), Some(since));
-        assert!(v["last_event"].as_u64().unwrap() >= since + 1);
+        assert!(v["last_event"].as_u64().unwrap() > since);
         assert_eq!(v["tool_calls"].as_u64(), Some(4));
         let nested = r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hidden"}]}}"#;
         live.line(nested, Some("edit: src/a.rs"), 5);
@@ -1020,5 +1152,342 @@ mod tests {
         let v = read_json(&path);
         assert!(v["action_since"].as_u64().unwrap() > since);
         assert_eq!(v["last_action"], "edit: src/a.rs");
+    }
+
+    #[test]
+    fn dropping_the_stage_removes_live_json_and_a_killed_relay_keeps_it() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(root.path(), "relay/2-9-0", meta("t")).unwrap();
+        let live_path = log.dir().join("live.json");
+        let events = log.dir().join("stage1.events.jsonl");
+        {
+            let mut live = log.start_stage(1, "agy", None);
+            live.line("x", Some("shell: cargo test"), 1);
+            assert!(live_path.is_file());
+        }
+        assert!(
+            !live_path.exists(),
+            "drop removes live.json so status says the result is being checked"
+        );
+        assert!(events.is_file(), "events stay; only live.json is the stage handle");
+
+        let live = log.start_stage(2, "agy", None);
+        assert!(log.dir().join("live.json").is_file());
+        // A killed relay does not run Drop.
+        std::mem::forget(live);
+        assert!(log.dir().join("live.json").is_file());
+        assert!(log.dir().join("stage2.events.jsonl").is_file());
+    }
+
+    fn write_run(
+        root: &Path,
+        id: &str,
+        started: u64,
+        worktree: &str,
+        finished: bool,
+        pid: Option<u64>,
+        logs_pruned: bool,
+    ) {
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut v = json!({
+            "id": id,
+            "started": started,
+            "finished": finished,
+            "accepted": Value::Null,
+            "stages": [],
+            "worktree": worktree,
+            "task": "t",
+            "chain": ["agy"],
+            "branch": format!("relay/{id}"),
+            "repo": "/repo",
+            "base": "abc",
+        });
+        if let Some(pid) = pid {
+            v["pid"] = json!(pid);
+        }
+        if logs_pruned {
+            v["logs_pruned"] = json!(true);
+        }
+        std::fs::write(dir.join("run.json"), serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn prune_strips_logs_when_the_worktree_remains_and_drops_the_record_when_it_is_gone() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let wt_s = wt.path().to_string_lossy().to_string();
+        write_run(root.path(), "old-kept", 1, &wt_s, true, None, false);
+        let old = root.path().join("old-kept");
+        std::fs::write(old.join("stage1.agent.log"), "secret").unwrap();
+        std::fs::write(old.join("stage1.events.jsonl"), "{}\n").unwrap();
+        std::fs::write(old.join("live.json"), "{}").unwrap();
+        for i in 0..KEEP_RUNS {
+            write_run(
+                root.path(),
+                &format!("new-{i:02}"),
+                100 + i as u64,
+                "/no/such",
+                true,
+                None,
+                false,
+            );
+        }
+        prune(root.path(), KEEP_RUNS);
+        let v = read_json(&old.join("run.json"));
+        assert_eq!(v["logs_pruned"], true);
+        assert!(!old.join("stage1.agent.log").exists());
+        assert!(!old.join("stage1.events.jsonl").exists());
+        assert!(!old.join("live.json").exists());
+        assert_eq!(runs(root.path()).len(), KEEP_RUNS + 1);
+        assert!(wt.path().is_dir());
+
+        // Already stripped: prune must not walk the directory again.
+        std::fs::write(old.join("sentinel.log"), "x").unwrap();
+        prune(root.path(), KEEP_RUNS);
+        assert!(old.join("sentinel.log").is_file());
+        assert_eq!(read_json(&old.join("run.json"))["logs_pruned"], true);
+
+        std::fs::remove_dir_all(wt.path()).unwrap();
+        prune(root.path(), KEEP_RUNS);
+        assert!(!old.exists(), "worktree gone, so the stripped record goes");
+        assert_eq!(runs(root.path()).len(), KEEP_RUNS);
+    }
+
+    #[test]
+    fn prune_keeps_a_recent_unfinished_run_when_the_process_cannot_be_checked() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let wt_s = wt.path().to_string_lossy().to_string();
+        let clock = now();
+        write_run(
+            root.path(),
+            "recent-unknown",
+            clock.saturating_sub(60),
+            &wt_s,
+            false,
+            None,
+            false,
+        );
+        write_run(
+            root.path(),
+            "old-unknown",
+            clock.saturating_sub(3 * 86_400),
+            &wt_s,
+            false,
+            None,
+            false,
+        );
+        std::fs::write(root.path().join("recent-unknown/stage1.agent.log"), "keep").unwrap();
+        std::fs::write(root.path().join("old-unknown/stage1.agent.log"), "strip").unwrap();
+        for i in 0..KEEP_RUNS {
+            write_run(
+                root.path(),
+                &format!("fill-{i:02}"),
+                clock + 10_000 + i as u64,
+                "/no/such",
+                true,
+                None,
+                false,
+            );
+        }
+        prune(root.path(), KEEP_RUNS);
+        let recent = root.path().join("recent-unknown");
+        assert_eq!(
+            std::fs::read_to_string(recent.join("stage1.agent.log")).unwrap(),
+            "keep"
+        );
+        assert!(read_json(&recent.join("run.json"))["logs_pruned"].is_null());
+        let old = root.path().join("old-unknown");
+        assert!(!old.join("stage1.agent.log").exists());
+        assert_eq!(read_json(&old.join("run.json"))["logs_pruned"], true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_strips_a_dead_unfinished_run_even_when_it_is_recent() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let clock = now();
+        write_run(
+            root.path(),
+            "dead-recent",
+            clock.saturating_sub(30),
+            &wt.path().to_string_lossy(),
+            false,
+            Some(0x7fff_fff0),
+            false,
+        );
+        std::fs::write(root.path().join("dead-recent/stage1.agent.log"), "gone").unwrap();
+        for i in 0..KEEP_RUNS {
+            write_run(
+                root.path(),
+                &format!("fill-{i:02}"),
+                clock + 10_000 + i as u64,
+                "/no/such",
+                true,
+                Some(0x7fff_fff0),
+                false,
+            );
+        }
+        prune(root.path(), KEEP_RUNS);
+        let dead = root.path().join("dead-recent");
+        assert!(!dead.join("stage1.agent.log").exists());
+        assert_eq!(read_json(&dead.join("run.json"))["logs_pruned"], true);
+        assert!(wt.path().is_dir());
+    }
+
+    #[test]
+    fn prune_caps_records_at_500_and_still_keeps_a_recent_unknown_run_whole() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let wt_s = wt.path().to_string_lossy().to_string();
+        let clock = now();
+        for i in 0..MAX_RUN_RECORDS {
+            write_run(
+                root.path(),
+                &format!("fill-{i:04}"),
+                clock + 10 + i as u64,
+                &wt_s,
+                true,
+                None,
+                true,
+            );
+        }
+        // Oldest of the fillers, but still inside the cap once the ancient record is gone.
+        std::fs::write(root.path().join("fill-0000/sentinel.log"), "stay").unwrap();
+        write_run(
+            root.path(),
+            "recent-unknown",
+            clock.saturating_sub(3_600),
+            &wt_s,
+            false,
+            None,
+            false,
+        );
+        std::fs::write(root.path().join("recent-unknown/stage1.agent.log"), "whole").unwrap();
+        write_run(root.path(), "ancient", 1, &wt_s, true, None, false);
+        std::fs::write(root.path().join("ancient/stage1.agent.log"), "old").unwrap();
+
+        prune(root.path(), KEEP_RUNS);
+
+        assert!(!root.path().join("ancient").exists(), "past 500, the oldest goes");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("recent-unknown/stage1.agent.log")).unwrap(),
+            "whole",
+            "unknown and under two days is kept whole even past the cap"
+        );
+        assert!(read_json(&root.path().join("recent-unknown/run.json"))["logs_pruned"].is_null());
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("fill-0000/sentinel.log")).unwrap(),
+            "stay"
+        );
+        // The recent unknown run is kept past the cap, so the total is one over it.
+        assert_eq!(runs(root.path()).len(), MAX_RUN_RECORDS + 1);
+    }
+
+    #[test]
+    fn create_leaves_at_most_500_finished_records() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let wt_s = wt.path().to_string_lossy().to_string();
+        let clock = now();
+        for i in 0..MAX_RUN_RECORDS {
+            write_run(
+                root.path(),
+                &format!("fill-{i:04}"),
+                clock + 10 + i as u64,
+                &wt_s,
+                true,
+                None,
+                true,
+            );
+        }
+        let made = RunLog::create(root.path(), "relay/cap-0", meta("t")).unwrap();
+        let ids: Vec<String> = runs(root.path())
+            .iter()
+            .filter_map(|r| r["id"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(ids.len(), MAX_RUN_RECORDS);
+        assert!(ids.contains(&"relay-cap-0".to_string()), "{ids:?}");
+        assert!(
+            !ids.contains(&"fill-0000".to_string()),
+            "the oldest finished record makes room for the new one"
+        );
+        assert!(made.dir().join("run.json").is_file());
+    }
+
+    #[test]
+    fn the_list_shows_only_the_newest_runs_and_counts_older_worktrees() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        for i in 0..KEEP_RUNS {
+            write_run(
+                root.path(),
+                &format!("new-{i:02}"),
+                1_000 + i as u64,
+                "/no/such",
+                true,
+                None,
+                false,
+            );
+        }
+        write_run(
+            root.path(),
+            "old-wt",
+            1,
+            &wt.path().to_string_lossy(),
+            true,
+            None,
+            true,
+        );
+        write_run(root.path(), "old-gone", 2, "/no/such", true, None, true);
+
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, root.path(), None, false), 0);
+        let list = String::from_utf8(out).unwrap();
+        assert!(list.contains("new-00") && list.contains("new-29"), "{list}");
+        assert!(!list.contains("old-wt"), "{list}");
+        assert!(!list.contains("old-gone"), "{list}");
+        assert!(
+            list.contains(
+                "1 older run still has a worktree. `pipishrimp relay-clean` removes them."
+            ),
+            "{list}"
+        );
+        let wt2 = tempfile::tempdir().unwrap();
+        write_run(
+            root.path(),
+            "old-wt-2",
+            3,
+            &wt2.path().to_string_lossy(),
+            true,
+            None,
+            true,
+        );
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, root.path(), None, false), 0);
+        let list = String::from_utf8(out).unwrap();
+        assert!(
+            list.contains(
+                "2 older runs still have a worktree. `pipishrimp relay-clean` removes them."
+            ),
+            "{list}"
+        );
+        assert!(!list.contains("old-wt-2"), "{list}");
+
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, root.path(), None, true), 0);
+        let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
+        assert_eq!(rows.len(), KEEP_RUNS);
+        assert!(rows.iter().all(|r| {
+            let id = r["id"].as_str();
+            id != Some("old-wt") && id != Some("old-gone") && id != Some("old-wt-2")
+        }));
+
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, root.path(), Some("old-wt"), false), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("old-wt"), "{text}");
     }
 }
