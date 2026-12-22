@@ -249,8 +249,17 @@ fn kill_group(_pid: u32) {}
 const POLL: Duration = Duration::from_millis(25);
 /// `run_watched` keeps the tail of stdout so a long run cannot fill memory.
 const STDOUT_CAP: usize = 16 * 1024 * 1024;
+/// `append_capped` may grow this far past [`STDOUT_CAP`] before cutting back to the cap.
+/// Cutting on every line once the cap is reached moves the whole 16 MiB each time.
+const STDOUT_SLACK: usize = STDOUT_CAP;
 /// A line with no newline is handed over here so one binary blob cannot grow the buffer forever.
 const LINE_CAP: usize = 4 * 1024 * 1024;
+/// A child that prints without pausing (`yes`) must not keep a drain running so long that the
+/// time limit and cancel are never looked at.
+const DRAIN_SLICE: Duration = Duration::from_millis(100);
+/// After the child is already stopped, copy a leftover flood only this long. Then the bus is
+/// closed so the reader can leave a full queue and the join can finish.
+const REST_BUDGET: Duration = Duration::from_millis(400);
 
 struct StopFlags {
     exit: Option<i32>,
@@ -369,6 +378,8 @@ pub fn run_watched(
     };
     take_rest(&bus, &out_thread, &mut stdout, on_line);
     let _ = out_thread.join();
+    // The live buffer may still sit in the slack past the cap. The outcome is the tail, at the cap.
+    trim_stdout(&mut stdout);
     Ok(flags.outcome(stdout, err.join().unwrap_or_default()))
 }
 
@@ -453,9 +464,14 @@ impl Watch<'_> {
     }
 
     fn drain_queued(&mut self) {
+        // Bound the burst. A child that never pauses would otherwise keep this loop full,
+        // and the time limit and cancel in the caller would not be checked.
+        let deadline = Instant::now() + DRAIN_SLICE;
         loop {
-            let popped = self.bus.pop(None);
-            match popped {
+            if Instant::now() >= deadline {
+                break;
+            }
+            match self.bus.pop(None) {
                 Popped::Line(raw) => self.pump(raw),
                 Popped::Done | Popped::Empty => break,
             }
@@ -518,8 +534,18 @@ fn take_rest(
     stdout: &mut String,
     on_line: &mut dyn FnMut(&str) -> bool,
 ) {
+    // The child is already stopped. Lines still queued (or still sitting in the pipe) must not
+    // keep us copying: a `yes` flood is millions of tiny lines. Closing the bus unblocks a reader
+    // waiting to push, so the join after this returns.
+    let deadline = Instant::now() + REST_BUDGET;
     loop {
-        match bus.pop(Some(Duration::from_millis(50))) {
+        let now = Instant::now();
+        if now >= deadline {
+            bus.close();
+            break;
+        }
+        let wait = Duration::from_millis(50).min(deadline.saturating_duration_since(now));
+        match bus.pop(Some(wait)) {
             Popped::Line(raw) => {
                 let _ = hand_over(stdout, &raw, on_line);
             }
@@ -554,13 +580,24 @@ fn hand_over(
 
 fn append_capped(buf: &mut String, raw: &[u8]) {
     buf.push_str(&String::from_utf8_lossy(raw));
-    if buf.len() > STDOUT_CAP {
-        let mut at = buf.len() - STDOUT_CAP;
-        while at < buf.len() && !buf.is_char_boundary(at) {
-            at += 1;
-        }
-        buf.drain(..at);
+    // Past the cap, wait until the slack is used, then cut back to the cap in one move.
+    if buf.len() > STDOUT_CAP.saturating_add(STDOUT_SLACK) {
+        trim_stdout(buf);
     }
+}
+
+/// Keep the last [`STDOUT_CAP`] bytes. The cut moves forward to a char boundary so a multibyte
+/// character is not split. A buffer still inside the slack is cut here too: the outcome must
+/// not be larger than the cap.
+fn trim_stdout(buf: &mut String) {
+    if buf.len() <= STDOUT_CAP {
+        return;
+    }
+    let mut at = buf.len() - STDOUT_CAP;
+    while at < buf.len() && !buf.is_char_boundary(at) {
+        at += 1;
+    }
+    buf.drain(..at);
 }
 
 fn line_text(raw: &[u8]) -> String {
@@ -576,13 +613,16 @@ fn line_text(raw: &[u8]) -> String {
 
 fn read_stdout_lines(mut pipe: impl Read, bus: &LineBus) {
     let mut buf = Vec::new();
+    // How far `buf` has already been searched for a newline. Each read is 8 KiB; searching
+    // from the start again would walk a long line on every read.
+    let mut scanned = 0usize;
     let mut tmp = [0u8; 8192];
     loop {
         match pipe.read(&mut tmp) {
             Ok(0) => break,
             Ok(n) => {
                 buf.extend_from_slice(&tmp[..n]);
-                if !flush_ready(&mut buf, bus) {
+                if !flush_ready(&mut buf, bus, &mut scanned) {
                     return;
                 }
             }
@@ -595,30 +635,43 @@ fn read_stdout_lines(mut pipe: impl Read, bus: &LineBus) {
     }
 }
 
-fn flush_ready(buf: &mut Vec<u8>, bus: &LineBus) -> bool {
+fn flush_ready(buf: &mut Vec<u8>, bus: &LineBus, scanned: &mut usize) -> bool {
+    // `*scanned` is a prefix of `buf` with no newline in it.
     loop {
-        if let Some(i) = buf.iter().position(|&b| b == b'\n') {
+        if *scanned > buf.len() {
+            // A stale cursor would panic on the slice, or skip a newline. Search from the start.
+            *scanned = 0;
+        }
+        let from = *scanned;
+        if let Some(rel) = buf[from..].iter().position(|&b| b == b'\n') {
+            let i = from + rel;
             if i >= LINE_CAP {
                 let line = buf.drain(..LINE_CAP).collect::<Vec<_>>();
+                // The newline is still there. Bytes now in front of it have none.
+                *scanned = i - LINE_CAP;
                 if !bus.push(line) {
                     return false;
                 }
-                continue;
+            } else {
+                let line = buf.drain(..=i).collect::<Vec<_>>();
+                // Dropped through the newline. What remains has not been searched.
+                *scanned = 0;
+                if !bus.push(line) {
+                    return false;
+                }
             }
-            let line = buf.drain(..=i).collect::<Vec<_>>();
-            if !bus.push(line) {
-                return false;
+        } else {
+            *scanned = buf.len();
+            if buf.len() < LINE_CAP {
+                return true;
             }
-            continue;
-        }
-        if buf.len() >= LINE_CAP {
             let line = buf.drain(..LINE_CAP).collect::<Vec<_>>();
+            // The remainder was inside the searched span, so it still has no newline.
+            *scanned = buf.len();
             if !bus.push(line) {
                 return false;
             }
-            continue;
         }
-        return true;
     }
 }
 
@@ -2354,5 +2407,173 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn stdout_grows_past_the_cap_before_it_is_trimmed() {
+        let mut buf = String::new();
+        append_capped(&mut buf, &vec![b'a'; STDOUT_CAP]);
+        append_capped(&mut buf, b"hello");
+        // One more line at the cap must not slide the whole 16 MiB down.
+        assert!(buf.len() > STDOUT_CAP);
+        assert!(buf.starts_with('a'));
+        assert!(buf.ends_with("hello"));
+        assert!(buf.len() <= STDOUT_CAP.saturating_add(STDOUT_SLACK));
+
+        let mut extra = vec![b'z'; STDOUT_SLACK];
+        extra.extend_from_slice(b"TAIL");
+        append_capped(&mut buf, &extra);
+        assert_eq!(buf.len(), STDOUT_CAP);
+        assert_eq!(buf.as_bytes()[0], b'z');
+        assert!(buf.ends_with("TAIL"));
+
+        // The outcome trim uses the same cut, and must not split a multibyte character.
+        // '你' is 3 bytes sitting on the cut (keep the last CAP bytes of a CAP+2 buffer).
+        let mut wide = String::new();
+        wide.push('你');
+        wide.push_str(&"b".repeat(STDOUT_CAP - 1));
+        assert_eq!(wide.len(), STDOUT_CAP + 2);
+        trim_stdout(&mut wide);
+        assert_eq!(wide.len(), STDOUT_CAP - 1);
+        assert!(wide.chars().all(|c| c == 'b'));
+        assert!(wide.is_char_boundary(0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watched_stdout_is_trimmed_to_the_cap() {
+        // More than the cap, in a handful of large lines. The outcome keeps the tail.
+        let mut command = sh(
+            r#"/usr/bin/python3 -I -B -c 'import sys; d=b"HEAD\n"+(b"M"*1048576+b"\n")*18+b"TAIL\n"; sys.stdout.buffer.write(d); sys.stdout.buffer.flush()'"#,
+        );
+        command.env("HOME", std::env::temp_dir());
+        command.env_remove("PYTHONSTARTUP");
+        command.env_remove("PYTHONPATH");
+        command.env_remove("PYTHONHOME");
+        command.env("PYTHONDONTWRITEBYTECODE", "1");
+        let outcome =
+            run_watched(command, Duration::from_secs(3), None, None, &mut |_| false).unwrap();
+        assert_eq!(
+            outcome.exit,
+            Some(0),
+            "stalled={} timed_out={} stderr={}",
+            outcome.stalled,
+            outcome.timed_out,
+            outcome.stderr
+        );
+        assert!(!outcome.timed_out && !outcome.stalled);
+        assert_eq!(outcome.stdout.len(), STDOUT_CAP);
+        assert!(outcome.stdout.ends_with("TAIL\n"), "{}", outcome.stdout.len());
+        assert!(!outcome.stdout.contains("HEAD"));
+    }
+
+    #[test]
+    fn flush_ready_remembers_how_far_it_searched() {
+        let bus = LineBus::new();
+        let mut buf = Vec::new();
+        let mut scanned = 0usize;
+        // Same size as one read. The cursor sits at the end of a newline-free prefix, and a
+        // newline written on that boundary is still part of the line.
+        let data = vec![b'a'; 20_000];
+        for chunk in data.chunks(8192) {
+            buf.extend_from_slice(chunk);
+            assert!(flush_ready(&mut buf, &bus, &mut scanned));
+            assert_eq!(scanned, buf.len());
+            assert!(matches!(bus.pop(None), Popped::Empty));
+        }
+        buf.extend_from_slice(b"\nrest");
+        assert!(flush_ready(&mut buf, &bus, &mut scanned));
+        match bus.pop(None) {
+            Popped::Line(line) => {
+                assert_eq!(line.len(), 20_001);
+                assert!(line[..20_000].iter().all(|b| *b == b'a'));
+                assert_eq!(*line.last().unwrap(), b'\n');
+            }
+            Popped::Empty => panic!("missing line"),
+            Popped::Done => panic!("bus closed"),
+        }
+        assert_eq!(buf.as_slice(), b"rest".as_slice());
+        assert_eq!(scanned, buf.len());
+
+        buf.extend_from_slice(b"\nTWO\n");
+        assert!(flush_ready(&mut buf, &bus, &mut scanned));
+        match (bus.pop(None), bus.pop(None)) {
+            (Popped::Line(first), Popped::Line(second)) => {
+                assert_eq!(first.as_slice(), b"rest\n".as_slice());
+                assert_eq!(second.as_slice(), b"TWO\n".as_slice());
+            }
+            _ => panic!("expected two lines"),
+        }
+        assert!(buf.is_empty());
+        assert_eq!(scanned, 0);
+        assert!(matches!(bus.pop(None), Popped::Empty));
+
+        // A searched prefix, then a line that crosses LINE_CAP, newline included.
+        buf.extend(std::iter::repeat(b'd').take(100));
+        assert!(flush_ready(&mut buf, &bus, &mut scanned));
+        assert_eq!(scanned, 100);
+        buf.extend(std::iter::repeat(b'e').take(LINE_CAP));
+        buf.push(b'\n');
+        buf.extend_from_slice(b"Z");
+        assert!(flush_ready(&mut buf, &bus, &mut scanned));
+        match (bus.pop(None), bus.pop(None)) {
+            (Popped::Line(first), Popped::Line(second)) => {
+                assert_eq!(first.len(), LINE_CAP);
+                assert!(first[..100].iter().all(|b| *b == b'd'));
+                assert!(first[100..].iter().all(|b| *b == b'e'));
+                assert_eq!(second.len(), 101);
+                assert!(second[..100].iter().all(|b| *b == b'e'));
+                assert_eq!(second[100], b'\n');
+            }
+            _ => panic!("expected the long line split at the cap"),
+        }
+        assert_eq!(buf.as_slice(), b"Z".as_slice());
+        assert_eq!(scanned, 1);
+        assert!(matches!(bus.pop(None), Popped::Empty));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watched_flood_of_lines_still_hits_the_time_limit_and_cancel() {
+        // `yes` never pauses. Draining it without a bound would not come back to the
+        // time limit, and the copy after the kill would not come back either.
+        let started = Instant::now();
+        let outcome = run_watched(
+            sh("exec /usr/bin/yes"),
+            Duration::from_millis(300),
+            None,
+            None,
+            &mut |_| false,
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(outcome.timed_out, "stalled={}", outcome.stalled);
+        assert!(!outcome.stalled && !outcome.cancelled && outcome.exit.is_none());
+        assert!(outcome.stdout.contains('y'), "{}", outcome.stdout.len());
+        assert!(outcome.stdout.len() <= STDOUT_CAP);
+        assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let outcome = std::thread::scope(|scope| {
+            let _tick = scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            run_watched(
+                sh("exec /usr/bin/yes"),
+                Duration::from_secs(30),
+                None,
+                Some(&cancel),
+                &mut |_| false,
+            )
+            .unwrap()
+        });
+        let elapsed = started.elapsed();
+        assert!(outcome.cancelled, "timed_out={}", outcome.timed_out);
+        assert!(!outcome.timed_out && !outcome.stalled && outcome.exit.is_none());
+        assert!(elapsed >= Duration::from_millis(80), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
     }
 }

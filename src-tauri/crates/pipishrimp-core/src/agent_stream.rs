@@ -583,14 +583,16 @@ fn action_line(name: &str, detail: &str) -> String {
     cut_start(&one_line(&raw), ACTION_CAP)
 }
 
-/// Line breaks would make the status two lines. They become a space, not a join of the words.
+/// Control characters would be printed raw by `relay-status`: an ESC sequence can rewrite the
+/// terminal. Every one (`char::is_control`, not only line breaks) becomes a space, so the words
+/// stay apart instead of being joined.
 fn one_line(text: &str) -> String {
-    if !text.contains('\n') && !text.contains('\r') {
+    if !text.chars().any(char::is_control) {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if c == '\n' || c == '\r' {
+        if c.is_control() {
             out.push(' ');
         } else {
             out.push(c);
@@ -1235,5 +1237,47 @@ mod tests {
         state.push_line(failed);
         assert_eq!(state.finished(), Some(false));
         assert_eq!(state.final_text(), "bad");
+    }
+
+    #[test]
+    fn control_characters_in_a_tool_detail_become_spaces() {
+        // NEXT LINE (C1), ESC and tab are all `char::is_control`. Only `\n` / `\r` used to be
+        // replaced, so an ESC sequence in a command would be printed raw by relay-status.
+        let command = "echo\u{85}hi\u{1b}[31m\tok";
+        let line = serde_json::json!({
+            "type": "tool_call",
+            "subtype": "started",
+            "call_id": "c",
+            "tool_call": {"shellToolCall": {"args": {"command": command}}}
+        })
+        .to_string();
+        assert_eq!(
+            parse_line(&line),
+            vec![AgentEvent::ToolStarted {
+                id: "c".into(),
+                name: "shell".into(),
+                detail: "echo hi [31m ok".into(),
+            }]
+        );
+        let mut state = StreamState::default();
+        state.push_line(&line);
+        assert_eq!(state.last_action(), Some("shell: echo hi [31m ok"));
+        let action = state.last_action().unwrap();
+        assert!(!action.chars().any(char::is_control));
+        assert!(!action.contains('\n'));
+
+        // The control character is in the tool name, which is the whole status when there
+        // is no detail. `last_action` still must not carry it.
+        let named = serde_json::json!({
+            "type": "tool_call",
+            "subtype": "started",
+            "call_id": "n",
+            "tool_call": {"function": {"name": "echo\u{1b}c", "arguments": "{}"}}
+        })
+        .to_string();
+        let mut state = StreamState::default();
+        state.push_line(&named);
+        assert_eq!(state.last_action(), Some("echo c"));
+        assert!(!state.last_action().unwrap().chars().any(char::is_control));
     }
 }
