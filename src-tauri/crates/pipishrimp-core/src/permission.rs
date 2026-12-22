@@ -118,6 +118,7 @@ mod tests {
                 id: "c1".into(),
                 name: "bash".into(),
                 arguments: "{}".into(),
+                extra_content: None,
             },
             read_only,
             risk: RiskLevel::High,

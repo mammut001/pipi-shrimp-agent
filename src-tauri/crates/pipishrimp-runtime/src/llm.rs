@@ -11,7 +11,9 @@
 use crate::provider::{ProviderConfig, ProviderStyle, SharedProvider};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use pipishrimp_core::{ChatRequest, LlmChunk, LlmClient, LlmStream, Role, ABANDONED_USAGE};
+use pipishrimp_core::{
+    ChatRequest, LlmChunk, LlmClient, LlmStream, Role, StopReason, ABANDONED_USAGE,
+};
 use pipishrimp_engine::claude::http::executor::{
     build_streaming_http_client, send_streaming_request,
 };
@@ -203,6 +205,7 @@ fn convert_messages(request: &ChatRequest) -> (Vec<Message>, Option<String>) {
                                 tool_call_id: c.id.clone(),
                                 name: c.name.clone(),
                                 arguments: c.arguments.clone(),
+                                extra_content: c.extra_content.clone(),
                             })
                             .collect(),
                     );
@@ -498,6 +501,14 @@ impl LlmClient for EngineLlmClient {
                     // is not counted a second time.
                     sink.usage.lock().unwrap().take();
                     let usage = usage_of(&resp, &model);
+                    // Not `truncated`: that is also set for harmless reasons we do not know.
+                    let stop = match resp.finish_reason.as_deref() {
+                        Some("length" | "max_tokens" | "model_context_window_exceeded") => {
+                            Some(StopReason::Cut)
+                        }
+                        Some("refusal" | "content_filter") => Some(StopReason::Blocked),
+                        _ => None,
+                    };
                     for c in resp.tool_calls {
                         let _ = tx.send(Ok(LlmChunk::ToolCall(ToolCall {
                             id: c.tool_call_id,
@@ -507,9 +518,18 @@ impl LlmClient for EngineLlmClient {
                             } else {
                                 c.arguments
                             },
+                            extra_content: c.extra_content,
                         })));
                     }
+                    if let Some(stop) = stop {
+                        let _ = tx.send(Ok(LlmChunk::Stop(stop)));
+                    }
                     let _ = tx.send(Ok(LlmChunk::Usage(usage)));
+                }
+                // Not retried as it is: the core tells the model why its call was lost.
+                Err(e) if e.to_string().contains("output_limit_tool_call") => {
+                    forward_stashed_usage(&sink, &tx, &model);
+                    let _ = tx.send(Ok(LlmChunk::Stop(StopReason::CutToolCall)));
                 }
                 Err(e) => {
                     forward_stashed_usage(&sink, &tx, &model);
@@ -554,6 +574,7 @@ mod tests {
                         id: "functions.get_weather:0".into(),
                         name: "get_weather".into(),
                         arguments: "{}".into(),
+                        extra_content: None,
                     }],
                 ),
                 ChatMessage::tool_result("functions.get_weather:0", "sunny: 21C", false),
@@ -665,6 +686,34 @@ mod tests {
         assert_eq!(reqs.len(), 1);
         let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
         body["tools"].as_array().cloned().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_reply_cut_at_the_output_limit_says_so() {
+        for (finish, delta, stop) in [
+            ("length", r#"{"content":"half"}"#, StopReason::Cut),
+            ("content_filter", r#"{"content":"no"}"#, StopReason::Blocked),
+            (
+                "length",
+                r#"{"tool_calls":[{"index":0,"id":"c","function":{"name":"read_file","arguments":"{\"pa"}}]}"#,
+                StopReason::CutToolCall,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            let first = format!(r#"data: {{"choices":[{{"index":0,"delta":{delta}}}]}}"#);
+            let last = format!(
+                r#"data: {{"choices":[{{"index":0,"delta":{{}},"finish_reason":"{finish}"}}]}}"#
+            );
+            Mock::given(method("POST"))
+                .respond_with(sse(&[&first, &last, "data: [DONE]"]))
+                // never the same request again
+                .expect(1)
+                .mount(&server)
+                .await;
+            let c = client(ProviderStyle::OpenAi, "custom", server.uri());
+            let chunks = collect(&c).await;
+            assert!(chunks.contains(&LlmChunk::Stop(stop)), "{chunks:?}");
+        }
     }
 
     #[tokio::test]
@@ -1292,6 +1341,7 @@ mod tests {
             id: "c1".into(),
             name: "browser_take_screenshot".into(),
             arguments: "{}".into(),
+            extra_content: None,
         };
         let mut r = req();
         r.messages = vec![
@@ -1371,6 +1421,7 @@ mod tests {
             id: "c1".into(),
             name: "shot".into(),
             arguments: "{}".into(),
+            extra_content: None,
         };
         let mut r = req();
         r.messages = vec![
@@ -1473,7 +1524,8 @@ mod tests {
             "unsupported image format: image/bmp"
         )));
         assert!(!refuses_image_input(&ClaudeHttpError::RateLimit {
-            retry_after: Some(1)
+            retry_after: Some(1),
+            detail: None,
         }));
         assert!(!refuses_image_input(&ClaudeHttpError::Network {
             retryable: true,
@@ -1519,6 +1571,7 @@ mod tests {
             id: "c1".into(),
             name: "shot".into(),
             arguments: "{}".into(),
+            extra_content: None,
         };
         let mut r = req();
         r.messages = vec![
@@ -1570,6 +1623,7 @@ mod tests {
                         id: "c1".into(),
                         name: "n".into(),
                         arguments: "{}".into(),
+                        extra_content: None,
                     }],
                 ),
                 ChatMessage::tool_result("c1", "out", false),

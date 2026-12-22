@@ -1394,6 +1394,7 @@ mod tests {
             id: "1".into(),
             name: name.into(),
             arguments: args.into(),
+            extra_content: None,
         };
         assert!(reason(&call(
             "write_file",
@@ -1875,6 +1876,7 @@ mod tests {
                 id: "x".into(),
                 name: n.into(),
                 arguments: "{}".into(),
+                extra_content: None,
             };
             assert!(reason(&c).is_some(), "{n}");
         }
@@ -1889,6 +1891,7 @@ mod tests {
                 id: "x".into(),
                 name: n.into(),
                 arguments: "{}".into(),
+                extra_content: None,
             };
             assert!(reason(&c).is_none(), "{n}");
         }
@@ -1900,6 +1903,7 @@ mod tests {
             id: "1".into(),
             name: n.into(),
             arguments: "{}".into(),
+            extra_content: None,
         };
         assert!(reason(&t("delete_file")).is_some());
         assert!(reason(&t("fs__remove_directory")).is_some());
@@ -1922,6 +1926,7 @@ mod tests {
             id: "1".into(),
             name: "execute_command".into(),
             arguments: serde_json::json!({"command": "rm -rf node_modules"}).to_string(),
+            extra_content: None,
         };
         assert!(reason(&c).is_some());
         let ok = ToolCall {

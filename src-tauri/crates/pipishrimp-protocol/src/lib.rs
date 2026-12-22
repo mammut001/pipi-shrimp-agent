@@ -590,6 +590,9 @@ pub struct ToolCall {
     pub name: String,
     /// JSON string, as produced by the model.
     pub arguments: String,
+    /// Provider data that has to come back with the call (Gemini's thought signature).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<serde_json::Value>,
 }
 
 /// An image a tool returned (a browser screenshot, ...): base64 `data` of `mimeType`.
@@ -1482,6 +1485,7 @@ mod tests {
                 id: "c1".into(),
                 name: "bash".into(),
                 arguments: "{}".into(),
+                extra_content: None,
             },
             risk: RiskLevel::High,
             suggested_scope: None,

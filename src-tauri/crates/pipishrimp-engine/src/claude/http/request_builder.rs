@@ -153,7 +153,7 @@ pub fn format_messages_for_anthropic(messages: &[Message]) -> Vec<Value> {
 
         if let Some(tool_calls) = &message.tool_calls {
             let mut content = Vec::new();
-            if !message.content.is_empty() {
+            if !message.content.trim().is_empty() {
                 content.push(serde_json::json!({ "type": "text", "text": message.content }));
             }
             for tool_call in tool_calls {
@@ -198,6 +198,11 @@ fn flush_tool_images(formatted: &mut Vec<Value>, pending: &mut Vec<&ImageAttachm
 }
 
 pub fn format_messages_for_openai(messages: &[Message]) -> Vec<Value> {
+    format_openai_messages(messages, false)
+}
+
+/// `gemini`: tool calls carry their `extra_content`, which other servers may reject.
+fn format_openai_messages(messages: &[Message], gemini: bool) -> Vec<Value> {
     let mut formatted = Vec::new();
     let mut tool_images: Vec<&ImageAttachment> = Vec::new();
 
@@ -222,10 +227,22 @@ pub fn format_messages_for_openai(messages: &[Message]) -> Vec<Value> {
         flush_tool_images(&mut formatted, &mut tool_images);
 
         if let Some(tool_calls) = &message.tool_calls {
+            let mut calls = tool_calls
+                .iter()
+                .map(format_openai_tool_call)
+                .collect::<Vec<_>>();
+            if gemini {
+                add_thought_signatures(&mut calls, tool_calls);
+            }
+            let content = if message.content.trim().is_empty() {
+                Value::Null
+            } else {
+                Value::String(message.content.clone())
+            };
             let mut assistant = serde_json::json!({
                 "role": "assistant",
-                "content": Value::Null,
-                "tool_calls": tool_calls.iter().map(format_openai_tool_call).collect::<Vec<_>>(),
+                "content": content,
+                "tool_calls": calls,
             });
             if let Some(reasoning) = message
                 .reasoning
@@ -308,6 +325,20 @@ fn format_openai_tool_call(tool_call: &ToolCall) -> Value {
             "arguments": arguments,
         }
     })
+}
+
+/// Gemini 3 refuses a step whose first call comes back without its thought signature. A call
+/// that has none (an older session, another provider's history) gets Google's placeholder.
+fn add_thought_signatures(formatted: &mut [Value], calls: &[ToolCall]) {
+    for (i, (out, call)) in formatted.iter_mut().zip(calls).enumerate() {
+        if let Some(extra) = &call.extra_content {
+            out["extra_content"] = extra.clone();
+        } else if i == 0 {
+            out["extra_content"] = serde_json::json!({
+                "google": { "thought_signature": "skip_thought_signature_validator" }
+            });
+        }
+    }
 }
 
 fn extract_tool_result(message: &Message) -> (Option<String>, Option<String>) {
@@ -559,7 +590,11 @@ pub fn build_openai_body(
     streaming: bool,
 ) -> Value {
     let system_content = build_openai_system_prompt(config, system_prompt, no_tools);
-    let mut openai_messages = format_messages_for_openai(&tool_images_for(config, messages));
+    let gemini = config.provider_id == ProviderId::Gemini
+        || config
+            .base_url
+            .contains("generativelanguage.googleapis.com");
+    let mut openai_messages = format_openai_messages(&tool_images_for(config, messages), gemini);
     openai_messages.insert(
         0,
         serde_json::json!({
@@ -572,9 +607,16 @@ pub fn build_openai_body(
     let mut body = serde_json::json!({
         "model": config.model,
         "messages": openai_messages,
-        "max_tokens": config.capabilities.max_output_tokens.unwrap_or(32_768),
         "stream": streaming,
     });
+
+    let max_tokens = config.capabilities.max_output_tokens.unwrap_or(32_768);
+    if !is_openai_api(config) {
+        body["max_tokens"] = serde_json::json!(max_tokens);
+    } else if !has_small_output_limit(&config.model) {
+        // GPT-5 and later and the o-series reject `max_tokens`.
+        body["max_completion_tokens"] = serde_json::json!(max_tokens);
+    }
 
     if streaming {
         body["stream_options"] = serde_json::json!({
@@ -602,6 +644,23 @@ pub fn build_openai_body(
     }
 
     body
+}
+
+fn is_openai_api(config: &ResolvedProviderConfig) -> bool {
+    let base = config.base_url.to_ascii_lowercase();
+    let host = base
+        .split_once("://")
+        .map_or(base.as_str(), |(_, rest)| rest);
+    let host = host.split(['/', ':']).next().unwrap_or_default();
+    config.provider_id == ProviderId::OpenAI || host == "api.openai.com"
+}
+
+/// Older OpenAI models allow less output than our default: they keep their own limit.
+fn has_small_output_limit(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    ["gpt-3", "gpt-4", "chatgpt-4"]
+        .iter()
+        .any(|prefix| model.starts_with(prefix))
 }
 
 fn should_disable_deepseek_thinking(config: &ResolvedProviderConfig) -> bool {

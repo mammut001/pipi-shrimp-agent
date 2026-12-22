@@ -104,6 +104,19 @@ pub enum LlmChunk {
     /// a malformed tool call, or the provider refused an attachment): the text streamed so far
     /// for this request was part of the dropped attempt and is not the answer.
     Restart(String),
+    /// The reply did not end normally.
+    Stop(StopReason),
+}
+
+/// Why a reply ended early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// The text ran into the output limit.
+    Cut,
+    /// The provider refused or filtered the reply.
+    Blocked,
+    /// The output limit cut a tool call: there is no call to run.
+    CutToolCall,
 }
 
 pub type LlmStream = BoxStream<'static, anyhow::Result<LlmChunk>>;
@@ -342,6 +355,7 @@ mod tests {
             id: "c1".into(),
             name: "read_file".into(),
             arguments: "{}".into(),
+            extra_content: None,
         }
     }
 

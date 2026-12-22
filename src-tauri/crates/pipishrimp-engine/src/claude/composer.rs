@@ -401,6 +401,7 @@ mod tests {
             tool_call_id: id.to_string(),
             name: name.to_string(),
             arguments: args.to_string(),
+            extra_content: None,
         }
     }
 

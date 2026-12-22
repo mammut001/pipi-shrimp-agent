@@ -442,6 +442,7 @@ mod tests {
             id: format!("c-{name}"),
             name: name.into(),
             arguments: args.to_string(),
+            extra_content: None,
         }
     }
 
@@ -626,6 +627,7 @@ mod tests {
             id: "x".into(),
             name: "read_file".into(),
             arguments: "{nope".into(),
+            extra_content: None,
         };
         assert!(ex.execute(&bad, &c).await.unwrap().is_error);
         // ssh tools exist in the registry but are not exposed.
@@ -911,6 +913,7 @@ mod paper_tool_tests {
                     id: "1".into(),
                     name: "pdf_read".into(),
                     arguments: serde_json::json!({"path": "paper.pdf"}).to_string(),
+                    extra_content: None,
                 },
                 &ToolContext {
                     session_id: "s".into(),

@@ -18,6 +18,7 @@ fn call() -> ToolCall {
         id: "c1".into(),
         name: "bash".into(),
         arguments: "{\"cmd\":\"ls\"}".into(),
+        extra_content: None,
     }
 }
 

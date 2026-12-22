@@ -389,7 +389,11 @@ impl ResolvedProviderConfig {
                     uses_responses_api: false,
                     requires_tool_ordering: false,
                     thinking_budget: None,
-                    max_output_tokens: Some(8192),
+                    max_output_tokens: Some(if model_lower.contains("v4") {
+                        32_768
+                    } else {
+                        8192
+                    }),
                 }
             }
             ProviderId::Custom => {
@@ -654,6 +658,7 @@ mod tests {
         );
         assert!(v4_pro.capabilities.supports_tool_calls);
         assert!(v4_pro.capabilities.supports_tool_openai);
+        assert_eq!(v4_pro.capabilities.max_output_tokens, Some(32_768));
         assert!(v4_pro.capabilities.supports_reasoning);
 
         let flash = ResolvedProviderConfig::resolve(

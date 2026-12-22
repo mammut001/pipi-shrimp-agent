@@ -3,7 +3,10 @@ use crate::claude::provider::{ApiFormat, ProviderId, ResolvedProviderConfig};
 use crate::utils::{AppError, AppResult};
 
 use super::super::{request_builder, stream::split_think_content};
-use super::{detect_artifacts, ProviderAdapter, StreamContext, StreamEvent};
+use super::{
+    default_empty_tool_arguments, detect_artifacts, is_output_limit, output_limit_error,
+    ProviderAdapter, StreamContext, StreamEvent,
+};
 
 /// Most tool calls accepted in one streamed answer (a provider's `index` above this is ignored).
 const MAX_STREAMED_TOOL_CALLS: usize = 256;
@@ -82,6 +85,10 @@ fn validate_structured_tool_call_content(
     }
 
     Ok(())
+}
+
+fn extra_content_of(call: &serde_json::Value) -> Option<serde_json::Value> {
+    call.get("extra_content").filter(|v| !v.is_null()).cloned()
 }
 
 impl ProviderAdapter for OpenAIAdapter {
@@ -183,6 +190,7 @@ impl ProviderAdapter for OpenAIAdapter {
                                     .and_then(|value| value.as_str())
                                     .unwrap_or("{}")
                                     .to_string(),
+                                extra_content: extra_content_of(call),
                             });
                         }
                     }
@@ -304,6 +312,8 @@ impl ProviderAdapter for OpenAIAdapter {
                                 .unwrap_or("")
                                 .to_string();
 
+                            let extra = extra_content_of(tool_call);
+
                             // The index is the provider's number: a huge one would make the loop below push
                             // billions of placeholders. No real answer has this many calls.
                             if index.is_some_and(|i| i >= MAX_STREAMED_TOOL_CALLS) {
@@ -329,6 +339,7 @@ impl ProviderAdapter for OpenAIAdapter {
                                         tool_call_id: String::new(),
                                         name: String::new(),
                                         arguments: String::new(),
+                                        extra_content: None,
                                     });
                                 }
 
@@ -340,6 +351,9 @@ impl ProviderAdapter for OpenAIAdapter {
                                     entry.name = name.clone();
                                 }
                                 entry.arguments.push_str(&args);
+                                if extra.is_some() {
+                                    entry.extra_content = extra;
+                                }
                                 continue;
                             }
 
@@ -349,6 +363,9 @@ impl ProviderAdapter for OpenAIAdapter {
                                         last.name = name.clone();
                                     }
                                     last.arguments.push_str(&args);
+                                    if extra.is_some() {
+                                        last.extra_content = extra;
+                                    }
                                     continue;
                                 }
                             }
@@ -357,6 +374,7 @@ impl ProviderAdapter for OpenAIAdapter {
                                 tool_call_id: id,
                                 name,
                                 arguments: args,
+                                extra_content: extra,
                             });
                         }
                     }
@@ -373,6 +391,9 @@ impl ProviderAdapter for OpenAIAdapter {
                         || finish_reason == "tool_use")
                         && ctx.has_unfinalized_tool_calls()
                     {
+                        // Some gateways send "" for a tool without parameters. Only here: after
+                        // `length` or a dropped stream, blank means the call was cut off.
+                        default_empty_tool_arguments(ctx);
                         events.extend(ctx.emit_pending_tool_calls()?);
                     }
                     // Emit Done so callers observe finish. stream_response keeps consuming
@@ -395,6 +416,9 @@ impl ProviderAdapter for OpenAIAdapter {
         if ctx.has_unfinalized_tool_calls() {
             // `ctx` is dropped with this error. Send the latest provider usage first.
             ctx.emit_usage_on_failure();
+            if is_output_limit(ctx.finish_reason.as_deref()) {
+                return Err(output_limit_error());
+            }
             return Err(AppError::ProcessError(
                 "malformed_tool_call: Stream ended before tool_calls were finalized by finish_reason.".to_string(),
             ));

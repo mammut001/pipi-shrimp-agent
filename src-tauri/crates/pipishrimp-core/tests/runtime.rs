@@ -833,6 +833,7 @@ async fn the_round_note_follows_all_results_of_a_parallel_batch_and_is_not_taken
         id: id.into(),
         name: name.into(),
         arguments: "{}".into(),
+        extra_content: None,
     };
     for max_tool_rounds in [1u32, 3] {
         let steps = vec![
@@ -3128,4 +3129,53 @@ async fn a_cancelled_request_still_counts_its_reported_usage() {
         } => assert_eq!((u.input_tokens, u.output_tokens), (500, 3)),
         e => panic!("{e:?}"),
     }
+}
+
+#[tokio::test]
+async fn an_empty_reply_is_not_stored() {
+    let r = rig(vec![MockStep::text("  ")], echo_tools()).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "hi", TurnOptions::default())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    let stored = r.store.load_messages(&r.session).await.unwrap();
+    assert!(
+        stored.iter().all(|m| m.role != Role::Assistant),
+        "{stored:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cut_tool_call_is_explained_to_the_model() {
+    let steps = vec![
+        MockStep::Chunks(vec![LlmChunk::Stop(StopReason::CutToolCall)]),
+        MockStep::Chunks(vec![
+            LlmChunk::Text("half an ans".into()),
+            LlmChunk::Stop(StopReason::Cut),
+        ]),
+    ];
+    let r = rig(steps, echo_tools()).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "write it", TurnOptions::default())
+        .await
+        .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    let said = |status: &str| {
+        ev.iter().any(
+            |e| matches!(&e.event, Event::StatusUpdate { message } if message.as_str() == status),
+        )
+    };
+    assert!(
+        said(CUT_TOOL_CALL_STATUS) && said(REPLY_CUT_STATUS),
+        "{ev:?}"
+    );
+    let reqs = r.llm.requests();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[1]
+        .messages
+        .last()
+        .unwrap()
+        .content
+        .contains("smaller parts"));
 }

@@ -1229,6 +1229,9 @@ impl ChatState {
             // continuation of the last one (and the goal check reads the new one).
             Event::StatusUpdate { message }
                 if message == pipishrimp_core::FINISH_CHECK_STATUS
+                    || message == pipishrimp_core::REPLY_CUT_STATUS
+                    || message == pipishrimp_core::REPLY_BLOCKED_STATUS
+                    || message == pipishrimp_core::CUT_TOOL_CALL_STATUS
                     || message.starts_with(pipishrimp_core::runtime::MODEL_RETRY_PREFIX) =>
             {
                 self.notice(message);
@@ -2074,6 +2077,7 @@ mod tests {
                 id: "c1".into(),
                 name: "write_file".into(),
                 arguments: "{}".into(),
+                extra_content: None,
             },
             risk: RiskLevel::Medium,
             suggested_scope: None,
@@ -2324,6 +2328,7 @@ mod tests {
                 id: "c1".into(),
                 name: "execute_command".into(),
                 arguments: "{}".into(),
+                extra_content: None,
             },
         }));
         assert!(s
@@ -2376,6 +2381,7 @@ mod tests {
                 id: "c1".into(),
                 name: "bash".into(),
                 arguments: "{}".into(),
+                extra_content: None,
             },
         }));
         s.apply_event(env(Event::ToolResult {
@@ -2413,6 +2419,7 @@ mod tests {
                 id: id.into(),
                 name: "spawn_agent".into(),
                 arguments: "{}".into(),
+                extra_content: None,
             },
         };
         s.apply_event(env(call("c1")));
@@ -2539,6 +2546,7 @@ mod tests {
                 id: "c".into(),
                 name: "write_file".into(),
                 arguments: "{}".into(),
+                extra_content: None,
             },
             risk: RiskLevel::Medium,
             suggested_scope: None,
@@ -2609,6 +2617,7 @@ mod tests {
                 id: "p1".into(),
                 name: "update_plan".into(),
                 arguments: r#"{"steps":[{"step":"read the code","status":"completed"},{"step":"fix it","status":"in_progress"}]}"#.into(),
+                extra_content: None,
             },
         }));
         assert_eq!(
@@ -2790,6 +2799,7 @@ mod tests {
                     id: "c".into(),
                     name: "write_file".into(),
                     arguments: "{}".into(),
+                    extra_content: None,
                 },
                 risk: RiskLevel::Medium,
                 suggested_scope: None,
@@ -2836,6 +2846,7 @@ mod tests {
                     id: "c".into(),
                     name: "bash".into(),
                     arguments: "{}".into(),
+                    extra_content: None,
                 },
                 risk: RiskLevel::High,
                 suggested_scope: None,
@@ -2878,6 +2889,7 @@ mod tests {
                 id: "c".into(),
                 name: "bash".into(),
                 arguments: "{}".into(),
+                extra_content: None,
             },
             risk: RiskLevel::High,
             suggested_scope: None,
@@ -2915,6 +2927,7 @@ mod tests {
                     id: "c".into(),
                     name: "bash".into(),
                     arguments: "{}".into(),
+                    extra_content: None,
                 },
                 risk: RiskLevel::High,
                 suggested_scope: None,
@@ -2942,6 +2955,7 @@ mod tests {
                 id: "c".into(),
                 name: "execute_command".into(),
                 arguments: r#"{"command":"rm -rf build"}"#.into(),
+                extra_content: None,
             },
             risk: RiskLevel::High,
             suggested_scope: None,
@@ -3986,6 +4000,7 @@ mod tests {
                     id: "t1".into(),
                     name: "execute_command".into(),
                     arguments: r#"{"command":"rm -rf tmp"}"#.into(),
+                    extra_content: None,
                 },
                 risk: RiskLevel::High,
                 suggested_scope: None,

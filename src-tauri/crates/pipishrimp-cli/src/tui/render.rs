@@ -1093,6 +1093,7 @@ mod tests {
                     id: "c".into(),
                     name: "rm".into(),
                     arguments: "{}".into(),
+                    extra_content: None,
                 },
                 risk: RiskLevel::High,
             }),
@@ -1115,6 +1116,7 @@ mod tests {
                     arguments:
                         r#"{"path":"cart.py","old_text":"return 1","new_text":"return 2\u001b[2J"}"#
                             .into(),
+                    extra_content: None,
                 },
                 risk: RiskLevel::Medium,
             }),
@@ -1509,6 +1511,7 @@ mod tests {
                 id: "c1".into(),
                 name: "grep_search".into(),
                 arguments: r#"{"pattern":"login"}"#.into(),
+                extra_content: None,
             },
         }));
         s.apply_event(wenv(Event::ToolResult {
@@ -1649,6 +1652,7 @@ mod tests {
                         id: "c".into(),
                         name: ["rm", "execute_command", "write_file"][(next() % 3) as usize].into(),
                         arguments: "{\"command\":\"rm -rf x\"}".into(),
+                        extra_content: None,
                     },
                     risk: RiskLevel::High,
                 });

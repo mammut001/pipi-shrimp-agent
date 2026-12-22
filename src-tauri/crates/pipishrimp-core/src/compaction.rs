@@ -291,6 +291,9 @@ pub fn visible_messages(stored: Vec<ChatMessage>) -> Vec<ChatMessage> {
 pub const INTERRUPTED_NOTE: &str =
     "[pipishrimp: this turn was interrupted while its tool calls ran; they have no results.]";
 
+/// Stands in for an empty reply that was stored (an older version did).
+pub const EMPTY_REPLY_NOTE: &str = "[pipishrimp: the model replied with nothing here.]";
+
 /// A tool call without a stored result (a hard kill, a closed terminal, a power cut while the tool
 /// ran) makes every provider refuse the whole history, for good. Drop such calls from their
 /// assistant message when the history is loaded. Nothing is inserted, so the number of messages
@@ -299,7 +302,13 @@ pub const INTERRUPTED_NOTE: &str =
 /// follow its own assistant message: some providers reuse ids (`call_0`) from turn to turn.
 fn repair_unanswered_calls(raw: &mut [ChatMessage]) {
     for i in 0..raw.len() {
-        if raw[i].role != Role::Assistant || raw[i].tool_calls.is_empty() {
+        if raw[i].role != Role::Assistant {
+            continue;
+        }
+        if raw[i].tool_calls.is_empty() {
+            if raw[i].content.trim().is_empty() {
+                raw[i].content = EMPTY_REPLY_NOTE.to_string();
+            }
             continue;
         }
         let mut answered = std::collections::HashSet::new();
@@ -729,6 +738,7 @@ mod tests {
             id: id.into(),
             name: "t".into(),
             arguments: "{}".into(),
+            extra_content: None,
         }
     }
 
@@ -755,6 +765,17 @@ mod tests {
             ChatMessage::tool_result("a", "ok", false),
         ]);
         assert_eq!(ok.raw[0].tool_calls.len(), 1);
+    }
+
+    #[test]
+    fn a_stored_empty_reply_gets_a_note() {
+        let ctx = SessionContext::from_stored(vec![
+            ChatMessage::user("go"),
+            ChatMessage::assistant("", vec![]),
+            ChatMessage::user("?"),
+        ]);
+        assert_eq!(ctx.raw.len(), 3);
+        assert_eq!(ctx.raw[1].content, EMPTY_REPLY_NOTE);
     }
 
     #[test]
@@ -965,6 +986,7 @@ mod tests {
                         id: "call_0".into(),
                         name: "read_file".into(),
                         arguments: r#"{"path":"src/a.rs"}"#.into(),
+                        extra_content: None,
                     }],
                 ),
                 ChatMessage::tool_result("call_0", "a".repeat(500), false),
@@ -975,6 +997,7 @@ mod tests {
                         id: "call_0".into(),
                         name: "execute_command".into(),
                         arguments: r#"{"command":"cargo test"}"#.into(),
+                        extra_content: None,
                     }],
                 ),
                 ChatMessage::tool_result("call_0", "b".repeat(500), false),

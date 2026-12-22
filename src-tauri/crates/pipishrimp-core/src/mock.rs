@@ -35,6 +35,7 @@ pub fn call(id: &str, name: &str, args: &str) -> ToolCall {
         id: id.into(),
         name: name.into(),
         arguments: args.into(),
+        extra_content: None,
     }
 }
 

@@ -562,6 +562,7 @@ pub async fn run_headless<O: Write, E: Write>(
                         usage: None,
                         cost_usd: None,
                         duration_ms: started.elapsed().as_millis() as u64,
+                        stop_reason: None,
                     }
                     .write(rep.out);
                 }
@@ -690,6 +691,7 @@ pub async fn run_headless<O: Write, E: Write>(
                     usage: None,
                     cost_usd: None,
                     duration_ms: started.elapsed().as_millis() as u64,
+                    stop_reason: None,
                 }
                 .write(rep.out);
             }
@@ -728,6 +730,8 @@ pub async fn run_headless<O: Write, E: Write>(
     let mut write_paths: HashMap<(String, String), String> = HashMap::new();
     let mut files_changed: Vec<String> = Vec::new();
     let mut tool_calls = 0usize;
+    // Set when the answer ended early (`cutOff` / `blocked` in the --json record).
+    let mut stop_reason: Option<&'static str> = None;
     // The repair round of `--accept` asks for a [[DELIVERY]] block: it is for the gate, not the reader.
     let mut delivery = pipishrimp_core::completion::DeliveryFilter::default();
     // Why the run failed (rejection, core error, or early EOF), for the --json record.
@@ -892,6 +896,7 @@ pub async fn run_headless<O: Write, E: Write>(
                     }
                 }
                 Event::ToolCall { tool } => {
+                    stop_reason = None;
                     // Narration before a tool call ends its line on stdout.
                     rep.text(&delivery.finish());
                     rep.close_line();
@@ -968,9 +973,34 @@ pub async fn run_headless<O: Write, E: Write>(
                     last_text.clear();
                     last_block.clear();
                     reply.clear();
+                    stop_reason = None;
                     if human {
                         rep.close_line();
                     }
+                    rep.note(&format!("  . {message}"));
+                }
+                // Also with -q: the answer printed is not the whole one.
+                Event::StatusUpdate { message }
+                    if message == pipishrimp_core::REPLY_CUT_STATUS
+                        || message == pipishrimp_core::REPLY_BLOCKED_STATUS =>
+                {
+                    stop_reason = Some(if message == pipishrimp_core::REPLY_CUT_STATUS {
+                        "cutOff"
+                    } else {
+                        "blocked"
+                    });
+                    rep.close_line();
+                    rep.error(&format!("  ! {message}"));
+                }
+                // What came before the cut call was narration, as before any tool call.
+                Event::StatusUpdate { message }
+                    if message == pipishrimp_core::CUT_TOOL_CALL_STATUS =>
+                {
+                    rep.close_line();
+                    if !last_text.trim().is_empty() {
+                        last_block = std::mem::take(&mut last_text);
+                    }
+                    last_text.clear();
                     rep.note(&format!("  . {message}"));
                 }
                 Event::StatusUpdate { message } if opts.verbose => {
@@ -1021,6 +1051,7 @@ pub async fn run_headless<O: Write, E: Write>(
                         // A repair round after a failed acceptance check: a new answer follows
                         // in the same turn and replaces the one before it.
                         CompletionState::Running => {
+                            stop_reason = None;
                             last_text.clear();
                             last_block.clear();
                             reply.clear();
@@ -1161,6 +1192,7 @@ pub async fn run_headless<O: Write, E: Write>(
                 reply.clear();
                 last_text.clear();
                 last_block.clear();
+                stop_reason = None;
                 state = None;
                 finished = false;
                 grace_deadline = None;
@@ -1275,6 +1307,7 @@ pub async fn run_headless<O: Write, E: Write>(
                 usage: usage.as_ref(),
                 cost_usd: estimate_cost(&cost, &usage),
                 duration_ms: started.elapsed().as_millis() as u64,
+                stop_reason,
             }
             .write(rep.out);
         }
@@ -1325,6 +1358,7 @@ pub async fn run_headless<O: Write, E: Write>(
         usage: usage.as_ref(),
         cost_usd: estimate_cost(&cost, &usage),
         duration_ms: started.elapsed().as_millis() as u64,
+        stop_reason,
     };
     if failed || !finished {
         if !finished && !failed {
@@ -1447,6 +1481,7 @@ pub fn write_interrupted_record(out: &mut impl Write, sig: SignalInfo, duration_
         usage: None,
         cost_usd: None,
         duration_ms,
+        stop_reason: None,
     }
     .write(out);
 }
@@ -1506,6 +1541,8 @@ struct RunRecord<'a> {
     usage: Option<&'a pipishrimp_protocol::TokenUsage>,
     cost_usd: Option<f64>,
     duration_ms: u64,
+    /// `cutOff` or `blocked` when the answer ended early.
+    stop_reason: Option<&'static str>,
 }
 
 impl RunRecord<'_> {
@@ -1524,6 +1561,9 @@ impl RunRecord<'_> {
             "costUsd": self.cost_usd,
             "durationMs": self.duration_ms,
         });
+        if let Some(key) = self.stop_reason {
+            v[key] = true.into();
+        }
         if let Some(e) = self.error.as_deref() {
             v["error"] = e.into();
         }
@@ -1942,6 +1982,7 @@ mod tests {
                         id: "c1".into(),
                         name: "bash".into(),
                         arguments: "{}".into(),
+                        extra_content: None,
                     },
                     risk: RiskLevel::Low,
                     suggested_scope: None,
@@ -2167,6 +2208,7 @@ mod tests {
                 id: "c".into(),
                 name: "bash".into(),
                 arguments: "{}".into(),
+                extra_content: None,
             },
             risk,
             suggested_scope: None,
@@ -2221,6 +2263,7 @@ mod tests {
                 id: id.into(),
                 name: name.into(),
                 arguments: args.into(),
+                extra_content: None,
             },
         }
     }

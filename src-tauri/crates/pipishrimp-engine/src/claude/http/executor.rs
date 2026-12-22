@@ -69,6 +69,87 @@ pub fn sanitize_url_for_log(url: &str) -> String {
     }
 }
 
+async fn post_with_retry(
+    client: &reqwest::Client,
+    url: &std::sync::Arc<String>,
+    headers: &std::sync::Arc<reqwest::header::HeaderMap>,
+    body: std::sync::Arc<serde_json::Value>,
+    api_key: &str,
+) -> Result<reqwest::Response, ClaudeHttpError> {
+    run_with_retry(
+        |_| {
+            let url = std::sync::Arc::clone(url);
+            let headers = std::sync::Arc::clone(headers);
+            let body = std::sync::Arc::clone(&body);
+            async move {
+                let response = tokio::time::timeout(
+                    Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS),
+                    client
+                        .post((*url).clone())
+                        .headers((*headers).clone())
+                        .json(&*body)
+                        .send(),
+                )
+                .await
+                .map_err(|_| ClaudeHttpError::Timeout { retryable: true })?
+                .map_err(ClaudeHttpError::from)?;
+
+                let status = response.status();
+                if status.is_success() {
+                    Ok(response)
+                } else {
+                    let retry_after = response
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.trim().parse::<u64>().ok());
+                    let mut body_text = response.text().await.unwrap_or_default();
+                    // A gateway may echo the request: no key format is assumed.
+                    if api_key.len() >= 8 {
+                        body_text = body_text.replace(api_key, "[redacted]");
+                    }
+                    Err(map_http_status(status.as_u16(), Some(&body_text))
+                        .with_retry_after_header(retry_after))
+                }
+            }
+        },
+        DEFAULT_RETRY_POLICY,
+    )
+    .await
+}
+
+/// Swap `max_tokens` and `max_completion_tokens` when a refusal asks for it; false when the
+/// message is about something else.
+fn rename_output_limit(body: &mut serde_json::Value, message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    let Some(record) = body.as_object_mut() else {
+        return false;
+    };
+    let (old, new) = if record.contains_key("max_tokens") {
+        ("max_tokens", "max_completion_tokens")
+    } else {
+        ("max_completion_tokens", "max_tokens")
+    };
+    // A server that does not know the new name; a value it finds too large is not that.
+    let unknown_name = [
+        "unsupported",
+        "unrecognized",
+        "unknown",
+        "not supported",
+        "extra",
+    ]
+    .iter()
+    .any(|k| message.contains(k));
+    if !message.contains("max_completion_tokens") || (new == "max_tokens" && !unknown_name) {
+        return false;
+    }
+    let Some(value) = record.remove(old) else {
+        return false;
+    };
+    record.insert(new.to_string(), value);
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn send_request_impl(
     client: &reqwest::Client,
@@ -233,46 +314,24 @@ pub async fn send_request_impl(
     // AUDIT-FIX [fix-2#4][fix-2#9] — Share the request body across retries
     // via `Arc<serde_json::Value>` so each retry attempt clones the Arc
     // (O(1)) rather than deep-cloning the entire JSON payload.
-    let body = std::sync::Arc::new(body);
+    let mut body = std::sync::Arc::new(body);
     let url = std::sync::Arc::new(url);
     let headers = std::sync::Arc::new(headers);
 
-    let response = run_with_retry(
-        |_| {
-            let url = std::sync::Arc::clone(&url);
-            let headers = std::sync::Arc::clone(&headers);
-            let body = std::sync::Arc::clone(&body);
-            async move {
-                let response = tokio::time::timeout(
-                    Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS),
-                    client
-                        .post((*url).clone())
-                        .headers((*headers).clone())
-                        .json(&*body)
-                        .send(),
-                )
-                .await
-                .map_err(|_| ClaudeHttpError::Timeout { retryable: true })?
-                .map_err(ClaudeHttpError::from)?;
-
-                let status = response.status();
-                if status.is_success() {
-                    Ok(response)
-                } else {
-                    let retry_after = response
-                        .headers()
-                        .get(reqwest::header::RETRY_AFTER)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.trim().parse::<u64>().ok());
-                    let body_text = response.text().await.unwrap_or_default();
-                    Err(map_http_status(status.as_u16(), Some(&body_text))
-                        .with_retry_after_header(retry_after))
-                }
-            }
-        },
-        DEFAULT_RETRY_POLICY,
-    )
-    .await;
+    let api_key = config.api_key.trim();
+    let post = |body| post_with_retry(client, &url, &headers, body, api_key);
+    let mut response = post(std::sync::Arc::clone(&body)).await;
+    // Azure and proxies differ in which name of the output limit they take.
+    let renamed = match &response {
+        Err(ClaudeHttpError::Validation { message, .. }) => {
+            config.api_format == super::ApiFormat::OpenAI
+                && rename_output_limit(std::sync::Arc::make_mut(&mut body), message)
+        }
+        _ => false,
+    };
+    if renamed {
+        response = post(std::sync::Arc::clone(&body)).await;
+    }
 
     let response = match response {
         Ok(response) => response,
@@ -531,6 +590,7 @@ mod tests {
                 tool_call_id: "call_1".to_string(),
                 name: "read_file".to_string(),
                 arguments: "{}".to_string(),
+                extra_content: None,
             }]),
             tool_call_id: None,
             reasoning: None,
@@ -558,6 +618,7 @@ mod tests {
                 tool_call_id: "call_1".to_string(),
                 name: "read_file".to_string(),
                 arguments: "{}".to_string(),
+                extra_content: None,
             }]),
             tool_call_id: None,
             reasoning: None,
@@ -572,5 +633,25 @@ mod tests {
         };
         let messages = vec![assistant_with_tools, tool_result];
         assert!(validate_messages(messages, "test").is_ok());
+    }
+
+    #[test]
+    fn the_output_limit_is_renamed_when_the_refusal_asks_for_it() {
+        let asks = "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead";
+        let mut body = serde_json::json!({ "max_tokens": 10 });
+        assert!(rename_output_limit(&mut body, asks));
+        assert_eq!(body, serde_json::json!({ "max_completion_tokens": 10 }));
+        assert!(rename_output_limit(
+            &mut body,
+            "Unrecognized request argument: max_completion_tokens"
+        ));
+        assert_eq!(body, serde_json::json!({ "max_tokens": 10 }));
+
+        let mut body = serde_json::json!({ "max_completion_tokens": 10 });
+        assert!(!rename_output_limit(
+            &mut body,
+            "max_completion_tokens is too large"
+        ));
+        assert!(!rename_output_limit(&mut body, "bad request"));
     }
 }

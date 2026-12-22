@@ -937,6 +937,7 @@ mod tests {
                     id: "c".into(),
                     name: "grep".into(),
                     arguments: "{}".into(),
+                    extra_content: None,
                 },
             },
         );

@@ -201,6 +201,10 @@ pub fn from_db_message(m: DbMessage) -> ChatMessage {
                                     serde_json::Value::String(s) => s.clone(),
                                     other => other.to_string(),
                                 },
+                                extra_content: v
+                                    .get("extra_content")
+                                    .filter(|e| !e.is_null())
+                                    .cloned(),
                             })
                         })
                         .collect()
@@ -540,6 +544,7 @@ mod tests {
                 id: id.into(),
                 name: "read_file".into(),
                 arguments: "{}".into(),
+                extra_content: None,
             };
             let msgs = vec![
                 ChatMessage::assistant("", vec![call]),
@@ -557,6 +562,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_thought_signature_survives_a_reload() {
+        let s = store();
+        s.create_session(meta("sig-1")).await.unwrap();
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+            extra_content: Some(serde_json::json!({"google": {"thought_signature": "s"}})),
+        };
+        let msgs = vec![
+            ChatMessage::assistant("", vec![call]),
+            ChatMessage::tool_result("c1", "ok", false),
+        ];
+        s.append_messages("sig-1", &msgs).await.unwrap();
+        assert_eq!(s.load_messages("sig-1").await.unwrap(), msgs);
+    }
+
+    #[tokio::test]
     async fn tool_screenshots_survive_a_reload() {
         let s = store();
         s.create_session(meta("img-1")).await.unwrap();
@@ -568,6 +591,7 @@ mod tests {
             id: "c1".into(),
             name: "browser_take_screenshot".into(),
             arguments: "{}".into(),
+            extra_content: None,
         };
         let msgs = vec![
             ChatMessage::assistant("", vec![call]),
@@ -668,6 +692,7 @@ mod tests {
             id: "c1".into(),
             name: "read_file".into(),
             arguments: "{\"path\":\"a\"}".into(),
+            extra_content: None,
         };
         let msgs = vec![
             ChatMessage::user("hi"),

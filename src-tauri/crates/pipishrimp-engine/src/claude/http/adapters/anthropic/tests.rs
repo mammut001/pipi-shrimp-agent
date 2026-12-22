@@ -141,3 +141,31 @@ fn finalize_stream_without_finish_reason_emits_message_start_usage_before_estima
         assert_eq!(usage.1["output_tokens"], 0);
     }
 }
+
+#[test]
+fn a_call_cut_at_max_tokens_is_not_run_nor_called_garbled() {
+    for partial in ["", "{\\\"path\\\": \\\"a"] {
+        let adapter = AnthropicAdapter::new();
+        let mut ctx = StreamContext::new(0, None, None);
+        let delta = format!(
+            r#"{{"type":"content_block_delta","index":0,"delta":{{"type":"input_json_delta","partial_json":"{partial}"}}}}"#
+        );
+        for chunk in [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"write_file","input":{}}}"#,
+            delta.as_str(),
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":9}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] {
+            adapter.parse_stream_chunk(chunk, &mut ctx).unwrap();
+        }
+        let config = crate::claude::http::resolve_provider_config("k", "m", None, None, None, None);
+        let error = adapter
+            .finalize_stream(ctx, &config)
+            .expect_err("a cut call must not run");
+        assert!(
+            error.to_string().contains("output_limit_tool_call"),
+            "{error}"
+        );
+    }
+}

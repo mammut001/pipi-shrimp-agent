@@ -165,6 +165,7 @@ fn tc(name: &str, args: serde_json::Value) -> ToolCall {
         id: "c1".into(),
         name: name.into(),
         arguments: args.to_string(),
+        extra_content: None,
     }
 }
 
@@ -321,6 +322,7 @@ async fn calls_work_env_is_scrubbed_and_cwd_is_the_session_dir() {
                 id: "x".into(),
                 name: "echo-mcp__tools__echo".into(),
                 arguments: "[1]".into(),
+                extra_content: None,
             },
             &ctx(&rig),
         )

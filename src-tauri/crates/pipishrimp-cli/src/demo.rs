@@ -262,6 +262,7 @@ async fn run_worker(c: Arc<Ctx>, id: String, session: String, plan: Plan) {
                         id: call_id.clone(),
                         name: name.into(),
                         arguments: args.into(),
+                        extra_content: None,
                     },
                 },
             )

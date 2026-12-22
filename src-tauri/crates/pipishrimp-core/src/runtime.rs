@@ -1934,6 +1934,7 @@ impl TurnCtx {
             .max_tool_rounds
             .unwrap_or(self.rt.inner.config.max_tool_rounds);
         let mut rounds_here = 0u32;
+        let mut cut_calls = 0u32;
         let warn_at = round_budget_warning_at(max_rounds);
         // The round-budget note for the next request: a message of its own, never part of a tool
         // result and never stored, so no tool content can pass for it.
@@ -2042,6 +2043,7 @@ impl TurnCtx {
             let mut text = String::new();
             let mut calls: Vec<ToolCall> = Vec::new();
             let mut cancelled = false;
+            let mut stop = None;
             loop {
                 let item = tokio::select! {
                     biased;
@@ -2062,6 +2064,7 @@ impl TurnCtx {
                         // Only the retry's text is the reply that is stored and answered.
                         text.clear();
                         calls.clear();
+                        stop = None;
                         self.emitter.emit(Event::StatusUpdate {
                             message: format!("{MODEL_RETRY_PREFIX}{why}"),
                         });
@@ -2078,6 +2081,7 @@ impl TurnCtx {
                         calls.push(c);
                     }
                     Some(Ok(LlmChunk::Usage(u))) => self.add_usage(u, prompt_raw_len),
+                    Some(Ok(LlmChunk::Stop(s))) => stop = Some(s),
                 }
             }
             drop(stream);
@@ -2113,9 +2117,9 @@ impl TurnCtx {
                 return LoopEnd::Cancelled;
             }
 
-            // A summary request answered with nothing but (dropped) calls leaves no message:
-            // an empty assistant message makes some providers refuse the whole history.
-            if !(out_of_rounds && text.trim().is_empty()) {
+            // A reply with no text and no call leaves no message: an empty assistant message
+            // makes some providers refuse the whole history.
+            if !(calls.is_empty() && text.trim().is_empty()) {
                 if let Err(e) = self
                     .persist(ChatMessage::assistant(text.clone(), calls.clone()))
                     .await
@@ -2129,6 +2133,35 @@ impl TurnCtx {
                 } else {
                     format!("exceeded max tool rounds ({max_rounds}); the agent's summary is above")
                 });
+            }
+            match stop {
+                Some(StopReason::CutToolCall) => {
+                    if cut_calls >= MAX_CUT_TOOL_CALLS {
+                        return LoopEnd::Failed(
+                            "the model's tool call was cut off at the output limit again".into(),
+                        );
+                    }
+                    cut_calls += 1;
+                    rounds_here += 1;
+                    self.emitter.emit(Event::StatusUpdate {
+                        message: CUT_TOOL_CALL_STATUS.into(),
+                    });
+                    if let Err(e) = self.persist(ChatMessage::user(CUT_TOOL_CALL_NOTE)).await {
+                        return LoopEnd::Failed(e);
+                    }
+                    continue;
+                }
+                Some(StopReason::Cut) => {
+                    self.emitter.emit(Event::StatusUpdate {
+                        message: REPLY_CUT_STATUS.into(),
+                    });
+                }
+                Some(StopReason::Blocked) => {
+                    self.emitter.emit(Event::StatusUpdate {
+                        message: REPLY_BLOCKED_STATUS.into(),
+                    });
+                }
+                None => {}
             }
             if calls.is_empty() {
                 // A message that came in while the model wrote its answer: answer it too.
@@ -2792,6 +2825,17 @@ pub const AGENT_RESULTS_DELIVERED: &str = "delivered to the orchestrator";
 pub const MODEL_RETRY_PREFIX: &str = "asking the model again (the text above is replaced): ";
 
 pub const FINISH_CHECK_STATUS: &str = "checking the answer: one more step";
+
+/// `status_update` when the reply shown ended early: it is not the whole answer.
+pub const REPLY_CUT_STATUS: &str = "the reply was cut off at the output limit: it is incomplete";
+pub const REPLY_BLOCKED_STATUS: &str =
+    "the provider refused or filtered the reply: it may be incomplete";
+/// `status_update` when a tool call was cut off and the model is told so.
+pub const CUT_TOOL_CALL_STATUS: &str =
+    "a tool call was cut off at the output limit: asking for smaller parts";
+const CUT_TOOL_CALL_NOTE: &str = "[pipishrimp: your last tool call was cut off at the output limit and was not run. Do it in smaller parts: write a large file in several shorter calls.]";
+/// Cut tool calls per model loop before the turn gives up.
+const MAX_CUT_TOOL_CALLS: u32 = 2;
 
 /// `status_update` before the acceptance commands run ahead of a turn (the baseline).
 pub const BASELINE_STATUS: &str = "checking the acceptance commands before starting";
