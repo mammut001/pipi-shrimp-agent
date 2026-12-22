@@ -329,13 +329,30 @@ pub fn plan_updates(
                 "installed from another registry ({})",
                 s.source.trim_start_matches("registry:")
             ))
-        } else if let Some(p) = &s.problem {
-            UpdateStatus::Broken(p.message.clone())
         } else {
+            // The registry first: a newer compatible version is the fix for a broken or
+            // incompatible installed copy.
+            let problem = s.problem.as_ref().map(|p| p.message.as_str());
+            let reinstall = |why: &str| {
+                UpdateStatus::Broken(format!(
+                    "{why}; reinstall it with `pipishrimp plugin install {} --force`",
+                    s.name
+                ))
+            };
             match loaded.index.find(&s.name) {
-                None => UpdateStatus::NotInRegistry,
+                None => match problem {
+                    Some(why) => UpdateStatus::Broken(format!(
+                        "{why}; it is not listed in the registry any more"
+                    )),
+                    None => UpdateStatus::NotInRegistry,
+                },
                 Some(p) => match p.select(None, cli_version) {
-                    Err(e) => UpdateStatus::NoCompatible(format!("{e:#}")),
+                    Err(e) => match problem {
+                        Some(why) => UpdateStatus::Broken(format!(
+                            "{why}; no compatible version exists in the registry: {e:#}"
+                        )),
+                        None => UpdateStatus::NoCompatible(format!("{e:#}")),
+                    },
                     Ok(v) => {
                         let newer = match (
                             semver::Version::parse(&v.version),
@@ -360,6 +377,8 @@ pub fn plan_updates(
                                 )?),
                                 permissions_changed: changed,
                             }
+                        } else if let Some(why) = problem {
+                            reinstall(why)
                         } else {
                             UpdateStatus::UpToDate
                         }

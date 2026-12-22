@@ -7,7 +7,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use crate::manifest::{valid_plugin_name, Manifest};
-use crate::package::{copy_tree, scan, sha256_tree};
+use crate::package::{copy_tree, scan, sha256_tree_without_junk};
 use crate::state::{
     load_lock, load_state, lock_state, save_lock, save_state, LockEntry, Paths, PluginState,
 };
@@ -221,7 +221,7 @@ pub fn install(
     }
     scan(&canon_src)?;
     manifest.validate_files(&canon_src)?;
-    let sha = sha256_tree(&canon_src)?;
+    let sha = sha256_tree_without_junk(&canon_src)?;
     let (name, version) = (
         manifest.plugin.name.clone(),
         manifest.plugin.version.clone(),
@@ -289,7 +289,7 @@ pub fn install(
         }
     } else {
         copy_tree(&canon_src, &tmp).and_then(|_| {
-            let copied = sha256_tree(&tmp)?;
+            let copied = sha256_tree_without_junk(&tmp)?;
             if copied != sha {
                 bail!("package changed while it was being copied; try again");
             }

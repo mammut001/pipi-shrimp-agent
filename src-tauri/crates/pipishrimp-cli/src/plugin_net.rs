@@ -539,7 +539,7 @@ pub async fn update_cmd(
             UpdateStatus::Broken(why) => {
                 let _ = writeln!(
                     out,
-                    "{} {}: installed copy has a problem ({why}); reinstall it instead",
+                    "{} {}: installed copy has a problem: {why}",
                     it.name, it.installed
                 );
             }

@@ -306,15 +306,15 @@ impl StateSnapshot {
     }
 
     pub(crate) fn restore(&self, paths: &Paths) {
-        restore_bytes(&paths.state_file(), &self.state);
-        restore_bytes(&paths.lock_file(), &self.lock);
+        restore_bytes(&paths.state_file(), &self.state, atomic_write_private);
+        restore_bytes(&paths.lock_file(), &self.lock, atomic_write);
     }
 }
 
-fn restore_bytes(path: &Path, content: &Option<String>) {
+fn restore_bytes(path: &Path, content: &Option<String>, write: fn(&Path, &str) -> Result<()>) {
     match content {
         Some(c) => {
-            let _ = atomic_write(path, c);
+            let _ = write(path, c);
         }
         None => {
             let _ = fs::remove_file(path);
@@ -341,6 +341,16 @@ impl Drop for StateLock {
 
 /// Write via a temp file in the same directory, then rename.
 pub fn atomic_write(path: &Path, content: &str) -> Result<()> {
+    write_via_temp(path, content, false)
+}
+
+/// [`atomic_write`] for a file only its owner may read (`plugins.toml` holds `plugin env`
+/// values). No effect on the mode outside unix.
+fn atomic_write_private(path: &Path, content: &str) -> Result<()> {
+    write_via_temp(path, content, true)
+}
+
+fn write_via_temp(path: &Path, content: &str, private: bool) -> Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| anyhow!("no parent directory for {}", path.display()))?;
@@ -353,7 +363,18 @@ pub fn atomic_write(path: &Path, content: &str) -> Result<()> {
         std::process::id(),
         SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    fs::write(&tmp, content)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    options
+        .open(&tmp)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, content.as_bytes()))?;
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         anyhow!("cannot replace {}: {e}", path.display())
@@ -365,7 +386,7 @@ pub fn save_state(paths: &Paths, s: &StateFile) -> Result<()> {
         "# Managed by `pipishrimp plugin`. Safe to edit `enabled` by hand.\n{}",
         toml::to_string_pretty(s)?
     );
-    atomic_write(&paths.state_file(), &body)
+    atomic_write_private(&paths.state_file(), &body)
 }
 
 pub fn save_lock(paths: &Paths, l: &LockFile) -> Result<()> {
@@ -381,6 +402,24 @@ pub fn save_lock(paths: &Paths, l: &LockFile) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_state_file_is_private_also_after_a_rollback() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let t = tempfile::tempdir().unwrap();
+        let p = Paths {
+            config_dir: t.path().join("cfg"),
+            data_dir: t.path().join("data"),
+        };
+        let mode = || fs::metadata(p.state_file()).unwrap().permissions().mode() & 0o777;
+        save_state(&p, &StateFile::default()).unwrap();
+        assert_eq!(mode(), 0o600);
+        let snap = StateSnapshot::capture(&p);
+        fs::remove_file(p.state_file()).unwrap();
+        snap.restore(&p);
+        assert_eq!(mode(), 0o600);
+    }
 
     fn paths(t: &Path) -> Paths {
         Paths {

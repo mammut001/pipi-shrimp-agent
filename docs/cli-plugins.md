@@ -53,15 +53,15 @@ the desktop app. The files are prompt text only: nothing in them is executed. `-
 | `plugin install <name>[@version] [--yes] [--force]` | Install from the registry: resolve the highest version compatible with this CLI and protocol (or the named one), download, verify the sha256 from the index (a mismatch aborts before anything is extracted), cross-check the package's `plugin.toml` against the index entry, then the same consent summary and `[y/N]` as a local install. If `<name>` is also an existing directory, the directory wins (a note says so). |
 | `plugin search [term]` | Table of registry plugins: NAME, LATEST (highest compatible version), INSTALLED (your version or `-`), DESCRIPTION. `term` matches name, description and keywords. |
 | `plugin info <name>` | For an installed plugin: manifest summary, status, signature status (`verified by trusted key 'x' when it was installed`, or not verified), declared permissions, and (when it came from the registry) the registry's versions, compatibility and whether each lists a signature. For a plugin that is not installed: the registry entry (provides, permissions, versions, compat). |
-| `plugin update [name] [--check] [--yes]` | Compare installed registry plugins with the registry. `--check` only prints. An update whose declared permissions are **identical** proceeds after a one-line notice (also without a terminal); an update that **changes permissions** prints a permission diff and asks, also in turbo mode (`--yes` skips only the question; without a terminal and without `--yes` it refuses, exit 2). An update that **loses or changes its signature** (the installed version was verified, the new one is unsigned or signed by another key) is never silent and `--yes` does not bypass it: only an interactive `y` accepts it, otherwise it is refused (exit 2). The old version stays until the new one is verified and active; any failure restores the previous state. A disabled plugin stays disabled. Plugins installed from a local directory or `--link` are skipped. |
+| `plugin update [name] [--check] [--yes]` | Compare installed registry plugins with the registry. `--check` only prints. An update whose declared permissions are **identical** proceeds after a one-line notice (also without a terminal); an update that **changes permissions** prints a permission diff and asks, also in turbo mode (`--yes` skips only the question; without a terminal and without `--yes` it refuses, exit 2). An update that **loses or changes its signature** (the installed version was verified, the new one is unsigned or signed by another key) is never silent and `--yes` does not bypass it: only an interactive `y` accepts it, otherwise it is refused (exit 2). The old version stays until the new one is verified and active; any failure restores the previous state. A disabled plugin stays disabled. Plugins installed from a local directory or `--link` are skipped. A broken or incompatible installed copy is updated like any other when a newer compatible version exists; otherwise the output says how to reinstall it. |
 | `plugin refresh` | Fetch the registry index now and update the cache. |
 | `plugin pack <dir> [--out <dir>] [--base-url <url>] [--index <file>] [--signature <file.minisig>]` | Validate a plugin and write a deterministic `<name>-<version>.tar.gz` (sorted entries, fixed mtimes and ownership, so the same sources always give the same bytes), print its sha256 and the registry entry JSON; `--index` merges the entry into an `index.json`; `--signature` embeds an existing minisign signature in the entry. Without it, `pack` prints how to sign the archive. For maintainers; see "Publishing" and "Signatures". |
 | `plugin trust add <id> <public-key-or-file> [--comment ..]` / `trust list` / `trust remove <id>` | Manage the minisign public keys whose signatures you trust (`[plugins] trusted_keys` in `config.toml`); see "Signatures". Only ids, comments and short fingerprints are ever printed. |
-| `plugin install <dir> [--link] [--yes] [--force]` | Copy `<dir>` into `<data dir>/plugins/<name>/<version>/`. Always prints the consent summary (provides, declared permissions, "runs with your user permissions", prompt-text-only note) and asks `[y/N]`, also in turbo mode. `--yes` skips only the question. With no terminal on stdin and no `--yes` it refuses (exit 2). `--link` symlinks instead of copying (development; not checksum-checked). Re-installing the same version needs `--force`. |
+| `plugin install <dir> [--link] [--yes] [--force]` | Copy `<dir>` into `<data dir>/plugins/<name>/<version>/`. Always prints the consent summary (provides, declared permissions, "runs with your user permissions", prompt-text-only note) and asks `[y/N]`, also in turbo mode. `--yes` skips only the question. With no terminal on stdin and no `--yes` it refuses (exit 2). `--link` symlinks instead of copying (development; not checksum-checked). Re-installing the same version needs `--force`. Finder's `.DS_Store` files are not copied and do not count as a change. |
 | `plugin list` | Table: NAME, VERSION, ENABLED, PROVIDES, SOURCE; problems are listed below it. |
 | `plugin info <name>` | Manifest summary, status, declared permissions. |
 | `plugin enable <name>` / `disable <name>` | Toggle in `plugins.toml`. |
-| `plugin env <name> [KEY=VALUE ...] [--unset KEY]` | Show or set values for variables the plugin's `permissions.env` lists (others are refused), kept in `plugins.toml` (`[plugins.<name>.env]`, kept across updates) and used instead of the parent's from the next turn on: `plugin env browser PLAYWRIGHT_MCP_BROWSER=msedge`. |
+| `plugin env <name> [KEY=VALUE ...] [--unset KEY]` | Show or set values for variables the plugin's `permissions.env` lists (others are refused), kept in `plugins.toml` (`[plugins.<name>.env]`, kept across updates) and used instead of the parent's from the next turn on: `plugin env browser PLAYWRIGHT_MCP_BROWSER=msedge`. Values of credential-like names (`*_TOKEN`, `*_KEY`, ...) are not printed, here or by `plugin info`; on unix `plugins.toml` is readable by you only. |
 | `plugin remove <name>` | Delete the plugin directory and its state/lock entries; nothing else. |
 | `--no-plugins` (global) or `PIPISHRIMP_NO_PLUGINS=1` | Load no plugins for this run: no skills, no commands, no `load_skill`. |
 | `--offline` (global) or `PIPISHRIMP_OFFLINE=1` | Plugin commands never touch the network: the registry index comes from the cache only, packages can only come from a local registry. |
@@ -206,7 +206,10 @@ pipishrimp mcp add notes -e NOTES_DIR=/home/me/notes -- /opt/notes-mcp/bin/serve
 ```
 
 `-e KEY=VALUE` stores a value in the installed manifest; `--pass-env KEY` passes your own variable through when the
-server starts (use it for tokens). `--timeout <secs>` sets the per-call limit (default 60). A command given as a path
+server starts (use it for tokens). The desktop app takes only `PATH` from your shell, so a token exported in a
+shell profile does not reach a server it starts: store it with `pipishrimp plugin env <name> KEY=VALUE` instead. A
+credential-like `permissions.env` variable with no value is reported when the server starts. `--timeout <secs>`
+sets the per-call limit (default 60). A command given as a path
 gets a small wrapper script inside the package. Everything below about servers (environment, permissions, logs,
 failures) applies to it.
 
@@ -241,9 +244,11 @@ tools = [                               # what you claim about the server's tool
   Windows the process tree, with `taskkill /T`, and servers run with a hidden console of their own).
   A plugin installed, enabled, updated or removed while the core keeps running (the desktop app) takes effect at the
   next turn: its servers start, or those of a removed or disabled plugin are stopped; unchanged servers keep running.
+  A reinstall of the same version with other files replaces the running server.
 - **Environment.** The server starts from an empty environment: only `PATH HOME LANG LC_ALL TERM TMPDIR`, the
   manifest's `env`, and the parent variables listed in `permissions.env` (or the value set for one with `plugin env`)
-  are passed. On Windows also the system and
+  are passed, plus `PYTHONDONTWRITEBYTECODE=1` (a `__pycache__` written into the package would count as a changed
+  file; the manifest's `env` can override it). On Windows also the system and
   profile folders Node.js and the programs it starts need (`SYSTEMROOT`, `COMSPEC`, `PATHEXT`, `TEMP`, `TMP`,
   `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `PROGRAMDATA`, `PROGRAMFILES`, ...). API keys, tokens and other
   secrets (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*PASSWORD*`, `AWS_*`, `ANTHROPIC_*`, `OPENAI_*`, ...) reach it only if the
@@ -257,6 +262,8 @@ tools = [                               # what you claim about the server's tool
   that is not listed in `tools`, or not declared `read_only = true`, is not read-only; unlisted tools are high risk
   and any not-read-only tool is at least medium. Descriptions are cut to 1 KiB, schemas must be object schemas of at
   most 16 KiB (others are dropped), and results are capped at 64 KiB and shown to the model as untrusted data.
+  A reply line over 32 MiB is discarded and the call answers with an error; the server keeps
+  running.
   A longer result is cut after its last whole line before 64 KiB and kept whole (up to 4 MiB, the 8 newest per
   process, readable only by the session that got it): a note under it tells the model to read on, or search all
   of it, with the built-in `read_cut_output` tool (read-only, offered while any plugin tool is).
@@ -264,14 +271,14 @@ tools = [                               # what you claim about the server's tool
   that read images and shown in the desktop app; other models get a note (see
   `docs/design/browser-automation.md` for how a model's image support is decided).
 - **Failures.** A crashed server is restarted on the next call, at most 3 times within 5 minutes; after that it is
-  `failed` for the rest of the session: its tools answer with a clear error, and one notice is printed (stderr in
+  `failed` until pipishrimp (or the desktop app) is restarted or the installed plugins change (a new chat or `/new`
+  does not retry it): its tools answer with a clear error, and one notice is printed (stderr in
   `run`, the status line in the TUI). Per-call timeouts stop and restart the server. Cancelling a turn abandons the
   call without restarting it.
 - **Logs.** The server's stderr goes to `<data dir>/plugins/<plugin>/logs/<server>.log` (1 MiB, 2 old files kept).
 - **Look.** `pipishrimp plugin info <name>` shows each server, its state (not started / running / failed), the log
   path and timeout; `pipishrimp doctor` checks that each command resolves and each packaged file is present and
-  executable. Neither starts a process. `plugin enable` / `plugin disable` take effect the next time pipishrimp
-  starts; a failed server is tried again then.
+  executable. Neither starts a process.
 
 Example (also the test fixture): `src-tauri/crates/pipishrimp-plugins/tests/fixtures/echo-mcp/`, a plugin whose
 server is one python3 script speaking the MCP stdio protocol:
@@ -345,7 +352,7 @@ tools = [                                 # what you claim about each tool (see 
 - **Failures.** If the program exits (a crash in the middle of a call included) the call fails with a message naming
   the provider, its connection closes (its tools disappear, the turns of its sessions are cancelled) and it is
   started again with a short backoff and connected again (the tools return). After more than 3 restarts within 5
-  minutes it stays `failed` and one notice is printed (`plugin: tool provider '<plugin>/<name>' failed ...`; stderr
+  minutes it stays `failed` (until pipishrimp is restarted or the installed plugins change) and one notice is printed (`plugin: tool provider '<plugin>/<name>' failed ...`; stderr
   in `run`, the status line in the TUI). A program that never completes `initialize` or is refused by the core is
   reported once, too. `timeout_secs` makes pipishrimp answer an overdue call itself with an error and send the
   program `capability.cancel`, without restarting it. Output lines of up to 4 MiB are accepted from the program.

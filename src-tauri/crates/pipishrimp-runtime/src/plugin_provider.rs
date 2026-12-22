@@ -507,6 +507,12 @@ async fn run_provider(ctx: Arc<ProviderCtx>) {
                 break;
             }
         };
+        if let Some(n) = sup.take_env_notice() {
+            ctx.notices
+                .lock()
+                .unwrap()
+                .push(format!("{NOTICE_PREFIX}{n}"));
+        }
         let Some(rt) = ctx.runtime() else {
             ctx.down(format!(
                 "tool provider '{}' cannot connect: the session runtime is gone",
@@ -609,7 +615,12 @@ impl Shared {
         let mut providers = Vec::new();
         let mut fresh = Vec::new();
         for e in reg.tool_providers() {
-            if let Some(same) = prev.and_then(|p| p.providers.iter().find(|c| c.entry == *e)) {
+            // A failed provider is not kept: whatever changed the plugins may have fixed it.
+            let same = |c: &&Arc<ProviderCtx>| {
+                c.entry == *e
+                    && !matches!(&c.sup, Ok(s) if s.status().state == ProcessState::Failed)
+            };
+            if let Some(same) = prev.and_then(|p| p.providers.iter().find(same)) {
                 providers.push(same.clone());
                 continue;
             }
@@ -971,6 +982,7 @@ mod tests {
             plugin: "notes".into(),
             version: "1.0.0".into(),
             root: PathBuf::from("/x"),
+            sha256: String::new(),
             decl,
             permissions_env: vec![],
             user_env: Default::default(),

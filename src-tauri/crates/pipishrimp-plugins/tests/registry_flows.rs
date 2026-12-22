@@ -827,3 +827,31 @@ async fn plan_skips_local_and_foreign_plugins() {
         .unwrap();
     assert_eq!(resolve(&l, "alpha", VER).unwrap().version.version, "1.0.0");
 }
+
+#[tokio::test]
+async fn update_offers_a_newer_version_to_a_broken_or_incompatible_copy() {
+    let e = env();
+    publish(&e, &make_pkg(e.t.path(), "alpha", "1.0.0", &[]));
+    install_ok(&e, "alpha").await;
+    fs::write(e.paths.version_dir("alpha", "1.0.0").join("extra"), "x").unwrap();
+
+    let l = load_index(&e.paths, &source(&e), &cfg(), &LoadOpts::default())
+        .await
+        .unwrap();
+    let items = plan_updates(&e.paths, &l, VER, None).unwrap();
+    let UpdateStatus::Broken(why) = &items[0].status else {
+        panic!("{:?}", items[0])
+    };
+    assert!(why.contains("plugin install alpha --force"), "{why}");
+
+    publish(&e, &make_pkg(e.t.path(), "alpha", "1.1.0", &[]));
+    let l = load_index(&e.paths, &source(&e), &cfg(), &LoadOpts::default())
+        .await
+        .unwrap();
+    let items = plan_updates(&e.paths, &l, VER, None).unwrap();
+    assert!(
+        matches!(items[0].status, UpdateStatus::Available { .. }),
+        "{:?}",
+        items[0]
+    );
+}
