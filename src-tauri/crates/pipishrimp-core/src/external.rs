@@ -369,7 +369,7 @@ pub fn run_watched(
             limit,
             idle,
             cancel,
-            bus: &*bus,
+            bus: &bus,
             stdout: &mut stdout,
             on_line,
             idle_since: &mut idle_since,
