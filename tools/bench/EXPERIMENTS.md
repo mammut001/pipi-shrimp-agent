@@ -609,3 +609,30 @@ cost -0.0120 [-0.0323, +0.0006]. Pooled over both days (2 runs per arm per task)
 **A flaky test was a real bug.** "Session busy" failed once in 1,815 tests. The turn's end was announced before its slot was free, so a client that answered at once was refused. A loop of 400 turns showed it every time.
 
 **Limits.** One night, one repository, one supervisor. Whether a finding was real was decided by the supervisor and by tests, not by a second person. The times are wall clock on a shared machine.
+
+## 2026-12-22 · The same branch with a real model again: 13 defects, 5 more in their fixes
+
+**Set-up.** The key was replaced, so the drills ran with Haiku 5.5: fix a bug with an acceptance command, edit a CRLF file with a non-ASCII name, three workers, resume, SIGKILL and signals during a command, a closed reader. A task cost 0.03 to 0.4 cents.
+
+**What the real model showed that 1,820 tests and a scripted model had not.** Every task succeeded, but the JSON record was wrong. `filesChanged` was empty after three workers had each edited a file, and listed one file three times when the model wrote it as `n.txt`, `/abs/n.txt` and `./n.txt`. After Ctrl-C there was no record at all.
+
+**Review of the three files left over from the night** (`orchestrator/mod.rs`, `checkpoint.rs`, `server.rs`; four reviewers, each finding challenged by a second reader): 11 different defects, none refuted. One came from this branch (a failed write left an empty checkpoint, so `/undo` picked the wrong turn), ten were older. Together with the two above 13 were fixed, in three relay jobs side by side on separate files (agy, 199 to 339 seconds).
+
+**Reviewing the fixes was worth it again.** 1,848 tests passed, and five things were still wrong, all confirmed:
+
+- The fix for "a cancelled write cannot be undone" did nothing in the real program. The test's mock tool waited for the write; the real one returned "cancelled" at once. A mock that behaves better than the real thing hides the bug.
+- The check for a closed reader never fires on macOS: `poll()` with an empty event mask reports nothing there. It was measured on a Mac with a small script; the Linux tests could not show it.
+- A command started within the second after a signal survived the program. Reproduced with a full pipe that nobody reads: 1 command left before, 0 after. The writer's first repair skipped exactly this case and was corrected by hand.
+- An undo gave the file another group, and `serve` hid a read error.
+
+**Numbers after the fixes.**
+
+| | before | after |
+|---|---|---|
+| `run ... \| head -1` during a silent `sleep 60` | 61 s | 2 s |
+| Ctrl-C or SIGTERM with `--json` | no record | record, exit after 0.1 s |
+| files listed after three workers | 0 | 3 |
+
+**Process notes.** The acceptance commands of all three jobs were wrong once more (`git status` is empty because relay commits first), the mistake written down the night before. Running the suites six times turned up one flaky test that two full runs had not: it looked at a worker's request before the worker had made one.
+
+**Limits.** One run per drill, one model. The macOS fix is based on the measurement above; the program itself was not built or run on macOS.
