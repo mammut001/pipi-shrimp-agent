@@ -386,12 +386,13 @@ fn keep_record_whole(run: &Value) -> bool {
     }
 }
 
-/// Trim runs past the newest `keep`, up to [`MAX_RUN_RECORDS`].
+/// Trim runs past the newest `keep`, up to [`MAX_RUN_RECORDS`]. Relay itself goes through `create`.
+#[cfg(test)]
 fn prune(root: &Path, keep: usize) {
     prune_capped(root, keep, MAX_RUN_RECORDS);
 }
 
-/// Like [`prune`], but drop finished records at index `cap` and beyond. `create` passes one less
+/// Trim runs past the newest `keep`, and drop finished records at index `cap` and beyond. `create` passes one less
 /// than [`MAX_RUN_RECORDS`] because it is about to add a record.
 ///
 /// A run whose worktree directory is still there keeps `run.json` (with `logs_pruned`) and loses
@@ -562,8 +563,8 @@ pub(crate) fn pick_run<'a>(all: &'a [Value], which: &str) -> RunPick<'a> {
             .collect()
     };
     match picked.as_slice() {
-        [one] => RunPick::One(*one),
-        [first, ..] if first["id"].as_str() == Some(which) => RunPick::One(*first),
+        [one] => RunPick::One(one),
+        [first, ..] if first["id"].as_str() == Some(which) => RunPick::One(first),
         [] => RunPick::None,
         _ => RunPick::Many,
     }
