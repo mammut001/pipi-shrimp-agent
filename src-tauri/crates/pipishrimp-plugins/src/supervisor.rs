@@ -812,6 +812,10 @@ impl Supervisor {
     pub async fn stop(&self) {
         let mut inner = self.inner.lock().await;
         if let Some(mut p) = inner.proc.take() {
+            // A clean stop should not spend the crash restart budget.
+            if p.try_exit().is_none() {
+                inner.starts.pop_back();
+            }
             p.stop(self.opts.policy.stop_grace).await;
         }
         let mut s = self.status.lock().unwrap();
@@ -1311,5 +1315,68 @@ mod tests {
         assert_eq!(sup.status().state, ProcessState::NotStarted);
         let g = sup.acquire().await.unwrap();
         assert!(g.fresh && g.generation > gen1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clean_stop_does_not_spend_restart_budget() {
+        let _serial = SERIAL.lock().await;
+        let t = tempfile::tempdir().unwrap();
+        let sup = Supervisor::new(
+            spec(t.path(), "sleep 300"),
+            SupervisorOptions {
+                policy: RestartPolicy {
+                    max_restarts: 2,
+                    window: Duration::from_secs(60),
+                    stop_grace: Duration::from_millis(50),
+                },
+                ..Default::default()
+            },
+        );
+        for round in 1..=3 {
+            let g = sup.acquire().await.unwrap();
+            assert!(g.fresh, "round {round}");
+            assert_eq!(sup.status().restarts, 0, "round {round}");
+            drop(g);
+            sup.stop().await;
+            assert_eq!(sup.status().state, ProcessState::NotStarted);
+        }
+        let g = sup.acquire().await.unwrap();
+        assert_eq!(sup.status().restarts, 0);
+        g.fail("one crash");
+        assert_eq!(sup.status().state, ProcessState::NotStarted);
+        let g = sup.acquire().await.unwrap();
+        assert!(g.fresh);
+        assert_eq!(sup.status().restarts, 1);
+        drop(g);
+        sup.stop().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_after_unexpected_exit_keeps_restart_count() {
+        let _serial = SERIAL.lock().await;
+        let t = tempfile::tempdir().unwrap();
+        let sup = Supervisor::new(
+            spec(t.path(), "exit 1"),
+            SupervisorOptions {
+                policy: RestartPolicy {
+                    max_restarts: 2,
+                    window: Duration::from_secs(60),
+                    stop_grace: Duration::from_millis(50),
+                },
+                ..Default::default()
+            },
+        );
+        let g = sup.acquire().await.unwrap();
+        let pid = sup.status().pid.unwrap();
+        drop(g);
+        assert!(wait_dead(pid as i32).await);
+        sup.stop().await;
+        let g = sup.acquire().await.unwrap();
+        assert!(g.fresh);
+        assert_eq!(sup.status().restarts, 1);
+        drop(g);
+        sup.stop().await;
     }
 }

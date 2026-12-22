@@ -632,8 +632,8 @@ enum EvictedHandle {
 }
 
 impl EvictedHandle {
-    async fn stop(&self) {
-        match self {
+    async fn stop(self) {
+        match &self {
             Self::Stop(h) => {
                 if let Ok(sup) = &h.sup {
                     sup.stop().await;
@@ -660,6 +660,14 @@ impl EvictedHandle {
     }
 }
 
+impl Drop for EvictedHandle {
+    fn drop(&mut self) {
+        if let Self::StopIfIdle { handle, .. } = self {
+            handle.stopping.store(false, Ordering::Release);
+        }
+    }
+}
+
 /// One MCP server of one plugin, for one working directory.
 struct ServerHandle {
     entry: McpServerEntry,
@@ -670,6 +678,8 @@ struct ServerHandle {
     activity: Mutex<Activity>,
     /// Serialises eviction stop against active calls on the kept default handle.
     use_lock: tokio::sync::Mutex<()>,
+    /// True while a `StopIfIdle` eviction is queued or stopping this handle.
+    stopping: AtomicBool,
     /// First starts that ran out of time (see [`FIRST_START_TRIES`]).
     first_start_timeouts: AtomicU32,
     notified: AtomicBool,
@@ -766,9 +776,21 @@ impl ServerHandle {
                 last_use_seq: next_use_seq(),
             }),
             use_lock: tokio::sync::Mutex::new(()),
+            stopping: AtomicBool::new(false),
             first_start_timeouts: AtomicU32::new(0),
             notified: AtomicBool::new(false),
             notices,
+        })
+    }
+
+    fn queue_stop_if_idle(self: &Arc<Self>, expected_seq: u64) -> Option<EvictedHandle> {
+        // Set under `slot.handles` so concurrent callers cannot both select the default handle.
+        if self.stopping.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(EvictedHandle::StopIfIdle {
+            handle: Arc::clone(self),
+            expected_seq,
         })
     }
 
@@ -1221,10 +1243,9 @@ impl Shared {
             if now.saturating_duration_since(last_used) >= idle_timeout {
                 if hs[idx].is_running() {
                     if is_default {
-                        evicted.push(EvictedHandle::StopIfIdle {
-                            handle: hs[idx].clone(),
-                            expected_seq: last_use_seq,
-                        });
+                        if let Some(ev) = hs[idx].queue_stop_if_idle(last_use_seq) {
+                            evicted.push(ev);
+                        }
                         idx += 1;
                     } else {
                         evicted.push(EvictedHandle::Stop(hs.remove(idx)));
@@ -1243,39 +1264,37 @@ impl Shared {
         let mut live_count = 0usize;
         let mut candidates: Vec<(u64, usize)> = Vec::new();
         for (i, h) in hs.iter().enumerate() {
-            if !h.is_running() {
+            let (in_flight, last_use_seq) = {
+                let act = h.activity.lock().unwrap();
+                (act.in_flight, act.last_use_seq)
+            };
+            let is_running = h.is_running();
+            // Count in-flight cold starts so concurrent callers see them, while Failed and
+            // unresolvable handles (neither running nor NotStarted) do not evict live ones.
+            let is_live = is_running || (in_flight > 0 && h.is_not_started());
+            if !is_live {
                 continue;
             }
-            let already_stopping = i == 0
-                && evicted.iter().any(|e| {
-                    matches!(
-                        e,
-                        EvictedHandle::StopIfIdle { handle, .. } if Arc::ptr_eq(handle, h)
-                    )
-                });
-            if already_stopping {
+            if i == 0 && in_flight == 0 && h.stopping.load(Ordering::Acquire) {
                 continue;
             }
             live_count += 1;
-            if Arc::ptr_eq(h, &target) {
+            if Arc::ptr_eq(h, &target) || !is_running {
                 continue;
             }
-            let act = h.activity.lock().unwrap();
-            if act.in_flight == 0 {
-                candidates.push((act.last_use_seq, i));
+            if in_flight == 0 {
+                candidates.push((last_use_seq, i));
             }
         }
-        let extra = usize::from(!target.is_running());
-        let need_evict = (live_count + extra).saturating_sub(max_instances);
+        let need_evict = live_count.saturating_sub(max_instances);
         if need_evict > 0 && !candidates.is_empty() {
             candidates.sort_by_key(|(seq, _)| *seq);
             let mut to_remove = Vec::new();
             for (expected_seq, i) in candidates.into_iter().take(need_evict) {
                 if i == 0 {
-                    evicted.push(EvictedHandle::StopIfIdle {
-                        handle: hs[0].clone(),
-                        expected_seq,
-                    });
+                    if let Some(ev) = hs[0].queue_stop_if_idle(expected_seq) {
+                        evicted.push(ev);
+                    }
                 } else {
                     to_remove.push(i);
                 }
@@ -1350,10 +1369,12 @@ impl Shared {
                 let elapsed = now.saturating_duration_since(last_used);
                 if elapsed >= idle_timeout {
                     if is_default {
-                        evicted.push(EvictedHandle::StopIfIdle {
-                            handle: hs[idx].clone(),
-                            expected_seq: last_use_seq,
-                        });
+                        if let Some(ev) = hs[idx].queue_stop_if_idle(last_use_seq) {
+                            evicted.push(ev);
+                        } else {
+                            // Already stopping; keep the reaper awake in case the stop is skipped.
+                            record_wait(&mut min_wait, idle_timeout.max(Duration::from_millis(10)));
+                        }
                         idx += 1;
                     } else {
                         evicted.push(EvictedHandle::Stop(hs.remove(idx)));
@@ -1434,7 +1455,7 @@ async fn run_reaper(weak: Weak<Shared>) {
         };
         let (evicted, next_wait) = shared.evict_idle_now();
         if !evicted.is_empty() {
-            futures::future::join_all(evicted.iter().map(|e| e.stop())).await;
+            futures::future::join_all(evicted.into_iter().map(|e| e.stop())).await;
         }
         let sleep_for = match next_wait {
             Some(d) => d,
@@ -1764,7 +1785,7 @@ impl ToolExecutor for PluginMcpToolExecutor {
         let task = self.shared.rt().spawn(async move {
             // Stop evicted servers before starting this one so the cap holds strictly.
             if !evicted.is_empty() {
-                futures::future::join_all(evicted.iter().map(|e| e.stop())).await;
+                futures::future::join_all(evicted.into_iter().map(|e| e.stop())).await;
             }
             in_flight
                 .handle
@@ -2120,5 +2141,206 @@ mod tests {
         );
         assert!(timed.contains("timed out after 1s"), "{timed}");
         assert!(timed.contains("will not be restarted"), "{timed}");
+    }
+
+    #[cfg(unix)]
+    fn test_entry(root: &std::path::Path) -> McpServerEntry {
+        McpServerEntry {
+            plugin: "p".into(),
+            version: "1.0.0".into(),
+            root: root.to_path_buf(),
+            decl: pipishrimp_plugins::mcp::McpServerDecl {
+                name: "s".into(),
+                command: "srv".into(),
+                args: vec![],
+                env: Default::default(),
+                tools: vec![],
+                timeout_secs: Some(5),
+            },
+            permissions_env: vec![],
+            user_env: Default::default(),
+            has_skills: false,
+        }
+    }
+
+    #[cfg(unix)]
+    fn test_handle(
+        dir: &std::path::Path,
+        workdir: &str,
+        command: PathBuf,
+        args: Vec<String>,
+    ) -> Arc<ServerHandle> {
+        let spec = PluginProcessSpec {
+            plugin: "p".into(),
+            name: "s".into(),
+            command,
+            args,
+            env: Default::default(),
+            pass_env: vec![],
+            cwd: dir.to_path_buf(),
+            timeout: Duration::from_secs(5),
+            log_path: dir.join(format!("logs/{workdir}.log")),
+        };
+        let opts = SupervisorOptions {
+            policy: pipishrimp_plugins::supervisor::RestartPolicy {
+                stop_grace: Duration::from_millis(50),
+                ..Default::default()
+            },
+            env_source: Some(Arc::new(|k: &str| {
+                (k == "PATH").then(|| "/usr/bin:/bin".to_string())
+            })),
+            pre_spawn: None,
+        };
+        Arc::new(ServerHandle {
+            entry: test_entry(dir),
+            workdir: workdir.to_string(),
+            sup: Ok(Supervisor::new(spec, opts)),
+            listing: Mutex::new(None),
+            activity: Mutex::new(Activity {
+                in_flight: 0,
+                last_used: Instant::now(),
+                last_use_seq: next_use_seq(),
+            }),
+            use_lock: tokio::sync::Mutex::new(()),
+            stopping: AtomicBool::new(false),
+            first_start_timeouts: AtomicU32::new(0),
+            notified: AtomicBool::new(false),
+            notices: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
+    #[cfg(unix)]
+    fn test_shared(
+        dir: &std::path::Path,
+        handles: Vec<Arc<ServerHandle>>,
+        max_instances: usize,
+    ) -> (Shared, Arc<Slot>) {
+        let slot = Arc::new(Slot {
+            entry: test_entry(dir),
+            handles: Mutex::new(handles),
+        });
+        let shared = Shared {
+            plugin_opts: None,
+            default_work_dir: Some(dir.to_string_lossy().into_owned()),
+            sup_opts: SupervisorOptions::default(),
+            max_instances,
+            idle_timeout: Duration::from_secs(60),
+            reaper_running: Mutex::new(false),
+            state: RwLock::new(Some(Arc::new(State {
+                slots: vec![slot.clone()],
+                paths: None,
+                stamp: String::new(),
+            }))),
+            rt: OnceLock::new(),
+            notices: Arc::new(Mutex::new(Vec::new())),
+            table: RwLock::new(Table::default()),
+            cuts: CutReplies::default(),
+        };
+        (shared, slot)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_cold_starts_and_pending_stop_if_idle_respect_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sleep_args = || vec!["-c".into(), "sleep 300".into()];
+        let d1 = test_handle(tmp.path(), "d1", PathBuf::from("/bin/sh"), sleep_args());
+        let d2 = test_handle(tmp.path(), "d2", PathBuf::from("/bin/sh"), sleep_args());
+        let d3 = test_handle(tmp.path(), "d3", PathBuf::from("/bin/sh"), sleep_args());
+        let d4 = test_handle(tmp.path(), "d4", PathBuf::from("/bin/sh"), sleep_args());
+        drop(d1.sup.as_ref().unwrap().acquire().await.unwrap());
+        drop(d2.sup.as_ref().unwrap().acquire().await.unwrap());
+
+        let (shared, slot) = test_shared(tmp.path(), vec![d1.clone(), d2.clone(), d3, d4], 2);
+
+        let (_g3, ev3) = shared.handle(&slot, "d3");
+        assert_eq!(ev3.len(), 1);
+        assert!(matches!(
+            &ev3[0],
+            EvictedHandle::StopIfIdle { handle, .. } if Arc::ptr_eq(handle, &d1)
+        ));
+        assert!(d1.stopping.load(Ordering::Acquire));
+
+        // Before d1 finishes stopping or d3 starts, d4 must see both and evict d2.
+        let (_g4, ev4) = shared.handle(&slot, "d4");
+        assert_eq!(ev4.len(), 1);
+        assert!(matches!(
+            &ev4[0],
+            EvictedHandle::Stop(h) if Arc::ptr_eq(h, &d2)
+        ));
+
+        for ev in ev3.into_iter().chain(ev4) {
+            ev.stop().await;
+        }
+        assert!(!d1.stopping.load(Ordering::Acquire));
+        assert!(!d1.is_running() && !d2.is_running());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn in_flight_cold_start_counts_toward_instance_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sleep_args = || vec!["-c".into(), "sleep 300".into()];
+        let d1 = test_handle(tmp.path(), "d1", PathBuf::from("/bin/sh"), sleep_args());
+        let d2 = test_handle(tmp.path(), "d2", PathBuf::from("/bin/sh"), sleep_args());
+        let d3 = test_handle(tmp.path(), "d3", PathBuf::from("/bin/sh"), sleep_args());
+        drop(d1.sup.as_ref().unwrap().acquire().await.unwrap());
+
+        let (shared, slot) = test_shared(tmp.path(), vec![d1.clone(), d2.clone(), d3], 2);
+        let _g2 = d2.acquire_in_flight(Instant::now());
+
+        let (_g3, ev3) = shared.handle(&slot, "d3");
+        assert_eq!(ev3.len(), 1);
+        assert!(matches!(
+            &ev3[0],
+            EvictedHandle::StopIfIdle { handle, .. } if Arc::ptr_eq(handle, &d1)
+        ));
+
+        drop(ev3);
+        assert!(!d1.stopping.load(Ordering::Acquire));
+        d1.sup.as_ref().unwrap().stop().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_or_unresolvable_workdir_does_not_evict_running_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sleep_args = || vec!["-c".into(), "sleep 300".into()];
+        let d1 = test_handle(tmp.path(), "d1", PathBuf::from("/bin/sh"), sleep_args());
+        let d2 = test_handle(tmp.path(), "d2", PathBuf::from("/bin/sh"), sleep_args());
+        let d3 = test_handle(tmp.path(), "d3", tmp.path().join("does-not-exist"), vec![]);
+        let d4 = Arc::new(ServerHandle {
+            entry: test_entry(tmp.path()),
+            workdir: "d4".into(),
+            sup: Err("command not found".into()),
+            listing: Mutex::new(None),
+            activity: Mutex::new(Activity {
+                in_flight: 0,
+                last_used: Instant::now(),
+                last_use_seq: next_use_seq(),
+            }),
+            use_lock: tokio::sync::Mutex::new(()),
+            stopping: AtomicBool::new(false),
+            first_start_timeouts: AtomicU32::new(0),
+            notified: AtomicBool::new(false),
+            notices: Arc::new(Mutex::new(Vec::new())),
+        });
+        drop(d1.sup.as_ref().unwrap().acquire().await.unwrap());
+        drop(d2.sup.as_ref().unwrap().acquire().await.unwrap());
+        assert!(d3.sup.as_ref().unwrap().acquire().await.is_err());
+
+        let (shared, slot) = test_shared(tmp.path(), vec![d1.clone(), d2.clone(), d3, d4], 2);
+
+        let (_g3, ev3) = shared.handle(&slot, "d3");
+        assert!(ev3.is_empty(), "Failed handle must not evict a live server");
+        let (_g4, ev4) = shared.handle(&slot, "d4");
+        assert!(
+            ev4.is_empty(),
+            "Unresolvable handle must not evict a live server"
+        );
+        assert!(d1.is_running() && d2.is_running());
+
+        d1.sup.as_ref().unwrap().stop().await;
+        d2.sup.as_ref().unwrap().stop().await;
     }
 }
