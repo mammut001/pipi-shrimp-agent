@@ -60,7 +60,17 @@ fn run_search_command(
     execution_id: Option<&str>,
     timeout_secs: u64,
 ) -> Result<SearchOutcome, SearchRunError> {
-    let handle = match spawn_managed_command(program, args, None, execution_id, None) {
+    run_search_command_in(None, program, args, execution_id, timeout_secs)
+}
+
+fn run_search_command_in(
+    cwd: Option<&str>,
+    program: &str,
+    args: &[String],
+    execution_id: Option<&str>,
+    timeout_secs: u64,
+) -> Result<SearchOutcome, SearchRunError> {
+    let handle = match spawn_managed_command(program, args, cwd, execution_id, None) {
         Ok(h) => h,
         Err(SpawnError::Cancelled) => return Ok(SearchOutcome::Cancelled),
         Err(SpawnError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -124,6 +134,20 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
                 .and_then(|v| v.as_str())
                 .or_else(|| args.get("execution_id").and_then(|v| v.as_str()));
 
+            // ripgrep matches a `--glob` with a `/` against paths below its own cwd, which
+            // under `serve` has nothing to do with the project.
+            let cwd = work_dir
+                .and_then(|w| crate::file_ops::expand_home(w).canonicalize().ok())
+                .or_else(|| {
+                    let first = roots.first()?;
+                    let dir = if first.is_dir() { Some(first.as_path()) } else { first.parent() };
+                    dir.map(std::path::Path::to_path_buf)
+                })
+                .map(|p| p.to_string_lossy().into_owned());
+            let in_git_dir = roots
+                .iter()
+                .any(|r| r.components().any(|c| c.as_os_str() == ".git"));
+
             // ripgrep's default engine is the linear-time Rust regex engine (there is no
             // `--engine rust`: that value made every search fail). Without ripgrep the same
             // search runs through grep.
@@ -135,6 +159,7 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
                 cmd_args.push("--line-number".to_string());
                 cmd_args.push("--no-heading".to_string());
                 cmd_args.push("--color=never".to_string());
+                cmd_args.push("--hidden".to_string());
                 cmd_args.push("--max-count".to_string());
                 cmd_args.push(RG_MAX_COUNT.to_string());
                 if fixed {
@@ -142,7 +167,12 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
                 }
                 if let Some(g) = glob {
                     cmd_args.push("--glob".to_string());
-                    cmd_args.push(g.to_string());
+                    cmd_args.push(anchored_glob(g));
+                }
+                // After the user's glob: the last matching one wins.
+                if !in_git_dir {
+                    cmd_args.push("--glob".to_string());
+                    cmd_args.push("!.git".to_string());
                 }
                 cmd_args.push("--".to_string());
                 cmd_args.push(pattern.to_string());
@@ -153,7 +183,8 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
             };
             // A pattern with `\n` in it is meant to match across lines.
             let rg = |fixed: bool| {
-                match run_search_command(
+                match run_search_command_in(
+                    cwd.as_deref(),
                     "rg",
                     &build_rg_args(fixed, false),
                     execution_id,
@@ -163,7 +194,8 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
                         if o.status.code() == Some(2)
                             && String::from_utf8_lossy(&o.stderr).contains("--multiline") =>
                     {
-                        run_search_command(
+                        run_search_command_in(
+                            cwd.as_deref(),
                             "rg",
                             &build_rg_args(fixed, true),
                             execution_id,
@@ -230,41 +262,42 @@ pub(super) fn register_search_files(registry: &mut ToolRegistry) {
                 }
                 SearchOutcome::Finished(output) => output,
             };
-            if output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // Exit 2 also means "some file could not be read"; the rest was searched.
+            let partial = output.status.code() == Some(2)
+                && (!output.stdout.is_empty() || only_io_errors(&stderr));
+            if output.status.success() || output.status.code() == Some(1) || partial {
                 let stdout = String::from_utf8_lossy(&output.stdout);
-                if stdout.is_empty() {
-                    Ok(ToolHandlerOutput::success(note(no_matches(pattern, path))))
+                let mut text = if stdout.is_empty() {
+                    no_matches(pattern, path)
                 } else {
-                    let mut text = cap_matches(
+                    cap_matches(
                         &stdout,
                         work_dir.map(std::path::Path::new),
                         MAX_MATCH_LINES,
                         Some(RG_MAX_COUNT),
-                    );
-                    // One file searched: ripgrep prints no file names, so the count per file
-                    // above cannot see its cap.
-                    if resolved.is_file()
-                        && stdout.lines().filter(|l| !l.is_empty()).count() >= RG_MAX_COUNT
-                    {
-                        text.push_str(&format!(
-                            "\n[at most {RG_MAX_COUNT} matches per file are searched; this file may have more. Search it with a narrower pattern.]"
-                        ));
-                    }
-                    Ok(ToolHandlerOutput::success(note(text)))
+                    )
+                };
+                // One file searched: ripgrep prints no file names, so the count per file
+                // above cannot see its cap.
+                if resolved.is_file()
+                    && stdout.lines().filter(|l| !l.is_empty()).count() >= RG_MAX_COUNT
+                {
+                    text.push_str(&format!(
+                        "\n[at most {RG_MAX_COUNT} matches per file are searched; this file may have more. Search it with a narrower pattern.]"
+                    ));
                 }
+                if partial {
+                    text.push_str(&unreadable_note(&stderr, work_dir));
+                }
+                Ok(ToolHandlerOutput::success(note(text)))
             } else {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                // rg returns exit code 1 for no matches (not an error)
-                if output.status.code() == Some(1) {
-                    Ok(ToolHandlerOutput::success(note(no_matches(pattern, path))))
-                } else {
-                    Err(anyhow::anyhow!("ripgrep error: {}", stderr))
-                }
+                Err(anyhow::anyhow!("ripgrep error: {}", stderr))
             }
         }),
         ToolMetadata {
             name: "search_files".to_string(),
-            description: "Search for a regex in files with ripgrep (respects .gitignore). Returns `path:line:text`, paths relative to the work dir; at most 100 lines, then a count and the files with the most matches, so narrow the path or pattern instead of paging. Use this before reading files.".to_string(),
+            description: "Search for a regex in files with ripgrep (respects .gitignore; hidden files included, .git not). Returns `path:line:text`, paths relative to the work dir; at most 100 lines, then a count and the files with the most matches, so narrow the path or pattern instead of paging. Use this before reading files.".to_string(),
             is_read_only: true,
             is_concurrency_safe: true,
             input_schema: serde_json::json!({
@@ -313,51 +346,170 @@ fn search_roots(
     vec![resolved.to_path_buf()]
 }
 
+/// A glob with a folder in it also matches below any folder, so `src/**/*.ts` works whether it is
+/// meant from the work dir or from the searched folder.
+fn anchored_glob(glob: &str) -> String {
+    let (not, body) = match glob.strip_prefix('!') {
+        Some(rest) => ("!", rest),
+        None => ("", glob),
+    };
+    let body = body.strip_prefix("./").unwrap_or(body);
+    if !body.contains('/') || body.starts_with('/') || body.starts_with("**/") {
+        format!("{not}{body}")
+    } else {
+        format!("{not}**/{body}")
+    }
+}
+
+/// Most patterns one brace glob may expand to.
+const MAX_BRACE_PATTERNS: usize = 100;
+
+/// The first `{a,b}` group: where it opens, its top-level commas and where it closes. Braces
+/// without a comma, or inside `[...]`, are literal.
+fn brace_group(pattern: &str) -> Option<(usize, Vec<usize>, usize)> {
+    let bytes = pattern.as_bytes();
+    let after_class = |i: usize| {
+        (i + 2..bytes.len())
+            .find(|&j| bytes[j] == b']')
+            .map_or(i + 1, |j| j + 1)
+    };
+    let mut open = 0;
+    while open < bytes.len() {
+        if bytes[open] == b'[' {
+            open = after_class(open);
+            continue;
+        }
+        if bytes[open] == b'{' {
+            let (mut depth, mut commas, mut i) = (0usize, Vec::new(), open);
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'[' => {
+                        i = after_class(i);
+                        continue;
+                    }
+                    b'{' => depth += 1,
+                    b',' if depth == 1 => commas.push(i),
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            if !commas.is_empty() {
+                                return Some((open, commas, i));
+                            }
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+        open += 1;
+    }
+    None
+}
+
+/// `*.{ts,tsx}` as `*.ts` and `*.tsx`: neither the glob crate nor `grep --include` reads braces.
+fn expand_braces(pattern: &str) -> anyhow::Result<Vec<String>> {
+    let mut todo = vec![pattern.to_string()];
+    let mut done = Vec::new();
+    while let Some(p) = todo.pop() {
+        let Some((open, commas, close)) = brace_group(&p) else {
+            done.push(p);
+            continue;
+        };
+        let cuts: Vec<usize> = std::iter::once(open)
+            .chain(commas)
+            .chain(std::iter::once(close))
+            .collect();
+        // Reversed, so that they are popped in the order written.
+        for w in cuts.windows(2).rev() {
+            todo.push(format!(
+                "{}{}{}",
+                &p[..open],
+                &p[w[0] + 1..w[1]],
+                &p[close + 1..]
+            ));
+        }
+        if todo.len() + done.len() > MAX_BRACE_PATTERNS {
+            return Err(anyhow::anyhow!(
+                "Glob has too many brace alternatives (max {MAX_BRACE_PATTERNS})"
+            ));
+        }
+    }
+    Ok(done)
+}
+
+/// Stderr of rg/grep that only names paths it could not read (no usage or pattern error).
+fn only_io_errors(stderr: &str) -> bool {
+    let mut lines = stderr.lines().filter(|l| !l.trim().is_empty()).peekable();
+    lines.peek().is_some() && lines.all(is_io_error)
+}
+
+fn is_io_error(line: &str) -> bool {
+    line.contains("Permission denied") || line.contains("(os error ")
+}
+
+fn unreadable_note(stderr: &str, work_dir: Option<&str>) -> String {
+    let line = stderr.lines().find(|l| is_io_error(l)).unwrap_or("");
+    let line = line
+        .strip_prefix("rg: ")
+        .or_else(|| line.strip_prefix("grep: "))
+        .unwrap_or(line);
+    let shown = strip_work_dir(line, &work_dir_prefixes(work_dir.map(std::path::Path::new)));
+    format!("\n[some paths could not be read and were not searched; first: {shown}]")
+}
+
 /// Lists the files matching `pattern` below `expanded_path` as a JSON array of paths.
 fn glob_files(
     pattern: &str,
     expanded_path: &std::path::Path,
     work_dir: Option<&str>,
 ) -> anyhow::Result<String> {
-    // The glob crate matches a trailing `**` to directories only, and only files are kept,
-    // so `dir/**` would find nothing: read it as `dir/**/*`.
-    let trimmed = pattern.trim_end_matches(['/', '\\']);
-    let effective = if trimmed == "**" || trimmed.ends_with("/**") || trimmed.ends_with("\\**") {
-        format!("{trimmed}/*")
-    } else {
-        pattern.to_string()
-    };
     // Canonicalize once so glob results with `..` or symlinks stay inside `work_dir`.
     let scope_root = work_dir.map(|w| {
         let expanded = crate::file_ops::expand_home(w);
         expanded.canonicalize().unwrap_or(expanded)
     });
-    // The folder is literal: `src/app/[slug]` must not become a character class.
-    let full_pattern = format!("{}/{}", escape_glob_folder(expanded_path), effective);
-    let mut files = Vec::new();
-    let mut total = 0usize;
+    // A set: several brace alternatives can match the same file.
+    let mut found = std::collections::BTreeSet::new();
     let mut saw_dir = false;
-    for path in glob::glob(&full_pattern)
-        .map_err(|e| anyhow::anyhow!("Invalid glob pattern: {}", e))?
-        .flatten()
-    {
-        // Skipped dirs (target, node_modules, ...) do not count: they are left out on purpose.
-        if in_skipped_dir(&path, expanded_path, pattern) {
-            continue;
-        }
-        if let Some(root) = scope_root.as_deref() {
-            if !crate::path_security::is_within_dir(&path, root) {
+    for pattern in expand_braces(pattern)? {
+        // The glob crate matches a trailing `**` to directories only, and only files are kept,
+        // so `dir/**` would find nothing: read it as `dir/**/*`.
+        let trimmed = pattern.trim_end_matches(['/', '\\']);
+        let effective = if trimmed == "**" || trimmed.ends_with("/**") || trimmed.ends_with("\\**")
+        {
+            format!("{trimmed}/*")
+        } else {
+            pattern.clone()
+        };
+        // The folder is literal: `src/app/[slug]` must not become a character class.
+        let full_pattern = format!("{}/{}", escape_glob_folder(expanded_path), effective);
+        for path in glob::glob(&full_pattern)
+            .map_err(|e| anyhow::anyhow!("Invalid glob pattern: {}", e))?
+            .flatten()
+        {
+            // Skipped dirs (target, node_modules, ...) do not count: they are left out on purpose.
+            if in_skipped_dir(&path, expanded_path, &pattern) {
                 continue;
             }
-        }
-        saw_dir |= path.is_dir();
-        if path.is_file() {
-            total += 1;
-            if files.len() < MAX_GLOB_PATHS {
-                files.push(relative_to(&path, work_dir.map(std::path::Path::new)));
+            if let Some(root) = scope_root.as_deref() {
+                if !crate::path_security::is_within_dir(&path, root) {
+                    continue;
+                }
+            }
+            saw_dir |= path.is_dir();
+            if path.is_file() {
+                found.insert(path);
             }
         }
     }
+    let total = found.len();
+    let files: Vec<String> = found
+        .iter()
+        .take(MAX_GLOB_PATHS)
+        .map(|p| relative_to(p, work_dir.map(std::path::Path::new)))
+        .collect();
     let mut text = serde_json::to_string(&files)
         .map_err(|e| anyhow::anyhow!("Failed to serialize glob results: {}", e))?;
     if total > files.len() {
@@ -392,12 +544,15 @@ pub(super) fn register_glob_and_grep(registry: &mut ToolRegistry) {
             let work_dir = args.get("work_dir").and_then(|v| v.as_str());
             let expanded_path =
                 resolve_tool_path(path, work_dir).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            if !expanded_path.exists() {
+                return Err(missing_path(path, &expanded_path));
+            }
             let text = glob_files(pattern, &expanded_path, work_dir)?;
             Ok(ToolHandlerOutput::success(text))
         }),
         ToolMetadata {
             name: "glob_search".to_string(),
-            description: "Find files matching a glob pattern (e.g. `**/*.rs`) under the given directory. Returns a JSON list of paths relative to the work dir (at most 200; .git, node_modules, target and virtualenvs are skipped)."
+            description: "Find files matching a glob pattern (e.g. `**/*.{ts,tsx}`) under the given directory. Returns a JSON list of paths relative to the work dir (at most 200; .git, node_modules, target and virtualenvs are skipped)."
                 .to_string(),
             is_read_only: true,
             is_concurrency_safe: true,
@@ -592,6 +747,25 @@ fn grep_search_managed(
         .iter()
         .filter_map(|t| t.file_name().and_then(|n| n.to_str()))
         .collect();
+    // grep matches --include/--exclude against the file name only. An excluding glob with a
+    // folder cannot be said that way, and is left out rather than hiding too much.
+    let mut filters = Vec::new();
+    if let Some(g) = glob {
+        let (flag, body) = match g.strip_prefix('!') {
+            Some(rest) => ("--exclude", rest),
+            None => ("--include", g),
+        };
+        for p in expand_braces(body)? {
+            if flag == "--include" || !p.contains('/') {
+                let name = p.rsplit('/').next().unwrap_or(&p);
+                filters.push(format!("{flag}={name}"));
+            }
+        }
+    }
+    // A worktree's `.git` is a file. After the includes: the last matching filter wins.
+    if !own.contains(&".git") {
+        filters.push("--exclude=.git".to_string());
+    }
     let grep = |fixed: bool| {
         let mut cmd_args = vec![
             "-n".to_string(),
@@ -602,11 +776,7 @@ fn grep_search_managed(
         for dir in SKIPPED_DIRS.iter().filter(|d| !own.contains(d)) {
             cmd_args.push(format!("--exclude-dir={dir}"));
         }
-        if let Some(g) = glob {
-            // grep matches --include against the file name only.
-            let name = g.rsplit('/').next().unwrap_or(g);
-            cmd_args.push(format!("--include={name}"));
-        }
+        cmd_args.extend(filters.iter().cloned());
         let pat = if fixed {
             pattern.to_string()
         } else {
@@ -639,7 +809,9 @@ fn grep_search_managed(
     };
     // Exit 2 with nothing found: most likely the pattern (`foo(`, `{`), so search it as text.
     // A missing path fails the same way again and is reported below.
-    if output.status.code() == Some(2) && output.stdout.is_empty() {
+    let unreadable_only =
+        |o: &std::process::Output| only_io_errors(&String::from_utf8_lossy(&o.stderr));
+    if output.status.code() == Some(2) && output.stdout.is_empty() && !unreadable_only(&output) {
         match grep(true)? {
             SearchOutcome::Cancelled => return Ok(cancelled_output()),
             SearchOutcome::TimedOut(out) => {
@@ -651,7 +823,11 @@ fn grep_search_managed(
                     None,
                 )));
             }
-            SearchOutcome::Finished(fixed) if fixed.status.code() != Some(2) => {
+            SearchOutcome::Finished(fixed)
+                if fixed.status.code() != Some(2)
+                    || !fixed.stdout.is_empty()
+                    || unreadable_only(&fixed) =>
+            {
                 output = fixed;
                 plain = true;
             }
@@ -665,21 +841,28 @@ fn grep_search_managed(
             t
         }
     };
-    // Exit 2 with matches: some file could not be read; the matches are still good.
-    if output.status.success() || !output.stdout.is_empty() {
-        Ok(ToolHandlerOutput::success(note(cap_matches(
-            &String::from_utf8_lossy(&output.stdout),
-            work_dir.map(std::path::Path::new),
-            MAX_MATCH_LINES,
-            None,
-        ))))
-    } else if output.status.code() == Some(1) {
-        Ok(ToolHandlerOutput::success(note(no_matches(pattern, path))))
+    // Exit 2 with matches, or with nothing but unreadable paths: the rest was searched.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let partial =
+        output.status.code() == Some(2) && (!output.stdout.is_empty() || only_io_errors(&stderr));
+    if output.status.success() || output.status.code() == Some(1) || partial {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut text = if stdout.is_empty() {
+            no_matches(pattern, path)
+        } else {
+            cap_matches(
+                &stdout,
+                work_dir.map(std::path::Path::new),
+                MAX_MATCH_LINES,
+                None,
+            )
+        };
+        if partial {
+            text.push_str(&unreadable_note(&stderr, work_dir));
+        }
+        Ok(ToolHandlerOutput::success(note(text)))
     } else {
-        Err(anyhow::anyhow!(
-            "grep error: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ))
+        Err(anyhow::anyhow!("grep error: {}", stderr))
     }
 }
 
@@ -1051,6 +1234,122 @@ mod hunt3_tests {
         assert!(text.contains("these may have more: big.rs"), "{text}");
         let small = "/repo/a.rs:1:hit\n";
         assert!(!cap_matches(small, Some(Path::new("/repo")), 100, Some(50)).contains("have more"));
+    }
+
+    #[test]
+    fn folder_globs_are_anchored_anywhere() {
+        for (given, sent) in [
+            ("*.ts", "*.ts"),
+            ("src/**/*.ts", "**/src/**/*.ts"),
+            ("!src/**", "!**/src/**"),
+            ("./src/*.ts", "**/src/*.ts"),
+            ("**/a/*.ts", "**/a/*.ts"),
+            ("!/a/*.ts", "!/a/*.ts"),
+        ] {
+            assert_eq!(anchored_glob(given), sent);
+        }
+    }
+
+    #[test]
+    fn braces_are_expanded() {
+        let all = |p: &str| expand_braces(p).unwrap();
+        assert_eq!(all("**/*.{ts,tsx}"), ["**/*.ts", "**/*.tsx"]);
+        assert_eq!(
+            all("{a,b}/{c,d{e,f}}"),
+            ["a/c", "a/de", "a/df", "b/c", "b/de", "b/df"]
+        );
+        assert_eq!(all("{x{a,b}}"), ["{xa}", "{xb}"]);
+        for literal in ["{a}", "{}", "a{b,c", "[{]a,b}"] {
+            assert_eq!(all(literal), [literal]);
+        }
+        assert!(expand_braces(&"{a,b}".repeat(20)).is_err());
+    }
+
+    #[test]
+    fn glob_reads_braces_and_counts_each_file_once() {
+        let d = std::env::temp_dir().join(format!("pipi-glob-brace-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        for f in ["src/a.ts", "src/b.tsx", "src/c.js"] {
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        let out = glob_files("**/*.{ts,tsx}", &d, d.to_str()).unwrap();
+        assert_eq!(out, r#"["src/a.ts","src/b.tsx"]"#);
+        let twice = glob_files("{src/*.ts,**/a.*}", &d, d.to_str()).unwrap();
+        assert_eq!(twice, r#"["src/a.ts"]"#);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn grep_filters_hidden_files_braces_and_git() {
+        let d = std::env::temp_dir().join(format!("pipi-grep-hidden-{}", uuid::Uuid::new_v4()));
+        for f in [
+            ".github/ci.yml",
+            ".git/config",
+            "wt/.git",
+            "src/a.ts",
+            "src/b.tsx",
+            "c.md",
+        ] {
+            let p = d.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "needle\n").unwrap();
+        }
+        let canon = d.canonicalize().unwrap();
+        let search = |glob: Option<&str>| {
+            grep_search(
+                "needle",
+                ".",
+                std::slice::from_ref(&canon),
+                d.to_str(),
+                glob,
+            )
+            .unwrap()
+        };
+        let all = search(None);
+        assert_eq!(all.lines().count(), 4, "{all}");
+        assert!(all.contains(".github/ci.yml:1:"), "{all}");
+        assert!(
+            !all.contains(".git/config") && !all.contains("wt/.git"),
+            "{all}"
+        );
+        for glob in ["*.{ts,tsx}", "{src/*.ts,src/*.tsx}", "src/*.{ts,tsx}"] {
+            let ts = search(Some(glob));
+            assert_eq!(ts.lines().count(), 2, "{glob}: {ts}");
+        }
+        let not_md = search(Some("!*.md"));
+        assert_eq!(not_md.lines().count(), 3, "{not_md}");
+        assert!(!not_md.contains(".git/config"), "{not_md}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grep_with_an_unreadable_folder_still_answers() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("pipi-grep-locked-{}", uuid::Uuid::new_v4()));
+        let locked = d.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(d.join("a.txt"), "needle(\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it anyway.
+        if std::fs::read_dir(&locked).is_err() {
+            let canon = d.canonicalize().unwrap();
+            let search = |pattern: &str| {
+                grep_search(pattern, ".", std::slice::from_ref(&canon), d.to_str(), None).unwrap()
+            };
+            let none = search("absent");
+            assert!(
+                none.starts_with("No matches") && none.contains("could not be read"),
+                "{none}"
+            );
+            let hit = search("needle(");
+            assert!(
+                hit.starts_with("a.txt:1:needle(") && hit.contains("locked"),
+                "{hit}"
+            );
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
