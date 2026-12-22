@@ -4005,6 +4005,7 @@ mod tests {
     #[test]
     fn needs_tick_redraw_tracks_animations_and_quit_window_expiry() {
         let mut s = ChatState::default();
+        assert!(!s.needs_tick_redraw());
         s.orch_panel = Some(super::super::orch_panel::OrchPanel::new(Default::default()));
         assert!(!s.needs_tick_redraw());
         s.orch_panel.as_mut().unwrap().agent_menu = Some("agy");
