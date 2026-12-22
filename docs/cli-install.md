@@ -388,7 +388,7 @@ checkout is never touched). `claude`, `agy`, `cursor-agent` and `grok` print one
 work. When the agent stops, pipishrimp itself
 runs the `--accept` command; what the agent says about its own work is not the result. If it passes, the relay
 ends. If not, the next agent in the chain gets the task plus a handoff made of facts: the files the previous agent
-changed (from git), the real acceptance output, and the previous agent's last words labelled as an unverified claim
+changed (from git; a long list is cut short), the real acceptance output, and the previous agent's last words labelled as an unverified claim
 (left out when it crashed or hit `--stage-timeout`). At the end you get the branch to review (`git diff`) and keep
 (`git merge`). A doubtful pass is printed as `Accepted, but check these first:` (the check already passed before any
 agent, the agent was cut off while still working, or no file changed).
@@ -407,7 +407,8 @@ nobody can approve) is treated like a silent one. On that stop, the next agent t
 the chain is tried once more, only when the acceptance check does not already pass. A stage marked as a usage
 limit is not retried. When the work could not be taken from the worktree (the agent switched to your branch,
 deleted the worktree, left a commit that does not come from where it started, or the commit was refused), nothing
-is handed to the next agent and the chain stops. `--stage-timeout` (default
+is handed to the next agent and the chain stops. Relay's own commit of what an agent left runs none of your git
+hooks and is not signed. `--stage-timeout` (default
 900 s) is still the hard limit. `pipishrimp relay-status` (optional id; `--json`) shows which relays are running,
 what each agent is doing, how long it has been quiet, and files changed so far. Runs of the current repository
 come first (`--here`, also on `relay-log`, shows only those), and with more than 4 the others get one line each. While relay commits and runs the
@@ -416,6 +417,7 @@ commands already passed before any work: put a second agent in `--chain` when on
 `--accept` require something only the finished task makes true (a new name with `grep`, a new test) beside the
 build. The median task took 16 minutes, so `--stage-timeout 2400` suits a medium feature.
 `--accept-timeout <seconds>` (default 600) limits each run of `--accept`; raise it for a long test suite.
+`--accept` gets no input (stdin is `/dev/null`), and its stderr is merged into stdout in the order printed.
 
 **Run records.** Every relay is recorded in `relay-runs/<id>/` under the data directory (`PIPI_SHRIMP_DATA_DIR`, else
 the user data directory): `run.json` (task, chain, acceptance command, base commit, branch, a top-level `cautions`
@@ -461,7 +463,8 @@ The logs contain your task text and whatever the agents printed, so they stay on
 - Before any agent starts, `--accept` is run once on the untouched checkout; a note says if it already passes (it then
   cannot show the task was done) or cannot run (exit 126/127).
 - Notes after a stage: files the agent made that `.gitignore` hides are not on the relay branch; an agent that made its
-  own branch has its commits moved onto the relay branch; a pass with no file changed is one of the cautions above.
+  own branch has its commits moved onto the relay branch (in a later stage, a branch that does not build on the
+  earlier stages' work is named and not taken); a pass with no file changed is one of the cautions above.
 - When no stage passes, the end of the acceptance output is printed.
 - `pipishrimp relay-clean [--days 3] [--yes]` previews (or with `--yes` does) removing worktrees of runs older
   than that many days (finished, or interrupted and the process is dead) and the branches that hold nothing the

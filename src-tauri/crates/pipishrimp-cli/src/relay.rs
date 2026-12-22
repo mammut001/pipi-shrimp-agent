@@ -10,8 +10,8 @@
 use crate::relay_log::{self, RunLog};
 use pipishrimp_core::agent_stream::{parse_line, AgentEvent, StreamState};
 use pipishrimp_core::external::{
-    clean_command, commit_failure, git, run_limited, run_watched_until_result, scan, tail,
-    unattended_argv_with_model, Found, Outcome, Settled, Worktree,
+    capped_stat, clean_command, commit_failure, git, run_limited, run_watched_until_result, scan,
+    tail, unattended_argv_with_model, Found, Outcome, Settled, Worktree,
 };
 use serde_json::json;
 use std::cell::Cell;
@@ -114,6 +114,28 @@ pub fn handoff_packet(
          Finish when the acceptance command exits 0.",
         tail(acceptance_output.trim(), 2500)
     )
+}
+
+/// The changed files for the packet. The packet is one command-line argument, so a large change
+/// is cut short and the agent is told how to see the rest.
+fn handoff_stat(stat: &str, base: &str) -> String {
+    let capped = capped_stat(stat);
+    if capped == stat.trim() {
+        return capped;
+    }
+    format!("{capped}\n(This list is cut short; all of it: git diff --stat {base} HEAD)")
+}
+
+/// The `--accept` command. It runs in a background process group, where reading the terminal
+/// stops it, so it gets no stdin. stderr joins stdout in the order printed, so the end of the
+/// output is the end of what happened.
+fn acceptance_command(dir: &std::path::Path, script: &str) -> Command {
+    let mut command = Command::new("sh");
+    command
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .args(["-c", &format!("exec 2>&1\n{script}")]);
+    command
 }
 
 /// Say in the packet that the acceptance output is partial, on the line before it.
@@ -763,8 +785,7 @@ pub fn run_with_stop<W: Write>(
         return finish_interrupted(w, &wt, &mut log, code);
     }
     {
-        let mut pre = Command::new("sh");
-        pre.current_dir(&work_dir).args(["-c", &opts.accept]);
+        let pre = acceptance_command(&work_dir, &opts.accept);
         match run_limited(pre, opts.accept_timeout, Some(stop.as_cancel())) {
             Ok(o) if o.cancelled => {
                 return finish_interrupted(w, &wt, &mut log, stop.exit_code().unwrap_or(130));
@@ -844,7 +865,7 @@ pub fn run_with_stop<W: Write>(
                     &opts.task,
                     name,
                     stage,
-                    &wt.diff_stat(),
+                    &handoff_stat(&wt.diff_stat(), &wt.base),
                     &acceptance_output,
                     claim,
                 );
@@ -1014,13 +1035,14 @@ pub fn run_with_stop<W: Write>(
             Settled::Unrelated
         } else {
             let label = format!("relay stage {stage}: {}", f.agent.binary);
-            wt.settle(&before, &earlier, &label)
+            wt.settle(&before, &earlier, &tip_before, &label)
         };
         let taken = !matches!(
             settled,
             Settled::UserBranch(_) | Settled::Unrelated | Settled::CommitFailed(_)
         );
-        if let Settled::Adopted(b) = &settled {
+        // A branch left aside is still the agent's: a later one may go back to it.
+        if let Settled::Adopted(b) | Settled::LeftAside(b) = &settled {
             if b != DETACHED {
                 adopted.push(b.clone());
             }
@@ -1036,8 +1058,7 @@ pub fn run_with_stop<W: Write>(
         let (accept_interrupted, accept_outcome) = if stop.is_requested() {
             (true, None)
         } else {
-            let mut accept = Command::new("sh");
-            accept.current_dir(&work_dir).args(["-c", &opts.accept]);
+            let accept = acceptance_command(&work_dir, &opts.accept);
             let verdict = run_limited(accept, opts.accept_timeout, Some(stop.as_cancel()));
             let cancelled = matches!(&verdict, Ok(o) if o.cancelled) || stop.is_requested();
             (cancelled, verdict.ok())
@@ -1175,6 +1196,10 @@ pub fn run_with_stop<W: Write>(
             Settled::Adopted(b) => Some(format!(
                 "note: {name} left the relay branch (it worked on {b}); its work was moved onto {}",
                 wt.branch
+            )),
+            Settled::LeftAside(b) => Some(format!(
+                "note: {name} committed on {b}, which does not build on the earlier work on {}; it was not taken (look: git log -p {}..{b})",
+                wt.branch, wt.base
             )),
             Settled::UserBranch(b) => Some(format!(
                 "note: {name} switched its worktree to your branch {b}; nothing was committed there and nothing was taken from it"
@@ -3841,6 +3866,92 @@ exit 0\n",
         let text = String::from_utf8(out).unwrap();
         let seen = std::fs::read_to_string(rec.path().join("seen")).unwrap();
         assert_eq!(seen.lines().last(), Some("broken"), "{seen}{text}");
+    }
+
+    #[test]
+    fn a_later_stages_own_branch_is_taken_after_an_earlier_stage_changed_files() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo half > state.txt");
+        script(
+            bin.path(),
+            "cursor-agent",
+            "git checkout -q -b fix/bar && echo fixed > state.txt && git -c user.name=a -c user.email=a@a commit -qam done && git checkout -q -",
+        );
+        let r = repo();
+        let o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("it worked on fix/bar"), "{text}");
+        // the empty checkpoint is not kept as if it were work
+        let kept = git(r.path(), &["for-each-ref", "refs/pipishrimp/kept/"]);
+        assert!(kept.trim().is_empty(), "{kept}");
+    }
+
+    #[test]
+    fn a_later_branch_without_the_earlier_work_is_named_and_not_taken() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo half > state.txt");
+        script(
+            bin.path(),
+            "cursor-agent",
+            "git checkout -q -b fix/bar HEAD~1 && echo fixed > state.txt && git -c user.name=a -c user.email=a@a commit -qam done && git checkout -q -",
+        );
+        let r = repo();
+        let o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("committed on fix/bar"), "{text}");
+        let branch = git(r.path(), &["branch", "--list", "relay/*"])
+            .trim()
+            .trim_start_matches(['*', '+', ' '])
+            .to_string();
+        assert_eq!(
+            git(r.path(), &["show", &format!("{branch}:state.txt")]).trim(),
+            "half"
+        );
+    }
+
+    #[test]
+    fn the_acceptance_command_gets_no_stdin_and_keeps_the_order_of_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = acceptance_command(
+            dir.path(),
+            "[ /dev/stdin -ef /dev/null ] || exit 3\necho one >&2; echo two; echo three >&2",
+        );
+        let o = run_limited(command, Duration::from_secs(20), None).unwrap();
+        assert_eq!(o.exit, Some(0));
+        assert_eq!(o.output().trim(), "one\ntwo\nthree");
+    }
+
+    #[test]
+    fn a_failure_on_stdout_is_not_pushed_out_by_noise_on_stderr() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo changed > state.txt");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(10));
+        o.accept = "printf '%04000d\\n' 0 >&2; echo 'assertion failed: the-thing'; exit 1".into();
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("assertion failed: the-thing"), "{text}");
+    }
+
+    #[test]
+    fn a_large_change_is_cut_short_in_the_hand_off() {
+        let short = " a.py | 2 +-\n 1 file changed\n";
+        assert_eq!(handoff_stat(short, "abc"), short.trim());
+        assert_eq!(handoff_stat("", "abc"), "");
+
+        let mut long: String = (0..3000).map(|i| format!(" f{i} | 1 +\n")).collect();
+        long.push_str(" 3000 files changed\n");
+        let cut = handoff_stat(&long, "abc");
+        assert!(cut.len() < 1500, "{}", cut.len());
+        assert!(cut.contains("3000 files changed"), "{cut}");
+        assert!(cut.contains("git diff --stat abc HEAD"), "{cut}");
     }
 
     #[test]

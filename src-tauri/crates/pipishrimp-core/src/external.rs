@@ -1494,6 +1494,9 @@ pub enum Settled {
     /// Our commit of what it left failed: its edits are uncommitted. Holds what git said,
     /// which may be nothing (see [`commit_failure`]).
     CommitFailed(String),
+    /// It committed on this branch of its own, which does not build on the work our branch already
+    /// holds: ours is left as it was.
+    LeftAside(String),
 }
 
 /// Why a [`Settled::CommitFailed`] happened, for a message.
@@ -1610,6 +1613,7 @@ impl Worktree {
 
     /// Commit whatever the agent left where it is, so each stage's changes are one commit. Hooks
     /// and signing are the user's settings for their own commits, not for this bookkeeping one.
+    /// `--no-verify` alone still runs `prepare-commit-msg`, hence the hooks path with no hooks.
     pub fn checkpoint(&self, label: &str) -> Result<(), String> {
         let before = git(&self.path, &["rev-parse", "HEAD"]).trim().to_string();
         git_or_why(&self.path, &["add", "-A"])?;
@@ -1618,6 +1622,8 @@ impl Worktree {
             &[
                 "-c",
                 "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
                 "commit",
                 "--no-verify",
                 "-q",
@@ -1678,8 +1684,15 @@ impl Worktree {
 
     /// After the agent stopped: commit what it left and make our branch hold its work, whatever it
     /// did with branches. `before` = the branch names before it started; `earlier` = those of them
-    /// that earlier agents of this run made, each with its tip before this one started.
-    pub fn settle(&self, before: &[String], earlier: &[(String, String)], label: &str) -> Settled {
+    /// that earlier agents of this run made, each with its tip before this one started; `tip` = our
+    /// branch's commit before it started.
+    pub fn settle(
+        &self,
+        before: &[String],
+        earlier: &[(String, String)],
+        tip: &str,
+        label: &str,
+    ) -> Settled {
         let mut at = git(&self.path, &["rev-parse", "--abbrev-ref", "HEAD"])
             .trim()
             .to_string();
@@ -1716,14 +1729,30 @@ impl Worktree {
                 at
             });
         }
-        if self.changed_files().is_empty() {
-            if let Some(b) = self.branch_it_made(before, earlier) {
+        // This agent left our branch's files as it found them (earlier agents may have changed
+        // them), or our branch holds no change at all: its work may be on a branch of its own.
+        let untouched = self.same_files(tip, "HEAD");
+        let empty = self.changed_files().is_empty();
+        if untouched || empty {
+            if let Some(b) = self.branch_it_made(before, earlier, tip) {
+                if !empty && !self.is_ancestor(tip, &b) {
+                    return Settled::LeftAside(b);
+                }
+                if untouched {
+                    // Or the empty checkpoint would be kept as if it were work left behind.
+                    git(&self.path, &["reset", "-q", "--soft", tip]);
+                }
                 let sha = git(&self.path, &["rev-parse", &b]).trim().to_string();
                 self.move_branch_to(&sha);
                 return Settled::Adopted(b);
             }
         }
         Settled::Ours
+    }
+
+    /// Both commits hold the same files (`false` when git cannot say).
+    fn same_files(&self, a: &str, b: &str) -> bool {
+        git_checked(&self.path, &["diff", "--name-only", a, b]).is_some_and(|o| o.trim().is_empty())
     }
 
     /// Point our branch at `sha` (and check it out), first keeping its old tip when that holds
@@ -1902,8 +1931,14 @@ impl Worktree {
     /// A branch this agent made in this worktree and committed on before switching back to ours:
     /// new since `before` (or an earlier agent's that moved since), checked out here (this worktree's own HEAD log says so, which rules
     /// out branches other workers or the user made meanwhile), descending from where it started
-    /// and holding changes. The newest if several.
-    fn branch_it_made(&self, before: &[String], earlier: &[(String, String)]) -> Option<String> {
+    /// and holding changes that `tip` (our branch before this agent) does not. One that builds on
+    /// `tip` comes first, then the newest.
+    fn branch_it_made(
+        &self,
+        before: &[String],
+        earlier: &[(String, String)],
+        tip: &str,
+    ) -> Option<String> {
         let visited = git(&self.path, &["reflog", "show", "--format=%gs", "HEAD"]);
         self.branch_names()
             .into_iter()
@@ -1927,11 +1962,14 @@ impl Worktree {
                     .trim()
                     .is_empty()
             })
+            // Nothing new when it is behind `tip`, or holds the same files.
+            .filter(|b| !self.is_ancestor(b, tip) && !self.same_files(tip, b))
             .max_by_key(|b| {
-                git(&self.path, &["log", "-1", "--format=%ct", b])
+                let time = git(&self.path, &["log", "-1", "--format=%ct", b])
                     .trim()
                     .parse::<u64>()
-                    .unwrap_or(0)
+                    .unwrap_or(0);
+                (self.is_ancestor(tip, b), time)
             })
     }
 
@@ -2104,7 +2142,7 @@ pub fn list_models(found: &Found, limit: Duration) -> Vec<String> {
 
 /// `git diff --stat` cut to a few file lines, so that a large change does not push the agent's
 /// report out of a summary that keeps only its start. git's closing total is always kept.
-fn capped_stat(stat: &str) -> String {
+pub fn capped_stat(stat: &str) -> String {
     const MAX_FILES: usize = 15;
     const MAX_CHARS: usize = 1000;
     let mut files: Vec<&str> = stat.trim().lines().collect();
@@ -2178,7 +2216,7 @@ pub fn run_task(
         }
     };
     let name = found.agent.binary;
-    let settled = wt.settle(&branches_before, &[], &format!("{name} worker"));
+    let settled = wt.settle(&branches_before, &[], &wt.base, &format!("{name} worker"));
     let files = match settled {
         Settled::UserBranch(_) | Settled::Unrelated | Settled::CommitFailed(_) => Vec::new(),
         _ => wt.changed_files(),
@@ -3003,9 +3041,13 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let (r, _repo) = run_fake_in(
             |p| {
-                let hook = p.join(".git/hooks/pre-commit");
-                std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
-                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+                // `--no-verify` skips the first, not the second.
+                for name in ["pre-commit", "prepare-commit-msg"] {
+                    let hook = p.join(".git/hooks").join(name);
+                    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+                    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
                 git(p, &["config", "commit.gpgsign", "true"]);
                 git(p, &["config", "gpg.program", "false"]);
             },
