@@ -168,17 +168,23 @@ pub fn stdout_is_pipe_or_socket() -> bool {
     false
 }
 
-/// Non-blocking check whether stdout's read end has closed (pipe/socket only).
 #[cfg(unix)]
-pub fn stdout_pipe_closed() -> bool {
+fn pipe_closed(fd: libc::c_int) -> bool {
     let mut pfd = libc::pollfd {
-        fd: libc::STDOUT_FILENO,
-        events: 0,
+        fd,
+        // macOS never reports a closed reader when `events` is 0; POLLOUT makes it set POLLHUP.
+        events: libc::POLLOUT,
         revents: 0,
     };
     // SAFETY: `pfd` points to a valid single-element array for `poll` with timeout 0.
     let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
     rc > 0 && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+}
+
+/// Non-blocking check whether stdout's read end has closed (pipe/socket only).
+#[cfg(unix)]
+pub fn stdout_pipe_closed() -> bool {
+    pipe_closed(libc::STDOUT_FILENO)
 }
 
 #[cfg(not(unix))]
@@ -3331,6 +3337,54 @@ more",
             ticks.load(Ordering::SeqCst) >= 2,
             "expected multiple pipe ticks during grace"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pipe_closed_detects_closed_reader_and_ignores_full_open_pipe() {
+        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+        let mut fds: [libc::c_int; 2] = [0; 2];
+        // SAFETY: `fds` is a valid two-element array for `pipe`.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: `pipe` succeeded and returned two newly owned descriptors.
+        let reader = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let writer = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        assert!(!pipe_closed(writer.as_raw_fd()));
+
+        // Switch writer to non-blocking and fill the pipe buffer completely.
+        // SAFETY: `fcntl` queries and updates flags on a valid fd we own.
+        let flags = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        // SAFETY: `fcntl` sets O_NONBLOCK on the same owned fd.
+        assert_eq!(
+            unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        let chunk = [b'x'; 4096];
+        loop {
+            // SAFETY: `chunk` is valid for reads of `chunk.len()` bytes.
+            let n = unsafe {
+                libc::write(
+                    writer.as_raw_fd(),
+                    chunk.as_ptr().cast::<libc::c_void>(),
+                    chunk.len(),
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}");
+                break;
+            }
+        }
+        assert!(!pipe_closed(writer.as_raw_fd()));
+
+        drop(reader);
+        assert!(pipe_closed(writer.as_raw_fd()));
     }
 }
 

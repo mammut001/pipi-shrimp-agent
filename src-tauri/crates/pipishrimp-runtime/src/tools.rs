@@ -367,23 +367,28 @@ impl ToolExecutor for EngineToolExecutor {
             handle.block_on(registry.execute_with_context(&req, Some(&session_id)))
         });
 
-        tokio::select! {
-            joined = &mut task => {
-                kill_on_drop.disarm();
-                match joined {
-                    Ok(Ok(r)) => Ok(if r.is_error {
-                        ToolOutput::error(r.content)
-                    } else {
-                        ToolOutput::ok(r.content)
-                    }),
-                    Ok(Err(e)) => Ok(ToolOutput::error(e.to_string())),
-                    Err(e) => Ok(ToolOutput::error(format!("tool task failed: {e}"))),
+        let joined = if matches!(call.name.as_str(), "write_file" | "edit_file") {
+            // Blocking writes cannot be aborted; wait so the core learns the real result
+            // (the core bounds this wait with WRITE_CANCEL_GRACE).
+            task.await
+        } else {
+            tokio::select! {
+                joined = &mut task => joined,
+                _ = ctx.cancel.cancelled() => {
+                    kill_on_drop.cancel_now();
+                    return Ok(ToolOutput::error("cancelled"));
                 }
             }
-            _ = ctx.cancel.cancelled() => {
-                kill_on_drop.cancel_now();
-                Ok(ToolOutput::error("cancelled"))
-            }
+        };
+        kill_on_drop.disarm();
+        match joined {
+            Ok(Ok(r)) => Ok(if r.is_error {
+                ToolOutput::error(r.content)
+            } else {
+                ToolOutput::ok(r.content)
+            }),
+            Ok(Err(e)) => Ok(ToolOutput::error(e.to_string())),
+            Err(e) => Ok(ToolOutput::error(format!("tool task failed: {e}"))),
         }
     }
 }
@@ -785,6 +790,66 @@ mod tests {
             .unwrap();
         assert!(o.is_error);
         assert_eq!(o.content, "cancelled");
+    }
+
+    #[test]
+    fn cancelling_during_queued_write_file_waits_for_real_result() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        rt.block_on(async {
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            });
+            // Wait until the sole blocking thread is held so the write stays queued.
+            entered_rx.await.unwrap();
+
+            let ex = EngineToolExecutor::new();
+            let c = ctx(dir.path());
+            let token = c.cancel.clone();
+            let write_call = call(
+                "write_file",
+                serde_json::json!({"path": "a.txt", "content": "new content"}),
+            );
+            let mut fut = ex.execute(&write_call, &c);
+
+            // Poll once so execute runs past the pre-spawn cancel checks and queues the write.
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(20), &mut fut)
+                    .await
+                    .is_err(),
+                "write should still be queued behind the blocking task"
+            );
+
+            token.cancel();
+
+            // Must keep waiting for the queued blocking write rather than returning "cancelled".
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut fut)
+                    .await
+                    .is_err(),
+                "execute must wait for the queued write instead of returning cancelled"
+            );
+
+            let _ = release_tx.send(());
+            blocker.await.unwrap();
+
+            let out = tokio::time::timeout(std::time::Duration::from_secs(5), fut)
+                .await
+                .expect("write should finish once the blocking thread is released")
+                .unwrap();
+            assert!(!out.is_error, "{}", out.content);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "new content");
+        });
     }
 }
 

@@ -499,6 +499,22 @@ fn restore_file(src: &Path, path: &Path, in_place: &mut bool) -> std::io::Result
     guard.active = true;
 
     #[cfg(unix)]
+    if let Some(meta) = &existing_meta {
+        use std::os::unix::fs::MetadataExt;
+        // Preserve the target's group before writing content or widening the mode;
+        // if fchown is denied, remove the temp file and copy in place instead.
+        let target_gid = meta.gid();
+        if file.metadata()?.gid() != target_gid
+            && std::os::unix::fs::fchown(&file, None, Some(target_gid)).is_err()
+        {
+            drop(file);
+            drop(guard);
+            *in_place = true;
+            return copy_in_place(src, path, None);
+        }
+    }
+
+    #[cfg(unix)]
     file.set_permissions(perms)?;
     let mut reader = std::fs::File::open(src)?;
     std::io::copy(&mut reader, &mut file)?;
@@ -1013,6 +1029,55 @@ mod tests {
         assert!(!in_place);
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "saved");
         assert_eq!(mode(&target), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_preserves_target_group_when_chgrp_to_supplementary_group() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let cp = Checkpoints::open(root.path().to_path_buf());
+        let f = work.path().join("group.txt");
+        std::fs::write(&f, "v1").unwrap();
+        let initial_gid = std::fs::metadata(&f).unwrap().gid();
+
+        // SAFETY: query supplementary group count with null pointer, then fill a sized buffer.
+        let n = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        let groups = if n > 0 {
+            let mut buf = vec![0 as libc::gid_t; n as usize];
+            // SAFETY: `buf` has space for `n` entries.
+            let m = unsafe { libc::getgroups(n, buf.as_mut_ptr()) };
+            if m > 0 {
+                buf.truncate(m as usize);
+                buf
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let Some(other_gid) = groups.into_iter().find(|&g| g != initial_gid) else {
+            eprintln!("skipping: no supplementary group different from {initial_gid}");
+            return;
+        };
+
+        write(&cp, "s1", "t1", &f, "v2");
+        if let Err(e) = std::os::unix::fs::chown(&f, None, Some(other_gid)) {
+            eprintln!("skipping: chown to supplementary group {other_gid} failed: {e}");
+            return;
+        }
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let old_ino = std::fs::metadata(&f).unwrap().ino();
+
+        let u = cp.undo_last("s1").unwrap();
+        assert_eq!(u.restored, std::slice::from_ref(&f));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "v1");
+        let meta = std::fs::metadata(&f).unwrap();
+        assert_eq!(meta.gid(), other_gid);
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o640);
+        assert_ne!(meta.ino(), old_ino);
     }
 
     #[test]

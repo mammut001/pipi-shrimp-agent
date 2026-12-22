@@ -2166,10 +2166,18 @@ async fn system_prompt_suffix_reaches_the_main_agent_last_and_never_the_workers(
     let mut o = opts(c);
     o.system_prompt_suffix = Some("PERSONA-SFX".into());
     let mut rx = r.send("go", o).await;
-    wait_for(&mut rx, &r.session, |e| {
+    let evs = wait_for(&mut rx, &r.session, |e| {
         matches!(e, Event::TurnComplete { .. })
     })
     .await;
+    // Wait for the worker even if it finishes after the parent's turn completes,
+    // without hanging if AgentFinished already arrived before TurnComplete.
+    if !evs
+        .iter()
+        .any(|e| matches!(e.event, Event::AgentFinished { .. }))
+    {
+        finished(&mut rx, &r.session, 1).await;
+    }
     wait_idle(&r.rt, &r.session).await;
     let sys = r.orch_requests()[0].system.clone().unwrap();
     assert!(sys.contains("## Orchestrator mode") && sys.ends_with("\n\nPERSONA-SFX"));

@@ -1405,6 +1405,54 @@ fn resume_command(session: Option<&str>, cd: Option<&std::path::Path>) -> String
     cmd + " \"continue\""
 }
 
+/// Kill acceptance and plugin children without blocking (safe for the signal watchdog).
+#[cfg(unix)]
+fn kill_nonblocking_children() {
+    pipishrimp_core::completion::acceptance::kill_running();
+    pipishrimp_plugins::supervisor::shutdown_all();
+}
+
+/// Kill tool, acceptance and plugin children so none outlive the CLI.
+#[cfg(unix)]
+fn kill_all_children() {
+    // process_manager::kill_all can block on a per-process mutex held across
+    // child.wait/collect_output and sleeps 100 ms per process between SIGTERM and SIGKILL.
+    pipishrimp_engine::tools::process_manager::kill_all();
+    kill_nonblocking_children();
+}
+
+#[cfg(unix)]
+fn exit_now(code: i32) {
+    std::process::exit(code);
+}
+
+#[cfg(unix)]
+async fn run_json_shutdown(
+    done_rx: tokio::sync::oneshot::Receiver<()>,
+    code: i32,
+    watchdog_delay: std::time::Duration,
+    kill_all: impl FnOnce(),
+    kill_nonblocking: impl FnOnce() + Send + 'static,
+    exit: impl Fn(i32) + Clone + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let watchdog_exit = exit.clone();
+    let watchdog = std::thread::spawn(move || {
+        if matches!(
+            stop_rx.recv_timeout(watchdog_delay),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ) {
+            kill_nonblocking();
+            watchdog_exit(code);
+        }
+    });
+    let _ = done_rx.await;
+    kill_all();
+    exit(code);
+    let _ = stop_tx.send(());
+    watchdog
+}
+
 #[cfg(unix)]
 fn exit_on_signal(
     json_stop: Option<(
@@ -1427,9 +1475,7 @@ fn exit_on_signal(
             _ = hup.recv() => (129, "SIGHUP"),
         };
         // Kill tool/acceptance/plugin children first so none outlive the CLI.
-        pipishrimp_engine::tools::process_manager::kill_all();
-        pipishrimp_core::completion::acceptance::kill_running();
-        pipishrimp_plugins::supervisor::shutdown_all();
+        kill_all_children();
         let cd = CD_USED
             .load(std::sync::atomic::Ordering::Relaxed)
             .then(|| std::env::current_dir().ok())
@@ -1446,13 +1492,19 @@ fn exit_on_signal(
         if let Some((interrupt, done_rx)) = json_stop {
             interrupt.trigger(code, name);
             // Exit within ~1 s even if stdout is blocked on a single-core runtime.
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                std::process::exit(code);
-            });
-            let _ = done_rx.await;
+            let _ = run_json_shutdown(
+                done_rx,
+                code,
+                std::time::Duration::from_secs(1),
+                kill_all_children,
+                kill_nonblocking_children,
+                exit_now,
+            )
+            .await;
+        } else {
+            kill_all_children();
+            std::process::exit(code);
         }
-        std::process::exit(code);
     });
 }
 
@@ -1763,5 +1815,60 @@ mod tests {
         let (code, out, _) = parse_out(&["pipishrimp", "doctor", "--json"]);
         assert_eq!(code, EXIT_USAGE);
         assert_eq!(out, "", "a non-run command writes no result record");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn json_shutdown_kills_children_before_exit() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        done_tx.send(()).unwrap();
+        let log_all = log.clone();
+        let log_nb = log.clone();
+        let log_exit = log.clone();
+        let watchdog = run_json_shutdown(
+            done_rx,
+            130,
+            std::time::Duration::from_secs(5),
+            move || log_all.lock().unwrap().push("kill_all"),
+            move || log_nb.lock().unwrap().push("kill_nb"),
+            move |_| log_exit.lock().unwrap().push("exit"),
+        )
+        .await;
+        watchdog.join().unwrap();
+        assert_eq!(*log.lock().unwrap(), vec!["kill_all", "exit"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn json_shutdown_watchdog_kills_nonblocking_children_before_exit() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let (fired_tx, fired_rx) = tokio::sync::oneshot::channel();
+        let fired = Arc::new(std::sync::Mutex::new(Some(fired_tx)));
+        let log_all = log.clone();
+        let log_nb = log.clone();
+        let log_exit = log.clone();
+        let task = tokio::spawn(run_json_shutdown(
+            done_rx,
+            143,
+            std::time::Duration::from_millis(20),
+            move || log_all.lock().unwrap().push("kill_all"),
+            move || log_nb.lock().unwrap().push("kill_nb"),
+            move |_| {
+                log_exit.lock().unwrap().push("exit");
+                if let Some(tx) = fired.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            },
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), fired_rx)
+            .await
+            .expect("watchdog should fire")
+            .unwrap();
+        assert_eq!(*log.lock().unwrap(), vec!["kill_nb", "exit"]);
+        drop(done_tx);
+        let watchdog = task.await.unwrap();
+        watchdog.join().unwrap();
     }
 }
