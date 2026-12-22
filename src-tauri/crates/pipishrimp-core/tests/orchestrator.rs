@@ -2338,11 +2338,6 @@ async fn worker_finished_during_compact_triggers_auto_continue() {
             permissions: Arc::new(PolicyGate),
         },
         RuntimeConfig {
-            context_window: Some(400),
-            compaction: CompactionConfig {
-                reserve_tokens: 0,
-                ..Default::default()
-            },
             orchestrator_continue_debounce: Duration::from_millis(10),
             ..Default::default()
         },

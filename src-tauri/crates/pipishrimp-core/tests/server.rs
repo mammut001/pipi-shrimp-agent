@@ -1263,14 +1263,14 @@ async fn run_start_followed_by_eof_does_not_start_a_turn() {
         .unwrap();
 
     c.w.shutdown().await.unwrap();
+    // The server sees EOF and cancels everything while the session is still being created.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    store.release.notify_one();
     let res = tokio::time::timeout(Duration::from_secs(5), c.server)
         .await
         .expect("server did not exit")
         .unwrap();
     assert!(res.is_ok());
-
-    store.release.notify_one();
-    tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
         llm.requests().is_empty(),
         "run.start must not start a turn after EOF"
@@ -1318,14 +1318,7 @@ async fn session_compact_followed_by_eof_does_not_outlive_connection() {
             store: Arc::new(MemoryStore::new()),
             permissions: Arc::new(PolicyGate),
         },
-        RuntimeConfig {
-            context_window: Some(400),
-            compaction: CompactionConfig {
-                reserve_tokens: 0,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
+        RuntimeConfig::default(),
     );
     let (client_io, server_io) = duplex(64 * 1024);
     let (sr, sw) = tokio::io::split(server_io);
