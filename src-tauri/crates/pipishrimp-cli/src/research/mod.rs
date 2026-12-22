@@ -901,7 +901,6 @@ pub fn run_loop(
                 // Interrupted (the agent stops with an error): not an experiment result either.
                 git::worktree_remove(repo, &wt);
                 git::branch_delete(repo, &branch);
-                n -= 1;
                 break "interrupted".to_string();
             }
             Err(e) => entry.summary = format!("agent error: {e}"),
@@ -911,7 +910,6 @@ pub fn run_loop(
                     // Interrupted: not an experiment result; leave no trace and do not burn patience.
                     git::worktree_remove(repo, &wt);
                     git::branch_delete(repo, &branch);
-                    n -= 1;
                     break "interrupted".to_string();
                 } else {
                     match git::commit_all(
@@ -929,7 +927,6 @@ pub fn run_loop(
                                     let _ = e;
                                     git::worktree_remove(repo, &wt);
                                     git::branch_delete(repo, &branch);
-                                    n -= 1;
                                     break "interrupted".to_string();
                                 }
                                 Err(e) => entry.summary = format!("{} [{e}]", entry.summary),
