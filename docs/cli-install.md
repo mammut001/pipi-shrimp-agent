@@ -419,7 +419,9 @@ the chain is tried once more, only when the acceptance check does not already pa
 limit is not retried. When the work could not be taken from the worktree (the agent switched to your branch,
 deleted the worktree, left a commit that does not come from where it started, or the commit was refused), nothing
 is handed to the next agent and the chain stops. Relay's own commit of what an agent left runs none of your git
-hooks and is not signed. `--stage-timeout` (default
+hooks and is not signed; `git add` and `git commit` get 300 s each, and an `index.lock` a killed agent left in
+the relay worktree is removed first. A check that passes on work that was not taken is shown as
+`PASSED, but the work is not on the relay branch`, with the reason. `--stage-timeout` (default
 900 s) is still the hard limit. `pipishrimp relay-status` (optional id; `--json`) shows which relays are running,
 what each agent is doing, how long it has been quiet, and files changed so far. Runs of the current repository
 come first (`--here`, also on `relay-log`, shows only those), and with more than 4 the others get one line each. While relay commits and runs the
@@ -450,7 +452,8 @@ records `accepted: false` and `out_of_usage` in `run.json`, and exits 1. A faile
 heuristic limit phrase is still marked `(looks like a usage limit: "...")`. An accepted stage that ended with a
 non-zero exit code (without a usage limit) or a signal is added to `Accepted, but check these first:`.
 `pipishrimp relay-log` lists the newest 30 runs as running, interrupted, unfinished, accepted, accepted (!), out of
-usage, or not accepted. `pipishrimp relay-log last` (or an id, or the start of one, including an older id) shows a run's
+usage, or not accepted. `pipishrimp relay-log <id>` (also the branch name `relay/<n>`, the bare `<n>`, the start of an
+id including an older one, or `last`; relay prints the command with the run's own id) shows a run's
 stages and the end of each failed log, and `--json` prints the raw record. The files are readable only by you,
 and each log keeps its last 1 MiB. The newest 30 runs are kept in full. An older run whose worktree is still on
 disk keeps only `run.json` (`logs_pruned`) until `relay-clean` removes that worktree; the record then goes the
@@ -459,7 +462,8 @@ deleted below that cap. An interrupted run whose process is dead is cleaned like
 process cannot be checked is left whole while it may still be going, even past the cap: if the worktree exists,
 for 2 days after `run.json` was last modified (the file's modification time, not `started`); if the worktree is
 already gone, for 2 days after the run started.
-The logs contain your task text and whatever the agents printed, so they stay on this machine.
+The logs contain your task text and whatever the agents printed, so they stay on this machine. If the record cannot
+be written (a full disk), relay says so.
 
 **Options and checks.**
 - `--chain agy:gemini-helium-high,claude:claude-sonnet-5-5,grok:grok-4.7`: a chain entry may name the model for that
@@ -482,7 +486,8 @@ The logs contain your task text and whatever the agents printed, so they stay on
   tools installed via user shell profiles (such as `cargo`) may need `. ~/.cargo/env &&` in `--accept`. Before the
   first agent starts, relay probes the host and runs the `--accept` preflight there instead of locally. The script
   and paths travel over stdin (never pasted unquoted), and closing stdin on `--accept-timeout`, Ctrl-C, or SIGTERM
-  tells the remote watchdog to kill the command's process group. Waiting for the lock (up to 10 minutes) and checkout
+  tells the remote watchdog to kill the command's process group. What a command that ended normally left running in
+  that group is stopped too. Waiting for the lock (up to 10 minutes) and checkout
   does not count against `--accept-timeout`; a busy lock or timing out before the command starts is not retried and
   ends the run with that reason and exit code 1. Another remote infrastructure failure (ssh exit 255, refused push,
   missing `PATH`) is retried once after a short pause, then ends the run with that reason and exit code 1 without
@@ -511,18 +516,19 @@ The logs contain your task text and whatever the agents printed, so they stay on
 - An agent that has given its final answer but does not exit is stopped after 12 seconds without output, and its
   answer counts.
 - Files that `--accept` changes (a lockfile, formatting) are not committed: relay names them, and adds a caution to
-  a pass. Changes made by the first run on the untouched checkout are restored, as are a failed stage's before the
-  next agent starts.
+  a pass. Changes made by the first run on the untouched checkout and by each stage's run (accepted or not) are
+  restored, including nested git repositories the command made.
 - Edits inside a submodule or a nested repository are not on the relay branch; relay says so and adds a caution.
 - Before any agent starts, `--accept` is run once on the untouched checkout; a note says if it already passes (it then
   cannot show the task was done) or cannot run (exit 126/127).
 - Notes after a stage: files the agent made that `.gitignore` hides are not on the relay branch; an agent that made its
   own branch has its commits moved onto the relay branch (in a later stage, a branch that does not build on the
-  earlier stages' work is named and not taken); a pass with no file changed is one of the cautions above.
+  earlier stages' work is named and not taken, and the relay branch stays as it was); a pass with no file changed is one of the cautions above.
 - When no stage passes, the end of the acceptance output is printed.
 - `pipishrimp relay-clean [--days 3] [--yes]` previews (or with `--yes` does) removing worktrees of runs older
   than that many days (finished, or interrupted and the process is dead) and the branches that hold nothing the
-  user lacks (no commit of their own, or already merged). A branch with unmerged work is never deleted. A
+  user lacks (no commit of their own, only commits with the same files as the base, or already merged). It never runs
+  `git worktree prune`, so your own worktrees stay registered. A branch with unmerged work is never deleted. A
   worktree with uncommitted changes, or whose state cannot be read, or a detached HEAD with commits that are
   not on any branch, is kept together with its branch, and relay-clean prints the path and the reason. Ignored
   files do not count as changes. A run whose process cannot be checked is left alone. After `--yes` removes a

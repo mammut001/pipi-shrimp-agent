@@ -105,8 +105,14 @@ fn same_path(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
+    // A directory that is gone is compared by its parent (`/var` is `/private/var` on macOS).
+    let real = |p: &Path| {
+        p.canonicalize()
+            .ok()
+            .or_else(|| Some(p.parent()?.canonicalize().ok()?.join(p.file_name()?)))
+    };
+    match (real(a), real(b)) {
+        (Some(a), Some(b)) => a == b,
         _ => false,
     }
 }
@@ -123,6 +129,38 @@ fn git_lists_worktree(repo: &Path, wt: &Path) -> Option<bool> {
         }
     }
     Some(known)
+}
+
+/// [`hold_reason`] for a worktree whose directory is gone but which git still lists: a detached
+/// HEAD there may be all that reaches its commits.
+fn gone_hold_reason(repo: &Path, wt: &Path) -> Option<&'static str> {
+    if wt.exists() {
+        return None;
+    }
+    let text = git_ok(repo, &["worktree", "list", "--porcelain"])?;
+    let (mut current, mut head, mut detached) = (false, "", false);
+    for line in text.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            current = same_path(Path::new(path.trim()), wt);
+        } else if current {
+            if let Some(sha) = line.strip_prefix("HEAD ") {
+                head = sha.trim();
+            } else if line == "detached" {
+                detached = true;
+            }
+        }
+    }
+    if !detached {
+        return None;
+    }
+    let stray = git_ok(
+        repo,
+        &["rev-list", "--max-count=1", head, "--not", "--branches"],
+    );
+    match stray {
+        Some(s) if s.trim().is_empty() => None,
+        _ => Some("detached HEAD has commits not on any branch"),
+    }
 }
 
 fn worktree_is_locked(repo: &Path, wt: &Path) -> bool {
@@ -159,6 +197,16 @@ fn branch_delete_reason(repo: &Path, base: &str, branch: &str) -> Option<&'stati
         if ahead.as_deref().map(str::trim) == Some("0") {
             return Some("no commits of its own");
         }
+        let tree = git_ok(
+            repo,
+            &["rev-parse", "--verify", &format!("{base}^{{tree}}")],
+        );
+        let trees = git_ok(repo, &["log", "--format=%T", &format!("{base}..{branch}")]);
+        if let (Some(tree), Some(trees)) = (tree, trees) {
+            if !trees.trim().is_empty() && trees.lines().all(|t| t.trim() == tree.trim()) {
+                return Some("no changes of its own");
+            }
+        }
     }
     let merged = git_ok(repo, &["branch", "--merged", "HEAD", "--list", branch])?;
     if merged_lists_branch(&merged, branch) {
@@ -193,9 +241,13 @@ fn safe_leftover(repo: &Path, wt: &Path) -> bool {
 fn remove_worktree_dir(repo: &Path, wt: &str) -> Result<(), &'static str> {
     let path = Path::new(wt);
     if !path.exists() {
-        // The files are already gone. Drop a registration git still has for this path.
-        let _ = git_code(repo, &["worktree", "prune"]);
-        return Ok(());
+        // The files are already gone. Drop the registration git still has for this path, and no
+        // other: a prune would also drop the user's own worktrees whose disk is not mounted.
+        let _ = git_code(repo, &["worktree", "remove", "--force", wt]);
+        return match git_lists_worktree(repo, path) {
+            Some(true) => Err("git worktree remove refused"),
+            _ => Ok(()),
+        };
     }
     // Never unlock a worktree: a recorded one only has a lock the user placed on it.
     if worktree_is_locked(repo, path) {
@@ -206,11 +258,9 @@ fn remove_worktree_dir(repo: &Path, wt: &str) -> Result<(), &'static str> {
         if path.exists() && std::fs::remove_dir_all(path).is_err() && path.exists() {
             return Err("git worktree remove refused");
         }
-        let _ = git_code(repo, &["worktree", "prune"]);
         return Ok(());
     }
     if path.exists() && safe_leftover(repo, path) && std::fs::remove_dir_all(path).is_ok() {
-        let _ = git_code(repo, &["worktree", "prune"]);
         return Ok(());
     }
     Err("git worktree remove refused")
@@ -276,7 +326,27 @@ fn classify_runs(all: &[Value], older_than_days: u64) -> (Vec<Plan>, Vec<Hold>) 
                 continue;
             }
         }
-        let remove_worktree = wt_dir.map(str::to_string);
+        if let Some(w) = r["worktree"].as_str() {
+            if let Some(reason) = gone_hold_reason(repo, Path::new(w)) {
+                holds.push(Hold {
+                    id: id.to_string(),
+                    path: w.to_string(),
+                    reason,
+                });
+                continue;
+            }
+        }
+        // A directory that is already gone may still be registered, which keeps its branch.
+        let remove_worktree = wt_dir
+            .or_else(|| {
+                r["worktree"].as_str().filter(|w| {
+                    let w = Path::new(w);
+                    !w.exists()
+                        && git_lists_worktree(repo, w) == Some(true)
+                        && !worktree_is_locked(repo, w)
+                })
+            })
+            .map(str::to_string);
         let base = r["base"].as_str().unwrap_or("");
         let delete_branch =
             branch_delete_reason(repo, base, branch).map(|why| (branch.to_string(), why));
@@ -302,6 +372,7 @@ fn carry_out<W: Write>(w: &mut W, repo: &str, base: &str, plan: &Plan, yes: bool
         if !yes {
             let _ = writeln!(w, "  worktree  {wt}");
         } else if let Some(why) = hold_reason(Path::new(wt))
+            .or_else(|| gone_hold_reason(repo_path, Path::new(wt)))
             .or_else(|| worktree_is_locked(repo_path, Path::new(wt)).then_some("locked"))
         {
             let _ = writeln!(w, "  kept      {wt} ({why})");
@@ -479,6 +550,39 @@ mod tests {
         assert!(plan(root.path(), 3)
             .iter()
             .all(|p| p.delete_branch.is_none()));
+    }
+
+    #[test]
+    fn only_the_runs_own_registration_goes_and_a_branch_without_changes_too() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let (mine, users) = (tmp.path().join("mine"), tmp.path().join("users"));
+        for (path, branch) in [(&mine, "relay/1-1-0"), (&users, "users-own")] {
+            let path = path.to_str().unwrap();
+            g(
+                r.path(),
+                &["worktree", "add", "-q", "-b", branch, path, "main"],
+            );
+        }
+        g(&mine, &["commit", "-q", "--allow-empty", "-m", "nothing"]);
+        record(
+            root.path(),
+            r.path(),
+            "relay/1-1-0",
+            mine.to_str().unwrap(),
+            10,
+        );
+        // Both directories are gone, as with a disk that is not mounted.
+        std::fs::remove_dir_all(&mine).unwrap();
+        std::fs::remove_dir_all(&users).unwrap();
+        let mut out = Vec::new();
+        run(&mut out, root.path(), 3, true);
+        let list = g(r.path(), &["worktree", "list", "--porcelain"]);
+        assert!(list.contains("branch refs/heads/users-own"), "{list}");
+        assert!(!list.contains("relay/1-1-0"), "{list}");
+        let branches = g(r.path(), &["branch", "--list", "relay/*"]);
+        assert!(branches.trim().is_empty(), "{branches}");
     }
 
     #[test]
@@ -780,6 +884,65 @@ mod tests {
             "{text}"
         );
         assert!(wa.join("c.rs").is_file());
+        assert!(g(r.path(), &["branch", "--list", "relay/*"]).contains("relay/1-1-0"));
+    }
+
+    #[test]
+    fn a_gone_worktree_with_commits_only_on_its_detached_head_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let wa = tmp.path().join("wa");
+        g(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/1-1-0",
+                wa.to_str().unwrap(),
+                "main",
+            ],
+        );
+        record(
+            root.path(),
+            r.path(),
+            "relay/1-1-0",
+            wa.to_str().unwrap(),
+            10,
+        );
+        let plans = plan(root.path(), 3);
+        assert_eq!(plans.len(), 1, "{plans:?}");
+        g(&wa, &["checkout", "-q", "--detach"]);
+        std::fs::write(wa.join("c.rs"), "fn c() {}\n").unwrap();
+        g(&wa, &["add", "-A"]);
+        g(&wa, &["commit", "-q", "-m", "stray"]);
+        std::fs::remove_dir_all(&wa).unwrap();
+        // Planned before the commit: the check before removal has to see it.
+        let all = runs(root.path());
+        let mut out = Vec::new();
+        carry_out(
+            &mut out,
+            all[0]["repo"].as_str().unwrap(),
+            all[0]["base"].as_str().unwrap(),
+            &plans[0],
+            true,
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("detached HEAD has commits not on any branch"),
+            "{text}"
+        );
+        assert!(plan(root.path(), 3).is_empty());
+        let mut out = Vec::new();
+        run(&mut out, root.path(), 3, true);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("detached HEAD has commits not on any branch"),
+            "{text}"
+        );
+        assert!(g(r.path(), &["worktree", "list", "--porcelain"]).contains("detached"));
         assert!(g(r.path(), &["branch", "--list", "relay/*"]).contains("relay/1-1-0"));
     }
 
