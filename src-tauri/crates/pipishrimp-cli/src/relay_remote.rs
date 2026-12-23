@@ -755,6 +755,7 @@ pub fn run_check_with_retry(
         path_var,
         local_repo,
         commit,
+        commit,
         ref_name,
         subdir,
         script,
@@ -767,12 +768,14 @@ pub fn run_check_with_retry(
 
 /// Like [`run_check_with_retry`], calling `on_wait_lock(true)` if the check waits for the remote
 /// lock longer than a few seconds, and then `on_wait_lock(false)` if it goes on to start.
+/// `script` sees `base` as `RELAY_BASE`, and the host has that commit.
 #[allow(clippy::too_many_arguments)]
 pub fn run_check_with_retry_notify(
     host: &AcceptHost,
     path_var: &OsStr,
     local_repo: &Path,
     commit: &str,
+    base: &str,
     ref_name: &str,
     subdir: &str,
     script: &str,
@@ -781,11 +784,29 @@ pub fn run_check_with_retry_notify(
     cancel: Option<&AtomicBool>,
     on_wait_lock: &mut dyn FnMut(bool),
 ) -> RemoteCheck {
+    let script = format!("RELAY_BASE={}\nexport RELAY_BASE\n{script}", sh_quote(base));
+    // Pushing `commit` brings `base` along, unless the branch was rewritten below it.
+    let mut pushes = vec![commit];
+    let mut ancestor = Command::new("git");
+    ancestor.current_dir(local_repo).stdin(Stdio::null()).args([
+        "merge-base",
+        "--is-ancestor",
+        base,
+        commit,
+    ]);
+    let limit_git = Duration::from_secs(30);
+    if !pipishrimp_core::external::run_limited(ancestor, limit_git, cancel)
+        .is_ok_and(|o| o.exit == Some(0))
+    {
+        pushes.insert(0, base);
+    }
     with_retry(retry_pause, cancel, || {
-        match push_commit(host, path_var, local_repo, commit, ref_name, cancel) {
-            PushResult::Ok => {}
-            PushResult::Cancelled => return (RemoteCheck::Cancelled, false),
-            PushResult::Failed(why) => return (RemoteCheck::Unavailable(why), true),
+        for sha in &pushes {
+            match push_commit(host, path_var, local_repo, sha, ref_name, cancel) {
+                PushResult::Ok => {}
+                PushResult::Cancelled => return (RemoteCheck::Cancelled, false),
+                PushResult::Failed(why) => return (RemoteCheck::Unavailable(why), true),
+            }
         }
         run_remote_mode_with_limits(
             host,
@@ -793,7 +814,7 @@ pub fn run_check_with_retry_notify(
             "run",
             ref_name,
             subdir,
-            script,
+            &script,
             DEFAULT_SETUP_LIMIT,
             limit,
             LOCK_WAIT_SECS,

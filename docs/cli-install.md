@@ -437,6 +437,11 @@ build. The median task took 16 minutes, so `--stage-timeout 2400` suits a medium
 `--accept` gets no input (stdin is `/dev/null`), and its stderr is merged into stdout in the order printed.
 It runs with `sh` (dash on Debian and Ubuntu), also on `--accept-host`: use `bash -c '...'` for `pipefail`, `source`
 or `[[ ]]`.
+Relay commits the work before the check (a stage that changed nothing adds no commit), so compare with
+`git diff --name-only $RELAY_BASE -- <paths>`, not with HEAD or HEAD~1. `RELAY_BASE` is set for every run of
+`--accept`, on `--accept-host` too, to the full hash of the run's base commit (the original one with `--resume`).
+When the check already passed before any agent ran, a stage whose agent did not finish normally is not accepted and
+the next agent takes over; with none left relay prints `Not finished: <agent> <how>. ...` and exits 1.
 
 **Run records.** Every relay is recorded in `relay-runs/<id>/` under the data directory (`PIPI_SHRIMP_DATA_DIR`, else
 the user data directory): `run.json` (task, chain, acceptance command, base commit, branch, a top-level `cautions`
@@ -454,7 +459,8 @@ events). `stageN.accept.log` holds what the acceptance command printed. A stage 
 (the stream's own limit event, an error result's error field, a retry/error event, or stderr / plain non-event output of an agent that did not finish cleanly — never ordinary assistant text) is marked `(out of usage: "...")`, is not accepted even when `--accept`
 passes, and hands off truthfully to the next agent in `--chain` (skipping later entries with the same agent binary
 until the limit resets; Claude's per-model weekly limits, `seven_day_opus` and `seven_day_sonnet`, skip only entries
-that name that model). If nobody is left and `--accept` passes, relay prints
+that name that model; agy's `third-party usage limit` skips only agy entries that do not name a `gemini` model,
+including entries with no model). If nobody is left and `--accept` passes, relay prints
 `Not finished: <agent> ran out of usage (<message>). The acceptance command passes, but the task may be incomplete.`,
 records `accepted: false` and `out_of_usage` in `run.json`, and exits 1. A failed stage that only matched a
 heuristic limit phrase is still marked `(looks like a usage limit: "...")`. An accepted stage that ended with a
@@ -544,7 +550,8 @@ be written (a full disk), relay says so.
   `git worktree prune`, so your own worktrees stay registered. A branch with unmerged work is never deleted. A
   worktree with uncommitted changes, or whose state cannot be read, or a detached HEAD with commits that are
   not on any branch, is kept together with its branch, and relay-clean prints the path and the reason. Ignored
-  files do not count as changes. A run whose process cannot be checked is left alone. After `--yes` removes a
+  files do not count as changes. It also lists, without removing them, worktree directories that no run record names
+  (path, age, and the `git worktree remove` command). A run whose process cannot be checked is left alone. After `--yes` removes a
   worktree, a stripped record goes the next time a relay starts.
 
 **Resuming a run (`--resume`).** When a relay ends without an accepted result and has a record, it prints

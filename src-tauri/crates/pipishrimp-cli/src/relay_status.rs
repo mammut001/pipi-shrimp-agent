@@ -411,6 +411,7 @@ fn view(root: &Path, run: &Value) -> View {
         "waiting_agent": waiting_agent,
         "waiting_until": waiting_until,
         "out_of_usage": run.get("out_of_usage").cloned().unwrap_or(Value::Null),
+        "unproven": run.get("unproven").cloned().unwrap_or(Value::Null),
     });
     if let (Some((round, max)), Some(obj)) = (repair, json.as_object_mut()) {
         obj.insert("repair".to_string(), json!(round));
@@ -717,7 +718,15 @@ fn write_doing<W: Write>(w: &mut W, v: &View) {
                 None => "out of usage".to_string(),
             }
         } else if v.json["state"].as_str() == Some("finished") {
-            "finished".to_string()
+            let unproven = &v.json["unproven"];
+            match (unproven["agent"].as_str(), unproven["how"].as_str()) {
+                (Some(agent), Some(how)) => format!(
+                    "finished, not accepted: {} {}, and the check passed before any agent ran",
+                    one_line(agent, 40),
+                    one_line(how, 120)
+                ),
+                _ => "finished".to_string(),
+            }
         } else if v.past {
             if v.stage_interrupted && !v.accept_interrupted {
                 match v.json["last_action"].as_str().filter(|s| !s.is_empty()) {

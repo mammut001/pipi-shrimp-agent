@@ -11,9 +11,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use pipishrimp_core::external::worktree_place;
 use serde_json::Value;
 
-use crate::relay_log::{alive, is_interrupted, runs, try_runs};
+use crate::relay_log::{ago, alive, is_interrupted, runs, try_runs};
+use crate::relay_remote::sh_quote;
 
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -452,8 +454,80 @@ fn carry_out<W: Write>(w: &mut W, repo: &str, base: &str, plan: &Plan, yes: bool
     }
 }
 
+/// A worktree directory no run record names: a chat's worker, or a run whose record is gone.
+struct Orphan {
+    path: PathBuf,
+    made: u64,
+    repo: Option<PathBuf>,
+}
+
+/// The `pipishrimp-relay-<time>-<process>-<n>` directories in `place` that no record names and
+/// whose process is not running.
+fn orphans(place: &Path, all: &[Value]) -> Vec<Orphan> {
+    let mut out: Vec<Orphan> = std::fs::read_dir(place)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let mut parts = name.to_str()?.strip_prefix("pipishrimp-relay-")?.split('-');
+            let made: u64 = parts.next()?.parse().ok()?;
+            let pid: u64 = parts.next()?.parse().ok()?;
+            let path = entry.path();
+            let named = all.iter().any(|r| {
+                r["worktree"]
+                    .as_str()
+                    .is_some_and(|w| same_path(Path::new(w), &path))
+            });
+            let running = alive(&serde_json::json!({"pid": pid, "started": made})) == Some(true);
+            if named || running || !path.is_dir() {
+                return None;
+            }
+            let repo = git_ok(
+                &path,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )
+            .map(|common| {
+                let common = PathBuf::from(common.trim());
+                match common.parent() {
+                    Some(parent) if common.ends_with(".git") => parent.to_path_buf(),
+                    _ => common,
+                }
+            });
+            Some(Orphan { path, made, repo })
+        })
+        .collect();
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+/// `path` as one word of a shell command.
+fn shell_word(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if text
+        .chars()
+        .all(|c| c.is_alphanumeric() || "/._-+:@".contains(c))
+    {
+        text.into_owned()
+    } else {
+        sh_quote(&text)
+    }
+}
+
 /// Print the plan; with `yes` also carry it out. Returns the exit code.
 pub fn run<W: Write>(w: &mut W, root: &Path, older_than_days: u64, yes: bool) -> i32 {
+    // Unit tests share the temp directory: what others leave there is not theirs to see.
+    let place = (!cfg!(test)).then(worktree_place);
+    run_in(w, root, place.as_deref(), older_than_days, yes)
+}
+
+fn run_in<W: Write>(
+    w: &mut W,
+    root: &Path,
+    place: Option<&Path>,
+    older_than_days: u64,
+    yes: bool,
+) -> i32 {
     let all = match try_runs(root) {
         Ok(all) => all,
         Err(e) => {
@@ -462,7 +536,8 @@ pub fn run<W: Write>(w: &mut W, root: &Path, older_than_days: u64, yes: bool) ->
         }
     };
     let (plans, holds) = classify_runs(&all, older_than_days);
-    if plans.is_empty() && holds.is_empty() {
+    let unrecorded = place.map(|p| orphans(p, &all)).unwrap_or_default();
+    if plans.is_empty() && holds.is_empty() && unrecorded.is_empty() {
         let _ = writeln!(w, "nothing to clean (runs older than {older_than_days} day(s) with a worktree or a branch that holds nothing new)");
         return 0;
     }
@@ -480,6 +555,24 @@ pub fn run<W: Write>(w: &mut W, root: &Path, older_than_days: u64, yes: bool) ->
         let base = r["base"].as_str().unwrap_or("");
         let _ = writeln!(w, "{}", p.id);
         carry_out(w, &repo.to_string_lossy(), base, p, yes);
+    }
+    if !unrecorded.is_empty() {
+        let _ = writeln!(
+            w,
+            "Worktrees no run record names (relay-clean does not remove them):"
+        );
+        for o in &unrecorded {
+            let _ = writeln!(w, "  {}  ({})", o.path.display(), ago(o.made));
+            let _ = match &o.repo {
+                Some(repo) => writeln!(
+                    w,
+                    "    git -C {} worktree remove {}",
+                    shell_word(repo),
+                    shell_word(&o.path)
+                ),
+                None => writeln!(w, "    (its repository was not found)"),
+            };
+        }
     }
     if !yes && !plans.is_empty() {
         let _ = writeln!(
@@ -629,6 +722,26 @@ mod tests {
         assert!(!list.contains("relay/1-1-0"), "{list}");
         let branches = g(r.path(), &["branch", "--list", "relay/*"]);
         assert!(branches.trim().is_empty(), "{branches}");
+    }
+
+    #[test]
+    fn a_worktree_without_a_record_is_named_and_stays() {
+        let (root, place) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let r = repo();
+        // No process has this id.
+        let wt = place.path().join("pipishrimp-relay-100-2147483632-0");
+        let path = wt.to_str().unwrap();
+        g(
+            r.path(),
+            &["worktree", "add", "-q", "-b", "w", path, "main"],
+        );
+        let mut out = Vec::new();
+        run_in(&mut out, root.path(), Some(place.path()), 3, true);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("does not remove them"), "{text}");
+        assert!(text.contains(" worktree remove "), "{text}");
+        assert!(!text.contains("nothing to clean"), "{text}");
+        assert!(wt.exists());
     }
 
     #[test]

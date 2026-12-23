@@ -41,6 +41,8 @@ pub(crate) struct ResumePlan {
     pub exhausted: HashMap<String, ExhaustedAgent>,
     pub ended_out_of_usage: Option<(String, String, Option<i64>)>,
     pub out_of_usage_passed: bool,
+    /// Whether the check passed on the untouched checkout, where the runs before found out.
+    pub base_passes: Option<bool>,
     pub adopted_candidates: Vec<String>,
     /// The earlier run's logs were removed, so the previous agent's report is gone.
     pub report_gone: bool,
@@ -667,6 +669,19 @@ pub(crate) fn prepare(
     // A pass of another command says nothing about this one.
     let out_of_usage_passed =
         replayed_passed && effective_old["accept"].as_str() == Some(opts.accept.as_str());
+    // The answer of another command says nothing about this one, and the first check of a resumed
+    // run is not made on the untouched checkout.
+    let base_passes = if old["accept"].as_str() == Some(opts.accept.as_str()) {
+        old["base_passes"].as_bool().or_else(|| {
+            let preflight = old["preflight"].as_str();
+            // A check that could not run or timed out left the field out: it gave no answer.
+            (old.get("resumed_from").is_none()
+                && !matches!(preflight, Some("cannot run" | "timed out")))
+            .then(|| preflight == Some("passes"))
+        })
+    } else {
+        None
+    };
     let exhausted = seed_exhausted(&old, &effective_old, &opts.chain, (clock.now_secs)());
     let can_accept =
         !carried_between && can_accept_without_agent_base(&old, &effective_old, &opts.accept);
@@ -685,6 +700,7 @@ pub(crate) fn prepare(
         exhausted,
         ended_out_of_usage,
         out_of_usage_passed,
+        base_passes,
         adopted_candidates: adopted,
         report_gone: has_stage && effective_old["logs_pruned"].as_bool() == Some(true),
     };

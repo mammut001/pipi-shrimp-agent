@@ -992,6 +992,15 @@ pub fn show<W: Write>(
             .unwrap_or_default();
         let _ = writeln!(w, "usage    {agent} ran out of usage ({msg}{reset})");
     }
+    if let Some(info) = r["unproven"].as_object() {
+        let word = |key: &str| one_line(info.get(key).and_then(Value::as_str).unwrap_or("?"), 200);
+        let _ = writeln!(
+            w,
+            "check    not finished: {} {}; the check also passed before any agent ran",
+            word("agent"),
+            word("how")
+        );
+    }
     if let Some(list) = r["cautions"].as_array() {
         for c in list {
             if let Some(text) = c.as_str() {
@@ -1012,6 +1021,8 @@ pub fn show<W: Write>(
             } else {
                 "skipped".to_string()
             }
+        } else if s["unproven"].as_bool() == Some(true) {
+            "PASSED, but it also passed before any agent ran".to_string()
         } else if s["accepted"].as_bool() == Some(true) {
             "PASSED".to_string()
         } else if s["passed_not_taken"].as_bool() == Some(true) {
