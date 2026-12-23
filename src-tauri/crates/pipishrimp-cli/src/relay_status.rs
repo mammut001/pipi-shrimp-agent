@@ -133,6 +133,8 @@ pub fn show<W: Write>(
 }
 
 struct View {
+    /// The stage number says nothing about the chain's length: print it without `/M`.
+    bare_stage: bool,
     json: Value,
     /// When this stage started (unix seconds), from `live.json`. Absent between stages.
     stage_started: Option<u64>,
@@ -160,6 +162,8 @@ struct View {
     waiting_until: Option<String>,
     /// Message recorded when the run finished out of usage.
     out_of_usage_msg: Option<String>,
+    /// The check host and for how long, while the check waits for another relay's.
+    lock_wait: Option<(String, u64)>,
 }
 
 fn view(root: &Path, run: &Value) -> View {
@@ -207,6 +211,13 @@ fn view(root: &Path, run: &Value) -> View {
                     .map(str::to_string)
             })
     });
+    let lock_wait = (!past && !is_finished && live.is_none())
+        .then(|| read_object(&dir.join("lockwait.json")))
+        .flatten()
+        .and_then(|w| {
+            let host = w["host"].as_str()?.to_string();
+            Some((host, clock.saturating_sub(w["since"].as_u64()?)))
+        });
     let out_of_usage_msg = (state == "out of usage")
         .then(|| {
             run["out_of_usage"]["message"]
@@ -349,7 +360,8 @@ fn view(root: &Path, run: &Value) -> View {
                 .map(|s| s.len() as u64)
                 .unwrap_or(0)
         });
-    // A retried last agent is a stage past the chain ("stage 2/1").
+    let bare_stage = stage > chain_len || repeats_an_agent(run, stage, agent.as_deref(), repair);
+    // A retried last agent is a stage past the chain: `stages` in JSON never falls behind it.
     let stages = chain_len.max(stage);
     let worktree = run["worktree"].as_str().unwrap_or("");
     let files = files_changed(worktree, run["base"].as_str().unwrap_or(""));
@@ -406,6 +418,7 @@ fn view(root: &Path, run: &Value) -> View {
     }
     View {
         json,
+        bare_stage,
         stage_started,
         action_since,
         checking: live.is_none() && waiting_note.is_none() && !is_finished,
@@ -419,6 +432,7 @@ fn view(root: &Path, run: &Value) -> View {
         waiting_agent,
         waiting_until,
         out_of_usage_msg,
+        lock_wait,
     }
 }
 
@@ -532,7 +546,47 @@ fn stage_and_agent(v: &View) -> String {
         (Some(round), Some(max)) => format!("  repair {round}/{max}"),
         _ => String::new(),
     };
-    format!("stage {stage}/{stages} {agent}{repair}")
+    let of = if v.bare_stage {
+        String::new()
+    } else {
+        format!("/{stages}")
+    };
+    format!("stage {stage}{of} {agent}{repair}")
+}
+
+/// Whether stage `stage`, or one before it, was a repair or a retry of the last agent. A retry is
+/// not recorded as such: it follows a silent or early end with the same agent, where the chain
+/// names another.
+fn repeats_an_agent(
+    run: &Value,
+    stage: u64,
+    agent: Option<&str>,
+    repair: Option<(u64, u64)>,
+) -> bool {
+    if repair.is_some() {
+        return true;
+    }
+    let mut before: Option<&Value> = None;
+    for s in run["stages"].as_array().into_iter().flatten() {
+        let n = s["n"].as_u64().unwrap_or(0);
+        if n > stage {
+            break;
+        }
+        if !s["repair"].is_null() || is_retry(run, before, n, s["agent"].as_str()) {
+            return true;
+        }
+        before = Some(s);
+    }
+    // The current stage may not be recorded yet.
+    before.is_some_and(|b| b["n"].as_u64() < Some(stage)) && is_retry(run, before, stage, agent)
+}
+
+fn is_retry(run: &Value, before: Option<&Value>, n: u64, agent: Option<&str>) -> bool {
+    before.is_some_and(|b| {
+        (b["stalled"].as_bool() == Some(true) || b["ended_early"].as_bool() == Some(true))
+            && b["agent"].as_str() == agent
+            && chain_slot(run, n).0.as_deref() != agent
+    })
 }
 
 fn waiting_phrase(agent: Option<&str>, until: &str) -> String {
@@ -540,6 +594,22 @@ fn waiting_phrase(agent: Option<&str>, until: &str) -> String {
     match agent.filter(|s| !s.is_empty()) {
         Some(agent) => format!("waiting for {} usage until {until}", one_line(agent, 64)),
         None => format!("waiting for usage until {until}"),
+    }
+}
+
+fn lock_phrase(host: &str, secs: u64) -> String {
+    format!(
+        "waiting for another check on {} (for {})",
+        one_line(host, 128),
+        compact_duration(secs)
+    )
+}
+
+/// The changed-file count, `--` when it cannot be known.
+fn files_word(v: &View) -> String {
+    match v.json["files_changed"].as_u64() {
+        Some(n) => n.to_string(),
+        None => "--".to_string(),
     }
 }
 
@@ -553,7 +623,7 @@ fn write_line<W: Write>(w: &mut W, v: &View) {
         stage_and_agent(v)
     };
     let repo = in_repo(v);
-    let files = v.json["files_changed"].as_u64().unwrap_or(0);
+    let files = files_word(v);
     let quiet = v.json["quiet_secs"]
         .as_u64()
         .map(|q| format!("  quiet {}", compact_duration(q)))
@@ -562,6 +632,10 @@ fn write_line<W: Write>(w: &mut W, v: &View) {
         .waiting_until
         .as_deref()
         .map(|until| format!("  {}", waiting_phrase(v.waiting_agent.as_deref(), until)))
+        .or_else(|| {
+            let (host, secs) = v.lock_wait.as_ref()?;
+            Some(format!("  {}", lock_phrase(host, *secs)))
+        })
         .unwrap_or_default();
     let _ = writeln!(
         w,
@@ -603,7 +677,7 @@ fn write_text<W: Write>(w: &mut W, v: &View) {
         Some(n) => n.to_string(),
         None => "--".to_string(),
     };
-    let files = v.json["files_changed"].as_u64().unwrap_or(0);
+    let files = files_word(v);
     let _ = writeln!(
         w,
         "  quiet    {quiet}     tools {tools}     files changed {files}"
@@ -616,6 +690,10 @@ fn write_text<W: Write>(w: &mut W, v: &View) {
 }
 
 fn write_doing<W: Write>(w: &mut W, v: &View) {
+    if let Some((host, secs)) = &v.lock_wait {
+        let _ = writeln!(w, "  doing    {}", lock_phrase(host, *secs));
+        return;
+    }
     if v.starting {
         return;
     }
@@ -677,12 +755,12 @@ fn write_doing<W: Write>(w: &mut W, v: &View) {
 }
 
 /// Lines of `git status --porcelain --untracked-files=all` in the worktree, plus paths committed
-/// since `base`, each path once. `0` when the worktree directory is gone. Without
+/// since `base`, each path once. `None` when the worktree directory is gone. Without
 /// `--untracked-files=all` a new directory is one line, so its files would count as one.
-fn files_changed(worktree: &str, base: &str) -> usize {
+fn files_changed(worktree: &str, base: &str) -> Option<usize> {
     let path = Path::new(worktree);
     if worktree.is_empty() || !path.is_dir() {
-        return 0;
+        return None;
     }
     let mut paths = BTreeSet::new();
     for line in git(path, &["status", "--porcelain", "--untracked-files=all"]).lines() {
@@ -699,7 +777,7 @@ fn files_changed(worktree: &str, base: &str) -> usize {
             }
         }
     }
-    paths.len()
+    Some(paths.len())
 }
 
 fn porcelain_path(line: &str) -> Option<String> {
@@ -845,7 +923,7 @@ mod tests {
         let quiet_ok = (40..=50).any(|n| text.contains(&format!("quiet    {n}s")));
         assert!(quiet_ok, "{text}");
         assert!(text.contains("tools 57"), "{text}");
-        assert!(text.contains("files changed 0"), "{text}");
+        assert!(text.contains("files changed --"), "{text}");
         assert!(text.contains("worktree /no/such/worktree"), "{text}");
 
         let mut out = Vec::new();
@@ -863,7 +941,7 @@ mod tests {
         assert_eq!(rows[0]["model"], "gpt");
         assert_eq!(rows[0]["tool_calls"], 57);
         assert_eq!(rows[0]["last_action"], "shell: xcodebuild build");
-        assert_eq!(rows[0]["files_changed"], 0);
+        assert!(rows[0]["files_changed"].is_null());
         assert_eq!(rows[0]["repo"], "/repo");
         assert_eq!(rows[0]["branch"], "relay/1-2-0");
         let quiet = rows[0]["quiet_secs"].as_u64().unwrap();
@@ -1016,8 +1094,8 @@ mod tests {
         assert_eq!(porcelain_path("fatal: not a repository"), None);
         assert_eq!(diff_path("src/a.rs").as_deref(), Some("src/a.rs"));
         assert_eq!(diff_path("fatal: bad revision"), None);
-        assert_eq!(files_changed("/no/such/worktree", "abc"), 0);
-        assert_eq!(files_changed("", "abc"), 0);
+        assert_eq!(files_changed("/no/such/worktree", "abc"), None);
+        assert_eq!(files_changed("", "abc"), None);
     }
 
     #[test]
@@ -1069,7 +1147,7 @@ mod tests {
         // Counting lines instead of paths would report 3.
         std::fs::write(dir.path().join("b.txt"), "changed\n").unwrap();
         std::fs::write(dir.path().join("c.txt"), "c\n").unwrap();
-        assert_eq!(files_changed(&dir.path().to_string_lossy(), base), 2);
+        assert_eq!(files_changed(&dir.path().to_string_lossy(), base), Some(2));
     }
 
     #[test]
@@ -1292,8 +1370,8 @@ mod tests {
             0
         );
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("stage 2/2 agy"), "{text}");
-        assert!(!text.contains("stage 2/1"), "{text}");
+        assert!(text.contains("stage 2 agy"), "{text}");
+        assert!(!text.contains("stage 2/"), "{text}");
         let mut out = Vec::new();
         assert_eq!(
             show(
@@ -1309,6 +1387,19 @@ mod tests {
         let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
         assert_eq!(rows[0]["stage"], 2);
         assert_eq!(rows[0]["stages"], 2);
+    }
+
+    #[test]
+    fn a_stage_after_a_retry_is_printed_without_the_chain_length() {
+        let run = json!({
+            "chain": ["agy", "claude"],
+            "stages": [{"n": 1, "agent": "agy", "stalled": true}],
+        });
+        assert!(repeats_an_agent(&run, 2, Some("agy"), None));
+        assert!(!repeats_an_agent(&run, 2, Some("claude"), None));
+        assert!(!repeats_an_agent(&run, 1, Some("agy"), None));
+        let twice = json!({"chain": ["agy", "agy"], "stages": run["stages"]});
+        assert!(!repeats_an_agent(&twice, 2, Some("agy"), None));
     }
 
     #[test]
@@ -1409,7 +1500,7 @@ mod tests {
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(sub.join("a.txt"), "a\n").unwrap();
         std::fs::write(sub.join("b.txt"), "b\n").unwrap();
-        assert_eq!(files_changed(&dir.path().to_string_lossy(), ""), 2);
+        assert_eq!(files_changed(&dir.path().to_string_lossy(), ""), Some(2));
     }
 
     #[test]
@@ -1437,7 +1528,7 @@ mod tests {
         // Held by the agent. `status` must not wait on it or replace it.
         let lock = dir.path().join(".git/index.lock");
         std::fs::write(&lock, "held\n").unwrap();
-        assert_eq!(files_changed(&dir.path().to_string_lossy(), base), 1);
+        assert_eq!(files_changed(&dir.path().to_string_lossy(), base), Some(1));
         assert_eq!(std::fs::read_to_string(&lock).unwrap(), "held\n");
         let listed = git(
             dir.path(),
@@ -1931,7 +2022,7 @@ mod tests {
         let lines: Vec<&str> = text.lines().filter(|l| l.contains("in other")).collect();
         assert_eq!(lines.len(), 4, "{text}");
         assert!(lines[0].starts_with("relay-5-0-0  "), "{text}");
-        assert!(lines[0].ends_with("starting  in other  files changed 0"));
+        assert!(lines[0].ends_with("starting  in other  files changed --"));
 
         let outside = tempfile::tempdir().unwrap();
         let (_, text) = status(root.path(), outside.path(), None, false);
@@ -2000,6 +2091,30 @@ mod tests {
         #[cfg(unix)]
         assert!(
             text.contains("doing    checking the result (for "),
+            "{text}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_check_waiting_for_another_on_the_host_is_shown() {
+        let root = tempfile::tempdir().unwrap();
+        let log = RunLog::create(
+            root.path(),
+            "relay/9-1-0",
+            meta("busy host", "/no/such/worktree"),
+        )
+        .unwrap();
+        let note = json!({ "host": "box:/srv/repo", "since": now() });
+        std::fs::write(log.dir().join("lockwait.json"), note.to_string()).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(
+            show(&mut out, root.path(), Path::new(""), None, false, false),
+            0
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("doing    waiting for another check on box:/srv/repo (for "),
             "{text}"
         );
     }
@@ -2126,7 +2241,7 @@ mod tests {
             0
         );
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("stage 2/2 agy  repair 1/2"), "{text}");
+        assert!(text.contains("stage 2 agy  repair 1/2"), "{text}");
 
         let mut out = Vec::new();
         assert_eq!(
@@ -2165,10 +2280,7 @@ mod tests {
             0
         );
         let text = String::from_utf8(out).unwrap();
-        assert!(
-            text.contains("stage 2/2 cursor-agent  repair 1/2"),
-            "{text}"
-        );
+        assert!(text.contains("stage 2 cursor-agent  repair 1/2"), "{text}");
         let mut out = Vec::new();
         assert_eq!(
             show(&mut out, root.path(), Path::new(""), None, false, true),

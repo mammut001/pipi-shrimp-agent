@@ -683,3 +683,27 @@ Times include the check.
 - **Two of the supervisor's own scenarios were too weak**: they passed on the broken code until they were tightened. A new check has to be seen failing first.
 
 **Limits.** One feature, one repository. Reviewers and supervisor are the same model family, so they may share blind spots.
+
+**The same night, ten more jobs on relay itself.** Two bug hunts over relay (eight readers, each finding checked by another agent) confirmed 38 defects. Relay fixed most of them in ten jobs, all written by Claude Sonnet 5.6, because agy was out of usage. Times are the agents' own.
+
+| Job | Stages | Result |
+|---|---|---|
+| hand-over: what failed, where, who changed what | 719 s, repair 478 s | accepted |
+| 6 defects in it | 486 s | accepted |
+| nothing lost, nothing touched that is not relay's (12 points) | 485 s, repair 212 s | accepted |
+| 5 defects in it | 285 s, repair 250 s | accepted |
+| why an agent could not work | 338 s, repair 465 s | accepted |
+| 7 corrections to it | 500 s, repair 227 s | accepted |
+| cursor-agent's background commands | 524 s | accepted |
+| stashes, submodules, sparse checkouts, busy hosts (7 points) | 251 s, repairs 149 s, 298 s, 282 s | not accepted |
+| records, status and skill (6 points) | 167 s, repairs 281 s, 283 s | accepted |
+| 9 corrections to the last two | 397 s | accepted |
+
+- **Repair rounds paid off:** three jobs passed at once, six after one or two repairs.
+- **The job that failed three repairs could not be solved from what the agent saw.** Git 2.34 on the check host labels a stash entry `WIP on <n>` where the Mac's git 2.54 writes `WIP on relay/<n>`. The check said only that a note was missing. The supervisor found it in one command on the host. When the check runs on another machine, the task should say what differs there.
+- **Every reviewed batch had defects after it was accepted:** 6, 5, 2 and 9 confirmed. Four of the last nine were new faults the change itself had brought in. One of them would have left aside the work of an agent that branches from the base commit.
+- **Real agents showed what stand-ins could not.** Grok on the server was not signed in, its older version refused an option, and Grok on the Mac had no balance left; relay said `exit 1` for all three. It now gives the reason.
+- **A format read from an installed program can be checked cheaply.** One 41 s run of the real cursor-agent, with its output recorded, confirmed the events the code reads.
+- **A supervisor's mistake:** one full check ran on the old commit, because the push had failed and the script went on. The script now prints the commit it tested and the one it wanted.
+
+**Limits.** `--resume` has not been tried with a real agent, only with stand-ins. Nothing here was built or run on macOS. The sparse checkout scenario passes on the server's git 2.34 with and without the fix, so it proves nothing there; the git commands were checked on the Mac.

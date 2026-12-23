@@ -42,12 +42,12 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
 const REMOTE_STOP_GRACE: Duration = Duration::from_secs(2);
 /// Short grace once the remote RC marker has already been read (a background child may keep ssh open).
 const RC_EXIT_GRACE: Duration = Duration::from_millis(150);
-/// Time allowed to wait for the remote lock before reporting unavailable.
-const LOCK_WAIT_SECS: u64 = 600;
-/// Extra setup time for ssh connection, checkout, and clean beyond the lock wait.
+/// Time allowed to wait for the remote lock before reporting unavailable: the host may only be
+/// busy with other relays' checks.
+const LOCK_WAIT_SECS: u64 = 6 * 60 * 60;
+/// Time for the ssh connection, and again for checkout and clean once the lock is taken.
 const SETUP_EXTRA_SECS: u64 = 180;
-/// Default time limit before the remote START marker arrives (lock wait + setup).
-const DEFAULT_SETUP_LIMIT: Duration = Duration::from_secs(LOCK_WAIT_SECS + SETUP_EXTRA_SECS);
+const DEFAULT_SETUP_LIMIT: Duration = Duration::from_secs(SETUP_EXTRA_SECS);
 /// Bound waiting for stdout/stderr readers once the local ssh child is gone.
 const PIPE_WAIT: Duration = Duration::from_secs(2);
 /// Shorter pipe drain when we already read the RC marker line.
@@ -258,6 +258,7 @@ end_mark="__PIPISHRIMP_END_${nonce}__"
 ok_mark="__PIPISHRIMP_OK_${nonce}__"
 infra_mark="__PIPISHRIMP_INFRA_${nonce}__"
 waitlock_mark="__PIPISHRIMP_WAITLOCK_${nonce}__"
+locked_mark="__PIPISHRIMP_LOCKED_${nonce}__"
 start_mark="__PIPISHRIMP_START_${nonce}__"
 rc_mark="__PIPISHRIMP_RC_${nonce}__"
 
@@ -498,20 +499,24 @@ if command -v flock >/dev/null 2>&1; then
     [ "$lock_wait" -lt "$first_wait" ] && first_wait="$lock_wait"
     if [ "$first_wait" -le 0 ] || ! flock -w "$first_wait" 9; then
       if [ "$lock_wait" -le "$first_wait" ]; then
-        emit_infra "remote check lock is busy after ${lock_wait}s"
+        emit_infra "remote check lock is busy after ${lock_wait}s: other relay checks held it"
       fi
       printf '\n%s\n' "$waitlock_mark"
       rest=$((lock_wait - first_wait))
       if ! flock -w "$rest" 9; then
-        emit_infra "remote check lock is busy after ${lock_wait}s"
+        emit_infra "remote check lock is busy after ${lock_wait}s: other relay checks held it"
       fi
     fi
   fi
 else
   waited=0
+  tries=0
+  started=$(date +%s)
   nopid_secs=0
   waitlock_sent=0
   while ! mkdir "$lock_dir" 2>/dev/null; do
+    tries=$((tries + 1))
+    waited=$(($(date +%s) - started))
     if [ -f "$lock_dir/pid" ]; then
       old_pid=$(cat "$lock_dir/pid" 2>/dev/null || true)
       case "$old_pid" in
@@ -522,7 +527,7 @@ else
           nopid_secs=0
           if ! kill -0 "$old_pid" 2>/dev/null; then
             # Move aside first so taking over a dead lock is atomic; verify before deleting.
-            stale_dir="${lock_dir}.stale.${nonce}.${waited}"
+            stale_dir="${lock_dir}.stale.${nonce}.${tries}"
             if mv "$lock_dir" "$stale_dir" 2>/dev/null; then
               stale_pid=$(cat "$stale_dir/pid" 2>/dev/null || true)
               if [ "$stale_pid" = "$old_pid" ]; then
@@ -541,7 +546,7 @@ else
       nopid_secs=$((nopid_secs + 1))
     fi
     if [ "$nopid_secs" -ge 5 ]; then
-      stale_dir="${lock_dir}.stale.${nonce}.${waited}"
+      stale_dir="${lock_dir}.stale.${nonce}.${tries}"
       if mv "$lock_dir" "$stale_dir" 2>/dev/null; then
         stale_pid=$(cat "$stale_dir/pid" 2>/dev/null || true)
         case "$stale_pid" in
@@ -565,14 +570,13 @@ else
       nopid_secs=0
     fi
     if [ "$waited" -ge "$lock_wait" ]; then
-      emit_infra "remote check lock is busy after ${lock_wait}s"
+      emit_infra "remote check lock is busy after ${lock_wait}s: other relay checks held it"
     fi
-    if [ "$waited" -eq 3 ] && [ "$waitlock_sent" = 0 ]; then
+    if [ "$waited" -ge 3 ] && [ "$waitlock_sent" = 0 ]; then
       printf '\n%s\n' "$waitlock_mark"
       waitlock_sent=1
     fi
     sleep 1
-    waited=$((waited + 1))
   done
   if printf '%s\n' "$$" > "$lock_dir/pid.tmp.$$" 2>/dev/null && mv "$lock_dir/pid.tmp.$$" "$lock_dir/pid" 2>/dev/null; then
     use_lockdir=1
@@ -581,6 +585,9 @@ else
     emit_infra "cannot write lock pid in $lock_dir"
   fi
 fi
+
+# The setup from here on has a limit of its own.
+printf '\n%s\n' "$locked_mark"
 
 target_sha=$(git -C "$repo" rev-parse --verify "refs/heads/$ref_name" 2>/dev/null) || emit_infra "ref refs/heads/$ref_name not found in $repo"
 
@@ -724,7 +731,7 @@ pub fn probe_with_retry(
             PROBE_TIMEOUT,
             PROBE_TIMEOUT.as_secs().max(1),
             cancel,
-            &mut || {},
+            &mut |_| {},
         )
     })
 }
@@ -754,12 +761,12 @@ pub fn run_check_with_retry(
         limit,
         retry_pause,
         cancel,
-        &mut || {},
+        &mut |_| {},
     )
 }
 
-/// Like [`run_check_with_retry`], calling `on_wait_lock` once if the check waits for the remote
-/// lock longer than a few seconds.
+/// Like [`run_check_with_retry`], calling `on_wait_lock(true)` if the check waits for the remote
+/// lock longer than a few seconds, and then `on_wait_lock(false)` if it goes on to start.
 #[allow(clippy::too_many_arguments)]
 pub fn run_check_with_retry_notify(
     host: &AcceptHost,
@@ -772,7 +779,7 @@ pub fn run_check_with_retry_notify(
     limit: Duration,
     retry_pause: Duration,
     cancel: Option<&AtomicBool>,
-    on_wait_lock: &mut dyn FnMut(),
+    on_wait_lock: &mut dyn FnMut(bool),
 ) -> RemoteCheck {
     with_retry(retry_pause, cancel, || {
         match push_commit(host, path_var, local_repo, commit, ref_name, cancel) {
@@ -809,7 +816,7 @@ pub fn cleanup_ref(host: &AcceptHost, path_var: &OsStr, ref_name: &str) {
         CLEANUP_TIMEOUT,
         CLEANUP_TIMEOUT.as_secs().max(1),
         None,
-        &mut || {},
+        &mut |_| {},
     );
 }
 
@@ -919,7 +926,7 @@ fn run_remote_mode_with_limits(
     accept_limit: Duration,
     lock_wait_secs: u64,
     cancel: Option<&AtomicBool>,
-    on_wait_lock: &mut dyn FnMut(),
+    on_wait_lock: &mut dyn FnMut(bool),
 ) -> (RemoteCheck, bool) {
     let nonce = next_nonce();
     let lock_wait = lock_wait_secs.clamp(1, LOCK_WAIT_SECS);
@@ -955,6 +962,7 @@ fn run_remote_mode_with_limits(
         &nonce,
         mode == "run",
         setup_limit,
+        Duration::from_secs(lock_wait) + setup_limit,
         accept_limit,
         cancel,
         on_wait_lock,
@@ -1070,7 +1078,8 @@ fn parse_remote_output(mode: &str, nonce: &str, o: SshOutcome) -> RemoteCheck {
             return RemoteCheck::Unavailable(format!("ssh {mode} timed out"));
         }
     }
-    let detail = tail(&format!("{}{}", o.stderr, o.stdout), 300)
+    let said = strip_internal_markers(&o.stdout, nonce);
+    let detail = tail(&format!("{}{said}", o.stderr), 300)
         .trim()
         .replace('\n', "; ");
     let exit_desc = match o.exit {
@@ -1098,6 +1107,7 @@ fn strip_marker_line(mut s: String, name: &str, nonce: &str) -> String {
 
 fn strip_internal_markers(s: &str, nonce: &str) -> String {
     let s = strip_marker_line(s.to_string(), "WAITLOCK", nonce);
+    let s = strip_marker_line(s, "LOCKED", nonce);
     strip_marker_line(s, "START", nonce)
 }
 
@@ -1179,9 +1189,11 @@ fn run_ssh_with_stdin(
     nonce: &str,
     watch_run_markers: bool,
     setup_limit: Duration,
+    // Takes the place of `setup_limit` while the remote side says it waits for the lock.
+    wait_limit: Duration,
     accept_limit: Duration,
     cancel: Option<&AtomicBool>,
-    on_wait_lock: &mut dyn FnMut(),
+    on_wait_lock: &mut dyn FnMut(bool),
 ) -> std::io::Result<SshOutcome> {
     command
         .stdin(Stdio::piped())
@@ -1215,6 +1227,9 @@ fn run_ssh_with_stdin(
     let connect_start = Instant::now();
     let mut run_start: Option<Instant> = None;
     let mut wait_lock_notified = false;
+    let mut start_notified = false;
+    let mut locked_at: Option<Instant> = None;
+    let mut setup_limit_hit = setup_limit;
     let mut rc_done = false;
     let mut setup_timed_out = false;
     let mut timed_out = false;
@@ -1224,10 +1239,17 @@ fn run_ssh_with_stdin(
         if watch_run_markers {
             if !wait_lock_notified && flags.wait_lock_seen.load(Ordering::Acquire) {
                 wait_lock_notified = true;
-                on_wait_lock();
+                on_wait_lock(true);
+            }
+            if locked_at.is_none() && flags.locked_seen.load(Ordering::Acquire) {
+                locked_at = Some(Instant::now());
             }
             if run_start.is_none() && flags.start_seen.load(Ordering::Acquire) {
                 run_start = Some(Instant::now());
+            }
+            if wait_lock_notified && !start_notified && run_start.is_some() {
+                start_notified = true;
+                on_wait_lock(false);
             }
             if flags.rc_seen.load(Ordering::Acquire) {
                 // Check finished even if a background child keeps ssh's stdout/stderr open.
@@ -1250,7 +1272,13 @@ fn run_ssh_with_stdin(
             if let Some(started) = run_start {
                 (started.elapsed() >= accept_limit, false)
             } else {
-                (false, connect_start.elapsed() >= setup_limit)
+                let (since, limit) = match locked_at {
+                    Some(at) => (at, setup_limit),
+                    None if wait_lock_notified => (connect_start, wait_limit),
+                    None => (connect_start, setup_limit),
+                };
+                setup_limit_hit = limit;
+                (false, since.elapsed() >= limit)
             }
         } else {
             (connect_start.elapsed() >= accept_limit, false)
@@ -1288,7 +1316,7 @@ fn run_ssh_with_stdin(
         started,
         rc_done,
         setup_timed_out,
-        setup_limit_secs: setup_limit.as_secs(),
+        setup_limit_secs: setup_limit_hit.as_secs(),
         timed_out,
         cancelled,
     })
@@ -1442,6 +1470,7 @@ impl Collecting {
 struct MarkerFlags {
     start_seen: AtomicBool,
     wait_lock_seen: AtomicBool,
+    locked_seen: AtomicBool,
     rc_seen: AtomicBool,
 }
 
@@ -1450,6 +1479,7 @@ impl MarkerFlags {
         Self {
             start_seen: AtomicBool::new(false),
             wait_lock_seen: AtomicBool::new(false),
+            locked_seen: AtomicBool::new(false),
             rc_seen: AtomicBool::new(false),
         }
     }
@@ -1459,6 +1489,7 @@ struct MarkerWatch {
     flags: Arc<MarkerFlags>,
     start_token: Vec<u8>,
     wait_token: Vec<u8>,
+    locked_token: Vec<u8>,
     rc_prefix: Vec<u8>,
     tail: Vec<u8>,
     at_stream_start: bool,
@@ -1469,16 +1500,19 @@ impl MarkerWatch {
     fn new(nonce: &str, flags: Arc<MarkerFlags>) -> Self {
         let start_token = format!("__PIPISHRIMP_START_{nonce}__\n").into_bytes();
         let wait_token = format!("__PIPISHRIMP_WAITLOCK_{nonce}__\n").into_bytes();
+        let locked_token = format!("__PIPISHRIMP_LOCKED_{nonce}__\n").into_bytes();
         let rc_prefix = format!("__PIPISHRIMP_RC_{nonce}__:").into_bytes();
         let max_tail = start_token
             .len()
             .max(wait_token.len())
+            .max(locked_token.len())
             .max(rc_prefix.len() + 32)
             + 2;
         Self {
             flags,
             start_token,
             wait_token,
+            locked_token,
             rc_prefix,
             tail: Vec::new(),
             at_stream_start: true,
@@ -1496,6 +1530,11 @@ impl MarkerWatch {
                 && has_marker_line(&self.tail, &self.wait_token, self.at_stream_start)
             {
                 self.flags.wait_lock_seen.store(true, Ordering::Release);
+            }
+            if !self.flags.locked_seen.load(Ordering::Relaxed)
+                && has_marker_line(&self.tail, &self.locked_token, self.at_stream_start)
+            {
+                self.flags.locked_seen.store(true, Ordering::Release);
             }
             if !self.flags.start_seen.load(Ordering::Relaxed)
                 && has_marker_line(&self.tail, &self.start_token, self.at_stream_start)
@@ -1798,6 +1837,20 @@ mod tests {
     }
 
     #[test]
+    fn the_lock_wait_is_long_and_the_setup_after_it_has_its_own_limit() {
+        assert_eq!(LOCK_WAIT_SECS, 6 * 60 * 60);
+        assert_eq!(DEFAULT_SETUP_LIMIT, Duration::from_secs(180));
+        let flags = Arc::new(MarkerFlags::new());
+        let mut watch = MarkerWatch::new("abc", Arc::clone(&flags));
+        watch.feed(b"\n__PIPISHRIMP_WAITLOCK_abc__\n");
+        assert!(!flags.locked_seen.load(Ordering::Acquire));
+        watch.feed(b"\n__PIPISHRIMP_LOCKED_abc__\n");
+        assert!(flags.locked_seen.load(Ordering::Acquire));
+        let out = "\n__PIPISHRIMP_LOCKED_abc__\n\n__PIPISHRIMP_START_abc__\nok\n";
+        assert_eq!(strip_internal_markers(out, "abc").trim(), "ok");
+    }
+
+    #[test]
     fn marker_watch_handles_chunk_boundaries() {
         let flags = Arc::new(MarkerFlags::new());
         let mut watch = MarkerWatch::new("abc123", Arc::clone(&flags));
@@ -1931,8 +1984,9 @@ mod tests {
             true,
             Duration::from_secs(5),
             Duration::from_secs(5),
+            Duration::from_secs(5),
             None,
-            &mut || {},
+            &mut |_| {},
         )
         .unwrap();
         match parse_remote_output("run", nonce, outcome) {
@@ -1949,6 +2003,59 @@ mod tests {
         if !has_flock {
             assert!(!lock_dir.exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_mkdir_lock_wait_is_counted_in_seconds() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        pipishrimp_core::external::git(&repo, &["init", "-q"]);
+        pipishrimp_core::external::git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        // Held by a live process: this one.
+        let lock_dir = repo.join(".git/relay-check.lockdir");
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        std::fs::write(lock_dir.join("pid"), format!("{}\n", std::process::id())).unwrap();
+        // A clock that moves 100 s each time it is read.
+        let date = tmp.path().join("date");
+        std::fs::write(
+            &date,
+            "#!/bin/sh\nn=$(cat \"$0.n\" 2>/dev/null || echo 0)\necho $((n + 100)) > \"$0.n\"\necho \"$n\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&date, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut path = tmp.path().as_os_str().to_os_string();
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+
+        let nonce = "clock01";
+        // The `mkdir` branch, also where `flock` is there.
+        let script = REMOTE_BOOTSTRAP.replace("command -v flock", "command -v no-flock");
+        let mut child = Command::new("sh")
+            .args(["-c", &script, "_", "run", nonce, "150"])
+            .env("PATH", path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let payload = format!(
+            "{}\nrelay-check/t1\n\ntrue\n__PIPISHRIMP_END_{nonce}__\n",
+            repo.display()
+        );
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(text.contains("__PIPISHRIMP_WAITLOCK_clock01__"), "{text}");
+        assert!(text.contains("busy after 150s"), "{text}");
     }
 
     #[cfg(unix)]
@@ -1982,8 +2089,9 @@ mod tests {
             false,
             Duration::from_secs(5),
             Duration::from_secs(5),
+            Duration::from_secs(5),
             None,
-            &mut || {},
+            &mut |_| {},
         )
         .unwrap();
         match parse_remote_output("probe", nonce, out) {
@@ -2016,8 +2124,9 @@ mod tests {
             true,
             Duration::from_secs(5),
             Duration::from_secs(5),
+            Duration::from_secs(5),
             None,
-            &mut || {},
+            &mut |_| {},
         )
         .unwrap();
         assert!(
@@ -2040,8 +2149,9 @@ mod tests {
             true,
             Duration::from_secs(5),
             Duration::from_secs(5),
+            Duration::from_secs(5),
             None,
-            &mut || {},
+            &mut |_| {},
         )
         .unwrap();
         match parse_remote_output("run", nonce, out) {
@@ -2071,8 +2181,9 @@ mod tests {
             true,
             Duration::from_secs(5),
             Duration::from_secs(5),
+            Duration::from_secs(5),
             None,
-            &mut || {},
+            &mut |_| {},
         )
         .unwrap();
         match parse_remote_output("run", nonce, out) {
@@ -2101,8 +2212,9 @@ mod tests {
             true,
             Duration::from_secs(5),
             Duration::from_secs(5),
+            Duration::from_secs(5),
             None,
-            &mut || {},
+            &mut |_| {},
         )
         .unwrap();
         assert!(
@@ -2135,9 +2247,10 @@ mod tests {
             nonce,
             true,
             Duration::from_secs(2),
+            Duration::from_secs(2),
             Duration::from_millis(100),
             None,
-            &mut || {},
+            &mut |_| {},
         )
         .unwrap();
         match parse_remote_output("run", nonce, out) {
@@ -2159,9 +2272,10 @@ mod tests {
             nonce,
             true,
             Duration::from_millis(200),
+            Duration::from_millis(200),
             Duration::from_secs(5),
             None,
-            &mut || {},
+            &mut |_| {},
         )
         .unwrap();
         match parse_remote_output("run", nonce, out) {
@@ -2262,8 +2376,9 @@ mod tests {
             true,
             Duration::from_secs(5),
             Duration::from_secs(5),
+            Duration::from_secs(5),
             None,
-            &mut || {},
+            &mut |_| {},
         )
         .unwrap();
         match parse_remote_output("run", nonce, out) {

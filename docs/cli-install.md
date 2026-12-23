@@ -432,6 +432,8 @@ commands already passed before any work: put a second agent in `--chain` when on
 build. The median task took 16 minutes, so `--stage-timeout 2400` suits a medium feature.
 `--accept-timeout <seconds>` (default 600) limits each run of `--accept`; raise it for a long test suite.
 `--accept` gets no input (stdin is `/dev/null`), and its stderr is merged into stdout in the order printed.
+It runs with `sh` (dash on Debian and Ubuntu), also on `--accept-host`: use `bash -c '...'` for `pipefail`, `source`
+or `[[ ]]`.
 
 **Run records.** Every relay is recorded in `relay-runs/<id>/` under the data directory (`PIPI_SHRIMP_DATA_DIR`, else
 the user data directory): `run.json` (task, chain, acceptance command, base commit, branch, a top-level `cautions`
@@ -458,7 +460,9 @@ non-zero exit code (without a usage limit) or a signal is added to `Accepted, bu
 usage, or not accepted. `pipishrimp relay-log <id>` (also the branch name `relay/<n>`, the bare `<n>`, the start of an
 id including an older one, or `last`; relay prints the command with the run's own id) shows a run's
 stages and the end of each failed log, and `--json` prints the raw record. The files are readable only by you,
-and each log keeps its last 1 MiB. The newest 30 runs are kept in full. An older run whose worktree is still on
+and each log keeps its last 1 MiB. The newest 30 runs are kept in full, and so is a run that was not accepted and
+ended less than 2 days ago (its `ended`, else the age of `run.json`), below the cap of 500 records; it can still be
+resumed. Another older run whose worktree is still on
 disk keeps only `run.json` (`logs_pruned`) until `relay-clean` removes that worktree; the record then goes the
 next time a relay starts. At most 500 records are kept. A record whose worktree is still on disk is not
 deleted below that cap. An interrupted run whose process is dead is cleaned like a finished one. A run whose
@@ -490,7 +494,7 @@ be written (a full disk), relay says so.
   first agent starts, relay probes the host and runs the `--accept` preflight there instead of locally. The script
   and paths travel over stdin (never pasted unquoted), and closing stdin on `--accept-timeout`, Ctrl-C, or SIGTERM
   tells the remote watchdog to kill the command's process group. What a command that ended normally left running in
-  that group is stopped too. Waiting for the lock (up to 10 minutes) and checkout
+  that group is stopped too. Waiting for the lock (up to 6 hours) and checkout
   does not count against `--accept-timeout`; a busy lock or timing out before the command starts is not retried and
   ends the run with that reason and exit code 1. Another remote infrastructure failure (ssh exit 255, refused push,
   missing `PATH`) is retried once after a short pause, then ends the run with that reason and exit code 1 without
@@ -522,6 +526,9 @@ be written (a full disk), relay says so.
   a pass. Changes made by the first run on the untouched checkout and by each stage's run (accepted or not) are
   restored, including nested git repositories the command made.
 - Edits inside a submodule or a nested repository are not on the relay branch; relay says so and adds a caution.
+  Submodules are not checked out in the relay worktree: start `--accept` with `git submodule update --init`.
+- Worktrees of one repository share `git stash`. Each prompt tells the agent not to use it; an entry an agent leaves
+  is named (`git stash show -p <sha>`) and never touched.
 - Before any agent starts, `--accept` is run once on the untouched checkout; a note says if it already passes (it then
   cannot show the task was done) or cannot run (exit 126/127).
 - Notes after a stage: files the agent made that `.gitignore` hides are not on the relay branch; an agent that made its

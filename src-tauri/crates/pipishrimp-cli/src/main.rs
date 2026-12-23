@@ -427,7 +427,8 @@ enum Command {
               value_parser = clap::value_parser!(u64).range(1..))]
         accept_timeout: Option<u64>,
         /// Seconds each agent may take (default 900)
-        #[arg(long)]
+        #[arg(long, value_name = "SECS",
+              value_parser = clap::value_parser!(u64).range(1..))]
         stage_timeout: Option<u64>,
         /// Give the same agent up to N more rounds when it ended normally, changed files, and --accept failed (0..=5, default 0)
         #[arg(long, value_name = "N",
@@ -2082,6 +2083,15 @@ mod tests {
         ));
         assert!(Cli::try_parse_from(["pipishrimp", "relay", "--resume", "abc", "prompt"]).is_err());
         assert!(Cli::try_parse_from(["pipishrimp", "relay", "--resume", "abc", "-"]).is_err());
+        assert!(Cli::try_parse_from([
+            "pipishrimp",
+            "relay",
+            "--resume",
+            "abc",
+            "--stage-timeout",
+            "0"
+        ])
+        .is_err());
         assert!(
             Cli::try_parse_from(["pipishrimp", "relay", "--chain", "agy", "--accept", "true"])
                 .is_err()

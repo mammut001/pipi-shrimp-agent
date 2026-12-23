@@ -1452,6 +1452,25 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
 /// How long `git add` and `git commit` of a checkpoint may take each.
 const COMMIT_LIMIT: Duration = Duration::from_secs(300);
 
+/// `--sparse` for `git add`, only in a sparse checkout: git before 2.34 does not know it.
+pub fn sparse_flag(dir: &Path) -> Option<&'static str> {
+    let on = git(dir, &["config", "--type=bool", "core.sparseCheckout"]);
+    (on.trim() == "true" && knows_sparse_add(&git(dir, &["version"]))).then_some("--sparse")
+}
+
+/// Whether `git version` output names 2.34 or newer.
+fn knows_sparse_add(version: &str) -> bool {
+    let number = version
+        .trim()
+        .strip_prefix("git version ")
+        .unwrap_or_default();
+    let mut parts = number.split(['.', ' ']).map(|p| p.parse::<u32>().ok());
+    matches!(
+        (parts.next().flatten(), parts.next().flatten()),
+        (Some(major), Some(minor)) if (major, minor) >= (2, 34)
+    )
+}
+
 /// Like [`git`], but a failure is an error carrying what git said, on one line. `sub` names the
 /// subcommand when it did not finish within `limit`; its index lock is then removed.
 fn git_or_why(dir: &Path, sub: &str, args: &[&str], limit: Duration) -> Result<(), String> {
@@ -1513,6 +1532,8 @@ pub struct Worktree {
     /// Our own bookkeeping commits (see [`Worktree::checkpoint`]), by sha: the user's git
     /// config may give them any author, so they are known by what we made, not by who.
     pub checkpoints: std::sync::Mutex<Vec<String>>,
+    /// Our commit of what checkout left modified (see [`Worktree::commit_checkout_changes`]).
+    pub own_commit: std::sync::Mutex<Option<String>>,
     /// The last [`Worktree::settle`] removed files that only a left-aside branch ignored.
     pub cleaned_ignored: AtomicBool,
 }
@@ -1688,6 +1709,7 @@ impl Worktree {
             created: stamp,
             kept: std::sync::Mutex::new(Vec::new()),
             checkpoints: std::sync::Mutex::new(Vec::new()),
+            own_commit: std::sync::Mutex::new(None),
             cleaned_ignored: AtomicBool::new(false),
         })
     }
@@ -1709,8 +1731,26 @@ impl Worktree {
     /// and signing are the user's settings for their own commits, not for this bookkeeping one.
     /// `--no-verify` alone still runs `prepare-commit-msg`, hence the hooks path with no hooks.
     pub fn checkpoint(&self, label: &str) -> Result<(), String> {
+        self.commit(label, "-A")
+    }
+
+    /// Commit what git reports as modified in tracked files right after checkout. Untracked
+    /// files (a hook may have made them) are left out. The commit is remembered as ours: a
+    /// branch holding only it holds no work.
+    pub fn commit_checkout_changes(&self, label: &str) -> Result<(), String> {
+        self.commit(label, "-u")?;
+        let head = git(&self.path, &["rev-parse", "HEAD"]).trim().to_string();
+        *self.own_commit.lock().unwrap() = Some(head);
+        Ok(())
+    }
+
+    fn commit(&self, label: &str, what: &str) -> Result<(), String> {
         let before = git(&self.path, &["rev-parse", "HEAD"]).trim().to_string();
-        git_or_why(&self.path, "add", &["add", "-A"], COMMIT_LIMIT)?;
+        // In a sparse checkout the agent may write outside the cone, which a plain add refuses.
+        // Files that are only absent there are not recorded as deleted.
+        let mut add = vec!["add", what];
+        add.extend(sparse_flag(&self.path));
+        git_or_why(&self.path, "add", &add, COMMIT_LIMIT)?;
         let committed = git_or_why(
             &self.path,
             "commit",
@@ -1776,7 +1816,38 @@ impl Worktree {
             &self.path,
             &["reset", "-q", "--hard", "--no-recurse-submodules"],
         );
+        self.check_out_committed_outside_cone();
         git(&self.path, &["clean", "-fdq"]);
+    }
+
+    /// In a sparse checkout a hard reset removes a file outside the cone that a stage committed:
+    /// check those out again, for the next agent and the check.
+    fn check_out_committed_outside_cone(&self) {
+        if sparse_flag(&self.path).is_none() {
+            return;
+        }
+        let list = |args: &[&str]| git_checked(&self.path, args).unwrap_or_default();
+        let changed = list(&["diff", "--name-only", "-z", &self.base, "HEAD"]);
+        let changed: std::collections::HashSet<&str> = changed.split('\0').collect();
+        let entries = list(&["ls-files", "-t", "-z"]);
+        let skipped: Vec<&str> = entries
+            .split('\0')
+            .filter_map(|e| e.strip_prefix("S "))
+            .filter(|p| changed.contains(p))
+            .collect();
+        // In parts: the command line has a length limit.
+        for paths in skipped.chunks(100) {
+            let mut args = vec![
+                "--literal-pathspecs",
+                "checkout",
+                "-q",
+                "--ignore-skip-worktree-bits",
+                "HEAD",
+                "--",
+            ];
+            args.extend(paths);
+            git(&self.path, &args);
+        }
     }
 
     /// Like [`Worktree::restore`], nested git repositories included: for a tree where everything
@@ -1877,7 +1948,7 @@ impl Worktree {
             // Our branch has work its HEAD does not build on: moving there would drop it. Unless
             // its branch once held our tip: then it rewrote that work (amend, squash, rebase).
             if !(self.is_ancestor(&self.branch, "HEAD")
-                || self.same_files(&self.base, &self.branch)
+                || self.holds_no_work(&self.branch)
                 || at != "HEAD" && self.has_held_our_tip(&at))
             {
                 let left = if at == "HEAD" { self.keep(&sha) } else { at };
@@ -1907,7 +1978,7 @@ impl Worktree {
         // This agent left our branch's files as it found them (earlier agents may have changed
         // them), or our branch holds no change at all: its work may be on a branch of its own.
         let untouched = self.same_files(tip, "HEAD");
-        let empty = self.changed_files().is_empty();
+        let empty = self.holds_no_work("HEAD");
         if untouched || empty {
             if let Some(b) = self.branch_it_made(before, earlier, tip) {
                 if !empty && !self.is_ancestor(tip, &b) {
@@ -1945,6 +2016,15 @@ impl Worktree {
         git_checked(&self.path, &["diff", "--name-only", a, b]).is_some_and(|o| o.trim().is_empty())
     }
 
+    /// `rev` holds the files of the base, or of our own commit on it (see
+    /// [`Worktree::commit_checkout_changes`]).
+    fn holds_no_work(&self, rev: &str) -> bool {
+        // On carried-over work our commit holds that work too.
+        let own = self.own_commit.lock().unwrap().clone();
+        self.same_files(&self.base, rev)
+            || self.start == self.base && own.is_some_and(|own| self.same_files(&own, rev))
+    }
+
     /// Point our branch at `sha` (and check it out), first keeping its old tip when that holds
     /// work `sha` does not contain.
     fn move_branch_to(&self, sha: &str) {
@@ -1954,9 +2034,7 @@ impl Worktree {
         if !old.is_empty()
             && old != sha
             && !self.is_ancestor(&old, sha)
-            && !git(&self.path, &["diff", "--name-only", &self.base, &old])
-                .trim()
-                .is_empty()
+            && !self.holds_no_work(&old)
         {
             self.keep(&old);
         }
@@ -2018,6 +2096,7 @@ impl Worktree {
             args.push("--not".into());
             args.push(tip.clone());
             args.extend(extra.iter().cloned());
+            args.extend(self.own_commit.lock().unwrap().clone());
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             git_checked(&self.path, &args)
                 .map(|o| o.lines().map(|l| l.trim().to_string()).collect())
@@ -2037,12 +2116,7 @@ impl Worktree {
         let eligible: Vec<String> = cands
             .iter()
             .filter(|c| stray.contains(*c) && !already.contains(c))
-            .filter(|c| {
-                self.only_new_commits(c)
-                    && !git(&self.path, &["diff", "--name-only", &self.base, c])
-                        .trim()
-                        .is_empty()
-            })
+            .filter(|c| self.only_new_commits(c) && !self.holds_no_work(c))
             .cloned()
             .collect();
         // Among those, the ones no other contains (amended versions are siblings: all stay).
@@ -2229,7 +2303,7 @@ impl Worktree {
 }
 
 /// `git` whose exit status counts: `None` when it fails or times out.
-fn git_checked(dir: &Path, args: &[&str]) -> Option<String> {
+pub fn git_checked(dir: &Path, args: &[&str]) -> Option<String> {
     let mut c = Command::new("git");
     c.current_dir(dir).stdin(Stdio::null()).args(args);
     let o = run_limited(c, Duration::from_secs(60), None).ok()?;
@@ -4664,6 +4738,56 @@ mod tests {
         .unwrap_err();
         assert_eq!(why, "git commit did not finish within 1 s");
         assert_eq!(commit_failure(&why), why);
+    }
+
+    #[test]
+    fn a_checkpoint_in_a_sparse_checkout_takes_files_outside_the_cone_and_deletes_none() {
+        let repo = plain_repo();
+        for dir in ["in", "out"] {
+            std::fs::create_dir(repo.path().join(dir)).unwrap();
+            std::fs::write(repo.path().join(dir).join("old.txt"), "o\n").unwrap();
+        }
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "-q", "-m", "dirs"]);
+        let wt = Worktree::create(repo.path()).unwrap();
+        git(&wt.path, &["sparse-checkout", "set", "--cone", "in"]);
+        assert!(!wt.path.join("out/old.txt").exists());
+        std::fs::create_dir_all(wt.path.join("out")).unwrap();
+        std::fs::write(wt.path.join("out/new.txt"), "n\n").unwrap();
+        wt.checkpoint("stage").unwrap();
+        let files = git(&wt.path, &["ls-tree", "-r", "--name-only", "HEAD"]);
+        assert!(files.contains("out/new.txt"), "{files}");
+        assert!(files.contains("out/old.txt"), "{files}");
+        wt.discard();
+    }
+
+    #[test]
+    fn a_restore_in_a_sparse_checkout_keeps_committed_files_outside_the_cone() {
+        let repo = plain_repo();
+        for dir in ["in", "out"] {
+            std::fs::create_dir(repo.path().join(dir)).unwrap();
+            std::fs::write(repo.path().join(dir).join("old.txt"), "o\n").unwrap();
+        }
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "-q", "-m", "dirs"]);
+        let wt = Worktree::create(repo.path()).unwrap();
+        git(&wt.path, &["sparse-checkout", "set", "--cone", "in"]);
+        std::fs::create_dir_all(wt.path.join("out")).unwrap();
+        std::fs::write(wt.path.join("out/new [1] é.txt"), "n\n").unwrap();
+        wt.checkpoint("stage").unwrap();
+        wt.restore();
+        assert!(wt.path.join("out/new [1] é.txt").exists());
+        assert!(!wt.path.join("out/old.txt").exists());
+        wt.discard();
+    }
+
+    #[test]
+    fn sparse_add_is_known_from_git_2_34() {
+        assert!(!knows_sparse_add("git version 2.33.1\n"));
+        assert!(knows_sparse_add("git version 2.34.1\n"));
+        assert!(knows_sparse_add("git version 2.54.0 (Apple Git-157)\n"));
+        assert!(knows_sparse_add("git version 3.0.0\n"));
+        assert!(!knows_sparse_add("nonsense"));
     }
 
     #[test]

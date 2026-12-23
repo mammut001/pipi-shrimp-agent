@@ -9,7 +9,7 @@ use super::{
     DEFAULT_STAGE_TIMEOUT_SECS, RESULT_GRACE,
 };
 use crate::relay_log;
-use pipishrimp_core::external::{run_limited, tail, Outcome};
+use pipishrimp_core::external::{run_limited, sparse_flag, tail, Outcome};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -42,6 +42,8 @@ pub(crate) struct ResumePlan {
     pub ended_out_of_usage: Option<(String, String, Option<i64>)>,
     pub out_of_usage_passed: bool,
     pub adopted_candidates: Vec<String>,
+    /// The earlier run's logs were removed, so the previous agent's report is gone.
+    pub report_gone: bool,
 }
 
 impl ResumePlan {
@@ -287,6 +289,7 @@ fn merge_options(
         Duration::from_secs(
             old["stage_timeout"]
                 .as_u64()
+                .filter(|&n| n >= 1)
                 .unwrap_or(DEFAULT_STAGE_TIMEOUT_SECS),
         )
     });
@@ -683,6 +686,7 @@ pub(crate) fn prepare(
         ended_out_of_usage,
         out_of_usage_passed,
         adopted_candidates: adopted,
+        report_gone: has_stage && effective_old["logs_pruned"].as_bool() == Some(true),
     };
     Ok((opts, plan))
 }
@@ -1009,9 +1013,9 @@ pub(crate) fn carry_over_commit(plan: &ResumePlan) -> Result<CarryOver, String> 
             "core.hooksPath=/dev/null",
             "add",
             "-A",
-            "--sparse",
             "--ignore-errors",
-        ]);
+        ])
+        .args(sparse_flag(old_wt));
     let o = run_limited(add, Duration::from_secs(300), None)
         .map_err(|e| format!("could not stage old worktree changes into temp index: {e}"))?;
     if o.timed_out || o.stalled {

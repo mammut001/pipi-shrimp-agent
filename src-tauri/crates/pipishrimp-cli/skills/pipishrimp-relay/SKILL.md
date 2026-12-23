@@ -1,10 +1,10 @@
 ---
 name: pipishrimp-relay
 description: >-
-  Hand a coding task to other coding agents (agy, cursor-agent, claude, grok) through `pipishrimp relay`, which runs them
-  one after another in a throwaway git worktree, checks the result with a command you give it after every stage,
-  and hands a failure to the next agent. Use when the user asks to "let agy / cursor-agent / grok write it", to delegate
-  implementation, to run a task unattended, or to try a task on several agents. You write the prompt and the
+  Hand a coding task to other coding agents (agy, cursor-agent, claude, grok) through `pipishrimp relay`, which runs
+  them one after another in a throwaway git worktree, checks the result with a command you give it after every stage,
+  and hands a failure to the next agent. Use when the user asks to "let agy / cursor-agent / grok write it", to
+  delegate implementation, to run a task unattended, or to try a task on several agents. You write the prompt and the
   acceptance command, then review the diff and run the real tests yourself.
 ---
 
@@ -15,7 +15,8 @@ description: >-
 `pipishrimp relay` needs no API key of its own: the agents it starts use their own logins and plans.
 
 ## Before you start
-1. `pipishrimp --version` (this skill matches 0.1.14 and later) and `pipishrimp agents` (which agents are installed here).
+1. `pipishrimp --version` (this skill matches 0.1.14 and later) and `pipishrimp agents` (which agents are installed
+   here).
 2. The agents must be installed and signed in on this machine. relay only drives agents with checked unattended
    flags: `agy`, `cursor-agent`, `claude`, and `grok` (SuperGrok / xAI login).
 3. Work from a git checkout. relay starts from the **last commit**: uncommitted changes are not carried over.
@@ -26,22 +27,27 @@ cd <git checkout>
 pipishrimp relay - --chain agy,grok:grok-4.7 --repair 2 --stage-timeout 2400 \
   --accept '<shell command that exits 0 when the work is right>' < prompt.md > relay.log 2>&1
 ```
-Run it in the background. When this machine cannot build the project, add `--accept-host` (**Remote checks**). `claude`, `agy`, `cursor-agent` and `grok` print one JSON event per line while they
-work, so a live run shows what the agent is doing. `pipishrimp relay-status` (a run id, or none for every current relay; `--json`) shows what each agent is
-doing, how long it has been quiet, and files changed so far (`--here`: only this repository's runs). After the agent stops, status says "checking the
-result" while relay commits and runs `--accept`. relay makes its own worktree and branch `relay/<id>`,
-runs each agent in turn, runs `--accept` after every stage, and commits what the agent left. Your own branch is
-never touched. The log ends with `Accepted. Review: git diff <base>..<branch>` and `Keep it: git merge <branch>`,
-or `Accepted, but check these first:` when the pass needs a look (below).
+Run it in the background. When this machine cannot build the project, add `--accept-host` (**Remote checks**). `claude`,
+`agy`, `cursor-agent` and `grok` print one JSON event per line while they work, so a live run shows what the agent is
+doing. `pipishrimp relay-status` (a run id, or none for every current relay; `--json`) shows what each agent is doing,
+how long it has been quiet, and files changed so far (`--here`: only this repository's runs). After the agent stops,
+status says "checking the result" while relay commits and runs `--accept`. relay makes its own worktree and branch
+`relay/<n>` (the run id is `relay-<n>`, the branch `relay/<n>`), runs each agent in turn, runs `--accept` after every
+stage, and commits what the agent left. Your own branch is never touched. The log ends with
+`Accepted. Review: git diff <base>..<branch>` and `Keep it: git merge <branch>`, or `Accepted, but check these first:`
+when the pass needs a look (below).
 
 - **Prompt:** say what to change and where, what must not change, and "do not commit, work only in the current
   directory" (relay commits). Tell the agent that nobody can approve commands: avoid `rm -rf`, temp directories
   and anything outside the worktree. Tasks over 100,000 bytes are refused.
 - **`--accept` is the authority.** Make it follow the task text exactly (a build, a test command, a `grep`). A check
   that is stricter than the task makes the next agent bend the spec to pass it. Started from a subdirectory, `--accept`
-  runs in the same subdirectory of the worktree (or at the top, with a note, if missing there). `--accept` runs once before any
-  agent: if it already passes, or cannot run, fix the command first. In 30 real runs, 8 checks passed before any
-  work. Include something only the finished task makes true (a new name with `grep`, a new test) next to the build.
+  runs in the same subdirectory of the worktree (or at the top, with a note, if missing there). `--accept` runs once
+  before any agent: if it already passes, or cannot run, relay only prints a `note:` and starts the agents anyway, so
+  read the output right after the start and stop the run (SIGINT or SIGTERM) when that note is there. In 30 real runs, 8
+  checks passed before any work. Include something only the finished task makes true (a new name with `grep`, a new
+  test) next to the build. It runs with `sh` (dash on Debian and Ubuntu), also on `--accept-host`: use `bash -c '...'`
+  for `pipefail`, `source` or `[[ ]]`.
 - **Time limits.** `--accept-timeout` (default 600 s) limits each run of `--accept`; raise it for a long test suite.
   `--stage-timeout` (default 900 s) is still the hard limit. `--idle-timeout` (default 600 s, `0`
   turns it off) stops an agent that prints events when no event arrives for that long and no command it started is
@@ -84,7 +90,7 @@ or `Accepted, but check these first:` when the pass needs a look (below).
   `--accept`. Before the first agent starts, relay probes the host and runs the `--accept` preflight there. Each
   check holds a lock (`flock`, or a `mkdir` lock directory with owner pid when `flock` is absent), sends the script
   over stdin, and kills the remote process group when stdin closes on timeout or Ctrl-C/SIGTERM. Waiting for the lock
-  (up to 10 minutes) and checkout does not count against `--accept-timeout`; a busy lock or timing out before the
+  (up to 6 hours) and checkout does not count against `--accept-timeout`; a busy lock or timing out before the
   command starts is not retried and ends the run with that reason and exit code 1. Another unavailable check (ssh 255,
   failed push, missing `PATH`) is retried once after a short pause, then ends the run with exit code 1 without
   blaming an agent or using up the chain. A private
@@ -108,29 +114,31 @@ or `Accepted, but check these first:` when the pass needs a look (below).
 - **Order:** put the agent with the most free quota first; later agents only run if the earlier ones fail.
 
 ## After the run
-1. `pipishrimp relay-log <id>` (relay prints this line with the run's own id; `last` may be another relay's run) shows each stage, how long it took, how many files changed, and the end of failed
-   logs. With no id, `relay-log` lists a run as running, interrupted, unfinished, accepted, accepted (!), out of
-   usage, or not accepted. A stage cut off by a trustworthy usage-limit signal says `out of usage`; a heuristic
-   match on a failed stage says `looks like a usage limit`.
+1. `pipishrimp relay-log <id>` (relay prints this line with the run's own id; `last` may be another relay's run) shows
+   each stage, how long it took, how many files changed, and the end of failed logs. With no id, `relay-log` lists a run
+   as running, interrupted, unfinished, accepted, accepted (!), out of usage, or not accepted. A stage cut off by a
+   trustworthy usage-limit signal says `out of usage`; a heuristic match on a failed stage says
+   `looks like a usage limit`.
 2. Act on every line of `Accepted, but check these first:`. The check already passed before any agent ran: verify
    by hand. The agent was cut off while still working: read the diff for missing parts and run a follow-up round.
    An accepted stage that exited non-zero without a usage limit or by a signal is listed too; a failed stage with
    changed files still checks stderr for a usage limit and is not retried.
    No file changed: the check proved nothing; tighten it. The same reasons are `cautions` in `run.json`.
-3. Read the diff: `git diff <base>..relay/<id>`. "Accepted" only means the acceptance command passed. Look for edits
+3. Read the diff: `git diff <base>..relay/<n>`. "Accepted" only means the acceptance command passed. Look for edits
    whose only purpose is to satisfy the check, and for notes relay printed: files hidden by `.gitignore` (not on the
    branch), a symlink leaving the repo, a file over 10 MB, a git repository inside the project.
-4. Run the project's real tests yourself. Then `git merge relay/<id>`.
-5. Clean up when done: `pipishrimp relay-clean` previews, `--yes` removes old worktrees and empty branches.
-   A worktree with uncommitted changes is kept, and so is its branch; relay-clean prints the path and why.
-   The newest 30 runs are kept in full. Older runs whose worktree is still there keep only `run.json` until
-   relay-clean removes the worktree (the record then goes at the next relay); at most 500 records are kept.
-   A run that may still be going is kept past that: its process is alive, or it is unfinished, its process
-   cannot be checked, and `run.json` was modified in the last 2 days while the worktree exists (otherwise,
-   if the worktree is gone, it started less than 2 days ago). `stageN.events.jsonl` keeps the first 8 MiB.
+4. Run the project's real tests yourself. Then `git merge relay/<n>`.
+5. Clean up the run you just merged: `git worktree remove <worktree>` and `git branch -d relay/<n>`.
+   git refuses to remove a worktree with submodules checked out: when
+   `git -C <worktree> status --short` prints nothing, add `--force`.
+   `pipishrimp relay-clean` previews, and `--yes` removes, only worktrees and empty branches of runs older than
+   3 days (`--days N`), in all repositories; a worktree with uncommitted changes is kept with its branch.
+   Logs are kept for the newest 30 runs, and for 2 days after a run that was not accepted ended. Older runs keep
+   only `run.json` while their worktree is there (at most 500 records; a run that may still be going is kept).
+   `stageN.events.jsonl` keeps the first 8 MiB.
 
 ## Follow-up round
-`git merge --ff-only relay/<id>` into your branch first, then run relay again with a prompt describing only the
+`git merge --ff-only relay/<n>` into your branch first, then run relay again with a prompt describing only the
 remaining fixes.
 
 ## When something fails
