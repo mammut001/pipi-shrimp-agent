@@ -33,7 +33,9 @@ doing. `pipishrimp relay-status` (a run id, or none for every current relay; `--
 how long it has been quiet, and files changed so far (`--here`: only this repository's runs). After the agent stops,
 status says "checking the result" while relay commits and runs `--accept`. relay makes its own worktree and branch
 `relay/<n>` (the run id is `relay-<n>`, the branch `relay/<n>`), runs each agent in turn, runs `--accept` after every
-stage, and commits what the agent left. Your own branch is never touched. The log ends with
+stage, and commits what the agent left. Your own branch is never touched. Worktrees are in
+`~/pipishrimp-relay-worktrees/` (`$PIPI_SHRIMP_DATA_DIR/relay-worktrees/` when that is set) and take disk space until
+removed (`relay-clean`, or `git worktree remove`). The log ends with
 `Accepted. Review: git diff <base>..<branch>` and `Keep it: git merge <branch>`, or `Accepted, but check these first:`
 when the pass needs a look (below).
 

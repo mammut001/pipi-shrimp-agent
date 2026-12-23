@@ -403,6 +403,9 @@ changed (from git; a long list is cut short), the real acceptance output, and th
 (left out when it crashed or hit `--stage-timeout`). At the end you get the branch to review (`git diff`) and keep
 (`git merge`). A doubtful pass is printed as `Accepted, but check these first:` (the check already passed before any
 agent, the agent was cut off while still working, or no file changed).
+The worktrees are in `$PIPI_SHRIMP_DATA_DIR/relay-worktrees/` when that is set, else
+`~/pipishrimp-relay-worktrees/` (the temp directory only when neither can be used or it would lie inside your
+checkout), and take disk space until removed (`relay-clean`, or `git worktree remove`).
 
 Only agents it has been run with unattended are accepted (`claude`, `agy`, `cursor-agent`, `grok`); the others are
 refused rather than started with guessed flags. `grok` is the SuperGrok / xAI login and is started with

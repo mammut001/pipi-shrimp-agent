@@ -69,9 +69,15 @@ fn git_code(dir: &Path, args: &[&str]) -> Option<i32> {
 /// `None` only when the directory is already gone, or git could be read and there is nothing
 /// here that the branch does not have. A missing directory is not "could not read": there is
 /// nothing left to lose, and the branch decision can stand.
-fn hold_reason(wt: &Path) -> Option<&'static str> {
-    if !wt.exists() {
+fn hold_reason(repo: &Path, wt: &Path) -> Option<&'static str> {
+    if !wt.exists() || emptied(repo, wt) {
         return None;
+    }
+    if git_is_gone(wt)
+        && only_directories(wt) == Some(false)
+        && git_lists_worktree(repo, wt) == Some(true)
+    {
+        return Some(".git is gone, probably removed by the system's clean-up of old temp files; delete the directory yourself if you do not need it");
     }
     let status = match git_cmd(wt, &["status", "--porcelain", "--untracked-files=all"]) {
         Some(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -85,6 +91,43 @@ fn hold_reason(wt: &Path) -> Option<&'static str> {
         Some(false) => None,
         None => Some("could not read the worktree"),
     }
+}
+
+fn git_is_gone(wt: &Path) -> bool {
+    wt.is_dir()
+        && matches!(wt.join(".git").symlink_metadata(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// `Some(true)` when the tree under `dir` holds no file and no link. `None` when it cannot be read.
+fn only_directories(dir: &Path) -> Option<bool> {
+    for entry in std::fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        if !entry.file_type().ok()?.is_dir() || !only_directories(&entry.path())? {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// The system's clean-up of old temp files took every file, `.git` too, and left the
+/// directories. Git still lists the worktree: it is as good as gone.
+fn emptied(repo: &Path, wt: &Path) -> bool {
+    git_is_gone(wt)
+        && only_directories(wt) == Some(true)
+        && git_lists_worktree(repo, wt) == Some(true)
+        && !worktree_is_locked(repo, wt)
+}
+
+/// Remove a tree of empty directories. `remove_dir` refuses one that holds a file.
+fn remove_empty_dirs(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_empty_dirs(&entry.path())?;
+        }
+    }
+    std::fs::remove_dir(dir)
 }
 
 /// `Some(true)` when HEAD is detached and a commit it reaches is on no branch. Those commits
@@ -134,7 +177,7 @@ fn git_lists_worktree(repo: &Path, wt: &Path) -> Option<bool> {
 /// [`hold_reason`] for a worktree whose directory is gone but which git still lists: a detached
 /// HEAD there may be all that reaches its commits.
 fn gone_hold_reason(repo: &Path, wt: &Path) -> Option<&'static str> {
-    if wt.exists() {
+    if wt.exists() && !emptied(repo, wt) {
         return None;
     }
     let text = git_ok(repo, &["worktree", "list", "--porcelain"])?;
@@ -240,6 +283,9 @@ fn safe_leftover(repo: &Path, wt: &Path) -> bool {
 /// Remove `wt`. `Err` when it is still on disk and must be kept (and so must the branch).
 fn remove_worktree_dir(repo: &Path, wt: &str) -> Result<(), &'static str> {
     let path = Path::new(wt);
+    if emptied(repo, path) && remove_empty_dirs(path).is_err() {
+        return Err("could not remove the empty directories");
+    }
     if !path.exists() {
         // The files are already gone. Drop the registration git still has for this path, and no
         // other: a prune would also drop the user's own worktrees whose disk is not mounted.
@@ -315,7 +361,7 @@ fn classify_runs(all: &[Value], older_than_days: u64) -> (Vec<Plan>, Vec<Hold>) 
         // Every run, finished or not: uncommitted work (or a tree we cannot read) is the only
         // copy when the branch is still at its base. Keep the branch too, so neither half goes.
         if let Some(w) = wt_dir {
-            if let Some(reason) = hold_reason(Path::new(w))
+            if let Some(reason) = hold_reason(repo, Path::new(w))
                 .or_else(|| worktree_is_locked(repo, Path::new(w)).then_some("locked"))
             {
                 holds.push(Hold {
@@ -371,7 +417,7 @@ fn carry_out<W: Write>(w: &mut W, repo: &str, base: &str, plan: &Plan, yes: bool
     if let Some(wt) = &plan.remove_worktree {
         if !yes {
             let _ = writeln!(w, "  worktree  {wt}");
-        } else if let Some(why) = hold_reason(Path::new(wt))
+        } else if let Some(why) = hold_reason(repo_path, Path::new(wt))
             .or_else(|| gone_hold_reason(repo_path, Path::new(wt)))
             .or_else(|| worktree_is_locked(repo_path, Path::new(wt)).then_some("locked"))
         {
@@ -843,6 +889,34 @@ mod tests {
     }
 
     #[test]
+    fn a_worktree_the_system_emptied_is_removed_and_one_with_a_file_left_is_not() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let (empty, left) = (tmp.path().join("empty"), tmp.path().join("left"));
+        for (path, branch) in [(&empty, "relay/1-1-0"), (&left, "relay/2-2-0")] {
+            let at = path.to_str().unwrap();
+            g(
+                r.path(),
+                &["worktree", "add", "-q", "-b", branch, at, "main"],
+            );
+            record(root.path(), r.path(), branch, at, 10);
+            std::fs::remove_file(path.join(".git")).unwrap();
+            std::fs::create_dir_all(path.join("src/deep")).unwrap();
+        }
+        std::fs::remove_file(empty.join("a")).unwrap();
+        let mut out = Vec::new();
+        run(&mut out, root.path(), 3, true);
+        let text = String::from_utf8(out).unwrap();
+        assert!(!empty.exists(), "{text}");
+        assert!(left.join("a").is_file(), "{text}");
+        assert!(text.contains(".git is gone, probably removed"), "{text}");
+        let branches = g(r.path(), &["branch", "--list", "relay/*"]);
+        assert!(!branches.contains("relay/1-1-0"), "{branches}");
+        assert!(branches.contains("relay/2-2-0"), "{branches}");
+    }
+
+    #[test]
     fn commits_only_on_a_detached_head_keep_the_worktree_and_the_branch() {
         let root = tempfile::tempdir().unwrap();
         let r = repo();
@@ -1159,7 +1233,7 @@ mod tests {
         assert!(left.join(".git").is_file(), "worktree add did not run");
         let status = git_cmd(&left, &["status", "--porcelain", "--untracked-files=all"]);
         assert_eq!(
-            hold_reason(&left),
+            hold_reason(r.path(), &left),
             None,
             "ignored build output is not a change: {status:?}"
         );

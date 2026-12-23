@@ -11,7 +11,7 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -1513,8 +1513,57 @@ fn git_command(dir: &Path, args: &[&str]) -> Command {
     c
 }
 
-/// A checkout of the user's last commit on a new branch, in a temporary directory: where an
-/// external agent may edit files without touching the user's own checkout.
+static WORKTREES_IN_TEMP: AtomicBool = AtomicBool::new(false);
+
+/// For tests outside this crate: keep worktrees in the temp directory, not under the real home.
+#[doc(hidden)]
+pub fn keep_worktrees_in_temp() {
+    WORKTREES_IN_TEMP.store(true, Ordering::SeqCst);
+}
+
+/// Where the worktree of a run in `repo` goes. This crate's unit tests use the temp directory.
+fn worktree_parent(repo: &Path) -> PathBuf {
+    if cfg!(test) || WORKTREES_IN_TEMP.load(Ordering::SeqCst) {
+        return std::env::temp_dir();
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    lasting_parent(std::env::var_os("PIPI_SHRIMP_DATA_DIR"), home, repo)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// A directory the system does not clean up (macOS and Linux delete old files in the temp
+/// directory), made if needed. `None` without one, when it cannot be made, or when it would lie
+/// inside `repo`.
+fn lasting_parent(
+    data_dir: Option<OsString>,
+    home: Option<OsString>,
+    repo: &Path,
+) -> Option<PathBuf> {
+    let set = |v: Option<OsString>| v.filter(|v| !v.is_empty()).map(PathBuf::from);
+    // No hidden directory: some tools refuse a path with a dot in it (Express 5 answers 404).
+    let place = match set(data_dir) {
+        Some(dir) => dir.join("relay-worktrees"),
+        None => set(home)?.join("pipishrimp-relay-worktrees"),
+    };
+    // Git runs in the repository: a relative path would be read from there.
+    let parent = std::env::current_dir().ok()?.join(place);
+    // Links resolved as far as the path exists, so it can be compared before it is made.
+    let real = |p: &Path| {
+        p.ancestors()
+            .find_map(|a| Some(a.canonicalize().ok()?.join(p.strip_prefix(a).ok()?)))
+            .unwrap_or_else(|| p.to_path_buf())
+    };
+    if real(&parent).starts_with(real(repo)) {
+        return None;
+    }
+    std::fs::create_dir_all(&parent).ok()?;
+    #[cfg(unix)]
+    std::fs::set_permissions(&parent, std::os::unix::fs::PermissionsExt::from_mode(0o700)).ok()?;
+    Some(parent)
+}
+
+/// A checkout of the user's last commit on a new branch, outside the user's checkout: where an
+/// external agent may edit files without touching it.
 pub struct Worktree {
     pub repo: PathBuf,
     pub path: PathBuf,
@@ -1636,7 +1685,7 @@ impl Worktree {
             COUNTER.fetch_add(1, Ordering::Relaxed)
         );
         let branch = format!("relay/{unique}");
-        let path = std::env::temp_dir().join(format!("pipishrimp-relay-{unique}"));
+        let path = worktree_parent(&repo).join(format!("pipishrimp-relay-{unique}"));
         let mut add = Command::new("git");
         add.current_dir(&repo).stdin(Stdio::null()).args([
             "worktree",
@@ -1699,7 +1748,7 @@ impl Worktree {
         } else {
             git(&repo, &["status", "--porcelain"]).lines().count()
         };
-        Ok(Worktree {
+        let wt = Worktree {
             repo,
             path,
             branch,
@@ -1711,7 +1760,13 @@ impl Worktree {
             checkpoints: std::sync::Mutex::new(Vec::new()),
             own_commit: std::sync::Mutex::new(None),
             cleaned_ignored: AtomicBool::new(false),
-        })
+        };
+        // A resumed run: in a sparse checkout, what earlier stages committed outside the cone
+        // is not on disk yet.
+        if wt.start != wt.base {
+            wt.check_out_committed_outside_cone();
+        }
+        Ok(wt)
     }
 
     /// Where in this worktree a command started from `dir` belongs: the same subdirectory of the
@@ -4779,6 +4834,57 @@ mod tests {
         assert!(wt.path.join("out/new [1] é.txt").exists());
         assert!(!wt.path.join("out/old.txt").exists());
         wt.discard();
+    }
+
+    #[test]
+    fn a_resumed_worktree_has_the_committed_files_outside_the_sparse_cone() {
+        let repo = plain_repo();
+        for dir in ["in", "out"] {
+            std::fs::create_dir(repo.path().join(dir)).unwrap();
+            std::fs::write(repo.path().join(dir).join("old.txt"), "o\n").unwrap();
+        }
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "-q", "-m", "dirs"]);
+        git(repo.path(), &["sparse-checkout", "set", "--cone", "in"]);
+        let first = Worktree::create(repo.path()).unwrap();
+        std::fs::create_dir_all(first.path.join("out")).unwrap();
+        std::fs::write(first.path.join("out/new.txt"), "n\n").unwrap();
+        first.checkpoint("stage").unwrap();
+        let start = git(&first.path, &["rev-parse", "HEAD"]).trim().to_string();
+        let next =
+            Worktree::create_from_with_cancel(repo.path(), &start, &first.base, None).unwrap();
+        assert!(next.path.join("out/new.txt").exists());
+        // An older git gives a new worktree the whole tree; a newer one, the cone, and then
+        // only what was committed here is added to it.
+        let whole = first.path.join("out/old.txt").exists();
+        assert_eq!(next.path.join("out/old.txt").exists(), whole);
+        next.discard();
+        first.discard();
+    }
+
+    #[test]
+    fn worktrees_go_to_a_lasting_place_outside_the_repository() {
+        let (data, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let repo = plain_repo();
+        let os = |p: &Path| Some(p.as_os_str().to_os_string());
+        let made = lasting_parent(os(data.path()), os(home.path()), repo.path()).unwrap();
+        assert_eq!(made, data.path().join("relay-worktrees"));
+        assert!(made.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&made).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        let made = lasting_parent(Some(OsString::new()), os(home.path()), repo.path()).unwrap();
+        assert_eq!(made, home.path().join("pipishrimp-relay-worktrees"));
+        assert_eq!(lasting_parent(None, None, repo.path()), None);
+        assert_eq!(lasting_parent(None, os(repo.path()), repo.path()), None);
+        assert!(!repo.path().join("pipishrimp-relay-worktrees").exists());
+        // A file where a directory has to be: it cannot be made.
+        let file = data.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(lasting_parent(os(&file), None, repo.path()), None);
     }
 
     #[test]
