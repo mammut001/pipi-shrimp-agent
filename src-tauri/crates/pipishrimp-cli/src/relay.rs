@@ -13,7 +13,7 @@ mod relay_resume;
 use crate::relay_log::{self, RunLog};
 use crate::relay_remote::{self, AcceptHost, RemoteCheck};
 use pipishrimp_core::agent_stream::{
-    format_local_time, next_local_time_unix, parse_line, AgentEvent, StreamState,
+    format_local_time, next_local_time_unix, parse_line, starts_object, AgentEvent, StreamState,
 };
 use pipishrimp_core::external::{
     capped_stat, clean_command, commit_failure, git, git_checked, run_limited,
@@ -1095,13 +1095,13 @@ fn attach_last_error(mut packet: String, stderr: &str, reason: Option<&str>) -> 
 }
 
 /// Texts the agent itself said on one stdout line: assistant text, a retry, or the final answer.
-/// A line that is not a JSON object is kept as itself. A known event with nothing to say
+/// A line that does not start like a JSON object is kept as itself. A known event with nothing to say
 /// (the echoed prompt, thinking, a shell moved to the background) is not: its raw JSON
 /// would make the task text look like the agent's own words. Tool calls are not either.
 fn spoken_on_line(line: &str) -> Vec<String> {
     let events = parse_line(line);
     if events.is_empty() {
-        if line.is_empty() || json_object_line(line) {
+        if !plain_line(line) {
             return Vec::new();
         }
         return vec![line.to_string()];
@@ -1244,21 +1244,18 @@ fn note_stdout_line(spoken: &mut TailText, plain: &mut TailText, line: &str) {
     for text in spoken_on_line(line) {
         spoken.push_line(&text);
     }
-    // A blank line is not a report. A JSON object is an event, even when we kept none of its text.
-    if !line.is_empty() && !json_object_line(line) {
+    if plain_line(line) {
         plain.push_line(line);
     }
 }
 
-fn json_object_line(line: &str) -> bool {
-    let line = line.trim().trim_start_matches('\u{feff}');
-    matches!(
-        serde_json::from_str::<serde_json::Value>(line),
-        Ok(serde_json::Value::Object(_))
-    )
+/// A blank line is not a report. A `{` line is an event, even when we kept none of its text or
+/// it did not parse: what it quotes is not the agent's own words.
+fn plain_line(line: &str) -> bool {
+    !line.is_empty() && !starts_object(line)
 }
 
-/// `final_text`, then every stdout line that was not a JSON object (already joined by newlines).
+/// `final_text`, then every plain stdout line (already joined by newlines).
 fn stage_text(final_text: &str, plain: &str) -> String {
     if plain.is_empty() {
         return final_text.to_string();
@@ -2829,7 +2826,7 @@ fn run_inner_with_resume<W: Write>(
                     } else {
                         error_result_at = None;
                     }
-                    if !line.is_empty() && !json_object_line(line) {
+                    if !state.raw_piece() && plain_line(line) {
                         if let Some(msg) = relay_log::usage_limit_line(line) {
                             plain_limit = Some((msg, (clock.now_secs)(), 0));
                         } else if let Some((_, _, lines_after)) = plain_limit.as_mut() {
@@ -2841,7 +2838,9 @@ fn run_inner_with_resume<W: Write>(
                     if let Some(live) = live.as_mut() {
                         live.line(line, state.last_action(), state.tool_calls());
                     }
-                    note_stdout_line(&mut spoken, &mut plain_lines, line);
+                    if !state.raw_piece() {
+                        note_stdout_line(&mut spoken, &mut plain_lines, line);
+                    }
                     state.tool_running() || waiting
                 },
             )
@@ -5766,8 +5765,18 @@ mod tests {
             spoken_on_line("not json, usage limit"),
             vec!["not json, usage limit".to_string()]
         );
-        assert!(json_object_line(tool));
-        assert!(!json_object_line("not json, usage limit"));
+        assert!(!plain_line(tool));
+        assert!(plain_line("not json, usage limit"));
+    }
+
+    #[test]
+    fn a_broken_object_line_is_not_the_agents_own_words() {
+        let line = r#"{"type":"user","content":"usage limit reached"#;
+        assert!(spoken_on_line(line).is_empty());
+        let (mut spoken, mut plain) = (TailText::default(), TailText::default());
+        note_stdout_line(&mut spoken, &mut plain, line);
+        assert!(spoken.into_string().is_empty());
+        assert!(plain.into_string().is_empty());
     }
 
     /// One JSON line the real agents print. `/bin/echo` flushes before it exits, so a later `sleep`

@@ -522,7 +522,7 @@ be written (a full disk), relay says so.
   handing it to an agent or using up the chain; the branch and worktree are kept. A private marker separates an
   acceptance command exiting 255 from an ssh
   255. `run.json` (`accept_host`) and `relay-log` (`check on ...`) record where the check ran. After the run,
-  `refs/heads/relay-check/<run id>` is deleted (best effort); the reusable worktree stays so build caches remain
+  `refs/heads/relay-check/<run id>` is deleted (best effort; if that fails, stderr shows the command that removes it); the reusable worktree stays so build caches remain
   warm. To remove it: `ssh <HOST> 'git -C <PATH> worktree remove --force <PATH>-relay-check'`. Git LFS objects are not sent to the check host.
 - `--repair <N>`: default `0`, at most `5`. When an agent ended normally, changed at least one file, and `--accept`
   failed, the same agent receives the hand-off packet with the check's output again as a new stage (up to `N`

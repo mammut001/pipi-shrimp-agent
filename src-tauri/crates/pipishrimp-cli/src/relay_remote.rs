@@ -476,7 +476,8 @@ clean_worktree() {
 
 if [ "$mode" = "cleanup" ]; then
   if [ -n "$ref_name" ]; then
-    git -C "$repo" update-ref -d "refs/heads/$ref_name" >/dev/null 2>&1 || true
+    git -C "$repo" update-ref -d "refs/heads/$ref_name" >/dev/null 2>&1 ||
+      emit_infra "could not delete $ref_name"
   fi
   printf '\n%s\n' "$ok_mark"
   exit 0
@@ -851,7 +852,7 @@ pub fn run_check_with_retry_notify(
 
 /// Best-effort deletion of `refs/heads/<ref_name>` on the host after a run ends.
 pub fn cleanup_ref(host: &AcceptHost, path_var: &OsStr, ref_name: &str) {
-    let _ = run_remote_mode_with_limits(
+    let (check, _) = run_remote_mode_with_limits(
         host,
         path_var,
         "cleanup",
@@ -864,6 +865,36 @@ pub fn cleanup_ref(host: &AcceptHost, path_var: &OsStr, ref_name: &str) {
         None,
         &mut |_| {},
     );
+    if let Some(note) = cleanup_note(host, ref_name, &check) {
+        // Not `eprintln!`: this runs from a drop, and a closed stderr must not panic there.
+        let _ = writeln!(std::io::stderr(), "{note}");
+    }
+}
+
+/// What to say when the check branch may still be on the host.
+fn cleanup_note(host: &AcceptHost, ref_name: &str, check: &RemoteCheck) -> Option<String> {
+    if matches!(check, RemoteCheck::Ran(o) if o.exit == Some(0)) {
+        return None;
+    }
+    // Relay's own branch names read best bare; a git branch may also hold `$`, `;` or `'`.
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./".contains(c);
+    let name = if ref_name.chars().all(plain) {
+        ref_name.to_string()
+    } else {
+        sh_quote(ref_name)
+    };
+    // The shell there expands `~` only outside quotes.
+    let path = match host.path.strip_prefix("~/") {
+        Some(rest) => format!("~/{}", sh_quote(rest)),
+        None if host.path == "~" => "~".to_string(),
+        None => sh_quote(&host.path),
+    };
+    let remove = format!("git -C {path} branch -D {name}");
+    Some(format!(
+        "note: the check branch could not be deleted on the host. To remove it: ssh {} {}",
+        sh_quote(&host.host),
+        sh_quote(&remove)
+    ))
 }
 
 fn with_retry(
@@ -1124,19 +1155,28 @@ fn parse_remote_output(mode: &str, nonce: &str, o: SshOutcome) -> RemoteCheck {
             return RemoteCheck::Unavailable(format!("ssh {mode} timed out"));
         }
     }
-    let said = strip_internal_markers(&o.stdout, nonce);
-    let detail = tail(&format!("{}{said}", o.stderr), 300)
-        .trim()
-        .replace('\n', "; ");
+    // ssh's own message says why; the output would push it out of the tail.
+    let said = if o.stderr.trim().is_empty() {
+        strip_internal_markers(&o.stdout, nonce)
+    } else {
+        o.stderr
+    };
+    let detail = tail(&said, 300).trim().replace('\n', "; ");
     let exit_desc = match o.exit {
         Some(c) => format!("ssh exited {c}"),
         None => "ssh stopped by a signal".to_string(),
     };
-    if detail.is_empty() {
-        RemoteCheck::Unavailable(exit_desc)
+    let why = if detail.is_empty() {
+        exit_desc
     } else {
-        RemoteCheck::Unavailable(format!("{exit_desc}: {detail}"))
+        format!("{exit_desc}: {detail}")
+    };
+    if mode == "run" && o.started {
+        return RemoteCheck::Unavailable(format!(
+            "connection lost while the check was running: {why}"
+        ));
     }
+    RemoteCheck::Unavailable(why)
 }
 
 fn strip_marker_line(mut s: String, name: &str, nonce: &str) -> String {
@@ -1803,6 +1843,46 @@ mod tests {
                 assert_eq!(o.stdout, "note: sub missing\nline1\n");
             }
             other => panic!("expected Ran(0), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_lost_connection_says_what_ssh_said_and_a_kept_branch_is_named() {
+        let lost = SshOutcome {
+            exit: Some(255),
+            stdout: format!(
+                "\n__PIPISHRIMP_START_abc__\n{}",
+                "test output\n".repeat(100)
+            ),
+            stderr: "Connection closed by remote host\n".into(),
+            started: true,
+            rc_done: false,
+            setup_timed_out: false,
+            setup_limit_secs: 780,
+            timed_out: false,
+            cancelled: false,
+        };
+        let check = parse_remote_output("run", "abc", lost);
+        match &check {
+            RemoteCheck::Unavailable(msg) => assert_eq!(
+                msg,
+                "connection lost while the check was running: ssh exited 255: \
+                 Connection closed by remote host"
+            ),
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+
+        for (at, dir) in [
+            ("box:/srv/my repo", "'/srv/my repo'"),
+            ("box:~/my repo", "~/'my repo'"),
+        ] {
+            let host = AcceptHost::parse(at).unwrap();
+            let note = cleanup_note(&host, "relay-check/t1", &check).unwrap();
+            let remove = format!("git -C {dir} branch -D relay-check/t1");
+            assert!(
+                note.ends_with(&format!("ssh 'box' {}", sh_quote(&remove))),
+                "{note}"
+            );
         }
     }
 

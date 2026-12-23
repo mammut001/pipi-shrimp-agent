@@ -340,7 +340,7 @@ const STDOUT_CAP: usize = 16 * 1024 * 1024;
 /// Cutting on every line once the cap is reached moves the whole 16 MiB each time.
 const STDOUT_SLACK: usize = STDOUT_CAP;
 /// A line with no newline is handed over here so one binary blob cannot grow the buffer forever.
-const LINE_CAP: usize = 4 * 1024 * 1024;
+pub(crate) const LINE_CAP: usize = 4 * 1024 * 1024;
 /// Fixed per-line accounting overhead in `LineBus` so many empty lines still hit the cap.
 const LINE_OVERHEAD: usize = 64;
 /// A child that prints without pausing (`yes`) must not keep a drain running so long that the

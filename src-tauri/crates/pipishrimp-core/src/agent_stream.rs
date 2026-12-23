@@ -10,6 +10,8 @@ use std::collections::{HashSet, VecDeque};
 
 use serde_json::Value;
 
+use crate::external::LINE_CAP;
+
 /// Assistant text kept in [`StreamState`]. The end is what a stalled agent was saying.
 const TEXT_CAP: usize = 200_000;
 /// `last_action` is one short status line.
@@ -127,6 +129,10 @@ pub struct StreamState {
     result_error_text: Option<String>,
     /// The status line for the background tasks still running; `None` when there are none.
     background: Option<String>,
+    /// Inside a `{` line too long to arrive whole.
+    oversized: bool,
+    /// The last line pushed was a piece of such a line.
+    raw_piece: bool,
 }
 
 #[derive(Debug)]
@@ -150,7 +156,24 @@ struct BackgroundShell {
 impl StreamState {
     /// Feed one raw stdout line.
     pub fn push_line(&mut self, line: &str) {
-        if let Parsed::Known(events) = classify(line) {
+        // A line past `LINE_CAP` arrives in pieces; all but the last are about that long (the
+        // cut may step back 3 bytes to keep a character whole).
+        let long = line.len() >= LINE_CAP - 3;
+        self.raw_piece = self.oversized;
+        if self.oversized {
+            if !long {
+                self.oversized = false;
+                // Which tool the lost event ended cannot be known.
+                self.open.clear();
+            }
+            return;
+        }
+        let parsed = classify(line);
+        if long && matches!(parsed, Parsed::NotObject) && starts_object(line) {
+            self.oversized = true;
+            self.raw_piece = true;
+        }
+        if let Parsed::Known(events) = parsed {
             // Known, even when this particular line has no event to apply (a user prompt).
             self.saw_events = true;
             for event in events {
@@ -203,6 +226,11 @@ impl StreamState {
                 }
             }
         }
+    }
+
+    /// The last line pushed was a piece of an oversized `{` line, not text of its own.
+    pub fn raw_piece(&self) -> bool {
+        self.raw_piece
     }
 
     /// At least one line was a recognised event object.
@@ -593,14 +621,53 @@ fn public_events(events: Vec<AgentEvent>) -> Parsed {
     Parsed::Known(events.into_iter().map(StreamEvent::Public).collect())
 }
 
+/// The line starts like a JSON object, whether or not it parses as one.
+pub fn starts_object(line: &str) -> bool {
+    line.trim().trim_start_matches('\u{feff}').starts_with('{')
+}
+
+/// Parse one line. Node writes half an emoji as a lone `\ud83d` escape when it cuts a tool's
+/// output, which serde_json rejects, so an object is tried again with those replaced.
+fn json_value(line: &str) -> Option<Value> {
+    serde_json::from_str(line).ok().or_else(|| {
+        line.starts_with('{')
+            .then(|| serde_json::from_str(&replace_lone_surrogates(line)).ok())
+            .flatten()
+    })
+}
+
+fn replace_lone_surrogates(line: &str) -> String {
+    let unit = |at: usize| {
+        let hex = line.get(at..at + 6)?.strip_prefix("\\u")?;
+        u16::from_str_radix(hex, 16).ok()
+    };
+    let mut out = String::with_capacity(line.len());
+    let (mut copied, mut at) = (0, 0);
+    while let Some(found) = line.get(at..).and_then(|rest| rest.find('\\')) {
+        at += found;
+        match unit(at) {
+            Some(0xD800..=0xDBFF) if matches!(unit(at + 6), Some(0xDC00..=0xDFFF)) => at += 12,
+            Some(0xD800..=0xDFFF) => {
+                out.push_str(&line[copied..at]);
+                out.push_str("\\ufffd");
+                at += 6;
+                copied = at;
+            }
+            // Past the escaped character too, so the second half of `\\` starts nothing.
+            _ => at += 2,
+        }
+    }
+    out.push_str(&line[copied..]);
+    out
+}
+
 fn classify(line: &str) -> Parsed {
     let line = line.trim().trim_start_matches('\u{feff}');
     if line.is_empty() {
         return Parsed::NotObject;
     }
-    let value: Value = match serde_json::from_str(line) {
-        Ok(value) => value,
-        Err(_) => return Parsed::NotObject,
+    let Some(value) = json_value(line) else {
+        return Parsed::NotObject;
     };
     let Some(obj) = value.as_object() else {
         return Parsed::NotObject;
@@ -1615,6 +1682,34 @@ mod tests {
         state.push_line(r#"{"type":"system","subtype":"task_summary"}"#);
         assert_eq!(state.finished(), Some(true));
         assert_eq!(state.final_text(), "done2.txt holds finished.");
+    }
+
+    #[test]
+    fn a_lone_surrogate_escape_does_not_lose_the_event() {
+        let mut state = StreamState::default();
+        state.push_line(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Read","input":{}}]}}"#);
+        assert!(state.tool_running());
+        state.push_line(r#"{"type":"user","message":{"content":[{"tool_use_id":"t","type":"tool_result","content":"cut \ud83d"}]}}"#);
+        assert!(!state.tool_running());
+        assert_eq!(
+            replace_lone_surrogates(r#"{"a":"😀 \\ud83d \\\udc00 \ud83d"}"#),
+            r#"{"a":"😀 \\ud83d \\\ufffd \ufffd"}"#
+        );
+    }
+
+    #[test]
+    fn the_end_of_an_oversized_line_closes_the_open_tools() {
+        let mut state = StreamState::default();
+        state.push_line(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Read","input":{}}]}}"#);
+        state.push_line(&format!("{{\"a\":\"{}", "x".repeat(LINE_CAP)));
+        state.push_line(&"x".repeat(LINE_CAP));
+        assert!(state.raw_piece());
+        assert!(state.tool_running());
+        state.push_line("usage limit\"}");
+        assert!(state.raw_piece());
+        assert!(!state.tool_running());
+        state.push_line("plain");
+        assert!(!state.raw_piece());
     }
 
     #[test]
