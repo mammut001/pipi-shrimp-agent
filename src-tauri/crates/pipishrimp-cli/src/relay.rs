@@ -1622,6 +1622,15 @@ fn interrupted_how(code: i32, last_action: Option<&str>) -> String {
     }
 }
 
+/// When the check had already passed, for a pass that shows nothing.
+fn passed_before(on_base: bool) -> &'static str {
+    if on_base {
+        "before any agent ran"
+    } else {
+        "on the carried-over work, before this run's agents"
+    }
+}
+
 /// Keep `finished: false` and `accepted: null` so relay-log, relay-status and relay-clean
 /// recognize the stopped run as interrupted once this process exits.
 fn finish_interrupted<W: Write>(
@@ -2307,6 +2316,11 @@ fn run_inner_with_resume<W: Write>(
         .as_ref()
         .zip(carry.as_ref())
         .is_some_and(|(p, c)| p.can_accept_without_agent_base && !c.carried_over);
+    // A resume that does not know the answer on the base gets it here if nothing was carried over.
+    let unknown_resume = resume.as_ref().is_some_and(|p| p.base_passes.is_none());
+    let on_base = resume.is_none() || (unknown_resume && wt.changed_files().is_empty());
+    // The check passed on carried-over work, and nobody knows whether it passes on the base.
+    let mut carried_passes = false;
     {
         let pre_outcome = if let Some(host) = &accept_host {
             let ref_name = ref_cleanup
@@ -2350,9 +2364,16 @@ fn run_inner_with_resume<W: Write>(
             match res {
                 RemoteCheck::Ran(o) => Ok(o),
                 RemoteCheck::Cancelled => {
+                    if !wt.status_lines().is_empty() {
+                        wt.restore_all();
+                    }
                     return finish_interrupted(w, &wt, &mut log, stop.exit_code().unwrap_or(130));
                 }
                 RemoteCheck::Unavailable(reason) => {
+                    // What a checkout hook made would be carried over by a resume.
+                    if !wt.status_lines().is_empty() {
+                        wt.restore_all();
+                    }
                     return finish_remote_unavailable(w, &wt, host, &reason, &mut log);
                 }
             }
@@ -2384,11 +2405,15 @@ fn run_inner_with_resume<W: Write>(
             && accept_host.is_none()
             && matches!(&pre_outcome, Ok(o) if !o.cancelled && !o.timed_out && o.exit != Some(0));
         // A check that was stopped or could not run gave no answer.
-        if let (None, Ok(o)) = (&resume, &pre_outcome) {
+        if let Ok(o) = &pre_outcome {
             if !o.cancelled && !o.timed_out && !matches!(o.exit, None | Some(126 | 127)) {
-                base_passes = o.exit == Some(0);
-                if let Some(l) = log.as_mut() {
-                    l.set("base_passes", json!(base_passes));
+                if on_base {
+                    base_passes = o.exit == Some(0);
+                    if let Some(l) = log.as_mut() {
+                        l.set("base_passes", json!(base_passes));
+                    }
+                } else if unknown_resume {
+                    carried_passes = o.exit == Some(0);
                 }
             }
         }
@@ -3485,8 +3510,10 @@ fn run_inner_with_resume<W: Write>(
         }
         // Refuse a later agent's unclean pass only when the check already passed as the usage ran
         // out (it then proves nothing). A stage cut off by a usage limit never settles.
-        let pass_shows_nothing =
-            stage_accepted && base_passes && !clean_finish && out_of_usage.is_none();
+        let pass_shows_nothing = stage_accepted
+            && (base_passes || carried_passes)
+            && !clean_finish
+            && out_of_usage.is_none();
         unproven = pass_shows_nothing.then(|| (f.agent.binary, how.clone()));
         accepted =
             stage_accepted && out_of_usage.is_none() && !out_of_usage_passed && !pass_shows_nothing;
@@ -3494,7 +3521,7 @@ fn run_inner_with_resume<W: Write>(
             ended_out_of_usage = None;
         }
         let verdict = if pass_shows_nothing {
-            "PASSED, but it also passed before any agent ran".to_string()
+            format!("PASSED, but it also passed {}", passed_before(base_passes))
         } else if stage_accepted {
             "PASSED".to_string()
         } else if passed_not_taken.is_some() {
@@ -3879,10 +3906,11 @@ fn run_inner_with_resume<W: Write>(
     } else if let Some((agent, how)) = &unproven {
         let _ = writeln!(
             w,
-            "\nNot finished: {agent} {}. The acceptance command passes, but it also passed before any agent ran.\n\
+            "\nNot finished: {agent} {}. The acceptance command passes, but it also passed {when}.\n\
              Review:  git diff {base}..{branch}\n\
              {keep} git merge {branch}   (worktree: {work})",
-            printable(how)
+            printable(how),
+            when = passed_before(base_passes)
         );
         note_unsigned(w, &wt);
         note_log(w, &log);
@@ -11802,7 +11830,8 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
             ("old-fresh", None, json!(true)),
             ("old-resume", Some("gone"), json!(null)),
         ] {
-            write_unaccepted_run(logs.path(), r.path(), id, "true", "broken");
+            // Work is carried over, so this run's own check says nothing about the base.
+            write_unaccepted_run(logs.path(), r.path(), id, "true", "carried");
             let mut v = read_run_json(logs.path(), id);
             v["preflight"] = json!("passes");
             if let Some(parent) = parent {
@@ -11843,6 +11872,98 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
             assert_eq!(got, code, "{text}");
             assert_eq!(text.contains("before any agent ran"), base_passes, "{text}");
         }
+    }
+
+    #[test]
+    fn a_run_stopped_before_its_first_check_answered_is_asked_again() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo more >> notes.txt; exit 1");
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        // Nothing carried over: the resume's own check is the answer. Carried: a killed agent's
+        // pass shows nothing, and no answer is recorded.
+        for (id, state, recorded) in [
+            ("unanswered-base", "broken", json!(true)),
+            ("unanswered-work", "carried", json!(null)),
+        ] {
+            write_unaccepted_run(logs.path(), r.path(), id, "true", state);
+            let req = resume_req(id, r.path(), logs.path());
+            let mut out = Vec::new();
+            let code = run_resume(&mut out, bin.path().as_os_str(), &req);
+            let text = String::from_utf8(out).unwrap();
+            assert_eq!(code, 1, "{text}");
+            assert!(text.contains("PASSED, but it also passed"), "{text}");
+            assert_eq!(resumed_from(logs.path(), id)["base_passes"], recorded);
+        }
+    }
+
+    #[test]
+    fn a_resume_with_another_link_or_host_asks_the_check_again() {
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        write_unaccepted_run(logs.path(), r.path(), "checked", "true", "carried");
+        let mut v = read_run_json(logs.path(), "checked");
+        v["base_passes"] = json!(false);
+        v["link"] = json!(["deps"]);
+        v["accept_host"] = json!("h:/srv");
+        write_run_json(logs.path(), "checked", &v);
+        for (link, host, expected) in [
+            (None, None, Some(false)),
+            (Some("deps/"), None, Some(false)),
+            (Some("other"), None, None),
+            (None, Some("h:/elsewhere"), None),
+        ] {
+            let mut req = resume_req("checked", r.path(), logs.path());
+            req.link = link.map(|l| vec![l.to_string()]);
+            req.accept_host = host.map(str::to_string);
+            let (_, plan) = relay_resume::prepare(&req, &fast_clock()).unwrap();
+            assert_eq!(plan.base_passes, expected, "{link:?} {host:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hooks_file_is_restored_when_the_first_remote_check_cannot_run() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let rem_root = tempfile::tempdir().unwrap();
+        let remote = rem_root.path().join("repo");
+        init_remote_repo(&remote);
+        let fail_flag = rec.path().join("fail-ssh");
+        script(
+            bin.path(),
+            "ssh",
+            &format!(
+                "if [ -f {} ]; then echo 'lost connection' >&2; exit 255; fi\n\
+while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; break ;;\n    *) break ;;\n  esac\ndone\nhost=\"$1\"\nshift\nexec sh -c \"$*\"",
+                fail_flag.display()
+            ),
+        );
+        script(bin.path(), "agy", "true");
+        let r = repo();
+        // The hook runs after the host was probed and before the first check.
+        script(
+            &r.path().join(".git/hooks"),
+            "post-checkout",
+            &format!("echo secret > .envrc; touch {}", fail_flag.display()),
+        );
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.accept_host = Some(format!("fakehost:{}", remote.display()));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &o,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        let run = &crate::relay_log::runs(logs.path())[0];
+        let wt = Path::new(run["worktree"].as_str().unwrap());
+        assert!(wt.is_dir() && !wt.join(".envrc").exists(), "{text}");
     }
 
     #[test]

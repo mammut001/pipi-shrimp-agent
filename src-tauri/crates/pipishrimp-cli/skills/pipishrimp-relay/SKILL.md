@@ -146,7 +146,8 @@ when the pass needs a look (below).
    git refuses to remove a worktree with submodules checked out: when
    `git -C <worktree> status --short` prints nothing, add `--force`.
    `pipishrimp relay-clean` previews, and `--yes` removes, only worktrees and empty branches of runs older than
-   3 days (`--days N`), in all repositories; a worktree with uncommitted changes is kept with its branch.
+   3 days (`--days N`), in all repositories; a worktree with uncommitted changes, a nested repository or a submodule
+   with unpushed commits is kept with its branch, as is a run whose agent or check is still running.
    Logs are kept for the newest 30 runs, and for 2 days after any run ended. Older runs keep
    only `run.json` while their worktree is there (at most 500 records; a run that may still be going is kept).
    `stageN.events.jsonl` keeps the first 8 MiB.

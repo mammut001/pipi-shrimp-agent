@@ -598,6 +598,40 @@ fn seed_exhausted(
     out
 }
 
+/// The answer of another command says nothing about this one, nor does one given with other
+/// links or on another host.
+fn same_check(old: &Value, opts: &RelayOptions) -> bool {
+    let old_links: HashSet<&str> = old["link"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|n| n.trim_end_matches('/'))
+        .collect();
+    let links: HashSet<&str> = opts.link.iter().map(|n| n.trim_end_matches('/')).collect();
+    old["accept"].as_str() == Some(opts.accept.as_str())
+        && old_links == links
+        && old["accept_host"].as_str().filter(|s| !s.is_empty()) == opts.accept_host.as_deref()
+}
+
+/// What a record without `base_passes` shows about the check on the base, when it got an answer.
+/// The first check of a resumed run is not made on the untouched checkout, and a run stopped
+/// before its first check answered has neither a note nor a stage.
+fn base_answer(old: &Value) -> Option<bool> {
+    if old.get("resumed_from").is_some() {
+        return None;
+    }
+    match old["preflight"].as_str() {
+        Some("passes") => Some(true),
+        // A check that could not run or timed out gave no answer.
+        Some(_) => None,
+        None => old["stages"]
+            .as_array()
+            .is_some_and(|s| !s.is_empty())
+            .then_some(false),
+    }
+}
+
 pub(crate) fn prepare(
     req: &ResumeOptions,
     clock: &WaitClock<'_>,
@@ -676,19 +710,9 @@ pub(crate) fn prepare(
     // A pass of another command says nothing about this one.
     let out_of_usage_passed =
         replayed_passed && effective_old["accept"].as_str() == Some(opts.accept.as_str());
-    // The answer of another command says nothing about this one, and the first check of a resumed
-    // run is not made on the untouched checkout.
-    let base_passes = if old["accept"].as_str() == Some(opts.accept.as_str()) {
-        old["base_passes"].as_bool().or_else(|| {
-            let preflight = old["preflight"].as_str();
-            // A check that could not run or timed out left the field out: it gave no answer.
-            (old.get("resumed_from").is_none()
-                && !matches!(preflight, Some("cannot run" | "timed out")))
-            .then(|| preflight == Some("passes"))
-        })
-    } else {
-        None
-    };
+    let base_passes = same_check(&old, &opts)
+        .then(|| old["base_passes"].as_bool().or_else(|| base_answer(&old)))
+        .flatten();
     let exhausted = seed_exhausted(&old, &effective_old, &opts.chain, (clock.now_secs)());
     let can_accept =
         !carried_between && can_accept_without_agent_base(&old, &effective_old, &opts.accept);
