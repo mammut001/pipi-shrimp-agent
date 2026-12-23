@@ -1648,6 +1648,7 @@ fn run_inner<W: Write>(
         };
         // "resets 9pm" is relative to when the agent said it, not to when the check has run.
         let agent_stopped_at = (clock.now_secs)();
+        let agent_secs = started.elapsed().as_secs();
         let last_action = state.last_action().map(str::to_string);
         let tool_calls = state.tool_calls();
         // The answer is in: a process that then did not leave says nothing about the work.
@@ -1683,13 +1684,14 @@ fn run_inner<W: Write>(
             let code = stop.exit_code().unwrap_or(130);
             let how = interrupted_how(code, last_action.as_deref());
             let secs = started.elapsed().as_secs();
+            let times = relay_log::format_stage_times(agent_secs, None);
             let repair_note = match current_repair {
                 Some((round, max)) => format!(" (repair {round}/{max})"),
                 None => String::new(),
             };
             let _ = writeln!(
                 w,
-                "stage {stage}  {:<13}{repair_note} {how}, {secs}s, acceptance: skipped",
+                "stage {stage}  {:<13}{repair_note} {how}, {times}, acceptance: skipped",
                 f.agent.binary,
             );
             if let Some(log) = log.as_mut() {
@@ -1705,6 +1707,8 @@ fn run_inner<W: Write>(
                     "tool_calls": tool_calls,
                     "last_action": last_action,
                     "secs": secs,
+                    "agent_secs": agent_secs,
+                    "check_secs": json!(null),
                     "files": 0,
                     "accepted": false,
                     "accept_timed_out": false,
@@ -1748,78 +1752,84 @@ fn run_inner<W: Write>(
         } else {
             0
         };
-        let (accept_interrupted, accept_outcome, accept_unavailable) = if stop.is_requested() {
-            (true, None, None)
-        } else if let Some(host) = &accept_host {
-            let ref_name = ref_cleanup
-                .as_mut()
-                .map(|c| {
-                    c.active = true;
-                    c.ref_name.clone()
-                })
-                .unwrap_or_else(|| relay_remote::check_ref_name(&wt.branch));
-            let commit = git(
-                &wt.repo,
-                &[
-                    "rev-parse",
-                    "--verify",
-                    &format!("refs/heads/{}", wt.branch),
-                ],
-            )
-            .trim()
-            .to_string();
-            if commit.is_empty() {
-                (
-                    false,
-                    None,
-                    Some(format!("could not resolve commit for {}", wt.branch)),
+        let (accept_interrupted, accept_outcome, accept_unavailable, check_secs) =
+            if stop.is_requested() {
+                (true, None, None, None)
+            } else if let Some(host) = &accept_host {
+                let ref_name = ref_cleanup
+                    .as_mut()
+                    .map(|c| {
+                        c.active = true;
+                        c.ref_name.clone()
+                    })
+                    .unwrap_or_else(|| relay_remote::check_ref_name(&wt.branch));
+                let commit = git(
+                    &wt.repo,
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        &format!("refs/heads/{}", wt.branch),
+                    ],
                 )
-            } else {
-                let res = {
-                    let mut noted_wait = false;
-                    let mut notify_wait = || {
-                        if !noted_wait {
-                            noted_wait = true;
-                            let _ = writeln!(
-                                w,
-                                "note: waiting for remote check lock on {}...",
-                                host.raw
-                            );
-                            let _ = w.flush();
-                        }
-                    };
-                    relay_remote::run_check_with_retry_notify(
-                        host,
-                        path_var,
-                        &wt.repo,
-                        &commit,
-                        &ref_name,
-                        remote_subdir,
-                        &opts.accept,
-                        opts.accept_timeout,
-                        clock.remote_retry_pause,
-                        Some(stop.as_cancel()),
-                        &mut notify_wait,
+                .trim()
+                .to_string();
+                if commit.is_empty() {
+                    (
+                        false,
+                        None,
+                        Some(format!("could not resolve commit for {}", wt.branch)),
+                        None,
                     )
-                };
-                match res {
-                    RemoteCheck::Ran(o) => {
-                        let cancelled = o.cancelled || stop.is_requested();
-                        (cancelled, Some(o), None)
+                } else {
+                    let check_started = Instant::now();
+                    let res = {
+                        let mut noted_wait = false;
+                        let mut notify_wait = || {
+                            if !noted_wait {
+                                noted_wait = true;
+                                let _ = writeln!(
+                                    w,
+                                    "note: waiting for remote check lock on {}...",
+                                    host.raw
+                                );
+                                let _ = w.flush();
+                            }
+                        };
+                        relay_remote::run_check_with_retry_notify(
+                            host,
+                            path_var,
+                            &wt.repo,
+                            &commit,
+                            &ref_name,
+                            remote_subdir,
+                            &opts.accept,
+                            opts.accept_timeout,
+                            clock.remote_retry_pause,
+                            Some(stop.as_cancel()),
+                            &mut notify_wait,
+                        )
+                    };
+                    let check_secs = Some(check_started.elapsed().as_secs());
+                    match res {
+                        RemoteCheck::Ran(o) => {
+                            let cancelled = o.cancelled || stop.is_requested();
+                            (cancelled, Some(o), None, check_secs)
+                        }
+                        RemoteCheck::Cancelled => (true, None, None, check_secs),
+                        RemoteCheck::Unavailable(reason) => (false, None, Some(reason), check_secs),
                     }
-                    RemoteCheck::Cancelled => (true, None, None),
-                    RemoteCheck::Unavailable(reason) => (false, None, Some(reason)),
                 }
-            }
-        } else {
-            let accept = acceptance_command(&work_dir, &opts.accept);
-            let verdict = run_limited(accept, opts.accept_timeout, Some(stop.as_cancel()));
-            let cancelled = matches!(&verdict, Ok(o) if o.cancelled) || stop.is_requested();
-            (cancelled, verdict.ok(), None)
-        };
+            } else {
+                let accept = acceptance_command(&work_dir, &opts.accept);
+                let check_started = Instant::now();
+                let verdict = run_limited(accept, opts.accept_timeout, Some(stop.as_cancel()));
+                let check_secs = Some(check_started.elapsed().as_secs());
+                let cancelled = matches!(&verdict, Ok(o) if o.cancelled) || stop.is_requested();
+                (cancelled, verdict.ok(), None, check_secs)
+            };
         let idle_secs = match idle {
             Some(d) => d.as_secs(),
-            None => started.elapsed().as_secs(),
+            None => agent_secs,
         };
         let mut how = if outcome.stalled {
             format!("stopped: no activity for {idle_secs}s")
@@ -1845,13 +1855,14 @@ fn run_inner<W: Write>(
         }
         if let (Some(host), Some(reason)) = (&accept_host, accept_unavailable) {
             let secs = started.elapsed().as_secs();
+            let times = relay_log::format_stage_times(agent_secs, check_secs);
             let repair_note = match current_repair {
                 Some((round, max)) => format!(" (repair {round}/{max})"),
                 None => String::new(),
             };
             let _ = writeln!(
                 w,
-                "stage {stage}  {:<13}{repair_note} {how}, {secs}s, {files} file(s) changed, acceptance: UNAVAILABLE ({reason})",
+                "stage {stage}  {:<13}{repair_note} {how}, {times}, {files} file(s) changed, acceptance: UNAVAILABLE ({reason})",
                 f.agent.binary,
             );
             if let Some(log) = log.as_mut() {
@@ -1866,6 +1877,8 @@ fn run_inner<W: Write>(
                     "tool_calls": tool_calls,
                     "last_action": last_action,
                     "secs": secs,
+                    "agent_secs": agent_secs,
+                    "check_secs": check_secs,
                     "files": files,
                     "accepted": false,
                     "accept_timed_out": false,
@@ -1893,13 +1906,14 @@ fn run_inner<W: Write>(
             let accept_out = accept_outcome.map(|o| o.output()).unwrap_or_default();
             let label = if ran_accept { "interrupted" } else { "skipped" };
             let secs = started.elapsed().as_secs();
+            let times = relay_log::format_stage_times(agent_secs, check_secs);
             let repair_note = match current_repair {
                 Some((round, max)) => format!(" (repair {round}/{max})"),
                 None => String::new(),
             };
             let _ = writeln!(
                 w,
-                "stage {stage}  {:<13}{repair_note} {how}, {secs}s, {files} file(s) changed, acceptance: {label}",
+                "stage {stage}  {:<13}{repair_note} {how}, {times}, {files} file(s) changed, acceptance: {label}",
                 f.agent.binary,
             );
             if let Some(log) = log.as_mut() {
@@ -1915,6 +1929,8 @@ fn run_inner<W: Write>(
                     "tool_calls": tool_calls,
                     "last_action": last_action,
                     "secs": secs,
+                    "agent_secs": agent_secs,
+                    "check_secs": check_secs,
                     "files": files,
                     "accepted": false,
                     "accept_timed_out": false,
@@ -2089,9 +2105,10 @@ fn run_inner<W: Write>(
             Some((round, max)) => format!(" (repair {round}/{max})"),
             None => String::new(),
         };
+        let times = relay_log::format_stage_times(agent_secs, check_secs);
         let _ = writeln!(
             w,
-            "stage {stage}  {:<13}{repair_note} {how}, {secs}s, {files} file(s) changed, acceptance: {verdict}{limit_note}",
+            "stage {stage}  {:<13}{repair_note} {how}, {times}, {files} file(s) changed, acceptance: {verdict}{limit_note}",
             f.agent.binary,
         );
         let name = f.agent.binary;
@@ -2178,6 +2195,8 @@ fn run_inner<W: Write>(
                 "tool_calls": tool_calls,
                 "last_action": last_action,
                 "secs": secs,
+                "agent_secs": agent_secs,
+                "check_secs": check_secs,
                 "files": files,
                 "accepted": stage_accepted,
                 "accept_timed_out": accept_timed_out,
@@ -6798,5 +6817,31 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         let stage2 = &run["stages"][1];
         assert_eq!(stage2["repair"], 1);
         assert_eq!(stage2["repair_max"], 2);
+    }
+
+    #[test]
+    fn stage_line_and_record_separate_agent_and_check_times() {
+        let bin = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.accept = "if grep -q fixed state.txt; then sleep 2; exit 0; fi; exit 1".into();
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        let stage1 = text.lines().find(|l| l.starts_with("stage 1")).unwrap();
+        assert!(
+            stage1.contains("agent ") && stage1.contains("check "),
+            "{stage1}"
+        );
+        let s = &crate::relay_log::runs(logs.path())[0]["stages"][0];
+        let secs = s["secs"].as_u64().unwrap();
+        let agent_secs = s["agent_secs"].as_u64().unwrap();
+        let check_secs = s["check_secs"].as_u64().unwrap();
+        assert!(check_secs >= 2, "stage record: {s}");
+        assert!(agent_secs < secs, "stage record: {s}");
     }
 }

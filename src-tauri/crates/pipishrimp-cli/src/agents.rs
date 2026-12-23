@@ -24,6 +24,11 @@ pub fn render<W: Write>(w: &mut W, found: &[Found], probed: bool) -> std::io::Re
         if let Some(models) = f.agent.models {
             writeln!(w, "    models:      {models}")?;
         }
+        if f.agent.unattended.is_some() {
+            writeln!(w, "    relay:       yes, --chain {}", f.agent.binary)?;
+        } else {
+            writeln!(w, "    relay:       not supported")?;
+        }
     }
     let missing: Vec<&str> = KNOWN
         .iter()
@@ -32,6 +37,12 @@ pub fn render<W: Write>(w: &mut W, found: &[Found], probed: bool) -> std::io::Re
         .collect();
     if !missing.is_empty() {
         writeln!(w, "\nNot found: {}", missing.join(", "))?;
+    }
+    if found.iter().any(|f| f.agent.unattended.is_some()) {
+        writeln!(
+            w,
+            "Being listed does not mean signed in; relay uses each tool's own login."
+        )?;
     }
     if !probed && !found.is_empty() {
         writeln!(
@@ -49,6 +60,7 @@ pub fn render_json<W: Write>(w: &mut W, found: &[Found]) -> std::io::Result<()> 
             serde_json::json!({
                 "name": f.agent.name, "binary": f.agent.binary, "path": f.path, "version": f.version,
                 "headless": f.agent.headless, "acp": f.agent.acp, "models": f.agent.models,
+                "relay": f.agent.unattended.is_some(),
             })
         })
         .collect();
@@ -140,8 +152,37 @@ mod tests {
         assert!(
             text.contains("opencode run <prompt>")
                 && text.contains("opencode acp")
+                && text.contains("    relay:       not supported")
                 && text.contains("Not found: claude")
         );
+        assert!(!text.contains("signed in"));
         assert!(text.contains("nothing was run"));
+    }
+
+    #[test]
+    fn render_reports_relay_support_in_text_and_json() {
+        let dir = tempfile::tempdir().unwrap();
+        fake(dir.path(), "claude", "true");
+        fake(dir.path(), "opencode", "true");
+
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, dir.path().as_os_str(), false, false), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("    relay:       yes, --chain claude"));
+        assert!(text.contains("    relay:       not supported"));
+        let signin = text
+            .find("Being listed does not mean signed in; relay uses each tool's own login.")
+            .expect("sign-in note missing when a relay-usable agent was found");
+        let nothing_run = text.find("(nothing was run").unwrap();
+        assert!(signin < nothing_run);
+
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, dir.path().as_os_str(), false, true), 0);
+        let items: Vec<serde_json::Value> = serde_json::from_slice(&out).unwrap();
+        assert_eq!(items.len(), 2);
+        let claude = items.iter().find(|v| v["binary"] == "claude").unwrap();
+        let opencode = items.iter().find(|v| v["binary"] == "opencode").unwrap();
+        assert_eq!(claude["relay"], true);
+        assert_eq!(opencode["relay"], false);
     }
 }

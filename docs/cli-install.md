@@ -384,7 +384,9 @@ Grok, opencode, Cursor Agent, Qwen Code, GitHub Copilot CLI) and, for each, how 
 prompt non-interactively, whether it can run as an ACP server and how it lists its models. The commands come
 from each tool's own `--help`. By default nothing is run, only PATH is searched. `--probe` also runs
 `<tool> --version` (without the credentials of the session you are in; some tools update themselves when
-started), and `--json` prints the list for scripts. This does not start any of them.
+started), and `--json` prints the list for scripts. This does not start any of them. Each entry also says
+whether `pipishrimp relay --chain` can start it (`"relay"` in `--json`). Being listed does not mean the tool
+is signed in; relay uses each tool's own login.
 
 ### Handing a task to those tools: `pipishrimp relay`
 
@@ -430,7 +432,9 @@ build. The median task took 16 minutes, so `--stage-timeout 2400` suits a medium
 
 **Run records.** Every relay is recorded in `relay-runs/<id>/` under the data directory (`PIPI_SHRIMP_DATA_DIR`, else
 the user data directory): `run.json` (task, chain, acceptance command, base commit, branch, a top-level `cautions`
-array, and per stage the agent, how it ended, seconds, files changed, acceptance result). `live.json` exists only
+array, and per stage the agent, how it ended, seconds, files changed, acceptance result). Each stage line shows the
+agent's time and the acceptance check's time separately (`agent 33s, check 302s`, or `agent 33s` when no check was
+started), and `run.json` records `agent_secs` and `check_secs` alongside the total `secs`. `live.json` exists only
 while the agent is running. When the agent stops, relay writes `checking.json` (when it stopped, and the last
 action) and removes `live.json` (a killed relay leaves `live.json` instead). Status says "checking the result"
 during the commit and the acceptance command, and "was doing checking the result (last: …)" if relay was killed
