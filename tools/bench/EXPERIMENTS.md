@@ -711,4 +711,8 @@ Times include the check.
 - **Old run records are a test set.** A reader went through 61 real records. Two runs had finished work that the check rejected: relay adds a commit after every stage, an empty one too, and the check looked at `HEAD~1`. 22 of the 61 checks used `HEAD~1`, and 17 of those passed before any agent had run. Relay now adds no empty commit and gives the check `RELAY_BASE`.
 - **A real usage limit was waited out.** Claude's 5-hour limit ended a job after 79 s. Relay waited until one minute after the reset, started the same task again by itself, and the second try passed in 457 s. Nobody touched it.
 
+- **Checks written first, and seen to fail.** Twenty defects in areas nobody had looked at (a new user, a script that drives relay, security, what happens after acceptance) became 25 expectations, and all 25 failed on the code of that hour. The worst: started from a git alias in a linked worktree, relay inherited `GIT_DIR` and put its commit on the user's branch.
+- **A fix can be worse than the defect.** The first fix for files that differ only in case let the run go on, and a reset then made relay commit one file's content over the other. Before it, the run had just stopped. A reviewer with a Mac at hand found it; the drill on Linux could not.
+- **A closed laptop lid.** The Mac slept from 07:42 on. A check over ssh broke, and relay said "unavailable" rather than "failed". From then on the checks ran detached on the server.
+
 **Limits.** `--resume` has not been tried with a real agent, only with stand-ins. Nothing here was built or run on macOS. The sparse checkout scenario passes on the server's git 2.34 with and without the fix, so it proves nothing there; the git commands were checked on the Mac.

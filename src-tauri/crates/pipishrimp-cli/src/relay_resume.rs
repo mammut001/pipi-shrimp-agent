@@ -607,6 +607,13 @@ pub(crate) fn prepare(
     };
     let old = select_run(root, &req.cwd, &req.run)?;
     let old_id = check_resumable(&old)?;
+    if old["finished"].as_bool() != Some(true) {
+        if let Some((pgid, what)) = relay_log::still_running(&root.join(&old_id)) {
+            return Err(format!(
+                "{old_id}: relay is gone but its {what} is still running and may still change files; stop it first: kill -- -{pgid}"
+            ));
+        }
+    }
     let (start_dir, repo_dir, subdir_override) = locate_repo(&old, &req.cwd, &old_id)?;
     let Some(old_branch) = old["branch"]
         .as_str()

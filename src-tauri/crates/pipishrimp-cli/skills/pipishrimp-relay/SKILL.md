@@ -101,7 +101,8 @@ when the pass needs a look (below).
   blaming an agent or using up the chain. A private
   exit-code marker separates a command exiting 255 from an ssh failure. After the run,
   `refs/heads/relay-check/<run id>` is deleted (best effort); the worktree stays on the host. Remove it with:
-  `ssh <HOST> 'git -C <PATH> worktree remove --force <PATH>-relay-check'`.
+  `ssh <HOST> 'git -C <PATH> worktree remove --force <PATH>-relay-check'`. Git LFS objects are not sent to the check
+  host.
 - **Self-repair:** `--repair <N>` (default 0, at most 5) gives the same agent up to `N` more stages with the
   hand-off packet and check output when it ended normally, changed files, and `--accept` failed. Each round gets
   its own `--stage-timeout`, and logs/status show `repair 1/2`. No repair runs after a timeout, stall, interrupt,
@@ -112,7 +113,8 @@ when the pass needs a look (below).
   `Continue:  pipishrimp relay --resume <id>`. `--resume <RUN>` (id, unique prefix, or `last` for this repo)
   starts a new run from the old branch tip plus any uncommitted changes in the old worktree (committed via a
   temporary index without touching the old worktree or running hooks), keeping the original `base`, task,
-  subdirectory, and option values unless overridden (`PROMPT` is rejected). A clean last stage whose check went
+  subdirectory, and option values unless overridden (`PROMPT` is rejected). If a killed relay left its agent or check
+  running, `--resume` refuses and `relay-status` prints the `kill -- -<pgid>` that stops it. A clean last stage whose check went
   unanswered (host unavailable or interrupted during the check) with nothing carried over and no `preflight`
   value accepts immediately if the check passes; otherwise the chain restarts with a hand-off packet (skipping
   agents still out of usage with a future reset time).
