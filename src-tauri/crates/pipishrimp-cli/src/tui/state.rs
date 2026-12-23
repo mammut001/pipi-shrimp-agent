@@ -2417,7 +2417,8 @@ mod tests {
                 s.apply_event(env(event));
             }
         };
-        run(&mut s, vec![status(INJECTED_STATUS), complete()]);
+        let injected = status(pipishrimp_core::INJECTED_STATUS);
+        run(&mut s, vec![injected, complete()]);
         assert_eq!((s.status.as_deref(), said(&s)), (None, 0));
         run(&mut s, vec![status(cancelled), complete()]);
         assert_eq!((s.status.as_deref(), said(&s)), (None, 1));
