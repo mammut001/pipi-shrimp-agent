@@ -407,34 +407,38 @@ enum Command {
     Doctor,
     /// Run a task through a chain of other coding agents, checking the result after each one
     Relay {
-        /// The task; `-` reads it from stdin
-        prompt: String,
+        /// The task; `-` reads it from stdin (not allowed with `--resume`)
+        #[arg(required_unless_present = "resume", conflicts_with = "resume")]
+        prompt: Option<String>,
+        /// Continue a previous relay run that ended without an accepted result (run id, unique prefix, or `last`)
+        #[arg(long, value_name = "RUN")]
+        resume: Option<String>,
         /// Agents in order, e.g. `agy,cursor-agent` (see `pipishrimp agents`); `agent:model` picks that agent's model, e.g. `agy:gemini-helium-high,claude:claude-sonnet-5-5`
-        #[arg(long, value_delimiter = ',', required = true)]
-        chain: Vec<String>,
+        #[arg(long, value_delimiter = ',', required_unless_present = "resume")]
+        chain: Option<Vec<String>>,
         /// A shell command that exits 0 when the work is right; run by pipishrimp after every stage (in the starting subdirectory, or the worktree root if missing there)
-        #[arg(long)]
-        accept: String,
+        #[arg(long, required_unless_present = "resume")]
+        accept: Option<String>,
         /// Run --accept over ssh in a reusable worktree `<PATH>-relay-check` next to an existing git checkout on HOST (PATH is absolute or relative to the remote home)
         #[arg(long, value_name = "HOST:PATH")]
         accept_host: Option<String>,
-        /// Seconds each run of --accept may take before it is stopped
-        #[arg(long, value_name = "SECS", default_value_t = 600,
+        /// Seconds each run of --accept may take before it is stopped (default 600)
+        #[arg(long, value_name = "SECS",
               value_parser = clap::value_parser!(u64).range(1..))]
-        accept_timeout: u64,
-        /// Seconds each agent may take
-        #[arg(long, default_value_t = 900)]
-        stage_timeout: u64,
-        /// Give the same agent up to N more rounds when it ended normally, changed files, and --accept failed (0..=5)
-        #[arg(long, value_name = "N", default_value_t = 0,
+        accept_timeout: Option<u64>,
+        /// Seconds each agent may take (default 900)
+        #[arg(long)]
+        stage_timeout: Option<u64>,
+        /// Give the same agent up to N more rounds when it ended normally, changed files, and --accept failed (0..=5, default 0)
+        #[arg(long, value_name = "N",
               value_parser = clap::value_parser!(u8).range(0..=5))]
-        repair: u8,
-        /// Stop an agent that has printed no event for this long and is not waiting for a command it started; 0 turns it off
-        #[arg(long, default_value_t = 600)]
-        idle_timeout: u64,
+        repair: Option<u8>,
+        /// Stop an agent that has printed no event for this long and is not waiting for a command it started; 0 turns it off (default 600)
+        #[arg(long)]
+        idle_timeout: Option<u64>,
         /// Untracked paths of your checkout to link into the local worktree only (e.g. `node_modules,.venv`); the agent sees your real copy
         #[arg(long, value_delimiter = ',')]
-        link: Vec<String>,
+        link: Option<Vec<String>>,
         /// When the chain ends without an accepted result and at least one agent ran out of usage with a known reset time, wait for the earliest reset (up to this long in total, e.g. `90m`, `6h`, or seconds; at most two waits) and resume that agent
         #[arg(
             long,
@@ -881,6 +885,7 @@ async fn real_main(cli: Cli) -> i32 {
         },
         Some(Command::Relay {
             prompt,
+            resume,
             chain,
             accept,
             accept_host,
@@ -891,37 +896,75 @@ async fn real_main(cli: Cli) -> i32 {
             link,
             wait_for_limit,
         }) => {
-            let task = if prompt == "-" {
-                let mut text = String::new();
-                let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut text);
-                text
+            use pipishrimp_cli::relay;
+            // Read `-` from stdin before setting up the stop flag and signal handler so Ctrl-C
+            // still ends a relay waiting on stdin.
+            let task = if resume.is_none() {
+                let prompt = prompt.unwrap_or_default();
+                if prompt == "-" {
+                    let mut text = String::new();
+                    let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut text);
+                    text
+                } else {
+                    prompt
+                }
             } else {
-                prompt
+                String::new()
             };
             let path = std::env::var_os("PATH").unwrap_or_default();
-            let opts = pipishrimp_cli::relay::RelayOptions {
-                task,
-                chain,
-                accept,
-                accept_host,
-                accept_timeout: std::time::Duration::from_secs(accept_timeout),
-                stage_timeout: std::time::Duration::from_secs(stage_timeout),
-                repair: usize::from(repair),
-                idle_timeout: (idle_timeout != 0)
-                    .then_some(std::time::Duration::from_secs(idle_timeout)),
-                result_grace: pipishrimp_cli::relay::RESULT_GRACE,
-                repo: std::env::current_dir().unwrap_or_default(),
-                log_root: pipishrimp_cli::relay_log::default_root(),
-                link,
-                wait_for_limit,
-            };
-            let stop = std::sync::Arc::new(pipishrimp_cli::relay::StopFlag::new());
+            let stop = std::sync::Arc::new(relay::StopFlag::new());
             spawn_relay_signal_handler(stop.clone());
-            let code = tokio::task::spawn_blocking(move || {
-                pipishrimp_cli::relay::run_with_stop(&mut std::io::stdout(), &path, &opts, &stop)
-            })
-            .await
-            .unwrap_or(2);
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let log_root = pipishrimp_cli::relay_log::default_root();
+            let code = if let Some(run_ref) = resume {
+                let req = relay::ResumeOptions {
+                    run: run_ref,
+                    cwd,
+                    log_root,
+                    chain,
+                    accept,
+                    accept_host,
+                    accept_timeout: accept_timeout.map(std::time::Duration::from_secs),
+                    stage_timeout: stage_timeout.map(std::time::Duration::from_secs),
+                    repair: repair.map(usize::from),
+                    idle_timeout: idle_timeout
+                        .map(|s| (s != 0).then_some(std::time::Duration::from_secs(s))),
+                    link,
+                    wait_for_limit,
+                };
+                tokio::task::spawn_blocking(move || {
+                    relay::run_resume_with_stop(&mut std::io::stdout(), &path, &req, &stop)
+                })
+                .await
+                .unwrap_or(2)
+            } else {
+                let idle_secs = idle_timeout.unwrap_or(relay::DEFAULT_IDLE_TIMEOUT_SECS);
+                let opts = relay::RelayOptions {
+                    task,
+                    chain: chain.unwrap_or_default(),
+                    accept: accept.unwrap_or_default(),
+                    accept_host,
+                    accept_timeout: std::time::Duration::from_secs(
+                        accept_timeout.unwrap_or(relay::DEFAULT_ACCEPT_TIMEOUT_SECS),
+                    ),
+                    stage_timeout: std::time::Duration::from_secs(
+                        stage_timeout.unwrap_or(relay::DEFAULT_STAGE_TIMEOUT_SECS),
+                    ),
+                    repair: usize::from(repair.unwrap_or(relay::DEFAULT_REPAIR_ROUNDS as u8)),
+                    idle_timeout: (idle_secs != 0)
+                        .then_some(std::time::Duration::from_secs(idle_secs)),
+                    result_grace: relay::RESULT_GRACE,
+                    repo: cwd,
+                    log_root,
+                    link: link.unwrap_or_default(),
+                    wait_for_limit,
+                };
+                tokio::task::spawn_blocking(move || {
+                    relay::run_with_stop(&mut std::io::stdout(), &path, &opts, &stop)
+                })
+                .await
+                .unwrap_or(2)
+            };
             std::process::exit(code);
         }
         Some(Command::RelayClean { days, yes }) => {
@@ -1995,7 +2038,7 @@ mod tests {
             parsed.command,
             Some(Command::Relay {
                 accept_host: None,
-                repair: 0,
+                repair: None,
                 ..
             })
         ));
@@ -2006,7 +2049,7 @@ mod tests {
             parsed.command,
             Some(Command::Relay {
                 accept_host: Some(ref h),
-                repair: 5,
+                repair: Some(5),
                 ..
             }) if h == "build:/srv/repo"
         ));
@@ -2016,6 +2059,72 @@ mod tests {
         let mut negative = base.to_vec();
         negative.extend(["--repair", "-1"]);
         assert!(Cli::try_parse_from(negative).is_err());
+    }
+
+    #[test]
+    fn relay_resume_flags_parse() {
+        let parsed = Cli::try_parse_from(["pipishrimp", "relay", "--resume", "last"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Command::Relay {
+                prompt: None,
+                resume: Some(ref r),
+                chain: None,
+                accept: None,
+                accept_host: None,
+                accept_timeout: None,
+                stage_timeout: None,
+                repair: None,
+                idle_timeout: None,
+                link: None,
+                wait_for_limit: None,
+            }) if r == "last"
+        ));
+        assert!(Cli::try_parse_from(["pipishrimp", "relay", "--resume", "abc", "prompt"]).is_err());
+        assert!(Cli::try_parse_from(["pipishrimp", "relay", "--resume", "abc", "-"]).is_err());
+        assert!(
+            Cli::try_parse_from(["pipishrimp", "relay", "--chain", "agy", "--accept", "true"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["pipishrimp", "relay", "task", "--accept", "true"]).is_err());
+        assert!(Cli::try_parse_from(["pipishrimp", "relay", "task", "--chain", "agy"]).is_err());
+        let parsed = Cli::try_parse_from([
+            "pipishrimp",
+            "relay",
+            "--resume",
+            "abc",
+            "--chain",
+            "agy,claude",
+            "--accept",
+            "cargo test",
+            "--idle-timeout",
+            "0",
+            "--repair",
+            "2",
+            "--link",
+            "node_modules,.venv",
+            "--wait-for-limit",
+            "30m",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Command::Relay {
+                prompt: None,
+                resume: Some(ref r),
+                chain: Some(ref c),
+                accept: Some(ref a),
+                idle_timeout: Some(0),
+                repair: Some(2),
+                link: Some(ref l),
+                wait_for_limit: Some(d),
+                ..
+            }) if r == "abc"
+                && c == &vec!["agy".to_string(), "claude".to_string()]
+                && a == "cargo test"
+                && l == &vec!["node_modules".to_string(), ".venv".to_string()]
+                && d == std::time::Duration::from_secs(30 * 60)
+        ));
     }
 
     /// A bad `run --json` flag combination is exit 2 and still one result record. Plain `run`

@@ -96,6 +96,14 @@ or `Accepted, but check these first:` when the pass needs a look (below).
   usage limit, or no-change round. Works with both local checks and `--accept-host`.
 - **Stopping:** the first Ctrl-C (`SIGINT`) or `SIGTERM` kills the running agent or acceptance command group, keeps
   the worktree and branch, marks the run interrupted, and exits 130 or 143; a second signal quits immediately.
+- **Resuming:** when a run ends without an accepted result and has a record, relay prints
+  `Continue:  pipishrimp relay --resume <id>`. `--resume <RUN>` (id, unique prefix, or `last` for this repo)
+  starts a new run from the old branch tip plus any uncommitted changes in the old worktree (committed via a
+  temporary index without touching the old worktree or running hooks), keeping the original `base`, task,
+  subdirectory, and option values unless overridden (`PROMPT` is rejected). A clean last stage whose check went
+  unanswered (host unavailable or interrupted during the check) with nothing carried over and no `preflight`
+  value accepts immediately if the check passes; otherwise the chain restarts with a hand-off packet (skipping
+  agents still out of usage with a future reset time).
 - **Order:** put the agent with the most free quota first; later agents only run if the earlier ones fail.
 
 ## After the run

@@ -1469,6 +1469,9 @@ pub struct Worktree {
     pub path: PathBuf,
     pub branch: String,
     pub base: String,
+    /// Commit this worktree started on (equals `base` for a fresh run; the old branch tip or
+    /// carry-over commit for a resumed run).
+    pub start: String,
     /// Uncommitted changes in the user's checkout when it was made: the agent cannot see them.
     pub user_uncommitted: usize,
     /// When it was made (Unix seconds): commits older than this are not the agent's.
@@ -1526,7 +1529,45 @@ impl Worktree {
                 dir.display()
             ));
         }
-        let repo = PathBuf::from(top);
+        Self::create_from_with_cancel(dir, &base, &base, cancel)
+    }
+
+    /// Create a worktree on a new branch `relay/<id>` starting at commit `start`, while keeping
+    /// `base` as the diff base for reviews and change detection.
+    pub fn create_from_with_cancel(
+        dir: &Path,
+        start: &str,
+        base: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Worktree, String> {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err("could not create a worktree: cancelled".to_string());
+        }
+        let top = git_checked(dir, &["rev-parse", "--show-toplevel"])
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let is_bare = git_checked(dir, &["rev-parse", "--is-bare-repository"])
+            .is_some_and(|s| s.trim() == "true");
+        let repo_dir = if !top.is_empty() {
+            top
+        } else if is_bare {
+            git_checked(
+                dir,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let is_hex = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit());
+        if repo_dir.is_empty() || !is_hex(start) || !is_hex(base) {
+            return Err(format!(
+                "{} is not a git repository with a commit (external agents work in a git worktree)",
+                dir.display()
+            ));
+        }
+        let repo = PathBuf::from(repo_dir);
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1547,7 +1588,7 @@ impl Worktree {
             "-b",
             &branch,
             &path.to_string_lossy(),
-            &base,
+            start,
         ]);
         // The checkout can fail or be stopped at the limit after the directory exists (a slow
         // LFS smudge, a failing post-checkout hook): then it is half checked out. Clean up.
@@ -1585,12 +1626,17 @@ impl Worktree {
             };
             return Err(format!("could not create a worktree: {why}"));
         }
-        let user_uncommitted = git(&repo, &["status", "--porcelain"]).lines().count();
+        let user_uncommitted = if is_bare {
+            0
+        } else {
+            git(&repo, &["status", "--porcelain"]).lines().count()
+        };
         Ok(Worktree {
             repo,
             path,
             branch,
-            base,
+            base: base.to_string(),
+            start: start.to_string(),
             user_uncommitted,
             created: stamp,
             kept: std::sync::Mutex::new(Vec::new()),
@@ -1652,9 +1698,12 @@ impl Worktree {
 
     /// `git status --porcelain` lines of the worktree (none when git fails).
     pub fn status_lines(&self) -> Vec<String> {
-        git_checked(&self.path, &["status", "--porcelain"])
-            .map(|o| o.lines().map(str::to_string).collect())
-            .unwrap_or_default()
+        git_checked(
+            &self.path,
+            &["status", "--porcelain", "--untracked-files=normal"],
+        )
+        .map(|o| o.lines().map(str::to_string).collect())
+        .unwrap_or_default()
     }
 
     /// Submodules and nested repositories with edits of their own, after a [`Worktree::settle`].
@@ -1883,19 +1932,28 @@ impl Worktree {
         (kept, covered)
     }
 
-    /// `rev` descends from the base and every commit after the base is newer than this worktree.
+    /// `rev` descends from the base and every commit not already on `start` is newer than this
+    /// worktree.
     fn only_new_commits(&self, rev: &str) -> bool {
-        self.descends_from_base(rev)
-            && git(
+        if !self.descends_from_base(rev) {
+            return false;
+        }
+        let before = format!("--before={}", self.created.saturating_sub(1));
+        if self.start == self.base {
+            git(
                 &self.path,
-                &[
-                    "rev-list",
-                    &format!("{}..{rev}", self.base),
-                    &format!("--before={}", self.created.saturating_sub(1)),
-                ],
+                &["rev-list", &format!("{}..{rev}", self.base), &before],
             )
             .trim()
             .is_empty()
+        } else {
+            git(
+                &self.path,
+                &["rev-list", &before, rev, "--not", &self.start, &self.base],
+            )
+            .trim()
+            .is_empty()
+        }
     }
 
     fn is_ancestor(&self, a: &str, b: &str) -> bool {
@@ -4290,5 +4348,36 @@ mod tests {
             r.summary
         );
         assert!(!r.summary.contains("a hook or setting"), "{}", r.summary);
+    }
+
+    #[test]
+    fn worktree_create_from_works_on_bare_repository() {
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("a.txt"), "hello\n").unwrap();
+        git(src.path(), &["init", "-q"]);
+        git(src.path(), &["add", "-A"]);
+        git(src.path(), &["commit", "-q", "-m", "base"]);
+        let sha = git(src.path(), &["rev-parse", "HEAD"]).trim().to_string();
+
+        let bare_parent = tempfile::tempdir().unwrap();
+        let bare = bare_parent.path().join("repo.git");
+        git(
+            bare_parent.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                &src.path().to_string_lossy(),
+                &bare.to_string_lossy(),
+            ],
+        );
+
+        let wt = Worktree::create_from_with_cancel(&bare, &sha, &sha, None).unwrap();
+        assert_eq!(wt.user_uncommitted, 0);
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join("a.txt")).unwrap(),
+            "hello\n"
+        );
+        let _ = std::fs::remove_dir_all(&wt.path);
     }
 }

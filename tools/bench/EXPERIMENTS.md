@@ -665,3 +665,21 @@ The two rows are not a comparison: agy got the five largest jobs (700 to 3,000 c
 **First real job with the released 0.1.14.** "`pipishrimp agents` says which agents relay can use", written on a Mac by agy (gemini-helium-high), checked on the Linux server with `--accept-host`. Accepted on the first stage, two files, exactly the ones allowed; nothing had to be corrected in review. relay reported 335 s. The logs show 33 s of writing and 302 s of the server's first build and 962 tests: the stage time hides which of the two is slow, and it includes the check in the table above as well. Repair, hand-over and waiting were switched on but not needed, so they still have not met a real failure.
 
 **Second real job, fixing that.** Same writer and server: the stage line now says `agent 33s, check 302s`, and `run.json` has `agent_secs` and `check_secs`. Accepted on the first stage, three files, nothing corrected in review. About 98 s of writing and 111 s of checking; the server's check directory was already built, which is why the check took a third of the first one.
+
+**Third real job, a hard one: `relay --resume`.** Continue a run that ended without an accepted result: new branch, the old uncommitted work carried over, the check asked first. The supervisor wrote the task and a drill (stand-in agents, about 5 s) before the first line of code; the drill failed all 21 new expectations on the old binary.
+
+| Round | Task | Stages | Result |
+|---|---|---|---|
+| 1 | the feature, 9 points | agy 517 s, repair 260 s, repair 236 s | accepted, 1489 tests of the two crates |
+| 2 | 18 defects found in review | agy 515 s (out of usage), Claude 347 s | accepted |
+| 3 | 5 smaller ones from the next review | Claude 482 s, much of it waiting for the check of another job | accepted |
+
+Times include the check.
+
+- **Repair met a real failure for the first time, twice in one run.** First two clippy errors, then a unit test that depended on the clock. Both were fixed from the check's output.
+- **So did the hand-over.** In round 2 agy hit its plan's limit in the middle of the work ("Resets in 117h54m"). relay kept what it had written, started Claude on it, and Claude finished in one stage. Nobody was watching. Waiting for a reset still has not met a real limit.
+- **Accepted is not correct.** Round 1 passed 1489 tests and the drill. Three reviewers then reported 23 findings, some of them twice, and a second reader confirmed all 23. The worst: commits left on another branch without a word, files of the test run committed as the agent's work, a second resume that forgot whose usage had run out, and Ctrl-C that no longer ended a relay waiting for its task on stdin. Nine new drill scenarios were written before the repairs; all nine failed on the accepted code.
+- **The repairs needed a review too.** Two more reviewers reported 9 findings on round 2; 7 held (one reported twice). The worst let a half-finished job pass as accepted after the second resume.
+- **Two of the supervisor's own scenarios were too weak**: they passed on the broken code until they were tightened. A new check has to be seen failing first.
+
+**Limits.** One feature, one repository. Reviewers and supervisor are the same model family, so they may share blind spots.

@@ -95,12 +95,14 @@ impl RunLog {
     /// (this run takes the last full slot).
     pub fn create(root: &Path, id: &str, meta: Value) -> Option<RunLog> {
         make_private_dir(root).ok()?;
+        let protect = meta["resumed_from"].as_str().filter(|s| !s.is_empty());
         // The new record is not in the list yet. Reserving its slot keeps a finished backlog
         // within [`MAX_RUN_RECORDS`] after this call. A run that may still be going is kept anyway.
         prune_capped(
             root,
             KEEP_RUNS.saturating_sub(1),
             MAX_RUN_RECORDS.saturating_sub(1),
+            protect,
         );
         let dir = root.join(id.replace('/', "-"));
         make_private_dir(&dir).ok()?;
@@ -127,6 +129,10 @@ impl RunLog {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    pub(crate) fn id(&self) -> Option<&str> {
+        self.run["id"].as_str()
     }
 
     fn save(&self) {
@@ -457,18 +463,18 @@ fn run_json_fresh(dir: &Path) -> bool {
 /// Trim runs past the newest `keep`, up to [`MAX_RUN_RECORDS`]. Relay itself goes through `create`.
 #[cfg(test)]
 fn prune(root: &Path, keep: usize) {
-    prune_capped(root, keep, MAX_RUN_RECORDS);
+    prune_capped(root, keep, MAX_RUN_RECORDS, None);
 }
 
 /// Trim runs past the newest `keep`, and drop finished records at index `cap` and beyond. `create` passes one less
-/// than [`MAX_RUN_RECORDS`] because it is about to add a record.
+/// than [`MAX_RUN_RECORDS`] because it is about to add a record. `protect` is never stripped or deleted.
 ///
 /// A run whose worktree directory is still there keeps `run.json` (with `logs_pruned`) and loses
 /// its logs, so `relay-clean` can still remove the worktree. That record is not deleted while the
 /// worktree exists, except past `cap`. Once the directory is gone, the record goes. Already
 /// stripped records are left alone apart from that check. A run that may still be going is kept
 /// whole, even past `cap`. Only directories that hold a `run.json` are touched.
-fn prune_capped(root: &Path, keep: usize, cap: usize) {
+fn prune_capped(root: &Path, keep: usize, cap: usize, protect: Option<&str>) {
     for (i, old) in runs(root).iter().enumerate() {
         if i < keep {
             continue;
@@ -479,6 +485,9 @@ fn prune_capped(root: &Path, keep: usize, cap: usize) {
         }) else {
             continue;
         };
+        if protect == Some(id) {
+            continue;
+        }
         let dir = root.join(id);
         if !dir.join("run.json").is_file() {
             continue;
@@ -691,7 +700,7 @@ pub(crate) fn repo_name(run: &Value) -> String {
 }
 
 /// The git common directory of `dir`, which all worktrees of one repository share.
-fn common_dir(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn common_dir(dir: &Path) -> Option<PathBuf> {
     if !dir.is_dir() {
         return None;
     }
@@ -894,6 +903,9 @@ pub fn show<W: Write>(
         r["id"].as_str().unwrap_or("?"),
         result_word(r)
     );
+    if let Some(from) = r["resumed_from"].as_str().filter(|s| !s.is_empty()) {
+        let _ = writeln!(w, "resumed from {}", one_line(from, 200));
+    }
     let _ = writeln!(
         w,
         "task     {}",
@@ -2412,5 +2424,82 @@ mod tests {
         );
         assert!(!stage3.contains("agent "), "{stage3}");
         assert!(!stage3.contains("check "), "{stage3}");
+    }
+
+    #[test]
+    fn create_never_prunes_or_strips_resumed_from_record() {
+        // Case 1: old run WITH worktree at index >= KEEP_RUNS must not have its logs stripped.
+        let root1 = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let mut target_with_wt = RunLog::create(
+            root1.path(),
+            "relay/0-0-1",
+            json!({ "task": "old with wt", "worktree": wt.path().display().to_string() }),
+        )
+        .unwrap();
+        target_with_wt.set("started", json!(1));
+        target_with_wt.stage(1, "agent out", "", "accept out", json!({ "agent": "agy" }));
+        target_with_wt.finish(false);
+        // 29 fillers + target = KEEP_RUNS runs; creating the next run puts target at index >= keep.
+        for i in 0..KEEP_RUNS.saturating_sub(1) {
+            let mut l = RunLog::create(
+                root1.path(),
+                &format!("relay/1-0-{i}"),
+                json!({ "task": "filler", "worktree": "/no/such/wt" }),
+            )
+            .unwrap();
+            l.set("started", json!(100 + i as u64));
+            l.finish(false);
+        }
+        let _r1 = RunLog::create(
+            root1.path(),
+            "relay/2-0-1",
+            json!({
+                "task": "resume 1",
+                "resumed_from": "relay-0-0-1",
+                "worktree": "/no/such/wt",
+            }),
+        )
+        .unwrap();
+        let kept_with_wt: Value = serde_json::from_str(
+            &std::fs::read_to_string(root1.path().join("relay-0-0-1/run.json")).unwrap(),
+        )
+        .unwrap();
+        assert_ne!(kept_with_wt["logs_pruned"].as_bool(), Some(true));
+        assert!(root1.path().join("relay-0-0-1/stage1.agent.log").is_file());
+
+        // Case 2: old run WITHOUT worktree at index >= KEEP_RUNS must not be deleted.
+        let root2 = tempfile::tempdir().unwrap();
+        let mut target_no_wt = RunLog::create(
+            root2.path(),
+            "relay/0-0-2",
+            json!({ "task": "old without wt", "worktree": "/no/such/wt" }),
+        )
+        .unwrap();
+        target_no_wt.set("started", json!(2));
+        target_no_wt.stage(1, "agent out", "", "accept out", json!({ "agent": "agy" }));
+        target_no_wt.finish(false);
+        for i in 0..KEEP_RUNS.saturating_sub(1) {
+            let mut l = RunLog::create(
+                root2.path(),
+                &format!("relay/1-0-{i}"),
+                json!({ "task": "filler", "worktree": "/no/such/wt" }),
+            )
+            .unwrap();
+            l.set("started", json!(100 + i as u64));
+            l.finish(false);
+        }
+        let _r2 = RunLog::create(
+            root2.path(),
+            "relay/2-0-2",
+            json!({
+                "task": "resume 2",
+                "resumed_from": "relay-0-0-2",
+                "worktree": "/no/such/wt",
+            }),
+        )
+        .unwrap();
+        assert!(root2.path().join("relay-0-0-2/run.json").is_file());
+        assert!(root2.path().join("relay-0-0-2/stage1.agent.log").is_file());
     }
 }

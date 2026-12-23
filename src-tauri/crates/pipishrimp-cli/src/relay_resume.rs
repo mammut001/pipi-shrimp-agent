@@ -1,0 +1,1084 @@
+//! Resume logic for `pipishrimp relay --resume <RUN>`.
+//!
+//! A resumed run is always a brand-new run with its own id, branch, worktree and record. The old
+//! run's branch, worktree (files and index) and record are only read.
+
+use super::{
+    ExhaustedAgent, PreviousRun, RelayOptions, ResumeOptions, WaitClock,
+    DEFAULT_ACCEPT_TIMEOUT_SECS, DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_REPAIR_ROUNDS,
+    DEFAULT_STAGE_TIMEOUT_SECS, RESULT_GRACE,
+};
+use crate::relay_log;
+use pipishrimp_core::external::{run_limited, tail, Outcome};
+use serde_json::Value;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+pub(crate) struct LastStageInfo {
+    pub name: String,
+    pub stdout: String,
+    pub stderr: String,
+    pub clean_finish: bool,
+    pub out_of_usage: bool,
+}
+
+pub(crate) struct ResumePlan {
+    pub old_id: String,
+    pub repo_dir: PathBuf,
+    pub old_branch: String,
+    pub old_tip: String,
+    pub old_worktree: Option<PathBuf>,
+    pub original_base: String,
+    pub subdir_override: Option<String>,
+    pub can_accept_without_agent_base: bool,
+    pub has_stage: bool,
+    pub last_stage: Option<LastStageInfo>,
+    pub exhausted: HashMap<String, ExhaustedAgent>,
+    pub ended_out_of_usage: Option<(String, String, Option<i64>)>,
+    pub out_of_usage_passed: bool,
+    pub adopted_candidates: Vec<String>,
+}
+
+impl ResumePlan {
+    pub(crate) fn make_previous(&self, accept_passed: bool) -> PreviousRun {
+        match &self.last_stage {
+            Some(last) => PreviousRun {
+                name: last.name.clone(),
+                outcome: Outcome {
+                    exit: Some(if last.clean_finish { 0 } else { 1 }),
+                    stdout: last.stdout.clone(),
+                    stderr: last.stderr.clone(),
+                    timed_out: false,
+                    cancelled: false,
+                    stalled: false,
+                },
+                no_claim: !last.clean_finish,
+                out_of_usage: last.out_of_usage,
+                accept_passed,
+            },
+            None => PreviousRun {
+                name: format!("previous run {}", self.old_id),
+                outcome: Outcome {
+                    exit: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    timed_out: false,
+                    cancelled: false,
+                    stalled: false,
+                },
+                no_claim: true,
+                out_of_usage: false,
+                accept_passed,
+            },
+        }
+    }
+}
+
+pub(crate) struct CarryOver {
+    pub start_commit: String,
+    pub carried_over: bool,
+    pub notes: Vec<String>,
+}
+
+fn git_ok(dir: &Path, args: &[&str]) -> Option<String> {
+    let mut c = Command::new("git");
+    c.current_dir(dir).stdin(Stdio::null()).args(args);
+    let o = run_limited(c, Duration::from_secs(60), None).ok()?;
+    (o.exit == Some(0) && !o.timed_out && !o.stalled).then_some(o.stdout)
+}
+
+fn git_ok_no_optional_locks(dir: &Path, args: &[&str]) -> Option<String> {
+    let mut c = Command::new("git");
+    c.current_dir(dir)
+        .stdin(Stdio::null())
+        .arg("--no-optional-locks")
+        .args(args);
+    let o = run_limited(c, Duration::from_secs(60), None).ok()?;
+    (o.exit == Some(0) && !o.timed_out && !o.stalled).then_some(o.stdout)
+}
+
+fn is_hex_sha(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn select_run(root: &Path, cwd: &Path, which: &str) -> Result<Value, String> {
+    let mut all =
+        relay_log::try_runs(root).map_err(|e| format!("cannot read {}: {e}", root.display()))?;
+    if which == "last" {
+        let mut here = relay_log::Here::new(cwd);
+        if !here.in_git() {
+            return Err("--resume last needs a git repository".to_string());
+        }
+        all.retain(|r| here.owns(r));
+        if all.is_empty() {
+            return Err("no relay run recorded for this repository".to_string());
+        }
+    }
+    match relay_log::pick_run(&all, which) {
+        relay_log::RunPick::One(r) => Ok(r.clone()),
+        relay_log::RunPick::None => Err(format!("no run matches `{which}`")),
+        relay_log::RunPick::Many => Err(format!("`{which}` matches more than one run")),
+    }
+}
+
+fn check_resumable(old: &Value) -> Result<String, String> {
+    let old_id = old["id"].as_str().unwrap_or("?").to_string();
+    let finished = old["finished"].as_bool() == Some(true);
+    let interrupted = relay_log::is_interrupted(old);
+    if !finished && !interrupted {
+        match relay_log::alive(old) {
+            Some(true) => return Err(format!("{old_id} is still running")),
+            None => {
+                return Err(format!(
+                    "{old_id} cannot be shown to have stopped (no process info)"
+                ));
+            }
+            Some(false) => {}
+        }
+    }
+    if finished && old["accepted"].as_bool() == Some(true) {
+        let branch = old["branch"].as_str().unwrap_or("?");
+        return Err(format!(
+            "{old_id} was already accepted; merge it with: git merge {branch}"
+        ));
+    }
+    Ok(old_id)
+}
+
+fn recorded_common_dir(old: &Value) -> Option<PathBuf> {
+    if let Some(g) = old["git_dir"].as_str().filter(|s| !s.is_empty()) {
+        if let Ok(canon) = Path::new(g).canonicalize() {
+            if canon.is_dir() {
+                return Some(canon);
+            }
+        }
+    }
+    old["worktree"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .and_then(|w| relay_log::common_dir(Path::new(w)))
+}
+
+fn main_worktree_dir(dir: &Path) -> Option<PathBuf> {
+    let text = git_ok(dir, &["worktree", "list", "--porcelain"])?;
+    let mut current_path: Option<PathBuf> = None;
+    let mut is_bare = false;
+    for line in text.lines() {
+        if line.is_empty() {
+            if let Some(path) = current_path.take() {
+                if !is_bare && path.is_dir() {
+                    return Some(path);
+                }
+            }
+            is_bare = false;
+        } else if let Some(p) = line.strip_prefix("worktree ") {
+            current_path = Some(PathBuf::from(p));
+        } else if line == "bare" {
+            is_bare = true;
+        }
+    }
+    if let Some(path) = current_path {
+        if !is_bare && path.is_dir() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn recorded_subdir(old: &Value) -> Option<String> {
+    old["subdir"]
+        .as_str()
+        .map(|s| s.trim_end_matches('/').to_string())
+}
+
+/// Returns `(start_dir, repo_dir, subdir_override)`.
+fn locate_repo(
+    old: &Value,
+    cwd: &Path,
+    old_id: &str,
+) -> Result<(PathBuf, PathBuf, Option<String>), String> {
+    let old_sub = recorded_subdir(old);
+    let expected_common = recorded_common_dir(old);
+    if let Some(repo_str) = old["repo"].as_str().filter(|s| !s.is_empty()) {
+        let old_repo = PathBuf::from(repo_str);
+        if old_repo.is_dir() {
+            if let Some(actual) = relay_log::common_dir(&old_repo) {
+                let matches = expected_common.as_ref().is_none_or(|exp| *exp == actual);
+                if matches {
+                    return Ok((old_repo.clone(), old_repo, old_sub));
+                }
+            }
+        }
+    }
+    let Some(expected) = expected_common else {
+        return Err(format!("repository for {old_id} cannot be found"));
+    };
+    if cwd.is_dir() && relay_log::common_dir(cwd).as_ref() == Some(&expected) {
+        return Ok((cwd.to_path_buf(), cwd.to_path_buf(), old_sub));
+    }
+    let fallback = main_worktree_dir(&expected)
+        .or_else(|| {
+            old["worktree"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir() && relay_log::common_dir(p).as_ref() == Some(&expected))
+        })
+        .or_else(|| expected.is_dir().then_some(expected));
+    match fallback {
+        Some(path) => Ok((path.clone(), path, old_sub)),
+        None => Err(format!("repository for {old_id} cannot be found")),
+    }
+}
+
+fn merge_options(
+    old: &Value,
+    req: &ResumeOptions,
+    start_dir: PathBuf,
+) -> Result<RelayOptions, String> {
+    let old_id = old["id"].as_str().unwrap_or(&req.run);
+    let task = old["task"]
+        .as_str()
+        .ok_or_else(|| format!("{old_id} has no task recorded"))?
+        .to_string();
+    let chain = req.chain.clone().unwrap_or_else(|| {
+        old["chain"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    let accept = match &req.accept {
+        Some(a) => a.clone(),
+        None => old["accept"]
+            .as_str()
+            .ok_or_else(|| format!("{old_id} has no --accept command recorded"))?
+            .to_string(),
+    };
+    let accept_host = req.accept_host.clone().or_else(|| {
+        old["accept_host"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    let accept_timeout = req.accept_timeout.unwrap_or_else(|| {
+        Duration::from_secs(
+            old["accept_timeout"]
+                .as_u64()
+                .filter(|&n| n >= 1)
+                .unwrap_or(DEFAULT_ACCEPT_TIMEOUT_SECS),
+        )
+    });
+    let stage_timeout = req.stage_timeout.unwrap_or_else(|| {
+        Duration::from_secs(
+            old["stage_timeout"]
+                .as_u64()
+                .unwrap_or(DEFAULT_STAGE_TIMEOUT_SECS),
+        )
+    });
+    let repair = req.repair.unwrap_or_else(|| {
+        old["repair"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(DEFAULT_REPAIR_ROUNDS)
+    });
+    let idle_timeout = match req.idle_timeout {
+        Some(explicit) => explicit,
+        None => match old.get("idle_timeout") {
+            None => Some(Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)),
+            Some(v) if v.is_null() => None,
+            Some(v) => v
+                .as_u64()
+                .and_then(|s| (s != 0).then_some(Duration::from_secs(s))),
+        },
+    };
+    let link = req.link.clone().unwrap_or_else(|| {
+        old["link"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    let wait_for_limit = req
+        .wait_for_limit
+        .or_else(|| old["wait_for_limit"].as_u64().map(Duration::from_secs));
+    Ok(RelayOptions {
+        task,
+        chain,
+        accept,
+        accept_host,
+        accept_timeout,
+        stage_timeout,
+        repair,
+        idle_timeout,
+        result_grace: RESULT_GRACE,
+        repo: start_dir,
+        log_root: req.log_root.clone(),
+        link,
+        wait_for_limit,
+    })
+}
+
+fn is_clean_normal_stage(stage: &Value) -> bool {
+    let not_result_error = match stage.get("result_error").and_then(Value::as_bool) {
+        Some(b) => !b,
+        None => stage["how"].as_str() == Some("finished"),
+    };
+    stage["exit"].as_i64() == Some(0)
+        && stage["timed_out"].as_bool() != Some(true)
+        && stage["stalled"].as_bool() != Some(true)
+        && stage["ended_early"].as_bool() != Some(true)
+        && not_result_error
+        && stage["how"].as_str() != Some("ended with an error result")
+        && stage["out_of_usage"].as_bool() != Some(true)
+        && stage["usage_limit"].is_null()
+}
+
+fn only_acceptance_unanswered(stage: &Value) -> bool {
+    let settled_ok = !matches!(
+        stage["settled"].as_str(),
+        Some(s)
+            if s.starts_with("UserBranch")
+                || s.starts_with("Unrelated")
+                || s.starts_with("CommitFailed")
+                || s == "Skipped"
+    );
+    let host_unavailable = stage["accept_unavailable"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty());
+    let interrupted_during_accept = stage["interrupted"].as_bool() == Some(true)
+        && (stage["how"]
+            .as_str()
+            .is_some_and(|h| h.ends_with("(acceptance interrupted)"))
+            || stage["check_secs"].as_u64().is_some());
+    settled_ok
+        && stage["accepted"].as_bool() != Some(true)
+        && stage["accept_timed_out"].as_bool() != Some(true)
+        && (host_unavailable || interrupted_during_accept)
+}
+
+fn can_accept_without_agent_base(old: &Value, effective_old: &Value, accept: &str) -> bool {
+    let same_accept = effective_old["accept"].as_str() == Some(accept);
+    let no_preflight = old.get("preflight").is_none_or(Value::is_null)
+        && effective_old.get("preflight").is_none_or(Value::is_null);
+    let Some(last) = effective_old["stages"].as_array().and_then(|s| s.last()) else {
+        return false;
+    };
+    same_accept && no_preflight && is_clean_normal_stage(last) && only_acceptance_unanswered(last)
+}
+
+/// Follow `resumed_from` while a resumed run has no stages of its own, reporting whether any
+/// intermediate run carried over uncommitted changes.
+fn effective_origin(root: &Path, old: &Value, old_id: &str) -> (Value, bool) {
+    let mut cur = old.clone();
+    let mut carried_between = false;
+    let mut seen = HashSet::new();
+    seen.insert(old_id.to_string());
+    while cur["stages"].as_array().is_none_or(|s| s.is_empty()) {
+        if cur["carried_over"].as_bool() == Some(true) {
+            carried_between = true;
+        }
+        let Some(parent_id) = cur["resumed_from"]
+            .as_str()
+            .filter(|s| !s.is_empty() && !s.contains('/') && *s != "." && *s != "..")
+        else {
+            break;
+        };
+        if !seen.insert(parent_id.to_string()) {
+            break;
+        }
+        let Ok(text) = std::fs::read_to_string(root.join(parent_id).join("run.json")) else {
+            break;
+        };
+        let Ok(parent) = serde_json::from_str::<Value>(&text) else {
+            break;
+        };
+        cur = parent;
+    }
+    (cur, carried_between)
+}
+
+/// Walk all stages in order like the live relay loop: set by an out-of-usage stage, cleared by a
+/// clean finish. A resumed run starts from the `usage_guard` it recorded.
+fn replay_out_of_usage(
+    stages: &[Value],
+    old_out_of_usage: Option<&Value>,
+    guard: Option<&Value>,
+) -> (Option<(String, String, Option<i64>)>, bool) {
+    let guard = guard.filter(|v| v.is_object());
+    let mut ended: Option<(String, String, Option<i64>)> = guard.map(|g| {
+        (
+            g["agent"].as_str().unwrap_or("?").to_string(),
+            g["message"]
+                .as_str()
+                .unwrap_or("usage limit reached")
+                .to_string(),
+            g["resets_at"].as_i64(),
+        )
+    });
+    let mut passed = guard.is_some_and(|g| g["passed"].as_bool() == Some(true));
+    for s in stages {
+        if s["out_of_usage"].as_bool() == Some(true) {
+            let agent = s["agent"].as_str().unwrap_or("?").to_string();
+            let message = s["usage_limit"]
+                .as_str()
+                .unwrap_or("usage limit reached")
+                .to_string();
+            let resets_at = s["resets_at"].as_i64();
+            ended = Some((agent, message, resets_at));
+            passed = s["accepted"].as_bool() == Some(true);
+        } else if is_clean_normal_stage(s) {
+            ended = None;
+            passed = false;
+        }
+    }
+    if let Some((agent, message, resets_at)) = &mut ended {
+        if let Some(meta) = old_out_of_usage.filter(|v| v.is_object()) {
+            if *agent == "?" {
+                if let Some(a) = meta["agent"].as_str() {
+                    *agent = a.to_string();
+                }
+            }
+            if *message == "usage limit reached" {
+                if let Some(m) = meta["message"].as_str() {
+                    *message = m.to_string();
+                }
+            }
+            if resets_at.is_none() {
+                *resets_at = meta["resets_at"].as_i64();
+            }
+        }
+    }
+    (ended, passed)
+}
+
+fn adopted_candidates(old: &Value, effective_old: &Value) -> Vec<String> {
+    let source = if old.get("adopted").is_some_and(Value::is_array) {
+        old["adopted"].as_array()
+    } else {
+        effective_old["adopted"].as_array()
+    };
+    let mut out = Vec::new();
+    for v in source.into_iter().flatten() {
+        if let Some(name) = v.as_str().filter(|s| !s.is_empty()) {
+            if !out.iter().any(|existing: &String| existing == name) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Keep only recorded agent branches that still exist and whose tip is an ancestor of
+/// `start_commit`.
+pub(crate) fn filter_adopted(
+    repo_dir: &Path,
+    start_commit: &str,
+    candidates: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for name in candidates {
+        let branch_ref = format!("refs/heads/{name}");
+        if git_ok(repo_dir, &["rev-parse", "--verify", "--quiet", &branch_ref]).is_none() {
+            continue;
+        }
+        if git_ok(
+            repo_dir,
+            &["merge-base", "--is-ancestor", &branch_ref, start_commit],
+        )
+        .is_some()
+        {
+            out.push(name.clone());
+        }
+    }
+    out
+}
+
+fn read_old_stage_log(old_log_dir: &Path, stage: &Value) -> (String, String) {
+    let Some(name) = stage["agent_log"]
+        .as_str()
+        .filter(|s| !s.is_empty() && !s.contains('/') && *s != "." && *s != "..")
+    else {
+        return (String::new(), String::new());
+    };
+    let Ok(text) = std::fs::read_to_string(old_log_dir.join(name)) else {
+        return (String::new(), String::new());
+    };
+    match text.split_once("\n--- stderr ---\n") {
+        Some((out, err)) => (out.to_string(), err.to_string()),
+        None => (text, String::new()),
+    }
+}
+
+fn chain_binary_name(entry: &str) -> &str {
+    match entry.split_once(':') {
+        Some((name, _)) => name.trim(),
+        None => entry.trim(),
+    }
+}
+
+fn seed_exhausted(
+    old: &Value,
+    effective_old: &Value,
+    chain: &[String],
+    now: i64,
+) -> HashMap<String, ExhaustedAgent> {
+    let mut out = HashMap::new();
+    let source = if old.get("exhausted").is_some_and(Value::is_object) {
+        old["exhausted"].as_object()
+    } else if effective_old.get("exhausted").is_some_and(Value::is_object) {
+        effective_old["exhausted"].as_object()
+    } else {
+        None
+    };
+    if let Some(map) = source {
+        for (binary, val) in map {
+            let Some(resets_at) = val.as_i64().filter(|&t| t > now) else {
+                continue;
+            };
+            let chain_index = chain.iter().position(|e| chain_binary_name(e) == binary);
+            out.insert(
+                binary.to_string(),
+                ExhaustedAgent {
+                    chain_index,
+                    resets_at: Some(resets_at),
+                },
+            );
+        }
+        return out;
+    }
+    let mut last_by_agent: HashMap<&str, &Value> = HashMap::new();
+    for s in effective_old["stages"].as_array().into_iter().flatten() {
+        if let Some(agent) = s["agent"].as_str().filter(|a| !a.is_empty()) {
+            last_by_agent.insert(agent, s);
+        }
+    }
+    for (binary, stage) in last_by_agent {
+        if stage["out_of_usage"].as_bool() != Some(true) {
+            continue;
+        }
+        let Some(resets_at) = stage["resets_at"].as_i64().filter(|&t| t > now) else {
+            continue;
+        };
+        let chain_index = chain.iter().position(|e| chain_binary_name(e) == binary);
+        out.insert(
+            binary.to_string(),
+            ExhaustedAgent {
+                chain_index,
+                resets_at: Some(resets_at),
+            },
+        );
+    }
+    out
+}
+
+pub(crate) fn prepare(
+    req: &ResumeOptions,
+    clock: &WaitClock<'_>,
+) -> Result<(RelayOptions, ResumePlan), String> {
+    let Some(root) = req.log_root.as_deref() else {
+        return Err("no data directory available (set PIPI_SHRIMP_DATA_DIR)".to_string());
+    };
+    let old = select_run(root, &req.cwd, &req.run)?;
+    let old_id = check_resumable(&old)?;
+    let (start_dir, repo_dir, subdir_override) = locate_repo(&old, &req.cwd, &old_id)?;
+    let Some(old_branch) = old["branch"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return Err(format!("branch for {old_id} is not recorded"));
+    };
+    let branch_ref = format!("refs/heads/{old_branch}");
+    let Some(old_tip) = git_ok(
+        &repo_dir,
+        &["rev-parse", "--verify", "--quiet", &branch_ref],
+    )
+    .map(|s| s.trim().to_string())
+    .filter(|s| is_hex_sha(s)) else {
+        return Err(format!("branch {old_branch} for {old_id} no longer exists"));
+    };
+    let Some(original_base) = old["base"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| is_hex_sha(s))
+        .map(str::to_string)
+    else {
+        return Err(format!("{old_id} has no base commit recorded"));
+    };
+    let opts = merge_options(&old, req, start_dir)?;
+    let old_worktree = old["worktree"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let (effective_old, carried_between) = effective_origin(root, &old, &old_id);
+    let effective_id = effective_old["id"].as_str().unwrap_or(&old_id);
+    let effective_log_dir = root.join(effective_id);
+    let stages = effective_old["stages"].as_array().map(Vec::as_slice);
+    let has_stage = stages.is_some_and(|s| !s.is_empty());
+    let last_stage = stages.and_then(|s| s.last()).map(|s| {
+        let name = s["agent"].as_str().unwrap_or("previous agent").to_string();
+        let (stdout, stderr) = read_old_stage_log(&effective_log_dir, s);
+        let clean_finish = is_clean_normal_stage(s);
+        let out_of_usage = s["out_of_usage"].as_bool() == Some(true);
+        LastStageInfo {
+            name,
+            stdout,
+            stderr,
+            clean_finish,
+            out_of_usage,
+        }
+    });
+    let (ended_out_of_usage, replayed_passed) = replay_out_of_usage(
+        stages.unwrap_or(&[]),
+        effective_old.get("out_of_usage"),
+        effective_old.get("usage_guard"),
+    );
+    // A pass of another command says nothing about this one.
+    let out_of_usage_passed =
+        replayed_passed && effective_old["accept"].as_str() == Some(opts.accept.as_str());
+    let exhausted = seed_exhausted(&old, &effective_old, &opts.chain, (clock.now_secs)());
+    let can_accept =
+        !carried_between && can_accept_without_agent_base(&old, &effective_old, &opts.accept);
+    let adopted = adopted_candidates(&old, &effective_old);
+    let plan = ResumePlan {
+        old_id,
+        repo_dir,
+        old_branch,
+        old_tip,
+        old_worktree,
+        original_base,
+        subdir_override,
+        can_accept_without_agent_base: can_accept,
+        has_stage,
+        last_stage,
+        exhausted,
+        ended_out_of_usage,
+        out_of_usage_passed,
+        adopted_candidates: adopted,
+    };
+    Ok((opts, plan))
+}
+
+fn parse_porcelain_z(text: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    let mut iter = text.split('\0');
+    while let Some(entry) = iter.next() {
+        let bytes = entry.as_bytes();
+        if bytes.len() < 4 || bytes[2] != b' ' || !entry.is_char_boundary(3) {
+            continue;
+        }
+        let xy = &entry[..2];
+        let path = &entry[3..];
+        if xy.starts_with('R') || xy.starts_with('C') || bytes[1] == b'R' || bytes[1] == b'C' {
+            let _ = iter.next();
+        }
+        out.push((xy, path));
+    }
+    out
+}
+
+fn is_unmerged_xy(xy: &str) -> bool {
+    matches!(xy, "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU")
+}
+
+fn tracked_gitlinks(dir: &Path) -> BTreeSet<String> {
+    let Some(out) = git_ok_no_optional_locks(dir, &["ls-files", "--stage", "-z"]) else {
+        return BTreeSet::new();
+    };
+    let mut links = BTreeSet::new();
+    for entry in out.split('\0') {
+        if let Some((meta, path)) = entry.split_once('\t') {
+            if meta.starts_with("160000 ") && !path.is_empty() {
+                links.insert(path.trim_end_matches('/').to_string());
+            }
+        }
+    }
+    links
+}
+
+fn staged_new_gitlinks(dir: &Path, tmp_index: &Path, old_tip: &str) -> BTreeSet<String> {
+    let mut c = Command::new("git");
+    c.current_dir(dir)
+        .stdin(Stdio::null())
+        .arg("--no-optional-locks")
+        .env("GIT_INDEX_FILE", tmp_index)
+        .args([
+            "diff",
+            "--cached",
+            "--raw",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+            old_tip,
+        ]);
+    let Ok(o) = run_limited(c, Duration::from_secs(60), None) else {
+        return BTreeSet::new();
+    };
+    if o.exit != Some(0) || o.timed_out || o.stalled {
+        return BTreeSet::new();
+    }
+    parse_new_gitlinks(&o.stdout)
+}
+
+/// Gitlinks added or changed between `base` and `tip` that are repositories in `dir`.
+fn committed_gitlinks(dir: &Path, base: &str, tip: &str) -> BTreeSet<String> {
+    let args = [
+        "diff",
+        "--raw",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "-z",
+        base,
+        tip,
+    ];
+    let mut links = git_ok_no_optional_locks(dir, &args)
+        .map(|out| parse_new_gitlinks(&out))
+        .unwrap_or_default();
+    links.retain(|path| dir.join(path).join(".git").exists());
+    links
+}
+
+/// Paths that are gitlinks on the new side of `git diff --raw --no-renames -z` output.
+fn parse_new_gitlinks(raw: &str) -> BTreeSet<String> {
+    let mut links = BTreeSet::new();
+    let mut iter = raw.split('\0');
+    while let Some(meta) = iter.next() {
+        if !meta.starts_with(':') {
+            continue;
+        }
+        let Some(path) = iter.next() else {
+            break;
+        };
+        let fields: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+        if fields.len() >= 5 && fields[1] == "160000" && !fields[4].starts_with('D') {
+            links.insert(path.trim_end_matches('/').to_string());
+        }
+    }
+    links
+}
+
+fn push_carry_notes(
+    notes: &mut Vec<String>,
+    old_wt: &Path,
+    nested: &BTreeSet<String>,
+    unmerged: &BTreeSet<String>,
+) {
+    for path in nested {
+        notes.push(format!(
+            "note: {path} is a submodule or nested repository in {}; its contents/edits cannot be carried over",
+            old_wt.display()
+        ));
+    }
+    if !unmerged.is_empty() {
+        let names: Vec<&str> = unmerged.iter().map(String::as_str).collect();
+        notes.push(format!(
+            "note: old worktree {} had an unfinished merge; these files may hold conflict markers: {}",
+            old_wt.display(),
+            names.join(", ")
+        ));
+    }
+}
+
+/// Snapshot uncommitted changes (staged, modified, deleted, untracked; not ignored) in the old
+/// worktree as one commit on top of `plan.old_tip` without touching the old worktree's files,
+/// index, branch, or running any git hooks.
+pub(crate) fn carry_over_commit(plan: &ResumePlan) -> Result<CarryOver, String> {
+    let Some(old_wt) = plan.old_worktree.as_deref().filter(|p| p.is_dir()) else {
+        return Ok(CarryOver {
+            start_commit: plan.old_tip.clone(),
+            carried_over: false,
+            notes: Vec::new(),
+        });
+    };
+    let Some(head_raw) = git_ok_no_optional_locks(old_wt, &["rev-parse", "--abbrev-ref", "HEAD"])
+    else {
+        return Ok(CarryOver {
+            start_commit: plan.old_tip.clone(),
+            carried_over: false,
+            notes: vec![format!(
+                "note: old worktree {} could not be read; its uncommitted changes were not carried over",
+                old_wt.display()
+            )],
+        });
+    };
+    let head_ref = head_raw.trim();
+    if head_ref != plan.old_branch {
+        let is_detached = head_ref == "HEAD";
+        let head_sha = if is_detached {
+            git_ok_no_optional_locks(old_wt, &["rev-parse", "HEAD"])
+                .map(|s| s.trim().to_string())
+                .filter(|s| is_hex_sha(s))
+        } else {
+            None
+        };
+        let target = if is_detached {
+            head_sha.as_deref().unwrap_or("HEAD")
+        } else {
+            head_ref
+        };
+        let count = git_ok_no_optional_locks(
+            old_wt,
+            &["rev-list", "--count", &format!("{}..HEAD", plan.old_tip)],
+        )
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+        let status_opt = git_ok_no_optional_locks(
+            old_wt,
+            &[
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                "--ignore-submodules=none",
+            ],
+        );
+        let mut notes = Vec::new();
+        if count > 0 {
+            let word = if count == 1 { "commit" } else { "commits" };
+            let what = if is_detached {
+                format!("detached commit {target}")
+            } else {
+                format!("branch {target}")
+            };
+            notes.push(format!(
+                "note: old worktree {} has {what} checked out with {count} {word} not on {}; get them with: git merge {target}",
+                old_wt.display(),
+                plan.old_branch
+            ));
+        }
+        match status_opt {
+            Some(s) if !s.trim().is_empty() => {
+                let what = if is_detached {
+                    format!("detached commit {target}")
+                } else {
+                    head_ref.to_string()
+                };
+                notes.push(format!(
+                    "note: old worktree {} has {what} checked out instead of {}; its uncommitted changes were not carried over",
+                    old_wt.display(),
+                    plan.old_branch
+                ));
+            }
+            None => {
+                notes.push(format!(
+                    "note: old worktree {} could not be checked for uncommitted changes",
+                    old_wt.display()
+                ));
+            }
+            Some(_) => {}
+        }
+        return Ok(CarryOver {
+            start_commit: plan.old_tip.clone(),
+            carried_over: false,
+            notes,
+        });
+    }
+    let status_full = git_ok_no_optional_locks(
+        old_wt,
+        &[
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+        ],
+    )
+    .ok_or_else(|| {
+        format!(
+            "could not check status of old worktree {}",
+            old_wt.display()
+        )
+    })?;
+    // A nested repository an earlier stage committed leaves the worktree clean.
+    let mut nested = committed_gitlinks(old_wt, &plan.original_base, &plan.old_tip);
+    if status_full.is_empty() {
+        let mut notes = Vec::new();
+        push_carry_notes(&mut notes, old_wt, &nested, &BTreeSet::new());
+        return Ok(CarryOver {
+            start_commit: plan.old_tip.clone(),
+            carried_over: false,
+            notes,
+        });
+    }
+    let gitlinks = tracked_gitlinks(old_wt);
+    let mut unmerged = BTreeSet::new();
+    for (xy, raw_path) in parse_porcelain_z(&status_full) {
+        let clean = raw_path.trim_end_matches('/');
+        if clean.is_empty() {
+            continue;
+        }
+        if is_unmerged_xy(xy) {
+            unmerged.insert(clean.to_string());
+        }
+        if (xy == "??" && old_wt.join(clean).join(".git").exists())
+            || (gitlinks.contains(clean) && !xy.contains('D'))
+        {
+            nested.insert(clean.to_string());
+        }
+    }
+    let status_carry = git_ok_no_optional_locks(
+        old_wt,
+        &[
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=normal",
+            "--ignore-submodules=dirty",
+        ],
+    )
+    .ok_or_else(|| {
+        format!(
+            "could not check status of old worktree {}",
+            old_wt.display()
+        )
+    })?;
+    let mut notes = Vec::new();
+    if status_carry.is_empty() {
+        push_carry_notes(&mut notes, old_wt, &nested, &unmerged);
+        return Ok(CarryOver {
+            start_commit: plan.old_tip.clone(),
+            carried_over: false,
+            notes,
+        });
+    }
+    let real_index = git_ok_no_optional_locks(
+        old_wt,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    )
+    .map(|s| PathBuf::from(s.trim()))
+    .ok_or_else(|| {
+        format!(
+            "could not locate git index of old worktree {}",
+            old_wt.display()
+        )
+    })?;
+    let tmp = tempfile::tempdir()
+        .map_err(|e| format!("could not create temp directory for carry-over index: {e}"))?;
+    let tmp_index = tmp.path().join("index");
+    if real_index.is_file() {
+        std::fs::copy(&real_index, &tmp_index)
+            .map_err(|e| format!("could not copy old worktree index: {e}"))?;
+    } else {
+        let mut rt = Command::new("git");
+        rt.current_dir(old_wt)
+            .stdin(Stdio::null())
+            .env("GIT_INDEX_FILE", &tmp_index)
+            .args(["-c", "core.hooksPath=/dev/null", "read-tree", &plan.old_tip]);
+        let o = run_limited(rt, Duration::from_secs(60), None)
+            .map_err(|e| format!("could not read old branch tree into temp index: {e}"))?;
+        if o.exit != Some(0) {
+            return Err(format!(
+                "could not read old branch tree into temp index: {}",
+                o.output().trim()
+            ));
+        }
+    }
+    let mut add = Command::new("git");
+    add.current_dir(old_wt)
+        .stdin(Stdio::null())
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "add",
+            "-A",
+            "--sparse",
+            "--ignore-errors",
+        ]);
+    let o = run_limited(add, Duration::from_secs(300), None)
+        .map_err(|e| format!("could not stage old worktree changes into temp index: {e}"))?;
+    if o.timed_out || o.stalled {
+        return Err(format!(
+            "staging old worktree changes from {} timed out after 300s",
+            old_wt.display()
+        ));
+    }
+    if o.exit != Some(0) {
+        let err = o.output();
+        let detail = err.trim();
+        let detail = if detail.is_empty() {
+            format!("git add exited with {:?}", o.exit)
+        } else {
+            tail(detail, 400).replace('\n', "; ")
+        };
+        notes.push(format!(
+            "note: some changes in old worktree {} could not be staged ({detail}); continuing with what was staged",
+            old_wt.display()
+        ));
+    }
+    nested.extend(staged_new_gitlinks(old_wt, &tmp_index, &plan.old_tip));
+    push_carry_notes(&mut notes, old_wt, &nested, &unmerged);
+    let mut wt_cmd = Command::new("git");
+    wt_cmd
+        .current_dir(old_wt)
+        .stdin(Stdio::null())
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .args(["-c", "core.hooksPath=/dev/null", "write-tree"]);
+    let o = run_limited(wt_cmd, Duration::from_secs(60), None)
+        .map_err(|e| format!("could not write carry-over tree: {e}"))?;
+    if o.exit != Some(0) {
+        return Err(format!(
+            "could not write carry-over tree: {}",
+            o.output().trim()
+        ));
+    }
+    let tree_sha = o.stdout.trim().to_string();
+    let old_tree = git_ok(
+        old_wt,
+        &["rev-parse", &format!("{}^{{tree}}", plan.old_tip)],
+    )
+    .map(|s| s.trim().to_string())
+    .unwrap_or_default();
+    if tree_sha.is_empty() || tree_sha == old_tree {
+        return Ok(CarryOver {
+            start_commit: plan.old_tip.clone(),
+            carried_over: false,
+            notes,
+        });
+    }
+    let msg = format!("relay resume: uncommitted changes from {}", plan.old_id);
+    let mut ct = Command::new("git");
+    ct.current_dir(old_wt).stdin(Stdio::null()).args([
+        "-c",
+        "user.name=pipishrimp-relay",
+        "-c",
+        "user.email=relay@localhost",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit-tree",
+        &tree_sha,
+        "-p",
+        &plan.old_tip,
+        "-m",
+        &msg,
+    ]);
+    let o = run_limited(ct, Duration::from_secs(60), None)
+        .map_err(|e| format!("could not create carry-over commit: {e}"))?;
+    if o.exit != Some(0) {
+        return Err(format!(
+            "could not create carry-over commit: {}",
+            o.output().trim()
+        ));
+    }
+    let commit_sha = o.stdout.trim().to_string();
+    if !is_hex_sha(&commit_sha) {
+        return Err(format!(
+            "could not create carry-over commit: invalid sha `{commit_sha}`"
+        ));
+    }
+    Ok(CarryOver {
+        start_commit: commit_sha,
+        carried_over: true,
+        notes,
+    })
+}
