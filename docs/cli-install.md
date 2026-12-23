@@ -443,7 +443,8 @@ without thinking, the first 8 MiB. `stageN.agent.log` holds the agent's words (i
 events). `stageN.accept.log` holds what the acceptance command printed. A stage cut off by a trustworthy usage-limit signal
 (the stream's own limit event, an error result's error field, a retry/error event, or stderr / plain non-event output of an agent that did not finish cleanly — never ordinary assistant text) is marked `(out of usage: "...")`, is not accepted even when `--accept`
 passes, and hands off truthfully to the next agent in `--chain` (skipping later entries with the same agent binary
-until the limit resets). If nobody is left and `--accept` passes, relay prints
+until the limit resets; Claude's per-model weekly limits, `seven_day_opus` and `seven_day_sonnet`, skip only entries
+that name that model). If nobody is left and `--accept` passes, relay prints
 `Not finished: <agent> ran out of usage (<message>). The acceptance command passes, but the task may be incomplete.`,
 records `accepted: false` and `out_of_usage` in `run.json`, and exits 1. A failed stage that only matched a
 heuristic limit phrase is still marked `(looks like a usage limit: "...")`. An accepted stage that ended with a

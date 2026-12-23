@@ -2040,7 +2040,20 @@ impl Worktree {
     }
 
     pub fn diff_stat(&self) -> String {
-        git(&self.path, &["diff", "--stat", &self.base, "HEAD"])
+        // The default 80 columns cut long paths to `...`, which no agent can open.
+        git(
+            &self.path,
+            &[
+                // Names outside ASCII as they are, not as `\346...`.
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--stat=250,230",
+                "--stat-graph-width=10",
+                &self.base,
+                "HEAD",
+            ],
+        )
     }
 
     /// Delete the worktree and its branch (used when the agent changed nothing).
@@ -2202,7 +2215,7 @@ pub fn list_models(found: &Found, limit: Duration) -> Vec<String> {
 /// report out of a summary that keeps only its start. git's closing total is always kept.
 pub fn capped_stat(stat: &str) -> String {
     const MAX_FILES: usize = 15;
-    const MAX_CHARS: usize = 1000;
+    const MAX_CHARS: usize = 1500;
     let mut files: Vec<&str> = stat.trim().lines().collect();
     let Some(total) = files.pop() else {
         return String::new();

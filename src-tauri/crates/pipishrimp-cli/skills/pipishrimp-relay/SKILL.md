@@ -59,7 +59,8 @@ or `Accepted, but check these first:` when the pass needs a look (below).
   `out of usage` and is not accepted even when `--accept` passes. The next agent in `--chain` receives a hand-off
   packet noting that the previous agent ran out of usage and whether `--accept` already passes, so it can verify
   and finish what is missing (or finish without changes when nothing is). Later entries with the same agent binary
-  share its plan and are skipped until the limit resets. With nobody left and a passing check, relay prints
+  share its plan and are skipped until the limit resets; Claude's per-model weekly limits (`seven_day_opus`,
+  `seven_day_sonnet`) skip only entries that name that model. With nobody left and a passing check, relay prints
   `Not finished: <agent> ran out of usage (<message>). The acceptance command passes, but the task may be incomplete.`,
   records `out_of_usage` in `run.json` (`accepted: false`), and exits 1.
 - **Waiting for a reset.** `--wait-for-limit <DURATION>` (off by default; e.g. `90m`, `6h`, or seconds) applies when

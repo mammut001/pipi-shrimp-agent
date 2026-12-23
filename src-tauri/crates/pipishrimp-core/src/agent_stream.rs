@@ -117,6 +117,8 @@ pub struct StreamState {
     usage_limit: Option<String>,
     /// Unix seconds when the stream reported the rejected limit resets.
     usage_limit_resets_at: Option<i64>,
+    /// The model family the rejected limit covers, when it is not the whole plan.
+    usage_limit_model: Option<&'static str>,
     /// Set by the result event. `ok` is the verdict; the string is the result text.
     result: Option<(bool, String)>,
     /// Explicit error field (or non-agy error result text) for a failed result.
@@ -143,8 +145,16 @@ impl StreamState {
                 match event {
                     StreamEvent::Public(event) => self.apply(event, false),
                     StreamEvent::Subagent(event) => self.apply(event, true),
-                    StreamEvent::UsageLimit { message, resets_at } => {
+                    StreamEvent::UsageLimit {
+                        message,
+                        resets_at,
+                        model,
+                    } => {
                         self.push_retry_text(&message);
+                        // A limit on the whole plan is not narrowed by a later one for a model.
+                        if self.usage_limit.is_none() || self.usage_limit_model.is_some() {
+                            self.usage_limit_model = model;
+                        }
                         self.usage_limit = Some(message);
                         self.usage_limit_resets_at = resets_at.or(self.usage_limit_resets_at);
                     }
@@ -233,6 +243,11 @@ impl StreamState {
         self.usage_limit_resets_at
     }
 
+    /// `opus` or `sonnet` when the rejected limit covers that model only.
+    pub fn usage_limit_model(&self) -> Option<&'static str> {
+        self.usage_limit_model
+    }
+
     /// Error text of the result event when it reported an error (`ok == false`). For agy,
     /// returns only the `error` field so assistant prose in `response` is not misread as a limit.
     pub fn error_result_text(&self) -> Option<&str> {
@@ -310,6 +325,7 @@ impl StreamState {
         self.last_retry = None;
         self.usage_limit = None;
         self.usage_limit_resets_at = None;
+        self.usage_limit_model = None;
         self.progress_seq = self.progress_seq.wrapping_add(1);
     }
 
@@ -472,6 +488,7 @@ enum StreamEvent {
     UsageLimit {
         message: String,
         resets_at: Option<i64>,
+        model: Option<&'static str>,
     },
     /// A non-rejected (or overage) `rate_limit_event`: clears a previous rejection.
     RateLimitAllowed,
@@ -605,7 +622,18 @@ fn classify_type(typ: &str, value: &Value) -> Option<Parsed> {
                     .get("subtype")
                     .and_then(Value::as_str)
                     .is_none_or(|s| s == "success");
-            let text = value.get("result").map(value_text).unwrap_or_default();
+            let mut text = value.get("result").map(value_text).unwrap_or_default();
+            // claude and grok put the reasons of an error without a `result` in `errors`.
+            if !ok && text.is_empty() {
+                if let Some(errors) = value.get("errors").and_then(Value::as_array) {
+                    let reasons: Vec<String> = errors
+                        .iter()
+                        .map(error_text)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    text = reasons.join("\n");
+                }
+            }
             let error_text = (!ok && !text.is_empty()).then(|| text.clone());
             Parsed::Known(vec![StreamEvent::Finished {
                 ok,
@@ -631,6 +659,11 @@ fn rate_limit(value: &Value) -> StreamEvent {
         return StreamEvent::RateLimitAllowed;
     }
     let mut text = "usage limit reached".to_string();
+    let model = match field("rateLimitType").and_then(Value::as_str) {
+        Some("seven_day_opus") => Some("opus"),
+        Some("seven_day_sonnet") => Some("sonnet"),
+        _ => None,
+    };
     if let Some(kind) = field("rateLimitType").and_then(Value::as_str) {
         text.push_str(&format!(" ({})", cut_start(&one_line(kind), NAME_CAP)));
     }
@@ -643,6 +676,7 @@ fn rate_limit(value: &Value) -> StreamEvent {
     StreamEvent::UsageLimit {
         message: text,
         resets_at,
+        model,
     }
 }
 

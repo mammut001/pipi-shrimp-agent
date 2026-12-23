@@ -4,7 +4,7 @@
 //! run's branch, worktree (files and index) and record are only read.
 
 use super::{
-    ExhaustedAgent, PreviousRun, RelayOptions, ResumeOptions, WaitClock,
+    limit_blocks, ExhaustedAgent, PreviousRun, RelayOptions, ResumeOptions, WaitClock,
     DEFAULT_ACCEPT_TIMEOUT_SECS, DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_REPAIR_ROUNDS,
     DEFAULT_STAGE_TIMEOUT_SECS, RESULT_GRACE,
 };
@@ -22,6 +22,9 @@ pub(crate) struct LastStageInfo {
     pub stderr: String,
     pub clean_finish: bool,
     pub out_of_usage: bool,
+    pub how: Option<String>,
+    pub changed: Option<String>,
+    pub error_text: Option<String>,
 }
 
 pub(crate) struct ResumePlan {
@@ -57,6 +60,9 @@ impl ResumePlan {
                 no_claim: !last.clean_finish,
                 out_of_usage: last.out_of_usage,
                 accept_passed,
+                how: last.how.clone(),
+                changed: last.changed.clone(),
+                error_text: last.error_text.clone(),
             },
             None => PreviousRun {
                 name: format!("previous run {}", self.old_id),
@@ -71,6 +77,9 @@ impl ResumePlan {
                 no_claim: true,
                 out_of_usage: false,
                 accept_passed,
+                how: None,
+                changed: None,
+                error_text: None,
             },
         }
     }
@@ -544,7 +553,11 @@ fn seed_exhausted(
             let Some(resets_at) = val.as_i64().filter(|&t| t > now) else {
                 continue;
             };
-            let chain_index = chain.iter().position(|e| chain_binary_name(e) == binary);
+            // The key may name one model (`claude:opus`), as in the live run.
+            let chain_index = chain.iter().position(|e| {
+                let model = e.split_once(':').map(|(_, m)| m.trim());
+                limit_blocks(binary, chain_binary_name(e), model)
+            });
             out.insert(
                 binary.to_string(),
                 ExhaustedAgent {
@@ -635,6 +648,12 @@ pub(crate) fn prepare(
             stderr,
             clean_finish,
             out_of_usage,
+            how: s["how"]
+                .as_str()
+                .filter(|h| !clean_finish && *h != "finished")
+                .map(str::to_string),
+            changed: s["changed_paths"].as_str().map(str::to_string),
+            error_text: s["error_text"].as_str().map(str::to_string),
         }
     });
     let (ended_out_of_usage, replayed_passed) = replay_out_of_usage(
