@@ -84,10 +84,123 @@ pub fn usage_limit_line(text: &str) -> Option<String> {
                 || LIMIT_PAIRS
                     .iter()
                     .any(|(a, with)| low.contains(a) && with.iter().any(|b| low.contains(b)))
+                || says_hit_limit(&low)
                 || says_exhausted(&low)
                 || says_429(&low)
         })
         .map(|l| l.trim().chars().take(160).collect())
+}
+
+/// Match phrases such as "You've hit your 5-hour limit · resets 9pm", "hit your weekly limit",
+/// or "hit your limit.", while ignoring ordinary compound nouns like "hit your limit switch".
+fn says_hit_limit(low: &str) -> bool {
+    let mut from = 0;
+    while let Some(rel) = low[from..].find("hit your ") {
+        let start = from + rel;
+        from = start + "hit your ".len();
+        if low[..start].ends_with(|c: char| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let mut rest = &low[from..];
+        let mut tokens = 0;
+        while tokens < 3 {
+            let rest_trimmed = rest.trim_start();
+            let tok_end = rest_trimmed
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                .unwrap_or(rest_trimmed.len());
+            let tok = &rest_trimmed[..tok_end];
+            if tok.is_empty() {
+                break;
+            }
+            let tail = &rest_trimmed[tok_end..];
+            if matches!(tok, "limit" | "quota") {
+                if tokens > 0 || tok == "quota" {
+                    return true;
+                }
+                let tail_trimmed = tail.trim_start();
+                let next_word = tail_trimmed
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .next()
+                    .unwrap_or("");
+                let ok_after = tail_trimmed.is_empty()
+                    || tail_trimmed.starts_with(|c: char| !c.is_ascii_alphanumeric())
+                    || matches!(
+                        next_word,
+                        "for"
+                            | "on"
+                            | "in"
+                            | "until"
+                            | "reset"
+                            | "resets"
+                            | "please"
+                            | "try"
+                            | "today"
+                            | "now"
+                            | "again"
+                    );
+                if ok_after {
+                    return true;
+                }
+            }
+            if !is_limit_qualifier(tok) {
+                break;
+            }
+            tokens += 1;
+            rest = tail;
+        }
+    }
+    false
+}
+
+fn is_limit_qualifier(tok: &str) -> bool {
+    if matches!(
+        tok,
+        "usage"
+            | "rate"
+            | "plan"
+            | "session"
+            | "daily"
+            | "weekly"
+            | "monthly"
+            | "hourly"
+            | "hour"
+            | "hours"
+            | "day"
+            | "days"
+            | "minute"
+            | "minutes"
+            | "spend"
+            | "spending"
+            | "token"
+            | "tokens"
+            | "request"
+            | "requests"
+            | "api"
+            | "credit"
+            | "credits"
+            | "message"
+            | "messages"
+            | "prompt"
+            | "prompts"
+            | "free"
+            | "opus"
+            | "sonnet"
+    ) {
+        return true;
+    }
+    if tok.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    for suffix in [
+        "-hour", "-hours", "-hr", "-day", "-days", "-minute", "-min", "-week",
+    ] {
+        if let Some(num) = tok.strip_suffix(suffix) {
+            if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn says_exhausted(low: &str) -> bool {
@@ -260,15 +373,37 @@ impl RunLog {
         self.save();
     }
 
+    /// Record that relay is waiting for a usage limit to reset until `until_unix`.
+    pub fn set_waiting(&mut self, agent: &str, until_unix: i64, until_hhmm: &str) {
+        self.clear_live();
+        let body = json!({
+            "agent": agent,
+            "until": until_unix,
+            "until_hhmm": until_hhmm,
+        });
+        if let Ok(text) = serde_json::to_string_pretty(&body) {
+            let tmp = self.dir.join("waiting.json.tmp");
+            if write_private(&tmp, &text).is_ok() {
+                let _ = std::fs::rename(&tmp, self.dir.join("waiting.json"));
+            }
+        }
+    }
+
+    pub fn clear_waiting(&self) {
+        let _ = std::fs::remove_file(self.dir.join("waiting.json"));
+    }
+
     fn clear_live(&self) {
         let _ = std::fs::remove_file(self.dir.join("live.json"));
         // The stage handle's drop wrote this for the commit and the acceptance command.
         let _ = std::fs::remove_file(self.dir.join("checking.json"));
+        self.clear_waiting();
     }
 
     /// Call before stage `n` starts. Makes `live.json` and `stage<n>.events.jsonl` in the run's
     /// directory. The returned [`LiveStage`] owns its paths; it does not borrow this log.
     pub fn start_stage(&mut self, n: usize, agent: &str, model: Option<&str>) -> LiveStage {
+        self.clear_waiting();
         let started = now();
         let mut stage = LiveStage {
             events_path: self.dir.join(format!("stage{n}.events.jsonl")),
@@ -765,6 +900,7 @@ fn result_word(r: &Value) -> &'static str {
             "accepted (!)"
         }
         (Some(true), Some(true)) => "accepted",
+        (Some(true), _) if r["out_of_usage"].is_object() => "out of usage",
         (Some(true), _) => "not accepted",
         _ if is_interrupted(r) => "interrupted",
         _ => match alive(r) {
@@ -923,6 +1059,23 @@ pub fn show<W: Write>(
         r["base"].as_str().unwrap_or("?")
     );
     let _ = writeln!(w, "worktree {}", r["worktree"].as_str().unwrap_or("?"));
+    if let Some(info) = r["out_of_usage"].as_object() {
+        let agent = one_line(
+            info.get("agent").and_then(Value::as_str).unwrap_or("?"),
+            usize::MAX,
+        );
+        let msg = one_line(
+            info.get("message").and_then(Value::as_str).unwrap_or(""),
+            200,
+        );
+        let reset = info
+            .get("resets_at")
+            .and_then(Value::as_i64)
+            .and_then(pipishrimp_core::agent_stream::format_local_hhmm)
+            .map(|t| format!(", resets {t}"))
+            .unwrap_or_default();
+        let _ = writeln!(w, "usage    {agent} ran out of usage ({msg}{reset})");
+    }
     if let Some(list) = r["cautions"].as_array() {
         for c in list {
             if let Some(text) = c.as_str() {
@@ -948,7 +1101,13 @@ pub fn show<W: Write>(
             },
             s["usage_limit"]
                 .as_str()
-                .map(|l| format!("  (looks like a usage limit: \"{l}\")"))
+                .map(|l| {
+                    if s["out_of_usage"].as_bool() == Some(true) {
+                        format!("  (out of usage: \"{l}\")")
+                    } else {
+                        format!("  (looks like a usage limit: \"{l}\")")
+                    }
+                })
                 .unwrap_or_default()
         );
         if s["accepted"].as_bool() != Some(true) {
@@ -2087,6 +2246,10 @@ mod tests {
             "the quota table is now sorted",
             "there is insufficient test coverage here",
             "I reached your helper function",
+            "the button that hit your limit switch",
+            "the car hit your bumper",
+            "we hit your limit of 10",
+            "hit your limit test",
         ] {
             assert_eq!(usage_limit_line(ordinary), None, "{ordinary}");
         }
@@ -2099,8 +2262,115 @@ mod tests {
             "you exceeded your current quota",
             "insufficient_quota",
             "Insufficient funds",
+            "You've hit your 5-hour limit · resets 9pm (America/Toronto)",
+            "You've hit your weekly limit",
+            "hit your usage limit",
+            "You've hit your limit.",
+            "hit your limit · resets 9pm",
+            "hit your daily limit",
+            "You hit your 5 hour limit",
+            "hit your quota",
         ] {
             assert!(usage_limit_line(limit).is_some(), "{limit}");
         }
+    }
+
+    #[test]
+    fn out_of_usage_is_shown_and_old_run_json_still_reads() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(root.path(), "relay/8-1-0", meta("finish feature")).unwrap();
+        log.set("started", json!(1_000));
+        log.stage(
+            1,
+            "You've hit your 5-hour limit · resets 9pm",
+            "",
+            "",
+            json!({
+                "agent": "claude",
+                "how": "exit 1",
+                "secs": 180,
+                "files": 8,
+                "accepted": true,
+                "usage_limit": "You've hit your 5-hour limit · resets 9pm",
+                "out_of_usage": true,
+            }),
+        );
+        log.set(
+            "out_of_usage",
+            json!({
+                "agent": "claude",
+                "message": "You've hit your 5-hour limit · resets 9pm",
+                "resets_at": null,
+            }),
+        );
+        log.finish(false);
+
+        let mut old = RunLog::create(root.path(), "relay/8-0-0", meta("old fail")).unwrap();
+        old.set("started", json!(900));
+        old.stage(
+            1,
+            "",
+            "boom",
+            "fail",
+            json!({"agent": "agy", "how": "exit 1", "secs": 2, "files": 0, "accepted": false}),
+        );
+        old.finish(false);
+
+        let mut out = Vec::new();
+        assert_eq!(
+            show(&mut out, root.path(), Path::new(""), None, false, false),
+            0
+        );
+        let list = String::from_utf8(out).unwrap();
+        assert!(
+            list.contains("relay-8-1-0") && list.contains("out of usage"),
+            "{list}"
+        );
+        assert!(
+            list.contains("relay-8-0-0") && list.contains("not accepted"),
+            "{list}"
+        );
+
+        let mut out = Vec::new();
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-8-1-0"),
+                false,
+                false
+            ),
+            0
+        );
+        let detail = String::from_utf8(out).unwrap();
+        assert!(detail.contains("(out of usage)"), "{detail}");
+        assert!(
+            detail.contains("claude ran out of usage (You've hit your 5-hour limit"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("(out of usage: \"You've hit your 5-hour limit"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn set_waiting_is_cleared_by_start_stage_and_finish() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(root.path(), "relay/8-2-0", meta("wait")).unwrap();
+        let wait_path = log.dir().join("waiting.json");
+        log.set_waiting("claude", 1_797_991_200, "21:00");
+        assert!(wait_path.is_file());
+        let w = read_json(&wait_path);
+        assert_eq!(w["agent"], "claude");
+        assert_eq!(w["until_hhmm"], "21:00");
+        let live = log.start_stage(2, "claude", None);
+        assert!(!wait_path.exists());
+        drop(live);
+        log.set_waiting("claude", 1_797_991_200, "21:05");
+        assert!(wait_path.is_file());
+        log.finish(false);
+        assert!(!wait_path.exists());
     }
 }

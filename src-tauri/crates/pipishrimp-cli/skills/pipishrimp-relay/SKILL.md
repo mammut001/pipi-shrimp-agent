@@ -53,6 +53,18 @@ or `Accepted, but check these first:` when the pass needs a look (below).
   to take over: name a second agent when one is installed. Set `--stage-timeout` for the size of the task.
   The median real task took 16 minutes, so the default 900 s is too short for a medium feature: 2400 is a sensible
   value now that a hang is caught earlier.
+- **Usage limits.** A stage stopped by a trustworthy usage-limit signal (the stream's own limit event, an error
+  result's text, or stderr / plain non-event output of a non-zero exit — never ordinary assistant text) is marked
+  `out of usage` and is not accepted even when `--accept` passes. The next agent in `--chain` receives a hand-off
+  packet noting that the previous agent ran out of usage and whether `--accept` already passes, so it can verify
+  and finish what is missing (or finish without changes when nothing is). Later entries with the same agent binary
+  share its plan and are skipped until the limit resets. With nobody left and a passing check, relay prints
+  `Not finished: <agent> ran out of usage (<message>). The acceptance command passes, but the task may be incomplete.`,
+  records `out_of_usage` in `run.json` (`accepted: false`), and exits 1.
+- **Waiting for a reset.** `--wait-for-limit <DURATION>` (off by default; e.g. `90m`, `6h`, or seconds) waits for a
+  known reset time (plus 1 minute) when the chain runs out due to usage limits, up to the given total duration and
+  at most two waits per run. While waiting, `relay-status` shows `waiting for usage until HH:MM`; Ctrl-C / SIGTERM
+  stops at once.
 - **Models:** `--chain agy:gemini-helium-high,claude:claude-sonnet-5-5,grok:grok-4.7` picks a model per agent.
   relay runs `grok` with `--permission-mode auto --sandbox workspace`. A bare `claude` stage can fail with
   "issue with the selected model": name one. `agy models` lists agy models.
@@ -63,13 +75,13 @@ or `Accepted, but check these first:` when the pass needs a look (below).
 
 ## After the run
 1. `pipishrimp relay-log last` shows each stage, how long it took, how many files changed, and the end of failed
-   logs. With no id, `relay-log` lists a run as running, interrupted, unfinished, accepted, accepted (!), or not
-   accepted. A stage that failed in seconds with no files may be an agent out of usage; the stage line says so
-   when it can tell.
+   logs. With no id, `relay-log` lists a run as running, interrupted, unfinished, accepted, accepted (!), out of
+   usage, or not accepted. A stage cut off by a trustworthy usage-limit signal says `out of usage`; a heuristic
+   match on a failed stage says `looks like a usage limit`.
 2. Act on every line of `Accepted, but check these first:`. The check already passed before any agent ran: verify
    by hand. The agent was cut off while still working: read the diff for missing parts and run a follow-up round.
-   An accepted stage that exited non-zero or by a signal is listed too (with any usage-limit line from its output or
-   stderr); a failed stage with changed files still checks stderr for a usage limit and is not retried.
+   An accepted stage that exited non-zero without a usage limit or by a signal is listed too; a failed stage with
+   changed files still checks stderr for a usage limit and is not retried.
    No file changed: the check proved nothing; tighten it. The same reasons are `cautions` in `run.json`.
 3. Read the diff: `git diff <base>..relay/<id>`. "Accepted" only means the acceptance command passed. Look for edits
    whose only purpose is to satisfy the check, and for notes relay printed: files hidden by `.gitignore` (not on the

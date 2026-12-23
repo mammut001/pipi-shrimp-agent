@@ -428,6 +428,13 @@ enum Command {
         /// Untracked paths of your checkout to link into the worktree (e.g. `node_modules,.venv`); the agent sees your real copy
         #[arg(long, value_delimiter = ',')]
         link: Vec<String>,
+        /// When every agent in the chain runs out of usage and a reset time is known, wait up to this long in total (e.g. `90m`, `6h`, or seconds; at most two waits) and continue
+        #[arg(
+            long,
+            value_name = "DURATION",
+            value_parser = pipishrimp_cli::relay::parse_duration_arg
+        )]
+        wait_for_limit: Option<std::time::Duration>,
     },
     /// Look at recorded `relay` runs: a list, or one run's stages and the end of its failed logs
     #[command(name = "relay-log")]
@@ -873,6 +880,7 @@ async fn real_main(cli: Cli) -> i32 {
             stage_timeout,
             idle_timeout,
             link,
+            wait_for_limit,
         }) => {
             let task = if prompt == "-" {
                 let mut text = String::new();
@@ -894,6 +902,7 @@ async fn real_main(cli: Cli) -> i32 {
                 repo: std::env::current_dir().unwrap_or_default(),
                 log_root: pipishrimp_cli::relay_log::default_root(),
                 link,
+                wait_for_limit,
             };
             let stop = std::sync::Arc::new(pipishrimp_cli::relay::StopFlag::new());
             spawn_relay_signal_handler(stop.clone());
@@ -1923,6 +1932,40 @@ mod tests {
             assert!(Cli::try_parse_from(["pipishrimp", cmd, "--here"]).is_ok());
             assert!(Cli::try_parse_from(["pipishrimp", cmd, "last", "--here"]).is_err());
         }
+    }
+
+    #[test]
+    fn relay_wait_for_limit_flag_parses_durations() {
+        let base = [
+            "pipishrimp",
+            "relay",
+            "task",
+            "--chain",
+            "agy",
+            "--accept",
+            "true",
+        ];
+        let parsed = Cli::try_parse_from(base).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Command::Relay {
+                wait_for_limit: None,
+                ..
+            })
+        ));
+        let mut with_wait = base.to_vec();
+        with_wait.extend(["--wait-for-limit", "90m"]);
+        let parsed = Cli::try_parse_from(with_wait).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Command::Relay {
+                wait_for_limit: Some(d),
+                ..
+            }) if d == std::time::Duration::from_secs(90 * 60)
+        ));
+        let mut bad = base.to_vec();
+        bad.extend(["--wait-for-limit", "nonsense"]);
+        assert!(Cli::try_parse_from(bad).is_err());
     }
 
     /// A bad `run --json` flag combination is exit 2 and still one result record. Plain `run`

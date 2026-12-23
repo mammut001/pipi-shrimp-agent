@@ -436,12 +436,17 @@ action) and removes `live.json` (a killed relay leaves `live.json` instead). Sta
 during the commit and the acceptance command, and "was doing checking the result (last: …)" if relay was killed
 there, with elapsed frozen at that end time. `stageN.events.jsonl` holds the raw events
 without thinking, the first 8 MiB. `stageN.agent.log` holds the agent's words (its final text when it prints
-events). `stageN.accept.log` holds what the acceptance command printed. A stage that failed and printed a usage-limit
-message (in its output or stderr when nothing changed, or only in stderr when files changed) is marked `(looks like a
-usage limit: "...")` in the output and in `run.json`, and an accepted stage that ended with a non-zero exit code or a
-signal is added to `Accepted, but check these first:` (with any usage-limit line found in its output or stderr).
-`pipishrimp relay-log` lists the newest 30 runs as running, interrupted, unfinished, accepted, accepted (!), or
-not accepted. `pipishrimp relay-log last` (or an id, or the start of one, including an older id) shows a run's
+events). `stageN.accept.log` holds what the acceptance command printed. A stage cut off by a trustworthy usage-limit signal
+(the stream's own limit event, an error result's text, or stderr / plain non-event output of an agent that exited
+non-zero — never ordinary assistant text) is marked `(out of usage: "...")`, is not accepted even when `--accept`
+passes, and hands off truthfully to the next agent in `--chain` (skipping later entries with the same agent binary
+until the limit resets). If nobody is left and `--accept` passes, relay prints
+`Not finished: <agent> ran out of usage (<message>). The acceptance command passes, but the task may be incomplete.`,
+records `accepted: false` and `out_of_usage` in `run.json`, and exits 1. A failed stage that only matched a
+heuristic limit phrase is still marked `(looks like a usage limit: "...")`. An accepted stage that ended with a
+non-zero exit code (without a usage limit) or a signal is added to `Accepted, but check these first:`.
+`pipishrimp relay-log` lists the newest 30 runs as running, interrupted, unfinished, accepted, accepted (!), out of
+usage, or not accepted. `pipishrimp relay-log last` (or an id, or the start of one, including an older id) shows a run's
 stages and the end of each failed log, and `--json` prints the raw record. The files are readable only by you,
 and each log keeps its last 1 MiB. The newest 30 runs are kept in full. An older run whose worktree is still on
 disk keeps only `run.json` (`logs_pruned`) until `relay-clean` removes that worktree; the record then goes the
@@ -458,6 +463,12 @@ The logs contain your task text and whatever the agents printed, so they stay on
   understands, because the child is started without `ANTHROPIC_*` variables.
 - `--link node_modules,.venv`: links those untracked paths of your checkout into the worktree and keeps them out of the
   relay branch. The agent works on your real copy of them.
+- `--wait-for-limit <DURATION>`: off by default (`90m`, `6h`, or seconds). When the chain has nobody left because of
+  usage limits and a reset time is known (from the stream event's `resetsAt`, or from the message like `resets 9pm`,
+  `resets at 5:30pm`, `resets in 2h 10m`), relay waits until that time plus one minute and resumes that agent from the
+  current state. Total wait never exceeds `<DURATION>` and at most two waits happen per run; if the reset is later
+  or unknown, relay says so and stops. While waiting, `relay-status` shows `waiting for usage until HH:MM`; Ctrl-C /
+  SIGTERM stops at once.
 - Started from a subdirectory, the agent and `--accept` run in the same subdirectory of the worktree (if that
   directory does not exist there, relay uses the worktree root and says so).
 - On Ctrl-C (`SIGINT`), `SIGTERM` or a terminal hangup (`SIGHUP`), relay kills the running agent or acceptance

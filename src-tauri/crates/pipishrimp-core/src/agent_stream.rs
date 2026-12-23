@@ -75,6 +75,7 @@ pub fn parse_line(line: &str) -> Vec<AgentEvent> {
             .into_iter()
             .filter_map(|event| match event {
                 StreamEvent::Public(event) => Some(event),
+                StreamEvent::UsageLimit { message, .. } => Some(AgentEvent::UsageLimit(message)),
                 StreamEvent::AgyIdlessFinished { .. } => {
                     Some(AgentEvent::ToolFinished { id: String::new() })
                 }
@@ -105,6 +106,8 @@ pub struct StreamState {
     assistant_chars: usize,
     retries: String,
     usage_limit: Option<String>,
+    /// Unix seconds when the stream reported the rejected limit resets.
+    usage_limit_resets_at: Option<i64>,
     /// Set by the result event. `ok` is the verdict; the string is the result text.
     result: Option<(bool, String)>,
     /// The status line for the background tasks still running; `None` when there are none.
@@ -128,6 +131,11 @@ impl StreamState {
             for event in events {
                 match event {
                     StreamEvent::Public(event) => self.apply(event),
+                    StreamEvent::UsageLimit { message, resets_at } => {
+                        self.add_retry(&message);
+                        self.usage_limit = Some(message);
+                        self.usage_limit_resets_at = resets_at.or(self.usage_limit_resets_at);
+                    }
                     StreamEvent::AgyIdlessFinished { name, detail } => {
                         self.on_agy_idless_finished(name, detail);
                     }
@@ -173,6 +181,19 @@ impl StreamState {
     /// Set when the stream itself said the usage limit was hit, not merely quoted such words.
     pub fn usage_limit(&self) -> Option<&str> {
         self.usage_limit.as_deref()
+    }
+
+    /// Unix seconds when the stream's rejected usage limit resets, if reported.
+    pub fn usage_limit_resets_at(&self) -> Option<i64> {
+        self.usage_limit_resets_at
+    }
+
+    /// Text of the result event when it reported an error (`ok == false`).
+    pub fn error_result_text(&self) -> Option<&str> {
+        match &self.result {
+            Some((false, text)) if !text.is_empty() => Some(text.as_str()),
+            _ => None,
+        }
     }
 
     /// `Some(ok)` after a result event, until a new round starts.
@@ -355,6 +376,11 @@ impl StreamState {
 
 enum StreamEvent {
     Public(AgentEvent),
+    /// A rejected usage-limit event, keeping `resetsAt` as a timestamp instead of only text.
+    UsageLimit {
+        message: String,
+        resets_at: Option<i64>,
+    },
     /// An agy tool/subagent finish without `step_index`: closes the newest open id-less tool,
     /// or counts one call and leaves nothing open when none is open.
     AgyIdlessFinished {
@@ -438,7 +464,7 @@ fn classify_type(typ: &str, value: &Value) -> Option<Parsed> {
             }
             _ => public_events(vec![AgentEvent::Other]),
         },
-        "rate_limit_event" => public_events(vec![rate_limit(value)]),
+        "rate_limit_event" => Parsed::Known(vec![rate_limit(value)]),
         "user" => public_events(content_events(value, false)),
         "assistant" => {
             let new_round = (!from_subagent(value)).then_some(StreamEvent::NewRound);
@@ -468,26 +494,29 @@ fn classify_type(typ: &str, value: &Value) -> Option<Parsed> {
 }
 
 /// Claude Code reports its limits on every run; only `rejected` means it was refused.
-fn rate_limit(value: &Value) -> AgentEvent {
+fn rate_limit(value: &Value) -> StreamEvent {
     let info = value.get("rate_limit_info");
     let field = |key: &str| info.and_then(|i| i.get(key));
     // With overage in use the run goes on although the plan's own limit is reached.
     if field("status").and_then(Value::as_str) != Some("rejected")
         || field("isUsingOverage").and_then(Value::as_bool) == Some(true)
     {
-        return AgentEvent::Other;
+        return StreamEvent::Public(AgentEvent::Other);
     }
     let mut text = "usage limit reached".to_string();
     if let Some(kind) = field("rateLimitType").and_then(Value::as_str) {
         text.push_str(&format!(" ({})", cut_start(&one_line(kind), NAME_CAP)));
     }
-    if let Some(at) = field("resetsAt")
+    let resets_at = field("resetsAt")
         .and_then(Value::as_i64)
-        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
-    {
+        .filter(|&secs| chrono::DateTime::from_timestamp(secs, 0).is_some());
+    if let Some(at) = resets_at.and_then(|secs| chrono::DateTime::from_timestamp(secs, 0)) {
         text.push_str(&format!(", resets at {}", at.format("%Y-%m-%d %H:%M UTC")));
     }
-    AgentEvent::UsageLimit(text)
+    StreamEvent::UsageLimit {
+        message: text,
+        resets_at,
+    }
 }
 
 fn step_events(value: &Value) -> Vec<StreamEvent> {
@@ -928,6 +957,35 @@ fn trim_tail(text: &mut String, max_chars: usize) {
     if byte > 0 {
         text.drain(..byte);
     }
+}
+
+/// Next unix timestamp strictly after `now_secs` at local wall-clock `(hour, min, 0)`.
+pub fn next_local_time_unix(now_secs: i64, hour: u32, min: u32) -> Option<i64> {
+    use chrono::{DateTime, Local, NaiveTime, TimeZone};
+    let time = NaiveTime::from_hms_opt(hour, min, 0)?;
+    let now_local = DateTime::from_timestamp(now_secs, 0)?.with_timezone(&Local);
+    let mut date = now_local.date_naive();
+    for _ in 0..3 {
+        if let Some(dt) = Local.from_local_datetime(&date.and_time(time)).earliest() {
+            let ts = dt.timestamp();
+            if ts > now_secs {
+                return Some(ts);
+            }
+        }
+        date = date.succ_opt()?;
+    }
+    None
+}
+
+/// Format unix seconds as local `HH:MM`.
+pub fn format_local_hhmm(secs: i64) -> Option<String> {
+    use chrono::{DateTime, Local};
+    Some(
+        DateTime::from_timestamp(secs, 0)?
+            .with_timezone(&Local)
+            .format("%H:%M")
+            .to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -2156,10 +2214,36 @@ mod tests {
             "{limit}"
         );
         assert_eq!(state.final_text(), limit);
+        assert_eq!(state.usage_limit_resets_at(), Some(1_797_991_200));
+        // A later rejected event without resetsAt keeps the earlier timestamp.
+        state.push_line(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}"#);
+        assert_eq!(state.usage_limit_resets_at(), Some(1_797_991_200));
         assert_eq!(
             parse_line(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}"#),
             vec![AgentEvent::UsageLimit("usage limit reached".into())]
         );
+    }
+
+    #[test]
+    fn error_result_text_and_local_time_helpers() {
+        let mut state = StreamState::default();
+        state.push_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"usage limit"}]}}"#,
+        );
+        assert_eq!(state.error_result_text(), None);
+        state.push_line(r#"{"type":"result","subtype":"success","is_error":false,"result":"ok"}"#);
+        assert_eq!(state.error_result_text(), None);
+        state.push_line(
+            r#"{"type":"result","subtype":"error","is_error":true,"result":"hit your weekly limit"}"#,
+        );
+        assert_eq!(state.error_result_text(), Some("hit your weekly limit"));
+
+        let now = 1_797_991_200;
+        let next = next_local_time_unix(now, 21, 0).unwrap();
+        assert!(next > now && next <= now + 3 * 86_400);
+        let hhmm = format_local_hhmm(next).unwrap();
+        assert_eq!(hhmm, "21:00");
+        assert_eq!(next_local_time_unix(now, 25, 0), None);
     }
 
     #[test]

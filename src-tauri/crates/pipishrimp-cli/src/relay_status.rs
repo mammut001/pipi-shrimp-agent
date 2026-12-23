@@ -153,6 +153,10 @@ struct View {
     /// The process is gone, or we cannot tell and nothing is live on disk. Elapsed and quiet
     /// stay put; the text says "was doing".
     past: bool,
+    /// Local `HH:MM` when a live relay waiting on a usage limit will resume.
+    waiting_until: Option<String>,
+    /// Message recorded when the run finished out of usage.
+    out_of_usage_msg: Option<String>,
 }
 
 fn view(root: &Path, run: &Value) -> View {
@@ -169,6 +173,25 @@ fn view(root: &Path, run: &Value) -> View {
     let state = state_word(run);
     // Dead, or not knowable and no agent is writing `live.json`. Not "now".
     let past = state == "interrupted" || (state == "unfinished" && live.is_none());
+    let is_finished = state == "finished" || state == "out of usage";
+    let waiting_note = if live.is_none() && !past && state == "running" {
+        read_object(&dir.join("waiting.json"))
+    } else {
+        None
+    };
+    let waiting_until = waiting_note
+        .as_ref()
+        .and_then(|w| w["until_hhmm"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let out_of_usage_msg = (state == "out of usage")
+        .then(|| {
+            run["out_of_usage"]["message"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .flatten();
     let started_at = run["started"].as_u64().unwrap_or(clock);
     let last_event = live
         .as_ref()
@@ -180,7 +203,7 @@ fn view(root: &Path, run: &Value) -> View {
         });
     // A finished run ended when it ended (or when `run.json` was last written for older records).
     // A past run stops at its last event, `ended`, or the last time `run.json` was written.
-    let elapsed_end = if state == "finished" {
+    let elapsed_end = if is_finished {
         run["ended"]
             .as_u64()
             .or_else(|| file_mtime(&dir.join("run.json")))
@@ -245,8 +268,7 @@ fn view(root: &Path, run: &Value) -> View {
     // The agent has stopped: `live.json` is gone, but `stageN.events.jsonl` is already there
     // and the stage is not in `run.json` yet. That window is the commit and the acceptance
     // command, which can take minutes. Without this, stage 1 looks like "still starting".
-    let pending = live
-        .is_none()
+    let pending = (live.is_none() && waiting_note.is_none())
         .then(|| event_stage(&dir))
         .flatten()
         .filter(|n| *n > stage);
@@ -260,6 +282,13 @@ fn view(root: &Path, run: &Value) -> View {
         tools = None;
         stage_started = None;
         action_since = None;
+    }
+    if let Some(wait_agent) = waiting_note
+        .as_ref()
+        .and_then(|w| w["agent"].as_str())
+        .filter(|s| !s.is_empty())
+    {
+        agent = Some(wait_agent.to_string());
     }
     if let Some(text) = checking_note
         .as_ref()
@@ -285,7 +314,11 @@ fn view(root: &Path, run: &Value) -> View {
     // How long the current action has been the current action. Null before the first one.
     let action_secs = action_since.map(|t| clock.saturating_sub(t));
     // Only a process we know is alive, before any stage, is "starting". A past run is not.
-    let starting = live.is_none() && checking_note.is_none() && state == "running" && stage == 0;
+    let starting = live.is_none()
+        && checking_note.is_none()
+        && waiting_note.is_none()
+        && state == "running"
+        && stage == 0;
     let stopped_preflight =
         past && live.is_none() && checking_note.is_none() && is_interrupted(run) && stage == 0;
     let stage_interrupted =
@@ -297,7 +330,7 @@ fn view(root: &Path, run: &Value) -> View {
     // The file is written once, when the agent stops; its `last_event` can be much older.
     let checking_secs = checking_note
         .as_ref()
-        .filter(|_| !past && state != "finished")
+        .filter(|_| !past && !is_finished && waiting_note.is_none())
         .and_then(|_| file_mtime(&dir.join("checking.json")))
         .map(|t| clock.saturating_sub(t));
     View {
@@ -318,10 +351,12 @@ fn view(root: &Path, run: &Value) -> View {
             "action_secs": action_secs,
             "tool_calls": tools,
             "files_changed": files,
+            "waiting_until": waiting_until,
+            "out_of_usage": run.get("out_of_usage").cloned().unwrap_or(Value::Null),
         }),
         stage_started,
         action_since,
-        checking: live.is_none() && state != "finished",
+        checking: live.is_none() && waiting_note.is_none() && !is_finished,
         checking_secs,
         repo: repo_name(run),
         starting,
@@ -329,6 +364,8 @@ fn view(root: &Path, run: &Value) -> View {
         stage_interrupted,
         accept_interrupted,
         past,
+        waiting_until,
+        out_of_usage_msg,
     }
 }
 
@@ -409,7 +446,11 @@ fn chain_slot(run: &Value, stage: u64) -> (Option<String>, Option<String>) {
 
 fn state_word(run: &Value) -> &'static str {
     if run["finished"].as_bool() == Some(true) {
-        "finished"
+        if run["accepted"].as_bool() != Some(true) && run["out_of_usage"].is_object() {
+            "out of usage"
+        } else {
+            "finished"
+        }
     } else if is_interrupted(run) {
         "interrupted"
     } else {
@@ -452,9 +493,14 @@ fn write_line<W: Write>(w: &mut W, v: &View) {
         .as_u64()
         .map(|q| format!("  quiet {}", compact_duration(q)))
         .unwrap_or_default();
+    let waiting = v
+        .waiting_until
+        .as_deref()
+        .map(|hhmm| format!("  waiting for usage until {}", one_line(hhmm, 32)))
+        .unwrap_or_default();
     let _ = writeln!(
         w,
-        "{id}  {elapsed}  {stage}{repo}  files changed {files}{quiet}"
+        "{id}  {elapsed}  {stage}{repo}  files changed {files}{quiet}{waiting}"
     );
 }
 
@@ -512,8 +558,21 @@ fn write_doing<W: Write>(w: &mut W, v: &View) {
         let _ = writeln!(w, "  was doing checking the acceptance command");
         return;
     }
+    if let Some(hhmm) = &v.waiting_until {
+        let _ = writeln!(
+            w,
+            "  doing    waiting for usage until {}",
+            one_line(hhmm, 32)
+        );
+        return;
+    }
     let body = if v.checking || v.stage_started.is_none() {
-        if v.json["state"].as_str() == Some("finished") {
+        if v.json["state"].as_str() == Some("out of usage") {
+            match &v.out_of_usage_msg {
+                Some(msg) => format!("out of usage ({})", one_line(msg, 120)),
+                None => "out of usage".to_string(),
+            }
+        } else if v.json["state"].as_str() == Some("finished") {
             "finished".to_string()
         } else if v.past {
             if v.stage_interrupted && !v.accept_interrupted {
@@ -1874,5 +1933,99 @@ mod tests {
             text.contains("doing    checking the result (for "),
             "{text}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn waiting_for_usage_and_finished_out_of_usage_are_shown() {
+        let root = tempfile::tempdir().unwrap();
+        let clock = now();
+        let mut waiting = RunLog::create(
+            root.path(),
+            "relay/8-1-0",
+            meta("wait task", "/no/such/worktree"),
+        )
+        .unwrap();
+        waiting.set("started", json!(clock.saturating_sub(30)));
+        waiting.stage(
+            1,
+            "",
+            "",
+            "",
+            json!({
+                "agent": "claude",
+                "how": "exit 1",
+                "secs": 20,
+                "files": 3,
+                "accepted": true,
+                "out_of_usage": true,
+                "usage_limit": "You've hit your 5-hour limit",
+            }),
+        );
+        waiting.set_waiting("claude", clock as i64 + 600, "21:01");
+
+        let mut out = Vec::new();
+        assert_eq!(
+            show(&mut out, root.path(), Path::new(""), None, false, false),
+            0
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("doing    waiting for usage until 21:01"),
+            "{text}"
+        );
+        assert!(!text.contains("checking the result"), "{text}");
+
+        let mut out = Vec::new();
+        assert_eq!(
+            show(&mut out, root.path(), Path::new(""), None, false, true),
+            0
+        );
+        let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
+        assert_eq!(rows[0]["waiting_until"], "21:01");
+
+        waiting.set(
+            "out_of_usage",
+            json!({
+                "agent": "claude",
+                "message": "You've hit your 5-hour limit",
+                "resets_at": null,
+            }),
+        );
+        waiting.finish(false);
+
+        let mut out = Vec::new();
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-8-1-0"),
+                false,
+                false
+            ),
+            0
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("relay-8-1-0  out of usage"), "{text}");
+        assert!(
+            text.contains("doing    out of usage (You've hit your 5-hour limit)"),
+            "{text}"
+        );
+
+        let mut out = Vec::new();
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-8-1-0"),
+                false,
+                true
+            ),
+            0
+        );
+        let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
+        assert_eq!(rows[0]["state"], "out of usage");
     }
 }
