@@ -1292,18 +1292,31 @@ fn run_inner<W: Write>(
                     c.ref_name.clone()
                 })
                 .unwrap_or_else(|| relay_remote::check_ref_name(&wt.branch));
-            match relay_remote::run_check_with_retry(
-                host,
-                path_var,
-                &wt.repo,
-                &wt.base,
-                &ref_name,
-                remote_subdir,
-                &opts.accept,
-                opts.accept_timeout,
-                clock.remote_retry_pause,
-                Some(stop.as_cancel()),
-            ) {
+            let res = {
+                let mut noted_wait = false;
+                let mut notify_wait = || {
+                    if !noted_wait {
+                        noted_wait = true;
+                        let _ =
+                            writeln!(w, "note: waiting for remote check lock on {}...", host.raw);
+                        let _ = w.flush();
+                    }
+                };
+                relay_remote::run_check_with_retry_notify(
+                    host,
+                    path_var,
+                    &wt.repo,
+                    &wt.base,
+                    &ref_name,
+                    remote_subdir,
+                    &opts.accept,
+                    opts.accept_timeout,
+                    clock.remote_retry_pause,
+                    Some(stop.as_cancel()),
+                    &mut notify_wait,
+                )
+            };
+            match res {
                 RemoteCheck::Ran(o) => Ok(o),
                 RemoteCheck::Cancelled => {
                     return finish_interrupted(w, &wt, &mut log, stop.exit_code().unwrap_or(130));
@@ -1636,37 +1649,40 @@ fn run_inner<W: Write>(
             let code = stop.exit_code().unwrap_or(130);
             let how = interrupted_how(code, last_action.as_deref());
             let secs = started.elapsed().as_secs();
+            let repair_note = match current_repair {
+                Some((round, max)) => format!(" (repair {round}/{max})"),
+                None => String::new(),
+            };
             let _ = writeln!(
                 w,
-                "stage {stage}  {:<13} {how}, {secs}s, acceptance: skipped",
+                "stage {stage}  {:<13}{repair_note} {how}, {secs}s, acceptance: skipped",
                 f.agent.binary,
             );
             if let Some(log) = log.as_mut() {
-                log.stage(
-                    stage,
-                    &outcome.stdout,
-                    &outcome.stderr,
-                    "",
-                    json!({
-                        "agent": f.agent.binary,
-                        "model": model,
-                        "how": how,
-                        "exit": outcome.exit,
-                        "timed_out": outcome.timed_out,
-                        "stalled": outcome.stalled,
-                        "interrupted": true,
-                        "ended_early": false,
-                        "tool_calls": tool_calls,
-                        "last_action": last_action,
-                        "secs": secs,
-                        "files": 0,
-                        "accepted": false,
-                        "accept_timed_out": false,
-                        "usage_limit": json!(null),
-                        "settled": "Skipped",
-                        "ignored_new": Vec::<String>::new(),
-                    }),
-                );
+                let mut info = json!({
+                    "agent": f.agent.binary,
+                    "model": model,
+                    "how": how,
+                    "exit": outcome.exit,
+                    "timed_out": outcome.timed_out,
+                    "stalled": outcome.stalled,
+                    "interrupted": true,
+                    "ended_early": false,
+                    "tool_calls": tool_calls,
+                    "last_action": last_action,
+                    "secs": secs,
+                    "files": 0,
+                    "accepted": false,
+                    "accept_timed_out": false,
+                    "usage_limit": json!(null),
+                    "settled": "Skipped",
+                    "ignored_new": Vec::<String>::new(),
+                });
+                if let (Some((round, max)), Some(obj)) = (current_repair, info.as_object_mut()) {
+                    obj.insert("repair".to_string(), json!(round));
+                    obj.insert("repair_max".to_string(), json!(max));
+                }
+                log.stage(stage, &outcome.stdout, &outcome.stderr, "", info);
             }
             return finish_interrupted(w, &wt, &mut log, code);
         }
@@ -1725,19 +1741,38 @@ fn run_inner<W: Write>(
                     Some(format!("could not resolve commit for {}", wt.branch)),
                 )
             } else {
-                match relay_remote::run_check_with_retry(
-                    host,
-                    path_var,
-                    &wt.repo,
-                    &commit,
-                    &ref_name,
-                    remote_subdir,
-                    &opts.accept,
-                    opts.accept_timeout,
-                    clock.remote_retry_pause,
-                    Some(stop.as_cancel()),
-                ) {
-                    RemoteCheck::Ran(o) => (false, Some(o), None),
+                let res = {
+                    let mut noted_wait = false;
+                    let mut notify_wait = || {
+                        if !noted_wait {
+                            noted_wait = true;
+                            let _ = writeln!(
+                                w,
+                                "note: waiting for remote check lock on {}...",
+                                host.raw
+                            );
+                            let _ = w.flush();
+                        }
+                    };
+                    relay_remote::run_check_with_retry_notify(
+                        host,
+                        path_var,
+                        &wt.repo,
+                        &commit,
+                        &ref_name,
+                        remote_subdir,
+                        &opts.accept,
+                        opts.accept_timeout,
+                        clock.remote_retry_pause,
+                        Some(stop.as_cancel()),
+                        &mut notify_wait,
+                    )
+                };
+                match res {
+                    RemoteCheck::Ran(o) => {
+                        let cancelled = o.cancelled || stop.is_requested();
+                        (cancelled, Some(o), None)
+                    }
                     RemoteCheck::Cancelled => (true, None, None),
                     RemoteCheck::Unavailable(reason) => (false, None, Some(reason)),
                 }
@@ -6462,5 +6497,104 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         let text = String::from_utf8(out).unwrap();
         assert_eq!(code, 1, "{text}");
         assert!(text.contains(&format!("resets at {expected}")), "{text}");
+    }
+
+    #[test]
+    fn remote_interrupt_during_command_keeps_output_and_reports_acceptance_interrupted() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let rem_root = tempfile::tempdir().unwrap();
+        let remote = rem_root.path().join("repo");
+        init_remote_repo(&remote);
+        fake_ssh(bin.path());
+        let running = rec.path().join("running");
+        let stop = StopFlag::new();
+        script(bin.path(), "agy", "echo attempt1 > state.txt");
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.accept = format!(
+            "if grep -q attempt1 state.txt; then echo partial-remote; touch '{}'; sleep 30; fi; exit 1",
+            running.display()
+        );
+        o.accept_host = Some(format!("fakehost:{}", remote.display()));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = std::thread::scope(|s| {
+            s.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !running.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if running.exists() {
+                    std::thread::sleep(Duration::from_millis(50));
+                    stop.request(130);
+                }
+            });
+            run_inner(&mut out, bin.path().as_os_str(), &o, &stop, &fast_clock())
+        });
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 130, "{text}");
+        assert!(text.contains("acceptance interrupted"), "{text}");
+        assert!(text.contains("acceptance: interrupted"), "{text}");
+        assert!(!text.contains("acceptance: skipped"), "{text}");
+        let accept_log = std::fs::read_to_string(
+            logs.path()
+                .join(
+                    crate::relay_log::runs(logs.path())[0]["id"]
+                        .as_str()
+                        .unwrap(),
+                )
+                .join("stage1.accept.log"),
+        )
+        .unwrap();
+        assert!(accept_log.contains("partial-remote"), "{accept_log}");
+    }
+
+    #[test]
+    fn interrupted_repair_round_keeps_repair_label() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let saw = rec.path().join("saw");
+        let in_repair = rec.path().join("in-repair");
+        let stop = StopFlag::new();
+        script(
+            bin.path(),
+            "agy",
+            &format!(
+                "if [ ! -f '{saw}' ]; then touch '{saw}'; echo attempt1 > state.txt; exit 0; fi\n\
+                 touch '{in_repair}'\nsleep 30",
+                saw = saw.display(),
+                in_repair = in_repair.display(),
+            ),
+        );
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.repair = 2;
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = std::thread::scope(|s| {
+            s.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !in_repair.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if in_repair.exists() {
+                    stop.request(130);
+                }
+            });
+            run_inner(&mut out, bin.path().as_os_str(), &o, &stop, &fast_clock())
+        });
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 130, "{text}");
+        assert!(
+            text.contains("(repair 1/2)") && text.contains("acceptance: skipped"),
+            "{text}"
+        );
+        let run = &crate::relay_log::runs(logs.path())[0];
+        let stage2 = &run["stages"][1];
+        assert_eq!(stage2["repair"], 1);
+        assert_eq!(stage2["repair_max"], 2);
     }
 }

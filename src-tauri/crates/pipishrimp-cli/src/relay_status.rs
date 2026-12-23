@@ -325,7 +325,7 @@ fn view(root: &Path, run: &Value) -> View {
             agent = chain_agent;
             model = chain_model;
         }
-        repair = None;
+        repair = note.and_then(|c| c["repair"].as_u64().zip(c["repair_max"].as_u64()));
         quiet = None;
         action = None;
         tools = None;
@@ -2131,6 +2131,48 @@ mod tests {
             0
         );
         let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
+        assert_eq!(rows[0]["repair"], 1);
+        assert_eq!(rows[0]["repair_max"], 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checking_a_repair_round_keeps_agent_and_repair_label() {
+        let root = tempfile::tempdir().unwrap();
+        let mut run = RunLog::create(
+            root.path(),
+            "relay/9-9-2b",
+            meta("checking repair", "/no/such/worktree"),
+        )
+        .unwrap();
+        run.stage(
+            1,
+            "",
+            "",
+            "",
+            json!({"agent": "cursor-agent", "how": "finished", "secs": 5, "files": 1, "accepted": false}),
+        );
+        {
+            let mut s = run.start_repair_stage(2, "cursor-agent", None, Some((1, 2)));
+            s.line("{}", Some("edit: src/lib.rs"), 2);
+        }
+        let mut out = Vec::new();
+        assert_eq!(
+            show(&mut out, root.path(), Path::new(""), None, false, false),
+            0
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("stage 2/2 cursor-agent  repair 1/2"),
+            "{text}"
+        );
+        let mut out = Vec::new();
+        assert_eq!(
+            show(&mut out, root.path(), Path::new(""), None, false, true),
+            0
+        );
+        let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
+        assert_eq!(rows[0]["agent"], "cursor-agent");
         assert_eq!(rows[0]["repair"], 1);
         assert_eq!(rows[0]["repair_max"], 2);
     }

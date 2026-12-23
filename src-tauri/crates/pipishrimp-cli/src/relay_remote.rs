@@ -2,7 +2,7 @@
 //!
 //! Each check pushes the commit to `refs/heads/relay-check/<run id>` on the host and checks it out
 //! detached in one reusable worktree `<PATH>-relay-check`, keeping ignored build caches across
-//! checks while cleaning tracked/untracked leftovers (`git reset --hard`, `git clean -fd`, never
+//! checks while cleaning tracked/untracked leftovers (`git reset --hard`, `git clean -ffd`, never
 //! `-x`). The checkout at `PATH` itself is never touched.
 //!
 //! The acceptance script and paths travel over stdin (never pasted unquoted into the ssh command
@@ -40,8 +40,18 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Grace window after closing ssh stdin so the remote watchdog can kill its process group.
 const REMOTE_STOP_GRACE: Duration = Duration::from_secs(2);
+/// Short grace once the remote RC marker has already been read (a background child may keep ssh open).
+const RC_EXIT_GRACE: Duration = Duration::from_millis(150);
+/// Time allowed to wait for the remote lock before reporting unavailable.
+const LOCK_WAIT_SECS: u64 = 600;
+/// Extra setup time for ssh connection, checkout, and clean beyond the lock wait.
+const SETUP_EXTRA_SECS: u64 = 180;
+/// Default time limit before the remote START marker arrives (lock wait + setup).
+const DEFAULT_SETUP_LIMIT: Duration = Duration::from_secs(LOCK_WAIT_SECS + SETUP_EXTRA_SECS);
 /// Bound waiting for stdout/stderr readers once the local ssh child is gone.
 const PIPE_WAIT: Duration = Duration::from_secs(2);
+/// Shorter pipe drain when we already read the RC marker line.
+const RC_PIPE_WAIT: Duration = Duration::from_millis(150);
 const POLL: Duration = Duration::from_millis(25);
 const STDOUT_CAP: usize = 16 * 1024 * 1024;
 const STDOUT_SLACK: usize = STDOUT_CAP;
@@ -52,7 +62,10 @@ static NONCE_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptHost {
     pub raw: String,
+    /// Host passed to `ssh` (IPv6 addresses have brackets stripped).
     pub host: String,
+    /// Host passed to `git push` (IPv6 addresses keep brackets).
+    git_host: String,
     pub path: String,
 }
 
@@ -64,16 +77,39 @@ impl AcceptHost {
         if spec.contains(['\0', '\n', '\r']) {
             return Err("must not contain control characters or newlines".to_string());
         }
-        let (host, path) = if spec.starts_with('[') {
-            let Some(close) = spec.find("]:") else {
-                return Err("expected <HOST:PATH> (missing `:` after host)".to_string());
+        let (host, git_host, path) = if let Some(rest) = spec.strip_prefix('[') {
+            let Some((addr, p)) = rest.split_once("]:") else {
+                return Err("expected <HOST:PATH> (missing `]:` after bracketed host)".to_string());
             };
-            (&spec[..=close], &spec[close + 2..])
+            if addr.is_empty() {
+                return Err("host is empty (expected <HOST:PATH>)".to_string());
+            }
+            if addr.contains(['[', ']']) {
+                return Err(format!("refusing host `[{addr}]`: invalid brackets"));
+            }
+            (addr.to_string(), format!("[{addr}]"), p)
+        } else if let Some((user, rest)) = spec.split_once("@[") {
+            if user.is_empty() {
+                return Err("user before `@` is empty (expected <USER@[HOST]:PATH>)".to_string());
+            }
+            if user.contains('@') {
+                return Err(format!("refusing host `{user}@[{rest}`: invalid `@`"));
+            }
+            let Some((addr, p)) = rest.split_once("]:") else {
+                return Err("expected <HOST:PATH> (missing `]:` after bracketed host)".to_string());
+            };
+            if addr.is_empty() {
+                return Err("host is empty (expected <HOST:PATH>)".to_string());
+            }
+            if addr.contains(['[', ']']) {
+                return Err(format!("refusing host `{user}@[{addr}]`: invalid brackets"));
+            }
+            (format!("{user}@{addr}"), format!("{user}@[{addr}]"), p)
         } else {
             let Some((h, p)) = spec.split_once(':') else {
                 return Err("expected <HOST:PATH> (missing `:` separating host and path)".into());
             };
-            (h, p)
+            (h.to_string(), h.to_string(), p)
         };
         if host.is_empty() {
             return Err("host is empty (expected <HOST:PATH>)".to_string());
@@ -94,14 +130,15 @@ impl AcceptHost {
         }
         Ok(Self {
             raw: spec.to_string(),
-            host: host.to_string(),
+            host,
+            git_host,
             path: path.to_string(),
         })
     }
 
     /// `HOST:PATH` destination passed to `git push`.
     pub fn git_dest(&self) -> String {
-        format!("{}:{}", self.host, self.path)
+        format!("{}:{}", self.git_host, self.path)
     }
 }
 
@@ -220,11 +257,85 @@ lock_wait="$3"
 end_mark="__PIPISHRIMP_END_${nonce}__"
 ok_mark="__PIPISHRIMP_OK_${nonce}__"
 infra_mark="__PIPISHRIMP_INFRA_${nonce}__"
+waitlock_mark="__PIPISHRIMP_WAITLOCK_${nonce}__"
+start_mark="__PIPISHRIMP_START_${nonce}__"
 rc_mark="__PIPISHRIMP_RC_${nonce}__"
+
+use_lockdir=0
+lock_dir=""
+catpidfile=""
+gatefile=""
+cpid=""
+wpid=""
+has_pgrp=0
 
 emit_infra() {
   printf '\n%s:%s\n' "$infra_mark" "$1"
   exit 0
+}
+
+kill_group() {
+  sig="$1"
+  # dash's kill builtin rejects `--` before `-PGID`; `kill -SIG -PGID` works in dash, bash, and macOS sh.
+  if [ "$has_pgrp" = 1 ]; then
+    kill "-$sig" "-$cpid" 2>/dev/null || kill "-$sig" "$cpid" 2>/dev/null || true
+  else
+    kill "-$sig" "$cpid" 2>/dev/null || true
+  fi
+}
+
+group_alive() {
+  if [ "$has_pgrp" = 1 ]; then
+    kill -0 "-$cpid" 2>/dev/null || kill -0 "$cpid" 2>/dev/null
+  else
+    kill -0 "$cpid" 2>/dev/null
+  fi
+}
+
+stop_child_group() {
+  [ -n "$cpid" ] || return 0
+  kill_group TERM
+  i=0
+  while group_alive && [ "$i" -lt 5 ]; do
+    sleep 0.2 2>/dev/null || sleep 1
+    i=$((i + 1))
+  done
+  kill_group KILL
+}
+
+kill_watchdog_cat() {
+  if [ -n "$catpidfile" ] && [ -f "$catpidfile" ]; then
+    catpid=$(cat "$catpidfile" 2>/dev/null || true)
+    if [ -n "$catpid" ]; then
+      kill "$catpid" 2>/dev/null || true
+    fi
+  fi
+}
+
+cleanup() {
+  kill_watchdog_cat
+  if [ -n "$wpid" ]; then
+    kill "$wpid" 2>/dev/null || true
+  fi
+  [ -n "$gatefile" ] && rm -f "$gatefile"
+  [ -n "$catpidfile" ] && rm -f "$catpidfile"
+  if [ "$use_lockdir" = 1 ] && [ -n "$lock_dir" ]; then
+    if [ -f "$lock_dir/pid" ] && [ "$(cat "$lock_dir/pid" 2>/dev/null || true)" = "$$" ]; then
+      rm -rf "$lock_dir"
+    fi
+  fi
+}
+
+on_interrupt() {
+  trap '' INT TERM HUP
+  kill_watchdog_cat
+  if [ -n "$wpid" ]; then
+    kill "$wpid" 2>/dev/null || true
+    wait "$wpid" 2>/dev/null || true
+    wpid=""
+  fi
+  stop_child_group
+  emit_infra "remote check was interrupted"
 }
 
 IFS= read -r raw_path || exit 0
@@ -275,6 +386,19 @@ esac
 common_dir=$(cd -- "$common_dir" 2>/dev/null && pwd -P) || emit_infra "cannot resolve git directory for $repo"
 repo_real=$(cd -- "$repo" 2>/dev/null && pwd -P) || emit_infra "cannot resolve remote path: $repo"
 
+is_bare=$(git -C "$repo" rev-parse --is-bare-repository 2>/dev/null || true)
+if [ "$is_bare" = "true" ]; then
+  if [ "$repo_real" != "$common_dir" ]; then
+    emit_infra "remote path must be the root of a git checkout or bare repository: $repo"
+  fi
+else
+  repo_top=$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null) || emit_infra "remote path is not a git repository root: $repo"
+  repo_top_real=$(cd -- "$repo_top" 2>/dev/null && pwd -P) || emit_infra "cannot resolve repository root for $repo"
+  if [ "$repo_top_real" != "$repo_real" ]; then
+    emit_infra "remote path must be the root of a git checkout or bare repository (repository root is $repo_top): $repo"
+  fi
+fi
+
 wt="${repo}-relay-check"
 
 verify_worktree() {
@@ -304,6 +428,37 @@ verify_worktree() {
   fi
 }
 
+make_untracked_dirs_writable() {
+  (
+    cd -- "$wt" || exit 0
+    git -c core.quotepath=false ls-files --others --exclude-standard --directory -z 2>/dev/null \
+      | xargs -0 sh -c '
+          for p in "$@"; do
+            [ -n "$p" ] || continue
+            p="${p%/}"
+            case "$p" in
+              /*|.|..|*/../*|../*|*/..) continue ;;
+            esac
+            [ ! -L "./$p" ] && [ -d "./$p" ] || continue
+            find -P "./$p" -type d -exec chmod u+w {} + 2>/dev/null || true
+          done
+        ' _ 2>/dev/null || true
+  )
+}
+
+clean_worktree() {
+  if clean_err=$(git -C "$wt" clean -ffd 2>&1); then
+    return 0
+  fi
+  # A prior check may have left read-only untracked directories; make only those writable
+  # without following symlinks, then retry once.
+  make_untracked_dirs_writable
+  if clean_err=$(git -C "$wt" clean -ffd 2>&1); then
+    return 0
+  fi
+  emit_infra "git clean -ffd failed in $wt: $(printf '%s' "$clean_err" | tr '\n' ' ')"
+}
+
 if [ "$mode" = "cleanup" ]; then
   if [ -n "$ref_name" ]; then
     git -C "$repo" update-ref -d "refs/heads/$ref_name" >/dev/null 2>&1 || true
@@ -328,49 +483,103 @@ fi
 [ "$mode" = "run" ] || emit_infra "unknown remote mode: $mode"
 [ -w "$common_dir" ] || emit_infra "git directory is not writable: $common_dir"
 
-donefile="$common_dir/relay-check-done.${nonce}"
+gatefile="$common_dir/relay-check-gate.${nonce}"
 catpidfile="$common_dir/relay-check-cat.${nonce}"
 lock_file="$common_dir/relay-check.lock"
 lock_dir="$common_dir/relay-check.lockdir"
-use_lockdir=0
 
-cleanup() {
-  rm -f "$donefile" "$catpidfile"
-  if [ "$use_lockdir" = 1 ]; then
-    rm -rf "$lock_dir"
-  fi
-}
+trap cleanup EXIT
+trap on_interrupt INT TERM HUP
 
 if command -v flock >/dev/null 2>&1; then
   exec 9>"$lock_file" || emit_infra "cannot open lock file $lock_file"
-  if ! flock -w "$lock_wait" 9; then
-    emit_infra "remote check lock is busy after ${lock_wait}s"
+  if ! flock -n 9; then
+    first_wait=3
+    [ "$lock_wait" -lt "$first_wait" ] && first_wait="$lock_wait"
+    if [ "$first_wait" -le 0 ] || ! flock -w "$first_wait" 9; then
+      if [ "$lock_wait" -le "$first_wait" ]; then
+        emit_infra "remote check lock is busy after ${lock_wait}s"
+      fi
+      printf '\n%s\n' "$waitlock_mark"
+      rest=$((lock_wait - first_wait))
+      if ! flock -w "$rest" 9; then
+        emit_infra "remote check lock is busy after ${lock_wait}s"
+      fi
+    fi
   fi
-  trap cleanup EXIT INT TERM HUP
 else
   waited=0
+  nopid_secs=0
+  waitlock_sent=0
   while ! mkdir "$lock_dir" 2>/dev/null; do
     if [ -f "$lock_dir/pid" ]; then
       old_pid=$(cat "$lock_dir/pid" 2>/dev/null || true)
       case "$old_pid" in
-        ''|*[!0-9]*) ;;
+        ''|*[!0-9]*)
+          nopid_secs=$((nopid_secs + 1))
+          ;;
         *)
+          nopid_secs=0
           if ! kill -0 "$old_pid" 2>/dev/null; then
-            rm -rf "$lock_dir"
+            # Move aside first so taking over a dead lock is atomic; verify before deleting.
+            stale_dir="${lock_dir}.stale.${nonce}.${waited}"
+            if mv "$lock_dir" "$stale_dir" 2>/dev/null; then
+              stale_pid=$(cat "$stale_dir/pid" 2>/dev/null || true)
+              if [ "$stale_pid" = "$old_pid" ]; then
+                rm -rf "$stale_dir"
+                continue
+              fi
+              if [ ! -e "$lock_dir" ]; then
+                mv "$stale_dir" "$lock_dir" 2>/dev/null || true
+              fi
+            fi
             continue
           fi
           ;;
       esac
+    else
+      nopid_secs=$((nopid_secs + 1))
+    fi
+    if [ "$nopid_secs" -ge 5 ]; then
+      stale_dir="${lock_dir}.stale.${nonce}.${waited}"
+      if mv "$lock_dir" "$stale_dir" 2>/dev/null; then
+        stale_pid=$(cat "$stale_dir/pid" 2>/dev/null || true)
+        case "$stale_pid" in
+          ''|*[!0-9]*)
+            rm -rf "$stale_dir"
+            nopid_secs=0
+            continue
+            ;;
+          *)
+            if ! kill -0 "$stale_pid" 2>/dev/null; then
+              rm -rf "$stale_dir"
+              nopid_secs=0
+              continue
+            fi
+            if [ ! -e "$lock_dir" ]; then
+              mv "$stale_dir" "$lock_dir" 2>/dev/null || true
+            fi
+            ;;
+        esac
+      fi
+      nopid_secs=0
     fi
     if [ "$waited" -ge "$lock_wait" ]; then
       emit_infra "remote check lock is busy after ${lock_wait}s"
     fi
+    if [ "$waited" -eq 3 ] && [ "$waitlock_sent" = 0 ]; then
+      printf '\n%s\n' "$waitlock_mark"
+      waitlock_sent=1
+    fi
     sleep 1
     waited=$((waited + 1))
   done
-  use_lockdir=1
-  trap cleanup EXIT INT TERM HUP
-  printf '%s\n' "$$" > "$lock_dir/pid" 2>/dev/null || true
+  if printf '%s\n' "$$" > "$lock_dir/pid.tmp.$$" 2>/dev/null && mv "$lock_dir/pid.tmp.$$" "$lock_dir/pid" 2>/dev/null; then
+    use_lockdir=1
+  else
+    rm -rf "$lock_dir"
+    emit_infra "cannot write lock pid in $lock_dir"
+  fi
 fi
 
 target_sha=$(git -C "$repo" rev-parse --verify "refs/heads/$ref_name" 2>/dev/null) || emit_infra "ref refs/heads/$ref_name not found in $repo"
@@ -378,12 +587,13 @@ target_sha=$(git -C "$repo" rev-parse --verify "refs/heads/$ref_name" 2>/dev/nul
 if [ -e "$wt" ] || [ -L "$wt" ]; then
   verify_worktree
   git -C "$wt" reset --hard HEAD >/dev/null 2>&1 || emit_infra "git reset --hard failed in $wt"
-  git -C "$wt" clean -fd >/dev/null 2>&1 || emit_infra "git clean -fd failed in $wt"
+  clean_worktree
   git -C "$wt" checkout --detach --force "$target_sha" >/dev/null 2>&1 || emit_infra "git checkout --detach failed in $wt"
   git -C "$wt" reset --hard "$target_sha" >/dev/null 2>&1 || emit_infra "git reset --hard failed in $wt"
-  git -C "$wt" clean -fd >/dev/null 2>&1 || emit_infra "git clean -fd failed in $wt"
+  clean_worktree
 else
-  add_err=$(git -C "$repo" worktree add --detach "$wt" "$target_sha" 2>&1) || emit_infra "git worktree add --detach failed for $wt: $(printf '%s' "$add_err" | tr '\n' ' ')"
+  # --force re-registers cleanly if the directory was removed with rm -rf (without global prune).
+  add_err=$(git -C "$repo" worktree add --force --detach "$wt" "$target_sha" 2>&1) || emit_infra "git worktree add --force --detach failed for $wt: $(printf '%s' "$add_err" | tr '\n' ' ')"
 fi
 
 run_dir="$wt"
@@ -402,22 +612,33 @@ $script"
 
 # POSIX redirects backgrounded commands' stdin from /dev/null; save it on fd 3 for the watchdog.
 exec 3<&0
-rm -f "$donefile" "$catpidfile"
+rm -f "$gatefile" "$catpidfile"
 
-if command -v setsid >/dev/null 2>&1; then
-  setsid sh -c "$child_script" </dev/null 3<&- 9>&- &
-  cpid=$!
-elif command -v python3 >/dev/null 2>&1; then
-  python3 -c 'import os,sys
+# Tell the client the acceptance command is about to start so its timeout begins here.
+printf '\n%s\n' "$start_mark"
+
+# Prefer python3/perl because backgrounded POSIX commands ignore SIGINT/SIGQUIT (and python3 ignores SIGPIPE).
+has_pgrp=1
+if command -v python3 >/dev/null 2>&1; then
+  python3 -c 'import os,signal,sys
+for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGPIPE):
+    signal.signal(s, signal.SIG_DFL)
 try: os.setsid()
 except OSError: pass
 os.execvp(sys.argv[1], sys.argv[1:])' sh -c "$child_script" </dev/null 3<&- 9>&- &
   cpid=$!
 elif command -v perl >/dev/null 2>&1; then
-  perl -MPOSIX -e 'eval { POSIX::setsid() }; exec @ARGV' sh -c "$child_script" </dev/null 3<&- 9>&- &
+  perl -MPOSIX -e 'for (qw(INT QUIT PIPE)) { $SIG{$_} = "DEFAULT"; } eval { POSIX::setsid() }; exec @ARGV or die $!' sh -c "$child_script" </dev/null 3<&- 9>&- &
+  cpid=$!
+elif command -v setsid >/dev/null 2>&1; then
+  setsid sh -c "$child_script" </dev/null 3<&- 9>&- &
   cpid=$!
 else
   set -m 2>/dev/null || true
+  case "$-" in
+    *m*) has_pgrp=1 ;;
+    *) has_pgrp=0 ;;
+  esac
   sh -c "$child_script" </dev/null 3<&- 9>&- &
   cpid=$!
 fi
@@ -427,14 +648,9 @@ fi
   catpid=$!
   printf '%s\n' "$catpid" > "$catpidfile" 2>/dev/null || true
   wait "$catpid" 2>/dev/null || true
-  if [ ! -e "$donefile" ] && kill -0 "$cpid" 2>/dev/null; then
-    kill -TERM -- "-$cpid" 2>/dev/null || kill -TERM "$cpid" 2>/dev/null || true
-    i=0
-    while kill -0 "$cpid" 2>/dev/null && [ "$i" -lt 5 ]; do
-      sleep 0.2 2>/dev/null || sleep 1
-      i=$((i + 1))
-    done
-    kill -KILL -- "-$cpid" 2>/dev/null || kill -KILL "$cpid" 2>/dev/null || true
+  # Atomically claim stopping via symlink creation before TERM so main waits for KILL on the group.
+  if ln -s stop "$gatefile" 2>/dev/null; then
+    stop_child_group
   fi
 ) &
 wpid=$!
@@ -442,19 +658,25 @@ exec 3<&-
 
 wait "$cpid"
 rc=$?
-: > "$donefile"
-if [ -f "$catpidfile" ]; then
-  catpid=$(cat "$catpidfile" 2>/dev/null || true)
-  if [ -n "$catpid" ]; then
-    kill "$catpid" 2>/dev/null || true
-  fi
+if ln -s done "$gatefile" 2>/dev/null; then
+  kill_watchdog_cat
+  kill "$wpid" 2>/dev/null || true
+  wait "$wpid" 2>/dev/null || true
+elif [ -L "$gatefile" ]; then
+  # EOF claimed stopping; wait for the watchdog to finish TERM -> poll -> KILL before releasing the lock.
+  wait "$wpid" 2>/dev/null || true
+else
+  kill_watchdog_cat
+  kill "$wpid" 2>/dev/null || true
+  wait "$wpid" 2>/dev/null || true
 fi
-kill "$wpid" 2>/dev/null || true
+wpid=""
 printf '\n%s:%d\n' "$rc_mark" "$rc"
 exit 0
 "#;
 
-/// Check reachability, that `PATH` is a git repository, and that `<PATH>-relay-check` is usable.
+/// Check reachability, that `PATH` is the root of a git checkout or bare repository, and that
+/// `<PATH>-relay-check` is usable.
 pub fn probe_with_retry(
     host: &AcceptHost,
     path_var: &OsStr,
@@ -464,7 +686,19 @@ pub fn probe_with_retry(
 ) -> RemoteCheck {
     let probe_limit = limit.clamp(Duration::from_secs(1), PROBE_TIMEOUT);
     with_retry(retry_pause, cancel, || {
-        run_remote_mode(host, path_var, "probe", "", "", "", probe_limit, cancel)
+        run_remote_mode_with_limits(
+            host,
+            path_var,
+            "probe",
+            "",
+            "",
+            "",
+            probe_limit,
+            probe_limit,
+            probe_limit.as_secs().max(1),
+            cancel,
+            &mut || {},
+        )
     })
 }
 
@@ -482,21 +716,62 @@ pub fn run_check_with_retry(
     retry_pause: Duration,
     cancel: Option<&AtomicBool>,
 ) -> RemoteCheck {
+    run_check_with_retry_notify(
+        host,
+        path_var,
+        local_repo,
+        commit,
+        ref_name,
+        subdir,
+        script,
+        limit,
+        retry_pause,
+        cancel,
+        &mut || {},
+    )
+}
+
+/// Like [`run_check_with_retry`], calling `on_wait_lock` once if the check waits for the remote
+/// lock longer than a few seconds.
+#[allow(clippy::too_many_arguments)]
+pub fn run_check_with_retry_notify(
+    host: &AcceptHost,
+    path_var: &OsStr,
+    local_repo: &Path,
+    commit: &str,
+    ref_name: &str,
+    subdir: &str,
+    script: &str,
+    limit: Duration,
+    retry_pause: Duration,
+    cancel: Option<&AtomicBool>,
+    on_wait_lock: &mut dyn FnMut(),
+) -> RemoteCheck {
     with_retry(retry_pause, cancel, || {
         match push_commit(host, path_var, local_repo, commit, ref_name, cancel) {
             PushResult::Ok => {}
-            PushResult::Cancelled => return RemoteCheck::Cancelled,
-            PushResult::Failed(why) => return RemoteCheck::Unavailable(why),
+            PushResult::Cancelled => return (RemoteCheck::Cancelled, false),
+            PushResult::Failed(why) => return (RemoteCheck::Unavailable(why), true),
         }
-        run_remote_mode(
-            host, path_var, "run", ref_name, subdir, script, limit, cancel,
+        run_remote_mode_with_limits(
+            host,
+            path_var,
+            "run",
+            ref_name,
+            subdir,
+            script,
+            DEFAULT_SETUP_LIMIT,
+            limit,
+            LOCK_WAIT_SECS,
+            cancel,
+            on_wait_lock,
         )
     })
 }
 
 /// Best-effort deletion of `refs/heads/<ref_name>` on the host after a run ends.
 pub fn cleanup_ref(host: &AcceptHost, path_var: &OsStr, ref_name: &str) {
-    let _ = run_remote_mode(
+    let _ = run_remote_mode_with_limits(
         host,
         path_var,
         "cleanup",
@@ -504,32 +779,35 @@ pub fn cleanup_ref(host: &AcceptHost, path_var: &OsStr, ref_name: &str) {
         "",
         "",
         CLEANUP_TIMEOUT,
+        CLEANUP_TIMEOUT,
+        CLEANUP_TIMEOUT.as_secs().max(1),
         None,
+        &mut || {},
     );
 }
 
 fn with_retry(
     pause: Duration,
     cancel: Option<&AtomicBool>,
-    mut f: impl FnMut() -> RemoteCheck,
+    mut f: impl FnMut() -> (RemoteCheck, bool),
 ) -> RemoteCheck {
     match f() {
-        RemoteCheck::Unavailable(first_err) => {
+        (RemoteCheck::Unavailable(first_err), true) => {
             if !pause.is_zero() && sleep_cancelable(pause, cancel) {
                 return RemoteCheck::Cancelled;
             }
             match f() {
-                RemoteCheck::Unavailable(second_err) => {
+                (RemoteCheck::Unavailable(second_err), _) => {
                     if second_err == first_err {
                         RemoteCheck::Unavailable(second_err)
                     } else {
                         RemoteCheck::Unavailable(format!("{second_err} (first try: {first_err})"))
                     }
                 }
-                other => other,
+                (other, _) => other,
             }
         }
-        other => other,
+        (other, _) => other,
     }
 }
 
@@ -551,6 +829,19 @@ enum PushResult {
     Failed(String),
 }
 
+fn push_args(host: &AcceptHost, commit: &str, ref_name: &str) -> Vec<String> {
+    vec![
+        "push".to_string(),
+        "--force".to_string(),
+        "--no-verify".to_string(),
+        "--no-follow-tags".to_string(),
+        "--recurse-submodules=no".to_string(),
+        "--".to_string(),
+        host.git_dest(),
+        format!("{commit}:refs/heads/{ref_name}"),
+    ]
+}
+
 fn push_commit(
     host: &AcceptHost,
     path_var: &OsStr,
@@ -565,13 +856,7 @@ fn push_commit(
         .stdin(Stdio::null())
         .env("GIT_SSH_COMMAND", git_ssh_command(&ssh_bin))
         .env("GIT_TERMINAL_PROMPT", "0")
-        .args([
-            "push",
-            "--force",
-            "--",
-            &host.git_dest(),
-            &format!("{commit}:refs/heads/{ref_name}"),
-        ]);
+        .args(push_args(host, commit, ref_name));
     match pipishrimp_core::external::run_limited(cmd, PUSH_TIMEOUT, cancel) {
         Ok(o) if o.cancelled => PushResult::Cancelled,
         Ok(o) if o.timed_out => {
@@ -596,18 +881,21 @@ fn push_commit(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_remote_mode(
+fn run_remote_mode_with_limits(
     host: &AcceptHost,
     path_var: &OsStr,
     mode: &str,
     ref_name: &str,
     subdir: &str,
     script: &str,
-    limit: Duration,
+    setup_limit: Duration,
+    accept_limit: Duration,
+    lock_wait_secs: u64,
     cancel: Option<&AtomicBool>,
-) -> RemoteCheck {
+    on_wait_lock: &mut dyn FnMut(),
+) -> (RemoteCheck, bool) {
     let nonce = next_nonce();
-    let lock_wait = limit.as_secs().clamp(1, 600);
+    let lock_wait = lock_wait_secs.clamp(1, LOCK_WAIT_SECS);
     let remote_cmd = format!(
         "sh -c {} _ {} {} {}",
         sh_quote(REMOTE_BOOTSTRAP),
@@ -634,11 +922,33 @@ fn run_remote_mode(
     }
     payload.push_str(&format!("__PIPISHRIMP_END_{nonce}__\n"));
 
-    let outcome = match run_ssh_with_stdin(cmd, payload.as_bytes(), limit, cancel) {
+    let outcome = match run_ssh_with_stdin(
+        cmd,
+        payload.as_bytes(),
+        &nonce,
+        mode == "run",
+        setup_limit,
+        accept_limit,
+        cancel,
+        on_wait_lock,
+    ) {
         Ok(o) => o,
-        Err(e) => return RemoteCheck::Unavailable(format!("could not start ssh: {e}")),
+        Err(e) => {
+            return (
+                RemoteCheck::Unavailable(format!("could not start ssh: {e}")),
+                true,
+            )
+        }
     };
-    parse_remote_output(mode, &nonce, outcome)
+    let setup_timed_out = outcome.setup_timed_out;
+    let check = parse_remote_output(mode, &nonce, outcome);
+    let retryable = match &check {
+        RemoteCheck::Unavailable(msg) => {
+            !setup_timed_out && !msg.starts_with("remote check lock is busy after ")
+        }
+        _ => false,
+    };
+    (check, retryable)
 }
 
 #[derive(Debug)]
@@ -646,12 +956,26 @@ struct SshOutcome {
     exit: Option<i32>,
     stdout: String,
     stderr: String,
+    started: bool,
+    rc_done: bool,
+    setup_timed_out: bool,
+    setup_limit_secs: u64,
     timed_out: bool,
     cancelled: bool,
 }
 
 fn parse_remote_output(mode: &str, nonce: &str, o: SshOutcome) -> RemoteCheck {
     if o.cancelled {
+        if mode == "run" && o.started {
+            return RemoteCheck::Ran(Outcome {
+                exit: None,
+                stdout: strip_internal_markers(&o.stdout, nonce),
+                stderr: o.stderr,
+                timed_out: false,
+                cancelled: true,
+                stalled: false,
+            });
+        }
         return RemoteCheck::Cancelled;
     }
     let infra_prefix = format!("\n__PIPISHRIMP_INFRA_{nonce}__:");
@@ -670,8 +994,8 @@ fn parse_remote_output(mode: &str, nonce: &str, o: SshOutcome) -> RemoteCheck {
         if let Some((at, val)) = find_marker_pos_and_value(&o.stdout, &rc_prefix, &rc_start) {
             let code_str = val.lines().next().unwrap_or("").trim();
             if let Ok(code) = code_str.parse::<i32>() {
-                let stdout = o.stdout[..at].to_string();
-                if o.timed_out {
+                let stdout = strip_internal_markers(&o.stdout[..at], nonce);
+                if o.timed_out && !o.rc_done {
                     return RemoteCheck::Ran(Outcome {
                         exit: None,
                         stdout,
@@ -691,10 +1015,16 @@ fn parse_remote_output(mode: &str, nonce: &str, o: SshOutcome) -> RemoteCheck {
                 });
             }
         }
+        if o.setup_timed_out {
+            return RemoteCheck::Unavailable(format!(
+                "remote check could not start before the setup limit ({}s)",
+                o.setup_limit_secs
+            ));
+        }
         if o.timed_out {
             return RemoteCheck::Ran(Outcome {
                 exit: None,
-                stdout: o.stdout,
+                stdout: strip_internal_markers(&o.stdout, nonce),
                 stderr: o.stderr,
                 timed_out: true,
                 cancelled: false,
@@ -714,7 +1044,7 @@ fn parse_remote_output(mode: &str, nonce: &str, o: SshOutcome) -> RemoteCheck {
                 stalled: false,
             });
         }
-        if o.timed_out {
+        if o.timed_out || o.setup_timed_out {
             return RemoteCheck::Unavailable(format!("ssh {mode} timed out"));
         }
     }
@@ -730,6 +1060,23 @@ fn parse_remote_output(mode: &str, nonce: &str, o: SshOutcome) -> RemoteCheck {
     } else {
         RemoteCheck::Unavailable(format!("{exit_desc}: {detail}"))
     }
+}
+
+fn strip_marker_line(mut s: String, name: &str, nonce: &str) -> String {
+    let prefixed = format!("\n__PIPISHRIMP_{name}_{nonce}__\n");
+    if s.contains(&prefixed) {
+        s = s.replace(&prefixed, "");
+    }
+    let at_start = format!("__PIPISHRIMP_{name}_{nonce}__\n");
+    if let Some(rest) = s.strip_prefix(&at_start) {
+        s = rest.to_string();
+    }
+    s
+}
+
+fn strip_internal_markers(s: &str, nonce: &str) -> String {
+    let s = strip_marker_line(s.to_string(), "WAITLOCK", nonce);
+    strip_marker_line(s, "START", nonce)
 }
 
 fn find_marker_value<'a>(text: &'a str, prefixed: &str, at_start: &str) -> Option<&'a str> {
@@ -750,11 +1097,16 @@ fn find_marker_pos_and_value<'a>(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_ssh_with_stdin(
     mut command: Command,
     payload: &[u8],
-    limit: Duration,
+    nonce: &str,
+    watch_run_markers: bool,
+    setup_limit: Duration,
+    accept_limit: Duration,
     cancel: Option<&AtomicBool>,
+    on_wait_lock: &mut dyn FnMut(),
 ) -> std::io::Result<SshOutcome> {
     command
         .stdin(Stdio::piped())
@@ -775,29 +1127,63 @@ fn run_ssh_with_stdin(
     #[cfg(unix)]
     let mut group = GroupGuard::new(child.id());
 
-    let out = spawn_collect(child.stdout.take());
-    let err = spawn_collect(child.stderr.take());
+    let flags = Arc::new(MarkerFlags::new());
+    let watch = watch_run_markers.then(|| MarkerWatch::new(nonce, Arc::clone(&flags)));
+    let out = spawn_collect(child.stdout.take(), watch);
+    let err = spawn_collect(child.stderr.take(), None);
     let mut stdin = child.stdin.take();
     if let Some(pipe) = stdin.as_mut() {
         let _ = pipe.write_all(payload);
         let _ = pipe.flush();
     }
 
-    let start = Instant::now();
+    let connect_start = Instant::now();
+    let mut run_start: Option<Instant> = None;
+    let mut wait_lock_notified = false;
+    let mut rc_done = false;
+    let mut setup_timed_out = false;
     let mut timed_out = false;
     let mut cancelled = false;
     let exit;
     loop {
+        if watch_run_markers {
+            if !wait_lock_notified && flags.wait_lock_seen.load(Ordering::Acquire) {
+                wait_lock_notified = true;
+                on_wait_lock();
+            }
+            if run_start.is_none() && flags.start_seen.load(Ordering::Acquire) {
+                run_start = Some(Instant::now());
+            }
+            if flags.rc_seen.load(Ordering::Acquire) {
+                // Check finished even if a background child keeps ssh's stdout/stderr open.
+                rc_done = true;
+                drop(stdin.take());
+                exit = wait_for_grace(&mut child, RC_EXIT_GRACE).or_else(|| {
+                    kill_child_group(&mut child);
+                    child.wait().ok().and_then(|s| s.code())
+                });
+                break;
+            }
+        }
         if let Some(status) = child.try_wait()? {
             exit = status.code();
             drop(stdin.take());
             break;
         }
         let cancel_now = cancel.is_some_and(|c| c.load(Ordering::SeqCst));
-        let timeout_now = start.elapsed() >= limit;
-        if cancel_now || timeout_now {
+        let (run_timeout_now, setup_timeout_now) = if watch_run_markers {
+            if let Some(started) = run_start {
+                (started.elapsed() >= accept_limit, false)
+            } else {
+                (false, connect_start.elapsed() >= setup_limit)
+            }
+        } else {
+            (connect_start.elapsed() >= accept_limit, false)
+        };
+        if cancel_now || run_timeout_now || setup_timeout_now {
             cancelled = cancel_now;
-            timed_out = !cancel_now;
+            timed_out = !cancel_now && run_timeout_now;
+            setup_timed_out = !cancel_now && setup_timeout_now;
             // Closing stdin notifies the remote watchdog to kill its process group before we kill
             // local ssh if it still lingers.
             drop(stdin.take());
@@ -815,11 +1201,19 @@ fn run_ssh_with_stdin(
         group.disarm();
         drop(group);
     }
-    let deadline = Instant::now() + PIPE_WAIT;
+    let pipe_wait = if rc_done { RC_PIPE_WAIT } else { PIPE_WAIT };
+    let deadline = Instant::now() + pipe_wait;
+    let stdout = out.take_until(deadline);
+    let stderr = err.take_until(deadline);
+    let started = run_start.is_some() || flags.start_seen.load(Ordering::Acquire);
     Ok(SshOutcome {
         exit,
-        stdout: out.take_until(deadline),
-        stderr: err.take_until(deadline),
+        stdout,
+        stderr,
+        started,
+        rc_done,
+        setup_timed_out,
+        setup_limit_secs: setup_limit.as_secs(),
         timed_out,
         cancelled,
     })
@@ -970,7 +1364,132 @@ impl Collecting {
     }
 }
 
-fn spawn_collect<R: Read + Send + 'static>(pipe: Option<R>) -> Collecting {
+struct MarkerFlags {
+    start_seen: AtomicBool,
+    wait_lock_seen: AtomicBool,
+    rc_seen: AtomicBool,
+}
+
+impl MarkerFlags {
+    fn new() -> Self {
+        Self {
+            start_seen: AtomicBool::new(false),
+            wait_lock_seen: AtomicBool::new(false),
+            rc_seen: AtomicBool::new(false),
+        }
+    }
+}
+
+struct MarkerWatch {
+    flags: Arc<MarkerFlags>,
+    start_token: Vec<u8>,
+    wait_token: Vec<u8>,
+    rc_prefix: Vec<u8>,
+    tail: Vec<u8>,
+    at_stream_start: bool,
+    max_tail: usize,
+}
+
+impl MarkerWatch {
+    fn new(nonce: &str, flags: Arc<MarkerFlags>) -> Self {
+        let start_token = format!("__PIPISHRIMP_START_{nonce}__\n").into_bytes();
+        let wait_token = format!("__PIPISHRIMP_WAITLOCK_{nonce}__\n").into_bytes();
+        let rc_prefix = format!("__PIPISHRIMP_RC_{nonce}__:").into_bytes();
+        let max_tail = start_token
+            .len()
+            .max(wait_token.len())
+            .max(rc_prefix.len() + 32)
+            + 2;
+        Self {
+            flags,
+            start_token,
+            wait_token,
+            rc_prefix,
+            tail: Vec::new(),
+            at_stream_start: true,
+            max_tail,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        for chunk in bytes.chunks(4096) {
+            self.tail.extend_from_slice(chunk);
+            if !self.flags.wait_lock_seen.load(Ordering::Relaxed)
+                && has_marker_line(&self.tail, &self.wait_token, self.at_stream_start)
+            {
+                self.flags.wait_lock_seen.store(true, Ordering::Release);
+            }
+            if !self.flags.start_seen.load(Ordering::Relaxed)
+                && has_marker_line(&self.tail, &self.start_token, self.at_stream_start)
+            {
+                self.flags.start_seen.store(true, Ordering::Release);
+            }
+            if !self.flags.rc_seen.load(Ordering::Relaxed)
+                && has_rc_line(&self.tail, &self.rc_prefix, self.at_stream_start)
+            {
+                self.flags.rc_seen.store(true, Ordering::Release);
+            }
+            if self.tail.len() > self.max_tail {
+                let drop_n = self.tail.len() - self.max_tail;
+                self.tail.drain(..drop_n);
+                self.at_stream_start = false;
+            }
+        }
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn has_marker_line(buf: &[u8], token: &[u8], at_stream_start: bool) -> bool {
+    let mut from = 0;
+    while let Some(rel) = find_bytes(&buf[from..], token) {
+        let pos = from + rel;
+        if (pos == 0 && at_stream_start) || (pos > 0 && buf[pos - 1] == b'\n') {
+            return true;
+        }
+        from = pos + 1;
+    }
+    false
+}
+
+fn has_rc_line(buf: &[u8], prefix: &[u8], at_stream_start: bool) -> bool {
+    let mut from = 0;
+    while let Some(rel) = find_bytes(&buf[from..], prefix) {
+        let pos = from + rel;
+        if (pos == 0 && at_stream_start) || (pos > 0 && buf[pos - 1] == b'\n') {
+            let after = &buf[pos + prefix.len()..];
+            if let Some(nl) = after.iter().position(|&b| b == b'\n') {
+                let code = &after[..nl];
+                let trimmed = code.strip_suffix(b"\r").unwrap_or(code);
+                if !trimmed.is_empty()
+                    && trimmed != b"-"
+                    && trimmed
+                        .strip_prefix(b"-")
+                        .unwrap_or(trimmed)
+                        .iter()
+                        .all(|b| b.is_ascii_digit())
+                {
+                    return true;
+                }
+            }
+        }
+        from = pos + 1;
+    }
+    false
+}
+
+fn spawn_collect<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    mut watch: Option<MarkerWatch>,
+) -> Collecting {
     let shared = Arc::new(Collected::new());
     let writing = Arc::clone(&shared);
     let thread = std::thread::spawn(move || {
@@ -983,6 +1502,9 @@ fn spawn_collect<R: Read + Send + 'static>(pipe: Option<R>) -> Collecting {
                     Ok(n) => {
                         if !writing.append(&tmp[..n]) {
                             break;
+                        }
+                        if let Some(w) = watch.as_mut() {
+                            w.feed(&tmp[..n]);
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -1013,8 +1535,18 @@ mod tests {
         assert_eq!(quoted.path, "/tmp/a'b \"c\" $d");
 
         let v6 = AcceptHost::parse("[::1]:/srv/repo").unwrap();
-        assert_eq!(v6.host, "[::1]");
+        assert_eq!(v6.host, "::1");
         assert_eq!(v6.path, "/srv/repo");
+        assert_eq!(v6.git_dest(), "[::1]:/srv/repo");
+
+        let user_v6 = AcceptHost::parse("user@[::1]:/srv/repo").unwrap();
+        assert_eq!(user_v6.host, "user@::1");
+        assert_eq!(user_v6.path, "/srv/repo");
+        assert_eq!(user_v6.git_dest(), "user@[::1]:/srv/repo");
+
+        let user_v6_full = AcceptHost::parse("build@[2001:db8::1]:code/repo").unwrap();
+        assert_eq!(user_v6_full.host, "build@2001:db8::1");
+        assert_eq!(user_v6_full.git_dest(), "build@[2001:db8::1]:code/repo");
 
         for bad in [
             "",
@@ -1027,6 +1559,15 @@ mod tests {
             "bad host:/path",
             "bad\thost:/path",
             "host:/bad\npath",
+            "[]:/path",
+            "user@[]:/path",
+            "@[::1]:/path",
+            "[::1]",
+            "user@[::1]",
+            "user@[::1]:",
+            "-user@[::1]:/path",
+            "a@b@[::1]:/path",
+            "user@[:: 1]:/path",
         ] {
             assert!(AcceptHost::parse(bad).is_err(), "should reject `{bad}`");
         }
@@ -1042,8 +1583,12 @@ mod tests {
     fn parse_remote_output_distinguishes_command_255_from_ssh_255() {
         let cmd_255 = SshOutcome {
             exit: Some(255),
-            stdout: "boom\n__PIPISHRIMP_RC_abc__:255\n".into(),
+            stdout: "\n__PIPISHRIMP_START_abc__\nboom\n__PIPISHRIMP_RC_abc__:255\n".into(),
             stderr: String::new(),
+            started: true,
+            rc_done: true,
+            setup_timed_out: false,
+            setup_limit_secs: 780,
             timed_out: false,
             cancelled: false,
         };
@@ -1059,6 +1604,10 @@ mod tests {
             exit: Some(255),
             stdout: String::new(),
             stderr: "Permission denied (publickey).\n".into(),
+            started: false,
+            rc_done: false,
+            setup_timed_out: false,
+            setup_limit_secs: 780,
             timed_out: false,
             cancelled: false,
         };
@@ -1074,6 +1623,10 @@ mod tests {
             exit: Some(0),
             stdout: "\n__PIPISHRIMP_INFRA_abc__:remote path does not exist: /nope\n".into(),
             stderr: String::new(),
+            started: false,
+            rc_done: false,
+            setup_timed_out: false,
+            setup_limit_secs: 780,
             timed_out: false,
             cancelled: false,
         };
@@ -1086,26 +1639,34 @@ mod tests {
 
         let ok_trailing = SshOutcome {
             exit: Some(0),
-            stdout: "line1\n\n__PIPISHRIMP_RC_abc__:0\n".into(),
+            stdout: "note: sub missing\n\n__PIPISHRIMP_WAITLOCK_abc__\n\n__PIPISHRIMP_START_abc__\nline1\n\n__PIPISHRIMP_RC_abc__:0\n".into(),
             stderr: String::new(),
+            started: true,
+            rc_done: true,
+            setup_timed_out: false,
+            setup_limit_secs: 780,
             timed_out: false,
             cancelled: false,
         };
         match parse_remote_output("run", "abc", ok_trailing) {
             RemoteCheck::Ran(o) => {
                 assert_eq!(o.exit, Some(0));
-                assert_eq!(o.stdout, "line1\n");
+                assert_eq!(o.stdout, "note: sub missing\nline1\n");
             }
             other => panic!("expected Ran(0), got {other:?}"),
         }
     }
 
     #[test]
-    fn parse_remote_output_timeout_and_cancel() {
+    fn parse_remote_output_timeout_setup_timeout_and_cancel() {
         let timed_out = SshOutcome {
             exit: None,
-            stdout: "partial".into(),
+            stdout: "\n__PIPISHRIMP_START_abc__\npartial".into(),
             stderr: String::new(),
+            started: true,
+            rc_done: false,
+            setup_timed_out: false,
+            setup_limit_secs: 780,
             timed_out: true,
             cancelled: false,
         };
@@ -1117,31 +1678,158 @@ mod tests {
             other => panic!("expected Ran(timed_out), got {other:?}"),
         }
 
-        let cancelled = SshOutcome {
+        let setup_to = SshOutcome {
             exit: None,
             stdout: String::new(),
             stderr: String::new(),
+            started: false,
+            rc_done: false,
+            setup_timed_out: true,
+            setup_limit_secs: 780,
+            timed_out: false,
+            cancelled: false,
+        };
+        match parse_remote_output("run", "abc", setup_to) {
+            RemoteCheck::Unavailable(msg) => {
+                assert!(msg.contains("setup limit"), "{msg}");
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+
+        let cancelled_before_start = SshOutcome {
+            exit: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            started: false,
+            rc_done: false,
+            setup_timed_out: false,
+            setup_limit_secs: 780,
             timed_out: false,
             cancelled: true,
         };
         assert!(matches!(
-            parse_remote_output("run", "abc", cancelled),
+            parse_remote_output("run", "abc", cancelled_before_start),
             RemoteCheck::Cancelled
         ));
+
+        let cancelled_after_start = SshOutcome {
+            exit: None,
+            stdout: "\n__PIPISHRIMP_START_abc__\nhalfway\n".into(),
+            stderr: "warn\n".into(),
+            started: true,
+            rc_done: false,
+            setup_timed_out: false,
+            setup_limit_secs: 780,
+            timed_out: false,
+            cancelled: true,
+        };
+        match parse_remote_output("run", "abc", cancelled_after_start) {
+            RemoteCheck::Ran(o) => {
+                assert!(o.cancelled);
+                assert_eq!(o.stdout, "halfway\n");
+                assert_eq!(o.stderr, "warn\n");
+            }
+            other => panic!("expected Ran(cancelled), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn marker_watch_handles_chunk_boundaries() {
+        let flags = Arc::new(MarkerFlags::new());
+        let mut watch = MarkerWatch::new("abc123", Arc::clone(&flags));
+        watch.feed(b"hello\n__PIPISHRIMP_WAIT");
+        assert!(!flags.wait_lock_seen.load(Ordering::Acquire));
+        watch.feed(b"LOCK_abc123__\n__PIPISHRIMP_ST");
+        assert!(flags.wait_lock_seen.load(Ordering::Acquire));
+        assert!(!flags.start_seen.load(Ordering::Acquire));
+        watch.feed(b"ART_abc123__\noutput\n__PIPISHRIMP_RC_abc123__:4");
+        assert!(flags.start_seen.load(Ordering::Acquire));
+        assert!(!flags.rc_seen.load(Ordering::Acquire));
+        watch.feed(b"2\n");
+        assert!(flags.rc_seen.load(Ordering::Acquire));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn push_commit_passes_no_verify_no_follow_tags_and_no_submodules() {
+        use std::os::unix::fs::PermissionsExt;
+        let rec = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        std::fs::write(local.path().join("a.txt"), "hi\n").unwrap();
+        pipishrimp_core::external::git(local.path(), &["init", "-q"]);
+        pipishrimp_core::external::git(local.path(), &["add", "-A"]);
+        pipishrimp_core::external::git(local.path(), &["commit", "-q", "-m", "init"]);
+        let sha = pipishrimp_core::external::git(local.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_string();
+        pipishrimp_core::external::git(remote.path(), &["init", "-q", "--bare"]);
+
+        let hook_marker = rec.path().join("hook-ran");
+        let hook = local.path().join(".git/hooks/pre-push");
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", hook_marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let v6_host =
+            AcceptHost::parse(&format!("user@[::1]:{}", remote.path().display())).unwrap();
+        let v6_args = push_args(&v6_host, &sha, "relay-check/t1");
+        assert_eq!(
+            v6_args,
+            vec![
+                "push",
+                "--force",
+                "--no-verify",
+                "--no-follow-tags",
+                "--recurse-submodules=no",
+                "--",
+                &format!("user@[::1]:{}", remote.path().display()),
+                &format!("{sha}:refs/heads/relay-check/t1"),
+            ]
+        );
+
+        let mut cmd = Command::new("git");
+        cmd.current_dir(local.path()).args([
+            "push",
+            "--force",
+            "--no-verify",
+            "--no-follow-tags",
+            "--recurse-submodules=no",
+            "--",
+            &remote.path().display().to_string(),
+            &format!("{sha}:refs/heads/relay-check/t1"),
+        ]);
+        assert!(cmd.status().unwrap().success());
+        assert!(
+            !hook_marker.exists(),
+            "pre-push hook should not run with --no-verify"
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn remote_bootstrap_syntax_and_stale_mkdir_lock_recovery() {
-        let out = Command::new("sh")
-            .args(["-n", "-c", REMOTE_BOOTSTRAP])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "bootstrap syntax error: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        for sh in ["sh", "bash", "dash"] {
+            let exists = Command::new("sh")
+                .args(["-c", &format!("command -v {sh} >/dev/null 2>&1")])
+                .status()
+                .is_ok_and(|s| s.success());
+            if !exists {
+                continue;
+            }
+            let out = Command::new(sh)
+                .args(["-n", "-c", REMOTE_BOOTSTRAP])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{sh} bootstrap syntax error: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
 
         // Stale mkdir lock directory (dead pid) should be reclaimed cleanly.
         let tmp = tempfile::tempdir().unwrap();
@@ -1172,8 +1860,17 @@ mod tests {
         // `mkdir` lock directory reclamation.
         let mut cmd = Command::new("sh");
         cmd.args(["-c", REMOTE_BOOTSTRAP, "_", "run", nonce, "2"]);
-        let outcome =
-            run_ssh_with_stdin(cmd, payload.as_bytes(), Duration::from_secs(5), None).unwrap();
+        let outcome = run_ssh_with_stdin(
+            cmd,
+            payload.as_bytes(),
+            nonce,
+            true,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            None,
+            &mut || {},
+        )
+        .unwrap();
         match parse_remote_output("run", nonce, outcome) {
             RemoteCheck::Ran(o) => {
                 assert_eq!(o.exit, Some(0), "{}", o.output());
@@ -1187,6 +1884,225 @@ mod tests {
             .is_ok_and(|s| s.success());
         if !has_flock {
             assert!(!lock_dir.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_bootstrap_rejects_subdir_and_recovers_removed_worktree_and_nested_ro_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::write(repo.join("sub/a.txt"), "ok\n").unwrap();
+        pipishrimp_core::external::git(&repo, &["init", "-q"]);
+        pipishrimp_core::external::git(&repo, &["add", "-A"]);
+        pipishrimp_core::external::git(&repo, &["commit", "-q", "-m", "init"]);
+        let sha = pipishrimp_core::external::git(&repo, &["rev-parse", "HEAD"])
+            .trim()
+            .to_string();
+        pipishrimp_core::external::git(&repo, &["update-ref", "refs/heads/relay-check/t1", &sha]);
+
+        // Probe on subdirectory must fail.
+        let nonce = "probe01";
+        let payload = format!(
+            "{}\n\n\n__PIPISHRIMP_END_{nonce}__\n",
+            repo.join("sub").display()
+        );
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", REMOTE_BOOTSTRAP, "_", "probe", nonce, "2"]);
+        let out = run_ssh_with_stdin(
+            cmd,
+            payload.as_bytes(),
+            nonce,
+            false,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            None,
+            &mut || {},
+        )
+        .unwrap();
+        match parse_remote_output("probe", nonce, out) {
+            RemoteCheck::Unavailable(msg) => {
+                assert!(
+                    msg.contains("root of a git checkout or bare repository"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected Unavailable for subdir, got {other:?}"),
+        }
+
+        // First run creates worktree and leaves a nested git repo + read-only untracked dir.
+        let wt = tmp.path().join("repo-relay-check");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let nonce = "run01";
+        let payload = format!(
+            "{}\nrelay-check/t1\n\nmkdir -p nested ro/inner && git -C nested init -q && echo x > ro/inner/f && chmod 555 ro/inner ro && ln -s '{}' ro_link\n__PIPISHRIMP_END_{nonce}__\n",
+            repo.display(),
+            outside.display()
+        );
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", REMOTE_BOOTSTRAP, "_", "run", nonce, "2"]);
+        let out = run_ssh_with_stdin(
+            cmd,
+            payload.as_bytes(),
+            nonce,
+            true,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            None,
+            &mut || {},
+        )
+        .unwrap();
+        assert!(
+            matches!(parse_remote_output("run", nonce, out), RemoteCheck::Ran(o) if o.exit == Some(0))
+        );
+        assert!(wt.join("nested/.git").exists());
+
+        // Second run cleans nested .git and read-only dir without following symlink to `outside`.
+        let nonce = "run02";
+        let payload = format!(
+            "{}\nrelay-check/t1\n\ntest ! -e nested && test ! -e ro && test ! -e ro_link\n__PIPISHRIMP_END_{nonce}__\n",
+            repo.display()
+        );
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", REMOTE_BOOTSTRAP, "_", "run", nonce, "2"]);
+        let out = run_ssh_with_stdin(
+            cmd,
+            payload.as_bytes(),
+            nonce,
+            true,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            None,
+            &mut || {},
+        )
+        .unwrap();
+        match parse_remote_output("run", nonce, out) {
+            RemoteCheck::Ran(o) => assert_eq!(o.exit, Some(0), "{}", o.output()),
+            other => panic!("expected Ran(0), got {other:?}"),
+        }
+        // Outside dir mode must remain unchanged (symlink was not followed).
+        assert_eq!(
+            std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Removing the worktree with rm -rf must recover via `worktree add --force --detach`.
+        std::fs::remove_dir_all(&wt).unwrap();
+        let nonce = "run03";
+        let payload = format!(
+            "{}\nrelay-check/t1\n\necho back\n__PIPISHRIMP_END_{nonce}__\n",
+            repo.display()
+        );
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", REMOTE_BOOTSTRAP, "_", "run", nonce, "2"]);
+        let out = run_ssh_with_stdin(
+            cmd,
+            payload.as_bytes(),
+            nonce,
+            true,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            None,
+            &mut || {},
+        )
+        .unwrap();
+        match parse_remote_output("run", nonce, out) {
+            RemoteCheck::Ran(o) => {
+                assert_eq!(o.exit, Some(0), "{}", o.output());
+                assert_eq!(o.stdout, "back\n");
+            }
+            other => panic!("expected Ran(0), got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rc_marker_finishes_even_when_background_child_holds_stdout_open() {
+        let nonce = "rcfast1";
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "printf '\\n__PIPISHRIMP_START_rcfast1__\\nhello\\n\\n__PIPISHRIMP_RC_rcfast1__:0\\n'; sleep 30 & wait",
+        ]);
+        let start = Instant::now();
+        let out = run_ssh_with_stdin(
+            cmd,
+            b"",
+            nonce,
+            true,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            None,
+            &mut || {},
+        )
+        .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "took {:?}",
+            start.elapsed()
+        );
+        match parse_remote_output("run", nonce, out) {
+            RemoteCheck::Ran(o) => {
+                assert_eq!(o.exit, Some(0));
+                assert_eq!(o.stdout, "hello\n");
+            }
+            other => panic!("expected Ran(0), got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_limit_is_separate_from_accept_limit() {
+        let nonce = "setup1";
+        let mut cmd = Command::new("sh");
+        // Sleeps 0.3s before START (longer than accept_limit=0.1s), then runs quickly.
+        cmd.args([
+            "-c",
+            "sleep 0.3; printf '\\n__PIPISHRIMP_START_setup1__\\nok\\n\\n__PIPISHRIMP_RC_setup1__:0\\n'",
+        ]);
+        let out = run_ssh_with_stdin(
+            cmd,
+            b"",
+            nonce,
+            true,
+            Duration::from_secs(2),
+            Duration::from_millis(100),
+            None,
+            &mut || {},
+        )
+        .unwrap();
+        match parse_remote_output("run", nonce, out) {
+            RemoteCheck::Ran(o) => {
+                assert_eq!(o.exit, Some(0));
+                assert!(!o.timed_out);
+                assert_eq!(o.stdout, "ok\n");
+            }
+            other => panic!("expected Ran(0), got {other:?}"),
+        }
+
+        let nonce = "setup2";
+        let mut cmd = Command::new("sh");
+        // Never emits START before setup_limit=0.2s.
+        cmd.args(["-c", "sleep 10"]);
+        let out = run_ssh_with_stdin(
+            cmd,
+            b"",
+            nonce,
+            true,
+            Duration::from_millis(200),
+            Duration::from_secs(5),
+            None,
+            &mut || {},
+        )
+        .unwrap();
+        match parse_remote_output("run", nonce, out) {
+            RemoteCheck::Unavailable(msg) => assert!(msg.contains("setup limit"), "{msg}"),
+            other => panic!("expected Unavailable, got {other:?}"),
         }
     }
 }

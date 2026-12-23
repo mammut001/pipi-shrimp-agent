@@ -543,13 +543,17 @@ impl Drop for LiveStage {
         // and status would otherwise keep growing elapsed from the clock. A killed relay does
         // not run Drop, so an interrupted run keeps `live.json`. That is wanted.
         let checking = self.live_path.with_file_name("checking.json");
-        let body = json!({
+        let mut body = json!({
             "stage": self.stage,
             "agent": self.agent,
             "model": self.model,
             "last_event": self.last_event,
             "last_action": self.last_action,
         });
+        if let (Some((round, max)), Some(obj)) = (self.repair, body.as_object_mut()) {
+            obj.insert("repair".to_string(), json!(round));
+            obj.insert("repair_max".to_string(), json!(max));
+        }
         if let Ok(text) = serde_json::to_string_pretty(&body) {
             let _ = write_private(&checking, &text);
         }
@@ -2468,6 +2472,11 @@ mod tests {
         assert_eq!(v["repair"], 1);
         assert_eq!(v["repair_max"], 2);
         drop(live);
+        let checking = read_json(&log.dir().join("checking.json"));
+        assert_eq!(checking["stage"], 2);
+        assert_eq!(checking["agent"], "agy");
+        assert_eq!(checking["repair"], 1);
+        assert_eq!(checking["repair_max"], 2);
         log.stage(
             2,
             "fixed",
