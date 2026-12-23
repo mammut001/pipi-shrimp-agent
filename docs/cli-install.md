@@ -100,7 +100,7 @@ pipishrimp --help          # authoritative list of commands and flags
 `serve` stops the commands it is running when its input ends or it gets `SIGINT` / `SIGTERM` / `SIGHUP`.
 
 Other commands: `login`, `logout`, `config` (`show`, `export`, `set`), `models`,
-`context`, `plugin`, `completions`.
+`context`, `plugin`, `completions`, `relay`, `relay-log`, `relay-status`, `relay-clean`, `agents`, `skill`.
 
 ### Tab completion
 
@@ -383,16 +383,23 @@ of tokens into the context. `PIPISHRIMP_OUTPUT_CAP_CHARS=<n>` changes the limit.
 Grok, opencode, Cursor Agent, Qwen Code, GitHub Copilot CLI) and, for each, how it takes one
 prompt non-interactively, whether it can run as an ACP server and how it lists its models. The commands come
 from each tool's own `--help`. By default nothing is run, only PATH is searched. `--probe` also runs
-`<tool> --version` (without the credentials of the session you are in; some tools update themselves when
+`<tool> --version` (without the `ANTHROPIC_*`, `CLAUDE*`, `AI_AGENT*` and `OPENAI_*` variables and git's repository
+variables such as `GIT_DIR`; all others, such as `GITHUB_TOKEN` or `AWS_*`, reach the tool; some tools update themselves when
 started), and `--json` prints the list for scripts. This does not start any of them. Each entry also says
 whether `pipishrimp relay --chain` can start it (`"relay"` in `--json`). Being listed does not mean the tool
 is signed in; relay uses each tool's own login.
 
 ### Handing a task to those tools: `pipishrimp relay`
 
+No API key or provider setup is needed: the agents use their own logins.
+
 ```bash
-pipishrimp relay "fix the failing test in calc.py" --chain agy,grok:grok-4.7 --accept "python3 check.py"
+pipishrimp relay "fix the failing test in calc.py" --chain agy,grok:grok-4.7 --accept "python3 check.py" \
+  --stage-timeout 2400
 ```
+
+The worktree has only tracked files: `node_modules`, `.venv` and other untracked files are not there. Add
+`--link node_modules` to link yours in.
 
 The first agent works in a new git worktree on a branch `relay/...` (started from your last commit; your own
 checkout is never touched). `claude`, `agy`, `cursor-agent` and `grok` print one JSON event per line while they
@@ -401,7 +408,9 @@ runs the `--accept` command; what the agent says about its own work is not the r
 ends. If not, the next agent in the chain gets the task plus a handoff made of facts: the files the previous agent
 changed (from git; a long list is cut short), the real acceptance output, and the previous agent's last words labelled as an unverified claim
 (left out when it crashed or hit `--stage-timeout`). At the end you get the branch to review (`git diff`) and keep
-(`git merge`). A doubtful pass is printed as `Accepted, but check these first:` (the check already passed before any
+(`git merge`). Relay's commits are unsigned. If you sign your commits (`commit.gpgsign`), make one commit of your own
+with `git merge --squash <branch> && git commit`, then delete the branch with `git branch -D` (after removing its
+worktree). A doubtful pass is printed as `Accepted, but check these first:` (the check already passed before any
 agent, the agent was cut off while still working, or no file changed).
 The worktrees are in `$PIPI_SHRIMP_DATA_DIR/relay-worktrees/` when that is set, else
 `~/pipishrimp-relay-worktrees/` (the temp directory only when neither can be used or it would lie inside your
@@ -409,8 +418,9 @@ checkout), and take disk space until removed (`relay-clean`, or `git worktree re
 
 Only agents it has been run with unattended are accepted (`claude`, `agy`, `cursor-agent`, `grok`); the others are
 refused rather than started with guessed flags. `grok` is the SuperGrok / xAI login and is started with
-`--permission-mode auto --sandbox workspace`. The agents run with your own logins, and without the credential
-variables of the session you start the relay from. Be aware they can edit files and run commands in that worktree
+`--permission-mode auto --sandbox workspace`. The agents run with your own logins. Relay removes the `ANTHROPIC_*`,
+`CLAUDE*`, `AI_AGENT*` and `OPENAI_*` variables, and git's repository variables such as `GIT_DIR`, from their
+environment; all others, such as `GITHUB_TOKEN` or `AWS_*`, reach them. Be aware they can edit files and run commands in that worktree
 without asking. On small bug fixes a relay saves neither time nor tokens (we measured it); it is for when one agent
 fails, goes quiet, runs out of time or hits a limit and another should pick up with the work checked.
 

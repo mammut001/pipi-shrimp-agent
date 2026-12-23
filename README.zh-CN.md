@@ -14,6 +14,20 @@ Rust · Tokio · Tauri 2 · React/TypeScript · 多模型服务商 · 工具调�
 
 ---
 
+## Relay：把任务交给别的编程 agent
+
+`pipishrimp relay` 在一个临时的 git worktree 里，把你的任务依次交给本机上的其他编程 agent。
+每个 agent 做完后运行你给的检查命令，不通过就换下一个接着做。
+
+```bash
+pipishrimp agents          # 本机装了哪些 agent
+pipishrimp relay "修复 calc.py 里失败的测试" --chain agy,claude --accept "python3 check.py"
+git merge relay/<n>        # 检查通过后 relay 会打印这一行
+```
+
+不需要配置 API key 或模型服务商：这些 agent 用它们自己的登录。详见
+[命令行指南](docs/cli-install.md#handing-a-task-to-those-tools-pipishrimp-relay)（英文）。
+
 ## 它是什么
 
 `pipishrimp` 才是产品本体。它是一个终端 agent：读取并修改你的项目、运行命令，做任何有破坏性的操作之前都会先问你。
@@ -79,7 +93,7 @@ cd pipi-shrimp-agent
 tools/dev-install-cli.sh   # 编译、签名并链接 `pipishrimp`
 ```
 
-更多内容见[命令行指南](docs/cli-install.md)（英文）：权限模式、会话、目标、用量和费用、编排模式。
+更多内容见[命令行指南](docs/cli-install.md)（英文）：权限模式、会话、目标、用量和费用、relay、编排模式。
 
 ### 桌面端
 

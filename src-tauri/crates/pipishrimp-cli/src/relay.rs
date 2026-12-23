@@ -908,15 +908,49 @@ fn failure_reason(stderr: &str, error_text: Option<&str>) -> Option<String> {
 
 /// What to do about a reason, when relay knows.
 fn reason_hint(reason: &str, agent: &str, files: usize, id: Option<&str>) -> String {
+    reason_hint_with(reason, agent, files, id, |name| {
+        std::env::var_os(name).is_some_and(|v| !v.is_empty())
+    })
+}
+
+/// Sign-in variables of `claude` that `clean_command` removes from every agent.
+const CLAUDE_SIGN_IN_VARS: [&str; 3] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+];
+
+/// [`reason_hint`], asking `is_set` about the variables of the session relay runs in.
+fn reason_hint_with(
+    reason: &str,
+    agent: &str,
+    files: usize,
+    id: Option<&str>,
+    is_set: impl Fn(&str) -> bool,
+) -> String {
     let low = reason.to_lowercase();
     if ["not signed in", "not logged in"]
         .iter()
         .any(|mark| low.contains(mark))
+        || (agent == "claude" && low.contains("please run /login"))
     {
+        let unpassed: Vec<&str> = CLAUDE_SIGN_IN_VARS
+            .into_iter()
+            .filter(|name| agent == "claude" && is_set(name))
+            .collect();
+        let unpassed = if unpassed.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; relay does not pass {} on; claude needs its own saved login",
+                unpassed.join(", ")
+            )
+        };
+        // The command ends the line, so that it can be copied as printed.
         let resume = id
             .map(|id| format!(", then: pipishrimp relay --resume {id}"))
             .unwrap_or_default();
-        return format!(" (sign in to {agent} on this machine{resume})");
+        return format!(" (sign in to {agent} on this machine{unpassed}){resume}");
     }
     let refused = [
         "unexpected argument",
@@ -1170,6 +1204,12 @@ fn resolve_chain<'a>(
     found: &'a [Found],
 ) -> Result<Vec<(&'a Found, Option<String>)>, String> {
     let mut out = Vec::new();
+    let usable: Vec<&str> = crate::agents::KNOWN
+        .iter()
+        .filter(|a| a.unattended.is_some())
+        .map(|a| a.binary)
+        .collect();
+    let usable = usable.join(", ");
     for entry in chain {
         let (name, model) = match entry.split_once(':') {
             Some((n, m)) => (
@@ -1179,21 +1219,13 @@ fn resolve_chain<'a>(
             None => (entry.trim(), None),
         };
         let Some(f) = found.iter().find(|f| f.agent.binary == name) else {
-            let known: Vec<&str> = crate::agents::KNOWN.iter().map(|a| a.binary).collect();
             return Err(format!(
-                "`{name}` was not found on PATH (agents this knows: {})",
-                known.join(", ")
+                "`{name}` was not found on PATH (relay can start: {usable}; `pipishrimp agents` lists the ones installed here)"
             ));
         };
         if f.agent.unattended.is_none() {
-            let ok: Vec<&str> = crate::agents::KNOWN
-                .iter()
-                .filter(|a| a.unattended.is_some())
-                .map(|a| a.binary)
-                .collect();
             return Err(format!(
-                "`{name}` has no verified unattended mode yet, so relay will not start it; usable: {}",
-                ok.join(", ")
+                "`{name}` has no verified unattended mode yet, so relay will not start it; usable: {usable}"
             ));
         }
         if model.is_some() && f.agent.model_flag.is_none() {
@@ -1314,6 +1346,31 @@ fn is_ignored(dir: &std::path::Path, name: &str) -> bool {
     run_limited(c, Duration::from_secs(30), None).is_ok_and(|o| o.exit == Some(0))
 }
 
+/// Ignored dependency directories of the user's checkout, at its top and where relay was started
+/// (`prefix`), that the worktree does not have and `--link` does not name.
+#[cfg(unix)]
+fn unlinked_dependencies(wt: &Worktree, prefix: &str, links: &[&str]) -> Vec<String> {
+    let mut places = vec![""];
+    if !prefix.is_empty() {
+        places.push(prefix);
+    }
+    places
+        .iter()
+        .flat_map(|place| ["node_modules", ".venv", "venv"].map(|dir| format!("{place}{dir}")))
+        .filter(|name| {
+            !links.contains(&name.as_str())
+                && wt.repo.join(name).is_dir()
+                && wt.path.join(name).symlink_metadata().is_err()
+                && is_ignored(&wt.repo, name)
+        })
+        .collect()
+}
+
+#[cfg(not(unix))]
+fn unlinked_dependencies(_wt: &Worktree, _prefix: &str, _links: &[&str]) -> Vec<String> {
+    Vec::new()
+}
+
 /// Link `name` (a validated relative path inside the user's checkout, e.g. `node_modules`) into
 /// the worktree, and keep it out of the relay branch. Returns `true` when `/<name>` was added to
 /// the repository's `.git/info/exclude`.
@@ -1397,8 +1454,23 @@ fn note_unwritten<W: Write>(w: &mut W, log: &RunLog) {
 fn note_continue<W: Write>(w: &mut W, log: &Option<RunLog>) {
     if let Some(log) = log {
         if let Some(id) = log.id() {
-            let _ = writeln!(w, "Continue:  pipishrimp relay --resume {id}");
+            let longer = log
+                .longer_stage_timeout()
+                .map(|secs| format!(" --stage-timeout {secs}"))
+                .unwrap_or_default();
+            let _ = writeln!(w, "Continue:  pipishrimp relay --resume {id}{longer}");
         }
+    }
+}
+
+/// After the merge command: what to do when the user signs their commits.
+fn note_unsigned<W: Write>(w: &mut W, wt: &Worktree) {
+    if git(&wt.repo, &["config", "--type=bool", "commit.gpgsign"]).trim() == "true" {
+        let _ = writeln!(
+            w,
+            "relay's commits are unsigned; for one commit of your own: git merge --squash {} && git commit",
+            wt.branch
+        );
     }
 }
 
@@ -2175,6 +2247,10 @@ fn run_inner_with_resume<W: Write>(
                 .ok()
                 .map(|o| check_ended(o, opts.accept_timeout));
         }
+        // A local check of the untouched checkout that ran and failed.
+        let failed_untouched = resume.is_none()
+            && accept_host.is_none()
+            && matches!(&pre_outcome, Ok(o) if !o.cancelled && !o.timed_out && o.exit != Some(0));
         // A check that was stopped or could not run gave no answer.
         if let (None, Ok(o)) = (&resume, &pre_outcome) {
             if !o.cancelled && !o.timed_out && !matches!(o.exit, None | Some(126 | 127)) {
@@ -2256,6 +2332,14 @@ fn run_inner_with_resume<W: Write>(
                 acceptance_output = o.output();
             }
             _ => {}
+        }
+        if failed_untouched {
+            for name in unlinked_dependencies(&wt, &prefix, &links) {
+                let _ = writeln!(
+                    w,
+                    "note: {name} is not in the relay worktree; --link {name} links yours in"
+                );
+            }
         }
     }
     if let Some(code) = stop.exit_code() {
@@ -2921,7 +3005,10 @@ fn run_inner_with_resume<W: Write>(
         let mut how = if outcome.stalled {
             format!("stopped: no activity for {idle_secs}s")
         } else if outcome.timed_out {
-            "stopped at the time limit".to_string()
+            format!(
+                "stopped at the {}s limit; see --stage-timeout",
+                opts.stage_timeout.as_secs()
+            )
         } else if ended_early {
             "ended without a final answer".to_string()
         } else if result_error {
@@ -3608,6 +3695,7 @@ fn run_inner_with_resume<W: Write>(
                 "Review:  git diff {base}..{branch}\n{keep} git merge {branch}   (worktree: {work})"
             );
         }
+        note_unsigned(w, &wt);
         note_log(w, &log);
         0
     } else if let (true, Some((agent, message, _))) = (last_accept_passed, &ended_out_of_usage) {
@@ -3618,6 +3706,7 @@ fn run_inner_with_resume<W: Write>(
              {keep} git merge {branch}   (worktree: {work})",
             printable(message)
         );
+        note_unsigned(w, &wt);
         note_log(w, &log);
         note_continue(w, &log);
         1
@@ -3643,6 +3732,7 @@ fn run_inner_with_resume<W: Write>(
              {keep} git merge {branch}   (worktree: {work})",
             printable(how)
         );
+        note_unsigned(w, &wt);
         note_log(w, &log);
         note_continue(w, &log);
         1
@@ -4357,7 +4447,7 @@ mod tests {
         );
         let text = String::from_utf8(out).unwrap();
         assert_eq!(code, 0, "{text}");
-        assert!(text.contains("stopped at the time limit"));
+        assert!(text.contains("s limit; see --stage-timeout"));
         let prompt = std::fs::read_to_string(rec.path().join("p.txt")).unwrap();
         assert!(prompt.contains("did not finish normally"));
     }
@@ -4399,7 +4489,106 @@ mod tests {
                 ),
                 2
             );
-            assert!(String::from_utf8(out).unwrap().contains(needle));
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains(needle), "{text}");
+            if chain == ["claude"] {
+                assert!(text.contains("`pipishrimp agents`"), "{text}");
+                assert!(!text.contains("opencode"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stage_at_its_limit_names_it_and_continue_doubles_it() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "sleep 30");
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_millis(1200));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("stopped at the 1s limit; see --stage-timeout"),
+            "{text}"
+        );
+        let id = crate::relay_log::runs(logs.path())[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let line = format!("Continue:  pipishrimp relay --resume {id} --stage-timeout 2\n");
+        assert!(text.contains(&line), "{text}");
+    }
+
+    #[test]
+    fn a_failed_check_on_the_untouched_checkout_names_what_to_link() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        std::fs::write(r.path().join(".gitignore"), "node_modules\n.venv\n").unwrap();
+        std::fs::create_dir(r.path().join("sub")).unwrap();
+        std::fs::write(r.path().join("sub/a.txt"), "a\n").unwrap();
+        git(r.path(), &["add", "-A"]);
+        git(r.path(), &["commit", "-q", "-m", "more"]);
+        std::fs::create_dir(r.path().join("node_modules")).unwrap();
+        std::fs::create_dir(r.path().join("sub/.venv")).unwrap();
+        let text = |accept: &str, link: &[&str]| {
+            let mut o = opts(&r.path().join("sub"), &["agy"], Duration::from_secs(20));
+            o.accept = accept.to_string();
+            o.link = link.iter().map(|s| s.to_string()).collect();
+            let mut out = Vec::new();
+            run(&mut out, bin.path().as_os_str(), &o);
+            String::from_utf8(out).unwrap()
+        };
+        let failed = text("false", &[]);
+        for name in ["node_modules", "sub/.venv"] {
+            let note =
+                format!("note: {name} is not in the relay worktree; --link {name} links yours in");
+            assert!(failed.contains(&note), "{failed}");
+        }
+        let linked = text("false", &["node_modules"]);
+        assert!(!linked.contains("--link node_modules"), "{linked}");
+        let passed = text("true", &[]);
+        assert!(!passed.contains("links yours in"), "{passed}");
+    }
+
+    #[test]
+    fn a_claude_sign_in_failure_names_the_variables_relay_does_not_pass() {
+        let said = "Invalid API key · Please run /login";
+        let hint = reason_hint_with(said, "claude", 0, Some("1-2-0"), |name| {
+            name == "ANTHROPIC_API_KEY"
+        });
+        assert_eq!(
+            hint,
+            " (sign in to claude on this machine; relay does not pass ANTHROPIC_API_KEY on; claude needs its own saved login), then: pipishrimp relay --resume 1-2-0"
+        );
+        assert_eq!(
+            reason_hint_with("Not logged in", "claude", 0, None, |_| false),
+            " (sign in to claude on this machine)"
+        );
+        assert_eq!(
+            reason_hint_with("Not logged in", "grok", 0, None, |_| true),
+            " (sign in to grok on this machine)"
+        );
+    }
+
+    #[test]
+    fn signed_commits_get_a_line_about_squashing_after_the_merge_command() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        for sign in ["true", "false"] {
+            let r = repo();
+            git(r.path(), &["config", "commit.gpgsign", sign]);
+            let mut out = Vec::new();
+            let o = opts(r.path(), &["agy"], Duration::from_secs(20));
+            assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 0);
+            let text = String::from_utf8(out).unwrap();
+            assert_eq!(
+                text.contains("relay's commits are unsigned; for one commit of your own: git merge --squash relay/"),
+                sign == "true",
+                "{text}"
+            );
         }
     }
 
@@ -5514,7 +5703,7 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("no activity"), "{text}");
-        assert!(!text.contains("time limit"), "{text}");
+        assert!(!text.contains("--stage-timeout"), "{text}");
     }
 
     #[test]
@@ -5530,7 +5719,7 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert_eq!(code, 0, "{text}");
         assert!(text.contains("acceptance: PASSED"), "{text}");
-        assert!(text.contains("stopped at the time limit"), "{text}");
+        assert!(text.contains("s limit; see --stage-timeout"), "{text}");
         assert!(!text.contains("trying it once more"), "{text}");
         assert!(text.contains("Accepted, but check these first:"), "{text}");
         assert!(
@@ -5658,7 +5847,7 @@ mod tests {
         );
         let text = String::from_utf8(out).unwrap();
         assert_eq!(code, 1, "{text}");
-        assert!(text.contains("stopped at the time limit"), "{text}");
+        assert!(text.contains("s limit; see --stage-timeout"), "{text}");
         assert!(!text.contains("trying it once more"), "{text}");
         assert!(!text.contains("stage 2"), "{text}");
 
@@ -6843,7 +7032,7 @@ exit 0\n",
         let code = run(&mut out, bin.path().as_os_str(), &o);
         let text = String::from_utf8(out).unwrap();
         assert_eq!(code, 0, "{text}");
-        assert!(!text.contains("time limit"), "{text}");
+        assert!(!text.contains("--stage-timeout"), "{text}");
         assert!(!text.contains("still working"), "{text}");
     }
 
@@ -9163,7 +9352,7 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
             .to_string();
         assert!(
             out.contains(&format!(
-                "note: grok said: Error: Not signed in. To authenticate without a browser, run: (sign in to grok on this machine, then: pipishrimp relay --resume {id})"
+                "note: grok said: Error: Not signed in. To authenticate without a browser, run: (sign in to grok on this machine), then: pipishrimp relay --resume {id}"
             )),
             "{out}"
         );

@@ -18,7 +18,8 @@ description: >-
 1. `pipishrimp --version` (this skill matches 0.1.14 and later) and `pipishrimp agents` (which agents are installed
    here).
 2. The agents must be installed and signed in on this machine. relay only drives agents with checked unattended
-   flags: `agy`, `cursor-agent`, `claude`, and `grok` (SuperGrok / xAI login).
+   flags: `agy`, `cursor-agent`, `claude`, and `grok` (SuperGrok / xAI login). relay does not pass
+   `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN` on: `claude` needs its own saved login.
 3. Work from a git checkout. relay starts from the **last commit**: uncommitted changes are not carried over.
 
 ## Run one task
@@ -109,6 +110,7 @@ when the pass needs a look (below).
   usage limit, or no-change round. Works with both local checks and `--accept-host`.
 - **Stopping:** the first Ctrl-C (`SIGINT`) or `SIGTERM` kills the running agent or acceptance command group, keeps
   the worktree and branch, marks the run interrupted, and exits 130 or 143; a second signal quits immediately.
+  Stop relay with `SIGTERM` or Ctrl-C, not `SIGKILL` (Python's `subprocess` timeout sends `SIGKILL`).
 - **Resuming:** when a run ends without an accepted result and has a record, relay prints
   `Continue:  pipishrimp relay --resume <id>`. `--resume <RUN>` (id, unique prefix, or `last` for this repo)
   starts a new run from the old branch tip plus any uncommitted changes in the old worktree (committed via a
@@ -136,7 +138,9 @@ when the pass needs a look (below).
 3. Read the diff: `git diff <base>..relay/<n>`. "Accepted" only means the acceptance command passed. Look for edits
    whose only purpose is to satisfy the check, and for notes relay printed: files hidden by `.gitignore` (not on the
    branch), a symlink leaving the repo, a file over 10 MB, a git repository inside the project.
-4. Run the project's real tests yourself. Then `git merge relay/<n>`.
+4. Run the project's real tests yourself. Then `git merge relay/<n>`. relay's commits are unsigned: when the
+   repository has `commit.gpgsign`, use `git merge --squash relay/<n> && git commit` for one commit of your own, and
+   delete the branch with `git branch -D relay/<n>` in the next step.
 5. Clean up the run you just merged: `git worktree remove <worktree>` and `git branch -d relay/<n>`.
    git refuses to remove a worktree with submodules checked out: when
    `git -C <worktree> status --short` prints nothing, add `--force`.
@@ -153,7 +157,7 @@ remaining fixes.
 ## When something fails
 - `note: <agent> said: ...` under a stage is why that agent could not work (sign in, update it); fix that, then resume.
 - `No stage passed`: relay prints the last lines of the acceptance output; `relay-log <id>` has the agent's own log.
-- Stopped for silence: `--idle-timeout` (see **Time limits**). Stopped "at the time limit": raise `--stage-timeout`
+- Stopped for silence: `--idle-timeout` (see **Time limits**). Stopped "at the <n>s limit": raise `--stage-timeout`
   or split the task.
 - An agent that made its own branch or commit is adopted onto the relay branch; one that switched to your branch or
   deleted its worktree is reported and nothing is taken from it. Nothing is handed to the next agent in that case.
