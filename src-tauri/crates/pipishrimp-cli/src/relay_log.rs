@@ -534,10 +534,10 @@ fn run_json_fresh(dir: &Path) -> bool {
     }
 }
 
-/// Not accepted, ended less than [`UNKNOWN_ALIVE_KEEP_SECS`] ago and not stripped yet: it can
-/// still be resumed. Without `ended`, the age of `run.json` counts.
-fn recently_failed(run: &Value, dir: &Path) -> bool {
-    if run["accepted"].as_bool() == Some(true) || run["logs_pruned"].as_bool() == Some(true) {
+/// Ended less than [`UNKNOWN_ALIVE_KEEP_SECS`] ago and not stripped yet: it may still be reviewed
+/// or resumed. Without `ended`, the age of `run.json` counts.
+fn recently_ended(run: &Value, dir: &Path) -> bool {
+    if run["logs_pruned"].as_bool() == Some(true) {
         return false;
     }
     match run["ended"].as_u64() {
@@ -555,7 +555,7 @@ fn prune(root: &Path, keep: usize) {
 /// Trim runs past the newest `keep`, and drop finished records at index `cap` and beyond. `create` passes one less
 /// than [`MAX_RUN_RECORDS`] because it is about to add a record. `protect` is never stripped or deleted.
 ///
-/// Below `cap`, a run that was not accepted stays whole for two days after it ended.
+/// Below `cap`, a run stays whole for two days after it ended, accepted or not.
 ///
 /// A run whose worktree directory is still there keeps `run.json` (with `logs_pruned`) and loses
 /// its logs, so `relay-clean` can still remove the worktree. That record is not deleted while the
@@ -599,7 +599,7 @@ fn prune_capped(root: &Path, keep: usize, cap: usize, protect: Option<&str>) {
             let _ = std::fs::remove_dir_all(&dir);
             continue;
         }
-        if recently_failed(old, &dir) {
+        if recently_ended(old, &dir) {
             continue;
         }
         // Below the cap, never delete a record whose worktree directory still exists.
@@ -1311,8 +1311,8 @@ mod tests {
             // "still running" exception does not keep every one of these.
             log.run["started"] = json!(1_000 + i as u64);
             log.run["pid"] = json!(0x7fff_fff0_u32);
-            // A failed run this recent would be kept too.
-            log.run["accepted"] = json!(true);
+            // A run that ended less than two days ago would be kept too.
+            log.run["ended"] = json!(now() - 3 * 86_400);
             log.save();
         }
         let ids: Vec<String> = runs(root.path())
@@ -1651,8 +1651,8 @@ mod tests {
                 RunLog::create(root.path(), &format!("relay/{i}-9-9"), meta("t")).unwrap();
             log.run["started"] = json!(clock + 100 + i as u64);
             log.run["pid"] = json!(0x7fff_fff0_u32);
-            // A failed run this recent would be kept too.
-            log.run["accepted"] = json!(true);
+            // A run that ended less than two days ago would be kept too.
+            log.run["ended"] = json!(now() - 3 * 86_400);
             log.save();
         }
         let ids: Vec<String> = runs(root.path())
@@ -2004,13 +2004,14 @@ mod tests {
     }
 
     #[test]
-    fn prune_keeps_a_failed_run_for_two_days_and_relay_log_says_when_logs_are_gone() {
+    fn prune_keeps_an_ended_run_for_two_days_and_relay_log_says_when_logs_are_gone() {
         let root = tempfile::tempdir().unwrap();
         let clock = now();
         let ended = [
             ("failed-new", false, clock - 3_600),
             ("failed-old", false, clock - 3 * 86_400),
             ("passed-new", true, clock - 3_600),
+            ("passed-old", true, clock - 3 * 86_400),
         ];
         let wt = tempfile::tempdir().unwrap();
         for (id, accepted, at) in ended {
@@ -2034,7 +2035,8 @@ mod tests {
         let kept = |id: &str| root.path().join(id).join("stage1.agent.log").is_file();
         assert!(kept("failed-new"));
         assert!(!kept("failed-old"));
-        assert!(!kept("passed-new"));
+        assert!(kept("passed-new"));
+        assert!(!kept("passed-old"));
         let text = |id: &str| {
             let mut out = Vec::new();
             show(&mut out, root.path(), Path::new(""), Some(id), false, false);
