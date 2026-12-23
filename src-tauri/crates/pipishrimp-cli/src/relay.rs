@@ -19,6 +19,8 @@ use pipishrimp_core::external::{
     capped_stat, clean_command, commit_failure, git, run_limited, run_watched_until_result, scan,
     tail, unattended_argv_with_model, Found, Outcome, Settled, Worktree,
 };
+use pipishrimp_engine::models::ToolExecutionStatus;
+use pipishrimp_engine::tools::output_sanitizer::sanitize_execute_code_output;
 use serde_json::json;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
@@ -801,15 +803,127 @@ fn attach_stopped_note(mut packet: String, task: &str, limit: Duration) -> Strin
     packet
 }
 
-/// After a stage that left no claim, the next agent gets the last stderr line. One line, cut short,
-/// so a long dump cannot blow the prompt. A headless run cannot approve a command; say so when the
-/// line is that refusal.
-fn last_error_note(stderr: &str) -> Option<String> {
-    let line = stderr.lines().rev().find(|l| !l.trim().is_empty())?;
-    let line = line.trim();
-    let shown: String = line.chars().take(300).collect();
+const REASON_CHARS: usize = 200;
+
+/// Whether a lowercase line of stderr says why the agent could not work.
+fn names_a_reason(low: &str) -> bool {
+    const MARKS: [&str; 5] = [
+        "not signed in",
+        "not logged in",
+        "login",
+        "unauthorized",
+        "denied",
+    ];
+    MARKS.iter().any(|mark| low.contains(mark))
+        || low.match_indices("error").any(|(at, word)| {
+            // `Hooks loaded with 9 errors.` only counts them.
+            let before = low[..at].trim_end();
+            let counted = before.ends_with(|c: char| c.is_ascii_digit())
+                && (low[at + word.len()..].starts_with('s') || before.ends_with(" 1"));
+            !counted
+        })
+}
+
+/// The string after `"message":` on a line of a printed JSON error.
+fn message_value(line: &str) -> Option<String> {
+    let rest = line.split_once("\"message\"")?.1.trim_start();
+    serde_json::Deserializer::from_str(rest.strip_prefix(':')?)
+        .into_iter::<String>()
+        .next()?
+        .ok()
+}
+
+/// A stderr line that names a reason counts only this close to the end.
+const REASON_TAIL_LINES: usize = 15;
+
+/// `text` as one short line, with credentials hidden before the cut.
+fn short_reason(text: &str) -> String {
+    let clean = sanitize_execute_code_output(
+        text.as_bytes(),
+        b"",
+        0,
+        None,
+        false,
+        "",
+        ToolExecutionStatus::Failed,
+    )
+    .stdout;
+    relay_log::one_line(&clean, REASON_CHARS)
+}
+
+/// Why an agent could not work, as one short line: a late line of stderr that names a reason, else
+/// the result event's error, else the last line of stderr.
+fn failure_reason(stderr: &str, error_text: Option<&str>) -> Option<String> {
+    let lines: Vec<String> = as_shown(stderr)
+        .lines()
+        .map(|l| relay_log::one_line(l, usize::MAX))
+        .filter(|l| !l.is_empty())
+        .collect();
+    let lines = &lines[lines.len().saturating_sub(REASON_TAIL_LINES)..];
+    let line = match lines.iter().position(|l| names_a_reason(&l.to_lowercase())) {
+        Some(at) => {
+            let line = &lines[at];
+            let message = line
+                .ends_with('{')
+                .then(|| lines[at + 1..].iter().find_map(|l| message_value(l)))
+                .flatten();
+            match message {
+                Some(message) => format!("{line} {message}"),
+                None => line.clone(),
+            }
+        }
+        None => error_text
+            .map(strip_ansi)
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| lines.last().cloned())?,
+    };
+    Some(short_reason(&line)).filter(|l| !l.is_empty())
+}
+
+/// What to do about a reason, when relay knows.
+fn reason_hint(reason: &str, agent: &str, files: usize, id: Option<&str>) -> String {
+    let low = reason.to_lowercase();
+    if ["not signed in", "not logged in"]
+        .iter()
+        .any(|mark| low.contains(mark))
+    {
+        let resume = id
+            .map(|id| format!(", then: pipishrimp relay --resume {id}"))
+            .unwrap_or_default();
+        return format!(" (sign in to {agent} on this machine{resume})");
+    }
+    let refused = [
+        "unexpected argument",
+        "unknown option",
+        "unrecognized option",
+    ];
+    let refused = refused.iter().any(|mark| low.contains(mark))
+        || (low.contains("invalid value") && low.contains(" for '--"));
+    if files == 0 && refused {
+        if low.contains("--model") {
+            return format!(
+                " (the chain names a model {agent} does not know; change `{agent}:<model>` in --chain)"
+            );
+        }
+        return format!(
+            " (this version of {agent} does not know an option relay needs; update it)"
+        );
+    }
+    String::new()
+}
+
+/// After a stage that left no claim, the next agent gets the line that says why. One line, cut
+/// short, so a long dump cannot blow the prompt. A headless run cannot approve a command; say so
+/// when the line is that refusal.
+fn last_error_note(stderr: &str, reason: Option<&str>) -> Option<String> {
+    let shown = match reason {
+        Some(reason) => short_reason(reason),
+        None => failure_reason(stderr, None)?,
+    };
     let mut note = format!("The agent's last error output:\n{shown}\n\n");
-    let low = line.to_lowercase();
+    let last = stderr.lines().rev().find(|l| !l.trim().is_empty());
+    let last = last.unwrap_or_default();
+    let low = format!("{shown}\n{last}").to_lowercase();
     if low.contains("permission") || low.contains("approval") {
         note.push_str(
             "Nobody can approve commands in this run: avoid the refused command and work with simple commands and your edit tools.\n\n",
@@ -818,8 +932,8 @@ fn last_error_note(stderr: &str) -> Option<String> {
     Some(note)
 }
 
-fn attach_last_error(mut packet: String, stderr: &str) -> String {
-    let Some(note) = last_error_note(stderr) else {
+fn attach_last_error(mut packet: String, stderr: &str, reason: Option<&str>) -> String {
+    let Some(note) = last_error_note(stderr, reason) else {
         return packet;
     };
     const MARK: &str = "Continue from the current state of the files.";
@@ -1462,7 +1576,8 @@ struct PreviousRun {
     how: Option<String>,
     /// The paths that stage changed, listed; `None` when not known.
     changed: Option<String>,
-    /// The result event's error, for a stage that wrote nothing to stderr.
+    /// Why the stage's agent could not work, as `failure_reason` gave it. The run record keeps it
+    /// under the same name, so a resumed run hands on the same words.
     error_text: Option<String>,
 }
 
@@ -1927,9 +2042,12 @@ fn run_inner_with_resume<W: Write>(
         }
         wt.restore_all();
     }
+    let mut some_stage_worked = false;
     if let Some(plan) = resume {
         if !accepted_without_agent {
             let has_changes = !wt.changed_files().is_empty();
+            // Work carried over is work to check, whatever this run's agents manage.
+            some_stage_worked = has_changes;
             if plan.has_stage || has_changes {
                 let mut last = plan.make_previous(pre_accept_passed);
                 // Carried-over edits are not in the old record's list of paths.
@@ -1960,6 +2078,8 @@ fn run_inner_with_resume<W: Write>(
             }
         }
     }
+    // Agents whose stages changed nothing and did not finish normally, with the reason for each.
+    let mut could_not_work: Vec<(&str, String)> = Vec::new();
     let mut index = 0usize;
     let mut stage = 0usize;
     let mut retried = false;
@@ -2138,8 +2258,7 @@ fn run_inner_with_resume<W: Write>(
                     packet
                 };
                 if claim.is_none() {
-                    let error = prev.error_text.as_deref();
-                    attach_last_error(packet, error.unwrap_or(&prev.outcome.stderr))
+                    attach_last_error(packet, &prev.outcome.stderr, prev.error_text.as_deref())
                 } else {
                     packet
                 }
@@ -2288,13 +2407,11 @@ fn run_inner_with_resume<W: Write>(
         if state.saw_events() {
             outcome.stdout = stage_text(&state.final_text(), &plain);
         }
-        let error_text = state
-            .error_result_text()
-            .filter(|_| outcome.stderr.trim().is_empty())
-            .map(|t| {
-                let lines: Vec<&str> = t.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-                lines.join("; ")
-            });
+        let result_text = state.error_result_text().map(|t| {
+            let lines: Vec<&str> = t.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            lines.join("; ")
+        });
+        let said = failure_reason(&outcome.stderr, result_text.as_deref());
         // Leave uncommitted edits in the worktree when interrupted instead of committing mid-work.
         if outcome.cancelled || stop.is_requested() {
             let code = stop.exit_code().unwrap_or(130);
@@ -2603,11 +2720,25 @@ fn run_inner_with_resume<W: Write>(
                 })
         });
         let out_of_usage = out_of_usage.map(|(m, _)| m);
+        // "Out of usage" is already said as such. Its result text must not displace stderr.
+        let said = if out_of_usage.is_some() && !outcome.stderr.trim().is_empty() {
+            failure_reason(&outcome.stderr, None)
+        } else {
+            said
+        };
+        // Printed when the stage line does not already explain the stop.
+        let explained = out_of_usage.is_some() || outcome.timed_out || outcome.stalled;
+        let reason = said.clone().filter(|_| !clean_finish && !explained);
+        let reason_note = reason.as_ref().map(|reason| {
+            let id = log.as_ref().and_then(|l| l.id());
+            let hint = reason_hint(reason, f.agent.binary, files, id);
+            format!("note: {} said: {reason}{hint}", f.agent.binary)
+        });
         let limit_key = match state.usage_limit_model() {
             Some(family) => format!("{}:{family}", f.agent.binary),
             None => f.agent.binary.to_string(),
         };
-        if let (Some(host), Some(reason)) = (&accept_host, accept_unavailable) {
+        if let (Some(host), Some(unreachable)) = (&accept_host, accept_unavailable) {
             let secs = started.elapsed().as_secs();
             let times = relay_log::format_stage_times(agent_secs, check_secs);
             let repair_note = match current_repair {
@@ -2616,14 +2747,18 @@ fn run_inner_with_resume<W: Write>(
             };
             let _ = writeln!(
                 w,
-                "stage {stage}  {:<13}{repair_note} {how}, {times}, {files} file(s) changed, acceptance: UNAVAILABLE ({reason})",
+                "stage {stage}  {:<13}{repair_note} {how}, {times}, {files} file(s) changed, acceptance: UNAVAILABLE ({unreachable})",
                 f.agent.binary,
             );
+            if let Some(note) = &reason_note {
+                let _ = writeln!(w, "{note}");
+            }
             if let Some(log) = log.as_mut() {
                 let mut info = json!({
                     "agent": f.agent.binary,
                     "model": model,
                     "how": how,
+                    "reason": reason,
                     "exit": outcome.exit,
                     "timed_out": outcome.timed_out,
                     "stalled": outcome.stalled,
@@ -2637,9 +2772,9 @@ fn run_inner_with_resume<W: Write>(
                     "files": files,
                     "accepted": false,
                     "accept_timed_out": false,
-                    "accept_unavailable": reason,
+                    "accept_unavailable": unreachable,
                     "changed_paths": changed_paths,
-                    "error_text": error_text,
+                    "error_text": said,
                     "usage_limit": out_of_usage.as_deref(),
                     "out_of_usage": out_of_usage.is_some(),
                     "resets_at": resets_at,
@@ -2663,7 +2798,7 @@ fn run_inner_with_resume<W: Write>(
                     log.set("exhausted", exhausted_json(&exhausted));
                 }
             }
-            return finish_remote_unavailable(w, &wt, host, &reason, &mut log);
+            return finish_remote_unavailable(w, &wt, host, &unreachable, &mut log);
         }
         if accept_interrupted {
             let code = stop.exit_code().unwrap_or(130);
@@ -2696,7 +2831,7 @@ fn run_inner_with_resume<W: Write>(
                     "stalled": outcome.stalled,
                     "interrupted": true,
                     "changed_paths": changed_paths,
-                    "error_text": error_text,
+                    "error_text": said,
                     "ended_early": ended_early,
                     "result_error": result_error,
                     "tool_calls": tool_calls,
@@ -2830,6 +2965,19 @@ fn run_inner_with_resume<W: Write>(
             f.agent.binary,
         );
         let name = f.agent.binary;
+        if let Some(note) = &reason_note {
+            let _ = writeln!(w, "{note}");
+        }
+        if files == 0 && taken && !clean_finish && !stage_accepted {
+            let why = match &out_of_usage {
+                Some(message) => format!("out of usage: {message}"),
+                None => reason.clone().unwrap_or_else(|| how.clone()),
+            };
+            could_not_work.retain(|(agent, _)| *agent != name);
+            could_not_work.push((name, why));
+        } else {
+            some_stage_worked = true;
+        }
         if left_running {
             let _ = writeln!(
                 w,
@@ -2890,6 +3038,7 @@ fn run_inner_with_resume<W: Write>(
                 "agent": f.agent.binary,
                 "model": model,
                 "how": how,
+                "reason": reason,
                 "exit": outcome.exit,
                 "timed_out": outcome.timed_out,
                 "stalled": outcome.stalled,
@@ -2904,7 +3053,7 @@ fn run_inner_with_resume<W: Write>(
                 "accepted": stage_accepted,
                 "accept_timed_out": accept_timed_out,
                 "changed_paths": changed_paths,
-                "error_text": error_text,
+                "error_text": said,
                 "usage_limit": limit,
                 "out_of_usage": out_of_usage.is_some(),
                 "resets_at": resets_at,
@@ -3025,7 +3174,7 @@ fn run_inner_with_resume<W: Write>(
                 accept_passed: stage_accepted,
                 how: (!clean_finish).then(|| how.clone()),
                 changed: Some(changed_paths),
-                error_text,
+                error_text: said,
             });
             continue;
         }
@@ -3043,7 +3192,7 @@ fn run_inner_with_resume<W: Write>(
             accept_passed: stage_accepted,
             how: (!clean_finish).then_some(how),
             changed: Some(changed_paths),
-            error_text,
+            error_text: said,
         });
         repairs_done = 0;
         current_repair = None;
@@ -3147,7 +3296,14 @@ fn run_inner_with_resume<W: Write>(
             opts.accept
         );
         let last = tail(acceptance_output.trim(), 600);
-        if !last.trim().is_empty() {
+        if !some_stage_worked && !could_not_work.is_empty() {
+            // The check's output says nothing new when no agent got to work.
+            let _ = writeln!(w, "No agent could work:");
+            for (agent, why) in &could_not_work {
+                let _ = writeln!(w, "  {agent}: {why}");
+            }
+            let _ = writeln!(w, "The acceptance command still fails.");
+        } else if !last.trim().is_empty() {
             let _ = writeln!(w, "The acceptance command's last output:");
             for line in last.trim().lines() {
                 let _ = writeln!(w, "  | {line}");
@@ -3980,11 +4136,8 @@ mod tests {
         assert!(blank.contains("finished and left no report"), "{blank}");
 
         let missing = handoff_packet("T", "agy", 2, " a.py | 2 +-", &long, None);
-        let stderr = format!(
-            "ignore-this-earlier-error\npermission {}\n",
-            "y".repeat(400)
-        );
-        let with_err = attach_last_error(missing, &stderr);
+        let stderr = format!("ignore-this-earlier-line\npermission {}\n", "y".repeat(400));
+        let with_err = attach_last_error(missing, &stderr, None);
         assert!(with_err.contains("did not finish normally"), "{with_err}");
         assert!(
             with_err.contains("The agent's last error output:"),
@@ -3994,10 +4147,7 @@ mod tests {
             with_err.contains("Nobody can approve commands in this run: avoid the refused command and work with simple commands and your edit tools."),
             "{with_err}"
         );
-        assert!(
-            !with_err.contains("ignore-this-earlier-error"),
-            "{with_err}"
-        );
+        assert!(!with_err.contains("ignore-this-earlier-line"), "{with_err}");
         assert!(!with_err.contains(&"y".repeat(400)), "{with_err}");
         assert!(
             with_err.contains("END") && with_err.len() < 4500,
@@ -4011,6 +4161,7 @@ mod tests {
         let plain_err = attach_last_error(
             handoff_packet("T", "agy", 2, "", "nope", None),
             "compiler failed\n",
+            None,
         );
         assert!(plain_err.contains("compiler failed"), "{plain_err}");
         assert!(!plain_err.contains("Nobody can approve"), "{plain_err}");
@@ -4967,7 +5118,7 @@ mod tests {
             bin.path(),
             "grok",
             &format!(
-                "{}\n{}\necho 'ignore-this-earlier-error' >&2\necho 'permission required: {trail}' >&2\nexit 0",
+                "{}\n{}\necho 'ignore-this-earlier-line' >&2\necho 'permission required: {trail}' >&2\nexit 0",
                 echo_json(init),
                 echo_json(tool),
             ),
@@ -4999,17 +5150,17 @@ mod tests {
             prompt.contains("The agent's last error output:"),
             "{prompt}"
         );
-        assert!(!prompt.contains("ignore-this-earlier-error"), "{prompt}");
+        assert!(!prompt.contains("ignore-this-earlier-line"), "{prompt}");
         assert!(
             prompt.contains("Nobody can approve commands in this run: avoid the refused command and work with simple commands and your edit tools."),
             "{prompt}"
         );
         let full = format!("permission required: {trail}");
-        let shown: String = full.chars().take(300).collect();
+        let shown: String = full.chars().take(197).collect();
         assert!(prompt.contains(&shown), "{prompt}");
         assert!(
             !prompt.contains(&full),
-            "the error line is cut to 300 chars"
+            "the error line is cut to 200 chars"
         );
         assert!(prompt.len() < 4500, "{}", prompt.len());
         let run = &crate::relay_log::runs(logs.path())[0];
@@ -8151,6 +8302,347 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
             &["rev-parse", "--path-format=absolute", "--git-path", "index"],
         );
         std::fs::read(idx.trim()).unwrap()
+    }
+
+    const NOT_SIGNED_IN: &str = "Error: Not signed in. To authenticate without a browser, run:\n  grok login --device-code\n\nAlternatively, set the XAI_API_KEY environment variable or run `grok login` on a machine with a browser.";
+    const REFUSED_OPTION: &str = "error: invalid value 'stream-json' for '--output-format <OUTPUT_FORMAT>'\n  [possible values: plain, json, streaming-json, streaming-messages-json]\n\n  tip: a similar value exists: 'streaming-json'\n\nFor more information, try '--help'.";
+    const NO_BALANCE: &str = "Hooks loaded with 9 errors. See /hooks or grok inspect.\nError: Internal error: {\n  \"message\": \"API error (status 402 Payment Required): Grok Build usage balance exhausted\",\n  \"http_status\": 402\n}";
+
+    /// A stand-in's shell lines that print `text` to stderr and fail.
+    fn fails_with(text: &str) -> String {
+        format!("cat >&2 <<'EOF'\n{text}\nEOF\nexit 1")
+    }
+
+    #[test]
+    fn a_stage_says_why_the_agent_could_not_work() {
+        let bin = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let text = "Hooks loaded with 9 errors. See /hooks or grok inspect.\nError: Internal error: {\n  \"message\": \"the \u{1b}[31mserver\u{1b}[0m broke\",\n  \"http_status\": 500\n}";
+        script(bin.path(), "grok", &fails_with(text));
+        let r = repo();
+        let mut o = opts(r.path(), &["grok"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let out = String::from_utf8(out).unwrap();
+        let said = "note: grok said: Error: Internal error: { the server broke";
+        let lines: Vec<&str> = out.lines().collect();
+        let stage = lines.iter().position(|l| l.starts_with("stage 1")).unwrap();
+        assert_eq!(lines[stage + 1], said, "{out}");
+        let run_rec = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(
+            run_rec["stages"][0]["reason"],
+            "Error: Internal error: { the server broke"
+        );
+        let mut shown = Vec::new();
+        crate::relay_log::show(
+            &mut shown,
+            logs.path(),
+            Path::new(""),
+            run_rec["id"].as_str(),
+            false,
+            false,
+        );
+        let shown = String::from_utf8(shown).unwrap();
+        assert!(shown.contains(&format!("  {said}")), "{shown}");
+
+        let long = format!("error: {}", "x".repeat(400));
+        assert_eq!(failure_reason(&long, None).unwrap().chars().count(), 200);
+        assert_eq!(
+            failure_reason("first\nlast\n\n", Some("boom")).as_deref(),
+            Some("boom")
+        );
+        assert_eq!(failure_reason("", Some("boom")).as_deref(), Some("boom"));
+        assert_eq!(failure_reason(" \n", None), None);
+    }
+
+    #[test]
+    fn not_signed_in_and_a_refused_option_say_what_to_do() {
+        let bin = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        script(bin.path(), "grok", &fails_with(NOT_SIGNED_IN));
+        script(bin.path(), "cursor-agent", &fails_with(REFUSED_OPTION));
+        let r = repo();
+        let mut o = opts(r.path(), &["grok", "cursor-agent"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let out = String::from_utf8(out).unwrap();
+        let id = crate::relay_log::runs(logs.path())[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            out.contains(&format!(
+                "note: grok said: Error: Not signed in. To authenticate without a browser, run: (sign in to grok on this machine, then: pipishrimp relay --resume {id})"
+            )),
+            "{out}"
+        );
+        assert!(
+            out.contains("'--output-format <OUTPUT_FORMAT>' (this version of cursor-agent does not know an option relay needs; update it)"),
+            "{out}"
+        );
+        assert_eq!(
+            reason_hint("unknown option '--x'", "agy", 1, None),
+            "",
+            "an agent that changed files does know its options"
+        );
+    }
+
+    #[test]
+    fn an_unreachable_check_host_does_not_replace_what_the_agent_said() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let rem_root = tempfile::tempdir().unwrap();
+        let remote = rem_root.path().join("repo");
+        init_remote_repo(&remote);
+        let fail_flag = rec.path().join("fail-ssh");
+        fake_ssh(bin.path());
+        std::fs::rename(bin.path().join("ssh"), bin.path().join("ssh-up")).unwrap();
+        script(
+            bin.path(),
+            "ssh",
+            &format!(
+                "if [ -f {} ]; then echo 'lost connection' >&2; exit 255; fi\nexec {} \"$@\"",
+                fail_flag.display(),
+                bin.path().join("ssh-up").display()
+            ),
+        );
+        script(
+            bin.path(),
+            "grok",
+            &format!(
+                "touch {}\necho 'Error: Not signed in.' >&2; exit 1",
+                fail_flag.display()
+            ),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["grok"], Duration::from_secs(20));
+        o.accept_host = Some(format!("fakehost:{}", remote.display()));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &o,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{out}");
+        let stage = &crate::relay_log::runs(logs.path())[0]["stages"][0];
+        assert_eq!(stage["reason"], "Error: Not signed in.", "{out}");
+        assert!(
+            stage["accept_unavailable"]
+                .as_str()
+                .unwrap()
+                .contains("lost connection"),
+            "{stage}"
+        );
+    }
+
+    #[test]
+    fn an_old_error_line_does_not_win_over_the_end_of_stderr() {
+        let stderr = format!(
+            "Error loading a plugin\n{}the end\n",
+            "working\n".repeat(14)
+        );
+        assert_eq!(failure_reason(&stderr, None).as_deref(), Some("the end"));
+        let stderr = format!("Error loading a plugin\n{}", "working\n".repeat(14));
+        assert_eq!(
+            failure_reason(&stderr, None).as_deref(),
+            Some("Error loading a plugin")
+        );
+    }
+
+    #[test]
+    fn the_result_error_beats_a_harmless_stderr_line_everywhere() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "grok",
+            "echo '[claude-code:unrecognized_model] {}' >&2\ncat <<'EOF'\n{\"type\":\"result\",\"is_error\":true,\"result\":\"the model is not available\"}\nEOF\nexit 1",
+        );
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!("echo \"$2\" > {}/prompt2.txt; exit 1", rec.path().display()),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["grok", "cursor-agent"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains("note: grok said: the model is not available")
+                && out.contains("\n  grok: the model is not available"),
+            "{out}"
+        );
+        let run_rec = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(run_rec["stages"][0]["reason"], "the model is not available");
+        let prompt = std::fs::read_to_string(rec.path().join("prompt2.txt")).unwrap();
+        assert!(
+            prompt.contains("The agent's last error output:\nthe model is not available\n"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn a_resume_with_carried_work_shows_the_check_output() {
+        let bin = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo wrong > state.txt");
+        script(bin.path(), "grok", &fails_with(NOT_SIGNED_IN));
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.accept = "echo 'MISSING: the-thing'; exit 1".into();
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let id = crate::relay_log::runs(logs.path())[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut req = resume_req(&id, r.path(), logs.path());
+        req.chain = Some(vec!["grok".to_string()]);
+        let mut out = Vec::new();
+        assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req), 1);
+        let out = String::from_utf8(out).unwrap();
+        assert!(!out.contains("No agent could work"), "{out}");
+        assert!(out.contains("  | MISSING: the-thing"), "{out}");
+    }
+
+    #[test]
+    fn a_refused_model_is_not_a_reason_to_update() {
+        let hint = reason_hint(
+            "error: invalid value 'x' for '--model <MODEL>'",
+            "grok",
+            0,
+            None,
+        );
+        assert!(hint.contains("names a model grok does not know"), "{hint}");
+        assert!(!hint.contains("update"), "{hint}");
+        assert_eq!(
+            reason_hint("error: invalid value in the config", "grok", 0, None),
+            ""
+        );
+    }
+
+    #[test]
+    fn credentials_are_hidden_before_the_reason_is_cut() {
+        let stderr = format!(
+            "error: {} https://host/v1?token=9f8e7d6c5b4a3210ffee Bearer abcdef1234567890",
+            "x".repeat(140)
+        );
+        let reason = failure_reason(&stderr, None).unwrap();
+        assert!(!reason.contains("9f8e7d"), "{reason}");
+        assert!(!reason.contains("abcdef12"), "{reason}");
+        assert!(reason.contains("[redacted]"), "{reason}");
+    }
+
+    #[test]
+    fn the_hand_off_gets_the_line_that_says_why() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        script(bin.path(), "grok", &fails_with(REFUSED_OPTION));
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "echo \"$2\" > {}/prompt2.txt; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        let o = opts(r.path(), &["grok", "cursor-agent"], Duration::from_secs(20));
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 0);
+        let prompt = std::fs::read_to_string(rec.path().join("prompt2.txt")).unwrap();
+        assert!(
+            prompt.contains("The agent's last error output:\nerror: invalid value 'stream-json'"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("For more information"), "{prompt}");
+    }
+
+    #[test]
+    fn when_no_agent_could_work_the_reasons_replace_the_check_output() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "grok", &fails_with(NOT_SIGNED_IN));
+        script(bin.path(), "cursor-agent", &fails_with(REFUSED_OPTION));
+        let r = repo();
+        let mut o = opts(r.path(), &["grok", "cursor-agent"], Duration::from_secs(20));
+        o.accept = "echo 'MISSING: the-thing'; exit 1".into();
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains("No agent could work:\n  grok: Error: Not signed in.")
+                && out.contains("\n  cursor-agent: error: invalid value")
+                && out.contains("The acceptance command still fails."),
+            "{out}"
+        );
+        // The header quotes the command itself; only the block of its output must be gone.
+        assert!(!out.contains("  | MISSING: the-thing"), "{out}");
+        assert!(!out.contains("last output:"), "{out}");
+    }
+
+    #[test]
+    fn a_used_up_balance_is_out_of_usage_and_a_resume_knows_it() {
+        for line in [
+            "API error (status 402 Payment Required): no credit left",
+            "Error: Payment Required: check your balance",
+            "status 402: usage is not paid",
+        ] {
+            assert!(relay_log::usage_limit_line(line).is_some(), "{line}");
+        }
+        for line in [
+            "status 402",
+            "must return 402 Payment Required when the credit is used up",
+        ] {
+            assert_eq!(relay_log::usage_limit_line(line), None, "{line}");
+        }
+
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "grok",
+            &format!(
+                "echo \"$@\" >> {}/prompts.txt\n{}",
+                rec.path().display(),
+                fails_with(NO_BALANCE)
+            ),
+        );
+        let r = repo();
+        let mut o = opts(
+            r.path(),
+            &["grok", "grok:grok-4.7"],
+            Duration::from_secs(20),
+        );
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("(out of usage: "), "{out}");
+        assert!(out.contains("skipping grok:grok-4.7"), "{out}");
+        assert!(!out.contains("note: grok said:"), "{out}");
+        let first = crate::relay_log::runs(logs.path())[0].clone();
+        assert_eq!(first["stages"][0]["out_of_usage"], true, "{first}");
+        let id = first["id"].as_str().unwrap();
+        let mut out = Vec::new();
+        run_resume(
+            &mut out,
+            bin.path().as_os_str(),
+            &resume_req(id, r.path(), logs.path()),
+        );
+        let prompts = std::fs::read_to_string(rec.path().join("prompts.txt")).unwrap();
+        assert!(prompts.contains("ran out of its plan's usage"), "{prompts}");
     }
 
     #[test]

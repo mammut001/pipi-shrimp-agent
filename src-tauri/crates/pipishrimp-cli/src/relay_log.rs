@@ -1019,6 +1019,14 @@ pub fn show<W: Write>(
                 })
                 .unwrap_or_default()
         );
+        if let Some(reason) = s["reason"].as_str() {
+            let _ = writeln!(
+                w,
+                "  note: {} said: {}",
+                one_line(s["agent"].as_str().unwrap_or("?"), usize::MAX),
+                one_line(reason, 200)
+            );
+        }
         if let Some(note) = s["settle_note"].as_str() {
             let _ = writeln!(w, "  {}", one_line(note, 400));
         }

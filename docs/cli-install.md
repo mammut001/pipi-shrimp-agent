@@ -434,7 +434,9 @@ build. The median task took 16 minutes, so `--stage-timeout 2400` suits a medium
 
 **Run records.** Every relay is recorded in `relay-runs/<id>/` under the data directory (`PIPI_SHRIMP_DATA_DIR`, else
 the user data directory): `run.json` (task, chain, acceptance command, base commit, branch, a top-level `cautions`
-array, and per stage the agent, how it ended, seconds, files changed, acceptance result). Each stage line shows the
+array, and per stage the agent, how it ended, seconds, files changed, acceptance result). When an agent did not finish
+normally and its stage line does not say why, a `note: <agent> said: ...` line under it gives the reason (also in
+`relay-log`, and `reason` in `run.json`). Each stage line shows the
 agent's time and the acceptance check's time separately (`agent 33s, check 302s`, or `agent 33s` when no check was
 started), and `run.json` records `agent_secs` and `check_secs` alongside the total `secs`. `live.json` exists only
 while the agent is running. When the agent stops, relay writes `checking.json` (when it stopped, and the last
