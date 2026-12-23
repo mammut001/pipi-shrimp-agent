@@ -445,6 +445,9 @@ struct PacketFacts<'a> {
 const PACKET_COMMAND_CHARS: usize = 1000;
 const PACKET_HOW_CHARS: usize = 300;
 const PACKET_CLAIM_CHARS: usize = 1200;
+/// Of a longer report: this much of its start (the conclusion) and of its end.
+const PACKET_CLAIM_HEAD_CHARS: usize = 700;
+const PACKET_CLAIM_TAIL_CHARS: usize = 500;
 /// A failed check's output up to this long is passed on whole.
 const PACKET_OUTPUT_CHARS: usize = 6000;
 /// Otherwise: this much of its end, and this much of the failures before that.
@@ -466,6 +469,32 @@ fn end_from_line_start(text: &str, max: usize) -> &str {
             &text[at + skip..]
         }
     }
+}
+
+/// At most the first `max` characters of `text`, ending at a line boundary when one is near,
+/// within the last quarter of those characters.
+fn start_to_line_end(text: &str, max: usize) -> &str {
+    let Some((end, _)) = text.char_indices().nth(max) else {
+        return text;
+    };
+    // Through the character just after, so that a line ending exactly there is whole.
+    let next = end + text[end..].chars().next().map_or(0, char::len_utf8);
+    match text[..next].rfind('\n') {
+        Some(n) if n > 0 && text[n..end].chars().count() <= max / 4 => &text[..n],
+        _ => &text[..end],
+    }
+}
+
+/// A report for the packet. Agents put the conclusion and what is not confirmed first and recap at
+/// the end, so of a long one both ends are kept.
+fn shown_claim(text: &str) -> String {
+    if text.chars().count() <= PACKET_CLAIM_CHARS {
+        return text.to_string();
+    }
+    let head = start_to_line_end(text, PACKET_CLAIM_HEAD_CHARS);
+    let tail = end_from_line_start(text, PACKET_CLAIM_TAIL_CHARS);
+    let omitted = text[head.len()..text.len() - tail.len()].chars().count();
+    format!("{head}\n[... {omitted} characters omitted ...]\n{tail}")
 }
 
 /// `text` without ANSI escape sequences (colours, cursor moves, window titles, links).
@@ -532,6 +561,35 @@ const FAILURE_MARKS: [&str; 10] = [
     "AssertionError",
 ];
 
+/// A heading of Python's unittest above one failure: a rule of dashes is under it.
+fn is_failure_heading(lines: &[&str], i: usize) -> bool {
+    (lines[i].starts_with("ERROR: ") || lines[i].starts_with("FAIL: "))
+        && lines
+            .get(i + 1)
+            .is_some_and(|next| next.starts_with("-----"))
+}
+
+/// A line that starts with an exception's name (`ValueError:`, `pkg.BadException:`), also after
+/// pytest's `E   `.
+fn is_exception_line(line: &str) -> bool {
+    let line = line.strip_prefix("E ").map_or(line, str::trim_start);
+    line.split_once(':').is_some_and(|(name, _)| {
+        (name.ends_with("Error") || name.ends_with("Exception"))
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+    })
+}
+
+fn shows_a_failure(lines: &[&str], i: usize) -> bool {
+    let line = lines[i];
+    // A bare exception line can be a passing test's log: only pytest's `E ` makes it a reason.
+    if is_exception_line(line) {
+        return line.starts_with("E ");
+    }
+    FAILURE_MARKS.iter().any(|mark| line.contains(mark)) || is_failure_heading(lines, i)
+}
+
 /// A marked line that only names what failed; the reason is printed elsewhere.
 fn only_lists_a_failure(line: &str) -> bool {
     let line = line.trim();
@@ -570,14 +628,17 @@ fn failed_output(text: &str) -> String {
     let before_end = &text[..text.len() - end.len()];
     let starts_inside_a_line = !before_end.ends_with('\n') && !end.starts_with('\n');
     let dropped: Vec<&str> = before_end.lines().collect();
-    // Marked lines with what explains them, then the lines that only name a failure.
+    // Marked lines with what explains them, then the lines that only name a failure, then other
+    // exception lines: a passing test can log those.
     let mut reasons = std::collections::BTreeSet::new();
     let mut listing = Vec::new();
+    let mut weak = std::collections::BTreeSet::new();
     for (i, line) in dropped.iter().enumerate() {
-        if !FAILURE_MARKS.iter().any(|mark| line.contains(mark)) {
+        let shows = shows_a_failure(&dropped, i);
+        if !shows && !is_exception_line(line) {
             continue;
         }
-        if only_lists_a_failure(line) {
+        if shows && only_lists_a_failure(line) {
             listing.push(i);
             continue;
         }
@@ -587,33 +648,54 @@ fn failed_output(text: &str) -> String {
         } else {
             0
         };
-        reasons.extend(i.saturating_sub(before)..=i);
+        let set = if shows { &mut reasons } else { &mut weak };
+        set.extend(i.saturating_sub(before)..=i);
         let mut after = 0;
         for (j, next) in dropped.iter().enumerate().skip(i + 1) {
             if after == 3 {
                 break;
             }
-            reasons.insert(j);
+            set.insert(j);
             after += usize::from(!next.trim().is_empty());
         }
     }
     let mut picked = std::collections::BTreeMap::new();
     let mut room = PACKET_OUTPUT_PART_CHARS;
-    for i in reasons.into_iter().chain(listing) {
+    'lines: for i in reasons.into_iter().chain(listing).chain(weak) {
         if room == 0 {
             break;
         }
-        if picked.contains_key(&i) {
-            continue;
+        // A heading comes with its exception line, which can be far below it, or not at all.
+        let exception = is_failure_heading(&dropped, i)
+            .then(|| {
+                (i + 1..dropped.len())
+                    .take_while(|&j| {
+                        !is_failure_heading(&dropped, j) && !dropped[j].starts_with("=====")
+                    })
+                    .filter(|&j| is_exception_line(dropped[j]))
+                    .last()
+            })
+            .flatten();
+        if let Some(j) = exception {
+            let both =
+                shortened(dropped[i]).chars().count() + shortened(dropped[j]).chars().count();
+            if !picked.contains_key(&i) && both + 2 > room {
+                break 'lines;
+            }
         }
-        let mut line = shortened(dropped[i]);
-        let length = line.chars().count();
-        if length > room {
-            line = line.chars().take(room).collect();
-            line.push_str(" (cut)");
+        for i in std::iter::once(i).chain(exception) {
+            if room == 0 || picked.contains_key(&i) {
+                continue;
+            }
+            let mut line = shortened(dropped[i]);
+            let length = line.chars().count();
+            if length > room {
+                line = line.chars().take(room).collect();
+                line.push_str(" (cut)");
+            }
+            room = room.saturating_sub(length + 1);
+            picked.insert(i, line);
         }
-        room = room.saturating_sub(length + 1);
-        picked.insert(i, line);
     }
     let gap = |n: usize| format!("[... {n} lines omitted ...]\n");
     let mut out = String::new();
@@ -659,6 +741,11 @@ fn stage_paths(paths: &[String]) -> String {
     out
 }
 
+/// How a limit key names one entry's exact model.
+fn exact_model_key(model: Option<&str>) -> String {
+    model.map_or_else(|| "default-model".to_string(), |m| format!("model={m}"))
+}
+
 /// Whether the usage limit recorded under `key` (`claude`, or `claude:opus` when it covers one
 /// model) stops a chain entry.
 fn limit_blocks(key: &str, binary: &str, model: Option<&str>) -> bool {
@@ -667,6 +754,10 @@ fn limit_blocks(key: &str, binary: &str, model: Option<&str>) -> bool {
         // agy's limit on the models that are not Gemini; its default model may be one.
         Some(("agy", "third-party")) => {
             binary == "agy" && !model.is_some_and(|m| m.to_ascii_lowercase().contains("gemini"))
+        }
+        // A limit cursor-agent put on one model: that entry's exact one.
+        Some(("cursor-agent", of_model)) => {
+            binary == "cursor-agent" && of_model == exact_model_key(model)
         }
         Some((of, family)) => {
             of == binary && model.is_some_and(|m| m.to_ascii_lowercase().contains(family))
@@ -754,14 +845,9 @@ fn handoff_packet_with_facts(
     let mut claim = match claim {
         Some(text) if !text.trim().is_empty() => {
             let text = text.trim();
-            let shown = end_from_line_start(text, PACKET_CLAIM_CHARS);
-            let cut = if shown.len() < text.len() {
-                "(the start was cut)\n"
-            } else {
-                ""
-            };
+            let shown = shown_claim(text);
             format!(
-                "What the previous agent said (its own claim, NOT verified; check before relying on it):\n{cut}{shown}\n\n"
+                "What the previous agent said (its own claim, NOT verified; check before relying on it):\n{shown}\n\n"
             )
         }
         Some(_) => "The previous agent finished and left no report.\n\n".to_string(),
@@ -1189,13 +1275,40 @@ fn stage_text(final_text: &str, plain: &str) -> String {
     out
 }
 
-/// What a usage-limit check searches: the agent's words, then stderr. Not the event stream.
-fn words_for_limit(spoken: &str, stderr: &str) -> String {
-    match (spoken.is_empty(), stderr.is_empty()) {
-        (true, _) => stderr.to_string(),
-        (_, true) => spoken.to_string(),
-        _ => format!("{spoken}\n{stderr}"),
-    }
+/// The line in the last lines of an agent's own words that says it was refused. Naming a limit is
+/// not enough: a task can be about rate limits.
+fn refusal_line(spoken: &str) -> Option<String> {
+    last_lines(spoken)
+        .lines()
+        .find(|line| {
+            let low = line.to_lowercase().replace('’', "'");
+            [
+                "limit reached",
+                "quota reached",
+                "out of usage",
+                "out of extra usage",
+                "quota exceeded",
+                "limit exceeded",
+            ]
+            .iter()
+            .any(|p| low.contains(p))
+                || ["you've", "you have", "you"].iter().any(|you| {
+                    ["hit", "reached"].iter().any(|verb| {
+                        low.split_once(&format!("{you} {verb} your "))
+                            .is_some_and(|(_, what)| {
+                                what.split(|c: char| !c.is_alphanumeric())
+                                    .any(|w| ["limit", "limits", "quota", "cap"].contains(&w))
+                            })
+                    })
+                })
+        })
+        .map(|line| line.trim().chars().take(160).collect())
+}
+
+/// What stops a retry when nothing was changed: a refusal in the agent's words, or a limit phrase
+/// in stderr. Not the event stream.
+fn limit_in_words(spoken: &str, stderr: &str) -> Option<String> {
+    refusal_line(spoken).or_else(|| relay_log::usage_limit_line(stderr))
 }
 
 /// One chain entry: `agent` or `agent:model` (the model goes to the agent's own model flag).
@@ -1366,6 +1479,22 @@ fn unlinked_dependencies(wt: &Worktree, prefix: &str, links: &[&str]) -> Vec<Str
         .collect()
 }
 
+/// Says that `name` is not in the worktree, and how to link it where `--link` can take it.
+fn not_linked_note(name: &str) -> String {
+    let note = format!("note: {name} is not in the relay worktree");
+    // `--link` splits its value at commas.
+    if name.contains(',') {
+        return note;
+    }
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_./-".contains(c);
+    let arg = if name.chars().all(plain) {
+        name.to_string()
+    } else {
+        relay_remote::sh_quote(name)
+    };
+    format!("{note}; --link {arg} links yours in")
+}
+
 #[cfg(not(unix))]
 fn unlinked_dependencies(_wt: &Worktree, _prefix: &str, _links: &[&str]) -> Vec<String> {
     Vec::new()
@@ -1465,10 +1594,13 @@ fn note_continue<W: Write>(w: &mut W, log: &Option<RunLog>) {
 
 /// After the merge command: what to do when the user signs their commits.
 fn note_unsigned<W: Write>(w: &mut W, wt: &Worktree) {
-    if git(&wt.repo, &["config", "--type=bool", "commit.gpgsign"]).trim() == "true" {
+    let commits = format!("{}..{}", wt.base, wt.branch);
+    if git(&wt.repo, &["config", "--type=bool", "commit.gpgsign"]).trim() == "true"
+        && git(&wt.repo, &["rev-list", "--count", &commits]).trim() != "0"
+    {
         let _ = writeln!(
             w,
-            "relay's commits are unsigned; for one commit of your own: git merge --squash {} && git commit",
+            "relay's commits are unsigned; for one commit of your own (stops when something is staged): git diff --cached --quiet && git merge --squash {} && git commit",
             wt.branch
         );
     }
@@ -2335,10 +2467,7 @@ fn run_inner_with_resume<W: Write>(
         }
         if failed_untouched {
             for name in unlinked_dependencies(&wt, &prefix, &links) {
-                let _ = writeln!(
-                    w,
-                    "note: {name} is not in the relay worktree; --link {name} links yours in"
-                );
+                let _ = writeln!(w, "{}", not_linked_note(&name));
             }
         }
     }
@@ -3111,6 +3240,26 @@ fn run_inner_with_resume<W: Write>(
                 })
         });
         let out_of_usage = out_of_usage.map(|(m, _)| m);
+        // cursor-agent's limit on one model says to switch. The message is cut short, so the whole
+        // line it came from is looked at.
+        let one_model = f.agent.binary == "cursor-agent"
+            && out_of_usage.as_deref().is_some_and(|msg| {
+                [
+                    Some(msg),
+                    Some(outcome.stderr.as_str()),
+                    state.error_result_text(),
+                    state.last_retry(),
+                    Some(plain.as_str()),
+                ]
+                .into_iter()
+                .flatten()
+                .flat_map(str::lines)
+                .filter(|line| line.trim().starts_with(msg))
+                .any(|line| {
+                    line.to_ascii_lowercase()
+                        .contains("switch to a different model")
+                })
+            });
         // "Out of usage" is already said as such. Its result text must not displace stderr.
         let said = if out_of_usage.is_some() && !outcome.stderr.trim().is_empty() {
             failure_reason(&outcome.stderr, None)
@@ -3126,14 +3275,18 @@ fn run_inner_with_resume<W: Write>(
             printable(&format!("note: {} said: {reason}{hint}", f.agent.binary))
         });
         let third_party = f.agent.binary == "agy"
-            && out_of_usage
-                .as_deref()
-                .is_some_and(|m| m.to_ascii_lowercase().contains("third-party usage limit"));
+            && out_of_usage.as_deref().is_some_and(|m| {
+                let m = m.to_ascii_lowercase();
+                m.contains("third-party usage limit") || m.contains("third-party quota reached")
+            });
         let limit_key = match state
             .usage_limit_model()
             .or(third_party.then_some("third-party"))
         {
             Some(family) => format!("{}:{family}", f.agent.binary),
+            None if one_model => {
+                format!("{}:{}", f.agent.binary, exact_model_key(model.as_deref()))
+            }
             None => f.agent.binary.to_string(),
         };
         if let (Some(host), Some(unreachable)) = (&accept_host, accept_unavailable) {
@@ -3316,8 +3469,7 @@ fn run_inner_with_resume<W: Write>(
                 ""
             };
             if files == 0 {
-                let text = words_for_limit(&spoken, stderr);
-                relay_log::usage_limit_line(&text)
+                limit_in_words(&spoken, stderr)
             } else {
                 relay_log::usage_limit_line(stderr)
             }
@@ -3921,7 +4073,7 @@ mod tests {
         assert!(!spoken.contains("older-marker-9f3a"));
         assert!(!spoken.contains("quota exceeded"));
         assert_eq!(
-            crate::relay_log::usage_limit_line(&words_for_limit(&spoken, "")).as_deref(),
+            limit_in_words(&spoken, "").as_deref(),
             Some("you have reached your usage limit")
         );
     }
@@ -4554,6 +4706,18 @@ mod tests {
     }
 
     #[test]
+    fn the_link_hint_quotes_a_name_and_leaves_out_one_with_a_comma() {
+        assert_eq!(
+            not_linked_note("my app's/node_modules"),
+            r"note: my app's/node_modules is not in the relay worktree; --link 'my app'\''s/node_modules' links yours in"
+        );
+        assert_eq!(
+            not_linked_note("a,b/.venv"),
+            "note: a,b/.venv is not in the relay worktree"
+        );
+    }
+
+    #[test]
     fn a_claude_sign_in_failure_names_the_variables_relay_does_not_pass() {
         let said = "Invalid API key · Please run /login";
         let hint = reason_hint_with(said, "claude", 0, Some("1-2-0"), |name| {
@@ -4585,11 +4749,26 @@ mod tests {
             assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 0);
             let text = String::from_utf8(out).unwrap();
             assert_eq!(
-                text.contains("relay's commits are unsigned; for one commit of your own: git merge --squash relay/"),
+                text.contains("relay's commits are unsigned; for one commit of your own (stops when something is staged): git diff --cached --quiet && git merge --squash relay/"),
                 sign == "true",
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn a_branch_without_a_commit_gets_no_squash_line() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo nothing to change");
+        let r = repo();
+        git(r.path(), &["config", "commit.gpgsign", "true"]);
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.accept = "true".to_string();
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("git merge relay/"), "{text}");
+        assert!(!text.contains("--squash"), "{text}");
     }
 
     #[test]
@@ -5169,16 +5348,18 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_report_starts_at_a_line_and_says_so() {
+    fn a_long_report_keeps_its_start_and_end_at_lines_and_says_so() {
         let report: String = (0..200).map(|i| format!("report line {i:03}\n")).collect();
         let p = packet("no", Some(&report), &PacketFacts::default());
-        assert!(p.contains("(the start was cut)\nreport line "), "{p}");
+        assert!(p.contains("report line 000\n"), "{p}");
+        assert!(p.contains(" characters omitted ...]\nreport line "), "{p}");
         assert!(
-            p.contains("report line 199") && !p.contains("report line 000"),
+            p.contains("report line 199") && !p.contains("report line 100"),
             "{p}"
         );
+        assert!(p.contains("\nreport line 042\n[... "), "{p}");
         let p = packet("no", Some("short"), &PacketFacts::default());
-        assert!(!p.contains("(the start was cut)"), "{p}");
+        assert!(!p.contains("characters omitted"), "{p}");
     }
 
     fn passing_tests(n: usize) -> String {
@@ -5239,6 +5420,49 @@ mod tests {
         ] {
             assert!(shown.contains(part), "{part}: {shown}");
         }
+    }
+
+    #[test]
+    fn unittest_failures_printed_first_keep_each_heading_with_its_exception() {
+        let mut out = String::new();
+        for i in 0..60 {
+            let kind = ["ERROR", "FAIL"][i % 2];
+            out.push_str(&format!(
+                "======================================================================\n\
+                 {kind}: test_{i:02} (tests.T)\n\
+                 ----------------------------------------------------------------------\n\
+                 Traceback (most recent call last):\n{}pkg.errors.BadException: number {i:02}\n\n",
+                "  File \"t.py\", line 1, in test\n    call()\n".repeat(3)
+            ));
+        }
+        out.push_str(&".\n".repeat(4000));
+        let shown = failed_output(&out);
+        assert!(shown.contains("ERROR: test_00 (tests.T)"), "{shown}");
+        assert!(!shown.contains("test_59"), "{shown}");
+        for i in 0..60 {
+            let heading = shown.contains(&format!(": test_{i:02} "));
+            let reason = shown.contains(&format!("BadException: number {i:02}\n"));
+            assert_eq!(heading, reason, "{i}: {shown}");
+        }
+        assert!(shown.chars().count() < 7500, "{}", shown.len());
+        assert!(is_exception_line("E   ValueError: bad"));
+        assert!(!is_exception_line("the Error: none"));
+    }
+
+    #[test]
+    fn noisy_error_lines_of_passing_tests_do_not_crowd_out_the_failure() {
+        let mut out = String::new();
+        for i in 0..40 {
+            out.push_str(&format!(
+                "ValueError: expected bad input {i}\nAssertionError: expected {i}\n{}ERROR: expected log line {i}\n{}",
+                passing_tests(3),
+                passing_tests(3)
+            ));
+        }
+        out.push_str("E   AssertionError: 1 != 2\n");
+        out.push_str(&passing_tests(300));
+        let shown = failed_output(&out);
+        assert!(shown.contains("E   AssertionError: 1 != 2\n"), "{shown}");
     }
 
     #[test]
@@ -5807,6 +6031,70 @@ mod tests {
     }
 
     #[test]
+    fn agys_third_party_quota_is_the_same_limit() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "case \"$*\" in *gemini*)\necho fixed > state.txt;;\n*)\necho 'Error: third-party quota reached' >&2\nexit 1;;\nesac",
+        );
+        let r = repo();
+        let mut o = opts(
+            r.path(),
+            &["agy:claude-sonnet-5-5", "agy:gemini-helium-high"],
+            Duration::from_secs(20),
+        );
+        let logs = tempfile::tempdir().unwrap();
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        let run_rec = &crate::relay_log::runs(logs.path())[0];
+        assert!(
+            run_rec["exhausted"].get("agy:third-party").is_some(),
+            "{run_rec}"
+        );
+    }
+
+    #[test]
+    fn cursor_agents_limit_on_one_model_leaves_its_other_models() {
+        let bin = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "cursor-agent",
+            "case \"$*\" in *'--model big'*)\necho \"You've hit your usage limit. Switch to a different model or set a Spend Limit\" >&2\nexit 1;;\nesac\necho fixed > state.txt",
+        );
+        let r = repo();
+        let mut o = opts(
+            r.path(),
+            &[
+                "cursor-agent:big",
+                "cursor-agent:big",
+                "cursor-agent:fast-big",
+            ],
+            Duration::from_secs(20),
+        );
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("note: skipping cursor-agent:big (cursor-agent:model=big already"),
+            "{text}"
+        );
+        assert!(!text.contains("skipping cursor-agent:fast-big"), "{text}");
+        let one = "cursor-agent:model=big";
+        assert!(!limit_blocks(one, "cursor-agent", Some("big-fast")));
+        let key = "cursor-agent:default-model";
+        assert!(limit_blocks(key, "cursor-agent", None));
+        assert!(!limit_blocks(key, "cursor-agent", Some("big")));
+        assert!(limit_blocks("cursor-agent", "cursor-agent", Some("big")));
+    }
+
+    #[test]
     fn an_acceptance_that_already_passes_is_a_caution_on_the_verdict() {
         let bin = tempfile::tempdir().unwrap();
         script(bin.path(), "agy", "echo fixed > state.txt");
@@ -5955,6 +6243,30 @@ mod tests {
         assert!(!text.contains("stage 2"), "{text}");
         let starts = std::fs::read_to_string(rec.path().join("starts.txt")).unwrap();
         assert_eq!(starts.lines().count(), 1, "{text}\n{starts}");
+    }
+
+    #[test]
+    fn naming_a_limit_is_not_a_refusal() {
+        for said in [
+            "I'll read the rate limit middleware first",
+            "The usage limit parser is in limits.rs",
+        ] {
+            assert_eq!(limit_in_words(said, ""), None, "{said}");
+            assert!(limit_in_words("", said).is_some(), "stderr: {said}");
+        }
+        for said in [
+            "You've hit your usage limit",
+            "you have reached your weekly limit",
+            "Rate limit reached",
+            "Individual quota reached",
+            "You're out of usage",
+            "You have reached your quota",
+            "You've hit your spending cap",
+            "Quota exceeded",
+            "Rate limit exceeded",
+        ] {
+            assert_eq!(limit_in_words(said, "").as_deref(), Some(said));
+        }
     }
 
     #[test]

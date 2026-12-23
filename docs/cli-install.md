@@ -409,7 +409,7 @@ ends. If not, the next agent in the chain gets the task plus a handoff made of f
 changed (from git; a long list is cut short), the real acceptance output, and the previous agent's last words labelled as an unverified claim
 (left out when it crashed or hit `--stage-timeout`). At the end you get the branch to review (`git diff`) and keep
 (`git merge`). Relay's commits are unsigned. If you sign your commits (`commit.gpgsign`), make one commit of your own
-with `git merge --squash <branch> && git commit`, then delete the branch with `git branch -D` (after removing its
+with `git diff --cached --quiet && git merge --squash <branch> && git commit` (it stops when something is staged), then delete the branch with `git branch -D` (after removing its
 worktree). A doubtful pass is printed as `Accepted, but check these first:` (the check already passed before any
 agent, the agent was cut off while still working, or no file changed).
 The worktrees are in `$PIPI_SHRIMP_DATA_DIR/relay-worktrees/` when that is set, else
@@ -469,7 +469,9 @@ events). `stageN.accept.log` holds what the acceptance command printed. A stage 
 (the stream's own limit event, an error result's error field, a retry/error event, or stderr / plain non-event output of an agent that did not finish cleanly — never ordinary assistant text) is marked `(out of usage: "...")`, is not accepted even when `--accept`
 passes, and hands off truthfully to the next agent in `--chain` (skipping later entries with the same agent binary
 until the limit resets; Claude's per-model weekly limits, `seven_day_opus` and `seven_day_sonnet`, skip only entries
-that name that model; agy's `third-party usage limit` skips only agy entries that do not name a `gemini` model,
+that name that model; cursor-agent's limit that says to `switch to a different model` skips only cursor-agent entries
+with exactly the same model; agy's `third-party usage limit` (or
+`third-party quota reached`) skips only agy entries that do not name a `gemini` model,
 including entries with no model). If nobody is left and `--accept` passes, relay prints
 `Not finished: <agent> ran out of usage (<message>). The acceptance command passes, but the task may be incomplete.`,
 records `accepted: false` and `out_of_usage` in `run.json`, and exits 1. A failed stage that only matched a
@@ -479,8 +481,8 @@ non-zero exit code (without a usage limit) or a signal is added to `Accepted, bu
 usage, or not accepted. `pipishrimp relay-log <id>` (also the branch name `relay/<n>`, the bare `<n>`, the start of an
 id including an older one, or `last`; relay prints the command with the run's own id) shows a run's
 stages and the end of each failed log, and `--json` prints the raw record. The files are readable only by you,
-and each log keeps its last 1 MiB. The newest 30 runs are kept in full, and so is a run that was not accepted and
-ended less than 2 days ago (its `ended`, else the age of `run.json`), below the cap of 500 records; it can still be
+and each log keeps its last 1 MiB. The newest 30 runs are kept in full, and so is a run that
+ended less than 2 days ago, accepted or not, (its `ended`, else the age of `run.json`), below the cap of 500 records; it can still be
 resumed. Another older run whose worktree is still on
 disk keeps only `run.json` (`logs_pruned`) until `relay-clean` removes that worktree; the record then goes the
 next time a relay starts. At most 500 records are kept. A record whose worktree is still on disk is not

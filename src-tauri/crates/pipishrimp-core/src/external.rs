@@ -1792,89 +1792,117 @@ impl Worktree {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let unique = format!(
-            "{stamp}-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        let branch = format!("relay/{unique}");
-        let parent = worktree_parent(&repo);
-        let path = parent.join(format!("pipishrimp-relay-{unique}"));
-        // The temp directory is shared: ours is closed to others before anything is in it.
-        #[cfg(unix)]
-        if parent == std::env::temp_dir() {
-            std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
-                .create(&path)
-                .map_err(|e| format!("could not create a worktree: {}: {e}", path.display()))?;
-        }
-        let mut add = git_program();
-        add.current_dir(&repo).stdin(Stdio::null()).args([
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            &branch,
-            &path.to_string_lossy(),
-            start,
-        ]);
-        // The checkout can fail or be stopped at the limit after the directory exists (a slow
-        // LFS smudge, a failing post-checkout hook): then it is half checked out. Clean up.
-        let made = run_limited(add, Duration::from_secs(300), cancel);
-        let cancelled = made.as_ref().is_ok_and(|o| o.cancelled)
-            || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
-        let ok = made
-            .as_ref()
-            .is_ok_and(|o| o.exit == Some(0) && !o.timed_out && !o.stalled && !cancelled);
-        // Git commands run here must be on our branch: anything else would act on the user's.
-        let elsewhere = (ok && path.exists())
-            .then(|| git_checked(&path, &["rev-parse", "--abbrev-ref", "HEAD"]))
-            .map(|head| head.unwrap_or_default().trim().to_string())
-            .filter(|head| *head != branch);
-        if !ok || !path.exists() || elsewhere.is_some() {
-            // A killed `worktree add` leaves its entry locked ("initializing"): unlock, and force
-            // twice (removes locked ones), before the branch can go.
-            git(&repo, &["worktree", "unlock", &path.to_string_lossy()]);
-            git(
-                &repo,
-                &[
-                    "worktree",
-                    "remove",
-                    "--force",
-                    "--force",
-                    &path.to_string_lossy(),
-                ],
+        let mut tries = 0u64;
+        let (branch, path) = loop {
+            let unique = format!(
+                "{stamp}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
             );
-            let _ = std::fs::remove_dir_all(&path);
-            // Only this registration: a prune would also drop the user's own worktrees whose
-            // disk is not mounted.
-            git(
-                &repo,
-                &[
-                    "worktree",
-                    "remove",
-                    "--force",
-                    "--force",
-                    &path.to_string_lossy(),
-                ],
-            );
-            git(&repo, &["branch", "-D", &branch]);
-            let why = if let Some(head) = elsewhere {
-                format!("the new worktree is on `{head}`, not on {branch} (a post-checkout hook?)")
-            } else if cancelled {
-                "cancelled".to_string()
-            } else {
-                match made {
-                    Ok(o) if o.timed_out => "the checkout took longer than 5 minutes".to_string(),
-                    Ok(o) => o.output().trim().to_string(),
-                    Err(e) => e.to_string(),
+            let branch = format!("relay/{unique}");
+            let parent = worktree_parent(&repo);
+            let path = parent.join(format!("pipishrimp-relay-{unique}"));
+            // The temp directory is shared: ours is closed to others before anything is in it.
+            #[cfg(unix)]
+            if parent == std::env::temp_dir() {
+                std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+                    .create(&path)
+                    .map_err(|e| format!("could not create a worktree: {}: {e}", path.display()))?;
+            }
+            let mut add = git_program();
+            add.current_dir(&repo).stdin(Stdio::null()).args([
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &branch,
+                &path.to_string_lossy(),
+                start,
+            ]);
+            // The checkout can fail or be stopped at the limit after the directory exists (a slow
+            // LFS smudge, a failing post-checkout hook): then it is half checked out. Clean up.
+            let made = run_limited(add, Duration::from_secs(300), cancel);
+            let cancelled = made.as_ref().is_ok_and(|o| o.cancelled)
+                || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
+            let ok = made
+                .as_ref()
+                .is_ok_and(|o| o.exit == Some(0) && !o.timed_out && !o.stalled && !cancelled);
+            // Git commands run here must be on our branch: anything else would act on the user's.
+            let elsewhere = (ok && path.exists())
+                .then(|| git_checked(&path, &["rev-parse", "--abbrev-ref", "HEAD"]))
+                .map(|head| head.unwrap_or_default().trim().to_string())
+                .filter(|head| *head != branch);
+            if !ok || !path.exists() || elsewhere.is_some() {
+                // A killed `worktree add` leaves its entry locked ("initializing"): unlock, and force
+                // twice (removes locked ones), before the branch can go.
+                git(&repo, &["worktree", "unlock", &path.to_string_lossy()]);
+                git(
+                    &repo,
+                    &[
+                        "worktree",
+                        "remove",
+                        "--force",
+                        "--force",
+                        &path.to_string_lossy(),
+                    ],
+                );
+                let _ = std::fs::remove_dir_all(&path);
+                // Only this registration: a prune would also drop the user's own worktrees whose
+                // disk is not mounted.
+                git(
+                    &repo,
+                    &[
+                        "worktree",
+                        "remove",
+                        "--force",
+                        "--force",
+                        &path.to_string_lossy(),
+                    ],
+                );
+                git(&repo, &["branch", "-D", &branch]);
+                // `branch -D` reads every worktree and fails with one that cannot be read; this
+                // does not. The branch name is this try's alone.
+                git(
+                    &repo,
+                    &["update-ref", "-d", &format!("refs/heads/{branch}")],
+                );
+                let made_timed_out = made.as_ref().is_ok_and(|o| o.timed_out);
+                let why = if let Some(head) = elsewhere {
+                    format!(
+                        "the new worktree is on `{head}`, not on {branch} (a post-checkout hook?)"
+                    )
+                } else if cancelled {
+                    "cancelled".to_string()
+                } else {
+                    match made {
+                        Ok(o) if o.timed_out => {
+                            "the checkout took longer than 5 minutes".to_string()
+                        }
+                        Ok(o) => o.output().trim().to_string(),
+                        Err(e) => e.to_string(),
+                    }
+                };
+                // Another `worktree add` in this repository, still half made: try again.
+                if tries < 3
+                    && why.contains("failed to read")
+                    && why.contains("worktrees/")
+                    && !cancelled
+                    && !made_timed_out
+                {
+                    tries += 1;
+                    let apart = u64::from(std::process::id() % 97);
+                    std::thread::sleep(Duration::from_millis(tries * (50 + apart)));
+                    continue;
                 }
-            };
-            return Err(format!("could not create a worktree: {why}"));
-        }
+                return Err(format!("could not create a worktree: {why}"));
+            }
+            break (branch, path);
+        };
         // A bare repository has no files of its own to be uncommitted.
-        let user_uncommitted = git_checked(&repo, &["status", "--porcelain"])
-            .filter(|_| !is_bare)
-            .map_or(0, |status| status.lines().count());
+        let user_uncommitted =
+            git_checked(&repo, &["--no-optional-locks", "status", "--porcelain"])
+                .filter(|_| !is_bare)
+                .map_or(0, |status| status.lines().count());
         let mut wt = Worktree {
             repo,
             path,
@@ -5144,6 +5172,70 @@ mod tests {
         assert!(!wt.path.join("checks").exists());
         wt.restore_all();
         assert!(!wt.path.join("agents").exists());
+        wt.discard();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_add_that_raced_another_is_tried_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = plain_repo();
+        let marker = repo.path().join(".git/raced");
+        let hook = repo.path().join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\n[ -e '{m}' ] && exit 0\ntouch '{m}'\n\
+                 echo 'fatal: failed to read .git/worktrees/x/commondir' >&2\nexit 1\n",
+                m = marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let wt = Worktree::create(repo.path()).unwrap();
+        assert!(marker.exists() && wt.path.join("a.txt").exists());
+        assert_eq!(
+            git(repo.path(), &["branch", "--list", "relay/*"])
+                .lines()
+                .count(),
+            1
+        );
+        wt.discard();
+    }
+
+    #[test]
+    fn an_unreadable_other_worktree_leaves_no_branch_behind() {
+        let repo = plain_repo();
+        let other = repo.path().join(".git/worktrees/w1");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("commondir"), "").unwrap();
+        // Git skips an entry that has no `gitdir`.
+        let gitdir = repo.path().join("w1/.git");
+        std::fs::write(other.join("gitdir"), format!("{}\n", gitdir.display())).unwrap();
+        assert!(Worktree::create(repo.path()).is_err());
+        let refs = git(
+            repo.path(),
+            &["for-each-ref", "--format=%(refname)", "refs/heads/relay/"],
+        );
+        assert_eq!(refs, "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn making_a_worktree_does_not_rewrite_the_users_index() {
+        let repo = plain_repo();
+        // Same content, another time: a `git status` that may lock would rewrite the index.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(repo.path().join("a.txt"))
+            .unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        let index = repo.path().join(".git/index");
+        let before = std::fs::read(&index).unwrap();
+        let wt = Worktree::create(repo.path()).unwrap();
+        assert_eq!(std::fs::read(&index).unwrap(), before);
         wt.discard();
     }
 

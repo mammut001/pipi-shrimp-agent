@@ -72,7 +72,8 @@ when the pass needs a look (below).
   packet noting that the previous agent ran out of usage and whether `--accept` already passes, so it can verify
   and finish what is missing (or finish without changes when nothing is). Later entries with the same agent binary
   share its plan and are skipped until the limit resets; Claude's per-model weekly limits (`seven_day_opus`,
-  `seven_day_sonnet`) skip only entries that name that model. With nobody left and a passing check, relay prints
+  `seven_day_sonnet`) skip only entries that name that model; cursor-agent's limit that says to switch to a
+  different model skips only entries with exactly that model. With nobody left and a passing check, relay prints
   `Not finished: <agent> ran out of usage (<message>). The acceptance command passes, but the task may be incomplete.`,
   records `out_of_usage` in `run.json` (`accepted: false`), and exits 1.
 - **Waiting for a reset.** `--wait-for-limit <DURATION>` (off by default; e.g. `90m`, `6h`, or seconds) applies when
@@ -139,14 +140,14 @@ when the pass needs a look (below).
    whose only purpose is to satisfy the check, and for notes relay printed: files hidden by `.gitignore` (not on the
    branch), a symlink leaving the repo, a file over 10 MB, a git repository inside the project.
 4. Run the project's real tests yourself. Then `git merge relay/<n>`. relay's commits are unsigned: when the
-   repository has `commit.gpgsign`, use `git merge --squash relay/<n> && git commit` for one commit of your own, and
+   repository has `commit.gpgsign`, use `git diff --cached --quiet && git merge --squash relay/<n> && git commit` (it stops when something is staged) for one commit of your own, and
    delete the branch with `git branch -D relay/<n>` in the next step.
 5. Clean up the run you just merged: `git worktree remove <worktree>` and `git branch -d relay/<n>`.
    git refuses to remove a worktree with submodules checked out: when
    `git -C <worktree> status --short` prints nothing, add `--force`.
    `pipishrimp relay-clean` previews, and `--yes` removes, only worktrees and empty branches of runs older than
    3 days (`--days N`), in all repositories; a worktree with uncommitted changes is kept with its branch.
-   Logs are kept for the newest 30 runs, and for 2 days after a run that was not accepted ended. Older runs keep
+   Logs are kept for the newest 30 runs, and for 2 days after any run ended. Older runs keep
    only `run.json` while their worktree is there (at most 500 records; a run that may still be going is kept).
    `stageN.events.jsonl` keeps the first 8 MiB.
 

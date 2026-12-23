@@ -715,4 +715,7 @@ Times include the check.
 - **A fix can be worse than the defect.** The first fix for files that differ only in case let the run go on, and a reset then made relay commit one file's content over the other. Before it, the run had just stopped. A reviewer with a Mac at hand found it; the drill on Linux could not.
 - **A closed laptop lid.** The Mac slept from 07:42 on. A check over ssh broke, and relay said "unavailable" rather than "failed". From then on the checks ran detached on the server.
 
+- **What real records said about the hand-over.** 91 of 130 real reports were longer than the 1200 characters passed on, and only their end was kept. Agents put the conclusion and what they could not confirm first, so exactly that was lost.
+- **Two relays in the same second.** `git worktree add` failed in 3 of 60 rounds, because git reads the half-made entry of the other one.
+
 **Limits.** `--resume` has not been tried with a real agent, only with stand-ins. Nothing here was built or run on macOS. The sparse checkout scenario passes on the server's git 2.34 with and without the fix, so it proves nothing there; the git commands were checked on the Mac.
