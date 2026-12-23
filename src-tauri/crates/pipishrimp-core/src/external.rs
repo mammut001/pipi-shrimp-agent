@@ -96,7 +96,17 @@ pub const KNOWN: &[KnownAgent] = &[
         headless: "cursor-agent -p <prompt>",
         acp: None,
         models: Some("cursor-agent models"),
-        unattended: Some(&["-p", "{prompt}", "--force", "--sandbox", "enabled"]),
+        // After its last turn it waits for the shells it left in the background and prints the
+        // result only then; the hidden `--background-shell-timeout` (seconds) ends that wait.
+        unattended: Some(&[
+            "-p",
+            "{prompt}",
+            "--force",
+            "--sandbox",
+            "enabled",
+            "--background-shell-timeout",
+            "120",
+        ]),
         stream_args: Some(&["--output-format", "stream-json"]),
         model_flag: Some("--model"),
     },
@@ -2777,6 +2787,23 @@ mod tests {
         ] {
             assert!(kept.contains(part), "{part}: {}", r.summary);
         }
+    }
+
+    #[test]
+    fn cursor_agent_does_not_wait_without_limit_for_background_shells() {
+        let cursor = known("cursor-agent").unwrap();
+        assert_eq!(
+            unattended_argv(cursor, "fix the tests"),
+            [
+                "-p",
+                "fix the tests",
+                "--force",
+                "--sandbox",
+                "enabled",
+                "--background-shell-timeout",
+                "120",
+            ]
+        );
     }
 
     #[test]
