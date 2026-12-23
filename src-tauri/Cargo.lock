@@ -3602,7 +3602,7 @@ dependencies = [
 
 [[package]]
 name = "pipishrimp-cli"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3634,7 +3634,7 @@ dependencies = [
 
 [[package]]
 name = "pipishrimp-core"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3654,7 +3654,7 @@ dependencies = [
 
 [[package]]
 name = "pipishrimp-engine"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3684,7 +3684,7 @@ dependencies = [
 
 [[package]]
 name = "pipishrimp-plugins"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "dirs 5.0.1",
@@ -3706,7 +3706,7 @@ dependencies = [
 
 [[package]]
 name = "pipishrimp-protocol"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "serde",
  "serde_json",
@@ -3714,7 +3714,7 @@ dependencies = [
 
 [[package]]
 name = "pipishrimp-runtime"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "async-trait",

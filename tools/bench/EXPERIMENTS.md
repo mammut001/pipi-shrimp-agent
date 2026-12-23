@@ -723,4 +723,6 @@ Times include the check.
 
 - **A wrong check costs repairs.** In the last batch a stand-in `ssh` of the drill was broken. Claude changed correct code twice more because the check kept failing, 241 s for nothing. Relay cannot tell a broken check from broken work; the person who writes the check has to see it pass once.
 
-**Limits.** `--resume` has not been tried with a real agent, only with stand-ins. Nothing here was built or run on macOS. The sparse checkout scenario passes on the server's git 2.34 with and without the fix, so it proves nothing there; the git commands were checked on the Mac.
+- **Afterwards, once with a real agent.** The merged code on the Linux server with Claude Sonnet 5.6 on the subscription, in a throw-away repository. A small bug fix was accepted (agent 5 s). A second task had a check that asked for one thing the task did not mention: not accepted (6 s), with the missing point quoted. `relay --resume last` added it on top of the earlier work and was accepted (11 s). Both accepted results also passed in fresh exports, and `relay-clean` removed the three worktrees and kept the unmerged branches. Claude reported $0.32 for the three runs (its own figure; the plan paid). Raw records: `2026-12-23-relay-live-trial`.
+
+**Limits.** `--resume` was tried with a real agent once, on a very small task, with Claude only. Up to the 0.1.15 release nothing here was built or run on macOS. The sparse checkout scenario passes on the server's git 2.34 with and without the fix, so it proves nothing there; the git commands were checked on the Mac.
