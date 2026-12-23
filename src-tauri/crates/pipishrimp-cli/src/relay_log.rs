@@ -206,6 +206,15 @@ impl RunLog {
         self.save();
     }
 
+    /// Twice the stage limit, when the last recorded stage was stopped at it.
+    pub fn longer_stage_timeout(&self) -> Option<u64> {
+        let last = self.run["stages"].as_array()?.last()?;
+        if last["timed_out"].as_bool() != Some(true) {
+            return None;
+        }
+        Some(self.run["stage_timeout"].as_u64()?.max(1).saturating_mul(2))
+    }
+
     pub fn finish(&mut self, accepted: bool) {
         self.clear_live();
         self.run["finished"] = Value::Bool(true);
