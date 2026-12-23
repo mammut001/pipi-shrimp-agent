@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::Path;
 
+use pipishrimp_core::agent_stream::format_local_time;
 use pipishrimp_core::external::git as git_in_repo;
 use serde_json::{json, Value};
 
@@ -153,7 +154,9 @@ struct View {
     /// The process is gone, or we cannot tell and nothing is live on disk. Elapsed and quiet
     /// stay put; the text says "was doing".
     past: bool,
-    /// Local `HH:MM` when a live relay waiting on a usage limit will resume.
+    /// Agent whose usage limit a waiting relay is waiting on (kept separate from the last stage).
+    waiting_agent: Option<String>,
+    /// Local time (`HH:MM`, or `Sat 12-26 09:01` when not today) when the wait ends.
     waiting_until: Option<String>,
     /// Message recorded when the run finished out of usage.
     out_of_usage_msg: Option<String>,
@@ -174,16 +177,36 @@ fn view(root: &Path, run: &Value) -> View {
     // Dead, or not knowable and no agent is writing `live.json`. Not "now".
     let past = state == "interrupted" || (state == "unfinished" && live.is_none());
     let is_finished = state == "finished" || state == "out of usage";
-    let waiting_note = if live.is_none() && !past && state == "running" {
-        read_object(&dir.join("waiting.json"))
+    // Read `waiting.json` for a live wait or a kill mid-wait, and `interrupted_waiting` from
+    // `run.json` when Ctrl-C / SIGTERM removed `waiting.json`.
+    let waiting_note = if live.is_none() && !is_finished {
+        read_object(&dir.join("waiting.json")).or_else(|| {
+            past.then(|| {
+                run["interrupted_waiting"]
+                    .is_object()
+                    .then(|| run["interrupted_waiting"].clone())
+            })
+            .flatten()
+        })
     } else {
         None
     };
-    let waiting_until = waiting_note
+    let waiting_agent = waiting_note
         .as_ref()
-        .and_then(|w| w["until_hhmm"].as_str())
+        .and_then(|w| w["agent"].as_str())
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let waiting_until = waiting_note.as_ref().and_then(|w| {
+        w["until"]
+            .as_i64()
+            .and_then(|ts| format_local_time(ts, clock as i64))
+            .or_else(|| {
+                w["until_hhmm"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+    });
     let out_of_usage_msg = (state == "out of usage")
         .then(|| {
             run["out_of_usage"]["message"]
@@ -273,27 +296,41 @@ fn view(root: &Path, run: &Value) -> View {
     // and the stage is not in `run.json` yet. That window is the commit and the acceptance
     // command, which can take minutes. Without this, stage 1 looks like "still starting".
     let pending = (live.is_none() && waiting_note.is_none())
-        .then(|| event_stage(&dir))
+        .then(|| {
+            checking_note
+                .as_ref()
+                .and_then(|c| c["stage"].as_u64())
+                .filter(|n| *n > 0)
+                .or_else(|| event_stage(&dir))
+        })
         .flatten()
         .filter(|n| *n > stage);
     if let Some(n) = pending {
         stage = n;
-        let (name, chain_model) = chain_slot(run, n);
-        agent = name;
-        model = chain_model;
+        let (chain_agent, chain_model) = chain_slot(run, n);
+        let note = checking_note
+            .as_ref()
+            .filter(|c| c["stage"].as_u64() == Some(n));
+        let note_agent = note
+            .and_then(|c| c["agent"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(recorded_agent) = note_agent {
+            agent = Some(recorded_agent);
+            model = note
+                .and_then(|c| c["model"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        } else {
+            agent = chain_agent;
+            model = chain_model;
+        }
         repair = None;
         quiet = None;
         action = None;
         tools = None;
         stage_started = None;
         action_since = None;
-    }
-    if let Some(wait_agent) = waiting_note
-        .as_ref()
-        .and_then(|w| w["agent"].as_str())
-        .filter(|s| !s.is_empty())
-    {
-        agent = Some(wait_agent.to_string());
     }
     if let Some(text) = checking_note
         .as_ref()
@@ -324,8 +361,12 @@ fn view(root: &Path, run: &Value) -> View {
         && waiting_note.is_none()
         && state == "running"
         && stage == 0;
-    let stopped_preflight =
-        past && live.is_none() && checking_note.is_none() && is_interrupted(run) && stage == 0;
+    let stopped_preflight = past
+        && live.is_none()
+        && checking_note.is_none()
+        && waiting_note.is_none()
+        && is_interrupted(run)
+        && stage == 0;
     let stage_interrupted =
         past && live.is_none() && checking_note.is_none() && last_stage_interrupted;
     let accept_interrupted = stage_interrupted
@@ -355,6 +396,7 @@ fn view(root: &Path, run: &Value) -> View {
         "action_secs": action_secs,
         "tool_calls": tools,
         "files_changed": files,
+        "waiting_agent": waiting_agent,
         "waiting_until": waiting_until,
         "out_of_usage": run.get("out_of_usage").cloned().unwrap_or(Value::Null),
     });
@@ -374,6 +416,7 @@ fn view(root: &Path, run: &Value) -> View {
         stage_interrupted,
         accept_interrupted,
         past,
+        waiting_agent,
         waiting_until,
         out_of_usage_msg,
     }
@@ -492,6 +535,14 @@ fn stage_and_agent(v: &View) -> String {
     format!("stage {stage}/{stages} {agent}{repair}")
 }
 
+fn waiting_phrase(agent: Option<&str>, until: &str) -> String {
+    let until = one_line(until, 32);
+    match agent.filter(|s| !s.is_empty()) {
+        Some(agent) => format!("waiting for {} usage until {until}", one_line(agent, 64)),
+        None => format!("waiting for usage until {until}"),
+    }
+}
+
 /// One run on one line.
 fn write_line<W: Write>(w: &mut W, v: &View) {
     let id = v.json["id"].as_str().unwrap_or("?");
@@ -510,7 +561,7 @@ fn write_line<W: Write>(w: &mut W, v: &View) {
     let waiting = v
         .waiting_until
         .as_deref()
-        .map(|hhmm| format!("  waiting for usage until {}", one_line(hhmm, 32)))
+        .map(|until| format!("  {}", waiting_phrase(v.waiting_agent.as_deref(), until)))
         .unwrap_or_default();
     let _ = writeln!(
         w,
@@ -572,11 +623,12 @@ fn write_doing<W: Write>(w: &mut W, v: &View) {
         let _ = writeln!(w, "  was doing checking the acceptance command");
         return;
     }
-    if let Some(hhmm) = &v.waiting_until {
+    if let Some(until) = &v.waiting_until {
+        let label = if v.past { "was doing" } else { "doing   " };
         let _ = writeln!(
             w,
-            "  doing    waiting for usage until {}",
-            one_line(hhmm, 32)
+            "  {label} {}",
+            waiting_phrase(v.waiting_agent.as_deref(), until)
         );
         return;
     }
@@ -1468,7 +1520,7 @@ mod tests {
         assert!(rows[0]["last_action"].is_null(), "{rows:?}");
         #[cfg(not(unix))]
         assert_eq!(rows[0]["last_action"], "shell: cargo test");
-        assert!(rows[0]["model"].is_null(), "{rows:?}");
+        assert_eq!(rows[0]["model"], "gpt", "{rows:?}");
         assert!(rows[0]["tool_calls"].is_null(), "{rows:?}");
         assert_eq!(rows[0]["stage"], 1);
         assert_eq!(rows[0]["agent"], "cursor-agent");
@@ -1967,7 +2019,8 @@ mod tests {
             "",
             "",
             json!({
-                "agent": "claude",
+                "agent": "cursor-agent",
+                "model": "gpt-5",
                 "how": "exit 1",
                 "secs": 20,
                 "files": 3,
@@ -1976,7 +2029,9 @@ mod tests {
                 "usage_limit": "You've hit your 5-hour limit",
             }),
         );
-        waiting.set_waiting("claude", clock as i64 + 600, "21:01");
+        let target = clock as i64 + 600;
+        let expected_until = format_local_time(target, clock as i64).unwrap();
+        waiting.set_waiting("claude", target, &expected_until);
 
         let mut out = Vec::new();
         assert_eq!(
@@ -1985,9 +2040,12 @@ mod tests {
         );
         let text = String::from_utf8(out).unwrap();
         assert!(
-            text.contains("doing    waiting for usage until 21:01"),
+            text.contains(&format!(
+                "doing    waiting for claude usage until {expected_until}"
+            )),
             "{text}"
         );
+        assert!(text.contains("stage 1/2 cursor-agent"), "{text}");
         assert!(!text.contains("checking the result"), "{text}");
 
         let mut out = Vec::new();
@@ -1996,7 +2054,11 @@ mod tests {
             0
         );
         let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
-        assert_eq!(rows[0]["waiting_until"], "21:01");
+        assert_eq!(rows[0]["stage"], 1);
+        assert_eq!(rows[0]["agent"], "cursor-agent");
+        assert_eq!(rows[0]["model"], "gpt-5");
+        assert_eq!(rows[0]["waiting_agent"], "claude");
+        assert_eq!(rows[0]["waiting_until"], expected_until);
 
         waiting.set(
             "out_of_usage",
@@ -2071,5 +2133,170 @@ mod tests {
         let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
         assert_eq!(rows[0]["repair"], 1);
         assert_eq!(rows[0]["repair_max"], 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checking_uses_stage_agent_and_model_from_checking_json_not_chain_slot() {
+        let root = tempfile::tempdir().unwrap();
+        let clock = now();
+        let mut run = RunLog::create(
+            root.path(),
+            "relay/9-9-3",
+            json!({
+                "task": "skipped entry",
+                "chain": ["claude:opus", "cursor-agent", "grok:grok-4.7"],
+                "accept": "true",
+                "branch": "relay/9-9-3",
+                "base": "abc",
+                "worktree": "/no/such/worktree",
+            }),
+        )
+        .unwrap();
+        // `started` stays now: a run older than the test process reads as a reused pid.
+        run.stage(
+            1,
+            "",
+            "",
+            "",
+            json!({"agent": "claude", "model": "opus", "how": "exit 1", "secs": 10, "files": 0, "accepted": false}),
+        );
+        // Stage 2 actually ran grok:grok-4.7 (skipping cursor-agent).
+        {
+            let mut s = run.start_stage(2, "grok", Some("grok-4.7"));
+            s.line("{}", Some("shell: cargo test"), 1);
+        }
+        let mut out = Vec::new();
+        assert_eq!(
+            show(&mut out, root.path(), Path::new(""), None, false, true),
+            0
+        );
+        let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
+        assert_eq!(rows[0]["stage"], 2);
+        assert_eq!(rows[0]["agent"], "grok");
+        assert_eq!(rows[0]["model"], "grok-4.7");
+
+        // An older checking.json without stage/agent/model still falls back to chain_slot.
+        std::fs::write(
+            run.dir().join("checking.json"),
+            serde_json::to_string(&json!({"last_event": clock, "last_action": "edit: a.rs"}))
+                .unwrap(),
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        assert_eq!(
+            show(&mut out, root.path(), Path::new(""), None, false, true),
+            0
+        );
+        let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
+        assert_eq!(rows[0]["stage"], 2);
+        assert_eq!(rows[0]["agent"], "cursor-agent");
+        assert!(rows[0]["model"].is_null());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dead_runs_stopped_or_killed_while_waiting_say_was_doing_waiting() {
+        let root = tempfile::tempdir().unwrap();
+        let clock = now();
+        let target = clock as i64 + 2 * 86_400;
+        let expected_until = format_local_time(target, clock as i64).unwrap();
+
+        // Killed while waiting: leftover waiting.json.
+        let mut killed = RunLog::create(
+            root.path(),
+            "relay/9-9-4",
+            meta("killed waiting", "/no/such/worktree"),
+        )
+        .unwrap();
+        killed.set("started", json!(clock.saturating_sub(120)));
+        killed.set("pid", json!(0x7fff_fff0_u32));
+        killed.stage(
+            1,
+            "",
+            "",
+            "",
+            json!({"agent": "cursor-agent", "how": "exit 1", "secs": 10, "files": 0, "accepted": false}),
+        );
+        killed.set_waiting("claude", target, &expected_until);
+
+        let mut out = Vec::new();
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-9-9-4"),
+                false,
+                false
+            ),
+            0
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains(&format!(
+                "was doing waiting for claude usage until {expected_until}"
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("checking the result"), "{text}");
+
+        // Ctrl-C while waiting: waiting.json removed, interrupted_waiting recorded in run.json.
+        let mut stopped = RunLog::create(
+            root.path(),
+            "relay/9-9-5",
+            meta("stopped waiting", "/no/such/worktree"),
+        )
+        .unwrap();
+        stopped.set("started", json!(clock.saturating_sub(120)));
+        stopped.set("interrupted", json!(true));
+        stopped.set(
+            "interrupted_waiting",
+            json!({"agent": "claude", "until": target, "until_hhmm": expected_until}),
+        );
+        stopped.stage(
+            1,
+            "",
+            "",
+            "",
+            json!({"agent": "cursor-agent", "how": "exit 1", "secs": 10, "files": 0, "accepted": false}),
+        );
+
+        let mut out = Vec::new();
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-9-9-5"),
+                false,
+                false
+            ),
+            0
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains(&format!(
+                "was doing waiting for claude usage until {expected_until}"
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("checking the result"), "{text}");
+        let mut out = Vec::new();
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-9-9-5"),
+                false,
+                true
+            ),
+            0
+        );
+        let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
+        assert_eq!(rows[0]["waiting_agent"], "claude");
+        assert_eq!(rows[0]["waiting_until"], expected_until);
+        assert_eq!(rows[0]["agent"], "cursor-agent");
     }
 }

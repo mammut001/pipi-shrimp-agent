@@ -10,7 +10,7 @@
 use crate::relay_log::{self, RunLog};
 use crate::relay_remote::{self, AcceptHost, RemoteCheck};
 use pipishrimp_core::agent_stream::{
-    format_local_hhmm, next_local_time_unix, parse_line, AgentEvent, StreamState,
+    format_local_time, next_local_time_unix, parse_line, AgentEvent, StreamState,
 };
 use pipishrimp_core::external::{
     capped_stat, clean_command, commit_failure, git, run_limited, run_watched_until_result, scan,
@@ -337,8 +337,8 @@ fn parse_meridiem(s: &str) -> Option<bool> {
     None
 }
 
-fn format_hhmm(secs: i64) -> String {
-    format_local_hhmm(secs).unwrap_or_else(|| secs.to_string())
+fn format_hhmm(secs: i64, now_secs: i64) -> String {
+    format_local_time(secs, now_secs).unwrap_or_else(|| secs.to_string())
 }
 
 /// The last few non-empty lines: where an agent that was refused says so.
@@ -1067,6 +1067,19 @@ struct ExhaustedAgent {
     resets_at: Option<i64>,
 }
 
+fn is_usable_now(
+    binary: &str,
+    exhausted: &HashMap<String, ExhaustedAgent>,
+    clock: &WaitClock<'_>,
+    now: i64,
+) -> bool {
+    let Some(ex) = exhausted.get(binary) else {
+        return true;
+    };
+    ex.resets_at
+        .is_some_and(|t| now >= t.saturating_add(clock.margin.as_secs() as i64))
+}
+
 struct PreviousRun {
     name: String,
     outcome: Outcome,
@@ -1260,6 +1273,9 @@ fn run_inner<W: Write>(
     let mut accepted_cut_off: Option<String> = None;
     // Work an agent left when its usage ran out and that no later agent finished cleanly.
     let mut ended_out_of_usage: Option<(String, String, Option<i64>)> = None;
+    // True when the check already passed at the moment usage ran out; a later unclean pass then
+    // proves nothing and is refused.
+    let mut out_of_usage_passed = false;
     // Agent binaries that have run out of usage (shared plan across model variants).
     let mut exhausted: HashMap<String, ExhaustedAgent> = HashMap::new();
     // The acceptance command on the untouched checkout: if it already passes it cannot tell whether
@@ -1400,7 +1416,7 @@ fn run_inner<W: Write>(
             let need = Duration::from_secs(target.saturating_sub(now).max(0) as u64);
             let remaining_budget = total_budget.saturating_sub(waited_total);
             if need > remaining_budget {
-                let when = format_hhmm(target);
+                let when = format_hhmm(target, now);
                 let _ = writeln!(
                     w,
                     "note: {wait_agent} resets at {when}, which is past the remaining --wait-for-limit budget ({}); not waiting",
@@ -1408,7 +1424,7 @@ fn run_inner<W: Write>(
                 );
                 break;
             }
-            let hhmm = format_hhmm(target);
+            let hhmm = format_hhmm(target, now);
             let _ = writeln!(
                 w,
                 "waiting for {wait_agent} usage limit to reset until {hhmm} (will resume stage {})",
@@ -1420,7 +1436,14 @@ fn run_inner<W: Write>(
             }
             if let Some(code) = wait_until(target, clock, stop) {
                 if let Some(log) = log.as_mut() {
-                    log.clear_waiting();
+                    log.set(
+                        "interrupted_waiting",
+                        json!({
+                            "agent": wait_agent,
+                            "until": target,
+                            "until_hhmm": hhmm,
+                        }),
+                    );
                 }
                 return finish_interrupted(w, &wt, &mut log, code);
             }
@@ -1859,12 +1882,12 @@ fn run_inner<W: Write>(
         last_accept_passed = stage_accepted;
         dirty_from_accept = !accept_changed.is_empty();
         let secs = started.elapsed().as_secs();
-        let exited_nonzero = outcome.exit.is_some_and(|c| c != 0);
-        // Trustworthy usage-limit sources only: the stream's own limit event, the text of an
-        // error result, or stderr / plain non-event output of an agent that exited non-zero.
-        // Never ordinary assistant text, which may quote limit phrases from code it works on.
-        // For the same reason only the last lines count: an agent that was refused stops there.
-        // An agent that was refused once and still finished has done its work.
+        // Trustworthy usage-limit sources only: the stream's own limit event, the error field of
+        // an error result, a retry/error event, or stderr / plain non-event output of an agent
+        // that did not finish cleanly. Never ordinary assistant text, which may quote limit
+        // phrases from code it works on. For the same reason only the last lines count: an agent
+        // that was refused stops there. An agent that was refused once and still finished cleanly
+        // has done its work.
         let clean_finish = outcome.exit == Some(0)
             && !ended_early
             && !result_error
@@ -1877,10 +1900,15 @@ fn run_inner<W: Write>(
             .or_else(|| {
                 state
                     .error_result_text()
-                    .and_then(relay_log::usage_limit_line)
+                    .and_then(|t| relay_log::usage_limit_line(&last_lines(t)))
             })
             .or_else(|| {
-                exited_nonzero
+                (!clean_finish)
+                    .then(|| state.last_retry().and_then(relay_log::usage_limit_line))
+                    .flatten()
+            })
+            .or_else(|| {
+                (!clean_finish)
                     .then(|| {
                         relay_log::usage_limit_line(&last_lines(&outcome.stderr))
                             .or_else(|| relay_log::usage_limit_line(&last_lines(&plain)))
@@ -1895,10 +1923,15 @@ fn run_inner<W: Write>(
                 .or_else(|| {
                     state
                         .error_result_text()
-                        .and_then(|t| parse_reset_time(t, now))
+                        .and_then(|t| parse_reset_time(&last_lines(t), now))
                 })
                 .or_else(|| {
-                    exited_nonzero
+                    (!clean_finish)
+                        .then(|| state.last_retry().and_then(|t| parse_reset_time(t, now)))
+                        .flatten()
+                })
+                .or_else(|| {
+                    (!clean_finish)
                         .then(|| {
                             parse_reset_time(&last_lines(&outcome.stderr), now)
                                 .or_else(|| parse_reset_time(&last_lines(&plain), now))
@@ -1923,12 +1956,17 @@ fn run_inner<W: Write>(
         };
         if let Some(msg) = &out_of_usage {
             ended_out_of_usage = Some((f.agent.binary.to_string(), msg.clone(), resets_at));
+            out_of_usage_passed = stage_accepted;
         } else if clean_finish {
             ended_out_of_usage = None;
+            out_of_usage_passed = false;
         }
-        // The check passed already when the usage ran out, so a next agent that crashed at once
-        // proves nothing: only a clean finish settles it.
-        accepted = stage_accepted && ended_out_of_usage.is_none();
+        // Refuse a later agent's unclean pass only when the check already passed as the usage ran
+        // out (it then proves nothing). A stage cut off by a usage limit never settles.
+        accepted = stage_accepted && out_of_usage.is_none() && !out_of_usage_passed;
+        if accepted {
+            ended_out_of_usage = None;
+        }
         let verdict = if stage_accepted {
             "PASSED".to_string()
         } else if accept_timed_out {
@@ -2124,10 +2162,13 @@ fn run_inner<W: Write>(
             });
             continue;
         }
-        // A stall on the last agent is one silent run, not a result. Ending without a final
+        // A stall on the last usable agent is one silent run, not a result. Ending without a final
         // answer is the same kind of miss. Try that agent once more. A time limit, an ordinary
         // failure, or a usage limit is not worth another run, and one retry is the cap.
-        let retry = index + 1 == chain.len()
+        let is_last = chain[index + 1..].iter().all(|(later, _)| {
+            !is_usable_now(later.agent.binary, &exhausted, clock, (clock.now_secs)())
+        });
+        let retry = is_last
             && (outcome.stalled || ended_early)
             && !accepted
             && taken
@@ -3448,19 +3489,23 @@ mod tests {
                 "retry",
                 r#"{"type":"retry","message":"rate limit reached, resets at 5pm"}"#,
                 "rate limit reached",
+                "(out of usage:",
             ),
             (
                 "assistant",
                 r#"{"type":"assistant","message":{"content":[{"type":"text","text":"you have reached your usage limit"}]}}"#,
                 "usage limit",
+                // The agent's own words are never proof; they only stop a retry.
+                "(looks like a usage limit:",
             ),
             (
                 "agy error",
                 r#"{"event":"step_update","step_update":{"step_index":1,"state":"ERROR","step_type":"error","message":"quota exceeded, resets in 2 hours"}}"#,
                 "quota exceeded",
+                "(out of usage:",
             ),
         ];
-        for (label, line, phrase) in cases {
+        for (label, line, phrase, note) in cases {
             script(
                 bin.path(),
                 "agy",
@@ -3476,7 +3521,7 @@ mod tests {
             let text = String::from_utf8(out).unwrap();
             assert_eq!(code, 1, "{label}: {text}");
             assert!(
-                text.contains("looks like a usage limit") && text.contains(phrase),
+                text.contains(note) && text.contains(phrase),
                 "{label}: the phrase is not in the final answer: {text}"
             );
         }
@@ -3643,7 +3688,7 @@ mod tests {
         assert_eq!(code, 1, "{text}");
         assert!(text.contains("stopped: no activity for 1s"), "{text}");
         assert!(
-            text.contains("looks like a usage limit") && text.contains("rate limit reached"),
+            text.contains("(out of usage:") && text.contains("rate limit reached"),
             "{text}"
         );
         assert!(!text.contains("trying it once more"), "{text}");
@@ -4025,8 +4070,8 @@ exit 0\n",
         assert!(text.contains("1 file(s) changed"), "{text}");
         assert!(!text.contains("usage limit"), "{text}");
 
-        // A usage limit in stderr with changed files still blocks a retry. With exit 0 it is not
-        // proof enough to call the agent out of usage.
+        // A usage limit in stderr with changed files blocks a retry. Exit 0 without a result is not
+        // a clean finish, so it also marks the agent out of usage.
         let rec = tempfile::tempdir().unwrap();
         let init = r#"{"type":"system","subtype":"init","model":"grok-4.7"}"#;
         let tool = r#"{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"cargo test"}}}}"#;
@@ -4051,7 +4096,7 @@ exit 0\n",
         assert_eq!(code, 1, "{text}");
         assert!(text.contains("ended without a final answer"), "{text}");
         assert!(
-            text.contains("looks like a usage limit") && text.contains(limit_line),
+            text.contains("(out of usage:") && text.contains(limit_line),
             "{text}"
         );
         assert!(!text.contains("trying it once more"), "{text}");
@@ -4959,6 +5004,10 @@ exit 0\n",
             Some(1000 + 2 * 3600 + 10 * 60)
         );
         assert_eq!(
+            parse_reset_time_with("Individual quota reached. Resets in 2h10m", 1000, resolve),
+            Some(1000 + 2 * 3600 + 10 * 60)
+        );
+        assert_eq!(
             parse_reset_time_with("resets in 45 minutes", 1000, resolve),
             Some(1000 + 45 * 60)
         );
@@ -5344,6 +5393,8 @@ exit 1\n",
         assert_eq!(run_rec["interrupted"], true);
         assert_eq!(run_rec["exit_code"], 130);
         assert_eq!(run_rec["finished"], false);
+        assert_eq!(run_rec["interrupted_waiting"]["agent"], "claude");
+        assert_eq!(run_rec["interrupted_waiting"]["until"], reset_at);
         assert!(!logs
             .path()
             .join(run_rec["id"].as_str().unwrap())
@@ -6152,5 +6203,264 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         assert_eq!(code2, 0, "{text2}");
         assert_eq!(std::fs::read_to_string(&count2).unwrap().trim(), "1");
         assert!(!text2.contains("repair 1/2"), "{text2}");
+    }
+
+    #[test]
+    fn agy_error_step_limit_counts_when_unclean_and_not_when_clean() {
+        let err_step = r#"{"event":"step_update","step_update":{"step_index":1,"state":"ERROR","step_type":"error","message":"Individual quota reached. Resets in 2h10m"}}"#;
+        let ok_res = r#"{"event":"result","result":{"status":"SUCCESS","response":"done"}}"#;
+
+        let bin = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            &format!("echo fixed > state.txt\n{}\nexit 1", echo_json(err_step)),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.contains("Not finished: agy ran out of usage"),
+            "{text}"
+        );
+        let rec = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(rec["stages"][0]["out_of_usage"], true);
+        assert!(rec["stages"][0]["resets_at"].as_i64().is_some(), "{rec}");
+
+        let bin2 = tempfile::tempdir().unwrap();
+        script(
+            bin2.path(),
+            "agy",
+            &format!(
+                "echo fixed > state.txt\n{}\n{}\nexit 0",
+                echo_json(err_step),
+                echo_json(ok_res)
+            ),
+        );
+        let r2 = repo();
+        let mut out2 = Vec::new();
+        let code2 = run(
+            &mut out2,
+            bin2.path().as_os_str(),
+            &opts(r2.path(), &["agy"], Duration::from_secs(20)),
+        );
+        let text2 = String::from_utf8(out2).unwrap();
+        assert_eq!(code2, 0, "{text2}");
+        assert!(!text2.contains("out of usage"), "{text2}");
+    }
+
+    #[test]
+    fn plain_limit_on_early_exit_zero_is_out_of_usage() {
+        let bin = tempfile::tempdir().unwrap();
+        let init = r#"{"type":"system","subtype":"init"}"#;
+        script(
+            bin.path(),
+            "claude",
+            &format!(
+                "echo fixed > state.txt\n{}\nprintf '%s\\n' \"You're out of extra usage\"\nexit 0",
+                echo_json(init)
+            ),
+        );
+        let r = repo();
+        let mut out = Vec::new();
+        let code = run(
+            &mut out,
+            bin.path().as_os_str(),
+            &opts(r.path(), &["claude"], Duration::from_secs(20)),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.contains("Not finished: claude ran out of usage"),
+            "{text}"
+        );
+        assert!(!text.contains("Accepted"), "{text}");
+    }
+
+    #[test]
+    fn failed_agy_result_uses_error_field_tail_and_ignores_prose() {
+        let prose_only = r#"{"event":"result","result":{"status":"ERROR","response":"I documented the rate limit logic"}}"#;
+        let with_error = r#"{"event":"result","result":{"status":"ERROR","response":"ordinary prose","error":{"message":"Individual quota reached"}}}"#;
+        let far_error = serde_json::json!({
+            "event": "result",
+            "result": {
+                "status": "ERROR",
+                "error": {
+                    "message": format!("you have reached your usage limit\n{}", "detail\n".repeat(9))
+                }
+            }
+        })
+        .to_string();
+
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            &format!("echo fixed > state.txt\n{}\nexit 0", echo_json(prose_only)),
+        );
+        let r = repo();
+        let mut out = Vec::new();
+        let code = run(
+            &mut out,
+            bin.path().as_os_str(),
+            &opts(r.path(), &["agy"], Duration::from_secs(20)),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(!text.contains("out of usage"), "{text}");
+
+        let bin2 = tempfile::tempdir().unwrap();
+        script(
+            bin2.path(),
+            "agy",
+            &format!("echo fixed > state.txt\n{}\nexit 0", echo_json(with_error)),
+        );
+        let r2 = repo();
+        let mut out2 = Vec::new();
+        let code2 = run(
+            &mut out2,
+            bin2.path().as_os_str(),
+            &opts(r2.path(), &["agy"], Duration::from_secs(20)),
+        );
+        let text2 = String::from_utf8(out2).unwrap();
+        assert_eq!(code2, 1, "{text2}");
+        assert!(
+            text2.contains("Not finished: agy ran out of usage"),
+            "{text2}"
+        );
+
+        let bin3 = tempfile::tempdir().unwrap();
+        script(
+            bin3.path(),
+            "agy",
+            &format!("echo fixed > state.txt\n{}\nexit 0", echo_json(&far_error)),
+        );
+        let r3 = repo();
+        let mut out3 = Vec::new();
+        let code3 = run(
+            &mut out3,
+            bin3.path().as_os_str(),
+            &opts(r3.path(), &["agy"], Duration::from_secs(20)),
+        );
+        let text3 = String::from_utf8(out3).unwrap();
+        assert_eq!(code3, 0, "{text3}");
+        assert!(!text3.contains("out of usage"), "{text3}");
+    }
+
+    #[test]
+    fn later_unclean_pass_is_accepted_when_check_failed_as_usage_ran_out() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "claude",
+            "printf '%s\\n' \"You've hit your weekly limit\"\nexit 1",
+        );
+        script(bin.path(), "cursor-agent", "echo fixed > state.txt\nexit 1");
+        let r = repo();
+        let mut out = Vec::new();
+        let code = run(
+            &mut out,
+            bin.path().as_os_str(),
+            &opts(
+                r.path(),
+                &["claude", "cursor-agent"],
+                Duration::from_secs(20),
+            ),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("Accepted, but check these first:"), "{text}");
+        assert!(!text.contains("Not finished"), "{text}");
+    }
+
+    #[test]
+    fn early_ended_agent_is_retried_when_remaining_entries_are_exhausted() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let rl = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}"#;
+        let init = r#"{"type":"system","subtype":"init"}"#;
+        let ok = r#"{"type":"result","subtype":"success","is_error":false,"result":"done"}"#;
+        script(
+            bin.path(),
+            "claude",
+            &format!(
+                "echo c >> {c}\n{rl}\nexit 1",
+                c = rec.path().join("claude.starts").display(),
+                rl = echo_json(rl),
+            ),
+        );
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "echo s >> {s}\nif [ -f {seen} ]; then echo fixed > state.txt; {ok}; exit 0; fi\ntouch {seen}\n{init}\nexit 0",
+                s = rec.path().join("cursor.starts").display(),
+                seen = rec.path().join("seen").display(),
+                ok = echo_json(ok),
+                init = echo_json(init),
+            ),
+        );
+        let r = repo();
+        let mut out = Vec::new();
+        let code = run(
+            &mut out,
+            bin.path().as_os_str(),
+            &opts(
+                r.path(),
+                &["claude", "cursor-agent", "claude:sonnet"],
+                Duration::from_secs(20),
+            ),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        let claude_starts = std::fs::read_to_string(rec.path().join("claude.starts")).unwrap();
+        let cursor_starts = std::fs::read_to_string(rec.path().join("cursor.starts")).unwrap();
+        assert_eq!(claude_starts.lines().count(), 1, "{text}\n{claude_starts}");
+        assert_eq!(cursor_starts.lines().count(), 2, "{text}\n{cursor_starts}");
+    }
+
+    #[test]
+    fn over_budget_wait_note_includes_date_when_reset_is_another_day() {
+        const FIXED_NOW: i64 = 1_797_991_200;
+        fn fixed_now() -> i64 {
+            FIXED_NOW
+        }
+        let reset_at = FIXED_NOW + 2 * 86_400;
+        let expected = format_local_time(reset_at, FIXED_NOW).unwrap();
+        assert!(expected.contains('-'), "{expected}");
+        let rl = format!(
+            r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":{reset_at}}}}}"#
+        );
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "claude",
+            &format!("echo fixed > state.txt\n{}\nexit 1", echo_json(&rl)),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["claude"], Duration::from_secs(20));
+        o.wait_for_limit = Some(Duration::from_secs(60));
+        let clock = WaitClock {
+            now_secs: &fixed_now,
+            margin: Duration::ZERO,
+            poll_step: Duration::from_millis(50),
+            remote_retry_pause: Duration::from_millis(50),
+        };
+        let mut out = Vec::new();
+        let code = run_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &o,
+            &StopFlag::new(),
+            &clock,
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains(&format!("resets at {expected}")), "{text}");
     }
 }

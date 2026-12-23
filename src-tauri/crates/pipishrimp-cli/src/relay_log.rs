@@ -56,13 +56,15 @@ pub(crate) fn now() -> u64 {
 }
 
 /// Phrases agents print when their plan or quota is used up.
-const LIMIT_PHRASES: [&str; 9] = [
+const LIMIT_PHRASES: [&str; 11] = [
     "usage limit",
     "rate limit",
     "limit reached",
     "too many requests",
     "out of credits",
     "out of usage",
+    "out of extra usage",
+    "credit balance is too low",
     "resets at",
     "resets in",
     "upgrade your plan",
@@ -91,65 +93,75 @@ pub fn usage_limit_line(text: &str) -> Option<String> {
         .map(|l| l.trim().chars().take(160).collect())
 }
 
-/// Match phrases such as "You've hit your 5-hour limit · resets 9pm", "hit your weekly limit",
-/// or "hit your limit.", while ignoring ordinary compound nouns like "hit your limit switch".
+/// Match phrases such as "You've hit your 5-hour limit · resets 9pm", "hit your org's monthly
+/// spend limit", "hit the credit limit", or "hit your spending cap.", while ignoring ordinary
+/// phrases like "hit your limit switch" or "hit the size limit of the buffer".
 fn says_hit_limit(low: &str) -> bool {
-    let mut from = 0;
-    while let Some(rel) = low[from..].find("hit your ") {
-        let start = from + rel;
-        from = start + "hit your ".len();
-        if low[..start].ends_with(|c: char| c.is_ascii_alphanumeric()) {
-            continue;
-        }
-        let mut rest = &low[from..];
-        let mut tokens = 0;
-        while tokens < 3 {
-            let rest_trimmed = rest.trim_start();
-            let tok_end = rest_trimmed
-                .find(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-                .unwrap_or(rest_trimmed.len());
-            let tok = &rest_trimmed[..tok_end];
-            if tok.is_empty() {
-                break;
+    for prefix in ["hit your ", "hit the "] {
+        let is_the = prefix == "hit the ";
+        let mut from = 0;
+        while let Some(rel) = low[from..].find(prefix) {
+            let start = from + rel;
+            from = start + prefix.len();
+            if low[..start].ends_with(|c: char| c.is_ascii_alphanumeric()) {
+                continue;
             }
-            let tail = &rest_trimmed[tok_end..];
-            if matches!(tok, "limit" | "quota") {
-                if tokens > 0 || tok == "quota" {
+            let mut rest = &low[from..];
+            let mut tokens = 0;
+            while tokens < 4 {
+                let rest_trimmed = rest.trim_start();
+                let tok_end = rest_trimmed
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '\'' && c != '’')
+                    .unwrap_or(rest_trimmed.len());
+                let tok = &rest_trimmed[..tok_end];
+                if tok.is_empty() {
+                    break;
+                }
+                let tail = &rest_trimmed[tok_end..];
+                if matches!(tok, "limit" | "quota" | "cap")
+                    && (tok == "quota"
+                        || tokens > 0
+                        || (!is_the && tok == "limit" && ok_after_bare_limit(tail)))
+                {
                     return true;
                 }
-                let tail_trimmed = tail.trim_start();
-                let next_word = tail_trimmed
-                    .split(|c: char| !c.is_ascii_alphanumeric())
-                    .next()
-                    .unwrap_or("");
-                let ok_after = tail_trimmed.is_empty()
-                    || tail_trimmed.starts_with(|c: char| !c.is_ascii_alphanumeric())
-                    || matches!(
-                        next_word,
-                        "for"
-                            | "on"
-                            | "in"
-                            | "until"
-                            | "reset"
-                            | "resets"
-                            | "please"
-                            | "try"
-                            | "today"
-                            | "now"
-                            | "again"
-                    );
-                if ok_after {
-                    return true;
+                let tok_base = tok
+                    .strip_suffix("'s")
+                    .or_else(|| tok.strip_suffix("’s"))
+                    .unwrap_or(tok);
+                if !is_limit_qualifier(tok_base) {
+                    break;
                 }
+                tokens += 1;
+                rest = tail;
             }
-            if !is_limit_qualifier(tok) {
-                break;
-            }
-            tokens += 1;
-            rest = tail;
         }
     }
     false
+}
+
+fn ok_after_bare_limit(tail: &str) -> bool {
+    let tail_trimmed = tail.trim_start();
+    let next_word = tail_trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or("");
+    tail_trimmed.is_empty()
+        || tail_trimmed.starts_with(|c: char| !c.is_ascii_alphanumeric())
+        || matches!(
+            next_word,
+            "for"
+                | "on"
+                | "in"
+                | "until"
+                | "reset"
+                | "resets"
+                | "please"
+                | "try"
+                | "today"
+                | "now"
+                | "again"
+        )
 }
 
 fn is_limit_qualifier(tok: &str) -> bool {
@@ -185,6 +197,13 @@ fn is_limit_qualifier(tok: &str) -> bool {
             | "free"
             | "opus"
             | "sonnet"
+            | "org"
+            | "organization"
+            | "team"
+            | "workspace"
+            | "account"
+            | "channel"
+            | "extra"
     ) {
         return true;
     }
@@ -525,6 +544,9 @@ impl Drop for LiveStage {
         // not run Drop, so an interrupted run keeps `live.json`. That is wanted.
         let checking = self.live_path.with_file_name("checking.json");
         let body = json!({
+            "stage": self.stage,
+            "agent": self.agent,
+            "model": self.model,
             "last_event": self.last_event,
             "last_action": self.last_action,
         });
@@ -1095,7 +1117,7 @@ pub fn show<W: Write>(
         let reset = info
             .get("resets_at")
             .and_then(Value::as_i64)
-            .and_then(pipishrimp_core::agent_stream::format_local_hhmm)
+            .and_then(pipishrimp_core::agent_stream::format_local_datetime)
             .map(|t| format!(", resets {t}"))
             .unwrap_or_default();
         let _ = writeln!(w, "usage    {agent} ran out of usage ({msg}{reset})");
@@ -1690,13 +1712,16 @@ mod tests {
             "events stay; only live.json is the stage handle"
         );
         let checking = read_json(&log.dir().join("checking.json"));
+        assert_eq!(checking["stage"], 1);
+        assert_eq!(checking["agent"], "agy");
+        assert!(checking["model"].is_null());
         assert!(checking["last_event"].as_u64().is_some());
         assert_eq!(checking["last_action"], "shell: cargo test");
         let keys: std::collections::BTreeSet<_> =
             checking.as_object().unwrap().keys().cloned().collect();
         assert_eq!(
             keys,
-            ["last_action", "last_event"]
+            ["agent", "last_action", "last_event", "model", "stage"]
                 .into_iter()
                 .map(str::to_string)
                 .collect()
@@ -2280,6 +2305,10 @@ mod tests {
             "the car hit your bumper",
             "we hit your limit of 10",
             "hit your limit test",
+            "the credit limit field is validated",
+            "hit the size limit of the buffer",
+            "hit the limit of 10",
+            "hit your cap",
         ] {
             assert_eq!(usage_limit_line(ordinary), None, "{ordinary}");
         }
@@ -2300,6 +2329,13 @@ mod tests {
             "hit your daily limit",
             "You hit your 5 hour limit",
             "hit your quota",
+            "You're out of extra usage · resets 9pm",
+            "You've hit your org's monthly spend limit",
+            "You've hit your channel's monthly spend limit.",
+            "Credit balance is too low",
+            "You've hit the credit limit for your plan.",
+            "You've hit your spending cap.",
+            "Individual quota reached. Resets in 2h10m",
         ] {
             assert!(usage_limit_line(limit).is_some(), "{limit}");
         }
@@ -2330,7 +2366,7 @@ mod tests {
             json!({
                 "agent": "claude",
                 "message": "You've hit your 5-hour limit · resets 9pm",
-                "resets_at": null,
+                "resets_at": 1_797_991_200,
             }),
         );
         log.finish(false);
@@ -2381,6 +2417,12 @@ mod tests {
         );
         assert!(
             detail.contains("(out of usage: \"You've hit your 5-hour limit"),
+            "{detail}"
+        );
+        let expected_reset =
+            pipishrimp_core::agent_stream::format_local_datetime(1_797_991_200).unwrap();
+        assert!(
+            detail.contains(&format!(", resets {expected_reset})")),
             "{detail}"
         );
     }

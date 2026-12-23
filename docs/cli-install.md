@@ -437,8 +437,7 @@ during the commit and the acceptance command, and "was doing checking the result
 there, with elapsed frozen at that end time. `stageN.events.jsonl` holds the raw events
 without thinking, the first 8 MiB. `stageN.agent.log` holds the agent's words (its final text when it prints
 events). `stageN.accept.log` holds what the acceptance command printed. A stage cut off by a trustworthy usage-limit signal
-(the stream's own limit event, an error result's text, or stderr / plain non-event output of an agent that exited
-non-zero — never ordinary assistant text) is marked `(out of usage: "...")`, is not accepted even when `--accept`
+(the stream's own limit event, an error result's error field, a retry/error event, or stderr / plain non-event output of an agent that did not finish cleanly — never ordinary assistant text) is marked `(out of usage: "...")`, is not accepted even when `--accept`
 passes, and hands off truthfully to the next agent in `--chain` (skipping later entries with the same agent binary
 until the limit resets). If nobody is left and `--accept` passes, relay prints
 `Not finished: <agent> ran out of usage (<message>). The acceptance command passes, but the task may be incomplete.`,
@@ -488,12 +487,12 @@ The logs contain your task text and whatever the agents printed, so they stay on
   `relay-log`, and `relay-status` display `repair 1/2` (`repair` / `repair_max` in `run.json` and `live.json`).
   No repair round runs after a timeout, stall, interrupt, usage limit, or a round that changed nothing. Works with
   local checks and `--accept-host`.
-- `--wait-for-limit <DURATION>`: off by default (`90m`, `6h`, or seconds). When the chain has nobody left because of
-  usage limits and a reset time is known (from the stream event's `resetsAt`, or from the message like `resets 9pm`,
-  `resets at 5:30pm`, `resets in 2h 10m`), relay waits until that time plus one minute and resumes that agent from the
-  current state. Total wait never exceeds `<DURATION>` and at most two waits happen per run; if the reset is later
-  or unknown, relay says so and stops. While waiting, `relay-status` shows `waiting for usage until HH:MM`; Ctrl-C /
-  SIGTERM stops at once.
+- `--wait-for-limit <DURATION>`: off by default (`90m`, `6h`, or seconds). When the chain ends without an accepted
+  result and at least one agent ran out of usage with a known reset time (from the stream event's `resetsAt`, or from
+  the message like `resets 9pm`, `resets at 5:30pm`, `resets in 2h 10m`), relay waits until the earliest reset plus
+  one minute and resumes that agent from the current state. Total wait never exceeds `<DURATION>` and at most two
+  waits happen per run; if the reset is later or unknown, relay says so and stops. While waiting, `relay-status`
+  shows `waiting for <agent> usage until HH:MM` (with the date when not today); Ctrl-C / SIGTERM stops at once.
 - Started from a subdirectory, the agent and `--accept` run in the same subdirectory of the worktree (if that
   directory does not exist there, relay uses the worktree root and says so).
 - On Ctrl-C (`SIGINT`), `SIGTERM` or a terminal hangup (`SIGHUP`), relay kills the running agent or acceptance

@@ -435,7 +435,7 @@ enum Command {
         /// Untracked paths of your checkout to link into the local worktree only (e.g. `node_modules,.venv`); the agent sees your real copy
         #[arg(long, value_delimiter = ',')]
         link: Vec<String>,
-        /// When every agent in the chain runs out of usage and a reset time is known, wait up to this long in total (e.g. `90m`, `6h`, or seconds; at most two waits) and continue
+        /// When the chain ends without an accepted result and at least one agent ran out of usage with a known reset time, wait for the earliest reset (up to this long in total, e.g. `90m`, `6h`, or seconds; at most two waits) and resume that agent
         #[arg(
             long,
             value_name = "DURATION",
