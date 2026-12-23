@@ -421,7 +421,235 @@ pub fn handoff_packet(
         false,
         false,
         None,
+        &PacketFacts::default(),
     )
+}
+
+/// What relay knows about the work so far, beyond the check's output. A missing fact is left out.
+#[derive(Default)]
+struct PacketFacts<'a> {
+    base: Option<&'a str>,
+    /// The paths the previous agent's own stage changed, already listed.
+    previous_changed: Option<&'a str>,
+    accept: Option<&'a str>,
+    accept_remote: bool,
+    accept_ended: Option<&'a str>,
+    /// How the previous stage ended, when it did not finish normally.
+    how: Option<&'a str>,
+}
+
+/// The longest `--accept` text, stage line and report shown in a packet, in characters.
+const PACKET_COMMAND_CHARS: usize = 1000;
+const PACKET_HOW_CHARS: usize = 300;
+const PACKET_CLAIM_CHARS: usize = 1200;
+/// A failed check's output up to this long is passed on whole.
+const PACKET_OUTPUT_CHARS: usize = 6000;
+/// Otherwise: this much of its end, and this much of the failures before that.
+const PACKET_OUTPUT_PART_CHARS: usize = 3000;
+
+/// At most the last `max` characters of `text`. It starts at a line boundary when one is near,
+/// within the first quarter of those characters; a later one would drop most of them.
+fn end_from_line_start(text: &str, max: usize) -> &str {
+    let Some((at, _)) = text.char_indices().rev().nth(max) else {
+        return text;
+    };
+    // `at` is the character just before the last `max`.
+    match text[at..].find('\n') {
+        Some(n) if at + n + 1 < text.len() && text[at..at + n].chars().count() <= max / 4 => {
+            &text[at + n + 1..]
+        }
+        _ => {
+            let skip = text[at..].chars().next().map_or(0, char::len_utf8);
+            &text[at + skip..]
+        }
+    }
+}
+
+/// `text` without ANSI escape sequences (colours, cursor moves, window titles, links).
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+        } else if chars.next_if_eq(&'[').is_some() {
+            while chars.next_if(|c| matches!(c, ' '..='?')).is_some() {}
+            chars.next_if(|c| matches!(c, '@'..='~'));
+        } else if chars.next_if_eq(&']').is_some() {
+            // Ends with BEL or `ESC \`; an unfinished one never takes the next line.
+            while let Some(c) = chars.next_if(|c| *c != '\n') {
+                if c == '\u{7}' || (c == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
+                    break;
+                }
+            }
+        } else {
+            while chars.next_if(|c| matches!(c, ' '..='/')).is_some() {}
+            chars.next_if(|c| matches!(c, '0'..='~'));
+        }
+    }
+    out
+}
+
+/// What a failed check's output looks like on a screen: no escape sequences, and of a line that
+/// was redrawn with `\r` only the last text.
+fn as_shown(text: &str) -> String {
+    strip_ansi(text)
+        .split('\n')
+        .map(|line| line.rsplit('\r').find(|s| !s.is_empty()).unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What a line that shows a failure contains.
+const FAILURE_MARKS: [&str; 10] = [
+    "error[",
+    "error:",
+    "error TS",
+    "FAILED",
+    "FAIL ",
+    "--- FAIL",
+    "panicked at",
+    "●",
+    "✕",
+    "AssertionError",
+];
+
+/// A marked line that only names what failed; the reason is printed elsewhere.
+fn only_lists_a_failure(line: &str) -> bool {
+    let line = line.trim();
+    line.ends_with("... FAILED") || line.starts_with("FAILED ") || line.starts_with("FAIL ")
+}
+
+/// At most 500 characters of a line, around its first mark.
+fn shortened(line: &str) -> String {
+    const MAX: usize = 500;
+    let length = line.chars().count();
+    if length <= MAX {
+        return line.to_string();
+    }
+    let at = FAILURE_MARKS
+        .iter()
+        .filter_map(|mark| line.find(mark))
+        .min()
+        .unwrap_or(0);
+    let start = line[..at]
+        .chars()
+        .count()
+        .saturating_sub(100)
+        .min(length - MAX);
+    let part: String = line.chars().skip(start).take(MAX).collect();
+    format!("{part} (cut)")
+}
+
+/// The output of a failed check. The end alone can hide the failure behind later passing
+/// results, so lines before the end that show one are kept too.
+fn failed_output(text: &str) -> String {
+    let text = as_shown(text);
+    if text.chars().count() <= PACKET_OUTPUT_CHARS {
+        return text;
+    }
+    let end = end_from_line_start(&text, PACKET_OUTPUT_PART_CHARS);
+    let before_end = &text[..text.len() - end.len()];
+    let starts_inside_a_line = !before_end.ends_with('\n') && !end.starts_with('\n');
+    let dropped: Vec<&str> = before_end.lines().collect();
+    // Marked lines with what explains them, then the lines that only name a failure.
+    let mut reasons = std::collections::BTreeSet::new();
+    let mut listing = Vec::new();
+    for (i, line) in dropped.iter().enumerate() {
+        if !FAILURE_MARKS.iter().any(|mark| line.contains(mark)) {
+            continue;
+        }
+        if only_lists_a_failure(line) {
+            listing.push(i);
+            continue;
+        }
+        // `go test -v` prints the reason before the `--- FAIL` line.
+        let before = if line.trim_start().starts_with("--- FAIL") {
+            2
+        } else {
+            0
+        };
+        reasons.extend(i.saturating_sub(before)..=i);
+        let mut after = 0;
+        for (j, next) in dropped.iter().enumerate().skip(i + 1) {
+            if after == 3 {
+                break;
+            }
+            reasons.insert(j);
+            after += usize::from(!next.trim().is_empty());
+        }
+    }
+    let mut picked = std::collections::BTreeMap::new();
+    let mut room = PACKET_OUTPUT_PART_CHARS;
+    for i in reasons.into_iter().chain(listing) {
+        if room == 0 {
+            break;
+        }
+        if picked.contains_key(&i) {
+            continue;
+        }
+        let mut line = shortened(dropped[i]);
+        let length = line.chars().count();
+        if length > room {
+            line = line.chars().take(room).collect();
+            line.push_str(" (cut)");
+        }
+        room = room.saturating_sub(length + 1);
+        picked.insert(i, line);
+    }
+    let gap = |n: usize| format!("[... {n} lines omitted ...]\n");
+    let mut out = String::new();
+    let mut next = 0;
+    for (i, line) in picked {
+        if i > next {
+            out.push_str(&gap(i - next));
+        }
+        out.push_str(&line);
+        out.push('\n');
+        next = i + 1;
+    }
+    if dropped.len() > next {
+        out.push_str(&gap(dropped.len() - next));
+    } else if starts_inside_a_line {
+        out.push_str("[... part of a line omitted ...]\n");
+    }
+    out.push_str(end);
+    out
+}
+
+/// How the acceptance command ended, for the packet.
+fn check_ended(outcome: &Outcome, limit: Duration) -> String {
+    if outcome.timed_out {
+        return format!("stopped at the {} s limit", limit.as_secs());
+    }
+    match outcome.exit {
+        Some(code) => format!("exit code {code}"),
+        None => "killed by a signal".to_string(),
+    }
+}
+
+/// The paths one stage changed, for the packet.
+fn stage_paths(paths: &[String]) -> String {
+    const MAX: usize = 15;
+    if paths.is_empty() {
+        return "(none)".to_string();
+    }
+    let mut out = paths[..paths.len().min(MAX)].join(", ");
+    if paths.len() > MAX {
+        out.push_str(&format!(", ... and {} more", paths.len() - MAX));
+    }
+    out
+}
+
+/// Whether the usage limit recorded under `key` (`claude`, or `claude:opus` when it covers one
+/// model) stops a chain entry.
+fn limit_blocks(key: &str, binary: &str, model: Option<&str>) -> bool {
+    match key.split_once(':') {
+        None => key == binary,
+        Some((of, family)) => {
+            of == binary && model.is_some_and(|m| m.to_ascii_lowercase().contains(family))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -435,6 +663,7 @@ fn handoff_packet_with_facts(
     out_of_usage: bool,
     accept_passed: bool,
     repair: Option<(usize, usize)>,
+    facts: &PacketFacts<'_>,
 ) -> String {
     let changed = if changed.trim().is_empty() {
         "(no file was changed)"
@@ -454,26 +683,60 @@ fn handoff_packet_with_facts(
             "This is stage {stage} of a relay{repair_label}. The previous agent ({previous}) worked on it first and stopped."
         )
     };
-    let accept_section = if accept_passed {
-        let output = tail(acceptance_output.trim(), 2500);
-        if output.is_empty() {
-            "Result of running the acceptance command on that work (run by the relay, already passes):\n(exited 0)".to_string()
-        } else {
+    let mut work = String::new();
+    if let Some(paths) = facts.previous_changed {
+        work.push_str(&format!(
+            "\nChanged by the previous agent ({previous}): {paths}"
+        ));
+    }
+    if let Some(base) = facts.base {
+        work.push_str(&format!(
+            "\nThe work is already committed; to see it: git diff {base} HEAD"
+        ));
+    }
+    let mut check = String::new();
+    if let Some(command) = facts.accept {
+        let cut = match command.char_indices().nth(PACKET_COMMAND_CHARS) {
+            Some((at, _)) => format!("{} (cut)", &command[..at]),
+            None => command.to_string(),
+        };
+        check.push_str(&format!("Acceptance command: {cut}\n"));
+        if facts.accept_remote {
+            check.push_str("(It runs on another machine and may not work here.)\n");
+        }
+    }
+    if let Some(ended) = facts.accept_ended {
+        check.push_str(&format!("It ended: {ended}\n"));
+    }
+    let trimmed = acceptance_output.trim();
+    let output = if trimmed.is_empty() {
+        "(it printed nothing)".to_string()
+    } else if accept_passed {
+        tail(trimmed, 2500)
+    } else {
+        failed_output(trimmed)
+    };
+    let state = if accept_passed {
+        "already passes"
+    } else {
+        "still failing"
+    };
+    let accept_section = format!(
+        "{check}Result of running the acceptance command on that work (run by the relay, {state}):\n{output}"
+    );
+    let mut claim = match claim {
+        Some(text) if !text.trim().is_empty() => {
+            let text = text.trim();
+            let shown = end_from_line_start(text, PACKET_CLAIM_CHARS);
+            let cut = if shown.len() < text.len() {
+                "(the start was cut)\n"
+            } else {
+                ""
+            };
             format!(
-                "Result of running the acceptance command on that work (run by the relay, already passes):\n{output}"
+                "What the previous agent said (its own claim, NOT verified; check before relying on it):\n{cut}{shown}\n\n"
             )
         }
-    } else {
-        format!(
-            "Result of running the acceptance command on that work (run by the relay, still failing):\n{}",
-            tail(acceptance_output.trim(), 2500)
-        )
-    };
-    let claim = match claim {
-        Some(text) if !text.trim().is_empty() => format!(
-            "What the previous agent said (its own claim, NOT verified; check before relying on it):\n{}\n\n",
-            tail(text.trim(), 1200)
-        ),
         Some(_) => "The previous agent finished and left no report.\n\n".to_string(),
         None if out_of_usage => {
             "The previous agent did not finish normally (it ran out of its plan's usage), so it left no report.\n\n"
@@ -482,6 +745,10 @@ fn handoff_packet_with_facts(
         None => "The previous agent did not finish normally (it failed or was stopped), so it left no report.\n\n"
             .to_string(),
     };
+    if let Some(how) = facts.how {
+        let how: String = how.chars().take(PACKET_HOW_CHARS).collect();
+        claim.insert_str(0, &format!("How the previous stage ended: {how}\n"));
+    }
     let closing = if accept_passed {
         "Continue from the current state of the files. Do not redo work that is already right. \
          The acceptance command already passes, so compare the current work against the task above, \
@@ -492,7 +759,7 @@ fn handoff_packet_with_facts(
     };
     format!(
         "{task}\n\n---\n{intro}\n\
-         Files it changed (checked from git, not reported by the agent):\n{changed}\n\n\
+         All changes so far in this relay, by every stage (checked from git):\n{changed}{work}\n\n\
          {accept_section}\n\n\
          {claim}{closing}"
     )
@@ -1154,15 +1421,18 @@ fn exhausted_json(exhausted: &HashMap<String, ExhaustedAgent>) -> serde_json::Va
 
 fn is_usable_now(
     binary: &str,
+    model: Option<&str>,
     exhausted: &HashMap<String, ExhaustedAgent>,
     clock: &WaitClock<'_>,
     now: i64,
 ) -> bool {
-    let Some(ex) = exhausted.get(binary) else {
-        return true;
-    };
-    ex.resets_at
-        .is_some_and(|t| now >= t.saturating_add(clock.margin.as_secs() as i64))
+    exhausted
+        .iter()
+        .filter(|(key, _)| limit_blocks(key, binary, model))
+        .all(|(_, ex)| {
+            ex.resets_at
+                .is_some_and(|t| now >= t.saturating_add(clock.margin.as_secs() as i64))
+        })
 }
 
 struct PreviousRun {
@@ -1172,6 +1442,12 @@ struct PreviousRun {
     no_claim: bool,
     out_of_usage: bool,
     accept_passed: bool,
+    /// The stage line's words, when the stage did not finish normally.
+    how: Option<String>,
+    /// The paths that stage changed, listed; `None` when not known.
+    changed: Option<String>,
+    /// The result event's error, for a stage that wrote nothing to stderr.
+    error_text: Option<String>,
 }
 
 fn run_inner<W: Write>(
@@ -1434,6 +1710,7 @@ fn run_inner_with_resume<W: Write>(
     let mut last_taken = true;
     let mut acceptance_output = String::new();
     let mut accept_timed_out = false;
+    let mut accept_ended: Option<String> = None;
     let mut preflight_passes = false;
     // Set when the stage we accepted was killed while it was still working.
     let mut accepted_stop: Option<&'static str> = None;
@@ -1518,6 +1795,13 @@ fn run_inner_with_resume<W: Write>(
         } else {
             "the untouched checkout"
         };
+        // Only a resumed run can hand this check's result to an agent.
+        if resume.is_some() {
+            accept_ended = pre_outcome
+                .as_ref()
+                .ok()
+                .map(|o| check_ended(o, opts.accept_timeout));
+        }
         match pre_outcome {
             Ok(o) if o.cancelled => {
                 if !wt.status_lines().is_empty() {
@@ -1624,7 +1908,12 @@ fn run_inner_with_resume<W: Write>(
         if !accepted_without_agent {
             let has_changes = !wt.changed_files().is_empty();
             if plan.has_stage || has_changes {
-                previous = Some(plan.make_previous(pre_accept_passed));
+                let mut last = plan.make_previous(pre_accept_passed);
+                // Carried-over edits are not in the old record's list of paths.
+                if carry.as_ref().is_some_and(|c| c.carried_over) {
+                    last.changed = None;
+                }
+                previous = Some(last);
             }
             exhausted = plan.exhausted;
             if plan.ended_out_of_usage.is_some() {
@@ -1678,9 +1967,17 @@ fn run_inner_with_resume<W: Write>(
             }
             let next_reset = exhausted
                 .iter()
-                .filter_map(|(binary, ex)| {
+                .filter_map(|(key, ex)| {
                     let chain_index = ex.chain_index?;
-                    ex.resets_at.map(|t| (t, binary.clone(), chain_index))
+                    let t = ex.resets_at?;
+                    // A model's reset is no use while the whole plan stays out for longer.
+                    let plan = key
+                        .split_once(':')
+                        .and_then(|(binary, _)| exhausted.get(binary));
+                    if plan.is_some_and(|p| p.resets_at.is_none() || p.resets_at > Some(t)) {
+                        return None;
+                    }
+                    Some((t, key.clone(), chain_index))
                 })
                 .min_by_key(|(t, _, _)| *t);
             let Some((resets_at, wait_agent, resume_index)) = next_reset else {
@@ -1733,40 +2030,54 @@ fn run_inner_with_resume<W: Write>(
                 Duration::from_secs((clock.now_secs)().saturating_sub(now).max(0) as u64);
             waited_total = waited_total.saturating_add(need.max(elapsed_wall));
             waits_done += 1;
+            // The earliest entry of the chain that can run again, not just the one waited for.
+            let now = (clock.now_secs)();
+            index = exhausted
+                .values()
+                .filter_map(|ex| ex.chain_index)
+                .filter(|&i| {
+                    chain.get(i).is_some_and(|(f, model)| {
+                        is_usable_now(f.agent.binary, model.as_deref(), &exhausted, clock, now)
+                    })
+                })
+                .fold(resume_index, usize::min);
             exhausted.remove(&wait_agent);
             if let Some(log) = log.as_mut() {
                 log.set("exhausted", exhausted_json(&exhausted));
             }
-            index = resume_index;
             repairs_done = 0;
             current_repair = None;
             continue;
         }
         let (f, model) = &chain[index];
-        if let Some(ex) = exhausted.get(f.agent.binary) {
+        let blocking: Vec<(String, bool)> = {
             let now = (clock.now_secs)();
-            let is_reset = ex
-                .resets_at
-                .is_some_and(|t| now >= t.saturating_add(clock.margin.as_secs() as i64));
-            if is_reset {
-                exhausted.remove(f.agent.binary);
-                if let Some(log) = log.as_mut() {
-                    log.set("exhausted", exhausted_json(&exhausted));
-                }
-                let _ = writeln!(
-                    w,
-                    "note: {} usage limit has reset; trying it again",
-                    f.agent.binary
-                );
-            } else {
-                let _ = writeln!(
-                    w,
-                    "note: skipping {} ({} already ran out of usage)",
-                    opts.chain[index], f.agent.binary
-                );
-                index += 1;
-                continue;
+            exhausted
+                .iter()
+                .filter(|(key, _)| limit_blocks(key, f.agent.binary, model.as_deref()))
+                .map(|(key, ex)| {
+                    let is_reset = ex
+                        .resets_at
+                        .is_some_and(|t| now >= t.saturating_add(clock.margin.as_secs() as i64));
+                    (key.clone(), is_reset)
+                })
+                .collect()
+        };
+        if let Some((key, _)) = blocking.iter().find(|(_, is_reset)| !is_reset) {
+            let _ = writeln!(
+                w,
+                "note: skipping {} ({key} already ran out of usage)",
+                opts.chain[index]
+            );
+            index += 1;
+            continue;
+        }
+        for (key, _) in &blocking {
+            exhausted.remove(key);
+            if let Some(log) = log.as_mut() {
+                log.set("exhausted", exhausted_json(&exhausted));
             }
+            let _ = writeln!(w, "note: {key} usage limit has reset; trying it again");
         }
         stage += 1;
         let prompt = match &previous {
@@ -1789,6 +2100,14 @@ fn run_inner_with_resume<W: Write>(
                     prev.out_of_usage,
                     prev.accept_passed,
                     current_repair,
+                    &PacketFacts {
+                        base: Some(&wt.base),
+                        previous_changed: prev.changed.as_deref(),
+                        accept: Some(&opts.accept),
+                        accept_remote: accept_host.is_some(),
+                        accept_ended: accept_ended.as_deref(),
+                        how: prev.how.as_deref(),
+                    },
                 );
                 let packet = if accept_timed_out {
                     attach_stopped_note(packet, &opts.task, opts.accept_timeout)
@@ -1796,7 +2115,8 @@ fn run_inner_with_resume<W: Write>(
                     packet
                 };
                 if claim.is_none() {
-                    attach_last_error(packet, &prev.outcome.stderr)
+                    let error = prev.error_text.as_deref();
+                    attach_last_error(packet, error.unwrap_or(&prev.outcome.stderr))
                 } else {
                     packet
                 }
@@ -1945,6 +2265,13 @@ fn run_inner_with_resume<W: Write>(
         if state.saw_events() {
             outcome.stdout = stage_text(&state.final_text(), &plain);
         }
+        let error_text = state
+            .error_result_text()
+            .filter(|_| outcome.stderr.trim().is_empty())
+            .map(|t| {
+                let lines: Vec<&str> = t.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                lines.join("; ")
+            });
         // Leave uncommitted edits in the worktree when interrupted instead of committing mid-work.
         if outcome.cancelled || stop.is_requested() {
             let code = stop.exit_code().unwrap_or(130);
@@ -2014,13 +2341,22 @@ fn run_inner_with_resume<W: Write>(
             }
         }
         let status_before = if taken { wt.status_lines() } else { Vec::new() };
-        let files = if taken {
-            git(&wt.path, &["diff", "--name-only", &tip_before, "HEAD"])
-                .lines()
-                .count()
+        let paths: Vec<String> = if taken {
+            // Unquoted, so that a name like `docs/安装.md` is shown as such.
+            let args = [
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--name-only",
+                &tip_before,
+                "HEAD",
+            ];
+            git(&wt.path, &args).lines().map(str::to_string).collect()
         } else {
-            0
+            Vec::new()
         };
+        let files = paths.len();
+        let changed_paths = stage_paths(&paths);
         let (accept_interrupted, accept_outcome, accept_unavailable, check_secs) =
             if stop.is_requested() {
                 (true, None, None, None)
@@ -2206,6 +2542,10 @@ fn run_inner_with_resume<W: Write>(
                 })
         });
         let out_of_usage = out_of_usage.map(|(m, _)| m);
+        let limit_key = match state.usage_limit_model() {
+            Some(family) => format!("{}:{family}", f.agent.binary),
+            None => f.agent.binary.to_string(),
+        };
         if let (Some(host), Some(reason)) = (&accept_host, accept_unavailable) {
             let secs = started.elapsed().as_secs();
             let times = relay_log::format_stage_times(agent_secs, check_secs);
@@ -2237,6 +2577,8 @@ fn run_inner_with_resume<W: Write>(
                     "accepted": false,
                     "accept_timed_out": false,
                     "accept_unavailable": reason,
+                    "changed_paths": changed_paths,
+                    "error_text": error_text,
                     "usage_limit": out_of_usage.as_deref(),
                     "out_of_usage": out_of_usage.is_some(),
                     "resets_at": resets_at,
@@ -2250,7 +2592,7 @@ fn run_inner_with_resume<W: Write>(
                 log.stage(stage, &outcome.stdout, &outcome.stderr, "", info);
                 if out_of_usage.is_some() {
                     exhausted.insert(
-                        f.agent.binary.to_string(),
+                        limit_key.clone(),
                         ExhaustedAgent {
                             chain_index: Some(index),
                             resets_at,
@@ -2291,6 +2633,8 @@ fn run_inner_with_resume<W: Write>(
                     "timed_out": outcome.timed_out,
                     "stalled": outcome.stalled,
                     "interrupted": true,
+                    "changed_paths": changed_paths,
+                    "error_text": error_text,
                     "ended_early": ended_early,
                     "result_error": result_error,
                     "tool_calls": tool_calls,
@@ -2314,7 +2658,7 @@ fn run_inner_with_resume<W: Write>(
                 log.stage(stage, &outcome.stdout, &outcome.stderr, &accept_out, info);
                 if out_of_usage.is_some() {
                     exhausted.insert(
-                        f.agent.binary.to_string(),
+                        limit_key.clone(),
                         ExhaustedAgent {
                             chain_index: Some(index),
                             resets_at,
@@ -2344,6 +2688,9 @@ fn run_inner_with_resume<W: Write>(
         // Passing on files that are not on the relay branch is not a result the user can keep.
         let stage_accepted = matches!(&accept_outcome, Some(o) if o.exit == Some(0)) && taken;
         accept_timed_out = !stage_accepted && matches!(&accept_outcome, Some(o) if o.timed_out);
+        accept_ended = accept_outcome
+            .as_ref()
+            .map(|o| check_ended(o, opts.accept_timeout));
         acceptance_output = accept_outcome.map(|o| o.output()).unwrap_or_default();
         last_taken = taken;
         last_accept_passed = stage_accepted;
@@ -2498,6 +2845,8 @@ fn run_inner_with_resume<W: Write>(
                 "files": files,
                 "accepted": stage_accepted,
                 "accept_timed_out": accept_timed_out,
+                "changed_paths": changed_paths,
+                "error_text": error_text,
                 "usage_limit": limit,
                 "out_of_usage": out_of_usage.is_some(),
                 "resets_at": resets_at,
@@ -2518,7 +2867,7 @@ fn run_inner_with_resume<W: Write>(
         }
         if out_of_usage.is_some() {
             exhausted.insert(
-                name.to_string(),
+                limit_key,
                 ExhaustedAgent {
                     chain_index: Some(index),
                     resets_at,
@@ -2585,14 +2934,18 @@ fn run_inner_with_resume<W: Write>(
                 no_claim: false,
                 out_of_usage: false,
                 accept_passed: stage_accepted,
+                how: None,
+                changed: Some(changed_paths),
+                error_text: None,
             });
             continue;
         }
         // A stall on the last usable agent is one silent run, not a result. Ending without a final
         // answer is the same kind of miss. Try that agent once more. A time limit, an ordinary
         // failure, or a usage limit is not worth another run, and one retry is the cap.
-        let is_last = chain[index + 1..].iter().all(|(later, _)| {
-            !is_usable_now(later.agent.binary, &exhausted, clock, (clock.now_secs)())
+        let is_last = chain[index + 1..].iter().all(|(later, model)| {
+            let now = (clock.now_secs)();
+            !is_usable_now(later.agent.binary, model.as_deref(), &exhausted, clock, now)
         });
         let retry = is_last
             && (outcome.stalled || ended_early)
@@ -2615,6 +2968,9 @@ fn run_inner_with_resume<W: Write>(
                 no_claim: ended_early,
                 out_of_usage: false,
                 accept_passed: stage_accepted,
+                how: (!clean_finish).then(|| how.clone()),
+                changed: Some(changed_paths),
+                error_text,
             });
             continue;
         }
@@ -2630,6 +2986,9 @@ fn run_inner_with_resume<W: Write>(
             no_claim: ended_early || result_error || was_out_of_usage,
             out_of_usage: was_out_of_usage,
             accept_passed: stage_accepted,
+            how: (!clean_finish).then_some(how),
+            changed: Some(changed_paths),
+            error_text,
         });
         repairs_done = 0;
         current_repair = None;
@@ -3540,7 +3899,7 @@ mod tests {
 
     #[test]
     fn the_packet_leads_with_the_task_and_keeps_only_the_end_of_long_output() {
-        let long = format!("{}END", "x".repeat(5000));
+        let long = format!("{}END", "x".repeat(9000));
         let p = handoff_packet("T", "agy", 2, " a.py | 2 +-", &long, Some("claim"));
         assert!(p.starts_with("T\n"));
         assert!(p.contains("a.py | 2 +-") && p.contains("END") && p.len() < 4500);
@@ -3586,6 +3945,408 @@ mod tests {
         );
         assert!(plain_err.contains("compiler failed"), "{plain_err}");
         assert!(!plain_err.contains("Nobody can approve"), "{plain_err}");
+    }
+
+    /// The packet of a second stage after a failed check, with `facts`.
+    fn packet(output: &str, claim: Option<&str>, facts: &PacketFacts<'_>) -> String {
+        handoff_packet_with_facts(
+            "T",
+            "agy",
+            2,
+            " a.rs | 2 +-",
+            output,
+            claim,
+            false,
+            false,
+            None,
+            facts,
+        )
+    }
+
+    #[test]
+    fn the_packet_names_the_check_and_how_it_ended() {
+        let command = format!("cargo test {}", "x".repeat(1200));
+        let facts = PacketFacts {
+            accept: Some(&command),
+            accept_remote: true,
+            accept_ended: Some("exit code 101"),
+            ..PacketFacts::default()
+        };
+        let p = packet("", Some("done"), &facts);
+        assert!(p.contains("Acceptance command: cargo test xxx"), "{p}");
+        assert!(p.contains("x (cut)\n") && !p.contains(&command), "{p}");
+        assert!(p.contains("another machine and may not work here"), "{p}");
+        assert!(p.contains("It ended: exit code 101"), "{p}");
+        assert!(p.contains("(it printed nothing)"), "{p}");
+
+        let outcome = |exit, timed_out| Outcome {
+            exit,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out,
+            cancelled: false,
+            stalled: false,
+        };
+        let limit = Duration::from_secs(600);
+        assert_eq!(check_ended(&outcome(Some(2), false), limit), "exit code 2");
+        assert_eq!(
+            check_ended(&outcome(None, false), limit),
+            "killed by a signal"
+        );
+        assert_eq!(
+            check_ended(&outcome(None, true), limit),
+            "stopped at the 600 s limit"
+        );
+    }
+
+    #[test]
+    fn a_failure_far_above_the_end_of_the_output_is_kept() {
+        let cargo_failure = "test relay::tests::keeps_order ... FAILED\n\
+                             thread 'relay::tests::keeps_order' panicked at src/relay.rs:12:5:\n\
+                             assertion `left == right` failed\n  left: 1\n right: 2\n";
+        let passing: String = (0..300)
+            .map(|i| format!("test core::tests::case_{i} ... ok\n"))
+            .collect();
+        let cargo = format!(
+            "running 301 tests\n{passing}{cargo_failure}{passing}test result: ok. 300 passed; 0 failed"
+        );
+        let out = failed_output(&cargo);
+        for part in [
+            "keeps_order ... FAILED",
+            "panicked at src/relay.rs:12:5",
+            " right: 2",
+        ] {
+            assert!(out.contains(part), "{part}: {out}");
+        }
+        assert!(out.ends_with("300 passed; 0 failed"), "{out}");
+        assert!(out.starts_with("[... "), "{out}");
+        assert_eq!(out.matches("panicked at").count(), 1, "{out}");
+        assert!(out.matches(" lines omitted ...]").count() >= 2, "{out}");
+        assert!(out.len() < 6600, "{}", out.len());
+
+        let follow_ups: String = (0..200)
+            .map(|i| format!("src/b.ts({i},3): note: the expected type comes from this property\n"))
+            .collect();
+        let tsc = format!(
+            "src/a.ts(4,7): error TS2322: Type 'string' is not assignable to type 'number'.\n{follow_ups}Found 1 error."
+        );
+        let out = failed_output(&tsc);
+        assert!(out.starts_with("src/a.ts(4,7): error TS2322"), "{out}");
+        assert!(out.ends_with("Found 1 error."), "{out}");
+
+        let short = "y\n".repeat(2900);
+        assert_eq!(failed_output(&short), short);
+    }
+
+    #[test]
+    fn a_cut_report_starts_at_a_line_and_says_so() {
+        let report: String = (0..200).map(|i| format!("report line {i:03}\n")).collect();
+        let p = packet("no", Some(&report), &PacketFacts::default());
+        assert!(p.contains("(the start was cut)\nreport line "), "{p}");
+        assert!(
+            p.contains("report line 199") && !p.contains("report line 000"),
+            "{p}"
+        );
+        let p = packet("no", Some("short"), &PacketFacts::default());
+        assert!(!p.contains("(the start was cut)"), "{p}");
+    }
+
+    fn passing_tests(n: usize) -> String {
+        (0..n)
+            .map(|i| format!("test core::tests::case_{i} ... ok\n"))
+            .collect()
+    }
+
+    #[test]
+    fn the_reasons_of_many_cargo_failures_come_before_their_names() {
+        let mut out = String::from("running 300 tests\n");
+        for i in 0..300 {
+            let result = if i % 12 == 0 { "FAILED" } else { "ok" };
+            out.push_str(&format!("test tests::case_{i} ... {result}\n"));
+        }
+        out.push_str("\nfailures:\n\n");
+        for i in (0..300).step_by(12) {
+            out.push_str(&format!(
+                "---- tests::case_{i} stdout ----\n\nthread 'tests::case_{i}' panicked at src/lib.rs:{i}:5:\n\
+                 assertion `left == right` failed\n  left: {i}\n right: {}\n\n",
+                i + 1
+            ));
+        }
+        out.push_str("test result: FAILED. 275 passed; 25 failed\n\n");
+        out.push_str("error: test failed, to rerun pass `-p app --lib`\n\nrunning 200 tests\n");
+        out.push_str(&passing_tests(200));
+        out.push_str("\ntest result: ok. 200 passed; 0 failed\n\nerror: 1 target failed:\n    `-p app --lib`");
+        let shown = failed_output(&out);
+        for i in [0, 12, 24, 36, 48] {
+            let block = format!(
+                "panicked at src/lib.rs:{i}:5:\nassertion `left == right` failed\n  left: {i}\n right: {}\n",
+                i + 1
+            );
+            assert!(shown.contains(&block), "{i}: {shown}");
+        }
+        assert!(shown.ends_with("    `-p app --lib`"), "{shown}");
+        assert!(shown.chars().count() < 7500, "{}", shown.len());
+    }
+
+    #[test]
+    fn a_jest_failure_above_a_long_coverage_table_is_kept_across_blank_lines() {
+        let table: String = (0..100)
+            .map(|i| {
+                format!("  file{i:03}.js         |      100 |      100 |      100 |      100 |\n")
+            })
+            .collect();
+        let out = format!(
+            "FAIL src/sum.test.js\n  ● sum › adds\n\n    expect(received).toBe(expected) // Object.is equality\n\n    \
+             Expected: 4\n\n    Received: 5\n\n      at Object.toBe (src/sum.test.js:4:17)\n\n\
+             File                |  % Stmts | % Branch |  % Funcs |  % Lines |\n{table}\nTests:       1 failed, 1 total"
+        );
+        let shown = failed_output(&out);
+        for part in [
+            "● sum › adds",
+            "Expected: 4",
+            "Received: 5",
+            "1 failed, 1 total",
+        ] {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+    }
+
+    #[test]
+    fn the_reason_go_prints_before_a_failure_is_kept() {
+        let passing: String = (0..200)
+            .map(|i| format!("=== RUN   TestOk{i}\n--- PASS: TestOk{i} (0.00s)\n"))
+            .collect();
+        let out = format!(
+            "=== RUN   TestSum\n    sum_test.go:9: got 5, want 4\n    sum_test.go:10: and more\n--- FAIL: TestSum (0.00s)\n\
+             {passing}FAIL\nFAIL\texample.com/sum\t0.012s"
+        );
+        let shown = failed_output(&out);
+        assert!(
+            shown.starts_with("[... 1 lines omitted ...]\n    sum_test.go:9: got 5, want 4\n"),
+            "{shown}"
+        );
+        assert!(shown.contains("--- FAIL: TestSum"), "{shown}");
+    }
+
+    #[test]
+    fn a_redrawn_progress_line_counts_as_its_last_text() {
+        let progress: String = (0..900).map(|i| format!("Fetching {i}/900\r")).collect();
+        let out = format!("{progress}Fetched all\r\nerror: no such crate\r\n");
+        assert_eq!(failed_output(&out), "Fetched all\nerror: no such crate\n");
+    }
+
+    #[test]
+    fn colour_codes_are_removed_before_the_marks_are_looked_for() {
+        let out = format!(
+            "\u{1b}[1m\u{1b}[31merror\u{1b}[0m\u{1b}[1m: broken\u{1b}(B\u{1b}[m\n\
+             \u{1b}]8;;file:///x\u{7}src/a.rs\u{1b}]8;;\u{1b}\\\n{}",
+            passing_tests(300)
+        );
+        let shown = failed_output(&out);
+        assert!(shown.starts_with("error: broken\nsrc/a.rs\n"), "{shown}");
+        assert!(!shown.contains('\u{1b}'), "{shown}");
+    }
+
+    #[test]
+    fn a_long_line_is_cut_around_its_mark_and_says_so() {
+        let long = format!("{} error: boom {}", "a".repeat(5000), "b".repeat(5000));
+        let shown = failed_output(&format!("{long}\nnext line\n{}", passing_tests(300)));
+        let first = shown.lines().next().unwrap();
+        assert!(
+            first.contains("error: boom") && first.ends_with(" (cut)"),
+            "{first}"
+        );
+        assert_eq!(first.chars().count(), 506, "{first}");
+        assert!(shown.contains("\nnext line\n"), "{shown}");
+
+        let shown = failed_output(&"z".repeat(9000));
+        assert!(
+            shown.starts_with("[... 1 lines omitted ...]\nzzz"),
+            "{}",
+            &shown[..80]
+        );
+    }
+
+    #[test]
+    fn a_late_line_break_does_not_cut_a_report_to_its_last_line() {
+        let report = format!("{}\n\nLet me know if you want more.", "w ".repeat(800));
+        let shown = end_from_line_start(&report, 1200);
+        assert_eq!(shown.chars().count(), 1200);
+        assert!(shown.ends_with("\n\nLet me know if you want more."));
+    }
+
+    #[test]
+    fn names_outside_ascii_are_not_quoted() {
+        let prompt = second_prompt("mkdir docs; echo x > docs/安装.md");
+        assert!(
+            prompt.contains("Changed by the previous agent (claude): docs/安装.md\n"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("docs/安装.md |"), "{prompt}");
+    }
+
+    /// Each look at it is 10 s later, so a wait ends without the test depending on real time.
+    fn ticking_clock() -> i64 {
+        static NOW: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1_800_000_000);
+        NOW.fetch_add(10, Ordering::SeqCst)
+    }
+
+    #[test]
+    fn a_models_earlier_reset_is_not_waited_for_while_the_plan_is_out() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let opus = echo_json(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"seven_day_opus","resetsAt":1800001000}}"#,
+        );
+        let plan = echo_json(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1800002000}}"#,
+        );
+        script(
+            bin.path(),
+            "claude",
+            &format!(
+                "case \"$*\" in\n*'--model opus'*)\necho opus >> {rec}/starts.txt\n\
+                 if [ -f {rec}/saw ]; then echo fixed > state.txt; exit 0; fi\ntouch {rec}/saw\n{opus}\nexit 1;;\n\
+                 *)\necho sonnet >> {rec}/starts.txt\n{plan}\nexit 1;;\nesac",
+                rec = rec.path().display(),
+            ),
+        );
+        let r = repo();
+        let mut o = opts(
+            r.path(),
+            &["claude:opus", "claude:sonnet"],
+            Duration::from_secs(20),
+        );
+        o.wait_for_limit = Some(Duration::from_secs(3600));
+        let clock = WaitClock {
+            now_secs: &ticking_clock,
+            margin: Duration::ZERO,
+            poll_step: Duration::from_millis(1),
+            remote_retry_pause: Duration::from_millis(50),
+        };
+        let mut out = Vec::new();
+        let code = run_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &o,
+            &StopFlag::new(),
+            &clock,
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("waiting for claude usage limit"), "{text}");
+        let starts = std::fs::read_to_string(rec.path().join("starts.txt")).unwrap();
+        assert_eq!(starts, "opus\nsonnet\nopus\n", "{text}");
+    }
+
+    /// Run `first` as `claude`, then a `cursor-agent` that fixes the check; the second prompt.
+    fn second_prompt(first: &str) -> String {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        script(bin.path(), "claude", first);
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "echo \"$2\" > {}/prompt2.txt; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        let o = opts(
+            r.path(),
+            &["claude", "cursor-agent"],
+            Duration::from_secs(20),
+        );
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        std::fs::read_to_string(rec.path().join("prompt2.txt")).unwrap()
+    }
+
+    #[test]
+    fn the_previous_agents_own_files_are_listed_apart_from_all_changes() {
+        let prompt = second_prompt("echo half > own.txt");
+        assert!(
+            prompt.contains("All changes so far in this relay, by every stage"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("Changed by the previous agent (claude): own.txt\n"),
+            "{prompt}"
+        );
+        let many: Vec<String> = (0..20).map(|i| format!("f{i}")).collect();
+        assert!(stage_paths(&many).ends_with("f14, ... and 5 more"));
+        assert_eq!(stage_paths(&[]), "(none)");
+    }
+
+    #[test]
+    fn a_stage_that_failed_is_described_with_its_stage_line_words() {
+        let prompt = second_prompt("echo 'boom details' >&2; exit 3");
+        assert!(
+            prompt.contains("How the previous stage ended: exit 3\n"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("boom details"), "{prompt}");
+    }
+
+    #[test]
+    fn long_paths_are_not_cut_and_the_work_is_said_to_be_committed() {
+        let path = format!(
+            "{}/{}.txt",
+            "deeply_nested_dir".repeat(4),
+            "name".repeat(12)
+        );
+        let dir = path.split('/').next().unwrap();
+        let prompt = second_prompt(&format!("mkdir {dir}; echo x > {path}"));
+        // The list is trimmed, so its first path has no space before it.
+        assert!(prompt.contains(&format!("{path} |")), "{prompt}");
+        assert!(
+            prompt.contains("already committed; to see it: git diff "),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn the_errors_list_of_an_error_result_is_handed_on() {
+        let prompt = second_prompt(
+            "cat <<'EOF'\n{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"errors\":[\"first reason\",\"second reason\"]}\nEOF",
+        );
+        assert!(
+            prompt.contains("How the previous stage ended: ended with an error result"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("first reason; second reason"), "{prompt}");
+    }
+
+    #[test]
+    fn a_limit_for_one_model_skips_only_entries_of_that_model() {
+        let bin = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "claude",
+            "case \"$*\" in *'--model opus'*)\ncat <<'EOF'\n{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"rejected\",\"rateLimitType\":\"seven_day_opus\",\"resetsAt\":4102444800}}\n{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"stopped\"}\nEOF\nexit 1;;\nesac\necho fixed > state.txt",
+        );
+        let r = repo();
+        let mut o = opts(
+            r.path(),
+            &["claude:opus", "claude:claude-opus-5-5", "claude:sonnet"],
+            Duration::from_secs(20),
+        );
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("note: skipping claude:claude-opus-5-5 (claude:opus already ran out"),
+            "{text}"
+        );
+        assert!(!text.contains("skipping claude:sonnet"), "{text}");
+        let run_rec = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(run_rec["exhausted"]["claude:opus"], 4_102_444_800_i64);
     }
 
     #[test]
