@@ -134,6 +134,7 @@ or `Accepted, but check these first:` when the pass needs a look (below).
 remaining fixes.
 
 ## When something fails
+- `note: <agent> said: ...` under a stage is why that agent could not work (sign in, update it); fix that, then resume.
 - `No stage passed`: relay prints the last lines of the acceptance output; `relay-log <id>` has the agent's own log.
 - Stopped for silence: `--idle-timeout` (see **Time limits**). Stopped "at the time limit": raise `--stage-timeout`
   or split the task.

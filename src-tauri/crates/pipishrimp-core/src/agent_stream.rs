@@ -1173,8 +1173,21 @@ pub fn usage_limit_line(text: &str) -> Option<String> {
                 || says_hit_limit(&low)
                 || says_exhausted(&low)
                 || says_429(&low)
+                || says_payment_required(&low)
         })
         .map(|l| l.trim().chars().take(160).collect())
+}
+
+/// HTTP 402 about what the plan has left.
+fn says_payment_required(low: &str) -> bool {
+    // The words alone also describe a billing feature; ask for the form an error takes.
+    (["status 402", "error 402", "http 402"]
+        .iter()
+        .any(|form| low.contains(form))
+        || (low.contains("payment required") && low.contains("error")))
+        && ["usage", "balance", "credit"]
+            .iter()
+            .any(|what| low.contains(what))
 }
 
 /// Match phrases such as "You've hit your 5-hour limit · resets 9pm", "hit your org's monthly
